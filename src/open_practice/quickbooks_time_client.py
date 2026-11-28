@@ -14,6 +14,10 @@ class QuickBooksTimeError(RuntimeError):
     """The provider could not supply reliable evidence."""
 
 
+class QuickBooksTimeTokenError(QuickBooksTimeError):
+    """A token failure blocked the QuickBooks Time request before transmission."""
+
+
 class QuickBooksTimeRejected(QuickBooksTimeError):
     """QuickBooks Time rejected the only event in a create request."""
 
@@ -45,9 +49,9 @@ class QuickBooksTimeClient:
         try:
             token = self._token_provider()
         except Exception:
-            raise QuickBooksTimeError("The QuickBooks Time token is unavailable.") from None
+            raise QuickBooksTimeTokenError("The QuickBooks Time token is unavailable.") from None
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/\-=]+", token):
-            raise QuickBooksTimeError("The QuickBooks Time token is unavailable.")
+            raise QuickBooksTimeTokenError("The QuickBooks Time token is unavailable.")
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         url = f"{self._origin}/api/v1/{resource}"
         if query:

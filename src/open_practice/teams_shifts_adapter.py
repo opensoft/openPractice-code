@@ -192,6 +192,7 @@ class TeamsShiftsAdapter:
                 assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
         worked = []
         unresolved = []
+        has_approved_timecard = False
         for ref, row in self._client.rows("timeCards").items():
             worker = self._workers.get(row.get("userId"))
             windows = assigned.get(worker.staff_id) if worker else None
@@ -207,11 +208,12 @@ class TeamsShiftsAdapter:
             if not any(window.overlaps(card) for window in windows):
                 unresolved.append(f"timeCard/{ref}")
                 continue
+            has_approved_timecard = True
             for window in _worked_windows(card, row.get("breaks") or ()):
                 left, right = max(window.starts_at, roster.starts_at), min(window.ends_at, roster.ends_at)
                 if left < right:
                     worked.append(self._assignment(worker, TimeWindow(left, right)))
-        if not worked:
+        if not has_approved_timecard:
             return None
         return ApprovedAttendance(snapshots[-1].reference, tuple(worked), tuple(sorted(unresolved)))
 

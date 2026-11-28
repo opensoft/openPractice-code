@@ -386,6 +386,21 @@ class TeamsShiftsConformanceTest(TestCase):
         evidence, _ = self.read()
         self.checks.expect_open_shift(evidence, request, "pending")
 
+    def test_manager_confirmed_zero_coverage_reports_the_full_shortfall(self):
+        self.read()
+        clock_break = {"start": {"dateTime": at(9, 0).isoformat()}, "end": {"dateTime": at(9, 30).isoformat()}}
+        for ref, worker in (("first", ORIGINAL), ("callout", CALLOUT)):
+            timecard = card(ref, worker, at(8, 55), confirmed="manager", breaks=(clock_break,))
+            timecard["clockOutEvent"]["dateTime"] = at(9, 35).isoformat()
+            self.fixture.cards[ref] = timecard
+
+        evidence, result = self.read()
+        self.assertIsNotNone(evidence.attendance)
+        self.assertEqual(evidence.attendance.worked_intervals, ())
+        self.assertEqual(evidence.attendance.unresolved_exceptions, ())
+        gap, = result.approved_attendance_gaps
+        self.assertEqual((gap.starts_at, gap.ends_at, gap.headcount, gap.staff_minutes), (at(9, 10), at(9, 20), 2, 20))
+
     def test_manager_confirmed_break_leaves_a_coverage_gap(self):
         self.read()
         clock_break = {"start": {"dateTime": at(9, 14).isoformat()}, "end": {"dateTime": at(9, 16).isoformat()}}

@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from open_practice.quickbooks_time_client import QuickBooksTimeError, QuickBooksTimeRejected
+from open_practice.quickbooks_time_client import QuickBooksTimeError, QuickBooksTimeRejected, QuickBooksTimeTokenError
 from open_practice.staff_schedule_provider import OpenShiftRequest, StaffScheduleEvidence, assignment_fields, provider_message
 from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
 
@@ -417,7 +417,7 @@ class QuickBooksTimeAdapter:
         else:
             try:
                 event = self._client.create_schedule_event(fields)
-            except QuickBooksTimeRejected:
+            except (QuickBooksTimeRejected, QuickBooksTimeTokenError):
                 with self._transaction() as db:
                     db.execute(
                         "DELETE FROM shift_request WHERE correlation = ? AND event_id IS NULL",

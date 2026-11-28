@@ -432,6 +432,26 @@ class QuickBooksTimeConformanceTest(TestCase):
             self.make_adapter().post_open_shift(request)
         self.assertEqual(len(self.api.posts), 1)
 
+    def test_open_shift_retries_after_token_failure_without_a_duplicate(self):
+        self.api.resources["schedule_events"].clear()
+        request = self.request()
+        refreshed = "REFRESHED_QUICKBOOKS_TIME"
+        tokens = iter((self.api.bearer, ""))
+        self.client = QuickBooksTimeClient(
+            lambda: next(tokens, refreshed), base_url=f"http://127.0.0.1:{self.server.server_port}",
+        )
+
+        with self.assertRaisesRegex(QuickBooksTimeError, "token is unavailable"):
+            self.make_adapter().post_open_shift(request)
+        self.assertEqual(self.api.posts, [])
+        self.assertEqual(self.api.resources["schedule_events"], {})
+
+        self.api.bearer = refreshed
+        self.make_adapter().post_open_shift(request)
+        self.make_adapter().post_open_shift(request)
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(len(self.api.resources["schedule_events"]), 1)
+
     def test_explicitly_rejected_creation_can_retry_after_permissions_change(self):
         request = self.request()
         self.api.post_mode = "rejected"

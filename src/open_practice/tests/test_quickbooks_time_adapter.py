@@ -434,23 +434,35 @@ class QuickBooksTimeConformanceTest(TestCase):
 
     def test_open_shift_retries_after_token_failure_without_a_duplicate(self):
         self.api.resources["schedule_events"].clear()
-        request = self.request()
+        original_token = self.api.bearer
         refreshed = "REFRESHED_QUICKBOOKS_TIME"
-        tokens = iter((self.api.bearer, ""))
-        self.client = QuickBooksTimeClient(
-            lambda: next(tokens, refreshed), base_url=f"http://127.0.0.1:{self.server.server_port}",
-        )
+        for unavailable, expected_error, rejected_posts in (
+            ("", "token is unavailable", 0),
+            ("EXPIRED_QUICKBOOKS_TIME", "HTTP 401", 1),
+        ):
+            with self.subTest(error=expected_error):
+                previous_events = set(self.api.resources["schedule_events"])
+                previous_posts = len(self.api.posts)
+                self.api.calls.clear()
+                self.api.bearer = original_token
+                request = self.request()
+                tokens = iter((original_token, unavailable))
+                self.client = QuickBooksTimeClient(
+                    lambda: next(tokens, refreshed), base_url=f"http://127.0.0.1:{self.server.server_port}",
+                )
 
-        with self.assertRaisesRegex(QuickBooksTimeError, "token is unavailable"):
-            self.make_adapter().post_open_shift(request)
-        self.assertEqual(self.api.posts, [])
-        self.assertEqual(self.api.resources["schedule_events"], {})
+                with self.assertRaisesRegex(QuickBooksTimeError, expected_error):
+                    self.make_adapter().post_open_shift(request)
+                self.assertEqual(sum(method == "POST" for method, _, _ in self.api.calls), rejected_posts)
+                self.assertEqual(len(self.api.posts), previous_posts)
+                self.assertEqual(set(self.api.resources["schedule_events"]), previous_events)
 
-        self.api.bearer = refreshed
-        self.make_adapter().post_open_shift(request)
-        self.make_adapter().post_open_shift(request)
-        self.assertEqual(len(self.api.posts), 1)
-        self.assertEqual(len(self.api.resources["schedule_events"]), 1)
+                self.api.bearer = refreshed
+                self.make_adapter().post_open_shift(request)
+                self.make_adapter().post_open_shift(request)
+                self.assertEqual(sum(method == "POST" for method, _, _ in self.api.calls), rejected_posts + 1)
+                self.assertEqual(len(self.api.posts), previous_posts + 1)
+                self.assertEqual(len(set(self.api.resources["schedule_events"]) - previous_events), 1)
 
     def test_explicitly_rejected_creation_can_retry_after_permissions_change(self):
         request = self.request()

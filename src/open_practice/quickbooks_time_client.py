@@ -18,6 +18,12 @@ class QuickBooksTimeTokenError(QuickBooksTimeError):
     """A token failure blocked the QuickBooks Time request before transmission."""
 
 
+class QuickBooksTimeHTTPError(QuickBooksTimeError):
+    def __init__(self, status):
+        super().__init__(f"QuickBooks Time returned HTTP {status}.")
+        self.status = status
+
+
 class QuickBooksTimeRejected(QuickBooksTimeError):
     """QuickBooks Time rejected the only event in a create request."""
 
@@ -66,7 +72,7 @@ class QuickBooksTimeClient:
                 data = json.load(response)
         except HTTPError as error:
             with error:
-                raise QuickBooksTimeError(f"QuickBooks Time returned HTTP {error.code}.") from None
+                raise QuickBooksTimeHTTPError(error.code) from None
         except (URLError, TimeoutError, OSError):
             raise QuickBooksTimeError("Could not reach QuickBooks Time.") from None
         except (ValueError, TypeError):

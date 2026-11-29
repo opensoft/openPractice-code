@@ -3,6 +3,7 @@ from html import escape
 import frappe
 from frappe.sessions import get_csrf_token
 
+from open_practice.frappe_keycloak import configuration
 from open_practice.frappe_practice_onboarding import require_admin
 from open_practice.frappe_session_desk import enabled
 
@@ -14,7 +15,7 @@ def get_context(context):
     if not enabled():
         raise frappe.DoesNotExistError
     if frappe.session.user == "Guest":
-        frappe.local.flags.redirect_location = "/login?redirect-to=%2Fnew-practice"
+        frappe.local.flags.redirect_location = "/start" if configuration() else "/login?redirect-to=%2Fnew-practice"
         raise frappe.Redirect
     require_admin()
     context.no_cache = 1

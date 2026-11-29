@@ -298,6 +298,7 @@ class QuickBooksTimeConformanceTest(TestCase):
             "start": PROCEDURE_WINDOW.starts_at.isoformat(), "end": PROCEDURE_WINDOW.ends_at.isoformat(),
             "all_day": False, "draft": True, "active": True, "assigned_user_ids": "",
             "timezone": "America/Denver", "title": "openPractice coverage " + request.correlation_id,
+            "notes": "Required staffing headcount: 1",
         })
         with self.assertRaisesRegex(QuickBooksTimeError, "different requirements"):
             self.adapter.post_open_shift(replace(request, headcount=2))
@@ -417,6 +418,9 @@ class QuickBooksTimeConformanceTest(TestCase):
         request = replace(self.request(), headcount=2)
         self.adapter.post_open_shift(request)
         shift = self.api.resources["schedule_events"][901]
+        self.assertEqual(shift["notes"], "Required staffing headcount: 2")
+        self.adapter.post_open_shift(request)
+        self.assertEqual(len(self.api.posts), 1)
 
         shift.update(draft=False, unassigned=False, assigned_user_ids="13,13,14")
         self.check.expect_open_shift(self.check.read(self.adapter), request, "pending")

@@ -395,6 +395,7 @@ class QuickBooksTimeAdapter:
             "start": request.window.starts_at.isoformat(), "end": request.window.ends_at.isoformat(),
             "all_day": False, "draft": True, "active": True, "assigned_user_ids": "",
             "timezone": scope.zone.key, "title": _EVENT_TITLE_PREFIX + request.correlation_id,
+            "notes": f"Required staffing headcount: {request.headcount}",
         }
 
     def post_open_shift(self, request: OpenShiftRequest) -> None:

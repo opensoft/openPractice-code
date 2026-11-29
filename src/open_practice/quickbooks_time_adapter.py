@@ -423,7 +423,7 @@ class QuickBooksTimeAdapter:
             try:
                 event = self._client.create_schedule_event(fields)
             except (QuickBooksTimeRejected, QuickBooksTimeTokenError, QuickBooksTimeHTTPError) as error:
-                if isinstance(error, QuickBooksTimeHTTPError) and error.status != 401:
+                if isinstance(error, QuickBooksTimeHTTPError) and error.status not in (401, 429):
                     raise
                 with self._transaction() as db:
                     db.execute(

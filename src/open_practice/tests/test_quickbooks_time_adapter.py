@@ -167,6 +167,9 @@ class SyntheticTimeAPI:
                     return
                 api.posts.append(payload)
                 event_id = 900 + len(api.posts)
+                if api.post_mode == "throttled":
+                    self.send_json(429, {"message": "too many requests"})
+                    return
                 if api.post_mode == "rejected":
                     self.send_json(200, {"results": {"schedule_events": {"1": {"_status_code": 403}}}})
                     return
@@ -463,6 +466,23 @@ class QuickBooksTimeConformanceTest(TestCase):
                 self.assertEqual(sum(method == "POST" for method, _, _ in self.api.calls), rejected_posts + 1)
                 self.assertEqual(len(self.api.posts), previous_posts + 1)
                 self.assertEqual(len(set(self.api.resources["schedule_events"]) - previous_events), 1)
+
+    def test_throttled_open_shift_retries_without_a_duplicate(self):
+        request = self.request()
+        original_events = set(self.api.resources["schedule_events"])
+        self.api.post_mode = "throttled"
+
+        with self.assertRaisesRegex(QuickBooksTimeError, "HTTP 429"):
+            self.adapter.post_open_shift(request)
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(set(self.api.resources["schedule_events"]), original_events)
+
+        self.api.post_mode = "normal"
+        self.make_adapter().post_open_shift(request)
+        self.make_adapter().post_open_shift(request)
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.posts[0], self.api.posts[1])
+        self.assertEqual(len(set(self.api.resources["schedule_events"]) - original_events), 1)
 
     def test_explicitly_rejected_creation_can_retry_after_permissions_change(self):
         request = self.request()

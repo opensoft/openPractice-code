@@ -66,12 +66,15 @@
         "parameters": [{
           "name": "name",
           "in": "path",
+          "description": "The CMS MBI examples differ only in date of birth. Both pass the 999 check. cms-mbi-accepted.837 passes 277CA, and cms-mbi-wrong-dob.837 returns a rejected 277CA with TEST_DEMOGRAPHICS_MISMATCH.",
           "required": true,
           "schema": {
             "type": "string",
             "enum": [
               "accepted.837",
               "accepted-25.837",
+              "cms-mbi-accepted.837",
+              "cms-mbi-wrong-dob.837",
               "file-rejected.837",
               "missing-clm02.837",
               "invalid-total-charge.837",

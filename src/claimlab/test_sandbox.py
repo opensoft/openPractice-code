@@ -14,11 +14,14 @@ class SandboxTest(unittest.TestCase):
         cases = [
             ("accepted.837", "not_generated", "accepted", "accepted"),
             ("accepted-25.837", "not_generated", "accepted", "accepted"),
+            ("cms-mbi-accepted.837", "not_generated", "accepted", "accepted"),
+            ("cms-mbi-wrong-dob.837", "not_generated", "accepted", "rejected"),
             ("claim-rejected.837", "not_generated", "accepted", "rejected"),
             ("file-rejected.837", "rejected", "not_generated", "not_generated"),
             ("missing-clm02.837", "not_generated", "rejected", "not_generated"),
             ("invalid-total-charge.837", "not_generated", "accepted", "rejected"),
         ]
+        self.assertEqual({name for name, *_ in cases}, EXAMPLES)
         for name, interchange_status, file_status, claim_status in cases:
             with self.subTest(name=name):
                 result = simulate(example(name))
@@ -81,15 +84,17 @@ class SandboxTest(unittest.TestCase):
         self.assertNotIn("DO-NOT-ECHO", json.dumps(result))
 
     def test_cms_example_mbi_requires_matching_mock_demographics(self):
-        payload = example("accepted.837").replace(
-            b"DEMO*TAYLOR****MI*SYNTH00001", b"PATIENT1*EXAMPLE****MI*1EG4TE5MK73",
-        ).replace(b"DMG*D8*19600101", b"DMG*D8*19500101")
+        matching = example("cms-mbi-accepted.837")
+        wrong_dob = example("cms-mbi-wrong-dob.837")
+        self.assertIn(b"PATIENT1*EXAMPLE****MI*1EG4TE5MK73", matching)
+        self.assertEqual(matching.count(b"DMG*D8*19500101"), 1)
+        self.assertEqual(wrong_dob, matching.replace(b"DMG*D8*19500101", b"DMG*D8*19500102"))
 
-        result = simulate(payload)
+        result = simulate(matching)
         self.assertEqual(result["file_ack"]["status"], "accepted")
         self.assertEqual(result["claim_ack"]["status"], "accepted")
 
-        mismatch = simulate(payload.replace(b"DMG*D8*19500101", b"DMG*D8*19500102"))
+        mismatch = simulate(wrong_dob)
         self.assertEqual(mismatch["file_ack"]["status"], "accepted")
         self.assertEqual(mismatch["claim_ack"]["status"], "rejected")
         issues = mismatch["claim_ack"]["claims"][0]["issues"]
@@ -141,12 +146,16 @@ class SandboxTest(unittest.TestCase):
                     example_names = spec["paths"]["/api/v1/examples/{name}"]["get"]["parameters"][0]
                     self.assertEqual(set(example_names["schema"]["enum"]), EXAMPLES)
 
-                    for name in ("accepted-25.837", "file-rejected.837",
-                                 "missing-clm02.837", "invalid-total-charge.837"):
+                    for name in sorted(EXAMPLES):
                         with self.subTest(name=name):
-                            with_connection.request("GET", f"/api/v1/examples/{name}")
+                            path = f"/api/v1/examples/{name}"
+                            self.assertIn(f'href="{path}"'.encode(), homepage)
+                            self.assertIn(f'data-example="{name}"'.encode(), homepage)
+                            with_connection.request("GET", path)
                             response = with_connection.getresponse()
                             self.assertEqual(response.status, 200)
+                            self.assertEqual(response.getheader("Content-Type"), "application/edi-x12")
+                            self.assertEqual(response.getheader("Content-Disposition"), f'attachment; filename="{name}"')
                             edi = response.read()
                             self.assertEqual(edi, example(name))
 

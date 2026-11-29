@@ -12,3 +12,5 @@ simulation ran. Inspect accepted and the acknowledgment fields for results.
 - [Agent guide](https://claimlab.opensoft.dev/agents): Request examples and acknowledgment fields.
 - [OpenAPI specification](https://claimlab.opensoft.dev/openapi.json): Machine-readable API contract.
 - [Passing synthetic 837P](https://claimlab.opensoft.dev/api/v1/examples/accepted.837): Download and post these raw bytes for a first test.
+- The claim with matching mock demographics passes 999 and 277CA. [Passing CMS MBI](https://claimlab.opensoft.dev/api/v1/examples/cms-mbi-accepted.837)
+- The 999 passes, and the 277CA reports TEST_DEMOGRAPHICS_MISMATCH. [CMS MBI with wrong date of birth](https://claimlab.opensoft.dev/api/v1/examples/cms-mbi-wrong-dob.837)

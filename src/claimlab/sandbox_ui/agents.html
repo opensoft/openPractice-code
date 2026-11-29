@@ -61,8 +61,14 @@ curl --fail-with-body -sS \
     </section>
 
     <section class="panel" aria-labelledby="examples-title">
-      <h2 id="examples-title">Check a known failure</h2>
+      <h2 id="examples-title">Compare test outcomes</h2>
+      <p>Post these CMS example Medicare Beneficiary Identifier (MBI) files to the same validation endpoint.
+        They use the same fictional subscriber and differ only in date of birth.</p>
       <ul class="issues">
+        <li><a href="/api/v1/examples/cms-mbi-accepted.837">CMS MBI with matching demographics</a>
+          returns an accepted 999 and an accepted 277CA.</li>
+        <li><a href="/api/v1/examples/cms-mbi-wrong-dob.837">CMS MBI with wrong date of birth</a>
+          returns an accepted 999 and a rejected 277CA with <code>TEST_DEMOGRAPHICS_MISMATCH</code>.</li>
         <li><a href="/api/v1/examples/file-rejected.837">Interchange mismatch</a> returns a rejected TA1 with code <code>001</code>.</li>
         <li><a href="/api/v1/examples/missing-clm02.837">Missing claim total</a> returns a rejected 999.</li>
         <li><a href="/api/v1/examples/invalid-total-charge.837">Unbalanced charge</a> returns an accepted 999 and a rejected 277CA.</li>

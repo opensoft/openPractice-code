@@ -37,7 +37,7 @@ swa deploy ./app --app-location . --api-location ./api \
 
 ## Verify
 
-With Playwright installed, test all six examples and submit a synthetic
+With Playwright installed, test all eight examples and submit a synthetic
 file through the browser. Use `--browser-channel msedge` for an installed
 Microsoft Edge browser or install Playwright's Chromium browser.
 

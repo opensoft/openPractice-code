@@ -14,15 +14,17 @@ from .synthetic import DEMO_MEMBER_IDS, TEST_SUBSCRIBERS, synthetic_claim, synth
 
 
 MAX_BYTES = 1024 * 1024
+CMS_EXAMPLE_MBI = "1EG4TE5MK73"
+CMS_MBI_EXAMPLES = {"cms-mbi-accepted.837", "cms-mbi-wrong-dob.837"}
 SANDBOX_SUBSCRIBERS = {
     **TEST_SUBSCRIBERS,
     # CMS's example MBI with the openPractice mock patient's name and DOB.
-    "1EG4TE5MK73": {"first": "EXAMPLE", "last": "PATIENT1", "dob": "19500101"},
+    CMS_EXAMPLE_MBI: {"first": "EXAMPLE", "last": "PATIENT1", "dob": "19500101"},
 }
 EXAMPLES = {
     "accepted.837", "accepted-25.837", "claim-rejected.837", "file-rejected.837",
     "missing-clm02.837", "invalid-total-charge.837",
-}
+} | CMS_MBI_EXAMPLES
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/agents": ("agents.html", "text/html; charset=utf-8"),
@@ -165,7 +167,12 @@ def example(name):
         synthetic_claim(member_id, f"CLAB-DEMO-{ordinal:03d}", [{"cpt": "G0008", "charge": 30, "date": "20261120"}])
         for ordinal, member_id in enumerate(members, 1)
     ]
-    if name == "claim-rejected.837":
+    if name in CMS_MBI_EXAMPLES:
+        patient = claims[0]["patient"]
+        patient.update(SANDBOX_SUBSCRIBERS[CMS_EXAMPLE_MBI], member_id=CMS_EXAMPLE_MBI)
+        if name == "cms-mbi-wrong-dob.837":
+            patient["dob"] = "19500102"
+    elif name == "claim-rejected.837":
         claims[0]["patient"]["member_id"] = "SYNTH99999"
     edi = x837p.build(synthetic_interchange(claims), ctrl=1, now=datetime(2026, 11, 26, 12))
     if name == "file-rejected.837":

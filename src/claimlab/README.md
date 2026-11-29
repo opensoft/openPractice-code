@@ -21,7 +21,7 @@ From the repository root with Python 3.10 or newer:
 python -m src.claimlab.sandbox
 ```
 
-Open http://127.0.0.1:8765/. Choose an 837P file or try one of the six
+Open http://127.0.0.1:8765/. Choose an 837P file or try one of the eight
 downloadable examples. Pass `--port` to change the port.
 
 Use synthetic data and set `ISA15=T`. ClaimLab processes the upload in
@@ -56,6 +56,8 @@ describe the outcome at each stage. Download these files from
 | --- | --- |
 | `accepted.837` | Accepted 999 and one accepted claim. |
 | `accepted-25.837` | Accepted 999 and 25 accepted claims with distinct synthetic subscribers and claim IDs. |
+| `cms-mbi-accepted.837` | Accepted 999 and 277CA for the CMS example MBI with matching mock demographics. |
+| `cms-mbi-wrong-dob.837` | Accepted 999 and rejected 277CA with `TEST_DEMOGRAPHICS_MISMATCH`. Only the mock date of birth changes. |
 | `file-rejected.837` | TA1 rejection, code `001`. ISA13 and IEA02 differ. No 999 or 277CA is generated. |
 | `missing-clm02.837` | 999 rejection for a missing claim total. No 277CA is generated. |
 | `invalid-total-charge.837` | Accepted 999 and rejected 277CA. The claim total does not match its service-line charges. |

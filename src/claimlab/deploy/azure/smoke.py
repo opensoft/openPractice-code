@@ -48,27 +48,48 @@ assert spec["servers"][0]["url"] == public_origin
 operations = spec["paths"]
 assert "post" in operations["/api/v1/validate"]
 assert "get" in operations["/api/v1/examples/{name}"]
+mbi_examples = {
+    "cms-mbi-accepted.837": ("CMS MBI with matching demographics", "accepted"),
+    "cms-mbi-wrong-dob.837": ("CMS MBI with wrong date of birth", "rejected"),
+}
 accepted_file = None
-for name, statuses in {
+mbi_files = {}
+expected_examples = {
     "accepted.837": ("not_generated", "accepted", "accepted", 1),
     "accepted-25.837": ("not_generated", "accepted", "accepted", 25),
+    "cms-mbi-accepted.837": ("not_generated", "accepted", "accepted", 1),
+    "cms-mbi-wrong-dob.837": ("not_generated", "accepted", "rejected", 1),
     "claim-rejected.837": ("not_generated", "accepted", "rejected", 1),
     "file-rejected.837": ("rejected", "not_generated", "not_generated", 0),
     "missing-clm02.837": ("not_generated", "rejected", "not_generated", 0),
     "invalid-total-charge.837": ("not_generated", "accepted", "rejected", 1),
-}.items():
-    status, headers, edi = fetch("GET", "/api/v1/examples/" + name)
+}
+example_parameter, = operations["/api/v1/examples/{name}"]["get"]["parameters"]
+assert set(example_parameter["schema"]["enum"]) == expected_examples.keys()
+for name, statuses in expected_examples.items():
+    route = "/api/v1/examples/" + name
+    status, headers, edi = fetch("GET", route)
     assert status == 200 and headers["content-disposition"] == f'attachment; filename="{name}"', (name, status)
     assert "no-store" in headers["cache-control"]
     if name == "accepted-25.837":
         accepted_file = edi
+    if name in mbi_examples:
+        assert route.encode() in guide and route.encode() in index
+        mbi_files[name] = edi
     status, headers, body = fetch("POST", "/api/v1/validate", edi, "application/edi-x12")
     assert status == 200 and "no-store" in headers["cache-control"], (name, status)
     result = json.loads(body)
     assert result["simulated"] is True and b"TAYLOR" not in body
     assert tuple(result[key]["status"] for key in ("interchange_ack", "file_ack", "claim_ack")) + (
         len(result["claim_ack"]["claims"]),) == statuses, (name, result)
+    if name == "cms-mbi-wrong-dob.837":
+        claim, = result["claim_ack"]["claims"]
+        assert [issue["code"] for issue in claim["issues"]] == ["TEST_DEMOGRAPHICS_MISMATCH"]
     print(name, statuses, flush=True)
+assert mbi_files["cms-mbi-accepted.837"].count(b"DMG*D8*19500101") == 1
+assert mbi_files["cms-mbi-wrong-dob.837"] == mbi_files["cms-mbi-accepted.837"].replace(
+    b"DMG*D8*19500101", b"DMG*D8*19500102",
+)
 for body, media_type, expected in (
     (b"", "application/edi-x12", 400),
     (b"test", "text/plain", 415),
@@ -94,6 +115,14 @@ with sync_playwright() as browser_tools:
     page.get_by_role("button", name="Missing CLM02").click()
     expect(page.locator("#file-status")).to_have_text("Rejected", timeout=25000)
     expect(page.locator("#claim-status")).to_have_text("Not generated")
+    for name, (label, outcome) in mbi_examples.items():
+        with page.expect_download() as download:
+            page.locator(f'a[download][href="/api/v1/examples/{name}"]').click()
+        saved = download.value
+        assert saved.suggested_filename == name and saved.path().read_bytes() == mbi_files[name]
+        page.get_by_role("button", name=label, exact=True).click()
+        expect(page.locator("#file-status")).to_have_text("Accepted", timeout=25000)
+        expect(page.locator("#claim-status")).to_have_text(outcome.capitalize(), timeout=25000)
     expect(page.locator("#api-example")).to_contain_text(origin + "/api/v1/validate")
     assert not script_errors, script_errors
     browser.close()

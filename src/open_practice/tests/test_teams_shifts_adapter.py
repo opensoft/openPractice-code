@@ -338,6 +338,7 @@ class TeamsShiftsConformanceTest(TestCase):
         second_group = "TAG-other-site"
         second_roster = replace(self.roster, series="other", location="Other", scheduling_group_id=second_group)
         second_adapter = self.make_adapter(roster=second_roster, history="other.sqlite3")
+        del self.fixture.shifts["callout"]
         self.fixture.shifts["first"]["sharedShift"]["endDateTime"] = at(9, 15).isoformat()
         second = shift("second-site", ORIGINAL)
         second["schedulingGroupId"] = second_group
@@ -489,6 +490,22 @@ class TeamsShiftsConformanceTest(TestCase):
         self.assertEqual(len(self.fixture.posts), 1)
         evidence, _ = self.read()
         self.checks.expect_open_shift(evidence, request, "pending")
+
+    def test_partial_reconciliation_flags_a_scheduled_worker_without_a_timecard(self):
+        self.fixture.cards["first-card"] = card("first-card", ORIGINAL, at(9, 10), confirmed="manager")
+        _, partial = self.read()
+        self.assertEqual([row.staff_id for row in partial.attendance.worked_intervals], ["RN-01"])
+        self.assertEqual(partial.attendance.unresolved_exceptions, ("shift/callout",))
+
+        self.fixture.cards["callout-card"] = card("callout-card", CALLOUT, at(9, 12))
+        _, pending = self.read()
+        self.assertEqual(pending.attendance.unresolved_exceptions, ("timeCard/callout-card",))
+
+        self.fixture.cards["callout-card"]["confirmedBy"] = "manager"
+        _, reconciled = self.read()
+        self.assertEqual(reconciled.attendance.unresolved_exceptions, ())
+        gap, = reconciled.approved_attendance_gaps
+        self.assertEqual((gap.starts_at, gap.ends_at, gap.staff_minutes), (at(9, 10), at(9, 12), 2))
 
     def test_manager_confirmed_zero_coverage_reports_the_full_shortfall(self):
         self.read()

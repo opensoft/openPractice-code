@@ -212,7 +212,7 @@ class TeamsShiftsAdapter:
         links = [(next(iter(claims)), assignment) for assignment, claims in matches.items() if len(claims) == 1]
         return tuple(sorted(links, key=lambda link: (link[0], link[1].staff_id)))
 
-    def _attendance(self, snapshots, timecards, competing):
+    def _attendance(self, snapshots, shifts, timecards, competing):
         roster = self._roster.window
         assigned = {}
         for snapshot in snapshots:
@@ -220,6 +220,7 @@ class TeamsShiftsAdapter:
                 assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
         worked = []
         unresolved = set()
+        punches_by_staff = {}
         has_approved_timecard = False
         for ref, row in timecards.items():
             worker = self._workers.get(row.get("userId"))
@@ -229,6 +230,7 @@ class TeamsShiftsAdapter:
             start, end = _punch(row, "clockInEvent"), _punch(row, "clockOutEvent")
             if start is None or start >= roster.ends_at or (end is not None and end <= roster.starts_at):
                 continue
+            punches_by_staff.setdefault(worker.staff_id, []).append((start, end))
             if row.get("state") != "clockedOut" or row.get("confirmedBy") != "manager" or end is None:
                 unresolved.add(f"timeCard/{ref}")
                 continue
@@ -253,6 +255,12 @@ class TeamsShiftsAdapter:
             worked.extend(self._assignment(worker, window) for window in attributed)
         if not has_approved_timecard:
             return None
+        for ref, (_, assignment) in shifts.items():
+            if not any(
+                start < assignment.window.ends_at and (end is None or assignment.window.starts_at < end)
+                for start, end in punches_by_staff.get(assignment.staff_id, ())
+            ):
+                unresolved.add(f"shift/{ref}")
         return ApprovedAttendance(snapshots[-1].reference, tuple(worked), tuple(sorted(unresolved)))
 
     def get_staffing(self, roster_series):
@@ -292,7 +300,7 @@ class TeamsShiftsAdapter:
             competing = {}
             for staff_id, starts, ends in db.execute("SELECT * FROM competing_assignment"):
                 competing.setdefault(staff_id, []).append(TimeWindow(_timestamp(starts), _timestamp(ends)))
-            attendance = self._attendance(snapshots, timecards, competing)
+            attendance = self._attendance(snapshots, shifts, timecards, competing)
             return StaffScheduleEvidence(snapshots[0], snapshots[1:], attendance, links)
 
     def get_clock_events(self, window):

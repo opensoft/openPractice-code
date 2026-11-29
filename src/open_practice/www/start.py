@@ -11,10 +11,13 @@ no_cache = 1
 
 
 def get_context(context):
-    if not signup_origin():
+    keycloak = bool(configuration())
+    signup_open = bool(signup_origin())
+    if not keycloak and not signup_open:
         raise frappe.DoesNotExistError
     context.csrf_token = escape(get_csrf_token(), quote=True)
     context.signed_in = frappe.session.user != "Guest"
-    context.keycloak = bool(configuration())
+    context.keycloak = keycloak
+    context.signup_open = signup_open
     context.request_only = context.keycloak and not context.signed_in and request_available()
     context.access_status = frappe.form_dict.get("access") if context.keycloak else None

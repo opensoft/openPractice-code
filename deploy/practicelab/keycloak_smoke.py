@@ -137,6 +137,17 @@ def verify(playwright, origin, password):
     assert new_admin.request.get(origin + "/signup-review").status == 403
     assert new_admin.request.get(origin + "/api/resource/OpenPractice%20Claim%20Batch").status == 403
 
+    toggle_signup("0")
+    returning = browser.new_page()
+    start(returning, origin, FRESH, password)
+    expect(returning).to_have_url(origin + "/new-practice", timeout=20_000)
+    expect(returning.get_by_label("Office name")).to_have_value("Synthetic Signup Office")
+
+    closed = browser.new_page()
+    start(closed, origin, OUTSIDER, password)
+    expect(closed.get_by_role("alert")).to_have_text("New access requests are currently paused.")
+    expect(closed.get_by_role("button", name="Request access")).to_have_count(0)
+
     password_only = browser.new_page()
     response = password_only.request.post(origin + "/api/method/login", data={"usr": FRESH, "pwd": password})
     assert response.status == 401, "A linked administrator must use Keycloak"

@@ -18,7 +18,7 @@ from frappe.utils import get_datetime, now_datetime
 
 from open_practice.frappe_account_signup import (
     DOCTYPE, QA_ORIGIN, _digest, _locked_request, _require_guest, _valid_key,
-    normalize_email, signup_origin,
+    normalize_email, qa_site_origin, signup_origin,
 )
 from open_practice.frappe_practice_onboarding import ROLE
 
@@ -31,7 +31,7 @@ INVITE_LIFETIME = timedelta(days=1)
 
 
 def configuration():
-    origin = signup_origin()
+    origin = qa_site_origin()
     if not origin or frappe.conf.get("open_practice_keycloak") != 1:
         return None
     issuer = frappe.conf.get("open_practice_keycloak_issuer")
@@ -49,7 +49,7 @@ def configuration():
 
 
 def _cookie_name():
-    return "__Host-openpractice-oidc" if signup_origin() == QA_ORIGIN else "openpractice-oidc"
+    return "__Host-openpractice-oidc" if qa_site_origin() == QA_ORIGIN else "openpractice-oidc"
 
 
 def _browser_token():
@@ -59,7 +59,7 @@ def _browser_token():
 
 def _set_browser_token(value):
     frappe.local.cookie_manager.set_cookie(
-        _cookie_name(), value, httponly=True, secure=signup_origin() == QA_ORIGIN,
+        _cookie_name(), value, httponly=True, secure=qa_site_origin() == QA_ORIGIN,
         max_age=FLOW_SECONDS if value else 0,
     )
 
@@ -88,10 +88,9 @@ def _redirect(path):
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=20, seconds=600)
 def begin(email=None, invite=None):
-    _require_guest()
-    config = configuration()
-    if not config:
-        raise frappe.DoesNotExistError
+    config = _require_keycloak_guest()
+    if invite and not signup_origin():
+        frappe.throw("Invitations are currently paused.")
     origin, issuer, client, _ = config
     if invite and (not isinstance(invite, str) or not re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f]{64}", invite)):
         frappe.throw("This invitation is invalid.")
@@ -185,7 +184,7 @@ def require_bound_user_sso(login_manager):
     user = login_manager.user
     if (
         user and user not in frappe.STANDARD_USERS
-        and frappe.conf.get("open_practice_keycloak") == 1 and signup_origin()
+        and frappe.conf.get("open_practice_keycloak") == 1 and qa_site_origin()
         and frappe.flags.open_practice_oidc_user != user
         and frappe.db.exists(IDENTITY, {"local_user": user})
     ):
@@ -234,10 +233,7 @@ def _accept_invite(invite, claims):
 
 @frappe.whitelist(allow_guest=True, methods=["GET"])
 def callback(state=None, code=None, error=None):
-    _require_guest()
-    config = configuration()
-    if not config:
-        raise frappe.DoesNotExistError
+    config = _require_keycloak_guest()
     browser = _browser_token()
     flow = _read("flow", state) if _valid_key(state) and browser else None
     if not flow or not compare_digest(flow["browser"], _digest(browser)):
@@ -253,7 +249,7 @@ def callback(state=None, code=None, error=None):
 
     user = frappe.db.get_value(IDENTITY, _identity_name(claims["iss"], claims["sub"]), "local_user")
     if flow["invite"] and not user:
-        user = _accept_invite(flow["invite"], claims)
+        user = _accept_invite(flow["invite"], claims) if signup_origin() else None
         if not user:
             return _redirect("/start?access=invalid-invite")
     if _enabled_admin(user):
@@ -265,6 +261,8 @@ def callback(state=None, code=None, error=None):
 
     email = _verified_email(claims)
     if email and not user:
+        if not signup_origin():
+            return _redirect("/start?access=closed")
         browser = token_hex(32)
         _store("request", browser, {"email": email})
         _set_browser_token(browser)
@@ -272,8 +270,17 @@ def callback(state=None, code=None, error=None):
     return _redirect("/start?access=unavailable")
 
 
+def _require_keycloak_guest():
+    config = configuration()
+    if not config:
+        raise frappe.DoesNotExistError
+    if frappe.session.user != "Guest":
+        raise frappe.PermissionError
+    return config
+
+
 def request_available():
-    return bool(_read("request", _browser_token()))
+    return bool(signup_origin() and _read("request", _browser_token()))
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])

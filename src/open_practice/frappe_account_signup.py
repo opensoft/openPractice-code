@@ -24,18 +24,30 @@ SEND_WINDOW = timedelta(days=1)
 MAX_EMAILS = 5
 
 
-def signup_origin():
-    if not practicelab_enabled() or frappe.conf.get("open_practice_account_signup") != 1:
+def qa_site_origin():
+    if not practicelab_enabled():
         return None
     origin = str(frappe.conf.get("host_name") or "").rstrip("/")
     if origin == QA_ORIGIN or re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin):
-        if frappe.db.get_single_value("Website Settings", "disable_signup"):
-            return origin
+        return origin
+    return None
+
+
+def signup_origin():
+    if (
+        frappe.conf.get("open_practice_account_signup") == 1
+        and frappe.db.get_single_value("Website Settings", "disable_signup")
+    ):
+        return qa_site_origin()
     return None
 
 
 def signup_home_page(user):
-    if user == "Guest" and signup_origin():
+    if user != "Guest":
+        return None
+    from open_practice.frappe_keycloak import configuration
+
+    if configuration() or signup_origin():
         return "start"
     return None
 

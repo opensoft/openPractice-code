@@ -97,12 +97,14 @@ class SyntheticGraph:
                 rows = list(collections[target.path].values())
                 query = parse_qs(target.query)
                 if target.path.endswith("/shifts") and "$filter" in query:
-                    _, _, end, _, _, _, start = query["$filter"][0].split()
+                    _, _, end, _, _, end_operator, start = query["$filter"][0].split()
                     start, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
                     rows = [
                         row for row in rows if row.get("sharedShift")
                         and datetime.fromisoformat(row["sharedShift"]["startDateTime"]) < end
-                        and datetime.fromisoformat(row["sharedShift"]["endDateTime"]) > start
+                        and (datetime.fromisoformat(row["sharedShift"]["endDateTime"]) > start
+                             or (end_operator == "ge"
+                                 and datetime.fromisoformat(row["sharedShift"]["endDateTime"]) == start))
                     ]
                 if target.path.endswith(("/shifts", "/timeCards")) and len(rows) > 1:
                     if "$skiptoken" not in query:
@@ -364,6 +366,31 @@ class TeamsShiftsConformanceTest(TestCase):
         del self.fixture.shifts["second-site"]
         self.assertEqual(attendance(self.make_adapter(), self.roster.series),
                          ([("Denver", TimeWindow(at(9, 10), at(9, 14)))], ("timeCard/traveling",)))
+
+    def test_raw_punches_are_reported_only_at_the_attributed_site(self):
+        other_group = "TAG-other-site"
+        other_roster = replace(self.roster, series="other", location="Other", scheduling_group_id=other_group)
+        other = self.make_adapter(roster=other_roster, history="other.sqlite3")
+        self.fixture.shifts["first"]["sharedShift"].update(
+            startDateTime=at(9, 0).isoformat(), endDateTime=at(9, 10).isoformat(),
+        )
+        remote_shift = shift("other", ORIGINAL)
+        remote_shift["schedulingGroupId"] = other_group
+        self.fixture.shifts["other"] = remote_shift
+        self.fixture.cards["visit-other"] = card("visit-other", ORIGINAL, at(9, 10))
+
+        def references(adapter, window=PERIOD):
+            message = adapter.get_clock_events(window)
+            validate_provider_message(self.checks.validator, message)
+            return [entry["reference"] for entry in message["data"]["records"]]
+
+        self.assertEqual(references(self.adapter), [])
+        self.assertEqual(references(other), ["timeCard/visit-other/in", "timeCard/visit-other/out"])
+        self.assertEqual(references(other, TimeWindow(at(9, 20), at(9, 30))), ["timeCard/visit-other/out"])
+
+        self.fixture.shifts["first"]["sharedShift"]["endDateTime"] = at(9, 11).isoformat()
+        self.assertEqual(references(self.adapter), [])
+        self.assertEqual(references(other), ["timeCard/visit-other/out"])
 
     def test_slow_provider_page_does_not_hold_the_writer_or_commit_a_stale_roster(self):
         self.read()

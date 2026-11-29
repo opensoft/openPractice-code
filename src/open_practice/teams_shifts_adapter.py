@@ -89,6 +89,20 @@ def _shift_signature(user_id, assignment):
     return [user_id, assignment.window.starts_at.isoformat(), assignment.window.ends_at.isoformat()]
 
 
+def _scheduled_windows(snapshots):
+    assigned = {}
+    for snapshot in snapshots:
+        for assignment in snapshot.assignments:
+            assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+    return assigned
+
+
+def _contains_punch(windows, instant, direction):
+    if direction == "out":
+        return any(window.starts_at < instant <= window.ends_at for window in windows)
+    return any(window.starts_at <= instant < window.ends_at for window in windows)
+
+
 class TeamsShiftsAdapter:
     """Read one scheduling group and its mapped workers in a finite roster window."""
 
@@ -141,13 +155,14 @@ class TeamsShiftsAdapter:
     def _assignment(self, worker, window):
         return StaffingAssignment(worker.staff_id, self._roster.location, worker.role, worker.qualification, window)
 
-    def _published_schedule(self):
+    def _published_schedule(self, *, scope=None, include_ending=False):
         assignments = {}
         competing = set()
-        scope = self._roster.window
+        scope = scope or self._roster.window
         starts = scope.starts_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         ends = scope.ends_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        overlap = f"sharedShift/startDateTime lt {ends} and sharedShift/endDateTime gt {starts}"
+        end_operator = "ge" if include_ending else "gt"
+        overlap = f"sharedShift/startDateTime lt {ends} and sharedShift/endDateTime {end_operator} {starts}"
         for shift_id, row in self._client.rows("shifts", filter_query=overlap).items():
             shared = row.get("sharedShift")
             # A copied or incomplete shift may lack an assignee. Count only mapped Graph users.
@@ -156,7 +171,7 @@ class TeamsShiftsAdapter:
             if shared is None or worker is None:
                 continue
             window = _shift_window(shared)
-            if not window.overlaps(scope):
+            if not (window.overlaps(scope) or (include_ending and window.ends_at == scope.starts_at)):
                 continue
             if row.get("schedulingGroupId") == self._roster.scheduling_group_id:
                 assignments[shift_id] = (user_id, self._assignment(worker, window))
@@ -164,16 +179,17 @@ class TeamsShiftsAdapter:
                 competing.add((worker.staff_id, window.starts_at.isoformat(), window.ends_at.isoformat()))
         return assignments, competing
 
-    def _snapshots(self, db, assignments):
+    def _snapshots(self, db, assignments=None):
         history = db.execute("SELECT * FROM observation ORDER BY sequence").fetchall()
-        serialized = json.dumps([assignment_fields(item) for item in assignments])
-        if not history or history[-1][2] != serialized:
-            instant = datetime.now(timezone.utc)
-            if history:
-                instant = max(instant, _timestamp(history[-1][1]))
-            row = (len(history) + 1, instant.isoformat(), serialized)
-            db.execute("INSERT INTO observation VALUES (?, ?, ?)", row)
-            history.append(row)
+        if assignments is not None:
+            serialized = json.dumps([assignment_fields(item) for item in assignments])
+            if not history or history[-1][2] != serialized:
+                instant = datetime.now(timezone.utc)
+                if history:
+                    instant = max(instant, _timestamp(history[-1][1]))
+                row = (len(history) + 1, instant.isoformat(), serialized)
+                db.execute("INSERT INTO observation VALUES (?, ?, ?)", row)
+                history.append(row)
         return tuple(
             RosterSnapshot(
                 f"teams-shifts/{self._roster.series}/{sequence}", _timestamp(instant), "microsoft-graph",
@@ -214,10 +230,7 @@ class TeamsShiftsAdapter:
 
     def _attendance(self, snapshots, shifts, timecards, competing):
         roster = self._roster.window
-        assigned = {}
-        for snapshot in snapshots:
-            for assignment in snapshot.assignments:
-                assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+        assigned = _scheduled_windows(snapshots)
         worked = []
         unresolved = set()
         punches_by_staff = {}
@@ -297,22 +310,38 @@ class TeamsShiftsAdapter:
             snapshots = self._snapshots(db, assignments)
             links = self._coverage_links(requests, shifts, claims) if len(snapshots) > 1 else ()
             db.executemany("INSERT OR IGNORE INTO competing_assignment VALUES (?, ?, ?)", sorted(elsewhere))
-            competing = {}
-            for staff_id, starts, ends in db.execute("SELECT * FROM competing_assignment"):
-                competing.setdefault(staff_id, []).append(TimeWindow(_timestamp(starts), _timestamp(ends)))
+            competing = self._competing_windows(db)
             attendance = self._attendance(snapshots, shifts, timecards, competing)
             return StaffScheduleEvidence(snapshots[0], snapshots[1:], attendance, links)
+
+    @staticmethod
+    def _competing_windows(db, current=()):
+        competing = {}
+        for staff_id, starts, ends in set(db.execute("SELECT * FROM competing_assignment")).union(current):
+            competing.setdefault(staff_id, []).append(TimeWindow(_timestamp(starts), _timestamp(ends)))
+        return competing
 
     def get_clock_events(self, window):
         events = []
         try:
-            for ref, row in self._client.rows("timeCards").items():
+            shifts, elsewhere = self._published_schedule(scope=window, include_ending=True)
+            timecards = self._client.rows("timeCards")
+            with self._transaction() as db:
+                assigned = _scheduled_windows(self._snapshots(db))
+                competing = self._competing_windows(db, elsewhere)
+            for _, assignment in shifts.values():
+                assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+            for ref, row in timecards.items():
                 worker = self._workers.get(row.get("userId"))
                 if not worker:
                     continue
+                scheduled = assigned.get(worker.staff_id, ())
+                elsewhere = competing.get(worker.staff_id, ())
                 for direction, field in (("in", "clockInEvent"), ("out", "clockOutEvent")):
                     instant = _punch(row, field)
-                    if instant is not None and window.starts_at <= instant < window.ends_at:
+                    if (instant is not None and window.starts_at <= instant < window.ends_at
+                            and _contains_punch(scheduled, instant, direction)
+                            and not _contains_punch(elsewhere, instant, direction)):
                         events.append({
                             "reference": f"timeCard/{ref}/{direction}", "staff_id": worker.staff_id,
                             "at": instant.isoformat(), "direction": direction,

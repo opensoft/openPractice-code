@@ -1,4 +1,4 @@
-"""Synthetic QA signup using Frappe's existing User invitation."""
+"""Synthetic QA signup and operator approval."""
 
 from datetime import timedelta
 from hashlib import sha256
@@ -66,15 +66,21 @@ def _locked_request(request_id):
     return frappe.get_doc(DOCTYPE, request_id, for_update=True)
 
 
+def normalize_email(email):
+    email = email.strip().lower() if isinstance(email, str) else ""
+    if not email or len(email) > 140 or validate_email_address(email) != email:
+        raise ValueError("Enter a valid work email.")
+    return email
+
+
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=10, seconds=600)
 def request_signup(email):
     origin = _require_guest()
-    if not isinstance(email, str):
-        frappe.throw("Enter a valid work email.")
-    email = email.strip().lower()
-    if not email or len(email) > 140 or validate_email_address(email) != email:
-        frappe.throw("Enter a valid work email.")
+    try:
+        email = normalize_email(email)
+    except ValueError as error:
+        frappe.throw(str(error))
 
     accepted = {"accepted": True}
     if frappe.db.exists("User", {"email": email}):
@@ -147,20 +153,51 @@ def verify_signup(request_id, token):
 
 @frappe.whitelist(methods=["POST"])
 def issue_invite(request_id):
+    from open_practice.frappe_keycloak import INVITE_LIFETIME, configuration
+
     require_operator()
     if not _valid_key(request_id):
         frappe.throw("Choose a verified signup request.")
     request = _locked_request(request_id)
     if not request.verified_at:
         frappe.throw("The work email must be verified before sending an invitation.")
-    if request.invited_at:
+    keycloak = configuration()
+    now = now_datetime()
+    if request.invited_at and not (
+        keycloak and request.keycloak_invite_digest
+        and now >= get_datetime(request.invited_at) + INVITE_LIFETIME
+    ):
         return {"issued": True}
     if frappe.db.exists("User", {"email": request.email}):
         return {"issued": False}
+    if keycloak:
+        token = token_hex(32)
+        link = f"{keycloak[0]}/start#invite={request_id}.{token}"
+        frappe.sendmail(
+            recipients=[request.email],
+            subject="Your openPractice QA invitation",
+            message=(
+                '<p>Accept your invitation to set up a practice in openPractice QA.</p>'
+                f'<p><a href="{link}">Accept invitation</a></p>'
+                '<p>This link expires after 24 hours.</p>'
+            ),
+            delayed=True,
+            add_unsubscribe_link=0,
+        )
+        request.keycloak_invite_digest = _digest(token)
+    else:
+        _invite_native_user(request.email)
 
+    request.invited_at = now
+    request.invited_by = frappe.session.user
+    request.save(ignore_permissions=True)
+    return {"issued": True}
+
+
+def _invite_native_user(email):
     user = frappe.get_doc({
         "doctype": "User",
-        "email": request.email,
+        "email": email,
         "first_name": "Practice administrator",
         "enabled": 1,
         "user_type": "Website User",
@@ -171,18 +208,29 @@ def issue_invite(request_id):
     user.flags.delay_emails = True
     user.send_welcome_mail_to_user()
 
-    request.invited_at = now_datetime()
-    request.invited_by = frappe.session.user
-    request.save(ignore_permissions=True)
-    return {"issued": True}
-
 
 def pending_invites():
+    from open_practice.frappe_keycloak import INVITE_LIFETIME, configuration
+
     require_operator()
-    return frappe.get_all(
+    fields = ["name", "email", "verified_at"]
+    requests = frappe.get_all(
         DOCTYPE,
         filters={"verified_at": ["is", "set"], "invited_at": ["is", "not set"]},
-        fields=["name", "email", "verified_at"],
+        fields=fields,
         order_by="verified_at asc",
         limit=50,
     )
+    if len(requests) < 50 and configuration():
+        requests.extend(frappe.get_all(
+            DOCTYPE,
+            filters={
+                "verified_at": ["is", "set"],
+                "keycloak_invite_digest": ["is", "set"],
+                "invited_at": ["<=", now_datetime() - INVITE_LIFETIME],
+            },
+            fields=fields,
+            order_by="invited_at asc",
+            limit=50 - len(requests),
+        ))
+    return requests

@@ -12,7 +12,8 @@
     "sent_count",
     "verified_at",
     "invited_at",
-    "invited_by"
+    "invited_by",
+    "keycloak_invite_digest"
   ],
   "fields": [
     {
@@ -59,6 +60,12 @@
       "label": "Invite issued by",
       "fieldtype": "Link",
       "options": "User"
+    },
+    {
+      "fieldname": "keycloak_invite_digest",
+      "label": "Invitation digest",
+      "fieldtype": "Data",
+      "hidden": 1
     }
   ],
   "permissions": []

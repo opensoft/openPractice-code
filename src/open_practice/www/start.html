@@ -18,8 +18,15 @@
     {% if signed_in %}
     <a href="/new-practice">Open New Practice</a>
     {% else %}
-    <form id="request-signup" method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
+    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
       <p>Enter your work email to get started.</p>
+      {% if access_status == "retry" %}
+      <p role="alert">Sign-in could not be completed. Select Next to try again.</p>
+      {% elif access_status == "invalid-invite" %}
+      <p role="alert">This invitation is unavailable for this account. Check which email you used or contact your QA operator.</p>
+      {% elif access_status == "unavailable" %}
+      <p role="alert">Use a verified work email to request access.</p>
+      {% endif %}
       <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
       <button type="submit" disabled>Next</button>
     </form>
@@ -29,6 +36,18 @@
       <p>New to openPractice? If your request is eligible, check your inbox for a verification link.</p>
       <button id="change-email" type="button">Change email or try again</button>
     </section>
+    {% if keycloak %}
+    <form id="accept-invite" hidden>
+      <p>Sign in with the work email that received this invitation.</p>
+      <button type="submit">Accept invitation</button>
+    </form>
+    {% if request_only %}
+    <form id="request-access">
+      <p>Your work email is verified. Request approval to set up a practice.</p>
+      <button type="submit">Request access</button>
+    </form>
+    {% endif %}
+    {% endif %}
     <form id="confirm-signup" hidden>
       <p>Confirm that you requested access with this work email.</p>
       <button type="submit">Verify work email</button>

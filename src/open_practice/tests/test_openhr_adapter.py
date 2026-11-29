@@ -3,9 +3,11 @@
 import json
 import os
 from dataclasses import dataclass, replace
+from http.client import IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from unittest import TestCase, skipUnless
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -197,6 +199,18 @@ class TestResources:
 
 
 class OpenHRAdapterTest(TestCase):
+    def test_interrupted_responses_raise_the_provider_unavailable_error(self):
+        client = FrappeClient("http://127.0.0.1", "synthetic-key", "synthetic-secret")
+        for problem in (RemoteDisconnected(), IncompleteRead(b"{}", 20)):
+            with self.subTest(error=type(problem).__name__):
+                client._opener = MagicMock()
+                if isinstance(problem, RemoteDisconnected):
+                    client._opener.open.side_effect = problem
+                else:
+                    client._opener.open.return_value.__enter__.return_value.read.side_effect = problem
+                with self.assertRaisesRegex(OpenHRError, "Could not reach openHR"):
+                    client.get(ROSTER, "synthetic-revision")
+
     def test_t26_workflow_over_loopback_frappe_rest(self):
         resources = TestResources({doctype: {} for doctype in (ROSTER, ATTENDANCE, REQUEST)}, [])
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), resources.make_handler()))

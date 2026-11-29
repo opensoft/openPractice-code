@@ -14,6 +14,7 @@ doc_events = {
         "validate": _projection + "validate_scope",
         "on_submit": _projection + "publish_roster",
     },
+    "Shift Type": {"validate": _projection + "protect_shift_type_hours"},
     "Shift Assignment": {
         "before_submit": _projection + "lock_shift",
         "before_cancel": _projection + "lock_shift",

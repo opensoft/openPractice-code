@@ -65,6 +65,19 @@ def _covers_date(shift, work_date):
     return getdate(shift.start_date) <= work_date and (not shift.end_date or getdate(shift.end_date) >= work_date)
 
 
+def protect_shift_type_hours(doc, method=None):
+    previous = doc.get_doc_before_save()
+    if previous is None or all(
+        get_time(doc.get(field)) == get_time(previous.get(field))
+        for field in ("start_time", "end_time")
+    ):
+        return
+    if _rows("Shift Assignment", {
+        "shift_type": doc.name, "docstatus": 1, "status": "Active", ROSTER_LINK: ["is", "set"],
+    }, ["name"], limit=1):
+        frappe.throw("Create a new Shift Type to change hours used by submitted openPractice assignments.")
+
+
 def lock_shift(doc, method=None):
     scope = _get_scope(doc.get(ROSTER_LINK))
     if scope is None or method == "before_cancel":
@@ -139,7 +152,9 @@ def _native_assignments(scope):
     for shift in shifts:
         if shift.employee not in workers or shift.shift_location != scope.shift_location or not _covers_date(shift, day):
             frappe.throw("A confirmed shift falls outside the published roster scope.")
-        start_clock, end_clock = frappe.db.get_value("Shift Type", shift.shift_type, ["start_time", "end_time"])
+        start_clock, end_clock = frappe.db.get_value(
+            "Shift Type", shift.shift_type, ["start_time", "end_time"], for_update=True,
+        )
         start = datetime.combine(day, get_time(start_clock))
         end = datetime.combine(day, get_time(end_clock))
         if end < start:
@@ -180,10 +195,12 @@ def require_native_evidence(doc, method=None):
 
 
 def _current_roster(scope):
-    return _latest(ROSTER, "roster_series", scope.roster_series, ["name", "sequence_number", "assignments_json"])
+    return _latest(ROSTER, "roster_series", scope.roster_series, [
+        "name", "sequence_number", "assignments_json", "recorded_at_iso",
+    ])
 
 
-def _worked(assignments, records, zone):
+def _worked(assignments, records, zone, scheduled):
     by_shift = defaultdict(list)
     for record in records:
         by_shift[record[ATTENDANCE_LINK]].append(record)
@@ -192,7 +209,8 @@ def _worked(assignments, records, zone):
         shift_name = assignment["source_shift_assignment"]
         matches = by_shift[shift_name]
         if len(matches) != 1:
-            unresolved.append(shift_name)
+            if matches or shift_name in scheduled:
+                unresolved.append(shift_name)
             continue
         record = matches[0]
         if record.status in ("Absent", "On Leave"):
@@ -217,19 +235,31 @@ def _worked(assignments, records, zone):
 
 
 def _sync_attendance(scope, roster):
-    assignments = json.loads(roster.assignments_json)
+    scheduled = {row["source_shift_assignment"] for row in json.loads(roster.assignments_json)}
+    # Submitted attendance belongs to its native assignment, including after plan changes.
+    history = _rows(
+        ROSTER, {"roster_series": scope.roster_series, "docstatus": 1},
+        ["assignments_json"], order_by="sequence_number asc",
+    )
+    assignments = {
+        row["source_shift_assignment"]: row
+        for revision in history
+        for row in json.loads(revision.assignments_json)
+    }
     if not assignments:
         return
     latest = _latest(ATTENDANCE, "roster_revision", roster.name, [
         "sequence_number", "worked_intervals_json", "exceptions_json",
     ])
     records = _rows("Attendance", {
-        ATTENDANCE_LINK: ["in", [row["source_shift_assignment"] for row in assignments]],
+        ATTENDANCE_LINK: ["in", list(assignments)],
         "docstatus": 1, "attendance_date": scope.work_date,
     }, ["name", ATTENDANCE_LINK, "status", "in_time", "out_time"])
     if not records and not latest:
         return
-    intervals, exceptions = _worked(assignments, records, ZoneInfo(scope.time_zone))
+    intervals, exceptions = _worked(assignments.values(), records, ZoneInfo(scope.time_zone), scheduled)
+    intervals.sort(key=lambda row: (row["staff_id"], row["starts_at"], row["source_attendance"]))
+    exceptions.sort()
     if latest and (intervals, exceptions) == (
         json.loads(latest.worked_intervals_json), json.loads(latest.exceptions_json),
     ):
@@ -247,10 +277,13 @@ def _sync_roster(scope, reason):
     assignments = _native_assignments(scope)
     if latest and assignments == json.loads(latest.assignments_json):
         return
+    observed = datetime.now(timezone.utc)
+    if latest:
+        observed = max(observed, datetime.fromisoformat(latest.recorded_at_iso))
     roster = _submit(ROSTER, {
         "roster_series": scope.roster_series,
         "sequence_number": latest.sequence_number + 1 if latest else 1,
-        "recorded_at_iso": datetime.now(timezone.utc).isoformat(),
+        "recorded_at_iso": observed.isoformat(),
         "reason": reason,
         "assignments_json": json.dumps(assignments),
     })

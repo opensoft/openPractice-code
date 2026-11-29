@@ -1,12 +1,15 @@
 """T-13 against a loopback fixture with the Microsoft Graph v1.0 wire shape."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import TestCase
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4, uuid5
 
 from open_practice.staff_schedule_provider import OpenShiftRequest
@@ -58,6 +61,7 @@ class SyntheticGraph:
         self.cards = {}
         self.posts = []
         self.queries = []
+        self.pause_timecards = None
         self.drop_create_reply = False
         self.throttle_next_create = False
         self.bearer_token = "TEST_TEAMS_SHIFTS"
@@ -91,12 +95,28 @@ class SyntheticGraph:
                     return self.reply(404, {})
                 fixture.queries.append(self.path)
                 rows = list(collections[target.path].values())
-                if target.path.endswith("/shifts") and len(rows) > 1:
-                    if not target.query:
+                query = parse_qs(target.query)
+                if target.path.endswith("/shifts") and "$filter" in query:
+                    _, _, end, _, _, _, start = query["$filter"][0].split()
+                    start, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
+                    rows = [
+                        row for row in rows if row.get("sharedShift")
+                        and datetime.fromisoformat(row["sharedShift"]["startDateTime"]) < end
+                        and datetime.fromisoformat(row["sharedShift"]["endDateTime"]) > start
+                    ]
+                if target.path.endswith(("/shifts", "/timeCards")) and len(rows) > 1:
+                    if "$skiptoken" not in query:
+                        continuation = target.query + "&" if target.query else ""
                         return self.reply(200, {
                             "value": rows[:1],
-                            "@odata.nextLink": f"http://127.0.0.1:{self.server.server_port}{target.path}?$skiptoken=next",
+                            "@odata.nextLink":
+                                f"http://127.0.0.1:{self.server.server_port}{target.path}?{continuation}$skiptoken=next",
                         })
+                    if target.path.endswith("/timeCards") and fixture.pause_timecards:
+                        entered, release = fixture.pause_timecards
+                        entered.set()
+                        if not release.wait(8):
+                            return self.reply(504, {})
                     rows = rows[1:]
                 self.reply(200, {"value": rows})
 
@@ -139,13 +159,13 @@ class TeamsShiftsConformanceTest(TestCase):
         self.checks = StaffingConformance(self, self.roster.series)
         self.demand = calculate_demand(overlapping_procedures())
 
-    def make_adapter(self, run=T13_RUN):
+    def make_adapter(self, run=T13_RUN, *, roster=None, history="roster.sqlite3"):
         workers = {
             LOOPBACK_USERS[staff_id]: TeamsShiftsWorker(staff_id, row.role, row.specialty)
             for staff_id, row in run.items()
         }
         return TeamsShiftsAdapter(
-            self.client, self.roster, workers=workers, history_path=Path(self.temp) / "roster.sqlite3",
+            self.client, roster or self.roster, workers=workers, history_path=Path(self.temp) / history,
         )
 
     def read(self):
@@ -292,6 +312,90 @@ class TeamsShiftsConformanceTest(TestCase):
         self.checks.expect_open_shift(evidence, request, "confirmed")
         self.assertEqual(result.revised_gaps, ())
         self.assertEqual(evidence.published, baseline.published)
+
+    def test_republished_float_with_the_same_shift_id_confirms_only_after_its_hours_change(self):
+        float_shift = shift("float", FLOAT)
+        float_shift["sharedShift"].update(startDateTime=at(9, 0).isoformat(), endDateTime=at(9, 5).isoformat())
+        self.fixture.shifts["float"] = float_shift
+        baseline, _ = self.read()
+        del self.fixture.shifts["callout"]
+        request = self.request()
+        self.adapter.post_open_shift(request)
+        ref, = self.fixture.open_shifts
+        self.fixture.claims["claim"] = {
+            "id": "claim", "openShiftId": ref, "senderUserId": FLOAT, "state": "approved",
+        }
+        evidence, _ = self.read()
+        self.checks.expect_open_shift(evidence, request, "pending")
+
+        float_shift["sharedShift"].update(startDateTime=at(9, 10).isoformat(), endDateTime=at(9, 20).isoformat())
+        evidence, result = self.read()
+        self.checks.expect_open_shift(evidence, request, "confirmed")
+        self.assertEqual(result.revised_gaps, ())
+        self.assertEqual(evidence.published, baseline.published)
+
+    def test_team_timecard_is_credited_once_across_sites(self):
+        second_group = "TAG-other-site"
+        second_roster = replace(self.roster, series="other", location="Other", scheduling_group_id=second_group)
+        second_adapter = self.make_adapter(roster=second_roster, history="other.sqlite3")
+        self.fixture.shifts["first"]["sharedShift"]["endDateTime"] = at(9, 15).isoformat()
+        second = shift("second-site", ORIGINAL)
+        second["schedulingGroupId"] = second_group
+        second["sharedShift"]["startDateTime"] = at(9, 15).isoformat()
+        self.fixture.shifts["second-site"] = second
+        self.fixture.cards["traveling"] = card("traveling", ORIGINAL, at(9, 10), confirmed="manager")
+
+        def attendance(adapter, series):
+            result = adapter.get_staffing(series).attendance
+            return [(row.location, row.window) for row in result.worked_intervals], result.unresolved_exceptions
+
+        self.assertEqual(attendance(self.adapter, self.roster.series),
+                         ([("Denver", TimeWindow(at(9, 10), at(9, 15)))], ()))
+        self.assertEqual(attendance(second_adapter, second_roster.series),
+                         ([("Other", TimeWindow(at(9, 15), at(9, 20)))], ()))
+
+        # A competing published assignment must not be double-counted, even after roster removal.
+        second["sharedShift"]["startDateTime"] = at(9, 14).isoformat()
+        self.assertEqual(attendance(self.adapter, self.roster.series),
+                         ([("Denver", TimeWindow(at(9, 10), at(9, 14)))], ("timeCard/traveling",)))
+        self.assertEqual(attendance(second_adapter, second_roster.series),
+                         ([("Other", TimeWindow(at(9, 15), at(9, 20)))], ("timeCard/traveling",)))
+        del self.fixture.shifts["second-site"]
+        self.assertEqual(attendance(self.make_adapter(), self.roster.series),
+                         ([("Denver", TimeWindow(at(9, 10), at(9, 14)))], ("timeCard/traveling",)))
+
+    def test_slow_provider_page_does_not_hold_the_writer_or_commit_a_stale_roster(self):
+        self.read()
+        entered, release = Event(), Event()
+        self.fixture.pause_timecards = (entered, release)
+        self.fixture.cards = {
+            "first-card": card("first-card", ORIGINAL, at(9, 10), confirmed="manager"),
+            "callout-card": card("callout-card", CALLOUT, at(9, 10), confirmed="manager"),
+        }
+        self.fixture.shifts["outside"] = shift("outside", FLOAT)
+        self.fixture.shifts["outside"]["sharedShift"].update(
+            startDateTime=at(8, 0).isoformat(), endDateTime=at(8, 30).isoformat(),
+        )
+        writer = self.make_adapter()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            old = pool.submit(self.adapter.get_staffing, self.roster.series)
+            try:
+                self.assertTrue(entered.wait(3), "poll did not reach the second timecard page")
+                request = self.request()
+                pool.submit(writer.post_open_shift, request).result(timeout=3)
+                self.assertEqual(len(self.fixture.posts), 1)
+                self.fixture.pause_timecards = None
+                del self.fixture.shifts["callout"]
+                newer = pool.submit(writer.get_staffing, self.roster.series).result(timeout=3)
+                self.assertEqual(len(newer.current.assignments), 1)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(TeamsShiftsError, "more recent"):
+                old.result(timeout=3)
+
+        evidence, _ = self.read()
+        self.assertEqual(evidence.current, newer.current)
+        self.assertTrue(any("$filter" in parse_qs(urlsplit(query).query) for query in self.fixture.queries))
 
     def test_manager_confirmed_attendance_survives_removal_from_roster(self):
         baseline, _ = self.read()

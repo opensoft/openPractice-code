@@ -1,0 +1,14 @@
+{
+  "doctype": "DocType",
+  "name": "OpenPractice Identity",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "field_order": ["local_user", "issuer", "subject"],
+  "fields": [
+    {"fieldname": "local_user", "label": "Local user", "fieldtype": "Link", "options": "User", "reqd": 1, "unique": 1},
+    {"fieldname": "issuer", "label": "Issuer", "fieldtype": "Data", "reqd": 1},
+    {"fieldname": "subject", "label": "Subject", "fieldtype": "Data", "reqd": 1}
+  ],
+  "permissions": []
+}

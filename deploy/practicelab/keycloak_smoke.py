@@ -106,7 +106,7 @@ def verify(playwright, origin, password):
     assert applicant.request.get(origin + "/api/method/open_practice.frappe_practice_onboarding.get_setup").status == 403
     applicant.get_by_role("button", name="Request access").click()
     expect(applicant.get_by_role("status")).to_have_text("Access requested. A QA operator will review your request.")
-    assert applicant.request.get(origin + "/signup-review").status == 403
+    assert applicant.request.get(origin + "/api/resource/OpenPractice%20Signup%20Request").status in (401, 403)
 
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok

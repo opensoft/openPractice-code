@@ -8,7 +8,9 @@ from decimal import Decimal
 from uuid import UUID
 
 from open_practice.staff_schedule_provider import StaffScheduleEvidence
-from open_practice.staffing_variance import ApprovedAttendance, StaffingAssignment, TimeWindow
+from open_practice.staffing_variance import (
+    ApprovedAttendance, StaffingAssignment, TimeWindow, overlapping_assignment_references,
+)
 
 
 _HOUR_MICROSECONDS = Decimal(3_600_000_000)
@@ -50,18 +52,6 @@ def _classified_hours(entries):
             raise ValueError("Invalid Gusto classified hours.")
         total += Decimal(hours)
     return total
-
-
-def _overlapping_references(candidates):
-    conflicts = set()
-    longest = {}
-    for ref, assignment in candidates:
-        earlier = longest.get(assignment.staff_id)
-        if earlier and earlier[1].overlaps(assignment.window):
-            conflicts.update((earlier[0], ref))
-        if earlier is None or earlier[1].ends_at < assignment.window.ends_at:
-            longest[assignment.staff_id] = ref, assignment.window
-    return conflicts
 
 
 class GustoAttendanceAdapter:
@@ -149,7 +139,7 @@ class GustoAttendanceAdapter:
             ):
                 unresolved.add(f"scheduled/{assignment.staff_id}/{assignment.window.starts_at.isoformat()}")
         candidates.sort(key=lambda row: (row[1].staff_id, row[1].window.starts_at, row[0]))
-        conflicts = _overlapping_references(candidates)
+        conflicts = overlapping_assignment_references(candidates)
         unresolved.update(conflicts)
         return ApprovedAttendance(
             current.reference,

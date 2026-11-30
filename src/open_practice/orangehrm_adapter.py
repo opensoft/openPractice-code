@@ -3,16 +3,15 @@
 import json
 import re
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.client import HTTPException
-from threading import TIMEOUT_MAX, Lock, Thread
-from time import monotonic
+from threading import TIMEOUT_MAX
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from open_practice.feed_deadline import FeedDeadline
 from open_practice.staff_schedule_provider import provider_message
 from open_practice.staffing_variance import TimeWindow
 
@@ -29,13 +28,6 @@ class OrangeHRMAttendanceError(RuntimeError):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-
-
-def _remaining(deadline: float) -> float:
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise OrangeHRMAttendanceError("OrangeHRM attendance read exceeded its deadline.")
-    return remaining
 
 
 def _punch_time(punch: dict, *, optional: bool = False) -> datetime | None:
@@ -101,12 +93,11 @@ class OrangeHRMAttendanceAdapter:
         self._location = location
         self._site_for_punch = site_for_punch
         self._history_start = punch_in_history_start
-        self._timeout = timeout
         self._opener = build_opener(_NoRedirect)
-        self._read_lock = Lock()
+        self._deadline = FeedDeadline(timeout, OrangeHRMAttendanceError, "OrangeHRM attendance")
 
     def _records(self, employee: int, last_date: date, deadline: float) -> list[dict]:
-        _remaining(deadline)
+        self._deadline.remaining(deadline)
         try:
             token = self._token_provider()
         except Exception:
@@ -121,17 +112,17 @@ class OrangeHRMAttendanceAdapter:
             "Authorization": f"Bearer {token}", "Accept": "application/json",
         })
         try:
-            with self._opener.open(request, timeout=_remaining(deadline)) as response:
+            with self._opener.open(request, timeout=self._deadline.remaining(deadline)) as response:
                 body = bytearray()
                 while len(body) <= _RESPONSE_LIMIT:
-                    _remaining(deadline)
+                    self._deadline.remaining(deadline)
                     chunk = response.read1(min(64 * 1024, _RESPONSE_LIMIT + 1 - len(body)))
                     if not chunk:
                         break
                     body.extend(chunk)
                 if len(body) > _RESPONSE_LIMIT:
                     raise OrangeHRMAttendanceError("OrangeHRM attendance response exceeded the size limit.")
-                _remaining(deadline)
+                self._deadline.remaining(deadline)
                 payload = json.loads(body, parse_float=Decimal)
             rows, total = payload["data"], payload["meta"]["total"]
         except HTTPError as error:
@@ -151,36 +142,7 @@ class OrangeHRMAttendanceAdapter:
 
     def get_clock_events(self, window: TimeWindow) -> dict:
         """Return site-confirmed punches within one bounded feed read."""
-        deadline = monotonic() + self._timeout
-        if not self._read_lock.acquire(blocking=False):
-            raise OrangeHRMAttendanceError("An OrangeHRM attendance read is already in progress.")
-        result: Future[dict] = Future()
-
-        def read():
-            try:
-                try:
-                    message = self._read_clock_events(window, deadline)
-                finally:
-                    self._read_lock.release()
-            except BaseException as error:
-                result.set_exception(error)
-            else:
-                result.set_result(message)
-
-        # The caller's deadline also applies while urllib waits for the
-        # connection and headers, whose socket timeout is per operation.
-        # Allow only one in-flight read while a timed-out worker unwinds.
-        try:
-            Thread(target=read, daemon=True).start()
-        except BaseException:
-            self._read_lock.release()
-            raise
-        try:
-            message = result.result(timeout=_remaining(deadline))
-        except TimeoutError:
-            raise OrangeHRMAttendanceError("OrangeHRM attendance read exceeded its deadline.") from None
-        _remaining(deadline)
-        return message
+        return self._deadline.run(lambda deadline: self._read_clock_events(window, deadline))
 
     def _read_clock_events(self, window: TimeWindow, deadline: float) -> dict:
         # Upstream filters on each row's local punch-in date, including when
@@ -192,7 +154,7 @@ class OrangeHRMAttendanceAdapter:
         seen = set()
         for employee, staff_id in self._workers.items():
             for row in self._records(employee, last_date, deadline):
-                _remaining(deadline)
+                self._deadline.remaining(deadline)
                 if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1:
                     raise OrangeHRMAttendanceError("OrangeHRM returned an invalid attendance record ID.")
                 record_id = row["id"]

@@ -334,3 +334,66 @@ python -m unittest -v open_practice.tests.test_orangehrm_adapter
 The three-RN test uses a loopback OrangeHRM clock feed, a synthetic
 scheduler, and separate synthetic manager approval. Live Starter
 validation is pending.
+
+## Horilla approved attendance adapter
+
+Configure `HorillaAttendanceAdapter` with the installation URL, a callable
+that returns a scoped JWT access token, the roster series and site, an
+openPractice reporting window, and Horilla employee IDs mapped to
+`HorillaWorker` records. Set `clock_zone` to the verified time zone of
+the installation's stored attendance clock fields and
+`attendance_history_start` to the earliest attendance date that could
+contribute an interval. Include at least the calendar day before the
+reporting window starts locally. Include earlier dates if older rows can
+overlap the window.
+
+Configure `approval_export_provider` to return the current JSON document
+as a dictionary from storage controlled by authorized HR approvers. For a
+read-only local mount, the callable can use
+`json.loads(approval_path.read_text(encoding="utf-8"))` on the configured
+path. The source publishes the complete active approval export and omits
+revoked approvals. The attesting approver identifies actual worked
+segments and their sites. Keep breaks outside those segments.
+
+```json
+{
+  "contract": "openpractice-horilla-approvals/1.0",
+  "installation": "https://horilla.example",
+  "approvals": [
+    {
+      "attendance_id": 2,
+      "employee_id": 103,
+      "approved_by": "manager-test",
+      "clock_in": "2026-11-26T09:12:00-07:00",
+      "clock_out": "2026-11-26T09:20:00-07:00",
+      "worked_segments": [
+        {
+          "location": "Denver",
+          "starts_at": "2026-11-26T09:12:00-07:00",
+          "ends_at": "2026-11-26T09:20:00-07:00"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Use the installation URL without a trailing slash and time-zone-aware
+timestamps. The adapter matches the installation, employee, attendance
+record, and exact closed clock span. Horilla's validation flag can be
+set automatically. Attendance totals corroborate the approved segments
+at whole-minute precision. Each segment keeps its exact timestamps and
+only segments at the requested site contribute worked time.
+
+Call `adapter.reconcile(series, scheduler_evidence)` to attach eligible
+worked intervals to the scheduler's current roster. The caller provides
+published and revised roster evidence. The `timeout` parameter bounds
+the reconciliation, including both Horilla reads and both approval export
+reads. Differences between observations make the feed unavailable.
+[Validated attendance API](https://github.com/horilla/horilla-hr/blob/2.4.0/horilla_api/api_views/attendance/views.py#L260-L324) ·
+[Clock-out validation](https://github.com/horilla/horilla-hr/blob/2.4.0/attendance/views/clock_in_out.py#L381-L393)
+
+With the shared provider conformance environment configured, run
+`python -m unittest -v open_practice.tests.test_horilla_adapter`.
+The test uses Horilla-shaped loopback responses, a synthetic scheduler,
+and synthetic evidence of approval for the same three RNs.

@@ -311,15 +311,20 @@ class HorillaConformanceTest(TestCase):
             attendance(3, 102, at(9, 10), at(9, 20)),
         ))
         self.approvals.update({
-            (101, 1, early): "Denver",
             (101, 2, later): [("Denver", TimeWindow(at(9, 14), at(9, 15))), ("Denver", retained)],
             (102, 3, PROCEDURE): "Denver",
         })
-        approved = self.read(self.baseline()).attendance
-        self.assertEqual([(item.staff_id, item.window) for item in approved.worked_intervals], [
-            (FIRST, retained), (CALLOUT, PROCEDURE),
-        ])
-        self.assertEqual(approved.unresolved_exceptions, ("horilla/attendance/1", "horilla/attendance/2"))
+        for site, exceptions in (
+            ("Denver", ("horilla/attendance/1", "horilla/attendance/2")),
+            ("Aurora", ("horilla/attendance/2",)),
+        ):
+            with self.subTest(site=site):
+                self.approvals[101, 1, early] = site
+                approved = self.read(self.baseline()).attendance
+                self.assertEqual([(item.staff_id, item.window) for item in approved.worked_intervals], [
+                    (FIRST, retained), (CALLOUT, PROCEDURE),
+                ])
+                self.assertEqual(approved.unresolved_exceptions, exceptions)
 
     def test_same_count_correction_during_read_is_detected(self):
         row = attendance(1, 101, at(9, 10), at(9, 20))

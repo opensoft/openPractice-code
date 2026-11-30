@@ -204,21 +204,26 @@ class HorillaAttendanceAdapter:
             self._deadline.remaining(deadline)
             reference = f"horilla/attendance/{ref}"
             worker = self._workers[employee]
-            intervals = self._worked_intervals(row, employee, approvals.get(ref))
-            if intervals is None:
+            segments = self._approved_segments(row, employee, approvals.get(ref))
+            if segments is None:
                 unresolved.add(reference)
                 continue
-            for index, interval in enumerate(intervals):
+            for index, segment in enumerate(segments):
+                interval = segment.window
+                if not interval.overlaps(scope):
+                    continue
+                clipped = TimeWindow(max(interval.starts_at, scope.starts_at), min(interval.ends_at, scope.ends_at))
                 candidates.append(((reference, index), StaffingAssignment(
-                    worker.staff_id, self._location, worker.role, worker.qualification, interval,
+                    worker.staff_id, segment.location, worker.role, worker.qualification, clipped,
                 )))
 
-        if not candidates and not unresolved:
-            return None
         candidates.sort(key=lambda item: (item[1].staff_id, item[1].window.starts_at, item[0]))
         conflicts = overlapping_assignment_references(candidates)
-        unresolved.update(reference for reference, _ in conflicts)
-        worked = tuple(assignment for key, assignment in candidates if key not in conflicts)
+        local = [(key, assignment) for key, assignment in candidates if assignment.location == self._location]
+        if not local and not unresolved:
+            return None
+        unresolved.update(key[0] for key, _ in local if key in conflicts)
+        worked = tuple(assignment for key, assignment in local if key not in conflicts)
         for assignment in current.assignments:
             if assignment.window.overlaps(scope) and not any(
                 interval.staff_id == assignment.staff_id and interval.window.overlaps(assignment.window)
@@ -227,7 +232,7 @@ class HorillaAttendanceAdapter:
                 unresolved.add(f"scheduled/{assignment.staff_id}/{assignment.window.starts_at.isoformat()}")
         return ApprovedAttendance(current.reference, worked, tuple(sorted(unresolved)))
 
-    def _worked_intervals(self, row, employee, approval):
+    def _approved_segments(self, row, employee, approval):
         scope = self._window
         try:
             starts = _instant(row["attendance_clock_in_date"], row["attendance_clock_in"], self._zone)
@@ -251,8 +256,4 @@ class HorillaAttendanceAdapter:
                 return None
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
-        return tuple(
-            TimeWindow(max(segment.window.starts_at, scope.starts_at), min(segment.window.ends_at, scope.ends_at))
-            for segment in approval.worked_segments
-            if segment.location == self._location and segment.window.overlaps(scope)
-        )
+        return approval.worked_segments

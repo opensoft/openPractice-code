@@ -20,6 +20,7 @@ from urllib.request import (
 SITE = "registry.localhost"
 REGISTRAR = "synthetic.registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
+OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
 SETUP_ONLY = "synthetic.setup@registry.test"
 SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
 SETUP_ROLE = "OpenPractice Practice Administrator"
@@ -30,6 +31,7 @@ OFFICE_REVOKED = "synthetic-qa-office-revoked"
 OFFICE_B = "synthetic-qa-office-b"
 BINDING_A = "synthetic-qa-binding-a"
 BINDING_B = "synthetic-qa-binding-b"
+OFFICE_BINDING = "synthetic-qa-office-binding"
 GRANT_A = "synthetic-qa-grant-a"
 GRANT_REVOKED = "synthetic-qa-grant-revoked"
 GRANT_B = "synthetic-qa-grant-b"
@@ -105,6 +107,7 @@ def seed(site, sites_path):
         insert_fixture(frappe, "Role", SETUP_ROLE, role_name=SETUP_ROLE)
         seed_user(frappe, REGISTRAR, password, api_token=True)
         seed_user(frappe, OTHER_REGISTRAR, password)
+        seed_user(frappe, OFFICE_REGISTRAR, password)
         seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
         seed_user(frappe, SYSTEM_MANAGER, password, role="System Manager")
         assert SETUP_ROLE in frappe.get_roles(SETUP_ONLY)
@@ -121,6 +124,7 @@ def seed(site, sites_path):
         for binding, user, practice, party_id in (
             (BINDING_A, REGISTRAR, PRACTICE_A, "synthetic-qa-party-a"),
             (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, "synthetic-qa-party-b"),
+            (OFFICE_BINDING, OFFICE_REGISTRAR, PRACTICE_A, "synthetic-qa-office-party"),
         ):
             insert_fixture(
                 frappe,
@@ -162,6 +166,17 @@ def seed(site, sites_path):
                     office=office if capability != "patient.search" else None,
                     active=1,
                 )
+        for capability in ("patient.search", "patient.register"):
+            insert_fixture(
+                frappe,
+                "Registry Staff Grant",
+                f"{OFFICE_BINDING}-{capability}",
+                roster_binding=OFFICE_BINDING,
+                role=ROLE,
+                capability=capability,
+                office=OFFICE_A,
+                active=1,
+            )
         frappe.db.commit()
 
         for practice in (PRACTICE_A, PRACTICE_B):
@@ -494,7 +509,9 @@ def check_http(base_url, site):
         200,
     )
     print("PASS: Real Frappe sessions, CSRF, explicit scope, API-key denial, and raw resource denial")
-    check_registry_api(registrar, other_staff, manager, setup_only, guest)
+    office_staff = HttpSession(base_url, site)
+    office_staff.login(OFFICE_REGISTRAR, password)
+    check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff)
 
 
 
@@ -527,7 +544,7 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
 
 
-def check_registry_api(registrar, other_staff, manager, setup_only, guest):
+def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):
     search = {
         "practice_id": PRACTICE_A,
         "legal_name": SYNTHETIC_NAME,
@@ -555,7 +572,9 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest):
     assert patient["administrative_sex"] == "unknown"
     assert patient["gender_identity"] != patient["pronouns"]
     replayed = api_ok(registrar, "register_patient", create, key=key)
-    assert replayed["patient_id"] == patient_id, "A command retry created a second patient."
+    assert replayed == {"patient_id": patient_id, "revision": revision}, (
+        "A registration retry exposed data beyond the opaque receipt."
+    )
     api_error(
         registrar, "register_patient", {**create, "administrative_sex": "other"},
         status=409, code="idempotency_conflict", key=key,
@@ -623,8 +642,38 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest):
         **search, "birth_date": SYNTHETIC_CORRECTED_DOB,
     })
     assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
+    check_office_registration_boundary(office_staff)
     check_audit_boundary(registrar, manager, selection, updated)
     print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
+
+
+def check_office_registration_boundary(office_staff):
+    for label, name, count in (
+        ("visible", SYNTHETIC_NAME, 1),
+        ("empty", {"single": "Synthetic Office Scope"}, 0),
+    ):
+        identity = {
+            "practice_id": PRACTICE_A,
+            "legal_name": name,
+            "birth_date": SYNTHETIC_CORRECTED_DOB,
+        }
+        search = api_ok(office_staff, "search_candidates", identity)
+        assert len(search["items"]) == count, "An office-scoped search did not return its permitted set."
+        api_error(
+            office_staff,
+            "register_patient",
+            {
+                **identity,
+                "office_id": OFFICE_A,
+                "match_check": search["match_check"],
+                "administrative_sex": "unknown",
+                "registration_mode": "new_party",
+                "distinct_reason_code": "identity_unconfirmed",
+            },
+            status=403,
+            code="permission_denied",
+            key=f"synthetic-office-registration-{label}",
+        )
 
 
 def check_audit_boundary(registrar, manager, selection, updated):

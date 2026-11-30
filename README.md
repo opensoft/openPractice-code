@@ -334,3 +334,30 @@ python -m unittest -v open_practice.tests.test_orangehrm_adapter
 The three-RN test uses a loopback OrangeHRM clock feed, a synthetic
 scheduler, and separate synthetic manager approval. Live Starter
 validation is pending.
+
+## Horilla approved attendance adapter
+
+Configure `HorillaAttendanceAdapter` with the installation URL, a callable
+that returns a scoped JWT access token, the roster series and site, an
+openPractice reporting window, and Horilla employee IDs mapped to
+`HorillaWorker` records. Set `clock_zone` to the verified time zone of
+the installation's stored attendance clock fields and
+`attendance_history_start` to the earliest attendance date that could
+contribute an interval. Earlier attendance dates can contain overnight work.
+
+Supply `site_for_approved_interval(employee_id, record_id, window)` using
+trusted approval and site evidence. It returns a site ID only when an
+authorized approver verified that exact full interval at that site, or
+`None` when the approval or site is unverified. Horilla can validate
+attendance automatically. An employee's home site, a roster assignment,
+or Horilla's validation flag alone cannot establish the approved site.
+Call `adapter.reconcile(series, scheduler_evidence)` to attach eligible
+worked intervals to the scheduler's current roster. The caller provides
+published and revised roster evidence.
+[Validated attendance API](https://github.com/horilla/horilla-hr/blob/2.4.0/horilla_api/api_views/attendance/views.py#L260-L324) ·
+[Clock-out validation](https://github.com/horilla/horilla-hr/blob/2.4.0/attendance/views/clock_in_out.py#L381-L393)
+
+With the shared provider conformance environment configured, run
+`python -m unittest -v open_practice.tests.test_horilla_adapter`.
+The test uses Horilla-shaped loopback responses, a synthetic scheduler,
+and synthetic evidence of approval for the same three RNs.

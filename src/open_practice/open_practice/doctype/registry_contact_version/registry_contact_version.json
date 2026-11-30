@@ -1,0 +1,81 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Contact Version",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "patient",
+    "fact_id",
+    "fact_kind",
+    "sequence",
+    "effective_on",
+    "effective_through",
+    "active",
+    "values_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient Role",
+      "reqd": 1,
+      "options": "Registry Patient Role",
+      "search_index": 1
+    },
+    {
+      "fieldname": "fact_id",
+      "fieldtype": "Data",
+      "label": "Contact Fact",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "fact_kind",
+      "fieldtype": "Select",
+      "label": "Contact Kind",
+      "reqd": 1,
+      "options": "phone\nemail\npostal_address"
+    },
+    {
+      "fieldname": "sequence",
+      "fieldtype": "Int",
+      "label": "Version Sequence",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Effective On",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_through",
+      "fieldtype": "Date",
+      "label": "Effective Through"
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active"
+    },
+    {
+      "fieldname": "values_json",
+      "fieldtype": "Long Text",
+      "label": "Contact Values",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

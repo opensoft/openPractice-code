@@ -1,0 +1,1 @@
+"""Registry Coverage Version DocType."""

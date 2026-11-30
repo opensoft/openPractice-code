@@ -5,8 +5,10 @@ import hmac
 from uuid import uuid4
 
 import frappe
+from frappe.utils import get_system_timezone
 
-from .. import audit, patients, receipts
+from .. import audit, contacts, coverage, patients, receipts
+from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
 from ..transport import ApiFault, closed_fields, opaque_id, request_payload
@@ -129,9 +131,20 @@ def _read(payload, practice, request_id):
     actors = _actors(practice, "patient.read")
     patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
     actor = _actor_for(actors, patient["office_id"])
-    if "as_of" in payload or payload.get("include_history"):
-        raise ApiFault(409, "action_held")
-    _record(actor, "read_patient", request_id, [patient["patient_id"]])
+    as_of = parse_read_date(payload)
+    if as_of is None:
+        zone_name = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
+        as_of = calendar_date(zone_name or get_system_timezone())
+    include_history = payload.get("include_history", False)
+    contact_view = contacts.project(patient, as_of=as_of, include_history=include_history)
+    current_coverage = coverage.project(patient, as_of=as_of)
+    patient.update(contacts=contact_view, coverages=current_coverage, facts_as_of=as_of)
+    groups = [*contact_view.values(), current_coverage]
+    if include_history:
+        patient["coverage_history"] = coverage.project(patient, as_of=as_of, include_history=True)
+        groups.append(patient["coverage_history"])
+    versions = (fact["version_id"] for group in groups for fact in group)
+    _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *versions])))
     return patient
 
 
@@ -209,14 +222,56 @@ def _update(payload, practice, request_id):
     if stored:
         return _replay(actor, practice, stored, "update_patient", request_id)
     updated = patients.update_patient(current, changes, expected_revision=revision)
+    # Demographic changes do not disclose a dated coverage projection.
+    current.pop("coverages", None)
+    updated.pop("coverages", None)
     _record(actor, "update_patient", request_id, [patient_id], before=current, after=updated, reason_code=reason)
     receipts.record(receipt, intent, patient_id)
     return updated
 
 
+def _change_fact(payload, practice, request_id):
+    command = parse_fact_command(payload)
+    patient_id = opaque_id(payload["patient_id"])
+    expected = opaque_id(payload["expected_revision"])
+    kind = command["fact_kind"]
+    actors = _actors(practice, fact_capability(payload))
+    patient = patients.get_patient(practice, patient_id)
+    actor = _actor_for(actors, patient["office_id"])
+    if kind == "coverage" and actor.party_id == patient["party_id"]:
+        raise ApiFault(409, "action_held")
+
+    saved_name, intent, stored = receipts.lookup(
+        _handle_key(), actor, "change_patient_fact", frappe.request.headers.get("Idempotency-Key"), payload
+    )
+    if stored:
+        return _replay(actor, practice, stored, "change_patient_fact", request_id)
+    if not hmac.compare_digest(expected, patient["revision"]):
+        raise ApiFault(409, "stale_revision")
+
+    if kind == "coverage":
+        command.pop("fact_kind")
+        change = coverage.change(patient, **command)
+    else:
+        change = contacts.change(patient, **command)
+    revision = uuid4().hex
+    frappe.db.set_value("Registry Patient Role", patient_id, "revision_token", revision)
+    subjects = list(dict.fromkeys([
+        patient_id, *(entry["version_id"] for entry in [*change["before"], *change["after"]])
+    ]))
+    _record(
+        actor, "change_patient_fact", request_id, subjects,
+        before={"fact_kind": kind, "facts": change["before"]},
+        after={"fact_kind": kind, "facts": change["after"]},
+    )
+    receipts.record(saved_name, intent, patient_id)
+    return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
+
+
 def _response(handler, capability, *, office_required=False):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
+    conflict_fact_id = None
     try:
         require_staff_session()
         request = frappe.request
@@ -224,6 +279,8 @@ def _response(handler, capability, *, office_required=False):
             raise ApiFault(400, "invalid_request")
         payload = request_payload(request.get_json(silent=True), request.mimetype)
         practice = opaque_id(payload.get("practice_id"))
+        if callable(capability):
+            capability = capability(payload)
         # Preflight prevents requests without a relevant grant from taking a
         # practice lock. The handler rechecks current grants under the lock.
         if office_required:
@@ -242,6 +299,8 @@ def _response(handler, capability, *, office_required=False):
         return {"status": "ok", "request_id": request_id, "result": result}
     except ApiFault as fault:
         status, code = fault.status, fault.code
+        if code == "coverage_overlap":
+            conflict_fact_id = fault.conflict_fact_id
     except frappe.PermissionError:
         status, code = 403, "permission_denied"
     except patients.PatientNotFound:
@@ -261,7 +320,10 @@ def _response(handler, capability, *, office_required=False):
         status, code = 503, "temporarily_unavailable"
     frappe.db.rollback()
     frappe.local.response["http_status_code"] = status
-    return {"status": "error", "request_id": request_id, "code": code}
+    response = {"status": "error", "request_id": request_id, "code": code}
+    if conflict_fact_id is not None:
+        response["conflict_fact_id"] = conflict_fact_id
+    return response
 
 
 @frappe.whitelist(methods=["POST"])
@@ -282,6 +344,11 @@ def read_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def update_patient(request=None):
     return _response(_update, "patient.update")
+
+
+@frappe.whitelist(methods=["POST"])
+def change_patient_fact(request=None):
+    return _response(_change_fact, fact_capability)
 
 
 def prevent_cache(request, response):

@@ -305,6 +305,86 @@ def assert_audit_evidence(frappe, audit, patient_id):
     audit.verify_practice(PRACTICE_A)
 
 
+def assert_dated_audit_evidence(frappe, audit, patient_id):
+    _, events = audit_fixture_events(frappe)
+    audit.verify_practice(PRACTICE_A)
+    selected = [
+        event for event in events
+        if patient_id in event["subjects"] and event["actor_id"] == BINDING_A
+    ]
+    changes = [event for event in selected if event["action"] == "change_patient_fact"]
+    assert len(changes) == 10, "A failed or replayed operation posted a dated fact change."
+    assert sum(event["action"] == "replay_change_patient_fact" for event in selected) == 2
+    assert all(event["role"] == ROLE and event["source"] == "staff_api" for event in changes)
+
+    entries = []
+    for event in changes:
+        facts = {
+            side: audit._decrypt_value(PRACTICE_A, reference)
+            for side, reference in event["values"].items()
+        }
+        assert facts["after"]["facts"], "Missing dated fact after-values."
+        entries.append(facts)
+    preference_change = next(
+        entry for entry in entries
+        if entry["after"]["fact_kind"] == "phone"
+        and any(fact["values"]["number"] == "+15550100002" for fact in entry["after"]["facts"])
+    )
+    assert {
+        fact["values"]["number"]: fact["values"]["preferred"]
+        for fact in preference_change["before"]["facts"]
+    } == {"+15550100001": True}
+    assert {
+        fact["values"]["number"]: fact["values"]["preferred"]
+        for fact in preference_change["after"]["facts"]
+    } == {"+15550100001": False, "+15550100002": True}
+    correction_event, correction = next(
+        (event, entry) for event, entry in zip(changes, entries)
+        if entry["after"]["fact_kind"] == "coverage"
+        and any(fact["values"]["member_id"] == "synthetic-member-v2" for fact in entry["after"]["facts"])
+    )
+    old = next(
+        fact for fact in correction["before"]["facts"]
+        if fact["values"]["member_id"] == "synthetic-member-v1"
+    )
+    new = next(
+        fact for fact in correction["after"]["facts"]
+        if fact["values"]["member_id"] == "synthetic-member-v2"
+    )
+    assert old["fact_id"] == new["fact_id"] and old["version_id"] != new["version_id"]
+    assert old["effective_through"] == "2025-06-30"
+    coverage_versions = {old["version_id"], new["version_id"]}
+    assert any(
+        event["action"] == "read_patient" and coverage_versions <= set(event["subjects"])
+        for event in selected
+    ), "The dated history read did not identify both disclosed coverage versions in audit."
+    value_id = correction_event["values"]["before"]["value_id"]
+    ciphertext = frappe.db.get_value("Registry Audit Value", value_id, "ciphertext")
+    assert ciphertext and "synthetic-member-v1" not in ciphertext
+    assert frappe.db.get_value("Registry Audit Key", value_id, "wrapped_key")
+    metadata = json.dumps(changes, ensure_ascii=False)
+    assert all(
+        value not in metadata for value in (
+            "+15550100001", "+15550100002", "1 Synthetic Old Road",
+            "synthetic-member-v1", "synthetic-member-v2",
+        )
+    ), "Dated fact plaintext appeared in signed audit metadata."
+
+    outbox = frappe.get_all(
+        "Registry Coverage Event",
+        filters={"practice": PRACTICE_A, "patient": patient_id},
+        fields=["version_id", "coverage_fact_id", "kind", "affected_from", "affected_through"],
+    )
+    assert len(outbox) == 3, "Failed or retried coverage command posted an outbox event."
+    assert {row["kind"] for row in outbox} == {"coverage_changed"}
+    by_version = {row["version_id"]: row for row in outbox}
+    assert old["version_id"] in by_version, "Correction removed the original version's event."
+    corrected_event = by_version[new["version_id"]]
+    assert corrected_event["coverage_fact_id"] == new["fact_id"]
+    assert str(corrected_event["affected_from"]) == "2025-04-01"
+    assert str(corrected_event["affected_through"]) == "2025-06-30"
+
+
 def audit_fixture_events(frappe):
     rows = frappe.get_all(
         "Registry Audit Event",
@@ -362,6 +442,9 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect":
             assert isinstance(patient_id, str) and patient_id
             assert_audit_evidence(frappe, audit, patient_id)
+        elif action == "inspect-dated":
+            assert isinstance(patient_id, str) and patient_id
+            assert_dated_audit_evidence(frappe, audit, patient_id)
         else:
             raise frappe.PermissionError("Unknown audit fixture check.")
         return {"passed": True}
@@ -563,6 +646,7 @@ def api_error(session, operation, request, *, status, code, key=None):
     rendered = json.dumps(response, ensure_ascii=False)
     assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
+    return message
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):
@@ -679,20 +763,220 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
 
 
 def check_dated_facts(registrar, other_staff, manager, setup_only, selection, revision):
-    first_phone = {
+    revision = check_contact_history(registrar, other_staff, setup_only, selection, revision)
+    check_coverage_history(registrar, manager, selection, revision)
+    run_audit_fixture(manager, "inspect-dated", patient_id=selection["patient_id"])
+    print("PASS: Dated contact and coverage API, scoped reads, version history, and anchored audit")
+
+
+def fact_request(selection, revision, kind, effective_on, *, action="create", **details):
+    return {
         **selection,
         "expected_revision": revision,
-        "fact_kind": "phone",
-        "action": "create",
-        "effective_on": "2025-01-01",
-        "values": {"use": "mobile", "number": "+15550100001", "preferred": True},
+        "fact_kind": kind,
+        "action": action,
+        "effective_on": effective_on,
+        **details,
     }
-    result = api_ok(
+
+
+def check_contact_history(registrar, other_staff, setup_only, selection, revision):
+    first_phone = fact_request(
+        selection, revision, "phone", "2025-01-01",
+        values={"use": "mobile", "number": "+15550100001", "preferred": True},
+    )
+    for session, foreign_selection, status, code in (
+        (setup_only, selection, 403, "permission_denied"),
+        (other_staff, {**selection, "practice_id": PRACTICE_B}, 404, "not_found"),
+    ):
+        api_error(
+            session, "change_patient_fact", {**first_phone, **foreign_selection},
+            status=status, code=code, key="synthetic-dated-unauthorized",
+        )
+    api_error(
+        registrar, "change_patient_fact",
+        {**first_phone, "values": {**first_phone["values"], "diagnosis": "synthetic-refused"}},
+        status=400, code="invalid_request", key="synthetic-dated-invalid",
+    )
+    first = api_ok(
         registrar, "change_patient_fact", first_phone, key="synthetic-dated-phone-001"
     )
-    assert result["revision"] != revision
-    assert result["fact"]["values"] == first_phone["values"]
+    assert first["revision"] != revision
+    assert first["fact"]["values"] == first_phone["values"]
+    api_error(
+        registrar, "change_patient_fact", first_phone,
+        status=409, code="stale_revision", key="synthetic-dated-stale",
+    )
+    second_phone = fact_request(
+        selection, first["revision"], "phone", "2025-01-10",
+        values={"use": "mobile", "number": "+15550100002", "preferred": True},
+    )
+    second = api_ok(
+        registrar, "change_patient_fact", second_phone, key="synthetic-dated-phone-002"
+    )
+    replay = api_ok(
+        registrar, "change_patient_fact", second_phone, key="synthetic-dated-phone-002"
+    )
+    assert replay == {"patient_id": selection["patient_id"], "revision": second["revision"]}
+    api_error(
+        registrar, "change_patient_fact",
+        {**second_phone, "values": {**second_phone["values"], "number": "+15550100003"}},
+        status=409, code="idempotency_conflict", key="synthetic-dated-phone-002",
+    )
 
+    home = {
+        "use": "home", "lines": ["1 Synthetic Old Road"], "city": "Synthetic",
+        "region": "PR", "postal_code": "00000", "country": "US", "preferred": True,
+    }
+    old = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(selection, second["revision"], "postal_address", "2025-02-01", values=home),
+        key="synthetic-dated-address-001",
+    )
+    moved = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, old["revision"], "postal_address", "2025-03-01",
+            action="revise", fact_id=old["fact"]["fact_id"],
+            values={**home, "lines": ["2 Synthetic New Road"]},
+        ),
+        key="synthetic-dated-address-002",
+    )
+    assert moved["fact"]["fact_id"] == old["fact"]["fact_id"]
+    assert moved["fact"]["version_id"] != old["fact"]["version_id"]
+
+    email = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, moved["revision"], "email", "2025-01-01",
+            values={"address": "synthetic.dated@example.invalid"},
+        ),
+        key="synthetic-dated-email-001",
+    )
+    email_id = email["fact"]["fact_id"]
+    disabled = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, email["revision"], "email", "2025-04-01",
+            action="deactivate", fact_id=email_id,
+        ),
+        key="synthetic-dated-email-002",
+    )
+    reenabled = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, disabled["revision"], "email", "2025-05-01",
+            action="reactivate", fact_id=email_id,
+        ),
+        key="synthetic-dated-email-003",
+    )
+    assert disabled["fact"]["active"] is False and reenabled["fact"]["active"] is True
+
+    before_preference = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-01-09"})
+    prior_phones = before_preference["contacts"]["phones"]
+    assert len(prior_phones) == 1 and prior_phones[0]["values"]["preferred"] is True
+    assert prior_phones[0]["version_id"] == first["fact"]["version_id"]
+    before_move = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-02-28"})
+    assert [item["values"]["lines"] for item in before_move["contacts"]["postal_addresses"]] == [
+        ["1 Synthetic Old Road"]
+    ]
+    stopped = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-04-01"})
+    assert stopped["contacts"]["emails"] == [], "Deactivated email remained effective."
+    after = api_ok(
+        registrar, "read_patient", {**selection, "as_of": "2025-05-01", "include_history": True}
+    )
+    assert after["facts_as_of"] == "2025-05-01"
+    assert {
+        item["values"]["number"]: item["values"]["preferred"]
+        for item in after["contacts"]["phones"]
+    } == {"+15550100001": False, "+15550100002": True}
+    assert [item["values"]["lines"] for item in after["contacts"]["postal_addresses"]] == [
+        ["2 Synthetic New Road"]
+    ]
+    assert after["contacts"]["emails"][0]["values"]["address"] == "synthetic.dated@example.invalid"
+    history = {item["version_id"]: item for item in after["contacts"]["history"]}
+    assert history[first["fact"]["version_id"]]["effective_through"] == "2025-01-09"
+    assert history[old["fact"]["version_id"]]["effective_through"] == "2025-02-28"
+    return after["revision"]
+
+
+def check_coverage_history(registrar, manager, selection, revision):
+    values = {
+        "payer_party_id": SYNTHETIC_PAYER, "member_id": "synthetic-member-v1",
+        "group_number": "synthetic-group", "subscriber": "self", "relationship": "self",
+        "priority": "primary",
+    }
+    original = fact_request(
+        selection, revision, "coverage", "2025-03-01",
+        effective_through="2025-06-30", values=values,
+    )
+    run_audit_fixture(manager, "pause")
+    try:
+        api_error(
+            registrar, "change_patient_fact", original,
+            status=503, code="temporarily_unavailable", key="synthetic-coverage-outage",
+        )
+        api_error(
+            registrar, "read_patient", {**selection, "as_of": "2025-03-01", "include_history": True},
+            status=503, code="temporarily_unavailable",
+        )
+    finally:
+        run_audit_fixture(manager, "restore")
+    after_rollback = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-03-01"})
+    assert after_rollback["revision"] == revision and after_rollback["coverages"] == []
+    primary = api_ok(
+        registrar, "change_patient_fact", original, key="synthetic-coverage-primary"
+    )
+    overlap = api_error(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, primary["revision"], "coverage", "2025-06-30",
+            values={**values, "member_id": "synthetic-overlap"},
+        ),
+        status=409, code="coverage_overlap", key="synthetic-coverage-overlap",
+    )
+    assert overlap["conflict_fact_id"] == primary["fact"]["fact_id"]
+    secondary = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, primary["revision"], "coverage", "2025-03-01",
+            values={**values, "priority": "secondary", "member_id": "synthetic-secondary"},
+        ),
+        key="synthetic-coverage-secondary",
+    )
+    changed_values = {**values, "member_id": "synthetic-member-v2"}
+    correction = fact_request(
+        selection, secondary["revision"], "coverage", "2025-04-01",
+        action="revise", fact_id=primary["fact"]["fact_id"],
+        effective_through="2025-06-30", values=changed_values,
+    )
+    revised = api_ok(
+        registrar, "change_patient_fact", correction, key="synthetic-coverage-revise"
+    )
+    retry = api_ok(
+        registrar, "change_patient_fact", correction, key="synthetic-coverage-revise"
+    )
+    assert retry == {"patient_id": selection["patient_id"], "revision": revised["revision"]}
+    assert revised["fact"]["fact_id"] == primary["fact"]["fact_id"]
+    assert revised["fact"]["version_id"] != primary["fact"]["version_id"]
+
+    prior = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-03-31"})
+    assert {
+        item["values"]["priority"]: item["values"]["member_id"] for item in prior["coverages"]
+    } == {"primary": "synthetic-member-v1", "secondary": "synthetic-secondary"}
+    current = api_ok(
+        registrar, "read_patient", {**selection, "as_of": "2025-04-01", "include_history": True}
+    )
+    assert {
+        item["values"]["priority"]: item["values"]["member_id"] for item in current["coverages"]
+    } == {"primary": "synthetic-member-v2", "secondary": "synthetic-secondary"}
+    history = {item["version_id"]: item for item in current["coverage_history"]}
+    prior_version = history[primary["fact"]["version_id"]]
+    assert prior_version["values"]["member_id"] == "synthetic-member-v1"
+    assert prior_version["effective_through"] == "2025-03-31"
+    assert prior_version["recorded_effective_through"] == "2025-06-30"
+    next_day = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-07-01"})
+    assert [item["values"]["priority"] for item in next_day["coverages"]] == ["secondary"]
 
 def check_office_registration_boundary(office_staff):
     for label, name, count in (
@@ -723,24 +1007,26 @@ def check_office_registration_boundary(office_staff):
         )
 
 
+def run_audit_fixture(manager, action, *, patient_id=None):
+    fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
+    status, body = manager.request(
+        "POST", fixture_path, {"action": action, "patient_id": patient_id}, csrf=manager.csrf,
+    )
+    check_status(f"disposable audit fixture {action}", status, 200)
+    assert body.get("message", {}).get("passed") is True
+
+
 def check_audit_boundary(registrar, manager, selection, updated):
     fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
 
-    def run_fixture(action, *, patient_id=None):
-        status, body = manager.request(
-            "POST", fixture_path, {"action": action, "patient_id": patient_id}, csrf=manager.csrf,
-        )
-        check_status(f"disposable audit fixture {action}", status, 200)
-        assert body.get("message", {}).get("passed") is True
-
-    run_fixture("inspect", patient_id=selection["patient_id"])
+    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
     status, _ = registrar.request(
         "POST", fixture_path, {"action": "inspect", "patient_id": selection["patient_id"]},
         csrf=registrar.csrf,
     )
     check_status("registrar cannot invoke audit inspector", status, 403)
 
-    run_fixture("pause")
+    run_audit_fixture(manager, "pause")
     try:
         api_error(
             registrar, "read_patient", selection, status=503, code="temporarily_unavailable",
@@ -759,12 +1045,12 @@ def check_audit_boundary(registrar, manager, selection, updated):
             key="synthetic-registry-audit-outage",
         )
     finally:
-        run_fixture("restore")
+        run_audit_fixture(manager, "restore")
 
     after = api_ok(registrar, "read_patient", selection)
     assert after["revision"] == updated["revision"], "Audit outage committed a revision."
     assert after["birth_date"] == updated["birth_date"], "Audit outage committed a value."
-    run_fixture("inspect", patient_id=selection["patient_id"])
+    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
     print("PASS: Attributable encrypted audit evidence, tamper detection and fail-closed API")
 
 def main():

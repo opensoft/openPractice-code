@@ -5,7 +5,8 @@
   "autoname": "hash",
   "engine": "InnoDB",
   "field_order": [
-    "active"
+    "active",
+    "time_zone"
   ],
   "fields": [
     {
@@ -13,6 +14,11 @@
       "fieldtype": "Check",
       "label": "Active",
       "default": "1"
+    },
+    {
+      "fieldname": "time_zone",
+      "fieldtype": "Data",
+      "label": "Time Zone"
     }
   ],
   "permissions": [],

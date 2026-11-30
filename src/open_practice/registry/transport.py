@@ -4,10 +4,11 @@ import re
 
 
 class ApiFault(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, *, conflict_fact_id: str | None = None):
         super().__init__(code)
         self.status = status
         self.code = code
+        self.conflict_fact_id = conflict_fact_id
 
 
 def request_payload(body, mimetype: str) -> dict:

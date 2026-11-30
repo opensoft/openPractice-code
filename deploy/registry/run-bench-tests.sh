@@ -158,7 +158,7 @@ print("Installed apps verified on {}: {}".format(site, ", ".join(apps)))
 docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py
-docker exec "$bench" env/bin/python /tmp/registry_bench_acceptance.py seed \
+docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \
   --site "$site" --sites-path "$bench_path/sites"
 
 docker exec -d "$bench" bash -c '

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from urllib.request import Request
 from unittest import TestCase
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from open_practice.staff_schedule_provider import OpenShiftRequest
 from open_practice.staffing_demand import calculate_demand, summarize_demand
@@ -19,7 +20,7 @@ from open_practice.teams_shifts_adapter import TeamsShiftsAdapter, TeamsShiftsRo
 from open_practice.teams_shifts_client import TeamsShiftsClient
 from open_practice.tests.qa_staffing import T13_STAFFING, load_qa_run
 from open_practice.tests.staff_provider_conformance import StaffingConformance, validate_provider_message
-from open_practice.tests.test_staffing_demand import at, overlapping_procedures
+from open_practice.tests.test_staffing_demand import overlapping_procedures
 
 
 def graph_write(opener, graph_schedule, token, path, body=None):
@@ -98,10 +99,12 @@ def _run(settings, tokens, contracts_dir, history, progress):
             occupied.extend((datetime.fromisoformat(start), datetime.fromisoformat(end) if end else None)
                             for start, end in windows)
 
-    def local(hour, minute):
-        return datetime.combine(fixture_date, at(hour, minute).timetz())
+    fixture_zone = ZoneInfo("America/Denver")
 
-    today = datetime.now(at(0, 0).tzinfo).date()
+    def local(hour, minute):
+        return datetime(fixture_date.year, fixture_date.month, fixture_date.day, hour, minute, tzinfo=fixture_zone)
+
+    today = datetime.now(fixture_zone).date()
     for days_ago in range(1, 31):
         fixture_date = today - timedelta(days=days_ago)
         period = TimeWindow(local(9, 0), local(9, 30))
@@ -233,6 +236,8 @@ def _run(settings, tokens, contracts_dir, history, progress):
     test.assertEqual(approved.attendance.unresolved_exceptions, ())
     test.assertEqual(approved.published, baseline.published)
     test.assertEqual(report.revised_gaps, ())
-    return {"stage": "PASS", "fixture_date": str(fixture_date), "arrival": gap.ends_at.strftime("%H:%M"),
-            "actual_gap_start": gap.starts_at.strftime("%H:%M"), "actual_gap_end": gap.ends_at.strftime("%H:%M"),
+    actual_start = gap.starts_at.astimezone(fixture_zone).strftime("%H:%M")
+    actual_end = gap.ends_at.astimezone(fixture_zone).strftime("%H:%M")
+    return {"stage": "PASS", "fixture_date": str(fixture_date), "arrival": actual_end,
+            "actual_gap_start": actual_start, "actual_gap_end": actual_end,
             "actual_rn_minutes_short": gap.staff_minutes}

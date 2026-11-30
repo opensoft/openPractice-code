@@ -213,9 +213,12 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         self.assertEqual(corrected.approved_attendance_gaps, actual.approved_attendance_gaps)
         self.assertEqual(corrected.attendance.unresolved_exceptions, ())
         actual_gap, = corrected.approved_attendance_gaps
+        fixture_zone = at(0, 0).tzinfo
+        actual_start = actual_gap.starts_at.astimezone(fixture_zone).strftime("%H:%M")
+        actual_end = actual_gap.ends_at.astimezone(fixture_zone).strftime("%H:%M")
         return {
-            "stage": "PASS", "arrival": actual_gap.ends_at.strftime("%H:%M"),
-            "actual_gap_start": actual_gap.starts_at.strftime("%H:%M"),
-            "actual_gap_end": actual_gap.ends_at.strftime("%H:%M"),
+            "stage": "PASS", "arrival": actual_end,
+            "actual_gap_start": actual_start,
+            "actual_gap_end": actual_end,
             "actual_rn_minutes_short": actual_gap.staff_minutes,
         }

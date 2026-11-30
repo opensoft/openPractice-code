@@ -67,6 +67,11 @@ def _put(key, result, status=None, **values):
     frappe.cache.set_value(key, result, expires_in_sec=RESULT_TTL)
 
 
+def _expired(run):
+    duration = AUTH_TTL if run["status"] == "Sign in to Teams" else JOB_TIMEOUT + 30
+    return time() - run["updated"] >= duration
+
+
 def _enqueue(provider, key, result):
     _put(key, result, "Queued", authorization=None)
     try:
@@ -86,6 +91,8 @@ def overview():
         key, _ = _keys(provider)
         run = _get(key)
         if run and run["company"] == company:
+            if run["status"] in ACTIVE and _expired(run):
+                run = dict(run, status="Failed", authorization=None, detail="The QA run timed out. Start it again.")
             runs[provider] = run
     return {"company": company, "runs": runs}
 
@@ -100,7 +107,7 @@ def start(provider):
     try:
         with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
             current = _get(key)
-            if current and current["status"] in ACTIVE and time() - current["updated"] < AUTH_TTL:
+            if current and current["status"] in ACTIVE and not _expired(current):
                 return current
             result = {"id": uuid4().hex, "company": company, "events": []}
             if provider == "T-26":

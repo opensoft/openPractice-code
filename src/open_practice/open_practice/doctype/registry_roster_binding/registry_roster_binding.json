@@ -1,0 +1,53 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Roster Binding",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "user",
+    "practice",
+    "party_id",
+    "actor_kind",
+    "active"
+  ],
+  "fields": [
+    {
+      "fieldname": "user",
+      "fieldtype": "Link",
+      "label": "User",
+      "options": "User",
+      "reqd": 1
+    },
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1
+    },
+    {
+      "fieldname": "party_id",
+      "fieldtype": "Data",
+      "label": "Party ID",
+      "reqd": 1
+    },
+    {
+      "fieldname": "actor_kind",
+      "fieldtype": "Select",
+      "label": "Actor Kind",
+      "options": "human\nagent\nintegration",
+      "default": "human",
+      "reqd": 1
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

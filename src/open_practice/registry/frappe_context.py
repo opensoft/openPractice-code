@@ -1,0 +1,104 @@
+"""Resolve the registry's scoped staff grant from trusted Frappe state."""
+
+import frappe
+
+from .context import RegistryAccessDenied, RegistryActor, RegistryGrant, authorize_registry_action
+
+
+DENIED = "Registry access denied."
+
+
+def resolve_staff_actor(
+    session_user_id: str | None,
+    *,
+    practice_id: str,
+    capability: str,
+    office_id: str | None = None,
+) -> RegistryActor:
+    """Resolve current practice, office, roster and grant from the site's database.
+
+    HTTP callers use authorize_request. Internal callers must already have a
+    trusted session identity. Protected writers recheck the grant under their
+    transaction guard.
+    """
+    if (
+        not session_user_id
+        or session_user_id.casefold() in {"guest", "administrator"}
+        or not isinstance(practice_id, str)
+        or not practice_id
+        or not isinstance(capability, str)
+        or not capability
+        or (office_id is not None and (not isinstance(office_id, str) or not office_id))
+    ):
+        raise RegistryAccessDenied(DENIED)
+
+    if frappe.db.get_value("Registry Practice", practice_id, "active") != 1:
+        raise RegistryAccessDenied(DENIED)
+    if office_id is not None and not frappe.db.get_value(
+        "Registry Office", {"name": office_id, "practice": practice_id, "active": 1}, "name"
+    ):
+        raise RegistryAccessDenied(DENIED)
+
+    bindings = frappe.get_all(
+        "Registry Roster Binding",
+        filters={"user": session_user_id, "practice": practice_id, "active": 1},
+        fields=["name", "party_id", "actor_kind"],
+        limit_page_length=2,
+    )
+    if len(bindings) != 1:
+        raise RegistryAccessDenied(DENIED)
+
+    binding = bindings[0]
+    grants = frappe.get_all(
+        "Registry Staff Grant",
+        filters={"roster_binding": binding["name"], "capability": capability, "active": 1},
+        fields=["role", "office"],
+        order_by="name asc",
+    )
+    for record in grants:
+        office = record["office"]
+        grant = RegistryGrant(
+            user_id=session_user_id,
+            roster_id=binding["name"],
+            party_id=binding["party_id"],
+            practice_id=practice_id,
+            role=record["role"],
+            actor_kind=binding["actor_kind"],
+            capabilities=frozenset({capability}),
+            office_ids=frozenset({office}) if office else None,
+            active=True,
+        )
+        try:
+            return authorize_registry_action(
+                session_user_id, grant, practice_id=practice_id, capability=capability, office_id=office_id
+            )
+        except RegistryAccessDenied:
+            continue
+    raise RegistryAccessDenied(DENIED)
+
+
+def authorize_request(
+    *, practice_id: str, capability: str, office_id: str | None = None
+) -> RegistryActor:
+    """Require a live staff cookie session and CSRF header before a registry POST."""
+    request = getattr(frappe.local, "request", None)
+    session = frappe.session
+    session_id = getattr(session, "sid", None)
+    csrf_token = getattr(getattr(session, "data", None), "csrf_token", None)
+    try:
+        if (
+            request is None
+            or request.method != "POST"
+            or "Authorization" in request.headers
+            or not session_id
+            or request.cookies.get("sid") != session_id
+            or not csrf_token
+            or request.headers.get("X-Frappe-CSRF-Token") != csrf_token
+        ):
+            raise RegistryAccessDenied(DENIED)
+        return resolve_staff_actor(
+            session.user, practice_id=practice_id, capability=capability, office_id=office_id
+        )
+    except RegistryAccessDenied:
+        frappe.flags.disable_traceback = True
+        raise frappe.PermissionError(DENIED) from None

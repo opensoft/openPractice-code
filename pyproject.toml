@@ -14,4 +14,4 @@ include = ["open_practice*"]
 exclude = ["open_practice.tests*"]
 
 [tool.setuptools.package-data]
-open_practice = ["modules.txt", "patches.txt"]
+open_practice = ["modules.txt", "patches.txt", "open_practice/doctype/*/*.json"]

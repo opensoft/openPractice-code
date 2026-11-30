@@ -1,0 +1,1 @@
+"""Registry Practice DocType."""

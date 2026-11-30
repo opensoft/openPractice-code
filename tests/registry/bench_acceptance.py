@@ -1,0 +1,383 @@
+"""Synthetic install, MariaDB and HTTP acceptance on the disposable registry bench."""
+
+import argparse
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlparse
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
+
+
+SITE = "registry.localhost"
+REGISTRAR = "synthetic.registrar@registry.test"
+OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
+SETUP_ONLY = "synthetic.setup@registry.test"
+SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
+SETUP_ROLE = "OpenPractice Practice Administrator"
+PRACTICE_A = "synthetic-qa-practice-a"
+PRACTICE_B = "synthetic-qa-practice-b"
+OFFICE_A = "synthetic-qa-office-a"
+OFFICE_REVOKED = "synthetic-qa-office-revoked"
+OFFICE_B = "synthetic-qa-office-b"
+BINDING_A = "synthetic-qa-binding-a"
+BINDING_B = "synthetic-qa-binding-b"
+GRANT_A = "synthetic-qa-grant-a"
+GRANT_REVOKED = "synthetic-qa-grant-revoked"
+GRANT_B = "synthetic-qa-grant-b"
+CAPABILITY = "patient.read"
+ROLE = "registrar"
+APP_NAME = "open_practice"
+PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
+
+
+def read_password():
+    password = os.environ.get("REGISTRY_TEST_PASSWORD")
+    if not password:
+        raise RuntimeError("Disposable fixture password was not provided.")
+    return password
+
+
+def credentials(password):
+    return tuple(
+        hashlib.sha256(f"registry-fixture:{purpose}:{password}".encode()).hexdigest()[:15]
+        for purpose in ("key", "secret")
+    )
+
+
+def insert_fixture(frappe, doctype, name, **fields):
+    return frappe.get_doc({"doctype": doctype, **fields}).insert(
+        ignore_permissions=True, set_name=name
+    )
+
+
+def seed_user(frappe, email, password, *, role=None, api_token=False):
+    from frappe.utils.password import update_password
+
+    fields = {
+        "email": email,
+        "first_name": "Synthetic",
+        "last_name": "Registry",
+        "enabled": 1,
+        "send_welcome_email": 0,
+    }
+    if role:
+        fields["roles"] = [{"role": role}]
+    if api_token:
+        fields["api_key"], fields["api_secret"] = credentials(password)
+    user = frappe.get_doc({"doctype": "User", **fields}).insert(ignore_permissions=True)
+    update_password(user.name, password)
+
+
+def require_disposable_site(frappe):
+    if frappe.local.site != SITE or frappe.conf.get("registry_bench_acceptance") != 1:
+        raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
+
+
+def seed(site, sites_path):
+    """Use real Frappe document validation and the running site database."""
+    import frappe
+
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    password = read_password()
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    frappe.set_user("Administrator")
+    try:
+        require_disposable_site(frappe)
+        assert set(frappe.get_installed_apps()) == {"frappe", APP_NAME}
+        assert not frappe.conf.get("ignore_csrf")
+        insert_fixture(frappe, "Role", SETUP_ROLE, role_name=SETUP_ROLE)
+        seed_user(frappe, REGISTRAR, password, api_token=True)
+        seed_user(frappe, OTHER_REGISTRAR, password)
+        seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
+        seed_user(frappe, SYSTEM_MANAGER, password, role="System Manager")
+        assert SETUP_ROLE in frappe.get_roles(SETUP_ONLY)
+        assert "System Manager" in frappe.get_roles(SYSTEM_MANAGER)
+
+        for practice in (PRACTICE_A, PRACTICE_B):
+            insert_fixture(frappe, "Registry Practice", practice, active=1)
+        for office, practice in (
+            (OFFICE_A, PRACTICE_A),
+            (OFFICE_REVOKED, PRACTICE_A),
+            (OFFICE_B, PRACTICE_B),
+        ):
+            insert_fixture(frappe, "Registry Office", office, practice=practice, active=1)
+        for binding, user, practice, party_id in (
+            (BINDING_A, REGISTRAR, PRACTICE_A, "synthetic-qa-party-a"),
+            (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, "synthetic-qa-party-b"),
+        ):
+            insert_fixture(
+                frappe,
+                "Registry Roster Binding",
+                binding,
+                user=user,
+                practice=practice,
+                party_id=party_id,
+                actor_kind="human",
+                active=1,
+            )
+        for grant, binding, office in (
+            (GRANT_A, BINDING_A, OFFICE_A),
+            (GRANT_REVOKED, BINDING_A, OFFICE_REVOKED),
+            (GRANT_B, BINDING_B, OFFICE_B),
+        ):
+            insert_fixture(
+                frappe,
+                "Registry Staff Grant",
+                grant,
+                roster_binding=binding,
+                role=ROLE,
+                capability=CAPABILITY,
+                office=office,
+                active=1,
+            )
+        frappe.db.commit()
+
+        assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
+        assert frappe.db.get_value("Registry Roster Binding", BINDING_A, "user") == REGISTRAR
+        assert frappe.db.get_value("Registry Staff Grant", GRANT_A, "active") == 1
+
+        def resolve(user=REGISTRAR, practice=PRACTICE_A, office=OFFICE_A):
+            return resolve_staff_actor(
+                user, practice_id=practice, capability=CAPABILITY, office_id=office
+            )
+
+        def must_deny(label, **selection):
+            try:
+                resolve(**selection)
+            except RegistryAccessDenied:
+                return
+            raise AssertionError(f"Database authorization did not refuse {label}.")
+
+        assert resolve().role == ROLE
+        assert resolve(user=OTHER_REGISTRAR, practice=PRACTICE_B, office=OFFICE_B).role == ROLE
+        must_deny("a different practice", practice=PRACTICE_B, office=OFFICE_B)
+        must_deny("an office outside the selected practice", office=OFFICE_B)
+        must_deny("a practice-level request without a practice-wide grant", office=None)
+        must_deny("a setup-only role", user=SETUP_ONLY)
+        must_deny("an unscoped System Manager", user=SYSTEM_MANAGER)
+        assert resolve(office=OFFICE_REVOKED).office_id == OFFICE_REVOKED
+        frappe.db.set_value("Registry Staff Grant", GRANT_REVOKED, "active", 0)
+        frappe.db.commit()
+        assert frappe.db.get_value("Registry Staff Grant", GRANT_REVOKED, "active") == 0
+        must_deny("a grant revoked in the database", office=OFFICE_REVOKED)
+        print("PASS: Installed registry tables, persisted grants, and fail-closed database authorization")
+    finally:
+        frappe.destroy()
+
+
+# The bench copies this fixture into the installed package only on its disposable site.
+# The source is outside setuptools package discovery and has no production route.
+if __name__ == PROBE_MODULE:
+    import frappe
+
+    @frappe.whitelist(methods=["GET"])
+    def csrf_token():
+        require_disposable_site(frappe)
+        token = frappe.sessions.get_csrf_token()
+        frappe.db.commit()
+        return token
+
+    @frappe.whitelist(methods=["POST"])
+    def authorization_probe(practice_id, office_id=None):
+        from open_practice.registry.frappe_context import authorize_request
+
+        require_disposable_site(frappe)
+        actor = authorize_request(
+            practice_id=practice_id, capability=CAPABILITY, office_id=office_id
+        )
+        return {
+            "role": actor.role,
+            "practice_id": actor.practice_id,
+            "office_id": actor.office_id,
+        }
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class HttpSession:
+    """A real cookie-jar session that reports statuses without logging bodies."""
+
+    def __init__(self, base_url, site):
+        self.base_url = base_url.rstrip("/")
+        self.site = site
+        self.opener = build_opener(
+            ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        self.csrf = None
+
+    def request(self, method, path, payload=None, *, csrf=None, authorization=None):
+        headers = {
+            "Accept": "application/json",
+            "Host": self.site,
+            "X-Frappe-Site-Name": self.site,
+        }
+        if csrf is not None:
+            headers["X-Frappe-CSRF-Token"] = csrf
+        if authorization is not None:
+            headers["Authorization"] = authorization
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode()
+        request = Request(self.base_url + path, data=body, headers=headers, method=method)
+        try:
+            response = self.opener.open(request, timeout=15)
+        except HTTPError as error:
+            response = error
+        with response:
+            status = response.status
+            try:
+                response_body = json.load(response)
+            except (ValueError, UnicodeError):
+                response_body = {}
+        return status, response_body
+
+    def login(self, user, password):
+        status, _ = self.request("POST", "/api/method/login", {"usr": user, "pwd": password})
+        check_status("synthetic named login", status, 200)
+        status, response = self.request("GET", f"/api/method/{PROBE_MODULE}.csrf_token")
+        check_status("session CSRF bootstrap", status, 200)
+        self.csrf = response.get("message")
+        assert isinstance(self.csrf, str) and self.csrf, "No authenticated CSRF token returned."
+
+
+def check_status(label, status, expected):
+    allowed = (expected,) if isinstance(expected, int) else expected
+    if status not in allowed:
+        raise AssertionError(f"{label}: returned HTTP {status}, expected {allowed}.")
+
+
+def check_http(base_url, site):
+    password = read_password()
+    target = urlparse(base_url)
+    if (
+        target.scheme != "http"
+        or target.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or target.username is not None
+        or target.password is not None
+        or target.path not in {"", "/"}
+        or target.query
+        or target.fragment
+    ):
+        raise ValueError("Registry acceptance tests require an uncredentialed loopback URL.")
+
+    probe = f"/api/method/{PROBE_MODULE}.authorization_probe"
+    own = {"practice_id": PRACTICE_A, "office_id": OFFICE_A}
+    other = {"practice_id": PRACTICE_B, "office_id": OFFICE_B}
+    guest = HttpSession(base_url, site)
+    check_status("guest denied", guest.request("POST", probe, own)[0], (401, 403))
+    check_status(
+        "guest cannot bootstrap CSRF", guest.request("GET", f"/api/method/{PROBE_MODULE}.csrf_token")[0],
+        (401, 403),
+    )
+
+    registrar = HttpSession(base_url, site)
+    registrar.login(REGISTRAR, password)
+    check_status("GET probe denied", registrar.request("GET", probe)[0], (403, 405))
+    for label, csrf in (("missing CSRF", None), ("invalid CSRF", "invalid-synthetic-token")):
+        status, response = registrar.request("POST", probe, own, csrf=csrf)
+        check_status(label, status, 400)
+        assert response.get("exc_type") == "CSRFTokenError", f"{label} did not invoke Frappe CSRF check."
+
+    status, response = registrar.request("POST", probe, own, csrf=registrar.csrf)
+    check_status("active named registrar", status, 200)
+    assert response.get("message") == {"role": ROLE, **own}, "Unexpected authorized scope."
+    for label, selection in (
+        ("different practice", other),
+        ("office from another practice", {"practice_id": PRACTICE_A, "office_id": OFFICE_B}),
+        ("revoked grant", {"practice_id": PRACTICE_A, "office_id": OFFICE_REVOKED}),
+        ("practice-level use of an office grant", {"practice_id": PRACTICE_A}),
+    ):
+        check_status(label, registrar.request("POST", probe, selection, csrf=registrar.csrf)[0], 403)
+
+    other_staff = HttpSession(base_url, site)
+    other_staff.login(OTHER_REGISTRAR, password)
+    check_status(
+        "different registrar uses own practice",
+        other_staff.request("POST", probe, other, csrf=other_staff.csrf)[0],
+        200,
+    )
+    check_status(
+        "different registrar cannot use this practice",
+        other_staff.request("POST", probe, own, csrf=other_staff.csrf)[0],
+        403,
+    )
+
+    manager = None
+    for user, label in ((SETUP_ONLY, "setup role alone"), (SYSTEM_MANAGER, "System Manager alone")):
+        session = HttpSession(base_url, site)
+        session.login(user, password)
+        check_status(label, session.request("POST", probe, own, csrf=session.csrf)[0], 403)
+        if user == SYSTEM_MANAGER:
+            manager = session
+
+    api_key, api_secret = credentials(password)
+    api_token = f"token {api_key}:{api_secret}"
+    api = HttpSession(base_url, site)
+    query_session = "/api/method/frappe.auth.get_logged_user"
+    status, response = api.request("GET", query_session, authorization=api_token)
+    check_status("fixture API key works in Frappe", status, 200)
+    assert response.get("message") == REGISTRAR, "Fixture API credential did not identify its user."
+    check_status(
+        "API key cannot use the browser-session registry transport",
+        api.request("POST", probe, own, authorization=api_token)[0],
+        403,
+    )
+
+    resources = (
+        ("Registry Practice", PRACTICE_A),
+        ("Registry Office", OFFICE_A),
+        ("Registry Roster Binding", BINDING_A),
+        ("Registry Staff Grant", GRANT_A),
+    )
+    for session in (registrar, manager):
+        for doctype, name in resources:
+            path = f"/api/resource/{quote(doctype, safe='')}/{quote(name, safe='')}"
+            check_status("raw resource read", session.request("GET", path)[0], (403, 404))
+            check_status(
+                "raw resource update",
+                session.request("PUT", path, {"active": 0}, csrf=session.csrf)[0],
+                (403, 404),
+            )
+    check_status(
+        "registry grant remains active after denied raw writes",
+        registrar.request("POST", probe, own, csrf=registrar.csrf)[0],
+        200,
+    )
+    print("PASS: Real Frappe sessions, CSRF, explicit scope, API-key denial, and raw resource denial")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    seed_parser = modes.add_parser("seed")
+    seed_parser.add_argument("--sites-path", required=True)
+    http_parser = modes.add_parser("http")
+    http_parser.add_argument("--base-url", required=True)
+    for command in (seed_parser, http_parser):
+        command.add_argument("--site", choices=(SITE,), required=True)
+
+    args = parser.parse_args()
+    if args.mode == "seed":
+        seed(args.site, args.sites_path)
+    else:
+        check_http(args.base_url, args.site)
+
+
+if __name__ == "__main__":
+    main()

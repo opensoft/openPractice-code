@@ -89,27 +89,37 @@ def resolve_staff_actor(
     raise RegistryAccessDenied(DENIED)
 
 
+def require_staff_session() -> str:
+    """Check the browser transport before reading or locking tenant data."""
+    request = getattr(frappe.local, "request", None)
+    session = frappe.session
+    user = getattr(session, "user", None)
+    session_id = getattr(session, "sid", None)
+    csrf_token = getattr(getattr(session, "data", None), "csrf_token", None)
+    if (
+        not user
+        or user.casefold() in {"guest", "administrator"}
+        or request is None
+        or request.method != "POST"
+        or "Authorization" in request.headers
+        or not session_id
+        or request.cookies.get("sid") != session_id
+        or not csrf_token
+        or request.headers.get("X-Frappe-CSRF-Token") != csrf_token
+    ):
+        frappe.flags.disable_traceback = True
+        raise frappe.PermissionError(DENIED)
+    return user
+
+
 def authorize_request(
     *, practice_id: str, capability: str, office_id: str | None = None, for_update: bool = False
 ) -> RegistryActor:
-    """Require a live staff cookie session and CSRF header before a registry POST."""
-    request = getattr(frappe.local, "request", None)
-    session = frappe.session
-    session_id = getattr(session, "sid", None)
-    csrf_token = getattr(getattr(session, "data", None), "csrf_token", None)
+    """Resolve the current grant for a named staff member's browser request."""
+    user = require_staff_session()
     try:
-        if (
-            request is None
-            or request.method != "POST"
-            or "Authorization" in request.headers
-            or not session_id
-            or request.cookies.get("sid") != session_id
-            or not csrf_token
-            or request.headers.get("X-Frappe-CSRF-Token") != csrf_token
-        ):
-            raise RegistryAccessDenied(DENIED)
         return resolve_staff_actor(
-            session.user, practice_id=practice_id, capability=capability,
+            user, practice_id=practice_id, capability=capability,
             office_id=office_id, for_update=for_update,
         )
     except RegistryAccessDenied:

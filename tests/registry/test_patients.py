@@ -1,6 +1,8 @@
 """Tests for closed administrative patient inputs and exact match identity."""
 
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from open_practice.registry import patients
 
@@ -105,6 +107,36 @@ class PatientInputsTest(unittest.TestCase):
             with self.subTest(change=change):
                 with self.assertRaises(patients.PatientInputError):
                     patients.parse_changes(change)
+
+
+class PartyMatchGuardTest(unittest.TestCase):
+    def test_nonpatient_guard_queries_same_practice_and_exact_or_missing_birth_date(self):
+        identity = patients.parse_identity({"single": "Synthetic Álex"}, "1992-02-29")
+        db = Mock()
+        db.sql.return_value = [("synthetic-opaque-party",)]
+        with patch.dict("sys.modules", {"frappe": SimpleNamespace(db=db)}):
+            self.assertIs(patients.has_unreviewed_party_match("synthetic-practice", identity), True)
+        query, parameters = db.sql.call_args.args
+        self.assertEqual(parameters, ("synthetic-practice", identity["match_key"], identity["birth_date"]))
+        for fragment in (
+            "party.practice = %s",
+            "party.kind = 'person'",
+            "party.legal_name_key = %s",
+            "party.birth_date = %s OR party.birth_date IS NULL",
+            "patient.name IS NULL",
+            "FOR UPDATE",
+        ):
+            self.assertIn(fragment, query)
+        db.commit.assert_not_called()
+
+    def test_no_unreviewed_party_match_returns_only_false(self):
+        identity = patients.parse_identity({"single": "Synthetic Álex"}, "1992-02-29")
+        db = Mock()
+        db.sql.return_value = []
+        with patch.dict("sys.modules", {"frappe": SimpleNamespace(db=db)}):
+            self.assertIs(patients.has_unreviewed_party_match("synthetic-practice", identity), False)
+        db.commit.assert_not_called()
+
 
 
 if __name__ == "__main__":

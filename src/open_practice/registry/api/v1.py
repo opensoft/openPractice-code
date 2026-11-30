@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 
 from .. import audit, patients, receipts
-from ..frappe_context import authorize_request
+from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
 from ..transport import ApiFault, closed_fields, opaque_id, request_payload
 
@@ -17,9 +17,11 @@ DISTINCT_REASONS = {"verified_distinct", "identity_unconfirmed"}
 UPDATE_REASONS = {"verified_correction", "recorded_in_error", "patient_reported"}
 
 
-def _actors(practice, capability):
+def _actors(practice, capability, *, for_update=True):
     try:
-        return {None: authorize_request(practice_id=practice, capability=capability, for_update=True)}
+        return {None: authorize_request(
+            practice_id=practice, capability=capability, for_update=for_update
+        )}
     except frappe.PermissionError:
         pass
     offices = frappe.get_all(
@@ -29,7 +31,7 @@ def _actors(practice, capability):
     for office in offices:
         try:
             actors[office] = authorize_request(
-                practice_id=practice, capability=capability, office_id=office, for_update=True
+                practice_id=practice, capability=capability, office_id=office, for_update=for_update
             )
         except frappe.PermissionError:
             continue
@@ -109,19 +111,14 @@ def _search(payload, practice, request_id):
     return {"items": result, "match_check": tokens.seal("match", scope, handle)}
 
 
-def _current_match_set(practice, actors, identity):
+def _current_match_set(practice, identity):
     after, count, digest = None, 0, ""
-    hidden = False
     while True:
         page = patients.find_candidates(practice, None, identity, after=after, limit=PAGE_SIZE)
-        for row in page:
-            if None in actors or row["office_id"] in actors:
-                count += 1
-                digest = _extend_digest(digest, [row])
-            else:
-                hidden = True
+        count += len(page)
+        digest = _extend_digest(digest, page)
         if len(page) < PAGE_SIZE:
-            return digest, count, hidden
+            return digest, count
         after = page[-1]["patient_id"]
 
 
@@ -143,7 +140,7 @@ def _replay(actor, practice, stored_patient, operation, request_id):
     if actor.office_id is not None and actor.office_id != patient["office_id"]:
         raise ApiFault(404, "not_found")
     _record(actor, "replay_" + operation, request_id, [stored_patient])
-    return patient
+    return {"patient_id": stored_patient, "revision": patient["revision"]}
 
 
 def _register(payload, practice, request_id):
@@ -172,17 +169,19 @@ def _register(payload, practice, request_id):
     )
     if stored:
         return _replay(actor, practice, stored, "register_patient", request_id)
-    actors = _actors(practice, "patient.search")
-    match = tokens.open(payload["match_check"], "match", _search_scope(practice, actors))
+    # Registration must review matches across the practice. A narrower search
+    # scope cannot authorize creation or learn whether a hidden match exists.
+    reviewer = authorize_request(practice_id=practice, capability="patient.search", for_update=True)
+    match = tokens.open(payload["match_check"], "match", _search_scope(practice, {None: reviewer}))
     if any(data[field] != match["identity"][field] for field in ("match_key", "birth_date")):
         raise ApiFault(409, "refresh_search")
-    digest, count, hidden = _current_match_set(practice, actors, data)
+    digest, count = _current_match_set(practice, data)
     if not hmac.compare_digest(match["digest"], digest) or match["count"] != count:
         raise ApiFault(409, "refresh_search")
-    if hidden:
-        raise ApiFault(409, "action_held")
     if count and reason is None:
         raise ApiFault(400, "invalid_request")
+    if patients.has_unreviewed_party_match(practice, data):
+        raise ApiFault(409, "action_held")
     patient = patients.create_patient(practice, office, data)
     _record(actor, "register_patient", request_id, [patient["patient_id"]], after=patient, reason_code=reason)
     receipts.record(receipt, intent, patient["patient_id"])
@@ -215,15 +214,25 @@ def _update(payload, practice, request_id):
     return updated
 
 
-def _response(handler):
+def _response(handler, capability, *, office_required=False):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
     try:
+        require_staff_session()
         request = frappe.request
         if request.args:
             raise ApiFault(400, "invalid_request")
         payload = request_payload(request.get_json(silent=True), request.mimetype)
         practice = opaque_id(payload.get("practice_id"))
+        # Preflight prevents requests without a relevant grant from taking a
+        # practice lock. The handler rechecks current grants under the lock.
+        if office_required:
+            authorize_request(
+                practice_id=practice, capability=capability,
+                office_id=opaque_id(payload.get("office_id")),
+            )
+        else:
+            _actors(practice, capability, for_update=False)
         if frappe.db.get_value(
             "Registry Practice", {"name": practice, "active": 1}, "name", for_update=True
         ) != practice:
@@ -257,22 +266,22 @@ def _response(handler):
 
 @frappe.whitelist(methods=["POST"])
 def search_candidates(request=None):
-    return _response(_search)
+    return _response(_search, "patient.search")
 
 
 @frappe.whitelist(methods=["POST"])
 def register_patient(request=None):
-    return _response(_register)
+    return _response(_register, "patient.register", office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])
 def read_patient(request=None):
-    return _response(_read)
+    return _response(_read, "patient.read")
 
 
 @frappe.whitelist(methods=["POST"])
 def update_patient(request=None):
-    return _response(_update)
+    return _response(_update, "patient.update")
 
 
 def prevent_cache(request, response):

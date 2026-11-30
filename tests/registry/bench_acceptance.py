@@ -93,6 +93,7 @@ def seed(site, sites_path):
     import frappe
 
     from open_practice.registry.audit import initialize_practice_anchor
+    from open_practice.registry.patients import parse_identity
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
 
@@ -181,6 +182,15 @@ def seed(site, sites_path):
 
         for practice in (PRACTICE_A, PRACTICE_B):
             initialize_practice_anchor(practice)
+        frappe.db.commit()
+
+        other_role_identity = parse_identity({"single": "Synthetic Nonpatient Role"}, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", "synthetic-nonpatient-party",
+            practice=PRACTICE_A, kind="person",
+            legal_name_json=json.dumps(other_role_identity["legal_name"]),
+            legal_name_key=other_role_identity["match_key"],
+        )
         frappe.db.commit()
 
         assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
@@ -563,6 +573,15 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
         "gender_identity": "synthetic-reported-identity",
         "pronouns": "synthetic-reported-pronouns",
     }
+    nonpatient_search = {**search, "legal_name": {"single": "Synthetic Nonpatient Role"}}
+    nonpatient_result = api_ok(registrar, "search_candidates", nonpatient_search)
+    assert nonpatient_result["items"] == [], "Unreviewed party details were exposed."
+    api_error(
+        registrar, "register_patient",
+        {**create, **nonpatient_search, "match_check": nonpatient_result["match_check"]},
+        status=409, code="action_held", key="synthetic-nonpatient-hold",
+    )
+
     key = "synthetic-registry-register-001"
     patient = api_ok(registrar, "register_patient", create, key=key)
     patient_id, revision = patient.get("patient_id"), patient.get("revision")

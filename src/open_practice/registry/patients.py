@@ -193,6 +193,26 @@ def find_candidates(practice_id, office_ids, identity, *, after=None, limit=25):
     return [_identity_projection(row) for row in rows]
 
 
+def has_unreviewed_party_match(practice_id, identity):
+    """Check for exact nonpatient matches while the caller holds the practice lock."""
+    import frappe
+
+    rows = frappe.db.sql(
+        """SELECT 1
+             FROM `tabRegistry Party` AS party
+             LEFT JOIN `tabRegistry Patient Role` AS patient
+               ON patient.party = party.name AND patient.practice = party.practice
+            WHERE party.practice = %s
+              AND party.kind = 'person'
+              AND party.legal_name_key = %s
+              AND (party.birth_date = %s OR party.birth_date IS NULL)
+              AND patient.name IS NULL
+            LIMIT 1 FOR UPDATE""",
+        (practice_id, identity["match_key"], identity["birth_date"]),
+    )
+    return bool(rows)
+
+
 def get_patient(practice_id, patient_id):
     """Load and lock the current, role-scoped administrative patient projection."""
     import frappe

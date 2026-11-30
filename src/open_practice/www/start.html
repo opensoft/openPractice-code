@@ -33,6 +33,9 @@
       {% endif %}
       <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
       <button type="submit" disabled>Next</button>
+      {% if keycloak %}
+      <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>
+      {% endif %}
     </form>
     <section id="access-options" class="onboarding-panel" aria-labelledby="access-title" hidden>
       <h2 id="access-title" tabindex="-1">Continue with openPractice</h2>

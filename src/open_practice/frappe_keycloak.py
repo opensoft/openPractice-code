@@ -38,7 +38,7 @@ def configuration():
     if issuer != QA_ISSUER and not (
         origin != QA_ORIGIN
         and isinstance(issuer, str)
-        and re.fullmatch(r"http://(?:127\.0\.0\.1|[a-z0-9-]+\.test):[0-9]{1,5}/realms/[a-z0-9-]+", issuer)
+        and re.fullmatch(r"https://[a-z0-9-]+\.test:[0-9]{1,5}/realms/[a-z0-9-]+", issuer)
     ):
         raise frappe.ValidationError("The QA identity issuer is not configured.")
     client = frappe.conf.get("open_practice_keycloak_client")
@@ -227,6 +227,7 @@ def _accept_invite(invite, claims):
     }).insert(ignore_permissions=True)
     _bind(user.name, claims["iss"], claims["sub"])
     request.keycloak_invite_digest = None
+    request.self_service_creator = 1
     request.save(ignore_permissions=True)
     return user.name
 

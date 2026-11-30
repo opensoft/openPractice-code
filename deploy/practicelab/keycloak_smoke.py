@@ -1,9 +1,12 @@
 """Exercise the PracticeLab account boundary against a disposable Keycloak."""
 
+from base64 import b64encode
+from hashlib import sha256
 import json
 import os
 import re
 from secrets import token_hex
+from ssl import create_default_context
 import subprocess
 from urllib.request import urlopen
 from pathlib import Path
@@ -12,10 +15,10 @@ from time import monotonic, sleep
 
 from playwright.sync_api import expect, sync_playwright
 
-from signup_smoke import OWNER as FRESH, SITE, bench, captures, mail_link, toggle_signup
+from signup_smoke import OWNER as FRESH, PRACTICE, PROVIDER, SITE, bench, captures, mail_link, toggle_signup
 
 
-ISSUER = "http://qa-oidc.test:8080/realms/practice-test"
+ISSUER = "https://qa-oidc.test:8443/realms/practice-test"
 CLIENT = "openpractice-test"
 APPLICANT = "oidc-applicant@example.invalid"
 OUTSIDER = "oidc-outsider@example.invalid"
@@ -28,6 +31,29 @@ def config(key, value, *, parse=False):
     if parse:
         args.append("-p")
     subprocess.run([*args, key, value], check=True, stdout=subprocess.DEVNULL)
+
+
+def test_certificate(folder):
+    cert = folder / "qa-oidc.crt"
+    key = folder / "qa-oidc.key"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=qa-oidc.test", "-addext", "subjectAltName=DNS:qa-oidc.test",
+        "-keyout", str(key), "-out", str(cert),
+    ], check=True, stderr=subprocess.DEVNULL)
+    key.chmod(0o644)
+    subprocess.run([
+        "docker", "cp", str(cert), "practice:/usr/local/share/ca-certificates/qa-oidc.crt",
+    ], check=True)
+    subprocess.run(["docker", "exec", "-u", "root", "practice", "update-ca-certificates"], check=True)
+    subprocess.run([
+        "docker", "exec", "-u", "root", "practice", "sh", "-ec",
+        'ca=$(env/bin/python -m certifi); if [ "$(readlink -f "$ca")" != /etc/ssl/certs/ca-certificates.crt ]; '
+        'then cat /usr/local/share/ca-certificates/qa-oidc.crt >> "$ca"; fi',
+    ], check=True)
+    public_key = subprocess.check_output(["openssl", "x509", "-in", str(cert), "-noout", "-pubkey"])
+    der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public_key)
+    return cert, key, b64encode(sha256(der).digest()).decode("ascii")
 
 
 def start_keycloak(origin, password):
@@ -50,19 +76,25 @@ def start_keycloak(origin, password):
         "users": list(users.values()),
     }
     with TemporaryDirectory() as folder:
+        cert, key, pin = test_certificate(Path(folder))
         fixture = Path(folder, "practice-test-realm.json")
         fixture.write_text(json.dumps(realm), encoding="utf-8")
         subprocess.run([
             "docker", "run", "-d", "--name", "practicelab-keycloak", "--network", "practicelab",
-            "--network-alias", "qa-oidc.test", "-p", "127.0.0.1:8080:8080",
+            "--network-alias", "qa-oidc.test", "-p", "127.0.0.1:8443:8443",
             "-v", f"{fixture}:/opt/keycloak/data/import/practice-test-realm.json:ro",
+            "-v", f"{cert}:/opt/keycloak/conf/qa-oidc.crt:ro",
+            "-v", f"{key}:/opt/keycloak/conf/qa-oidc.key:ro",
             "quay.io/keycloak/keycloak:26.4.7", "start-dev", "--import-realm",
-            "--hostname=http://qa-oidc.test:8080",
+            "--hostname=https://qa-oidc.test:8443", "--http-enabled=false",
+            "--https-certificate-file=/opt/keycloak/conf/qa-oidc.crt",
+            "--https-certificate-key-file=/opt/keycloak/conf/qa-oidc.key",
         ], check=True, stdout=subprocess.DEVNULL)
+        context = create_default_context(cafile=str(cert))
         deadline = monotonic() + 90
         while True:
             try:
-                with urlopen(ISSUER + "/.well-known/openid-configuration", timeout=3) as response:
+                with urlopen(ISSUER + "/.well-known/openid-configuration", context=context, timeout=3) as response:
                     if json.load(response)["issuer"] != ISSUER:
                         raise RuntimeError("Disposable Keycloak returned the wrong issuer")
                     break
@@ -76,6 +108,7 @@ def start_keycloak(origin, password):
     config("open_practice_keycloak", "1", parse=True)
     toggle_signup("1")
     bench("open_practice.frappe_keycloak.link_existing_user", FRESH, users[FRESH]["id"])
+    return pin
 
 
 def authenticate(page, email, password):
@@ -92,13 +125,24 @@ def start(page, origin, email, password):
     authenticate(page, email, password)
 
 
-def verify(playwright, origin, password):
-    browser = playwright.chromium.launch()
+def verify(playwright, origin, password, pin):
+    browser = playwright.chromium.launch(args=[f"--ignore-certificate-errors-spki-list={pin}"])
     existing = browser.new_page()
     start(existing, origin, FRESH, password)
     expect(existing).to_have_url(origin + "/new-practice", timeout=20_000)
     expect(existing.get_by_label("Office name")).to_have_value("Synthetic Signup Office")
     expect(existing.get_by_label("Legal entity name")).to_have_value("Synthetic Signup LLC")
+
+    provider = browser.new_page()
+    provider.goto(origin + "/start")
+    provider.get_by_label("Work email").fill(PROVIDER)
+    provider.get_by_role("link", name="Sign in with an existing password").click()
+    expect(provider.locator("#login_email")).to_have_value(PROVIDER)
+    provider.locator("#login_password").fill(password)
+    provider.locator(".btn-login").click()
+    expect(provider).to_have_url(origin + "/my-practices", timeout=15_000)
+    expect(provider.locator("[data-practice]").filter(has_text=PRACTICE)).to_contain_text("Provider")
+    assert provider.request.get(origin + "/new-practice").status == 403
 
     applicant = browser.new_page()
     start(applicant, origin, APPLICANT, password)
@@ -144,6 +188,7 @@ def verify(playwright, origin, password):
     expect(new_admin).to_have_url(origin + "/new-practice", timeout=20_000)
     expect(new_admin.get_by_role("heading", name="New Practice")).to_be_visible()
     expect(new_admin.get_by_label("Office name")).to_have_value("")
+    expect(new_admin.get_by_role("option", name="Link existing Company")).to_have_count(0)
     assert new_admin.request.get(origin + "/signup-review").status == 403
     assert new_admin.request.get(origin + "/api/resource/OpenPractice%20Claim%20Batch").status == 403
 
@@ -168,8 +213,8 @@ def verify(playwright, origin, password):
 if __name__ == "__main__":
     url = os.environ["PRACTICELAB_URL"].rstrip("/")
     secret = os.environ["PRACTICELAB_SMOKE_PASSWORD"]
-    start_keycloak(url, secret)
+    test_pin = start_keycloak(url, secret)
     with sync_playwright() as browser_runtime:
-        verify(browser_runtime, url, secret)
+        verify(browser_runtime, url, secret, test_pin)
     config("open_practice_keycloak", "0", parse=True)
     toggle_signup("0")

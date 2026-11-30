@@ -69,13 +69,15 @@ if (signup) {
     email.focus();
   });
 
-  document.querySelector("#continue-to-login").addEventListener("click", () => {
-    try {
-      sessionStorage.setItem("openpractice-login-email", submittedEmail);
-    } catch {
-      // Native sign-in remains available when the browser blocks session storage.
-    }
-  });
+  for (const link of document.querySelectorAll("#continue-to-login, #existing-password-login")) {
+    link.addEventListener("click", () => {
+      try {
+        sessionStorage.setItem("openpractice-login-email", submittedEmail || email.value.trim().toLowerCase());
+      } catch {
+        // Sign-in remains available when the browser blocks session storage.
+      }
+    });
+  }
 
   if (acceptance) {
     handle(acceptance, async () => {

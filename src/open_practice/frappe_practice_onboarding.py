@@ -1,10 +1,12 @@
 """PracticeLab's authenticated, one-office practice setup."""
 
+import re
 from uuid import uuid4
 
 import frappe
 
 from open_practice.frappe_session_desk import enabled
+from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
 from open_practice.openhr_company import CompanyConflict, CompanyConnector, CompanyUnavailable
 
 
@@ -12,7 +14,7 @@ DOCTYPE = "OpenPractice Practice Setup"
 ROLE = "OpenPractice Practice Administrator"
 SETUP_FIELDS = {"office_name": 140, "office_address": 500, "legal_entity_name": 120}
 PUBLIC_FIELDS = (
-    *SETUP_FIELDS, "practice_type", "connection_status", "connection_mode",
+    *SETUP_FIELDS, "npi", "practice_type", "connection_status", "connection_mode",
     "requested_company", "openhr_site", "openhr_company",
 )
 
@@ -26,6 +28,23 @@ def _required(value, size):
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > size:
         frappe.throw(f"Enter a value between 1 and {size} characters.")
     return value.strip()
+
+
+def _npi(value):
+    if not isinstance(value, str) or not re.fullmatch(NPI_PATTERN, value.strip()):
+        frappe.throw("Enter a 10-digit NPI.")
+    return value.strip()
+
+
+def _practice_details(fields):
+    city_state = ", ".join(filter(None, (fields.get("city"), fields.get("region"))))
+    locality = " ".join(filter(None, (city_state, fields.get("postal_code"))))
+    address = "\n".join(filter(None, (fields.get("street_address"), fields.get("address_line_2"), locality)))
+    return {
+        "office_name": fields.get("name", ""),
+        "legal_entity_name": fields.get("legal_name", ""),
+        "office_address": address if fields.get("street_address") else "",
+    }
 
 
 def _draft(*, lock=False):
@@ -55,10 +74,51 @@ def get_setup():
 
 
 @frappe.whitelist(methods=["POST"])
-def save_setup(office_name, office_address, legal_entity_name, practice_type):
+def lookup_npi(npi):
+    require_admin()
+    try:
+        result = lookup_facility(_npi(npi))
+    except RegistryUnavailable:
+        return {"match": "unavailable"}
+    if result["match"] == "organization":
+        return {"match": "organization", "fields": _practice_details(result["fields"])}
+    return result
+
+
+@frappe.whitelist(methods=["POST"])
+def search_npis(practice_name="", city="", region="", postal_code=""):
+    require_admin()
+    criteria = {}
+    for key, value, maximum in (
+        ("name", practice_name, 140), ("city", city, 100), ("region", region, 2), ("postal_code", postal_code, 10),
+    ):
+        if not isinstance(value, str) or len(value.strip()) > maximum:
+            frappe.throw("Check the practice name and location before searching.")
+        criteria[key] = value.strip()
+    if not (criteria["name"] or criteria["city"] or criteria["postal_code"]):
+        frappe.throw("Enter a practice name, city, or ZIP code to find an NPI.")
+    try:
+        result = search_facilities({
+            **criteria, "legal_name": "", "street_address": "", "address_line_2": "", "facility_type": "",
+        })
+    except RegistryUnavailable:
+        return {"unavailable": True}
+    return {
+        "matches": [
+            {"npi": match["npi"], "fields": _practice_details(match["fields"])}
+            for match in result["matches"]
+        ],
+        "limited": result["limited"],
+    }
+
+
+@frappe.whitelist(methods=["POST"])
+def save_setup(office_name, office_address, legal_entity_name, practice_type, npi=None):
     require_admin()
     values = dict(office_name=office_name, office_address=office_address, legal_entity_name=legal_entity_name)
     values = {field: _required(values[field], maximum) for field, maximum in SETUP_FIELDS.items()}
+    if npi is not None:
+        values["npi"] = "" if isinstance(npi, str) and not npi.strip() else _npi(npi)
     if practice_type not in ("Single practitioner", "Group"):
         frappe.throw("Choose Single practitioner or Group.")
     values["practice_type"] = practice_type

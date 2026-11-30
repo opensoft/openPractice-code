@@ -15,6 +15,24 @@
       {% if staffing_qa %}<p><a href="/staffing-qa">Staffing QA</a></p>{% endif %}
       <form id="setup">
         <h2>Practice details</h2>
+        <label>Organization NPI (optional)
+          <input name="npi" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" aria-describedby="practice-npi-status">
+        </label>
+        <details id="practice-npi-search">
+          <summary>Find NPI by name and location</summary>
+          <div class="registry-fields">
+            <label>Practice name <input id="registry-name" maxlength="140"></label>
+            <div class="registry-location">
+              <label>City <input id="registry-city" maxlength="100"></label>
+              <label>State <input id="registry-region" maxlength="2"></label>
+              <label>ZIP code <input id="registry-postal" maxlength="10"></label>
+            </div>
+            <button type="button" id="find-npi">Search registry</button>
+            <ul id="practice-npi-results" hidden></ul>
+          </div>
+        </details>
+        <p id="practice-npi-status" aria-live="polite" hidden></p>
+        <button type="button" id="use-registry-details" hidden>Use registry details</button>
         <label>Office name <input name="office_name" maxlength="140" required></label>
         <label>Office address <textarea name="office_address" rows="2" maxlength="500" required></textarea></label>
         <label>Legal entity name <input name="legal_entity_name" maxlength="120" required></label>
@@ -25,7 +43,7 @@
             <option>Group</option>
           </select>
         </label>
-        <button>Save practice</button>
+        <button type="submit">Save practice</button>
       </form>
       <form id="connection" hidden>
         <h2>openHR Company</h2>

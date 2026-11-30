@@ -13,6 +13,12 @@ OPENHR = os.environ.get("PRACTICELAB_OPENHR_TEST_URL", "http://127.0.0.1:8010").
 API = "/api/method/open_practice.frappe_practice_onboarding."
 COMPANY = "/api/resource/Company"
 REQUEST_FIELD = "custom_openpractice_request_id"
+SYNTHETIC_NPI = "1234567893"
+REGISTRY_DETAILS = {
+    "office_name": "Synthetic Solo Office",
+    "legal_entity_name": "Synthetic Solo LLC",
+    "office_address": "1 Synthetic Avenue\nDenver, CO 80202",
+}
 
 
 def company_record(api, identifier):
@@ -54,6 +60,47 @@ def save_practice(page, office, company, practice_type):
     expect(page.get_by_label("Office name")).to_have_value(office)
 
 
+def verify_npi_lookup(page):
+    def lookup(route):
+        assert route.request.post_data_json == {"npi": SYNTHETIC_NPI}
+        route.fulfill(json={"message": {"match": "organization", "fields": REGISTRY_DETAILS}})
+
+    def search(route):
+        assert route.request.post_data_json == {
+            "practice_name": "Synthetic Solo", "city": "Denver", "region": "CO", "postal_code": "",
+        }
+        route.fulfill(json={"message": {"matches": [
+            {"npi": SYNTHETIC_NPI, "fields": REGISTRY_DETAILS},
+        ], "limited": False}})
+
+    page.route("**" + API + "lookup_npi", lookup)
+    page.route("**" + API + "search_npis", search)
+    npi = page.get_by_label("Organization NPI")
+    office = page.get_by_label("Office name")
+    address = page.get_by_label("Office address")
+    expect(page.locator("#setup input").first).to_have_attribute("name", "npi")
+    npi.fill(SYNTHETIC_NPI)
+    expect(office).to_have_value(REGISTRY_DETAILS["office_name"])
+    expect(address).to_have_value(REGISTRY_DETAILS["office_address"])
+
+    office.fill("Reviewed office name")
+    npi.clear()
+    expect(office).to_have_value("Reviewed office name")
+    expect(address).to_have_value("")
+
+    page.get_by_text("Find NPI by name and location", exact=True).click()
+    page.get_by_label("Practice name", exact=True).fill("Synthetic Solo")
+    page.get_by_label("City", exact=True).fill("Denver")
+    page.get_by_label("State", exact=True).fill("CO")
+    page.get_by_label("State", exact=True).press("Enter")
+    page.get_by_role("button", name=re.compile("NPI " + SYNTHETIC_NPI)).click()
+    expect(npi).to_have_value(SYNTHETIC_NPI)
+    expect(office).to_have_value("Reviewed office name")
+    page.get_by_role("button", name="Use registry details").click()
+    expect(office).to_have_value(REGISTRY_DETAILS["office_name"])
+    expect(address).to_have_value(REGISTRY_DETAILS["office_address"])
+
+
 def expect_connected(page, company):
     expect(page.get_by_role("status")).to_have_text("Company connected", timeout=20_000)
     expect(page.locator("#company")).to_contain_text(company)
@@ -73,9 +120,14 @@ def main():
         anonymous = playwright.request.new_context()
         denied = anonymous.get(PRACTICE + API + "get_setup")
         assert denied.status in (401, 403), denied.status
+        for method, values in (("lookup_npi", {"npi": SYNTHETIC_NPI}), ("search_npis", {"city": "Denver"})):
+            denied = anonymous.post(PRACTICE + API + method, data=values)
+            assert denied.status in (401, 403), denied.status
 
         solo = sign_in(browser, "solo")
+        verify_npi_lookup(solo)
         save_practice(solo, "Synthetic Solo Office", "Synthetic Solo LLC", "Single practitioner")
+        expect(solo.get_by_label("Organization NPI")).to_have_value(SYNTHETIC_NPI)
         solo.get_by_role("button", name="Connect Company").click()
         expect_connected(solo, "Synthetic Solo LLC")
         assert_one_request(native, company_record(native, "Synthetic Solo LLC"))
@@ -83,6 +135,7 @@ def main():
 
         group = sign_in(browser, "group")
         save_practice(group, "Synthetic Group Office", "Synthetic Group LLC", "Group")
+        expect(group.get_by_label("Organization NPI")).to_have_value("")
         existing = company_record(native, "Synthetic Group LLC")
         group.get_by_label("Company action").select_option("Link existing Company")
         group.get_by_label("Existing Company ID").fill(existing["name"])

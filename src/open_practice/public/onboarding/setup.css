@@ -54,3 +54,27 @@ button {
 button:disabled { opacity: .6; cursor: wait; }
 :focus-visible { outline: 3px solid #006ec7; outline-offset: 3px; }
 #notice { min-height: 1.5rem; }
+#practice-npi-search, #use-registry-details { margin-bottom: 1rem; }
+#practice-npi-search summary { cursor: pointer; color: #005c52; font-weight: 650; }
+.registry-fields {
+  padding: .85rem;
+  margin-top: .7rem;
+  background: #f3f7f5;
+  border-radius: .35rem;
+}
+.registry-location { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: .65rem; }
+#practice-npi-status { margin: 0 0 1rem; }
+#practice-npi-results { padding: 0; margin: .85rem 0 0; list-style: none; }
+#practice-npi-results li + li { margin-top: .35rem; }
+#practice-npi-results button {
+  width: 100%;
+  text-align: left;
+  background: white;
+  color: #172c2d;
+  border: 1px solid #839a91;
+}
+#practice-npi-results small { display: block; margin-top: .2rem; font-weight: 400; }
+@media (max-width: 440px) {
+  .registry-location { grid-template-columns: 1fr 1fr; }
+  .registry-location label:first-child { grid-column: 1 / -1; }
+}

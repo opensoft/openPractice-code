@@ -244,6 +244,15 @@ class HorillaConformanceTest(TestCase):
         self.assertIn("horilla/attendance/3", approved.unresolved_exceptions)
         self.assertFalse(any(assignment.staff_id == CALLOUT for assignment in approved.worked_intervals))
 
+        for total, segments in (("00:00", []), ("00:10", "Aurora")):
+            with self.subTest(verified_total=total, worked=segments):
+                self.api.rows = [attendance(1, 101, at(9, 10), at(9, 20), total=total)]
+                self.approvals = {(101, 1, PROCEDURE): segments}
+                reconciled = self.read(self.baseline())
+                self.assertEqual(reconciled.attendance.worked_intervals, ())
+                gap, = self.variance(reconciled).approved_attendance_gaps
+                self.assertEqual((gap.starts_at, gap.ends_at, gap.staff_minutes), (at(9, 10), at(9, 20), 20))
+
     def test_complete_date_ranges_are_disjoint_and_capture_overnight_work(self):
         history_start = at(9, 0).date() - timedelta(days=101)
         self.adapter = self.make_adapter(attendance_history_start=history_start)

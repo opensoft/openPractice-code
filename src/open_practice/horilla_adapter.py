@@ -200,14 +200,18 @@ class HorillaAttendanceAdapter:
         scope = self._window
         candidates = []
         unresolved = set()
+        has_approved_attendance = False
         for ref, (employee, _day, row) in rows.items():
             self._deadline.remaining(deadline)
             reference = f"horilla/attendance/{ref}"
             worker = self._workers[employee]
-            segments = self._approved_segments(row, employee, approvals.get(ref))
+            in_scope, segments = self._approved_segments(row, employee, approvals.get(ref))
+            if not in_scope:
+                continue
             if segments is None:
                 unresolved.add(reference)
                 continue
+            has_approved_attendance = True
             for index, segment in enumerate(segments):
                 interval = segment.window
                 if not interval.overlaps(scope):
@@ -220,7 +224,7 @@ class HorillaAttendanceAdapter:
         candidates.sort(key=lambda item: (item[1].staff_id, item[1].window.starts_at, item[0]))
         conflicts = overlapping_assignment_references(candidates)
         local = [(key, assignment) for key, assignment in candidates if assignment.location == self._location]
-        if not local and not unresolved:
+        if not has_approved_attendance and not unresolved:
             return None
         unresolved.update(key[0] for key, _ in local if key in conflicts)
         worked = tuple(assignment for key, assignment in local if key not in conflicts)
@@ -237,13 +241,13 @@ class HorillaAttendanceAdapter:
         try:
             starts = _instant(row["attendance_clock_in_date"], row["attendance_clock_in"], self._zone)
             if starts >= scope.ends_at:
-                return ()
+                return False, ()
             ends = _instant(row["attendance_clock_out_date"], row["attendance_clock_out"], self._zone)
             window = TimeWindow(starts, ends)
             if not window.overlaps(scope):
-                return ()
+                return False, ()
             if approval is None or approval.employee_id != employee or approval.clock_span != window:
-                return None
+                return True, None
             total = row["attendance_worked_hour"]
             if not re.fullmatch(r"[0-9]{1,7}:[0-5][0-9]", total):
                 raise ValueError
@@ -253,7 +257,7 @@ class HorillaAttendanceAdapter:
                 timedelta(),
             )
             if worked_duration // timedelta(minutes=1) != hours * 60 + minutes:
-                return None
+                return True, None
         except (KeyError, TypeError, ValueError, OverflowError):
-            return None
-        return approval.worked_segments
+            return True, None
+        return True, approval.worked_segments

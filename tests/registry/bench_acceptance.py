@@ -43,6 +43,7 @@ REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
 SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
 SYNTHETIC_DOB = "1990-01-15"
 SYNTHETIC_CORRECTED_DOB = "1990-01-16"
+SYNTHETIC_PAYER = "synthetic-qa-payer"
 
 
 def read_password():
@@ -156,7 +157,10 @@ def seed(site, sites_path):
             (GRANT_A, BINDING_A, OFFICE_A),
             (GRANT_B, BINDING_B, OFFICE_B),
         ):
-            for capability in ("patient.search", "patient.register", "patient.update"):
+            for capability in (
+                "patient.search", "patient.register", "patient.update",
+                "patient.contact.update", "patient.coverage.update",
+            ):
                 insert_fixture(
                     frappe,
                     "Registry Staff Grant",
@@ -184,6 +188,13 @@ def seed(site, sites_path):
             initialize_practice_anchor(practice)
         frappe.db.commit()
 
+        payer_identity = parse_identity({"single": "Synthetic Payer"}, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", SYNTHETIC_PAYER,
+            practice=PRACTICE_A, kind="organization",
+            legal_name_json=json.dumps(payer_identity["legal_name"]),
+            legal_name_key=payer_identity["match_key"],
+        )
         other_role_identity = parse_identity({"single": "Synthetic Nonpatient Role"}, SYNTHETIC_DOB)
         insert_fixture(
             frappe, "Registry Party", "synthetic-nonpatient-party",
@@ -663,7 +674,24 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
     assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
     check_office_registration_boundary(office_staff)
     check_audit_boundary(registrar, manager, selection, updated)
+    check_dated_facts(registrar, other_staff, manager, setup_only, selection, updated["revision"])
     print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
+
+
+def check_dated_facts(registrar, other_staff, manager, setup_only, selection, revision):
+    first_phone = {
+        **selection,
+        "expected_revision": revision,
+        "fact_kind": "phone",
+        "action": "create",
+        "effective_on": "2025-01-01",
+        "values": {"use": "mobile", "number": "+15550100001", "preferred": True},
+    }
+    result = api_ok(
+        registrar, "change_patient_fact", first_phone, key="synthetic-dated-phone-001"
+    )
+    assert result["revision"] != revision
+    assert result["fact"]["values"] == first_phone["values"]
 
 
 def check_office_registration_boundary(office_staff):

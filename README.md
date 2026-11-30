@@ -294,3 +294,35 @@ python -m unittest -v open_practice.tests.test_gusto_adapter
 The loopback fixture reuses RN-01 through RN-03. It supplies the published
 roster and float confirmation from a synthetic scheduler and the approvals
 from synthetic Gusto HTTP responses. Gusto demo validation remains pending.
+
+## OrangeHRM Starter clock evidence adapter
+
+Configure `OrangeHRMAttendanceAdapter` with an HTTPS installation base URL
+such as `https://hr.example.org/web/index.php`, a stable `source_id`, the
+site `location`, and a `workers` mapping from OrangeHRM employee numbers
+to openPractice staff IDs. Map only employees whose punches can be
+attributed to that site for the requested period. Supply a callable that
+returns the current OAuth access token for a user allowed to read those
+employees' attendance. Starter uses an authorization-code grant and
+refresh tokens.
+[OrangeHRM OAuth implementation](https://github.com/orangehrm/orangehrm/blob/v5.9.1/src/plugins/orangehrmCoreOAuthPlugin/Server/OAuthServer.php#L81-L86)
+
+`get_clock_events(window)` reads the per-employee attendance API and returns
+the canonical raw `clock_events` message. The source filters by local
+punch-in date. Set `punch_in_history_start` to the earliest retained
+punch-in date that could contribute an event, including open and overnight
+records. The adapter reads that history through the requested end date and
+filters the events to the exact window in UTC. Starter reports punches to
+the minute. A separate provider supplies roster publication and approved
+worked intervals.
+[Employee attendance API](https://github.com/orangehrm/orangehrm/blob/v5.9.1/src/plugins/orangehrmAttendancePlugin/Api/EmployeeAttendanceRecordAPI.php#L137-L206)
+
+With the shared provider conformance environment configured, run:
+
+```powershell
+python -m unittest -v open_practice.tests.test_orangehrm_adapter
+```
+
+The three-RN test uses a loopback OrangeHRM clock feed, a synthetic
+scheduler, and separate synthetic manager approval. Live Starter
+validation is pending.

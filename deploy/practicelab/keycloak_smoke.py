@@ -12,7 +12,7 @@ from time import monotonic, sleep
 
 from playwright.sync_api import expect, sync_playwright
 
-from signup_smoke import FRESH, SITE, bench, flush, mail_link, messages, toggle_signup
+from signup_smoke import OWNER as FRESH, SITE, bench, captures, mail_link, toggle_signup
 
 
 ISSUER = "http://qa-oidc.test:8080/realms/practice-test"
@@ -126,10 +126,8 @@ def verify(playwright, origin, password):
     request = operator.locator("form.issue-invite").filter(has_text=APPLICANT)
     request.get_by_role("button", name="Send practice invite").click()
     expect(operator.get_by_role("status")).to_have_text("Practice invitation queued.")
-    flush()
-
     mailbox = playwright.request.new_context(base_url="http://127.0.0.1:8025")
-    message = next(item for item in messages(mailbox) if item["To"][0]["Address"] == APPLICANT)
+    [message] = captures(mailbox, APPLICANT)
     link = mail_link(mailbox, message, INVITE)
 
     outsider = browser.new_page()

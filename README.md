@@ -268,3 +268,29 @@ T-13 uses the three existing Teams QA accounts. RN-01 is the other scheduled RN,
 RN-02 starts on the published roster and later approves the replacement as QA
 manager, and RN-03 is the float. The fixture supplies the role and qualification
 mapping for both the local rehearsal and the live QA run.
+
+## Gusto approved attendance adapter
+
+Create a `GustoTimeClient` for one Gusto company UUID. Its token supplier
+receives that UUID and returns the company's OAuth access token with
+`time_sheet:read`. The client defaults to the Gusto demo API. Use a separate
+company grant for each employer. [Gusto strict access](https://docs.gusto.com/app-integrations/docs/strict-access)
+
+Configure `GustoAttendanceAdapter` with the site, roster series, reporting
+window, and company employee UUIDs mapped to `GustoWorker` records. The
+worker's configured Gusto job UUID must identify work at the selected site.
+Use the scheduler's published and revised evidence as input to
+`adapter.reconcile(series, evidence)`. This returns the same planning
+evidence with attendance from approved, site-mapped Gusto timesheets.
+Classified totals that leave the placement of breaks or work unclear
+appear as unresolved exceptions. [Gusto timesheet API](https://docs.gusto.com/app-integrations/reference/get-companies-company_uuid-time_tracking-time_sheets)
+
+With the shared provider conformance environment configured, run:
+
+```powershell
+python -m unittest -v open_practice.tests.test_gusto_adapter
+```
+
+The loopback fixture reuses RN-01 through RN-03. It supplies the published
+roster and float confirmation from a synthetic scheduler and the approvals
+from synthetic Gusto HTTP responses. Gusto demo validation remains pending.

@@ -343,17 +343,53 @@ openPractice reporting window, and Horilla employee IDs mapped to
 `HorillaWorker` records. Set `clock_zone` to the verified time zone of
 the installation's stored attendance clock fields and
 `attendance_history_start` to the earliest attendance date that could
-contribute an interval. Earlier attendance dates can contain overnight work.
+contribute an interval. Include at least the calendar day before the
+reporting window starts locally. Include earlier dates if older rows can
+overlap the window.
 
-Supply `site_for_approved_interval(employee_id, record_id, window)` using
-trusted approval and site evidence. It returns a site ID only when an
-authorized approver verified that exact full interval at that site, or
-`None` when the approval or site is unverified. Horilla can validate
-attendance automatically. An employee's home site, a roster assignment,
-or Horilla's validation flag alone cannot establish the approved site.
+Configure `approval_export_provider` to return the current JSON document
+as a dictionary from storage controlled by authorized HR approvers. For a
+read-only local mount, the callable can use
+`json.loads(approval_path.read_text(encoding="utf-8"))` on the configured
+path. The source publishes the complete active approval export and omits
+revoked approvals. The attesting approver identifies actual worked
+segments and their sites. Keep breaks outside those segments.
+
+```json
+{
+  "contract": "openpractice-horilla-approvals/1.0",
+  "installation": "https://horilla.example",
+  "approvals": [
+    {
+      "attendance_id": 2,
+      "employee_id": 103,
+      "approved_by": "manager-test",
+      "clock_in": "2026-11-26T09:12:00-07:00",
+      "clock_out": "2026-11-26T09:20:00-07:00",
+      "worked_segments": [
+        {
+          "location": "Denver",
+          "starts_at": "2026-11-26T09:12:00-07:00",
+          "ends_at": "2026-11-26T09:20:00-07:00"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Use the installation URL without a trailing slash and time-zone-aware
+timestamps. The adapter matches the installation, employee, attendance
+record, and exact closed clock span. Horilla's validation flag can be
+set automatically. Attendance totals corroborate the approved segments
+at whole-minute precision. Each segment keeps its exact timestamps and
+only segments at the requested site contribute worked time.
+
 Call `adapter.reconcile(series, scheduler_evidence)` to attach eligible
 worked intervals to the scheduler's current roster. The caller provides
-published and revised roster evidence.
+published and revised roster evidence. The `timeout` parameter bounds
+the reconciliation, including both Horilla reads and both approval export
+reads. Differences between observations make the feed unavailable.
 [Validated attendance API](https://github.com/horilla/horilla-hr/blob/2.4.0/horilla_api/api_views/attendance/views.py#L260-L324) ·
 [Clock-out validation](https://github.com/horilla/horilla-hr/blob/2.4.0/attendance/views/clock_in_out.py#L381-L393)
 

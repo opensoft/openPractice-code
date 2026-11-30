@@ -5,11 +5,13 @@ from dataclasses import replace
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import monotonic, sleep
 from unittest import TestCase
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from open_practice.horilla_adapter import HorillaAttendanceAdapter, HorillaAttendanceError, HorillaWorker
+from open_practice.horilla_approvals import APPROVAL_CONTRACT
 from open_practice.staff_schedule_provider import OpenShiftRequest, StaffScheduleEvidence
 from open_practice.staffing_demand import calculate_demand, summarize_demand
 from open_practice.staffing_variance import RosterSnapshot, StaffingAssignment, TimeWindow, compare_staffing
@@ -54,6 +56,9 @@ class SyntheticHorilla:
         self.status = None
         self.truncate = False
         self.ignore_employee = False
+        self.after_response = None
+        self.chunk_delay = 0
+        self.response_delay = 0
 
     def handler(self):
         api = self
@@ -87,11 +92,23 @@ class SyntheticHorilla:
                     "count": len(records), "results": [] if api.truncate else records,
                     "previous": None, "next": next_page,
                 }).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                if api.after_response is not None:
+                    api.after_response(employee)
+                if api.response_delay:
+                    sleep(api.response_delay)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    if api.chunk_delay:
+                        for index in range(0, len(payload), 16):
+                            self.wfile.write(payload[index:index + 16])
+                            sleep(api.chunk_delay)
+                    else:
+                        self.wfile.write(payload)
+                except ConnectionError:
+                    pass  # A client can close a timed-out fixture response.
 
         return Handler
 
@@ -116,10 +133,26 @@ class HorillaConformanceTest(TestCase):
             "token_provider": lambda: "synthetic.jwt.token",
             "roster_series": "T16", "location": "Denver", "window": PERIOD,
             "clock_zone": DENVER_STANDARD_TIME, "attendance_history_start": at(9, 0).date() - timedelta(days=3),
-            "workers": WORKERS, "site_for_approved_interval": lambda employee, ref, interval:
-                self.approvals.get((employee, ref, interval)),
+            "workers": WORKERS, "approval_export_provider": self.approval_export,
             **overrides,
         })
+
+    def approval_export(self):
+        rows = []
+        for (employee, ref, span), value in self.approvals.items():
+            segments = [(value, span)] if isinstance(value, str) else value
+            rows.append({
+                "attendance_id": ref, "employee_id": employee, "approved_by": "synthetic-manager",
+                "clock_in": span.starts_at.isoformat(), "clock_out": span.ends_at.isoformat(),
+                "worked_segments": [
+                    {
+                        "location": site, "starts_at": window.starts_at.isoformat(),
+                        "ends_at": window.ends_at.isoformat(),
+                    }
+                    for site, window in segments
+                ],
+            })
+        return {"contract": APPROVAL_CONTRACT, "installation": self.url, "approvals": rows}
 
     def assignment(self, staff, window=PROCEDURE):
         worker = RUN[staff]
@@ -201,7 +234,10 @@ class HorillaConformanceTest(TestCase):
             attendance(3, 103, at(9, 10), None),
         ))
         self.approvals.update({(101, 1, PROCEDURE): "Denver", (102, 2, PROCEDURE): "Aurora"})
-        self.assertIsNone(self.read(self.baseline()).attendance)
+        unknown = self.read(self.baseline()).attendance
+        self.assertEqual(unknown.worked_intervals, ())
+        self.assertIn("horilla/attendance/1", unknown.unresolved_exceptions)
+        self.assertIn("horilla/attendance/3", unknown.unresolved_exceptions)
         self.api.rows[0]["attendance_worked_hour"] = "00:10"
         approved = self.read(self.baseline()).attendance
         self.assertEqual([assignment.staff_id for assignment in approved.worked_intervals], [FIRST])
@@ -225,7 +261,7 @@ class HorillaConformanceTest(TestCase):
         self.assertEqual(ranges, [
             (history_start, history_start + timedelta(days=99)),
             (history_start + timedelta(days=100), at(9, 30).date()),
-        ])
+        ] * 2)
         self.assertTrue(all("page" not in query and query["page_size"] == ["100"] for _, query in self.api.requests))
 
     def test_truncated_cross_employee_and_unavailable_reads_fail_closed(self):
@@ -244,3 +280,95 @@ class HorillaConformanceTest(TestCase):
                 with self.assertRaisesRegex(HorillaAttendanceError, f"HTTP {status}"):
                     self.read(self.baseline())
         self.assertFalse(any(path != PATH for path, _ in self.api.requests))
+
+    def test_approval_export_preserves_breaks_and_accepts_subminute_clock_times(self):
+        starts = at(9, 10) + timedelta(seconds=17)
+        ends = at(9, 20) + timedelta(seconds=47)
+        span = TimeWindow(starts, ends)
+        before_break = TimeWindow(starts, at(9, 14))
+        after_break = TimeWindow(at(9, 16), ends)
+        row = attendance(1, 101, starts, ends, total="00:10")
+        self.api.rows.append(row)
+        self.approvals[101, 1, span] = [("Denver", before_break), ("Denver", after_break)]
+
+        uncertain = self.read(self.baseline()).attendance
+        self.assertEqual(uncertain.worked_intervals, ())
+        self.assertIn("horilla/attendance/1", uncertain.unresolved_exceptions)
+
+        row["attendance_worked_hour"] = "00:08"
+        approved = self.read(self.baseline()).attendance
+        self.assertEqual([item.window for item in approved.worked_intervals], [before_break, after_break])
+        self.assertNotIn("horilla/attendance/1", approved.unresolved_exceptions)
+
+    def test_overlapping_rows_leave_other_workers_and_disjoint_segments_usable(self):
+        starts = at(23, 0) - timedelta(days=1)
+        early = TimeWindow(starts, at(9, 15))
+        later = TimeWindow(at(9, 14), at(9, 20))
+        retained = TimeWindow(at(9, 17), at(9, 20))
+        self.api.rows.extend((
+            attendance(1, 101, starts, at(9, 15)),
+            attendance(2, 101, at(9, 14), at(9, 20), total="00:04"),
+            attendance(3, 102, at(9, 10), at(9, 20)),
+        ))
+        self.approvals.update({
+            (101, 1, early): "Denver",
+            (101, 2, later): [("Denver", TimeWindow(at(9, 14), at(9, 15))), ("Denver", retained)],
+            (102, 3, PROCEDURE): "Denver",
+        })
+        approved = self.read(self.baseline()).attendance
+        self.assertEqual([(item.staff_id, item.window) for item in approved.worked_intervals], [
+            (FIRST, retained), (CALLOUT, PROCEDURE),
+        ])
+        self.assertEqual(approved.unresolved_exceptions, ("horilla/attendance/1", "horilla/attendance/2"))
+
+    def test_same_count_correction_during_read_is_detected(self):
+        row = attendance(1, 101, at(9, 10), at(9, 20))
+        self.api.rows.append(row)
+        self.approvals[101, 1, PROCEDURE] = "Denver"
+
+        def correct_after_first_employee(employee):
+            if employee == 101:
+                row["attendance_clock_in"] = "09:11:00"
+                row["attendance_worked_hour"] = "00:09"
+
+        self.api.after_response = correct_after_first_employee
+        with self.assertRaisesRegex(HorillaAttendanceError, "changed during reconciliation"):
+            self.read(self.baseline())
+
+    def test_scoped_export_and_revocation_are_checked(self):
+        self.api.rows.append(attendance(1, 101, at(9, 10), at(9, 20)))
+        self.approvals[101, 1, PROCEDURE] = "Denver"
+        self.adapter = self.make_adapter(approval_export_provider=lambda: {
+            **self.approval_export(), "installation": "https://another.example",
+        })
+        with self.assertRaisesRegex(HorillaAttendanceError, "out of scope"):
+            self.read(self.baseline())
+
+        self.adapter = self.make_adapter()
+        self.api.after_response = lambda employee: self.approvals.clear()
+        with self.assertRaisesRegex(HorillaAttendanceError, "changed during reconciliation"):
+            self.read(self.baseline())
+
+    def test_deadline_covers_slow_response_body_and_complete_feed(self):
+        self.api.rows.append(attendance(1, 101, at(9, 10), at(9, 20)))
+        self.api.chunk_delay = 0.04
+        self.adapter = self.make_adapter(timeout=0.25)
+        started = monotonic()
+        with self.assertRaisesRegex(HorillaAttendanceError, "exceeded its deadline"):
+            self.read(self.baseline())
+        self.assertLess(monotonic() - started, 1.0)
+        self.assertEqual(len(self.api.requests), 1)
+
+        self.api.chunk_delay = 0
+        self.api.response_delay = 0.11
+        self.api.requests.clear()
+        self.adapter = self.make_adapter(timeout=0.37)
+        with self.assertRaisesRegex(HorillaAttendanceError, "exceeded its deadline|Could not reach"):
+            self.read(self.baseline())
+        self.assertGreaterEqual(len(self.api.requests), 2)
+
+    def test_configuration_requires_token_source_and_previous_local_date(self):
+        with self.assertRaisesRegex(ValueError, "callable Horilla token"):
+            self.make_adapter(token_provider=None)
+        with self.assertRaisesRegex(ValueError, "previous local date"):
+            self.make_adapter(attendance_history_start=at(9, 0).date())

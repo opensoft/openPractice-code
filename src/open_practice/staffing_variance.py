@@ -51,6 +51,19 @@ def _checked_assignments(assignments: Iterable[StaffingAssignment]) -> tuple[Sta
     return snapshot
 
 
+def overlapping_assignment_references(candidates):
+    """Find every reference in an overlap among candidates ordered by start time per worker."""
+    conflicts = set()
+    longest = {}
+    for ref, assignment in candidates:
+        earlier = longest.get(assignment.staff_id)
+        if earlier and earlier[1].overlaps(assignment.window):
+            conflicts.update((earlier[0], ref))
+        if earlier is None or earlier[1].ends_at < assignment.window.ends_at:
+            longest[assignment.staff_id] = ref, assignment.window
+    return conflicts
+
+
 @dataclass(frozen=True)
 class RosterSnapshot:
     reference: str

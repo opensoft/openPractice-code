@@ -321,24 +321,24 @@ def issue_invite(request_id):
 
 def pending_invites():
     require_operator()
-    fields = ["name", "email", "verified_at"]
-    requests = frappe.get_all(
-        DOCTYPE,
-        filters={"verified_at": ["is", "set"], "invited_at": ["is", "not set"]},
-        fields=fields,
-        order_by="verified_at asc",
-        limit=50,
+    request = frappe.qb.DocType(DOCTYPE)
+    user = frappe.qb.DocType("User")
+    eligible = (
+        frappe.qb.from_(request)
+        .left_join(user).on(request.email == user.email)
+        .select(request.name, request.email, request.verified_at)
+        .where(request.verified_at.isnotnull() & user.name.isnull())
+    )
+    requests = (
+        eligible.where(request.invited_at.isnull())
+        .orderby(request.verified_at).limit(50).run(as_dict=True)
     )
     if len(requests) < 50:
-        requests.extend(frappe.get_all(
-            DOCTYPE,
-            filters={
-                "verified_at": ["is", "set"],
-                "keycloak_invite_digest": ["is", "set"],
-                "invited_at": ["<=", now_datetime() - INVITE_LIFETIME],
-            },
-            fields=fields,
-            order_by="invited_at asc",
-            limit=50 - len(requests),
-        ))
+        requests.extend(
+            eligible.where(
+                request.keycloak_invite_digest.isnotnull()
+                & (request.invited_at <= now_datetime() - INVITE_LIFETIME)
+            )
+            .orderby(request.invited_at).limit(50 - len(requests)).run(as_dict=True)
+        )
     return requests

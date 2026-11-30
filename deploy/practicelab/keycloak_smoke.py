@@ -167,6 +167,7 @@ def verify(playwright, origin, password, pin):
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
     operator.goto(origin + "/signup-review")
+    expect(operator.locator("form.issue-invite").filter(has_text=FRESH)).to_have_count(0)
     request = operator.locator("form.issue-invite").filter(has_text=APPLICANT)
     request.get_by_role("button", name="Send practice invite").click()
     expect(operator.get_by_role("status")).to_have_text("Practice invitation queued.")

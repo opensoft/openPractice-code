@@ -5,7 +5,9 @@ from dataclasses import replace
 from datetime import timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import monotonic, sleep
 from unittest import TestCase
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -53,8 +55,9 @@ class SyntheticOrangeHRM:
         self.rows = {employee: [] for employee in EMPLOYEES}
         self.requests = []
         self.failure = None
-        self.repeat_page = False
-        self.change_total = False
+        self.response_limit = None
+        self.delay = 0
+        self.chunk_delay = 0
 
     def handler(self):
         api = self
@@ -85,14 +88,28 @@ class SyntheticOrangeHRM:
                 start, end = query["fromDate"][0], query["toDate"][0]
                 rows = [row for row in records if start <= row["punchIn"]["userDate"] <= end]
                 rows.sort(key=lambda row: (row["punchIn"]["userDate"], row["punchIn"]["userTime"]), reverse=True)
-                offset, limit = int(query["offset"][0]), int(query["limit"][0])
-                total = len(rows) - int(api.change_total and offset > 0)
-                first = 0 if api.repeat_page else offset
-                size = min(limit, total - offset)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"data": rows[first:first + size], "meta": {"total": total}}).encode())
+                offset = int(query.get("offset", ["0"])[0])
+                limit = int(query["limit"][0])
+                if api.response_limit is not None:
+                    limit = min(limit, api.response_limit)
+                payload = json.dumps({
+                    "data": rows[offset:offset + limit], "meta": {"total": len(rows)},
+                }).encode()
+                if api.delay:
+                    sleep(api.delay)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    if api.chunk_delay:
+                        for index in range(0, len(payload), 16):
+                            self.wfile.write(payload[index:index + 16])
+                            sleep(api.chunk_delay)
+                    else:
+                        self.wfile.write(payload)
+                except (ConnectionError, TimeoutError):
+                    pass  # The adapter can close a timed-out test response.
 
         return Handler
 
@@ -113,7 +130,10 @@ class OrangeHRMConformanceTest(TestCase):
     def make_adapter(self, *, token_provider=lambda: "synthetic-oauth-token", **overrides):
         return OrangeHRMAttendanceAdapter(self.origin, token_provider, **{
             "source_id": "starter-qa", "location": "Denver", "workers": EMPLOYEES,
-            "punch_in_history_start": HISTORY_START, **overrides,
+            "punch_in_history_start": HISTORY_START,
+            # These fixture employees are staff of a dedicated synthetic clinic.
+            "site_for_punch": lambda employee, record_id, direction, instant: "Denver",
+            **overrides,
         })
 
     def read_clock(self, window=PERIOD):
@@ -207,28 +227,106 @@ class OrangeHRMConformanceTest(TestCase):
             ],
         )
 
-    def test_pagination_requires_unique_stable_complete_pages(self):
+    def test_single_collection_avoids_offset_paging_and_rejects_truncation(self):
         self.api.rows[101] = [
             attendance_record(index, at(9, 10) - timedelta(days=index - 1))
             for index in range(1, 53)
         ]
         self.assertEqual(len(self.read_clock()), 1)
-        offsets = [query["offset"] for path, query in self.api.requests if path == f"{ROUTE}/101/records"]
-        self.assertEqual(offsets, [["0"], ["50"]])
-        self.api.repeat_page = True
+        requests = [query for path, query in self.api.requests if path == f"{ROUTE}/101/records"]
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("offset", requests[0])
+        self.assertGreater(int(requests[0]["limit"][0]), 52)
+
+        self.api.requests.clear()
+        self.api.response_limit = 50
+        with self.assertRaisesRegex(OrangeHRMAttendanceError, "complete bounded attendance collection"):
+            self.read_clock()
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertNotIn("offset", self.api.requests[0][1])
+
+    def test_duplicate_record_ids_fail_the_collection(self):
+        duplicate = attendance_record(1, at(9, 10))
+        self.api.rows[101].extend((duplicate, duplicate))
         with self.assertRaisesRegex(OrangeHRMAttendanceError, "duplicate attendance record ID"):
             self.read_clock()
-        self.api.repeat_page = False
-        self.api.change_total = True
-        with self.assertRaisesRegex(OrangeHRMAttendanceError, "changed during the read"):
+
+    def test_numeric_integer_and_fractional_offsets_are_normalized(self):
+        offset = timezone(timedelta(hours=5, minutes=45))
+        departure = at(9, 20).astimezone(offset)
+        row = attendance_record(1, at(9, 12), departure)
+        row["punchIn"]["offset"] = -7
+        row["punchOut"]["offset"] = 5.75
+        self.api.rows[101].append(row)
+        self.assertEqual([event["at"] for event in self.read_clock()], [
+            at(9, 12).astimezone(timezone.utc).isoformat(),
+            at(9, 20).astimezone(timezone.utc).isoformat(),
+        ])
+
+    def test_each_punch_requires_matching_site_evidence(self):
+        self.api.rows[101].extend((
+            attendance_record(1, at(9, 10), at(9, 13)),
+            attendance_record(2, at(9, 14), at(9, 20)),
+        ))
+        sites = {(101, 1, "in"): "Denver", (101, 1, "out"): "Aurora", (101, 2, "out"): "Denver"}
+        checked = []
+
+        def site_for_punch(employee, record_id, direction, instant):
+            checked.append((employee, record_id, direction, instant))
+            return sites.get((employee, record_id, direction))
+
+        self.adapter = self.make_adapter(site_for_punch=site_for_punch)
+        self.assertEqual([event["reference"] for event in self.read_clock()], [
+            "orangehrm/starter-qa/record/1/in", "orangehrm/starter-qa/record/2/out",
+        ])
+        self.assertCountEqual(checked, [
+            (101, 1, "in", at(9, 10)), (101, 1, "out", at(9, 13)),
+            (101, 2, "in", at(9, 14)), (101, 2, "out", at(9, 20)),
+        ])
+        with self.assertRaisesRegex(ValueError, "trusted source"):
+            self.make_adapter(site_for_punch=None)
+
+    def test_body_size_is_checked_before_parsing(self):
+        self.api.rows[101].append(attendance_record(1, at(9, 10)))
+        with patch("open_practice.orangehrm_adapter._RESPONSE_LIMIT", 96), patch(
+            "open_practice.orangehrm_adapter.json.loads",
+        ) as parse:
+            with self.assertRaisesRegex(OrangeHRMAttendanceError, "response exceeded the size limit"):
+                self.read_clock()
+            parse.assert_not_called()
+
+    def test_deadline_covers_a_slow_stream(self):
+        self.api.rows[101].append(attendance_record(1, at(9, 10)))
+        self.api.rows[101][0]["punchIn"]["note"] = "synthetic" * 128
+        self.api.chunk_delay = 0.04
+        self.adapter = self.make_adapter(timeout=0.30)
+        started = monotonic()
+        with self.assertRaisesRegex(OrangeHRMAttendanceError, "exceeded its deadline"):
             self.read_clock()
+        self.assertLess(monotonic() - started, 1.0)
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_deadline_is_shared_across_employees(self):
+        self.api.delay = 0.18
+        self.adapter = self.make_adapter(timeout=0.40)
+        with self.assertRaisesRegex(OrangeHRMAttendanceError, "exceeded its deadline|Could not reach"):
+            self.read_clock()
+        self.assertGreaterEqual(len(self.api.requests), 2)
+
+    def test_disabled_or_unbounded_timeouts_are_rejected(self):
+        for timeout in (None, True, 0, -1, float("inf"), float("nan")):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(ValueError, "finite positive"):
+                    self.make_adapter(timeout=timeout)
 
     def test_malformed_or_reversed_punches_fail_the_feed(self):
         row = attendance_record(1, at(9, 10), at(9, 20))
         self.api.rows[101].append(row)
-        row["punchOut"]["offset"] = None
-        with self.assertRaisesRegex(OrangeHRMAttendanceError, "invalid punch timestamp"):
-            self.read_clock()
+        for offset in (None, True, 14.01, 1.2345):
+            with self.subTest(offset=offset):
+                row["punchOut"]["offset"] = offset
+                with self.assertRaisesRegex(OrangeHRMAttendanceError, "invalid punch timestamp"):
+                    self.read_clock()
         row["punchOut"] = punch(at(9, 9))
         with self.assertRaisesRegex(OrangeHRMAttendanceError, "punch-out before punch-in"):
             self.read_clock()

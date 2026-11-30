@@ -300,8 +300,13 @@ from synthetic Gusto HTTP responses. Gusto demo validation remains pending.
 Configure `OrangeHRMAttendanceAdapter` with an HTTPS installation base URL
 such as `https://hr.example.org/web/index.php`, a stable `source_id`, the
 site `location`, and a `workers` mapping from OrangeHRM employee numbers
-to openPractice staff IDs. Map only employees whose punches can be
-attributed to that site for the requested period. Supply a callable that
+to openPractice staff IDs. Provide `site_for_punch(employee, record_id,
+direction, instant)` to resolve each punch's site from trusted evidence.
+The callback receives the instant in UTC and returns a site ID or `None`
+when it cannot establish the site. Only punches confirmed for the requested
+site enter the feed. A site-restricted clock source can establish the site
+for all its punches. An employee's home site or planned assignment alone
+cannot establish where a punch occurred. Supply a callable that
 returns the current OAuth access token for a user allowed to read those
 employees' attendance. Starter uses an authorization-code grant and
 refresh tokens.
@@ -312,9 +317,12 @@ the canonical raw `clock_events` message. The source filters by local
 punch-in date. Set `punch_in_history_start` to the earliest retained
 punch-in date that could contribute an event, including open and overnight
 records. The adapter reads that history through the requested end date and
-filters the events to the exact window in UTC. Starter reports punches to
-the minute. A separate provider supplies roster publication and approved
-worked intervals.
+filters the events to the exact window in UTC. Each employee's records
+must fit in one complete response with at most 10,000 records and 8 MiB.
+The adapter reports an unavailable feed on truncation and does not read
+subsequent offset pages. The configured timeout bounds the entire feed
+read. Starter reports punches to the minute. A separate provider supplies
+roster publication and approved worked intervals.
 [Employee attendance API](https://github.com/orangehrm/orangehrm/blob/v5.9.1/src/plugins/orangehrmAttendancePlugin/Api/EmployeeAttendanceRecordAPI.php#L137-L206)
 
 With the shared provider conformance environment configured, run:

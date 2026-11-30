@@ -2,7 +2,7 @@ name: PracticeLab Frappe smoke
 
 on:
   push:
-    branches: [draft/practicelab-frappe, draft/practicelab-onboarding, draft/practicelab-start-now, draft/practicelab-staffing-qa]
+    branches: [draft/practicelab-frappe, draft/practicelab-onboarding, draft/practicelab-start-now, draft/practicelab-staffing-qa, draft/practicelab-staffing-qa-screen]
   workflow_dispatch:
 
 permissions:

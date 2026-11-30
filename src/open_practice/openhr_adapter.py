@@ -35,12 +35,16 @@ class _NoRedirect(HTTPRedirectHandler):
 class FrappeClient:
     """Call a single Frappe origin with the caller's API token."""
 
-    def __init__(self, base_url, api_key, api_secret, *, timeout=10, site_name=None):
+    def __init__(self, base_url, api_key, api_secret, *, timeout=10, site_name=None, allow_practicelab_qa=False):
         url = urlsplit(base_url)
         secure = url.scheme == "https" or (
             url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
         )
-        if not secure or not url.netloc or url.username or url.password or url.query or url.fragment:
+        private_qa = (
+            allow_practicelab_qa and base_url == "http://practicelab-backend:8000"
+            and site_name == "openhr.practicelab.internal"
+        )
+        if not (secure or private_qa) or not url.netloc or url.username or url.password or url.query or url.fragment:
             raise ValueError("Use an HTTPS openHR URL or a local test URL.")
         if not api_key or not api_secret:
             raise ValueError("An openHR API key and secret are required.")

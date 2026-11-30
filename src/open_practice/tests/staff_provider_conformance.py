@@ -8,8 +8,8 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 
-def contract_validator():
-    directory = os.environ.get("CONTRACTS_DIR")
+def contract_validator(directory=None):
+    directory = directory or os.environ.get("CONTRACTS_DIR")
     if not directory:
         raise RuntimeError("Set CONTRACTS_DIR to the openPractice-spec contracts directory.")
     path = Path(directory) / "staff-schedule-provider" / "1.0" / "schema.json"
@@ -67,10 +67,10 @@ def validate_provider_message(validator, message):
 class StaffingConformance:
     """Validate canonical messages and preserve the roster history across reads."""
 
-    def __init__(self, test, roster_series):
+    def __init__(self, test, roster_series, contracts_dir=None):
         self.test = test
         self.roster_series = roster_series
-        self.validator = contract_validator()
+        self.validator = contract_validator(contracts_dir)
         self._history = ()
 
     def read(self, adapter):

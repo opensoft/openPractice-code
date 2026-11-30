@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="practicelab-csrf" content="{{ csrf_token }}">
+    <title>Staffing QA · PracticeLab</title>
+    <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+    <link rel="stylesheet" href="/assets/open_practice/onboarding/staffing-qa.css">
+    <script src="/assets/open_practice/onboarding/staffing-qa.js" defer></script>
+  </head>
+  <body>
+    <header><div><span>openPractice</span><a href="/new-practice">Practice setup</a></div></header>
+    <main>
+      <h1>Staffing QA</h1>
+      <p id="practice" aria-live="polite">Loading practice…</p>
+      <p id="notice" role="alert"></p>
+      <div class="qa-tests">
+        <section data-provider="T-26">
+          <h2>openHR <small>T-26</small></h2>
+          <button type="button" disabled>Run T-26</button>
+          <p class="status" role="status"></p>
+          <ul class="events" hidden></ul>
+          <p class="outcome"></p>
+        </section>
+        <section data-provider="T-13">
+          <h2>Teams Shifts <small>T-13</small></h2>
+          <button type="button" disabled>Run T-13</button>
+          <p class="status" role="status"></p>
+          <div class="auth" hidden>
+            <p class="account"></p>
+            <a href="https://www.microsoft.com/devicelogin" target="_blank" rel="noopener">Open Microsoft sign-in</a>
+            <p>Device code <strong class="device-code"></strong></p>
+          </div>
+          <ul class="events" hidden></ul>
+          <p class="outcome"></p>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

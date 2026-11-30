@@ -12,6 +12,7 @@
     <header><div><span>openPractice</span><a href="/logout">Sign out</a></div></header>
     <main>
       <h1>New Practice</h1>
+      {% if staffing_qa %}<p><a href="/staffing-qa">Staffing QA</a></p>{% endif %}
       <form id="setup">
         <h2>Practice details</h2>
         <label>Office name <input name="office_name" maxlength="140" required></label>

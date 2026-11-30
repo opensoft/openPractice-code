@@ -5,6 +5,7 @@ from frappe.sessions import get_csrf_token
 
 from open_practice.frappe_practice_onboarding import require_admin
 from open_practice.frappe_session_desk import enabled
+from open_practice.frappe_staffing_qa import settings as staffing_qa_settings
 
 
 no_cache = 1
@@ -18,4 +19,5 @@ def get_context(context):
         raise frappe.Redirect
     require_admin()
     context.no_cache = 1
+    context.staffing_qa = bool(staffing_qa_settings())
     context.csrf_token = escape(get_csrf_token(), quote=True)

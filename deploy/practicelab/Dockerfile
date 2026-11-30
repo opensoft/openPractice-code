@@ -12,6 +12,6 @@ COPY --chown=1000:1000 . apps/open_practice/
 RUN env/bin/pip install --no-deps -e apps/open_practice \
     && if [ "$INCLUDE_OPENHR" = "1" ]; then \
       ln -s open_practice/integrations/openhr_ext apps/openhr_ext && \
-      env/bin/pip install --no-deps -e apps/openhr_ext; \
+      env/bin/pip install --no-deps -e apps/openhr_ext && env/bin/pip install "jsonschema>=4.18,<5" "rfc3339-validator==0.1.4"; \
     fi \
     && ln -s /home/frappe/frappe-bench/apps/open_practice/src/open_practice/public assets/open_practice

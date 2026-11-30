@@ -1,0 +1,48 @@
+.qa-tests {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+}
+
+.qa-tests section {
+  border: 1px solid #c5d8d3;
+  border-radius: .75rem;
+  padding: 1rem;
+}
+
+.qa-tests h2 {
+  margin-top: 0;
+}
+
+.qa-tests h2 small {
+  color: #4b605b;
+  font-size: .8rem;
+  margin-left: .35rem;
+}
+
+.qa-tests .status {
+  font-weight: 600;
+  margin-bottom: .25rem;
+}
+
+.qa-tests .auth {
+  background: #f2f8f6;
+  border-radius: .5rem;
+  padding: .75rem;
+}
+
+.qa-tests .device-code {
+  font-family: monospace;
+  font-size: 1rem;
+  letter-spacing: .04em;
+  user-select: all;
+}
+
+.qa-tests .events {
+  padding-left: 1.2rem;
+}
+
+.qa-tests .outcome {
+  font-weight: 700;
+  margin-bottom: 0;
+}

@@ -32,8 +32,8 @@ def cancel(client, doctype, name):
     )
 
 
-@skipUnless(os.environ.get("OPENHR_T26_NATIVE") == "1", "No native openHR acceptance site configured")
 class OpenHRNativeSiteAcceptanceTest(TestCase):
+    @skipUnless(os.environ.get("OPENHR_T26_NATIVE") == "1", "No native openHR acceptance site configured")
     def test_t26_through_native_shift_assignments_and_attendance(self):
         url = os.environ["OPENHR_T26_URL"]
 
@@ -43,7 +43,10 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
                 site_name=os.environ.get("OPENHR_T26_SITE_NAME"),
             )
 
-        service, manager, setup = map(client, ("SERVICE", "MANAGER", "SETUP"))
+        clients = tuple(map(client, ("SERVICE", "MANAGER", "SETUP")))
+        self.run_scenario(*clients, company_name=os.environ.get("OPENHR_T26_COMPANY"))
+
+    def run_scenario(self, service, manager, setup, *, company_name, contracts_dir=None, progress=lambda **_: None):
         identity_path = "/api/method/frappe.auth.get_logged_user"
         service_user = service.request(identity_path, response_key="message")
         manager_user = manager.request(identity_path, response_key="message")
@@ -52,7 +55,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
 
         adapter = OpenHRAdapter(service)
         series = f"native-t26-{uuid4().hex}"
-        conformance = StaffingConformance(self, series)
+        conformance = StaffingConformance(self, series, contracts_dir)
         published, _, _, worked, candidates = rn_callout_scenario()
         first, called_out = published.assignments
         demand = calculate_demand(overlapping_procedures())
@@ -69,7 +72,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
             return value.astimezone(zone).strftime(fmt)
 
         ensure(setup, "Warehouse Type", "Transit", {"name": "Transit"})
-        if company_name := os.environ.get("OPENHR_T26_COMPANY"):
+        if company_name:
             self.assertTrue(company_name.startswith("Synthetic "))
             company = setup.get("Company", company_name)["name"]
         else:
@@ -127,6 +130,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         self.assertEqual(baseline.published.assignments, published.assignments)
         self.assertEqual(baseline.revisions, ())
         self.assertEqual(baseline.published_gaps, ())
+        progress(stage="published_baseline", simultaneous_rns=summary.peak_headcount, rn_minutes=summary.staff_minutes)
 
         cancel(manager, "Shift Assignment", called_out_shift["name"])
         evidence, after_callout = read()
@@ -136,6 +140,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
             (at(9, 10), at(9, 20), 1, 10, ("procedure-1", "procedure-2")),
         )
         self.assertEqual(rank_replacements(gap, candidates, after_callout.revised), [candidates[1]])
+        progress(stage="callout_gap", start="09:10", end="09:20", rn_minutes=gap.staff_minutes)
         request = OpenShiftRequest(
             uuid4().hex, gap.location, gap.role, gap.qualification, TimeWindow(gap.starts_at, gap.ends_at), gap.headcount,
         )
@@ -154,12 +159,15 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         self.assertEqual(pending.revised_gaps, (gap,))
         self.assertEqual(pending.revised, after_callout.revised)
 
+        progress(stage="pending_float", rn_minutes=gap.staff_minutes)
+
         float_shift = submit(manager, float_draft)
         evidence, covered = read()
         conformance.expect_open_shift(evidence, request, "confirmed")
         self.assertEqual(covered.revised_gaps, ())
         self.assertEqual(covered.published, baseline.published)
         self.assertEqual(len(covered.revisions), 2)
+        progress(stage="confirmed_float", planned_shortfall_rn_minutes=0)
         sources = json.loads(service.get(ROSTER, covered.revised.reference)["assignments_json"])
         self.assertEqual({row["source_shift_assignment"] for row in sources}, {first_shift["name"], float_shift["name"]})
 
@@ -204,3 +212,10 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         _, corrected = read()
         self.assertEqual(corrected.approved_attendance_gaps, actual.approved_attendance_gaps)
         self.assertEqual(corrected.attendance.unresolved_exceptions, ())
+        actual_gap, = corrected.approved_attendance_gaps
+        return {
+            "stage": "PASS", "arrival": actual_gap.ends_at.strftime("%H:%M"),
+            "actual_gap_start": actual_gap.starts_at.strftime("%H:%M"),
+            "actual_gap_end": actual_gap.ends_at.strftime("%H:%M"),
+            "actual_rn_minutes_short": actual_gap.staff_minutes,
+        }

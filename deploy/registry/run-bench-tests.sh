@@ -46,7 +46,8 @@ for image in "$base_image" "$mariadb_image" "$redis_image"; do
 done
 
 work=$(mktemp -d)
-prefix="openpractice-registry-${work##*.}"
+suffix="${work##*.}"
+prefix="openpractice-registry-${suffix,,}"
 db="$prefix-db"
 redis="$prefix-redis"
 bench="$prefix-bench"

@@ -37,6 +37,10 @@ CAPABILITY = "patient.read"
 ROLE = "registrar"
 APP_NAME = "open_practice"
 PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
+REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
+SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
+SYNTHETIC_DOB = "1990-01-15"
+SYNTHETIC_CORRECTED_DOB = "1990-01-16"
 
 
 def read_password():
@@ -142,6 +146,21 @@ def seed(site, sites_path):
                 office=office,
                 active=1,
             )
+        for grant, binding, office in (
+            (GRANT_A, BINDING_A, OFFICE_A),
+            (GRANT_B, BINDING_B, OFFICE_B),
+        ):
+            for capability in ("patient.search", "patient.register", "patient.update"):
+                insert_fixture(
+                    frappe,
+                    "Registry Staff Grant",
+                    f"{grant}-{capability}",
+                    roster_binding=binding,
+                    role=ROLE,
+                    capability=capability,
+                    office=office if capability != "patient.search" else None,
+                    active=1,
+                )
         frappe.db.commit()
 
         assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
@@ -220,7 +239,9 @@ class HttpSession:
         )
         self.csrf = None
 
-    def request(self, method, path, payload=None, *, csrf=None, authorization=None):
+    def request(
+        self, method, path, payload=None, *, csrf=None, authorization=None, idempotency_key=None
+    ):
         headers = {
             "Accept": "application/json",
             "Host": self.site,
@@ -230,6 +251,8 @@ class HttpSession:
             headers["X-Frappe-CSRF-Token"] = csrf
         if authorization is not None:
             headers["Authorization"] = authorization
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
         body = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -240,6 +263,7 @@ class HttpSession:
         except HTTPError as error:
             response = error
         with response:
+            self.last_headers = response.headers
             status = response.status
             try:
                 response_body = json.load(response)
@@ -318,13 +342,15 @@ def check_http(base_url, site):
         403,
     )
 
-    manager = None
+    manager = setup_only = None
     for user, label in ((SETUP_ONLY, "setup role alone"), (SYSTEM_MANAGER, "System Manager alone")):
         session = HttpSession(base_url, site)
         session.login(user, password)
         check_status(label, session.request("POST", probe, own, csrf=session.csrf)[0], 403)
         if user == SYSTEM_MANAGER:
             manager = session
+        else:
+            setup_only = session
 
     api_key, api_secret = credentials(password)
     api_token = f"token {api_key}:{api_secret}"
@@ -360,7 +386,134 @@ def check_http(base_url, site):
         200,
     )
     print("PASS: Real Frappe sessions, CSRF, explicit scope, API-key denial, and raw resource denial")
+    check_registry_api(registrar, other_staff, manager, setup_only, guest)
 
+
+
+def api_ok(session, operation, request, *, key=None):
+    status, response = session.request(
+        "POST", f"{REGISTRY_API}.{operation}", {"request": request},
+        csrf=session.csrf, idempotency_key=key,
+    )
+    check_status(f"registry {operation}", status, 200)
+    assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+    message = response.get("message", {})
+    assert message.get("status") == "ok" and message.get("request_id"), "Missing success envelope."
+    assert isinstance(message.get("result"), dict), "Missing registry result."
+    return message["result"]
+
+
+def api_error(session, operation, request, *, status, code, key=None):
+    actual_status, response = session.request(
+        "POST", f"{REGISTRY_API}.{operation}", {"request": request},
+        csrf=session.csrf, idempotency_key=key,
+    )
+    check_status(f"registry {operation} {code}", actual_status, status)
+    assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+    message = response.get("message", {})
+    assert message.get("code") == code and message.get("request_id"), "Unexpected error envelope."
+    assert "result" not in message, "A failed request disclosed a registry result."
+    assert not {"exception", "exc", "_server_messages"} & response.keys(), "Error leaked details."
+    assert "Évidence" not in json.dumps(response, ensure_ascii=False), "Error echoed a patient value."
+
+
+def check_registry_api(registrar, other_staff, manager, setup_only, guest):
+    search = {
+        "practice_id": PRACTICE_A,
+        "legal_name": SYNTHETIC_NAME,
+        "birth_date": SYNTHETIC_DOB,
+    }
+    first = api_ok(registrar, "search_candidates", search)
+    assert first.get("items") == [], "Synthetic record already exists on a fresh bench."
+    assert isinstance(first.get("match_check"), str) and first["match_check"], "No match check."
+
+    create = {
+        **search,
+        "match_check": first["match_check"],
+        "office_id": OFFICE_A,
+        "administrative_sex": "unknown",
+        "registration_mode": "new_party",
+        "gender_identity": "synthetic-reported-identity",
+        "pronouns": "synthetic-reported-pronouns",
+    }
+    key = "synthetic-registry-register-001"
+    patient = api_ok(registrar, "register_patient", create, key=key)
+    patient_id, revision = patient.get("patient_id"), patient.get("revision")
+    assert isinstance(patient_id, str) and patient_id and revision, "Missing patient or revision."
+    assert patient["legal_name"] == SYNTHETIC_NAME
+    assert patient["birth_date"] == SYNTHETIC_DOB
+    assert patient["administrative_sex"] == "unknown"
+    assert patient["gender_identity"] != patient["pronouns"]
+    replayed = api_ok(registrar, "register_patient", create, key=key)
+    assert replayed["patient_id"] == patient_id, "A command retry created a second patient."
+    api_error(
+        registrar, "register_patient", {**create, "administrative_sex": "other"},
+        status=409, code="idempotency_conflict", key=key,
+    )
+    api_error(
+        registrar, "register_patient", create,
+        status=409, code="refresh_search", key="synthetic-registry-register-002",
+    )
+    exact = api_ok(registrar, "search_candidates", {
+        **search, "legal_name": {"single": "synthetic   ada E\u0301vidence"},
+    })
+    assert len(exact["items"]) == 1, "Canonical name and exact DOB did not match one record."
+    near = api_ok(registrar, "search_candidates", {
+        **search, "legal_name": {"single": "Synthetic Ada Evidence"},
+    })
+    assert near["items"] == [], "An accent-insensitive near match was disclosed."
+    other_search = api_ok(other_staff, "search_candidates", {**search, "practice_id": PRACTICE_B})
+    assert other_search["items"] == [], "Search leaked a patient across practices."
+
+    selection = {"practice_id": PRACTICE_A, "patient_id": patient_id}
+    result = api_ok(registrar, "read_patient", selection)
+    assert result["revision"] == revision and result["legal_name"] == SYNTHETIC_NAME
+    api_error(
+        other_staff, "read_patient", {**selection, "practice_id": PRACTICE_B},
+        status=404, code="not_found",
+    )
+    api_error(
+        registrar, "read_patient", {**selection, "patient_id": "synthetic-nonexistent-id"},
+        status=404, code="not_found",
+    )
+    api_error(setup_only, "search_candidates", search, status=403, code="permission_denied")
+    guest_status, guest_response = guest.request(
+        "POST", f"{REGISTRY_API}.search_candidates", {"request": search}
+    )
+    check_status("guest denied by real registry API", guest_status, (401, 403))
+    assert "Évidence" not in json.dumps(guest_response, ensure_ascii=False)
+
+    change = {
+        **selection,
+        "expected_revision": revision,
+        "changes": {"birth_date": SYNTHETIC_CORRECTED_DOB},
+        "reason_code": "verified_correction",
+    }
+    api_error(
+        registrar, "update_patient", {**change, "changes": {"diagnosis": "synthetic-not-allowed"}},
+        status=400, code="invalid_request", key="synthetic-registry-invalid-001",
+    )
+    updated = api_ok(registrar, "update_patient", change, key="synthetic-registry-update-001")
+    assert updated["revision"] != revision and updated["birth_date"] == SYNTHETIC_CORRECTED_DOB
+    api_error(
+        registrar, "update_patient", change,
+        status=409, code="stale_revision", key="synthetic-registry-update-002",
+    )
+    after = api_ok(registrar, "read_patient", selection)
+    assert after["birth_date"] == SYNTHETIC_CORRECTED_DOB
+    assert after["revision"] == updated["revision"]
+
+    resource = f"/api/resource/{quote('Registry Patient Role', safe='')}/{quote(patient_id, safe='')}"
+    for session in (manager, registrar):
+        status, _ = session.request("GET", resource)
+        check_status("raw patient resource denied", status, (403, 404))
+        status, _ = session.request("PUT", resource, {"birth_date": SYNTHETIC_DOB}, csrf=session.csrf)
+        check_status("raw patient mutation denied", status, (403, 404))
+    updated_search = api_ok(registrar, "search_candidates", {
+        **search, "birth_date": SYNTHETIC_CORRECTED_DOB,
+    })
+    assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
+    print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

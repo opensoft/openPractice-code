@@ -1,0 +1,1 @@
+"""Registry Audit Key DocType."""

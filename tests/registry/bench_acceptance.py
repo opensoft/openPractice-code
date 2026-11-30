@@ -90,6 +90,7 @@ def seed(site, sites_path):
     """Use real Frappe document validation and the running site database."""
     import frappe
 
+    from open_practice.registry.audit import initialize_practice_anchor
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
 
@@ -163,6 +164,10 @@ def seed(site, sites_path):
                 )
         frappe.db.commit()
 
+        for practice in (PRACTICE_A, PRACTICE_B):
+            initialize_practice_anchor(practice)
+        frappe.db.commit()
+
         assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
         assert frappe.db.get_value("Registry Roster Binding", BINDING_A, "user") == REGISTRAR
         assert frappe.db.get_value("Registry Staff Grant", GRANT_A, "active") == 1
@@ -196,6 +201,86 @@ def seed(site, sites_path):
         frappe.destroy()
 
 
+
+def assert_audit_evidence(frappe, audit, patient_id):
+    rows, events = audit_fixture_events(frappe)
+    audit.verify_practice(PRACTICE_A)
+    scoped = [
+        row for row in events
+        if patient_id in row["subjects"] and row["actor_id"] == BINDING_A and row["role"] == ROLE
+    ]
+    for action in ("search_candidates", "read_patient"):
+        assert any(row["action"] == action for row in scoped), f"No attributable {action} event."
+
+    registrations = [
+        row for row in scoped
+        if row["action"] == "register_patient" and "after" in row["values"]
+    ]
+    updates = [
+        row for row in scoped
+        if row["action"] == "update_patient" and "before" in row["values"]
+    ]
+    assert len(registrations) == 1, "Retransmission posted another registration."
+    assert len(updates) == 1, "Unexpected patient update evidence count."
+    register = registrations[0]
+    change = updates[0]
+    assert register["source"] == change["source"] == "staff_api"
+    assert change["reason_code"] == "verified_correction"
+    assert register["request_id"] and change["request_id"] and change["occurred_at"]
+    assert audit._decrypt_value(PRACTICE_A, register["values"]["after"])["birth_date"] == SYNTHETIC_DOB
+    assert audit._decrypt_value(PRACTICE_A, change["values"]["before"])["birth_date"] == SYNTHETIC_DOB
+    assert (
+        audit._decrypt_value(PRACTICE_A, change["values"]["after"])["birth_date"]
+        == SYNTHETIC_CORRECTED_DOB
+    )
+    for event in events:
+        metadata = json.dumps(event, ensure_ascii=False)
+        assert "Évidence" not in metadata and SYNTHETIC_DOB not in metadata
+        assert SYNTHETIC_CORRECTED_DOB not in metadata
+    before_value_id = change["values"]["before"]["value_id"]
+    ciphertext = frappe.db.get_value("Registry Audit Value", before_value_id, "ciphertext")
+    assert ciphertext and SYNTHETIC_DOB not in ciphertext
+    assert frappe.db.get_value("Registry Audit Key", before_value_id, "wrapped_key")
+
+    def require_detected(label, damage):
+        try:
+            damage()
+            try:
+                audit.verify_practice(PRACTICE_A)
+            except audit.AuditUnavailable:
+                return
+            raise AssertionError(f"Verifier accepted {label}.")
+        finally:
+            frappe.db.rollback()
+
+    def alter_metadata():
+        altered = {**events[-1], "actor_id": "synthetic-forged-roster"}
+        frappe.db.set_value("Registry Audit Event", rows[-1]["name"], "metadata", json.dumps(altered))
+
+    require_detected("modified event metadata", alter_metadata)
+    require_detected(
+        "missing encrypted value",
+        lambda: frappe.db.delete("Registry Audit Value", {"name": before_value_id}),
+    )
+    require_detected(
+        "audit chain truncation",
+        lambda: frappe.db.delete("Registry Audit Event", {"name": rows[-1]["name"]}),
+    )
+    audit.verify_practice(PRACTICE_A)
+
+
+def audit_fixture_events(frappe):
+    rows = frappe.get_all(
+        "Registry Audit Event",
+        filters={"practice": PRACTICE_A},
+        fields=["name", "metadata"],
+        order_by="sequence asc",
+    )
+    return rows, [
+        json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+        for row in rows
+    ]
+
 # The bench copies this fixture into the installed package only on its disposable site.
 # The source is outside setuptools package discovery and has no production route.
 if __name__ == PROBE_MODULE:
@@ -221,6 +306,29 @@ if __name__ == PROBE_MODULE:
             "practice_id": actor.practice_id,
             "office_id": actor.office_id,
         }
+
+
+    @frappe.whitelist(methods=["POST"])
+    def audit_fixture(action, patient_id=None):
+        from open_practice.registry import audit
+
+        require_disposable_site(frappe)
+        if frappe.session.user != SYSTEM_MANAGER:
+            raise frappe.PermissionError("Only the disposable manager can run this fixture.")
+        path = audit._anchor_path(PRACTICE_A)
+        held = path.with_name(path.name + ".fixture-held")
+        if action == "pause":
+            assert path.is_file() and not held.exists()
+            path.rename(held)
+        elif action == "restore":
+            assert held.is_file() and not path.exists()
+            held.rename(path)
+        elif action == "inspect":
+            assert isinstance(patient_id, str) and patient_id
+            assert_audit_evidence(frappe, audit, patient_id)
+        else:
+            raise frappe.PermissionError("Unknown audit fixture check.")
+        return {"passed": True}
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -414,7 +522,9 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert message.get("code") == code and message.get("request_id"), "Unexpected error envelope."
     assert "result" not in message, "A failed request disclosed a registry result."
     assert not {"exception", "exc", "_server_messages"} & response.keys(), "Error leaked details."
-    assert "Évidence" not in json.dumps(response, ensure_ascii=False), "Error echoed a patient value."
+    rendered = json.dumps(response, ensure_ascii=False)
+    assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
+    assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest):
@@ -513,7 +623,53 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest):
         **search, "birth_date": SYNTHETIC_CORRECTED_DOB,
     })
     assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
+    check_audit_boundary(registrar, manager, selection, updated)
     print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
+
+
+def check_audit_boundary(registrar, manager, selection, updated):
+    fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
+
+    def run_fixture(action, *, patient_id=None):
+        status, body = manager.request(
+            "POST", fixture_path, {"action": action, "patient_id": patient_id}, csrf=manager.csrf,
+        )
+        check_status(f"disposable audit fixture {action}", status, 200)
+        assert body.get("message", {}).get("passed") is True
+
+    run_fixture("inspect", patient_id=selection["patient_id"])
+    status, _ = registrar.request(
+        "POST", fixture_path, {"action": "inspect", "patient_id": selection["patient_id"]},
+        csrf=registrar.csrf,
+    )
+    check_status("registrar cannot invoke audit inspector", status, 403)
+
+    run_fixture("pause")
+    try:
+        api_error(
+            registrar, "read_patient", selection, status=503, code="temporarily_unavailable",
+        )
+        api_error(
+            registrar,
+            "update_patient",
+            {
+                **selection,
+                "expected_revision": updated["revision"],
+                "changes": {"birth_date": "1990-01-17"},
+                "reason_code": "verified_correction",
+            },
+            status=503,
+            code="temporarily_unavailable",
+            key="synthetic-registry-audit-outage",
+        )
+    finally:
+        run_fixture("restore")
+
+    after = api_ok(registrar, "read_patient", selection)
+    assert after["revision"] == updated["revision"], "Audit outage committed a revision."
+    assert after["birth_date"] == updated["birth_date"], "Audit outage committed a value."
+    run_fixture("inspect", patient_id=selection["patient_id"])
+    print("PASS: Attributable encrypted audit evidence, tamper detection and fail-closed API")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

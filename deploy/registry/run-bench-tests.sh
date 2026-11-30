@@ -140,6 +140,10 @@ docker exec "$bench" bash -euc '
   bench --site "$site" install-app open_practice
   bench --site "$site" migrate --skip-search-index
   bench --site "$site" set-config -p registry_bench_acceptance 1
+  mkdir -m 700 /home/frappe/registry-audit-anchor
+  python_audit_key=$(env/bin/python -c "import secrets; print(secrets.token_hex(32))")
+  bench --site "$site" set-config registry_audit_key "$python_audit_key"
+  bench --site "$site" set-config registry_audit_anchor_dir /home/frappe/registry-audit-anchor
   bench use "$site"
 ' _ "$site"
 

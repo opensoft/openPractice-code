@@ -1,0 +1,1 @@
+"""Versioned staff registry endpoints."""

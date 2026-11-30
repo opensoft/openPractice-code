@@ -1,0 +1,89 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Patient Role",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "office",
+    "party",
+    "active",
+    "revision_token",
+    "administrative_sex",
+    "preferred_name",
+    "preferred_language",
+    "gender_identity",
+    "pronouns"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "office",
+      "fieldtype": "Link",
+      "label": "Office",
+      "options": "Registry Office",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party",
+      "fieldtype": "Link",
+      "label": "Party",
+      "options": "Registry Party",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    },
+    {
+      "fieldname": "revision_token",
+      "fieldtype": "Data",
+      "label": "Revision",
+      "reqd": 1,
+      "length": 32
+    },
+    {
+      "fieldname": "administrative_sex",
+      "fieldtype": "Select",
+      "label": "Administrative Sex",
+      "options": "female\nmale\nother\nunknown",
+      "reqd": 1
+    },
+    {
+      "fieldname": "preferred_name",
+      "fieldtype": "Data",
+      "label": "Preferred Name"
+    },
+    {
+      "fieldname": "preferred_language",
+      "fieldtype": "Data",
+      "label": "Preferred Language"
+    },
+    {
+      "fieldname": "gender_identity",
+      "fieldtype": "Data",
+      "label": "Self-reported Gender Identity"
+    },
+    {
+      "fieldname": "pronouns",
+      "fieldtype": "Data",
+      "label": "Self-reported Pronouns"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

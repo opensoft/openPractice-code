@@ -17,6 +17,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Run portable unit checks
-        run: PYTHONPATH=src python3 -m unittest discover -s tests/registry -v
+        run: |
+          python3 -m venv "$RUNNER_TEMP/registry-tests"
+          "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --disable-pip-version-check 'cryptography==50.0.0'
+          PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest discover -s tests/registry -v
       - name: Verify the pinned bench
         run: bash deploy/registry/run-bench-tests.sh

@@ -14,6 +14,7 @@ def resolve_staff_actor(
     practice_id: str,
     capability: str,
     office_id: str | None = None,
+    for_update: bool = False,
 ) -> RegistryActor:
     """Resolve current practice, office, roster and grant from the site's database.
 
@@ -32,29 +33,40 @@ def resolve_staff_actor(
     ):
         raise RegistryAccessDenied(DENIED)
 
-    if frappe.db.get_value("Registry Practice", practice_id, "active") != 1:
+    if frappe.db.get_value("Registry Practice", practice_id, "active", for_update=for_update) != 1:
         raise RegistryAccessDenied(DENIED)
     if office_id is not None and not frappe.db.get_value(
-        "Registry Office", {"name": office_id, "practice": practice_id, "active": 1}, "name"
+        "Registry Office", {"name": office_id, "practice": practice_id, "active": 1}, "name", for_update=for_update
     ):
         raise RegistryAccessDenied(DENIED)
 
-    bindings = frappe.get_all(
-        "Registry Roster Binding",
-        filters={"user": session_user_id, "practice": practice_id, "active": 1},
-        fields=["name", "party_id", "actor_kind"],
-        limit_page_length=2,
-    )
+    binding_filters = {"user": session_user_id, "practice": practice_id, "active": 1}
+    binding_fields = ["name", "party_id", "actor_kind"]
+    if for_update:
+        bindings = frappe.db.get_values(
+            "Registry Roster Binding", binding_filters, binding_fields,
+            as_dict=True, limit=2, for_update=True,
+        )
+    else:
+        bindings = frappe.get_all(
+            "Registry Roster Binding", filters=binding_filters,
+            fields=binding_fields, limit_page_length=2,
+        )
     if len(bindings) != 1:
         raise RegistryAccessDenied(DENIED)
 
     binding = bindings[0]
-    grants = frappe.get_all(
-        "Registry Staff Grant",
-        filters={"roster_binding": binding["name"], "capability": capability, "active": 1},
-        fields=["role", "office"],
-        order_by="name asc",
-    )
+    grant_filters = {"roster_binding": binding["name"], "capability": capability, "active": 1}
+    if for_update:
+        grants = frappe.db.get_values(
+            "Registry Staff Grant", grant_filters, ["role", "office"],
+            as_dict=True, order_by="name asc", for_update=True,
+        )
+    else:
+        grants = frappe.get_all(
+            "Registry Staff Grant", filters=grant_filters,
+            fields=["role", "office"], order_by="name asc",
+        )
     for record in grants:
         office = record["office"]
         grant = RegistryGrant(
@@ -78,7 +90,7 @@ def resolve_staff_actor(
 
 
 def authorize_request(
-    *, practice_id: str, capability: str, office_id: str | None = None
+    *, practice_id: str, capability: str, office_id: str | None = None, for_update: bool = False
 ) -> RegistryActor:
     """Require a live staff cookie session and CSRF header before a registry POST."""
     request = getattr(frappe.local, "request", None)
@@ -97,7 +109,8 @@ def authorize_request(
         ):
             raise RegistryAccessDenied(DENIED)
         return resolve_staff_actor(
-            session.user, practice_id=practice_id, capability=capability, office_id=office_id
+            session.user, practice_id=practice_id, capability=capability,
+            office_id=office_id, for_update=for_update,
         )
     except RegistryAccessDenied:
         frappe.flags.disable_traceback = True

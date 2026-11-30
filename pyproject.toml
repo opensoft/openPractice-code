@@ -7,6 +7,7 @@ name = "open_practice"
 version = "0.1.0"
 description = "openPractice practice operations"
 requires-python = ">=3.11"
+dependencies = ["cryptography>=50,<51"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

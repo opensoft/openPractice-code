@@ -1,0 +1,28 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Command Receipt",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "intent_digest",
+    "patient_id"
+  ],
+  "fields": [
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Intent Digest",
+      "reqd": 1
+    },
+    {
+      "fieldname": "patient_id",
+      "fieldtype": "Data",
+      "label": "Patient ID",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

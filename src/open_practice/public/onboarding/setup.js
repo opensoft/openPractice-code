@@ -190,6 +190,8 @@ function updateLinkFields() {
 
 function render(record) {
   if (!record || !record.office_name) return;
+  const practices = document.querySelector("#my-practices");
+  if (practices) practices.hidden = false;
   resetRegistryLookup();
   autofilled.clear();
   for (const field of ["npi", ...registryFields, "practice_type"]) {

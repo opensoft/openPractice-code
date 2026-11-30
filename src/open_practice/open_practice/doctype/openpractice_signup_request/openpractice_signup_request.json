@@ -11,6 +11,7 @@
     "window_started_at",
     "sent_count",
     "verified_at",
+    "self_service_creator",
     "invited_at",
     "invited_by"
   ],
@@ -48,6 +49,12 @@
       "fieldname": "verified_at",
       "label": "Verified at",
       "fieldtype": "Datetime"
+    },
+    {
+      "fieldname": "self_service_creator",
+      "label": "Self-service creator",
+      "fieldtype": "Check",
+      "default": "0"
     },
     {
       "fieldname": "invited_at",

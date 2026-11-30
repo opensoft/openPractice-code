@@ -17,3 +17,25 @@ if (location.pathname === "/login") {
     }
   });
 }
+
+if (location.pathname === "/me") {
+  document.addEventListener("DOMContentLoaded", async () => {
+    const account = document.querySelector(".my-account-container .account-info");
+    if (!account) return;
+    try {
+      const response = await fetch("/api/method/open_practice.frappe_account_signup.account_destination");
+      if (!response.ok) return;
+      const {route} = (await response.json()).message;
+      if (route !== "new-practice" && route !== "my-practices") return;
+      const row = document.createElement("div");
+      row.className = "col d-flex align-items-center";
+      const link = document.createElement("a");
+      link.href = "/" + route;
+      link.textContent = route === "new-practice" ? "New Practice" : "My Practices";
+      row.append(link);
+      account.append(row);
+    } catch {
+      // Keep the native account page available if the practice shortcut cannot load.
+    }
+  });
+}

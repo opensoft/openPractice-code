@@ -12,6 +12,8 @@
     <header><div><span>openPractice</span><a href="/logout">Sign out</a></div></header>
     <main>
       <h1>New Practice</h1>
+      {% if self_service %}<p>Use synthetic practice details in PracticeLab QA.</p>{% endif %}
+      {% if practice_access %}<p><a id="my-practices" href="/my-practices" hidden>My Practices</a></p>{% endif %}
       {% if staffing_qa %}<p><a href="/staffing-qa">Staffing QA</a></p>{% endif %}
       <form id="setup">
         <h2>Practice details</h2>
@@ -50,7 +52,7 @@
         <label id="action-label">Company action
           <select name="mode">
             <option>Create Company</option>
-            <option>Link existing Company</option>
+            {% if not self_service %}<option>Link existing Company</option>{% endif %}
           </select>
         </label>
         <div id="link-fields" hidden>

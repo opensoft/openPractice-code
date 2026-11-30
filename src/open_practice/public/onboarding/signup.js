@@ -85,22 +85,70 @@ if (signup) {
     verification = null;
     confirmation.hidden = true;
     signup.hidden = result.verified;
-    notice.textContent = result.verified
-      ? "Work email verified. A QA operator will review your request and send your invitation."
-      : "This link is no longer valid. Request another verification email if you still need to verify.";
+    if (result.verified) {
+      location.assign(result.next);
+    } else {
+      notice.textContent = "This link is no longer valid. Request another verification email or sign in.";
+    }
   });
   window.addEventListener("hashchange", showVerification);
   showVerification();
 }
 
-for (const form of document.querySelectorAll(".issue-invite")) {
-  handle(form, async () => {
-    const result = await send("issue_invite", {request_id: form.elements.request_id.value});
-    if (result.issued) {
-      form.remove();
-      notice.textContent = "Practice invitation queued.";
-    } else {
-      notice.textContent = "This address already has an account. Use the existing access process.";
+const join = document.querySelector("#join-practice");
+if (join) {
+  const signIn = document.querySelector("#join-sign-in");
+  const storageKey = "openpractice-provider-invitation";
+  const invitationPattern = /^#join=([0-9a-f]{64})\.([0-9a-f]{64})$/;
+  let invitation;
+
+  function showInvitation() {
+    let fragment = location.hash;
+    if (!fragment) {
+      try { fragment = sessionStorage.getItem(storageKey) || ""; } catch {}
     }
+    const match = invitationPattern.exec(fragment);
+    if (!match) return;
+    if (location.hash) history.replaceState(null, "", location.pathname);
+    invitation = {request_id: match[1], token: match[2]};
+    for (const id of ["request-signup", "confirm-signup", "access-options", "signed-in-options"]) {
+      const element = document.getElementById(id);
+      if (element) element.hidden = true;
+    }
+    join.hidden = false;
+    join.querySelector("button").focus();
+  }
+
+  handle(join, async () => {
+    const result = await send("accept_provider_invite", invitation);
+    if (result.status === "sign_in") {
+      try {
+        sessionStorage.setItem(storageKey, "#join=" + invitation.request_id + "." + invitation.token);
+        sessionStorage.setItem("openpractice-login-email", result.email);
+      } catch {
+        notice.textContent = "Sign in with your invited account, then reopen the invitation email.";
+      }
+      join.hidden = true;
+      signIn.hidden = false;
+      return;
+    }
+    try { sessionStorage.removeItem(storageKey); } catch {}
+    if (result.status === "joined") {
+      location.assign(result.next);
+    } else {
+      notice.textContent = result.status === "different_account"
+        ? "Sign in with the invited email address, then reopen the invitation."
+        : "This invitation has expired or has already been accepted.";
+    }
+  });
+  window.addEventListener("hashchange", showInvitation);
+  showInvitation();
+}
+
+for (const form of document.querySelectorAll(".invite-provider")) {
+  handle(form, async () => {
+    await send("invite_provider", Object.fromEntries(new FormData(form)));
+    form.reset();
+    notice.textContent = "Provider invitation queued.";
   });
 }

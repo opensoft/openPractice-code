@@ -56,9 +56,10 @@ after reloading the page.
 
 ### New Practice and openHR
 
-Invite the first practice user as a Frappe Website User with the **OpenPractice
-Practice Administrator** role. The user signs in at `/new-practice`. The first
-release allows one practice setup per invited administrator.
+On PracticeLab QA, start at `/start` and verify a work email. Set a password
+and create one synthetic practice at `/new-practice`. The creator is the
+practice owner and can invite a provider from **My Practices**. The provider
+accepts through the email invitation and sees that same practice in **My Practices**.
 
 Use a dedicated synthetic openHR site. Its `Company` DocType must have the
 unique `custom_openpractice_request_id` Data field before enabling connection.

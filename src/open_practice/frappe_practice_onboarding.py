@@ -11,6 +11,7 @@ from open_practice.openhr_company import CompanyConflict, CompanyConnector, Comp
 
 
 DOCTYPE = "OpenPractice Practice Setup"
+SIGNUP_REQUEST = "OpenPractice Signup Request"
 ROLE = "OpenPractice Practice Administrator"
 SETUP_FIELDS = {"office_name": 140, "office_address": 500, "legal_entity_name": 120}
 PUBLIC_FIELDS = (
@@ -22,6 +23,10 @@ PUBLIC_FIELDS = (
 def require_admin():
     if not enabled() or ROLE not in frappe.get_roles():
         raise frappe.PermissionError
+
+
+def self_service_creator(user):
+    return bool(frappe.db.get_value(SIGNUP_REQUEST, {"email": user}, "self_service_creator"))
 
 
 def _required(value, size):
@@ -139,6 +144,8 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
 @frappe.whitelist(methods=["POST"])
 def connect_company(mode, company_id=None, confirmed=False):
     require_admin()
+    if mode == "Link existing Company" and self_service_creator(frappe.session.user):
+        raise frappe.PermissionError
     draft = _draft(lock=True)
     if not draft:
         frappe.throw("Save the practice first.")

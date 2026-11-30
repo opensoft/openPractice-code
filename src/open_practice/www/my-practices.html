@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="practicelab-csrf" content="{{ csrf_token }}">
+  <title>My Practices · openPractice</title>
+  <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+  <script src="/assets/open_practice/onboarding/signup.js" defer></script>
+</head>
+<body>
+  <header><div><span>openPractice</span><a href="/logout">Sign out</a></div></header>
+  <main>
+    <h1>My Practices</h1>
+    <p><a href="/me">My Account</a>{% if can_create %} · <a href="/new-practice">New Practice</a>{% endif %}</p>
+    {% for practice in practices %}
+    <section class="onboarding-panel" data-practice="{{ practice.name | e }}">
+      <h2>{{ practice.legal_entity_name | e }}</h2>
+      <p>{{ practice.office_name | e }} · {{ practice.role }}</p>
+      {% if practice.role == "Owner" %}
+      <form class="invite-provider">
+        <input name="practice" type="hidden" value="{{ practice.name | e }}">
+        <label>Provider work email <input name="email" type="email" maxlength="140" required></label>
+        <button type="submit" disabled>Invite provider</button>
+      </form>
+      {% endif %}
+    </section>
+    {% else %}
+    <p>Your practices will appear here after you create or join one.</p>
+    {% endfor %}
+    <p id="notice" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

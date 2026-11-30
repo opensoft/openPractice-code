@@ -16,16 +16,18 @@
   <main>
     <h1>{% if signed_in %}openPractice{% else %}Sign in or sign up{% endif %}</h1>
     {% if signed_in %}
-    <a href="/new-practice">Open New Practice</a>
+    <p id="signed-in-options">
+      {% if can_create %}<a href="/new-practice">New Practice</a> · {% endif %}<a href="/my-practices">My Practices</a>
+    </p>
     {% else %}
     <form id="request-signup" method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
-      <p>Enter your work email to get started.</p>
+      <p>Enter your work email to sign in or create a synthetic practice.</p>
       <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
       <button type="submit" disabled>Next</button>
     </form>
     <section id="access-options" class="onboarding-panel" aria-labelledby="access-title" hidden>
       <h2 id="access-title" tabindex="-1">Continue with openPractice</h2>
-      <p>Already have an account? <a id="continue-to-login" href="/login?redirect-to=%2Fnew-practice">Sign in with your password</a>.</p>
+      <p>Already have an account? <a id="continue-to-login" href="/login">Sign in with your password</a>.</p>
       <p>New to openPractice? If your request is eligible, check your inbox for a verification link.</p>
       <button id="change-email" type="button">Change email or try again</button>
     </section>
@@ -33,9 +35,13 @@
       <p>Confirm that you requested access with this work email.</p>
       <button type="submit">Verify work email</button>
     </form>
+    {% endif %}
+    <form id="join-practice" hidden>
+      <button type="submit">Accept practice invitation</button>
+    </form>
+    <a id="join-sign-in" href="/login?redirect-to=%2Fstart" hidden>Sign in to accept the invitation</a>
     <noscript><p>Enable JavaScript to continue.</p></noscript>
     <p id="notice" role="status" aria-live="polite"></p>
-    {% endif %}
   </main>
 </body>
 </html>

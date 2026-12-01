@@ -86,6 +86,8 @@ class TLSFaultServer(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     context = SSLContext(PROTOCOL_TLS_SERVER)
-    context.load_cert_chain("/tmp/openhr-proxy.crt", "/tmp/openhr-proxy.key")
+    context.load_cert_chain(
+        "/etc/practicelab-openhr-proxy/cert.pem", "/etc/practicelab-openhr-proxy/key.pem",
+    )
     with TLSFaultServer(("127.0.0.1", 8011), context) as server:
         server.serve_forever()

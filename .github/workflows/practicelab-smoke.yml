@@ -106,14 +106,18 @@ jobs:
           proxy_tls=$(mktemp -d)
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
             -addext 'subjectAltName=IP:127.0.0.1' -keyout "$proxy_tls/key.pem" -out "$proxy_tls/cert.pem"
-          docker cp "$proxy_tls/key.pem" practice:/tmp/openhr-proxy.key
-          docker cp "$proxy_tls/cert.pem" practice:/tmp/openhr-proxy.crt
+          docker exec -u root practice sh -euc '
+            install -d -m 0750 -o root -g "$(id -gn frappe)" /etc/practicelab-openhr-proxy
+          '
+          docker cp "$proxy_tls/key.pem" practice:/etc/practicelab-openhr-proxy/key.pem
+          docker cp "$proxy_tls/cert.pem" practice:/etc/practicelab-openhr-proxy/cert.pem
           rm -- "$proxy_tls/key.pem" "$proxy_tls/cert.pem"
           rmdir -- "$proxy_tls"
           docker exec -u root practice sh -euc '
-            chown frappe:frappe /tmp/openhr-proxy.key
-            chmod 0600 /tmp/openhr-proxy.key
-            install -m 0644 /tmp/openhr-proxy.crt /usr/local/share/ca-certificates/openhr-proxy.crt
+            proxy=/etc/practicelab-openhr-proxy
+            chown "root:$(id -gn frappe)" "$proxy/key.pem" "$proxy/cert.pem"
+            chmod 0640 "$proxy/key.pem" "$proxy/cert.pem"
+            install -m 0644 "$proxy/cert.pem" /usr/local/share/ca-certificates/openhr-proxy.crt
             update-ca-certificates
           '
           docker cp deploy/practicelab/openhr_fault_proxy.py practice:/tmp/openhr_fault_proxy.py

@@ -1,8 +1,9 @@
 """Read the openHR scheduling projections over Frappe REST for AP-11."""
 
 import json
+from http.client import HTTPException
 from datetime import datetime
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -70,7 +71,7 @@ class FrappeClient:
         except HTTPError as error:
             with error:
                 raise FrappeHTTPError(error.code) from None
-        except (URLError, TimeoutError):
+        except (OSError, HTTPException):
             raise OpenHRError("Could not reach openHR.") from None
         except (ValueError, KeyError, TypeError):
             raise OpenHRError("openHR returned an invalid REST response.") from None

@@ -164,7 +164,8 @@ def poll_teams(run_id):
 
 def _openhr(config, company, contracts, progress):
     response = subprocess.run(
-        [sys.executable, "-m", "open_practice.qa_openhr"],
+        ["python", "-m", "open_practice.qa_openhr"],
+        executable=sys.executable,
         input=json.dumps({"company": company, "contracts": contracts, "actors": config["openhr_actors"]}),
         capture_output=True, text=True, cwd=str(Path(frappe.get_site_path()).resolve().parent),
         timeout=JOB_TIMEOUT - 30,

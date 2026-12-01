@@ -135,7 +135,8 @@ def _run(settings, tokens, contracts_dir, history, progress):
                         "endDateTime": period.ends_at.isoformat()})
 
     def published_users():
-        return {uid for uid, _ in adapter._published_shifts().values()}
+        shifts, _ = adapter._published_schedule()
+        return {uid for uid, _ in shifts.values()}
 
     def read():
         observation = checks.read(adapter)

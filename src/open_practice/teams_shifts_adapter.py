@@ -73,6 +73,36 @@ def _worked_windows(window, breaks):
         yield TimeWindow(start, window.ends_at)
 
 
+def _attributed_windows(worked, scheduled, competing):
+    """Partition a worked interval into site-attributed and ambiguous portions."""
+    windows = [window for window in (*scheduled, *competing) if window.overlaps(worked)]
+    boundaries = {worked.starts_at, worked.ends_at}
+    for window in windows:
+        boundaries.update((max(worked.starts_at, window.starts_at), min(worked.ends_at, window.ends_at)))
+    boundaries = sorted(boundaries)
+    for start, end in zip(boundaries, boundaries[1:]):
+        if any(window.starts_at <= start < window.ends_at for window in scheduled):
+            yield TimeWindow(start, end), any(window.starts_at <= start < window.ends_at for window in competing)
+
+
+def _shift_signature(user_id, assignment):
+    return [user_id, assignment.window.starts_at.isoformat(), assignment.window.ends_at.isoformat()]
+
+
+def _scheduled_windows(snapshots):
+    assigned = {}
+    for snapshot in snapshots:
+        for assignment in snapshot.assignments:
+            assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+    return assigned
+
+
+def _contains_punch(windows, instant, direction):
+    if direction == "out":
+        return any(window.starts_at < instant <= window.ends_at for window in windows)
+    return any(window.starts_at <= instant < window.ends_at for window in windows)
+
+
 class TeamsShiftsAdapter:
     """Read one scheduling group and its mapped workers in a finite roster window."""
 
@@ -103,6 +133,15 @@ class TeamsShiftsAdapter:
                 "(correlation TEXT PRIMARY KEY, requirements TEXT NOT NULL, existing_shifts TEXT NOT NULL, "
                 "open_shift_id TEXT UNIQUE)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS staffing_poll "
+                "(slot INTEGER PRIMARY KEY CHECK (slot = 1), issued INTEGER NOT NULL, accepted INTEGER NOT NULL)"
+            )
+            db.execute("INSERT OR IGNORE INTO staffing_poll VALUES (1, 0, 0)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS competing_assignment (staff_id TEXT, starts_at TEXT, ends_at TEXT, "
+                "PRIMARY KEY (staff_id, starts_at, ends_at))"
+            )
 
     @contextmanager
     def _transaction(self):
@@ -116,11 +155,15 @@ class TeamsShiftsAdapter:
     def _assignment(self, worker, window):
         return StaffingAssignment(worker.staff_id, self._roster.location, worker.role, worker.qualification, window)
 
-    def _published_shifts(self):
+    def _published_schedule(self, *, scope=None, include_ending=False):
         assignments = {}
-        for shift_id, row in self._client.rows("shifts").items():
-            if row.get("schedulingGroupId") != self._roster.scheduling_group_id:
-                continue
+        competing = set()
+        scope = scope or self._roster.window
+        starts = scope.starts_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        ends = scope.ends_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        end_operator = "ge" if include_ending else "gt"
+        overlap = f"sharedShift/startDateTime lt {ends} and sharedShift/endDateTime {end_operator} {starts}"
+        for shift_id, row in self._client.rows("shifts", filter_query=overlap).items():
             shared = row.get("sharedShift")
             # A copied or incomplete shift may lack an assignee. Count only mapped Graph users.
             user_id = row.get("userId")
@@ -128,20 +171,25 @@ class TeamsShiftsAdapter:
             if shared is None or worker is None:
                 continue
             window = _shift_window(shared)
-            if window.overlaps(self._roster.window):
+            if not (window.overlaps(scope) or (include_ending and window.ends_at == scope.starts_at)):
+                continue
+            if row.get("schedulingGroupId") == self._roster.scheduling_group_id:
                 assignments[shift_id] = (user_id, self._assignment(worker, window))
-        return assignments
+            else:
+                competing.add((worker.staff_id, window.starts_at.isoformat(), window.ends_at.isoformat()))
+        return assignments, competing
 
-    def _snapshots(self, db, assignments):
+    def _snapshots(self, db, assignments=None):
         history = db.execute("SELECT * FROM observation ORDER BY sequence").fetchall()
-        serialized = json.dumps([assignment_fields(item) for item in assignments])
-        if not history or history[-1][2] != serialized:
-            instant = datetime.now(timezone.utc)
-            if history:
-                instant = max(instant, _timestamp(history[-1][1]))
-            row = (len(history) + 1, instant.isoformat(), serialized)
-            db.execute("INSERT INTO observation VALUES (?, ?, ?)", row)
-            history.append(row)
+        if assignments is not None:
+            serialized = json.dumps([assignment_fields(item) for item in assignments])
+            if not history or history[-1][2] != serialized:
+                instant = datetime.now(timezone.utc)
+                if history:
+                    instant = max(instant, _timestamp(history[-1][1]))
+                row = (len(history) + 1, instant.isoformat(), serialized)
+                db.execute("INSERT INTO observation VALUES (?, ?, ?)", row)
+                history.append(row)
         return tuple(
             RosterSnapshot(
                 f"teams-shifts/{self._roster.series}/{sequence}", _timestamp(instant), "microsoft-graph",
@@ -157,16 +205,10 @@ class TeamsShiftsAdapter:
             for sequence, instant, serialized in history
         )
 
-    def _coverage_links(self, db, shifts):
-        requests = {
-            ref: (correlation, json.loads(requirements), frozenset(json.loads(prior)))
-            for correlation, requirements, prior, ref in db.execute("SELECT * FROM coverage_request")
-            if ref is not None
-        }
-        if not requests:
-            return ()
+    @staticmethod
+    def _coverage_links(requests, shifts, claims):
         matches = {}
-        for claim in self._client.rows("openShiftChangeRequests").values():
+        for claim in claims.values():
             match = requests.get(claim.get("openShiftId"))
             if match is None or claim.get("state") != "approved":
                 continue
@@ -174,7 +216,9 @@ class TeamsShiftsAdapter:
             window = TimeWindow(_timestamp(fields["starts_at"]), _timestamp(fields["ends_at"]))
             candidates = [
                 assignment for key, (user_id, assignment) in shifts.items()
-                if key not in prior and user_id == claim.get("senderUserId")
+                if user_id == claim.get("senderUserId")
+                and (prior.get(key) != _shift_signature(user_id, assignment) if isinstance(prior, dict)
+                     else key not in prior)
                 and assignment.window.starts_at <= window.starts_at
                 and assignment.window.ends_at >= window.ends_at
                 and (assignment.role, assignment.qualification) == (fields["role"], fields["qualification"])
@@ -184,15 +228,14 @@ class TeamsShiftsAdapter:
         links = [(next(iter(claims)), assignment) for assignment, claims in matches.items() if len(claims) == 1]
         return tuple(sorted(links, key=lambda link: (link[0], link[1].staff_id)))
 
-    def _attendance(self, snapshots):
+    def _attendance(self, snapshots, shifts, timecards, competing):
         roster = self._roster.window
-        assigned = {}
-        for snapshot in snapshots:
-            for assignment in snapshot.assignments:
-                assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+        assigned = _scheduled_windows(snapshots)
         worked = []
-        unresolved = []
-        for ref, row in self._client.rows("timeCards").items():
+        unresolved = set()
+        punches_by_staff = {}
+        has_approved_timecard = False
+        for ref, row in timecards.items():
             worker = self._workers.get(row.get("userId"))
             windows = assigned.get(worker.staff_id) if worker else None
             if not windows:
@@ -200,48 +243,105 @@ class TeamsShiftsAdapter:
             start, end = _punch(row, "clockInEvent"), _punch(row, "clockOutEvent")
             if start is None or start >= roster.ends_at or (end is not None and end <= roster.starts_at):
                 continue
+            punches_by_staff.setdefault(worker.staff_id, []).append((start, end))
             if row.get("state") != "clockedOut" or row.get("confirmedBy") != "manager" or end is None:
-                unresolved.append(f"timeCard/{ref}")
+                unresolved.add(f"timeCard/{ref}")
                 continue
             card = TimeWindow(start, end)
             if not any(window.overlaps(card) for window in windows):
-                unresolved.append(f"timeCard/{ref}")
+                unresolved.add(f"timeCard/{ref}")
                 continue
+            has_approved_timecard = True
+            elsewhere = competing.get(worker.staff_id, ())
+            attributed = []
             for window in _worked_windows(card, row.get("breaks") or ()):
                 left, right = max(window.starts_at, roster.starts_at), min(window.ends_at, roster.ends_at)
-                if left < right:
-                    worked.append(self._assignment(worker, TimeWindow(left, right)))
-        if not worked:
+                if left >= right:
+                    continue
+                for portion, ambiguous in _attributed_windows(TimeWindow(left, right), windows, elsewhere):
+                    if ambiguous:
+                        unresolved.add(f"timeCard/{ref}")
+                    elif attributed and attributed[-1].ends_at == portion.starts_at:
+                        attributed[-1] = TimeWindow(attributed[-1].starts_at, portion.ends_at)
+                    else:
+                        attributed.append(portion)
+            worked.extend(self._assignment(worker, window) for window in attributed)
+        if not has_approved_timecard:
             return None
+        for ref, (_, assignment) in shifts.items():
+            if not any(
+                start < assignment.window.ends_at and (end is None or assignment.window.starts_at < end)
+                for start, end in punches_by_staff.get(assignment.staff_id, ())
+            ):
+                unresolved.add(f"shift/{ref}")
         return ApprovedAttendance(snapshots[-1].reference, tuple(worked), tuple(sorted(unresolved)))
 
     def get_staffing(self, roster_series):
         if roster_series != self._roster.series:
             raise ValueError("Unknown Teams Shifts roster series.")
         try:
-            with self._transaction() as db:
-                shifts = self._published_shifts()
-                assignments = tuple(sorted(
-                    {assignment for _, assignment in shifts.values()},
-                    key=lambda item: (item.window.starts_at, item.staff_id, item.window.ends_at),
-                ))
-                snapshots = self._snapshots(db, assignments)
-                links = self._coverage_links(db, shifts) if len(snapshots) > 1 else ()
-                attendance = self._attendance(snapshots)
-                return StaffScheduleEvidence(snapshots[0], snapshots[1:], attendance, links)
+            return self._read_staffing()
         except (AttributeError, KeyError, TypeError, ValueError):
             raise TeamsShiftsError("Microsoft Graph returned invalid staffing evidence.") from None
+
+    def _read_staffing(self):
+        # Issue a durable sequence before fetching. A slow poll cannot overwrite a newer accepted read.
+        with self._transaction() as db:
+            db.execute("UPDATE staffing_poll SET issued = issued + 1 WHERE slot = 1")
+            poll, = db.execute("SELECT issued FROM staffing_poll WHERE slot = 1").fetchone()
+            requests = {
+                ref: (correlation, json.loads(requirements), json.loads(prior))
+                for correlation, requirements, prior, ref in db.execute("SELECT * FROM coverage_request")
+                if ref is not None
+            }
+
+        shifts, elsewhere = self._published_schedule()
+        claims = self._client.rows("openShiftChangeRequests") if requests else {}
+        timecards = self._client.rows("timeCards")
+        assignments = tuple(sorted(
+            {assignment for _, assignment in shifts.values()},
+            key=lambda item: (item.window.starts_at, item.staff_id, item.window.ends_at),
+        ))
+
+        with self._transaction() as db:
+            result = db.execute("UPDATE staffing_poll SET accepted = ? WHERE slot = 1 AND accepted < ?", (poll, poll))
+            if not result.rowcount:
+                raise TeamsShiftsError("A more recent Teams Shifts staffing read completed. Retry the read.")
+            snapshots = self._snapshots(db, assignments)
+            links = self._coverage_links(requests, shifts, claims) if len(snapshots) > 1 else ()
+            db.executemany("INSERT OR IGNORE INTO competing_assignment VALUES (?, ?, ?)", sorted(elsewhere))
+            competing = self._competing_windows(db)
+            attendance = self._attendance(snapshots, shifts, timecards, competing)
+            return StaffScheduleEvidence(snapshots[0], snapshots[1:], attendance, links)
+
+    @staticmethod
+    def _competing_windows(db, current=()):
+        competing = {}
+        for staff_id, starts, ends in set(db.execute("SELECT * FROM competing_assignment")).union(current):
+            competing.setdefault(staff_id, []).append(TimeWindow(_timestamp(starts), _timestamp(ends)))
+        return competing
 
     def get_clock_events(self, window):
         events = []
         try:
-            for ref, row in self._client.rows("timeCards").items():
+            shifts, elsewhere = self._published_schedule(scope=window, include_ending=True)
+            timecards = self._client.rows("timeCards")
+            with self._transaction() as db:
+                assigned = _scheduled_windows(self._snapshots(db))
+                competing = self._competing_windows(db, elsewhere)
+            for _, assignment in shifts.values():
+                assigned.setdefault(assignment.staff_id, set()).add(assignment.window)
+            for ref, row in timecards.items():
                 worker = self._workers.get(row.get("userId"))
                 if not worker:
                     continue
+                scheduled = assigned.get(worker.staff_id, ())
+                elsewhere = competing.get(worker.staff_id, ())
                 for direction, field in (("in", "clockInEvent"), ("out", "clockOutEvent")):
                     instant = _punch(row, field)
-                    if instant is not None and window.starts_at <= instant < window.ends_at:
+                    if (instant is not None and window.starts_at <= instant < window.ends_at
+                            and _contains_punch(scheduled, instant, direction)
+                            and not _contains_punch(elsewhere, instant, direction)):
                         events.append({
                             "reference": f"timeCard/{ref}/{direction}", "staff_id": worker.staff_id,
                             "at": instant.isoformat(), "direction": direction,
@@ -285,23 +385,28 @@ class TeamsShiftsAdapter:
             "endDateTime": request.window.ends_at.isoformat(),
             "openSlotCount": request.headcount, "theme": "blue", "activities": [],
         }
+        lookup = "SELECT requirements, open_shift_id FROM coverage_request WHERE correlation = ?"
         with self._transaction() as db:
-            stored = db.execute(
-                "SELECT requirements, open_shift_id FROM coverage_request WHERE correlation = ?", (correlation,)
-            ).fetchone()
-            if stored and stored[0] != requirements:
-                raise ValueError("An existing correlation ID has different coverage requirements.")
-            if stored and stored[1] is not None:
-                return
-            if stored is None:
-                try:
-                    prior = json.dumps(list(self._published_shifts()))
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    raise TeamsShiftsError("Microsoft Graph returned invalid shared shifts.") from None
-                # Commit the reservation before POST so an ambiguous failure never blindly reposts.
-                db.execute("INSERT INTO coverage_request VALUES (?, ?, ?, NULL)", (correlation, requirements, prior))
+            stored = db.execute(lookup, (correlation,)).fetchone()
+        if stored is None:
+            try:
+                shifts, _ = self._published_schedule()
+                prior = json.dumps({
+                    key: _shift_signature(user_id, assignment) for key, (user_id, assignment) in shifts.items()
+                })
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise TeamsShiftsError("Microsoft Graph returned invalid shared shifts.") from None
+            with self._transaction() as db:
+                # Recheck after the provider read. Only the caller holding a new reservation may POST.
+                stored = db.execute(lookup, (correlation,)).fetchone()
+                if stored is None:
+                    db.execute("INSERT INTO coverage_request VALUES (?, ?, ?, NULL)", (correlation, requirements, prior))
 
         if stored:
+            if stored[0] != requirements:
+                raise ValueError("An existing correlation ID has different coverage requirements.")
+            if stored[1] is not None:
+                return
             ref = self._recover_open_shift(request, draft)
         else:
             try:

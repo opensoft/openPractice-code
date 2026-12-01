@@ -36,7 +36,8 @@ def test_validate_returns_invalid_envelopes(tmp_path):
         path = tmp_path / f"{name}.837"
         path.write_text(payload, encoding="ascii")
         process = subprocess.run(
-            [sys.executable, "-m", "src.claimlab.x837p", "validate", str(path)],
+            ["python", "-m", "src.claimlab.x837p", "validate", str(path)],
+            executable=sys.executable,
             capture_output=True,
             text=True,
         )

@@ -259,3 +259,375 @@ directory.
 for staff, and the agreed administrative and clinical boundaries for telemedicine
 preparation. The existing Colorado claim and staffing drafts can attach after
 the basic appointment-to-wrap-up workflow is validated.
+
+## openHR scheduling adapter
+
+`OpenHRAdapter` uses Frappe REST to submit coverage requests and feed the
+existing AP-11 variance engine. It reads three DocTypes from the HR site.
+
+| DocType | Records used by openPractice |
+| --- | --- |
+| OpenPractice Roster Revision | Each submitted document is a full snapshot of one roster series, sequenced from 1. Sequence 1 is the frozen published roster. Later submissions are the revised roster. |
+| OpenPractice Coverage Request | One request keyed by a random correlation ID. The payload contains only the location, role, qualification, exact time window and headcount. Reposting with the same ID and requirements is safe. |
+| OpenPractice Attendance Reconciliation | Submitted reconciliations are sequenced from 1 for each roster revision. The latest reconciliation for the current revision supplies approved intervals and outstanding exception references. |
+
+Roster and attendance interval rows carry `staff_id`, `location`, `role`,
+`qualification`, `starts_at` and `ends_at`. Timestamps include the time
+zone. In a submitted newer roster, set `coverage_request` on each assignment
+that fills an open request. Preserve those links in later snapshots while the
+assignments remain effective. Coverage stays pending until the linked assignments
+in the current revised roster cover the requested role, qualification, headcount
+and exact interval. Draft roster and attendance records are ignored.
+
+### Run the provider conformance suite
+
+From the assembly checkout in PowerShell, use both the code and spec legs for
+this change. The suite reads the canonical schema from `CONTRACTS_DIR`.
+
+```powershell
+$env:CONTRACTS_DIR = Join-Path (Get-Location) 'spec/contracts'
+$env:PYTHONPATH = Join-Path (Get-Location) 'code/src'
+python -m pip install -r code/requirements-test.txt
+python -m unittest discover -s code/src/open_practice/tests -v
+```
+
+This runs the canonical fixtures, AP-10 and AP-11 tests, and the loopback
+openHR workflow. The adapter conformance assertions also run in both live
+openHR cases when the corresponding test environment is configured.
+
+### Run T-26
+
+The loopback rehearsal runs with the regular Python tests. It exercises the
+adapter's HTTP requests and the existing demand and variance engines. To run
+against a dedicated openHR test site, configure `OPENHR_T26_URL` and API key
+and secret pairs for two test users:
+
+- `OPENHR_T26_SERVICE_KEY` and `OPENHR_T26_SERVICE_SECRET` for a user with
+  **OpenPractice Scheduling Integration**.
+- `OPENHR_T26_MANAGER_KEY` and `OPENHR_T26_MANAGER_SECRET` for a different
+  user with **HR Manager**.
+
+If the test site needs the three DocTypes, run `scripts/setup_openhr_t26.py`
+once with `OPENHR_T26_SETUP_KEY` and `OPENHR_T26_SETUP_SECRET` for a test-site
+administrator. Assign the test users their roles after setup. The fixture
+writes uniquely scoped synthetic roster, coverage and attendance records. It
+submits the HR projections directly using the test manager's permissions.
+The native-record acceptance case below exercises the automatic projection.
+
+The live T-26 case is reported separately as
+`test_t26_against_openhr_test_site` and is skipped when no URL is configured.
+
+### Connect native openHR scheduling
+
+Install the `integrations/openhr_ext` companion app in the openHR bench after
+provisioning the three scheduling DocTypes. Copy the app directory to
+`apps/openhr_ext`, install it in the bench Python environment with
+`./env/bin/python -m pip install --no-deps -e apps/openhr_ext`, and add
+`openhr_ext` to `sites/apps.txt`. Run `bench --site <site> install-app openhr_ext`.
+
+In openHR, an HR Manager creates an **OpenPractice Native Roster** for one
+location and work date. Its worker mapping is keyed by native Employee ID.
+Each entry supplies the openPractice `staff_id`, `role` and `qualification`.
+Link the native Shift Assignments to this roster and submit them, then submit
+the roster to publish its frozen baseline. Submitting, changing or canceling a
+linked assignment updates the revised roster. A replacement links to the
+coverage request so the adapter can verify that it fills the requested shift.
+
+Submitted native Attendance supplies approved in and out times. The companion
+app matches the employee, shift type and date to the applicable assignment.
+When more than one assignment matches, select it explicitly on Attendance.
+The adapter reads any unresolved assignments alongside the approved intervals.
+
+For native T-26, set the conformance environment above and use the dedicated test-site credentials, including
+the setup account for creating synthetic employee and scheduling records. Set
+`OPENHR_T26_NATIVE=1` and run the case below with IANA time-zone data available
+to Python.
+
+```powershell
+python -m unittest -v open_practice.tests.test_openhr_native.OpenHRNativeSiteAcceptanceTest
+```
+
+## QuickBooks Time scheduling adapter
+
+`QuickBooksTimeAdapter` uses the documented QuickBooks Time (TSheets) v1
+API. It reads published shifts, scoped workers and qualifications, timed
+approved leave, and timecard evidence through the shared 1.0 contract.
+It posts an unassigned draft for a coverage request and waits for the
+provider's published assignment. Intuit is moving the classic Time
+experience into QuickBooks Online. Confirm that the tenant can use the
+documented Time v1 endpoints before connecting it. [QuickBooks Time API
+reference](https://tsheetsteam.github.io/api_docs/) · [Intuit migration
+notice](https://quickbooks.intuit.com/learn-support/en-us/help-article/time-tracking/classic-quickbooks-time-moving-quickbooks-online/L5tnv0Sms_US_en_US)
+
+Configure one calendar, workforce job-code mapping and account time zone per
+roster series. Supply the account's authorized workforce mapping by QuickBooks
+user ID. Each entry maps to one staff reference, role, qualification, skill
+level and a credential expiry date or an explicitly nonexpiring credential.
+A scheduled assignment counts only when the mapped worker's qualification
+matches the job code and is valid through the end of the shift.
+
+Pass an account-scoped bearer-token supplier to `QuickBooksTimeClient`.
+The application owns OAuth authorization, token renewal and storage. The
+Time v1 authorization is separate from the QuickBooks accounting connection.
+The client sends the bearer token only to the documented API origin or to the
+loopback fixture when explicitly configured. [Time v1 OAuth
+documentation](https://tsheetsteam.github.io/api_docs/#authentication)
+
+Keep one durable local SQLite history file per account, calendar and roster
+series. Capture the published baseline with `get_staffing(series)` before
+processing day-of changes. This freezes the first successful observation.
+Later observations append revisions, and restarts read the same history.
+A repeated request with the same correlation ID is idempotent. A retry
+after an ambiguous create looks for the corresponding provider event and
+keeps the request unresolved when the provider has yet to return it. Only a
+published, qualified assignment counts as confirmation. [Schedule events
+reference](https://tsheetsteam.github.io/api_docs/#schedule-events)
+
+`get_workers(window)`, `get_leave(window)`, and `get_clock_events(window)`
+return canonical messages. Date-only leave lacks an exact window and returns
+an unavailable-feed error when it affects the requested dates. Clock events
+reflect the boundaries of regular timecards. For approved attendance,
+the adapter requires closed, timed entries within the worker's
+`approved_to` date. Manual duration entries and unfinished or unapproved
+timecards remain unresolved in the reconciliation. [Time off request
+entries](https://tsheetsteam.github.io/api_docs/#time-off-request-entries) ·
+[Timesheet approval fields](https://tsheetsteam.github.io/api_docs/#the-timesheet-object)
+
+After setting up the shared conformance environment above, run the synthetic
+QuickBooks Time acceptance suite from the assembly checkout.
+
+```powershell
+python -m unittest -v open_practice.tests.test_quickbooks_time_adapter
+```
+
+The tests use a loopback HTTP fixture with synthetic workforce records and
+exercise the same conformance checks as the openHR T-26 tests.
+
+### Run live T-12
+
+The live case requires a dedicated Intuit test account with QuickBooks Time
+v1 API access and approvals enabled. Its token must belong to a manager or
+administrator who can manage schedules and timecards and approve time.
+Use three existing synthetic staff with time tracking enabled and no
+deliverable notification contacts. [Time v1 authorization](https://tsheetsteam.github.io/api_docs/#authentication) ·
+[Time approval API](https://tsheetsteam.github.io/api_docs/#approving-time)
+
+Set `OPENPRACTICE_T12_TIME_TOKEN` from the test account's secure token source.
+Set `OPENPRACTICE_T12_CONFIG` to a JSON file with non-secret test settings.
+
+- `account` is the test account's `client_url` from Time v1.
+- `calendar_id` and `jobcode_id` select the synthetic schedule calendar and the active regular workforce job code.
+- `user_ids` lists the original RN, callout RN, and float RN IDs in that order.
+- `date` is a completed local test date with an empty 09:00–09:30 calendar window.
+- `time_zone` is the account's IANA time zone.
+
+The runner verifies the tenant and checks that approval will apply only to
+timecards from this run. It posts and reads the draft through the adapter,
+publishes the float in Time, records two synthetic timecards, and verifies
+the approved attendance. The provider records remain available for inspection.
+
+```powershell
+python -m unittest -v open_practice.tests.test_quickbooks_time_live
+```
+
+## QuickBooks Online sandbox TimeActivity smoke test
+
+This Windows QA runner uses the QuickBooks Online Accounting sandbox API to
+create one synthetic, eight-minute, nonbillable employee TimeActivity and
+read it back by ID. It uses the existing record on subsequent runs against
+the same sandbox and state directory. Live QuickBooks Time v1 T-12 has its
+own runner and tenant authorization.
+
+Use a dedicated QA vault, a synthetic QuickBooks Online sandbox company, and
+a signed-in Azure CLI identity with access to read secrets and update the
+refresh grant. In the vault, store these JSON objects as secret values.
+
+- `openpractice-qbo-sandbox-app` with string fields `client_id` and `client_secret`.
+- `openpractice-qbo-sandbox-grant` with string fields `realm_id` and `refresh_token`.
+
+From the code checkout, provide the Python used to run Azure CLI if it lives
+in a separate environment. The runner needs IANA time-zone data when using a
+non-UTC zone. Use a private state directory outside the checkout and reuse it
+for every rerun so the runner can find the original receipt.
+
+```powershell
+$stateDir = Join-Path $env:LOCALAPPDATA 'openPractice/quickbooks-online-sandbox'
+python scripts/qbo_sandbox/timeactivity_smoke.py `
+  --vault-name '<qa-vault-name>' --subscription '<qa-subscription>' `
+  --azure-cli-python '<path-to-python-with-azure-cli>' `
+  --state-dir $stateDir --time-zone 'America/La_Paz'
+```
+
+The runner obtains an access token in memory and saves a replacement refresh
+token to the vault when Intuit returns one. Keep its receipt and connection lock
+in the state directory. The receipt carries the synthetic request and activity ID
+so a retry can resume after an interrupted create or verify an existing record.
+
+## Microsoft Teams Shifts adapter
+
+Use TeamsShiftsClient with a Microsoft Graph bearer-token supplier and the
+explicit team ID. Supply TeamsShiftsRoster with a series, site, scheduling
+group ID, and finite window. Map Teams user IDs to openPractice staff IDs,
+roles, and qualifications using TeamsShiftsWorker. Use a durable SQLite
+history file for each roster scope. Capture the initial shared roster with
+get_staffing(series) before changes to preserve the original assignments.
+
+The adapter posts a draft open shift. The provider owns approval of the
+claim, publication of the assignment, and confirmation of the timecard. The
+adapter reads those changes and emits the existing staffing and clock
+messages. Graph reads use Schedule.Read.All. Posting the draft requires
+Schedule.ReadWrite.All. [Microsoft Graph Shifts API](https://learn.microsoft.com/en-us/graph/api/resources/shift?view=graph-rest-1.0)
+
+Set the shared conformance environment as described above. Run the local
+three-RN test and the additional Shifts checks with:
+
+```powershell
+python -m unittest -v open_practice.tests.test_teams_shifts_adapter
+```
+
+The fixture makes loopback HTTP requests with synthetic Microsoft Graph
+responses.
+
+### Synthetic staffing roster
+
+Local QA uses stable identities: VA-01 through VA-02, LVN-01 through LVN-02,
+RN-01 through RN-03, NP-01 through NP-02, and MD-01 through MD-02. To configure
+a run, copy the [T-13 staffing fixture](src/open_practice/tests/fixtures/t13_staffing.json)
+and edit each participating identity's specialty and assignment. The assignment
+can be `scheduled` or `float`. Omit identities that aren't participating.
+Load the file with `load_qa_run(path)`. Each run specifies one specialty per
+participant, which the adapter uses as the qualification for matching coverage.
+
+T-13 uses the three existing Teams QA accounts. RN-01 is the other scheduled RN,
+RN-02 starts on the published roster and later approves the replacement as QA
+manager, and RN-03 is the float. The fixture supplies the role and qualification
+mapping for both the local rehearsal and the live QA run.
+
+## Gusto approved attendance adapter
+
+Create a `GustoTimeClient` for one Gusto company UUID. Its token supplier
+receives that UUID and returns the company's OAuth access token with
+`time_sheet:read`. The client defaults to the Gusto demo API. Use a separate
+company grant for each employer. [Gusto strict access](https://docs.gusto.com/app-integrations/docs/strict-access)
+
+Configure `GustoAttendanceAdapter` with the site, roster series, reporting
+window, and company employee UUIDs mapped to `GustoWorker` records. The
+worker's configured Gusto job UUID must identify work at the selected site.
+Use the scheduler's published and revised evidence as input to
+`adapter.reconcile(series, evidence)`. This returns the same planning
+evidence with attendance from approved, site-mapped Gusto timesheets.
+Classified totals that leave the placement of breaks or work unclear
+appear as unresolved exceptions. [Gusto timesheet API](https://docs.gusto.com/app-integrations/reference/get-companies-company_uuid-time_tracking-time_sheets)
+
+With the shared provider conformance environment configured, run:
+
+```powershell
+python -m unittest -v open_practice.tests.test_gusto_adapter
+```
+
+The loopback fixture reuses RN-01 through RN-03. It supplies the published
+roster and float confirmation from a synthetic scheduler and the approvals
+from synthetic Gusto HTTP responses. Gusto demo validation remains pending.
+
+## OrangeHRM Starter clock evidence adapter
+
+Configure `OrangeHRMAttendanceAdapter` with an HTTPS installation base URL
+such as `https://hr.example.org/web/index.php`, a stable `source_id`, the
+site `location`, and a `workers` mapping from OrangeHRM employee numbers
+to openPractice staff IDs. Provide `site_for_punch(employee, record_id,
+direction, instant)` to resolve each punch's site from trusted evidence.
+The callback receives the instant in UTC and returns a site ID or `None`
+when it cannot establish the site. Only punches confirmed for the requested
+site enter the feed. A site-restricted clock source can establish the site
+for all its punches. An employee's home site or planned assignment alone
+cannot establish where a punch occurred. Supply a callable that
+returns the current OAuth access token for a user allowed to read those
+employees' attendance. Starter uses an authorization-code grant and
+refresh tokens.
+[OrangeHRM OAuth implementation](https://github.com/orangehrm/orangehrm/blob/v5.9.1/src/plugins/orangehrmCoreOAuthPlugin/Server/OAuthServer.php#L81-L86)
+
+`get_clock_events(window)` reads the per-employee attendance API and returns
+the canonical raw `clock_events` message. The source filters by local
+punch-in date. Set `punch_in_history_start` to the earliest retained
+punch-in date that could contribute an event, including open and overnight
+records. The adapter reads that history through the requested end date and
+filters the events to the exact window in UTC. Each employee's records
+must fit in one complete response with at most 10,000 records and 8 MiB.
+The adapter reports an unavailable feed on truncation and does not read
+subsequent offset pages. The configured timeout bounds the entire feed
+read. Starter reports punches to the minute. A separate provider supplies
+roster publication and approved worked intervals.
+[Employee attendance API](https://github.com/orangehrm/orangehrm/blob/v5.9.1/src/plugins/orangehrmAttendancePlugin/Api/EmployeeAttendanceRecordAPI.php#L137-L206)
+
+With the shared provider conformance environment configured, run:
+
+```powershell
+python -m unittest -v open_practice.tests.test_orangehrm_adapter
+```
+
+The three-RN test uses a loopback OrangeHRM clock feed, a synthetic
+scheduler, and separate synthetic manager approval. Live Starter
+validation is pending.
+
+## Horilla approved attendance adapter
+
+Configure `HorillaAttendanceAdapter` with the installation URL, a callable
+that returns a scoped JWT access token, the roster series and site, an
+openPractice reporting window, and Horilla employee IDs mapped to
+`HorillaWorker` records. Set `clock_zone` to the verified time zone of
+the installation's stored attendance clock fields and
+`attendance_history_start` to the earliest attendance date that could
+contribute an interval. Include at least the calendar day before the
+reporting window starts locally. Include earlier dates if older rows can
+overlap the window.
+
+Configure `approval_export_provider` to return the current JSON document
+as a dictionary from storage controlled by authorized HR approvers. For a
+read-only local mount, the callable can use
+`json.loads(approval_path.read_text(encoding="utf-8"))` on the configured
+path. The source publishes the complete active approval export and omits
+revoked approvals. The attesting approver identifies actual worked
+segments and their sites. Keep breaks outside those segments.
+
+```json
+{
+  "contract": "openpractice-horilla-approvals/1.0",
+  "installation": "https://horilla.example",
+  "approvals": [
+    {
+      "attendance_id": 2,
+      "employee_id": 103,
+      "approved_by": "manager-test",
+      "clock_in": "2026-11-26T09:12:00-07:00",
+      "clock_out": "2026-11-26T09:20:00-07:00",
+      "worked_segments": [
+        {
+          "location": "Denver",
+          "starts_at": "2026-11-26T09:12:00-07:00",
+          "ends_at": "2026-11-26T09:20:00-07:00"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Use the installation URL without a trailing slash and time-zone-aware
+timestamps. The adapter matches the installation, employee, attendance
+record, and exact closed clock span. Horilla's validation flag can be
+set automatically. Attendance totals corroborate the approved segments
+at whole-minute precision. Each segment keeps its exact timestamps and
+only segments at the requested site contribute worked time.
+
+Call `adapter.reconcile(series, scheduler_evidence)` to attach eligible
+worked intervals to the scheduler's current roster. The caller provides
+published and revised roster evidence. The `timeout` parameter bounds
+the reconciliation, including both Horilla reads and both approval export
+reads. Differences between observations make the feed unavailable.
+[Validated attendance API](https://github.com/horilla/horilla-hr/blob/2.4.0/horilla_api/api_views/attendance/views.py#L260-L324) ·
+[Clock-out validation](https://github.com/horilla/horilla-hr/blob/2.4.0/attendance/views/clock_in_out.py#L381-L393)
+
+With the shared provider conformance environment configured, run
+`python -m unittest -v open_practice.tests.test_horilla_adapter`.
+The test uses Horilla-shaped loopback responses, a synthetic scheduler,
+and synthetic evidence of approval for the same three RNs.

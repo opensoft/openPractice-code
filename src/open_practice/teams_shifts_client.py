@@ -3,7 +3,7 @@
 import json
 import re
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
@@ -77,11 +77,13 @@ class TeamsShiftsClient:
             raise TeamsShiftsError("Microsoft Graph returned an unexpected response.")
         return result
 
-    def rows(self, collection):
+    def rows(self, collection, *, filter_query=None):
         if collection not in _COLLECTIONS:
             raise ValueError("Unknown Teams Shifts collection.")
         path = f"{self._schedule_path}/{collection}"
         url = self._origin + path
+        if filter_query:
+            url += "?" + urlencode({"$filter": filter_query})
         visited = set()
         records = {}
         while url is not None:

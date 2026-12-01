@@ -78,7 +78,7 @@ jobs:
           curl -fsS --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:8025/api/v1/messages >/dev/null
           python deploy/practicelab/signup_smoke.py
       - name: Verify Keycloak signup and existing admin access
-        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation"]'), github.ref_name)
+        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation","draft/practicelab-onboarding-navigation"]'), github.ref_name)
         run: |
           echo '127.0.0.1 qa-oidc.test' | sudo tee -a /etc/hosts >/dev/null
           python deploy/practicelab/keycloak_smoke.py

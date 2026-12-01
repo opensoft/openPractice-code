@@ -687,3 +687,28 @@ against.
 
 With the provider conformance environment above, run
 `python -m unittest -v open_practice.tests.test_bamboohr_adapter`.
+
+### Odoo Community HR T-19
+
+Configure `OdooAttendanceAdapter` with the HTTPS origin of a self-hosted
+Odoo 19 Community instance, the database name, one company ID, a reporting
+site and window, and a mapping from Odoo employee IDs to local staff roles
+and qualifications. Supply an API key through `token_provider`. The key's
+user must be able to read the mapped `hr.employee` and `hr.attendance`
+records through JSON-2.
+
+Pass scheduler-owned published and revised roster snapshots to
+`reconcile(roster_series, evidence)`. The caller supplies a current HR
+approval export through `approval_export_provider`. The export has fields
+`contract` (`openpractice-odoo-approvals/1.0`), `origin`, `database`,
+`company_id` and `approvals`. Each approval includes `attendance_id`,
+`employee_id`, `write_date` as returned by Odoo, `clock_in`, `clock_out`,
+`approved_by` and `worked_segments`. Each segment gives `location`,
+`starts_at` and `ends_at`. Use offset-aware times for clock and segment
+boundaries. The authorized HR source omits revoked approvals. An empty
+`approvals` list means approvals are currently absent.
+
+The adapter preserves the scheduler snapshots and requires approved
+segments to match the source punches, record version and total worked
+hours. With the conformance environment above, run
+`python -m unittest -v open_practice.tests.test_odoo_adapter`.

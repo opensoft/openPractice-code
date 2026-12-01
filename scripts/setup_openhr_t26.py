@@ -44,6 +44,7 @@ def ensure(client, resource, name, values):
 def main():
     client = FrappeClient(
         os.environ["OPENHR_T26_URL"], os.environ["OPENHR_T26_SETUP_KEY"], os.environ["OPENHR_T26_SETUP_SECRET"],
+        site_name=os.environ.get("OPENHR_T26_SITE_NAME"),
     )
     client.get("Module Def", "HR")
     ensure(client, "Role", SERVICE_ROLE, {"role_name": SERVICE_ROLE, "desk_access": 0})

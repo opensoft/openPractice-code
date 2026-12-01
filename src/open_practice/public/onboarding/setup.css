@@ -1,0 +1,80 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #172c2d;
+  background: #f3f7f5;
+}
+
+body { margin: 0; }
+header { background: #133e3a; color: white; }
+header div {
+  max-width: 40rem;
+  margin: auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 1rem 1.25rem;
+}
+header span { font-weight: 700; }
+header a { color: inherit; }
+main { max-width: 40rem; margin: 2rem auto; padding: 0 1.25rem 2rem; }
+h1 { margin: 0 0 1.25rem; }
+h2 { margin: 0 0 1rem; font-size: 1.15rem; }
+form, .onboarding-panel {
+  background: white;
+  border: 1px solid #c8d8d0;
+  border-radius: .65rem;
+  padding: 1.25rem;
+  margin-bottom: 1rem;
+}
+label { display: block; margin-bottom: 1rem; font-weight: 550; }
+input:not([type="checkbox"]), select, textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: .35rem;
+  border: 1px solid #839a91;
+  border-radius: .35rem;
+  padding: .55rem .65rem;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.confirmation { display: flex; align-items: baseline; gap: .45rem; }
+button {
+  background: #005c52;
+  border: 0;
+  border-radius: .35rem;
+  padding: .6rem .9rem;
+  color: white;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+button:disabled { opacity: .6; cursor: wait; }
+:focus-visible { outline: 3px solid #006ec7; outline-offset: 3px; }
+#notice { min-height: 1.5rem; }
+#practice-npi-search, #use-registry-details { margin-bottom: 1rem; }
+#practice-npi-search summary { cursor: pointer; color: #005c52; font-weight: 650; }
+.registry-fields {
+  padding: .85rem;
+  margin-top: .7rem;
+  background: #f3f7f5;
+  border-radius: .35rem;
+}
+.registry-location { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: .65rem; }
+#practice-npi-status { margin: 0 0 1rem; }
+#practice-npi-results { padding: 0; margin: .85rem 0 0; list-style: none; }
+#practice-npi-results li + li { margin-top: .35rem; }
+#practice-npi-results button {
+  width: 100%;
+  text-align: left;
+  background: white;
+  color: #172c2d;
+  border: 1px solid #839a91;
+}
+#practice-npi-results small { display: block; margin-top: .2rem; font-weight: 400; }
+@media (max-width: 440px) {
+  .registry-location { grid-template-columns: 1fr 1fr; }
+  .registry-location label:first-child { grid-column: 1 / -1; }
+}

@@ -1,0 +1,16 @@
+{
+  "doctype": "DocType",
+  "name": "OpenPractice Practice Access",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "field_order": ["practice", "email", "member", "token_digest", "expires_at"],
+  "fields": [
+    {"fieldname": "practice", "label": "Practice", "fieldtype": "Link", "options": "OpenPractice Practice Setup", "reqd": 1},
+    {"fieldname": "email", "label": "Invited email", "fieldtype": "Data", "options": "Email", "reqd": 1},
+    {"fieldname": "member", "label": "Provider account", "fieldtype": "Link", "options": "User", "search_index": 1},
+    {"fieldname": "token_digest", "label": "Invitation token digest", "fieldtype": "Data", "length": 64},
+    {"fieldname": "expires_at", "label": "Invitation expires", "fieldtype": "Datetime"}
+  ],
+  "permissions": []
+}

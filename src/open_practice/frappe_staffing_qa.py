@@ -1,0 +1,224 @@
+"""PracticeLab QA staffing runs for an administrator's own synthetic Company."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from time import time
+from uuid import uuid4
+
+import frappe
+from redis.exceptions import LockError
+
+from open_practice import qa_teams_auth
+from open_practice.frappe_practice_onboarding import DOCTYPE, require_admin
+from open_practice.frappe_session_desk import enabled as practicelab_enabled
+
+
+PROVIDERS = ("T-26", "T-13")
+ACTIVE = ("Sign in to Teams", "Queued", "Running")
+RESULT_TTL = 86400
+AUTH_TTL = 900
+JOB_TIMEOUT = 360
+
+
+def settings():
+    if frappe.local.site != "practicelab.opensoft.dev" or not practicelab_enabled():
+        return None
+    config = frappe.conf.get("open_practice_staffing_qa") or {}
+    if frappe.session.user in config.get("operators", ()):
+        return config
+    return None
+
+
+def _require():
+    require_admin()
+    config = settings()
+    if config is None:
+        raise frappe.PermissionError
+    return config
+
+
+def _company():
+    setup = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user}, [
+        "legal_entity_name", "openhr_company", "openhr_site", "connection_mode", "connection_status",
+    ], as_dict=True)
+    if (setup and setup.connection_status == "Company connected" and setup.connection_mode == "Create Company"
+            and setup.openhr_site == "openhr.practicelab.internal" and setup.openhr_company == setup.legal_entity_name
+            and (setup.openhr_company or "").startswith("Synthetic ")):
+        return setup.openhr_company
+    return None
+
+
+def _keys(provider):
+    if provider not in PROVIDERS:
+        frappe.throw("Choose T-26 or T-13.")
+    return (f"openpractice:staffing-qa:{frappe.session.user}:{provider}", f"openpractice:staffing-qa:{provider}:lock")
+
+
+def _get(key):
+    return frappe.cache.get_value(key, expires=True)
+
+
+def _put(key, result, status=None, **values):
+    if status:
+        result.update(status=status, updated=time())
+    result.update(values)
+    frappe.cache.set_value(key, result, expires_in_sec=RESULT_TTL)
+
+
+def _expired(run):
+    duration = AUTH_TTL if run["status"] == "Sign in to Teams" else JOB_TIMEOUT + 30
+    return time() - run["updated"] >= duration
+
+
+def _enqueue(provider, key, result):
+    _put(key, result, "Queued", authorization=None)
+    try:
+        frappe.enqueue("open_practice.frappe_staffing_qa.run_job", queue="long", timeout=JOB_TIMEOUT,
+                       provider=provider, run_id=result["id"])
+    except Exception:
+        _put(key, result, "Failed", detail="The PracticeLab worker could not queue this run.")
+        frappe.cache.delete_value(key + ":authorization")
+
+
+@frappe.whitelist(methods=["GET"])
+def overview():
+    _require()
+    company = _company()
+    runs = {}
+    for provider in PROVIDERS:
+        key, _ = _keys(provider)
+        run = _get(key)
+        if run and run["company"] == company:
+            if run["status"] in ACTIVE and _expired(run):
+                run = dict(run, status="Failed", authorization=None, detail="The QA run timed out. Start it again.")
+            runs[provider] = run
+    return {"company": company, "runs": runs}
+
+
+@frappe.whitelist(methods=["POST"])
+def start(provider):
+    config = _require()
+    company = _company()
+    if not company:
+        frappe.throw("Create and connect your own openHR Company with a name that starts with Synthetic.")
+    key, _ = _keys(provider)
+    try:
+        with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
+            current = _get(key)
+            if current and current["status"] in ACTIVE and not _expired(current):
+                return current
+            result = {"id": uuid4().hex, "company": company, "events": []}
+            if provider == "T-26":
+                _enqueue(provider, key, result)
+                return result
+
+            try:
+                device = qa_teams_auth.begin(config["teams"], "manager")
+            except (RuntimeError, ValueError, OSError, KeyError):
+                _put(key, result, "Failed", detail="Microsoft QA sign-in could not start.")
+                return result
+            frappe.cache.set_value(key + ":authorization", {"device": device, "tokens": {}}, expires_in_sec=AUTH_TTL)
+            _put(key, result, "Sign in to Teams", authorization=qa_teams_auth.authorization(device, config["teams"]))
+            return result
+    except LockError:
+        frappe.throw("The run is starting. Refresh its status in a moment.")
+
+
+@frappe.whitelist(methods=["POST"])
+def poll_teams(run_id):
+    config = _require()
+    key, _ = _keys("T-13")
+    secret_key = key + ":authorization"
+    try:
+        with frappe.cache.lock(key + ":start", timeout=36, blocking_timeout=2):
+            result = _get(key)
+            if not result or result["id"] != run_id or result["company"] != _company():
+                raise frappe.PermissionError
+            if result["status"] != "Sign in to Teams":
+                return result
+            state = _get(secret_key)
+            try:
+                if not state:
+                    raise qa_teams_auth.DeviceSignInError("Microsoft sign-in expired. Start T-13 again.")
+                token = qa_teams_auth.poll(config["teams"], state["device"])
+                if token:
+                    role = state["device"]["role"]
+                    state["tokens"][role] = token
+                    if role == "float":
+                        frappe.cache.set_value(secret_key, state["tokens"], expires_in_sec=AUTH_TTL)
+                        _enqueue("T-13", key, result)
+                        return result
+                    device = state["device"] = qa_teams_auth.begin(config["teams"], "float")
+                    _put(key, result, "Sign in to Teams", authorization=qa_teams_auth.authorization(device, config["teams"]))
+                frappe.cache.set_value(secret_key, state, expires_in_sec=AUTH_TTL)
+            except (RuntimeError, ValueError, OSError, KeyError) as error:
+                detail = str(error) if isinstance(error, qa_teams_auth.DeviceSignInError) else "Microsoft QA sign-in was interrupted."
+                frappe.cache.delete_value(secret_key)
+                _put(key, result, "Failed", detail=detail, authorization=None)
+            return result
+    except LockError:
+        return _get(key)
+
+
+def _openhr(config, company, contracts, progress):
+    response = subprocess.run(
+        ["python", "-m", "open_practice.qa_openhr"],
+        executable=sys.executable,
+        input=json.dumps({"company": company, "contracts": contracts, "actors": config["openhr_actors"]}),
+        capture_output=True, text=True, cwd=str(Path(frappe.get_site_path()).resolve().parent),
+        timeout=JOB_TIMEOUT - 30,
+    )
+    if response.returncode:
+        if response.stderr:
+            # Record the exception type without persisting provider bodies or credentials.
+            tail = response.stderr.strip().splitlines()[-1].split(":", 1)[0]
+            raise RuntimeError(f"Native openHR QA could not complete ({tail[:80]}).")
+        raise RuntimeError("Native openHR QA could not complete.")
+    *events, passed = (json.loads(row) for row in response.stdout.splitlines())
+    for event in events:
+        progress(**event)
+    return passed
+
+
+def run_job(provider, run_id):
+    config = _require()
+    key, lock = _keys(provider)
+    result = _get(key)
+    if not result or result["id"] != run_id or result["status"] != "Queued":
+        return
+    secret_key = key + ":authorization"
+
+    def progress(**event):
+        # Keep provider object IDs and authentication data out of the UI results.
+        public = ("stage", "simultaneous_rns", "rn_minutes", "start", "end", "fixture_date",
+                  "planned_shortfall_rn_minutes")
+        result["events"].append({field: event[field] for field in public if field in event})
+        _put(key, result)
+
+    try:
+        with frappe.cache.lock(lock, timeout=JOB_TIMEOUT + 30, blocking_timeout=2):
+            _put(key, result, "Running")
+            company = _company()
+            if not company or company != result["company"]:
+                raise RuntimeError("The synthetic Company connection changed before the run.")
+            contracts = str(Path(frappe.get_site_path("private", "staffing-qa", "contracts")).resolve())
+            if provider == "T-26":
+                final = _openhr(config, company, contracts, progress)
+            else:
+                from open_practice import qa_teams
+
+                tokens = _get(secret_key)
+                if not tokens:
+                    raise qa_teams_auth.DeviceSignInError("Microsoft sign-in expired. Start T-13 again.")
+                frappe.cache.delete_value(secret_key)
+                final = qa_teams.run(config["teams"], tokens, contracts_dir=contracts, progress=progress)
+            _put(key, result, "Passed", outcome=final)
+    except LockError:
+        _put(key, result, "Failed", detail="This live provider already has a QA run in progress. Try again shortly.")
+    except Exception as error:
+        detail = str(error) if type(error) in (RuntimeError, qa_teams_auth.DeviceSignInError) else type(error).__name__
+        _put(key, result, "Failed", detail=detail[:240])
+    finally:
+        frappe.cache.delete_value(secret_key)

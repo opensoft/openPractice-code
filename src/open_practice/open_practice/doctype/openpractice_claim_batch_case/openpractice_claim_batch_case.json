@@ -1,0 +1,21 @@
+{
+  "doctype": "DocType",
+  "name": "OpenPractice Claim Batch Case",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "field_order": [
+    "billing_case"
+  ],
+  "fields": [
+    {
+      "fieldname": "billing_case",
+      "label": "Approved billing case",
+      "fieldtype": "Link",
+      "options": "OpenPractice Billing Case",
+      "reqd": 1,
+      "in_list_view": 1
+    }
+  ],
+  "istable": 1,
+  "permissions": []
+}

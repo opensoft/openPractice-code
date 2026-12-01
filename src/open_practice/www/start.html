@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="practicelab-csrf" content="{{ csrf_token }}">
+  <title>Sign in or sign up · openPractice</title>
+  <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+  <script src="/assets/open_practice/onboarding/signup.js" defer></script>
+</head>
+<body>
+  <header><div><span>openPractice</span>
+    {% if signed_in %}<a href="/logout">Sign out</a>{% endif %}
+  </div></header>
+  <main>
+    <h1>{% if signed_in %}openPractice{% else %}Sign in or sign up{% endif %}</h1>
+    {% if signed_in %}
+    <p id="signed-in-options">
+      {% if can_create %}<a href="/new-practice">New Practice</a> · {% endif %}<a href="/my-practices">My Practices</a>
+    </p>
+    {% else %}
+    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
+      <p>Enter your work email to {% if keycloak %}get started{% else %}sign in or create a synthetic practice{% endif %}.</p>
+      {% if access_status == "retry" %}
+      <p role="alert">Sign-in could not be completed. Select Next to try again.</p>
+      {% elif access_status == "invalid-invite" %}
+      <p role="alert">This invitation is unavailable for this account. Check which email you used or contact your QA operator.</p>
+      {% elif access_status == "closed" %}
+      <p role="alert">New access requests are currently paused.</p>
+      {% elif access_status == "unavailable" %}
+      <p role="alert">Use a verified work email to request access.</p>
+      {% endif %}
+      <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
+      <button type="submit" disabled>Next</button>
+      {% if keycloak %}
+      <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>
+      {% endif %}
+    </form>
+    <section id="access-options" class="onboarding-panel" aria-labelledby="access-title" hidden>
+      <h2 id="access-title" tabindex="-1">Continue with openPractice</h2>
+      <p>Already have an account? <a id="continue-to-login" href="/login">Sign in with your password</a>.</p>
+      <p>New to openPractice? If your request is eligible, check your inbox for a verification link.</p>
+      <button id="change-email" type="button">Change email or try again</button>
+    </section>
+    {% if keycloak and signup_open %}
+    <form id="accept-invite" hidden>
+      <p>Sign in with the work email that received this invitation.</p>
+      <button type="submit">Accept invitation</button>
+    </form>
+    {% if request_only %}
+    <form id="request-access">
+      <p>Your work email is verified. Request approval to set up a practice.</p>
+      <button type="submit">Request access</button>
+    </form>
+    {% endif %}
+    {% endif %}
+    <form id="confirm-signup" hidden>
+      <p>Confirm that you requested access with this work email.</p>
+      <button type="submit">Verify work email</button>
+    </form>
+    {% endif %}
+    <form id="join-practice" hidden>
+      <button type="submit">Accept practice invitation</button>
+    </form>
+    <a id="join-sign-in" href="/login?redirect-to=%2Fstart" hidden>Sign in to accept the invitation</a>
+    <noscript><p>Enable JavaScript to continue.</p></noscript>
+    <p id="notice" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

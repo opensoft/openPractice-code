@@ -1,0 +1,11 @@
+*
+!pyproject.toml
+!src/
+!src/**
+!integrations/
+!integrations/openhr_ext/
+!integrations/openhr_ext/**
+!scripts/
+!scripts/setup_openhr_t26.py
+**/__pycache__
+**/*.pyc

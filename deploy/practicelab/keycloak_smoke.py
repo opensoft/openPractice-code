@@ -127,6 +127,12 @@ def start(page, origin, email, password):
     authenticate(page, email, password)
 
 
+def confirm_keycloak_logout(page, destination):
+    expect(page).to_have_url(re.compile(re.escape(ISSUER) + "/protocol/openid-connect/logout"))
+    page.locator("#kc-logout").click()
+    expect(page).to_have_url(destination)
+
+
 def verify(playwright, origin, password, pin):
     browser = playwright.chromium.launch(args=[f"--ignore-certificate-errors-spki-list={pin}"])
     existing = browser.new_page()
@@ -279,12 +285,12 @@ def verify(playwright, origin, password, pin):
     account.click()
     expect(existing.locator(".account-identity")).to_contain_text(FRESH)
     existing.get_by_role("button", name="Switch account").click()
+    confirm_keycloak_logout(existing, origin + "/start?sign-in=1#work-email")
     email = existing.get_by_label("Work email")
     expect(email).to_be_focused()
     expect(email).to_have_value("")
     email.fill(APPLICANT)
     existing.get_by_role("button", name="Next").click()
-    expect(existing).to_have_url(re.compile(r"[?&]prompt=login(?:&|$)"))
     authenticate(existing, APPLICANT, password)
     expect(existing).to_have_url(origin + "/new-practice")
     existing.goto(origin + "/start")
@@ -292,10 +298,10 @@ def verify(playwright, origin, password, pin):
     expect(existing.locator(".account-identity")).to_contain_text(APPLICANT)
     existing.keyboard.press("Escape")
     expect(account).to_be_focused()
-    expect(existing.get_by_role("link", name="Sign out")).to_be_hidden()
+    expect(existing.get_by_role("button", name="Sign out")).to_be_hidden()
     account.click()
-    existing.get_by_role("link", name="Sign out").click()
-    existing.goto(origin + "/start")
+    existing.get_by_role("button", name="Sign out").click()
+    confirm_keycloak_logout(existing, origin + "/start")
     account.click()
     existing.get_by_role("link", name="Sign in", exact=True).click()
     expect(email).to_be_focused()

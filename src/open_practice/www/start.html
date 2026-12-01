@@ -20,10 +20,12 @@
       <section class="account-panel" aria-label="Account actions">
         {% if signed_in %}
         <p class="account-identity">Signed in as <strong>{{ account_username | e }}</strong></p>
-        <form id="switch-account" data-sign-in-url="{{ sign_in_url }}">
+        <form class="account-session" data-switch-account="1">
           <button type="submit" disabled>Switch account</button>
         </form>
-        <a href="/logout">Sign out</a>
+        <form class="account-session">
+          <button type="submit" disabled>Sign out</button>
+        </form>
         {% else %}
         <a href="{{ sign_in_url }}">Sign in</a>
         {% endif %}
@@ -38,7 +40,7 @@
     </p>
     {% else %}
     <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}"
-          data-fresh-sign-in="{{ 1 if fresh_sign_in else 0 }}" {% if request_only %}hidden{% endif %}
+          {% if request_only %}hidden{% endif %}
           method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
       <p>Enter your work email to {% if keycloak %}get started{% else %}sign in or create a synthetic practice{% endif %}.</p>
       {% if access_status == "retry" %}

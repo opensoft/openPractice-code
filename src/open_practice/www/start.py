@@ -4,7 +4,7 @@ import frappe
 from frappe.sessions import get_csrf_token
 
 from open_practice.frappe_account_signup import signup_home_page, signup_origin
-from open_practice.frappe_keycloak import configuration, request_available, staff_sso_required
+from open_practice.frappe_keycloak import FRESH_SIGN_IN, configuration, request_available, staff_sso_required
 
 
 no_cache = 1
@@ -19,7 +19,7 @@ def get_context(context):
     context.account_username = frappe.session.user
     context.signed_in = context.account_username != "Guest"
     context.fresh_sign_in = frappe.form_dict.get("sign-in") == "1"
-    context.sign_in_url = "/start?sign-in=1#work-email" if keycloak else "/login?redirect-to=%2Fstart"
+    context.sign_in_url = FRESH_SIGN_IN if keycloak else "/login?redirect-to=%2Fstart"
     context.can_create = signup_home_page(frappe.session.user) == "new-practice"
     context.keycloak = keycloak
     context.staff_sso_required = staff_sso_required()

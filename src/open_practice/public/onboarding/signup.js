@@ -54,11 +54,11 @@ if (accountMenu) {
   });
 }
 
-const switchAccount = document.querySelector("#switch-account");
-if (switchAccount) {
-  handle(switchAccount, async () => {
-    await send("logout", {}, "/api/method/frappe.handler.");
-    location.assign(switchAccount.dataset.signInUrl);
+for (const form of document.querySelectorAll(".account-session")) {
+  handle(form, async () => {
+    const switchAccount = form.dataset.switchAccount === "1";
+    const result = await send("end_session", {switch_account: switchAccount}, keycloakRoot);
+    location.assign(result.location);
   });
 }
 
@@ -74,8 +74,7 @@ if (signup) {
   handle(signup, async () => {
     const value = email.value.trim().toLowerCase();
     if (keycloak) {
-      const reauthenticate = signup.dataset.freshSignIn === "1";
-      const result = await send("begin", {email: value, reauthenticate}, keycloakRoot);
+      const result = await send("begin", {email: value}, keycloakRoot);
       location.assign(result.location);
       return;
     }

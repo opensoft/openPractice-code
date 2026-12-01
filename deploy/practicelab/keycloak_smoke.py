@@ -15,7 +15,7 @@ from time import monotonic, sleep
 
 from playwright.sync_api import expect, sync_playwright
 
-from signup_smoke import OWNER as FRESH, PRACTICE, PROVIDER, SITE, bench, captures, mail_link, toggle_signup
+from signup_smoke import JOIN_LINK, OWNER as FRESH, PRACTICE, PROVIDER, SITE, bench, captures, mail_link, toggle_signup
 
 
 ISSUER = "https://qa-oidc.test:8443/realms/practice-test"
@@ -193,6 +193,37 @@ def verify(playwright, origin, password, pin):
     expect(new_admin.get_by_role("option", name="Link existing Company")).to_have_count(0)
     assert new_admin.request.get(origin + "/signup-review").status == 403
     assert new_admin.request.get(origin + "/api/resource/OpenPractice%20Claim%20Batch").status == 403
+
+    other_practice = "Synthetic Keycloak Provider Invitation LLC"
+    new_admin.get_by_label("Office name").fill("Synthetic Keycloak Office")
+    new_admin.get_by_label("Office address").fill("1 Synthetic Avenue")
+    new_admin.get_by_label("Legal entity name").fill(other_practice)
+    new_admin.get_by_label("Practice type").select_option("Single practitioner")
+    new_admin.get_by_role("button", name="Save practice").click()
+    expect(new_admin.get_by_role("status")).to_have_text("Practice saved")
+    new_admin.get_by_role("link", name="My Practices").click()
+    practice = new_admin.locator("[data-practice]").filter(has_text=other_practice)
+    practice_id = practice.get_attribute("data-practice")
+    assert practice_id
+    new_admin.get_by_label("Provider work email").fill(FRESH)
+    new_admin.get_by_role("button", name="Invite provider").click()
+    expect(new_admin.get_by_role("status")).to_have_text("Provider invitation queued.")
+    [provider_message] = [
+        message for message in captures(mailbox, FRESH)
+        if message["Subject"] == "Join a practice in openPractice QA"
+    ]
+    linked_provider = browser.new_page()
+    linked_provider.goto(mail_link(mailbox, provider_message, JOIN_LINK))
+    linked_provider.get_by_role("button", name="Accept practice invitation").click()
+    authenticate(linked_provider, FRESH, password)
+    resumed = linked_provider.get_by_role("button", name="Accept practice invitation")
+    expect(resumed).to_be_visible(timeout=20_000)
+    resumed.click()
+    expect(linked_provider).to_have_url(
+        re.compile(r"/my-practices\?practice=" + re.escape(practice_id) + "$"), timeout=15_000,
+    )
+    provider_membership = linked_provider.locator("[data-practice]").filter(has_text=other_practice)
+    expect(provider_membership).to_contain_text("Provider")
 
     toggle_signup("0")
     returning = browser.new_page()

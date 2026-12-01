@@ -87,12 +87,17 @@ def _redirect(path):
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=20, seconds=600)
-def begin(email=None, invite=None):
+def begin(email=None, invite=None, join_invite=None):
     config = _require_keycloak_guest()
-    if invite and not signup_origin():
+    if invite and join_invite:
+        frappe.throw("Choose one invitation.")
+    invitation = invite or join_invite
+    if invitation and not signup_origin():
         frappe.throw("Invitations are currently paused.")
     origin, issuer, client, _ = config
-    if invite and (not isinstance(invite, str) or not re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f]{64}", invite)):
+    if invitation and (
+        not isinstance(invitation, str) or not re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f]{64}", invitation)
+    ):
         frappe.throw("This invitation is invalid.")
     try:
         hint = normalize_email(email) if not invite else None
@@ -103,7 +108,10 @@ def begin(email=None, invite=None):
     nonce = token_hex(32)
     verifier = token_hex(32)
     challenge = urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    _store("flow", state, {"browser": _digest(browser), "nonce": nonce, "verifier": verifier, "invite": invite})
+    _store("flow", state, {
+        "browser": _digest(browser), "nonce": nonce, "verifier": verifier,
+        "invite": invite, "join_invite": join_invite,
+    })
     _set_browser_token(browser)
     query = {
         "client_id": client, "redirect_uri": origin + CALLBACK, "response_type": "code",
@@ -112,7 +120,7 @@ def begin(email=None, invite=None):
     }
     if hint:
         query["login_hint"] = hint
-    else:
+    if invitation:
         query["prompt"] = "login"
     return {"location": issuer + "/protocol/openid-connect/auth?" + urlencode(query)}
 
@@ -258,6 +266,8 @@ def callback(state=None, code=None, error=None):
         frappe.local.login_manager.login_as(user)
         # Frappe's GET transaction does not commit application changes by default.
         frappe.db.commit()
+        if join_invite := flow.get("join_invite"):
+            return _redirect("/start#join=" + join_invite)
         return _redirect("/new-practice")
 
     email = _verified_email(claims)

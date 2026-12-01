@@ -164,8 +164,14 @@ if (join) {
   handle(join, async () => {
     const result = await send("accept_provider_invite", invitation);
     if (result.status === "sign_in") {
+      const token = invitation.request_id + "." + invitation.token;
+      if (result.keycloak) {
+        const next = await send("begin", {email: result.email, join_invite: token}, keycloakRoot);
+        location.assign(next.location);
+        return;
+      }
       try {
-        sessionStorage.setItem(storageKey, "#join=" + invitation.request_id + "." + invitation.token);
+        sessionStorage.setItem(storageKey, "#join=" + token);
         sessionStorage.setItem("openpractice-login-email", result.email);
       } catch {
         notice.textContent = "Sign in with your invited account, then reopen the invitation email.";

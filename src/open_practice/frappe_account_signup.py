@@ -272,7 +272,12 @@ def accept_provider_invite(request_id, token):
     viewer = frappe.session.user
     account = frappe.db.get_value("User", {"email": record.email}, "name")
     if viewer == "Guest" and account:
-        return {"status": "sign_in", "email": record.email}
+        from open_practice.frappe_keycloak import IDENTITY, configuration
+
+        result = {"status": "sign_in", "email": record.email}
+        if configuration() and frappe.db.exists(IDENTITY, {"local_user": account}):
+            result["keycloak"] = True
+        return result
     if viewer != "Guest" and viewer != account:
         return {"status": "different_account"}
 

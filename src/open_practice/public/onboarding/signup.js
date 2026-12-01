@@ -183,6 +183,8 @@ if (join) {
     try { sessionStorage.removeItem(storageKey); } catch {}
     if (result.status === "joined") {
       location.assign(result.next);
+    } else if (result.status === "use_keycloak") {
+      notice.textContent = "Sign out, then reopen this invitation to continue through Keycloak.";
     } else {
       notice.textContent = result.status === "different_account"
         ? "Sign in with the invited email address, then reopen the invitation."

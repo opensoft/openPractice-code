@@ -22,6 +22,7 @@ ISSUER = "https://qa-oidc.test:8443/realms/practice-test"
 CLIENT = "openpractice-test"
 APPLICANT = "oidc-applicant@example.invalid"
 OUTSIDER = "oidc-outsider@example.invalid"
+NEW_PROVIDER = "oidc-provider@example.invalid"
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
 INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
@@ -60,10 +61,10 @@ def test_certificate(folder):
 def start_keycloak(origin, password):
     client_secret = token_hex(28)
     users = {}
-    for email in (FRESH, APPLICANT, OUTSIDER):
+    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER):
         users[email] = {
             "id": token_hex(16), "username": email, "email": email,
-            "emailVerified": True, "enabled": True, "firstName": "Synthetic", "lastName": "QA",
+            "emailVerified": email != NEW_PROVIDER, "enabled": True, "firstName": "Synthetic", "lastName": "QA",
             "credentials": [{"type": "password", "value": password, "temporary": False}],
         }
     realm = {
@@ -216,14 +217,50 @@ def verify(playwright, origin, password, pin):
     linked_provider.goto(mail_link(mailbox, provider_message, JOIN_LINK))
     linked_provider.get_by_role("button", name="Accept practice invitation").click()
     authenticate(linked_provider, FRESH, password)
-    resumed = linked_provider.get_by_role("button", name="Accept practice invitation")
-    expect(resumed).to_be_visible(timeout=20_000)
-    resumed.click()
     expect(linked_provider).to_have_url(
         re.compile(r"/my-practices\?practice=" + re.escape(practice_id) + "$"), timeout=15_000,
     )
     provider_membership = linked_provider.locator("[data-practice]").filter(has_text=other_practice)
     expect(provider_membership).to_contain_text("Provider")
+
+    for email in (NEW_PROVIDER, PROVIDER):
+        if email == PROVIDER:
+            config("open_practice_staff_sso_only", "1", parse=True)
+            recovery = browser.new_page()
+            assert recovery.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
+            staff = browser.new_page()
+            staff.goto(origin + "/start")
+            expect(staff.get_by_role("link", name="Sign in with an existing password")).to_have_count(0)
+            assert staff.request.post(
+                origin + "/api/method/login", data={"usr": PROVIDER, "pwd": password},
+            ).status == 401, "An unlinked staff account must also use Keycloak"
+        seen = {item["ID"] for item in captures(mailbox, email)}
+        new_admin.get_by_label("Provider work email").fill(email)
+        new_admin.get_by_role("button", name="Invite provider").click()
+        expect(new_admin.get_by_role("status")).to_have_text("Provider invitation queued.")
+        [instruction] = [item for item in captures(mailbox, email) if item["ID"] not in seen]
+        invitation = mail_link(mailbox, instruction, JOIN_LINK)
+        membership = browser.new_page()
+        if email == NEW_PROVIDER:
+            membership.goto(invitation)
+            membership.get_by_role("button", name="Accept practice invitation").click()
+            authenticate(membership, OUTSIDER, password)
+            expect(membership.get_by_role("alert")).to_contain_text("This invitation is unavailable")
+        membership.goto(invitation)
+        membership.get_by_role("button", name="Accept practice invitation").click()
+        authenticate(membership, email, password)
+        expect(membership).to_have_url(
+            re.compile(r"/my-practices\?practice=" + re.escape(practice_id) + "$"), timeout=20_000,
+        )
+        expect(membership.locator("[data-practice]").filter(has_text=other_practice)).to_contain_text("Provider")
+        returning_provider = browser.new_page()
+        start(returning_provider, origin, email, password)
+        expect(returning_provider).to_have_url(origin + "/my-practices", timeout=20_000)
+        expect(returning_provider.locator("[data-practice]").filter(has_text=other_practice)).to_contain_text("Provider")
+        replay = browser.new_page()
+        replay.goto(invitation)
+        replay.get_by_role("button", name="Accept practice invitation").click()
+        expect(replay.get_by_role("status")).to_contain_text("expired or has already been accepted")
 
     toggle_signup("0")
     returning = browser.new_page()
@@ -239,6 +276,7 @@ def verify(playwright, origin, password, pin):
     password_only = browser.new_page()
     response = password_only.request.post(origin + "/api/method/login", data={"usr": FRESH, "pwd": password})
     assert response.status == 401, "A linked administrator must use Keycloak"
+    config("open_practice_staff_sso_only", "0", parse=True)
     browser.close()
     print("PASS: Keycloak preserved existing setup, routed an access request, and accepted only the matching invitation.")
 

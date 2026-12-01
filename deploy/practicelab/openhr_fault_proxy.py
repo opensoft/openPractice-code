@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+from ssl import PROTOCOL_TLS_SERVER, SSLContext
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
@@ -77,6 +78,14 @@ class FaultProxy(BaseHTTPRequestHandler):
             upstream.close()
 
 
+class TLSFaultServer(ThreadingHTTPServer):
+    def __init__(self, address, context):
+        super().__init__(address, FaultProxy)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+
+
 if __name__ == "__main__":
-    # The disposable proxy accepts connections only from the same container.
-    ThreadingHTTPServer(("127.0.0.1", 8011), FaultProxy).serve_forever()  # NOSONAR: loopback-only test transport.
+    context = SSLContext(PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/tmp/openhr-proxy.crt", "/tmp/openhr-proxy.key")
+    with TLSFaultServer(("127.0.0.1", 8011), context) as server:
+        server.serve_forever()

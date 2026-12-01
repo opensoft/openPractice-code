@@ -74,7 +74,7 @@ def configure_practicelab():
             "roles": [{"role": ROLE}],
         }).insert()
     update_site_config("open_practice_openhr_url", os.environ.get(
-        "PRACTICELAB_OPENHR_CONNECTOR_URL", "http://127.0.0.1:8011",
+        "PRACTICELAB_OPENHR_CONNECTOR_URL", "https://127.0.0.1:8011",
     ))
     if site_name := os.environ.get("PRACTICELAB_OPENHR_TEST_SITE_NAME"):
         update_site_config("open_practice_openhr_site_name", site_name)

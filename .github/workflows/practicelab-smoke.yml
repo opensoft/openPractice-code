@@ -103,6 +103,19 @@ jobs:
           '
           docker exec -d practice bash -c \
             'env/bin/gunicorn --chdir sites --bind 0.0.0.0:8010 --workers 2 frappe.app:application >/tmp/openhr-http.log 2>&1'
+          proxy_tls=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
+            -addext 'subjectAltName=IP:127.0.0.1' -keyout "$proxy_tls/key.pem" -out "$proxy_tls/cert.pem"
+          docker cp "$proxy_tls/key.pem" practice:/tmp/openhr-proxy.key
+          docker cp "$proxy_tls/cert.pem" practice:/tmp/openhr-proxy.crt
+          rm -- "$proxy_tls/key.pem" "$proxy_tls/cert.pem"
+          rmdir -- "$proxy_tls"
+          docker exec -u root practice sh -euc '
+            chown frappe:frappe /tmp/openhr-proxy.key
+            chmod 0600 /tmp/openhr-proxy.key
+            install -m 0644 /tmp/openhr-proxy.crt /usr/local/share/ca-certificates/openhr-proxy.crt
+            update-ca-certificates
+          '
           docker cp deploy/practicelab/openhr_fault_proxy.py practice:/tmp/openhr_fault_proxy.py
           docker exec -d practice bash -c \
             'env/bin/python /tmp/openhr_fault_proxy.py >/tmp/openhr-proxy.log 2>&1'
@@ -114,7 +127,7 @@ jobs:
             curl -fsS --retry 10 --retry-all-errors --retry-delay 1 \
               -H "Authorization: token $PRACTICELAB_COMPANY_KEY:$PRACTICELAB_COMPANY_SECRET" \
               -H "X-Frappe-Site-Name: $PRACTICELAB_OPENHR_TEST_SITE_NAME" \
-              "http://127.0.0.1:8011/api/resource/Company" >/dev/null
+              "https://127.0.0.1:8011/api/resource/Company" >/dev/null
           '
       - name: Verify practice create, link, and lost response in the browser
         run: python deploy/practicelab/onboarding_smoke.py

@@ -3,7 +3,7 @@ from html import escape
 import frappe
 from frappe.sessions import get_csrf_token
 
-from open_practice.frappe_keycloak import configuration, staff_sso_required
+from open_practice.frappe_keycloak import configuration
 
 from open_practice.frappe_account_signup import ACCESS, PRACTICE, signup_home_page, signup_origin
 
@@ -18,7 +18,7 @@ def get_context(context):
     user = frappe.session.user
     if user == "Guest":
         frappe.local.flags.redirect_location = (
-            "/start" if staff_sso_required() else "/login?redirect-to=%2Fmy-practices"
+            "/start" if configuration() else "/login?redirect-to=%2Fmy-practices"
         )
         raise frappe.Redirect
     ids = frappe.get_all(ACCESS, filters={"member": user}, pluck="practice")

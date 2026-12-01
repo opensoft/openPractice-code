@@ -136,7 +136,8 @@ def verify(playwright, origin, password, pin):
     expect(existing.get_by_label("Legal entity name")).to_have_value("Synthetic Signup LLC")
 
     provider = browser.new_page()
-    provider.goto(origin + "/start")
+    provider.goto(origin + "/my-practices")
+    expect(provider).to_have_url(origin + "/start")
     provider.get_by_label("Work email").fill(PROVIDER)
     provider.get_by_role("link", name="Sign in with an existing password").click()
     expect(provider.locator("#login_email")).to_have_value(PROVIDER)
@@ -246,6 +247,8 @@ def verify(playwright, origin, password, pin):
             membership.get_by_role("button", name="Accept practice invitation").click()
             authenticate(membership, OUTSIDER, password)
             expect(membership.get_by_role("alert")).to_contain_text("This invitation is unavailable")
+            membership.close()
+            membership = browser.new_page()
         membership.goto(invitation)
         membership.get_by_role("button", name="Accept practice invitation").click()
         authenticate(membership, email, password)

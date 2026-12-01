@@ -15,7 +15,8 @@ COPY --chown=1000:1000 src/claimlab/ apps/open_practice/src/claimlab/
 COPY --chown=1000:1000 integrations/openhr_ext/ apps/open_practice/integrations/openhr_ext/
 COPY --chown=0:0 scripts/setup_openhr_t26.py apps/open_practice/scripts/
 USER root
-RUN chmod 0444 apps/open_practice/scripts/setup_openhr_t26.py
+RUN chown 1000:1000 apps/open_practice/src apps/open_practice/integrations/openhr_ext \
+    && chmod 0444 apps/open_practice/scripts/setup_openhr_t26.py
 USER frappe
 RUN env/bin/pip install --no-deps -e apps/open_practice \
     && if [ "$INCLUDE_OPENHR" = "1" ]; then \

@@ -381,7 +381,7 @@ class BambooHRAdapter:
         work = []
         for ref, item, row, employee, approved_at in candidates:
             shift_id = row.get("schedulingShiftId")
-            windows = assigned.get((_uuid(shift_id), employee), ()) if shift_id is not None else ()
+            windows = assigned.get((_shift_id(shift_id), employee), ()) if shift_id is not None else ()
             if (ref in conflicts or _timestamp(row["updatedAt"]) > approved_at
                     or item.window.ends_at > approved_at or not windows):
                 unresolved.add(ref)

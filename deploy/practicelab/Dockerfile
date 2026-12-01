@@ -13,7 +13,10 @@ COPY --chown=1000:1000 pyproject.toml apps/open_practice/
 COPY --chown=1000:1000 src/open_practice/ apps/open_practice/src/open_practice/
 COPY --chown=1000:1000 src/claimlab/ apps/open_practice/src/claimlab/
 COPY --chown=1000:1000 integrations/openhr_ext/ apps/open_practice/integrations/openhr_ext/
-COPY --chmod=0444 scripts/setup_openhr_t26.py apps/open_practice/scripts/
+COPY --chown=0:0 scripts/setup_openhr_t26.py apps/open_practice/scripts/
+USER root
+RUN chmod 0444 apps/open_practice/scripts/setup_openhr_t26.py
+USER frappe
 RUN env/bin/pip install --no-deps -e apps/open_practice \
     && if [ "$INCLUDE_OPENHR" = "1" ]; then \
       ln -s open_practice/integrations/openhr_ext apps/openhr_ext && \

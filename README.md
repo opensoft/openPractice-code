@@ -664,3 +664,26 @@ Workforce Now validation and RUN staffing API verification are pending.
 
 With the shared provider conformance environment configured, run
 `python -m unittest -v open_practice.tests.test_adp_adapter`.
+
+### BambooHR T-18
+
+Configure `BambooHRAdapter` with a company HTTPS origin, an OAuth token
+supplier, a `BambooHRRoster` for one schedule and site, BambooHR employee IDs
+mapped to local staff roles and qualifications, and a durable SQLite history
+file. Use the `scheduling:shifts` and `time_tracking:timesheets` read scopes.
+Add `scheduling:shifts.write` to create an open shift. The tenant and OAuth
+principal need access to Scheduling, Open Shifts and the configured
+employees' timesheets.
+
+Call `get_staffing(series)` to capture the published roster before tracking
+day-of changes. `post_open_shift(request)` creates a claimable shift that
+requires manager approval. The manager approves claims and timesheets in
+BambooHR. Keep the same history file and coverage reference when repeating
+a call after an uncertain response. The adapter looks for the existing
+shift in the same schedule. Assignments count toward a request once both
+the approved claim and eligible published assignment are visible. For
+attendance, the clock entry must name the published shift it was worked
+against.
+
+With the provider conformance environment above, run
+`python -m unittest -v open_practice.tests.test_bamboohr_adapter`.

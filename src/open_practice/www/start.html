@@ -11,7 +11,24 @@
 </head>
 <body>
   <header><div><span>openPractice</span>
-    {% if signed_in %}<a href="/logout">Sign out</a>{% endif %}
+    <details id="account-menu" class="account-menu">
+      <summary aria-label="Account">
+        <svg aria-hidden="true" width="18" height="18">
+          <use href="/assets/frappe/icons/espresso/icons.svg#es-solid-user"></use>
+        </svg>
+      </summary>
+      <section class="account-panel" aria-label="Account actions">
+        {% if signed_in %}
+        <p class="account-identity">Signed in as <strong>{{ account_username | e }}</strong></p>
+        <form id="switch-account" data-sign-in-url="{{ sign_in_url }}">
+          <button type="submit" disabled>Switch account</button>
+        </form>
+        <a href="/logout">Sign out</a>
+        {% else %}
+        <a href="{{ sign_in_url }}">Sign in</a>
+        {% endif %}
+      </section>
+    </details>
   </div></header>
   <main>
     <h1>{% if signed_in %}openPractice{% else %}Sign in or sign up{% endif %}</h1>
@@ -20,7 +37,9 @@
       {% if can_create %}<a href="/new-practice">New Practice</a> · {% endif %}<a href="/my-practices">My Practices</a>
     </p>
     {% else %}
-    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
+    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}"
+          data-fresh-sign-in="{{ 1 if fresh_sign_in else 0 }}" {% if request_only %}hidden{% endif %}
+          method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
       <p>Enter your work email to {% if keycloak %}get started{% else %}sign in or create a synthetic practice{% endif %}.</p>
       {% if access_status == "retry" %}
       <p role="alert">Sign-in could not be completed. Select Next to try again.</p>
@@ -31,7 +50,8 @@
       {% elif access_status == "unavailable" %}
       <p role="alert">Use a verified work email to request access.</p>
       {% endif %}
-      <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
+      <label>Work email <input id="work-email" name="email" type="email" autocomplete="username"
+                               maxlength="140" required {% if fresh_sign_in %}autofocus{% endif %}></label>
       <button type="submit" disabled>Next</button>
       {% if keycloak and not staff_sso_required %}
       <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>

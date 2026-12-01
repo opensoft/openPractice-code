@@ -40,6 +40,28 @@ function handle(form, action) {
   });
 }
 
+const accountMenu = document.querySelector("#account-menu");
+if (accountMenu) {
+  const accountTrigger = accountMenu.querySelector("summary");
+  document.addEventListener("click", (event) => {
+    if (!accountMenu.contains(event.target)) accountMenu.open = false;
+  });
+  accountMenu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && accountMenu.open) {
+      accountMenu.open = false;
+      accountTrigger.focus();
+    }
+  });
+}
+
+const switchAccount = document.querySelector("#switch-account");
+if (switchAccount) {
+  handle(switchAccount, async () => {
+    await send("logout", {}, "/api/method/frappe.handler.");
+    location.assign(switchAccount.dataset.signInUrl);
+  });
+}
+
 if (signup) {
   const options = document.querySelector("#access-options");
   const email = signup.elements.email;
@@ -52,7 +74,8 @@ if (signup) {
   handle(signup, async () => {
     const value = email.value.trim().toLowerCase();
     if (keycloak) {
-      const result = await send("begin", {email: value}, keycloakRoot);
+      const reauthenticate = signup.dataset.freshSignIn === "1";
+      const result = await send("begin", {email: value, reauthenticate}, keycloakRoot);
       location.assign(result.location);
       return;
     }

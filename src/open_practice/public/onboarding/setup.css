@@ -17,6 +17,58 @@ header div {
 }
 header span { font-weight: 700; }
 header a { color: inherit; }
+.account-menu { position: relative; }
+.account-menu summary {
+  display: grid;
+  width: 2.75rem;
+  height: 2.75rem;
+  place-items: center;
+  border: 1px solid #76958e;
+  border-radius: 50%;
+  box-sizing: border-box;
+  cursor: pointer;
+  list-style: none;
+}
+.account-menu summary::-webkit-details-marker { display: none; }
+.account-menu summary:hover, .account-menu[open] summary { background: #235650; }
+.account-menu summary:focus-visible { outline-color: white; }
+.account-menu svg { --icon-stroke: currentColor; }
+.account-panel {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0;
+  top: calc(100% + .5rem);
+  width: min(16rem, calc(100vw - 2.5rem));
+  box-sizing: border-box;
+  padding: .35rem;
+  border: 1px solid #c8d8d0;
+  border-radius: .6rem;
+  background: white;
+  color: #172c2d;
+  box-shadow: 0 .5rem 1.4rem #133e3a26;
+}
+.account-panel .account-identity {
+  margin: 0 0 .25rem;
+  padding: .5rem .65rem .7rem;
+  border-bottom: 1px solid #c8d8d0;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+.account-identity strong { display: block; margin-top: .15rem; }
+.account-panel form { margin: 0; padding: 0; border: 0; }
+.account-panel a, .account-panel button {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: .55rem .65rem;
+  border-radius: .35rem;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  text-decoration: none;
+  font: inherit;
+}
+.account-panel a:hover, .account-panel button:hover { background: #f3f7f5; }
 main { max-width: 40rem; margin: 2rem auto; padding: 0 1.25rem 2rem; }
 h1 { margin: 0 0 1.25rem; }
 h2 { margin: 0 0 1rem; font-size: 1.15rem; }

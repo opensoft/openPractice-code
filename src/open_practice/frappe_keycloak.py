@@ -88,7 +88,7 @@ def _redirect(path):
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=20, seconds=600)
-def begin(email=None, invite=None, join_invite=None):
+def begin(email=None, invite=None, join_invite=None, reauthenticate=False):
     config = _require_keycloak_guest()
     if invite and join_invite:
         frappe.throw("Choose one invitation.")
@@ -121,7 +121,7 @@ def begin(email=None, invite=None, join_invite=None):
     }
     if hint:
         query["login_hint"] = hint
-    if invitation:
+    if invitation or reauthenticate is True:
         query["prompt"] = "login"
     return {"location": issuer + "/protocol/openid-connect/auth?" + urlencode(query)}
 

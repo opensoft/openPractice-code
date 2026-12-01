@@ -5,7 +5,7 @@ from hashlib import sha256
 from hmac import compare_digest
 import re
 from secrets import token_hex
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import frappe
 from frappe.rate_limiter import rate_limit
@@ -31,7 +31,15 @@ def qa_site_origin():
     if not practicelab_enabled():
         return None
     origin = str(frappe.conf.get("host_name") or "").rstrip("/")
-    if origin == QA_ORIGIN or re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin):
+    if origin == QA_ORIGIN:
+        return origin
+    try:
+        local = urlsplit(origin)
+    except ValueError:
+        return None
+    # Only the disposable site may use plain HTTP, on the literal loopback address.
+    if (local.scheme == "http" and re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", local.netloc)
+            and origin == local.geturl() and not (local.path or local.query or local.fragment)):
         return origin
     return None
 

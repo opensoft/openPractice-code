@@ -81,7 +81,7 @@ async function runCheck(loadFile) {
 form.addEventListener("submit", event => {
   event.preventDefault();
   const [file] = input.files;
-  if (file) runCheck(() => file);
+  if (file) void runCheck(() => file);
 });
 
 for (const button of document.querySelectorAll("[data-example]")) {

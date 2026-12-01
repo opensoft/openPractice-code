@@ -251,9 +251,9 @@ function renderSession(appointment) {
   const roster = get("patient-roster");
   const rosterContent = get("patient-roster-content");
   roster.addEventListener("toggle", () => {
-    if (roster.open && !rosterContent.dataset.state) loadPatients(appointment.id, rosterContent);
+    if (roster.open && !rosterContent.dataset.state) void loadPatients(appointment.id, rosterContent);
   });
-  if (keepRosterOpen) loadPatients(appointment.id, rosterContent);
+  if (keepRosterOpen) void loadPatients(appointment.id, rosterContent);
   if (needsConfirmation) {
     get("chart-complete").addEventListener("change", (event) => {
       get("advance-session").disabled = !event.target.checked;
@@ -416,7 +416,7 @@ function updateGroupRoster() {
   updatePatientFields();
   if (syncGroupHome() && locationType.value === "home") {
     clearLocationDraft();
-    updateLocations();
+    void updateLocations();
   }
 }
 
@@ -530,7 +530,7 @@ get("new-appointment").addEventListener("click", () => {
   clearPatientDraft();
   updateGroupRoster();
   clearLocationDraft();
-  updateLocations("clinic");
+  void updateLocations("clinic");
   form.elements.day.value = viewDay.value;
   showError(get("booking-error"), "");
   dialog.showModal();
@@ -541,24 +541,24 @@ appointmentType.addEventListener("change", () => {
   syncGroupHome();
   if (locationType.value === "home") {
     clearLocationDraft();
-    updateLocations();
+    void updateLocations();
   }
 });
 patientSelect.addEventListener("change", () => {
   updatePatientFields();
   if (locationType.value === "home") {
     clearLocationDraft();
-    updateLocations();
+    void updateLocations();
   }
 });
 locationType.addEventListener("change", () => {
   syncGroupHome();
   clearLocationDraft();
-  updateLocations();
+  void updateLocations();
 });
 groupHomeSelect.addEventListener("change", () => {
   clearLocationDraft();
-  updateLocations();
+  void updateLocations();
 });
 locationSelect.addEventListener("change", () => {
   if (locationSelect.value === "new" && locationType.value !== "home") {
@@ -919,7 +919,7 @@ facilityDialog.addEventListener("close", () => {
   const { previous, saved } = facilityHandoff;
   facilityHandoff = null;
   if (saved) locationType.value = saved.kind;
-  updateLocations(saved?.reference ?? previous);
+  void updateLocations(saved?.reference ?? previous);
   dialog.showModal();
   locationSelect.focus();
 });

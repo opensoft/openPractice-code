@@ -234,14 +234,14 @@ mode.addEventListener("change", updateLinkFields);
 setup.addEventListener("submit", event => {
   event.preventDefault();
   resetRegistryLookup();
-  run(() => api("save_setup", Object.fromEntries(new FormData(setup))));
+  void run(() => api("save_setup", Object.fromEntries(new FormData(setup))));
 });
 connection.addEventListener("submit", event => {
   event.preventDefault();
-  run(() => api("connect_company", {
+  void run(() => api("connect_company", {
     mode: mode.value,
     company_id: connection.elements.company_id.value,
     confirmed: connection.elements.confirmed.checked,
   }));
 });
-run(() => api("get_setup"));
+void run(() => api("get_setup"));

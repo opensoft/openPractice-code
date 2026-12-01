@@ -260,7 +260,7 @@ def _location_reference(value, kind):
 
 class SessionDesk:
     def __init__(self, database):
-        self.database = database
+        self.database = Path(database).resolve()
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("""
@@ -359,7 +359,7 @@ class SessionDesk:
             """)
 
     def connect(self):
-        connection = sqlite3.connect(self.database)
+        connection = sqlite3.connect(self.database, uri=False)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection

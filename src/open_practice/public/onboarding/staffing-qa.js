@@ -96,6 +96,6 @@
       render(panel, await request("start", { provider: panel.dataset.provider }), true);
     }));
   });
-  update(() => refresh(false));
+  void update(() => refresh(false));
   window.setInterval(() => update(() => refresh(true)), 5000);
 })();

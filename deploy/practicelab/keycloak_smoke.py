@@ -27,10 +27,11 @@ INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
 
 def config(key, value, *, parse=False):
-    args = ["docker", "exec", "practice", "bench", "--site", SITE, "set-config"]
-    if parse:
-        args.append("-p")
-    subprocess.run([*args, key, value], check=True, stdout=subprocess.DEVNULL)
+    parse_option = ("-p",) if parse else ()
+    subprocess.run([
+        "docker", "exec", "practice", "bench", "--site", SITE, "set-config",
+        *parse_option, key, value,
+    ], check=True, stdout=subprocess.DEVNULL)
 
 
 def test_certificate(folder):

@@ -17,7 +17,8 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime
 
 from open_practice.frappe_account_signup import (
-    DOCTYPE, QA_ORIGIN, _digest, _locked_request, _require_guest, _valid_key,
+    ACCESS, DOCTYPE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
+    _provider_destination, _provider_invitation, _require_guest, _valid_key,
     normalize_email, qa_site_origin, signup_origin,
 )
 from open_practice.frappe_practice_onboarding import ROLE
@@ -188,15 +189,22 @@ def link_existing_user(user, subject):
     _bind(user, config[1], subject)
 
 
+def staff_sso_required():
+    return bool(
+        qa_site_origin() and frappe.conf.get("open_practice_keycloak") == 1
+        and frappe.conf.get("open_practice_staff_sso_only") == 1
+    )
+
+
 def require_bound_user_sso(login_manager):
     user = login_manager.user
     if (
         user and user not in frappe.STANDARD_USERS
         and frappe.conf.get("open_practice_keycloak") == 1 and qa_site_origin()
         and frappe.flags.open_practice_oidc_user != user
-        and frappe.db.exists(IDENTITY, {"local_user": user})
+        and (staff_sso_required() or frappe.db.exists(IDENTITY, {"local_user": user}))
     ):
-        frappe.throw("Use the openPractice sign-in page.", frappe.AuthenticationError)
+        frappe.throw("Use the openPractice Keycloak sign-in at /start.", frappe.AuthenticationError)
 
 
 def _enabled_admin(user):
@@ -240,6 +248,42 @@ def _accept_invite(invite, claims):
     return user.name
 
 
+def _accept_provider_oidc(invite, claims, linked_user):
+    record = _provider_invitation(*invite.split("."))
+    if not record:
+        return None
+    account = frappe.db.get_value(
+        "User", {"email": record.email}, ["name", "enabled", "user_type"], as_dict=True,
+    )
+    if record.member and (not account or record.member != account.name):
+        return None
+    if linked_user:
+        if not account or not account.enabled or account.name != linked_user:
+            return None
+        return linked_user, _join_provider(record, linked_user)
+
+    # The one-time link proves access to the invited mailbox. The signed identity
+    # must present the same address, even if its broker did not mark it verified.
+    try:
+        if normalize_email(claims.get("email")) != record.email:
+            return None
+    except ValueError:
+        return None
+    if account:
+        if (
+            not account.enabled or account.user_type != "Website User"
+            or set(frappe.get_roles(account.name)) - {"All", "Guest"}
+            or not frappe.db.exists(ACCESS, {"member": account.name})
+            or frappe.db.exists(IDENTITY, {"local_user": account.name})
+        ):
+            return None
+        user = account.name
+    else:
+        user = _new_website_user(record.email, _provider_destination(record)).name
+    _bind(user, claims["iss"], claims["sub"])
+    return user, _join_provider(record, user)
+
+
 @frappe.whitelist(allow_guest=True, methods=["GET"])
 def callback(state=None, code=None, error=None):
     config = _require_keycloak_guest()
@@ -261,14 +305,22 @@ def callback(state=None, code=None, error=None):
         user = _accept_invite(flow["invite"], claims) if signup_origin() else None
         if not user:
             return _redirect("/start?access=invalid-invite")
-    if _enabled_admin(user):
+    destination = None
+    if join_invite := flow.get("join_invite"):
+        joined = _accept_provider_oidc(join_invite, claims, user) if signup_origin() else None
+        if not joined:
+            return _redirect("/start?access=invalid-invite")
+        user, destination = joined
+    elif _enabled_admin(user):
+        destination = "/new-practice"
+    elif user and frappe.db.get_value("User", user, "enabled") and frappe.db.exists(ACCESS, {"member": user}):
+        destination = "/my-practices"
+    if destination:
         frappe.flags.open_practice_oidc_user = user
         frappe.local.login_manager.login_as(user)
         # Frappe's GET transaction does not commit application changes by default.
         frappe.db.commit()
-        if join_invite := flow.get("join_invite"):
-            return _redirect("/start#join=" + join_invite)
-        return _redirect("/new-practice")
+        return _redirect(destination)
 
     email = _verified_email(claims)
     if email and not user:

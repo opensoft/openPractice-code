@@ -33,7 +33,7 @@
       {% endif %}
       <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
       <button type="submit" disabled>Next</button>
-      {% if keycloak %}
+      {% if keycloak and not staff_sso_required %}
       <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>
       {% endif %}
     </form>

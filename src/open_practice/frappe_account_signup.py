@@ -234,13 +234,18 @@ def invite_provider(practice, email):
         )
     record = frappe.get_doc(ACCESS, identifier, for_update=True)
     now = now_datetime()
-    if record.member or (record.expires_at and now < get_datetime(record.expires_at)):
+    if record.token_digest and record.expires_at and now < get_datetime(record.expires_at):
         return {"invited": True}
+    if record.member:
+        from open_practice.frappe_keycloak import IDENTITY, configuration
+
+        if not configuration() or frappe.db.exists(IDENTITY, {"local_user": record.member}):
+            return {"invited": True}
     token = token_hex(32)
     link = f"{origin}/start#join={identifier}.{token}"
     frappe.sendmail(
         recipients=[email], subject="Join a practice in openPractice QA",
-        message=f'<p>You have been invited to join a synthetic practice as a provider.</p>'
+        message='<p>You can use this invitation to sign in as a provider for a synthetic practice.</p>'
                 f'<p><a href="{link}">Review practice invitation</a></p>'
                 '<p>The invitation expires in 24 hours.</p>',
         delayed=True, add_unsubscribe_link=0,
@@ -251,45 +256,61 @@ def invite_provider(practice, email):
     return {"invited": True}
 
 
+def _provider_invitation(request_id, token):
+    if not _valid_key(request_id) or not _valid_key(token):
+        return None
+    try:
+        record = frappe.get_doc(ACCESS, request_id, for_update=True)
+    except frappe.DoesNotExistError:
+        return None
+    if (not record.token_digest or not record.expires_at
+            or now_datetime() >= get_datetime(record.expires_at)
+            or not compare_digest(record.token_digest, _digest(token))):
+        return None
+    return record if frappe.db.exists(PRACTICE, record.practice) else None
+
+
+def _provider_destination(record):
+    return "/my-practices?" + urlencode({"practice": record.practice})
+
+
+def _join_provider(record, user):
+    record.member = user
+    record.token_digest = None
+    record.save(ignore_permissions=True)
+    return _provider_destination(record)
+
+
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=20, seconds=600)
 def accept_provider_invite(request_id, token):
     _require_qa()
-    invalid = {"status": "expired"}
-    if not _valid_key(request_id) or not _valid_key(token):
-        return invalid
-    try:
-        record = frappe.get_doc(ACCESS, request_id, for_update=True)
-    except frappe.DoesNotExistError:
-        return invalid
-    if (record.member or not record.token_digest or not record.expires_at
-            or now_datetime() >= get_datetime(record.expires_at)
-            or not compare_digest(record.token_digest, _digest(token))):
-        return invalid
-    if not frappe.db.exists(PRACTICE, record.practice):
-        return invalid
+    record = _provider_invitation(request_id, token)
+    if not record:
+        return {"status": "expired"}
+
+    from open_practice.frappe_keycloak import IDENTITY, configuration
 
     viewer = frappe.session.user
     account = frappe.db.get_value("User", {"email": record.email}, "name")
-    if viewer == "Guest" and account:
-        from open_practice.frappe_keycloak import IDENTITY, configuration
-
-        result = {"status": "sign_in", "email": record.email}
-        if configuration() and frappe.db.exists(IDENTITY, {"local_user": account}):
-            result["keycloak"] = True
-        return result
+    keycloak = bool(configuration())
+    if record.member and (not keycloak or record.member != account):
+        return {"status": "expired"}
+    if viewer == "Guest":
+        if keycloak:
+            return {"status": "sign_in", "email": record.email, "keycloak": True}
+        if account:
+            return {"status": "sign_in", "email": record.email}
     if viewer != "Guest" and viewer != account:
         return {"status": "different_account"}
+    if keycloak and not frappe.db.exists(IDENTITY, {"local_user": viewer}):
+        return {"status": "use_keycloak"}
 
-    destination = "/my-practices?" + urlencode({"practice": record.practice})
-    if not account:
-        user = _new_website_user(record.email, destination)
-        account = user.name
-        destination = user._reset_password()
-    record.member = account
-    record.token_digest = None
-    record.save(ignore_permissions=True)
-    return {"status": "joined", "next": destination}
+    if account:
+        return {"status": "joined", "next": _join_provider(record, account)}
+    user = _new_website_user(record.email, _provider_destination(record))
+    _join_provider(record, user.name)
+    return {"status": "joined", "next": user._reset_password()}
 
 
 @frappe.whitelist(methods=["POST"])

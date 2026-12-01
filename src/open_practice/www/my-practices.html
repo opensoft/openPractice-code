@@ -17,7 +17,7 @@
     <section class="onboarding-panel" data-practice="{{ practice.name | e }}">
       <h2>{{ practice.legal_entity_name | e }}</h2>
       <p>{{ practice.office_name | e }} · {{ practice.role }}</p>
-      {% if practice.role == "Owner" %}
+      {% if practice.role == "Owner" and signup_open %}
       <form class="invite-provider">
         <input name="practice" type="hidden" value="{{ practice.name | e }}">
         <label>Provider work email <input name="email" type="email" maxlength="140" required></label>

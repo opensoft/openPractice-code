@@ -17,6 +17,7 @@ from open_practice.frappe_session_desk import enabled as practicelab_enabled
 
 DOCTYPE = SIGNUP_REQUEST
 ACCESS = "OpenPractice Practice Access"
+OPERATOR_ROLE = "System Manager"
 QA_ORIGIN = "https://openpractice.opensoft.dev"
 HEX_KEY = re.compile(r"[0-9a-f]{64}")
 TOKEN_LIFETIME = timedelta(minutes=30)
@@ -26,18 +27,28 @@ SEND_WINDOW = timedelta(days=1)
 MAX_EMAILS = 5
 
 
-def signup_origin():
-    if not practicelab_enabled() or frappe.conf.get("open_practice_account_signup") != 1:
+def qa_site_origin():
+    if not practicelab_enabled():
         return None
     origin = str(frappe.conf.get("host_name") or "").rstrip("/")
     if origin == QA_ORIGIN or re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin):
-        if frappe.db.get_single_value("Website Settings", "disable_signup"):
-            return origin
+        return origin
+    return None
+
+
+def signup_origin():
+    if (
+        frappe.conf.get("open_practice_account_signup") == 1
+        and frappe.db.get_single_value("Website Settings", "disable_signup")
+    ):
+        return qa_site_origin()
     return None
 
 
 def signup_home_page(user):
-    if not signup_origin():
+    from open_practice.frappe_keycloak import configuration
+
+    if not signup_origin() and not configuration():
         return None
     if user == "Guest":
         return "start"
@@ -68,6 +79,21 @@ def _require_guest():
     return origin
 
 
+def _require_native_guest():
+    from open_practice.frappe_keycloak import configuration
+
+    if configuration():
+        raise frappe.PermissionError
+    return _require_guest()
+
+
+def require_operator():
+    from open_practice.frappe_keycloak import configuration
+
+    if not signup_origin() or not configuration() or OPERATOR_ROLE not in frappe.get_roles():
+        raise frappe.PermissionError
+
+
 def _digest(value):
     return sha256(value.encode("utf-8")).hexdigest()
 
@@ -80,12 +106,18 @@ def _locked_request(request_id):
     return frappe.get_doc(DOCTYPE, request_id, for_update=True)
 
 
+def normalize_email(email):
+    email = email.strip().lower() if isinstance(email, str) else ""
+    if not email or len(email) > 140 or validate_email_address(email) != email:
+        raise ValueError("Enter a valid work email.")
+    return email
+
+
 def _work_email(email):
-    if isinstance(email, str):
-        email = email.strip().lower()
-        if email and len(email) <= 140 and validate_email_address(email) == email:
-            return email
-    frappe.throw("Enter a valid work email.")
+    try:
+        return normalize_email(email)
+    except ValueError as error:
+        frappe.throw(str(error))
 
 
 def _new_website_user(email, redirect, *, creator=False):
@@ -104,7 +136,7 @@ def _new_website_user(email, redirect, *, creator=False):
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=10, seconds=600)
 def request_signup(email):
-    origin = _require_guest()
+    origin = _require_native_guest()
     email = _work_email(email)
 
     accepted = {"accepted": True}
@@ -150,7 +182,7 @@ def request_signup(email):
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=20, seconds=600)
 def verify_signup(request_id, token):
-    _require_guest()
+    _require_native_guest()
     if not _valid_key(request_id) or not _valid_key(token):
         return {"verified": False}
     try:
@@ -245,3 +277,68 @@ def accept_provider_invite(request_id, token):
     record.token_digest = None
     record.save(ignore_permissions=True)
     return {"status": "joined", "next": destination}
+
+
+@frappe.whitelist(methods=["POST"])
+def issue_invite(request_id):
+    from open_practice.frappe_keycloak import configuration
+
+    require_operator()
+    if not _valid_key(request_id):
+        frappe.throw("Choose a verified signup request.")
+    request = _locked_request(request_id)
+    if not request.verified_at:
+        frappe.throw("The work email must be verified before sending an invitation.")
+    keycloak = configuration()
+    now = now_datetime()
+    if request.invited_at and not (
+        request.keycloak_invite_digest
+        and now >= get_datetime(request.invited_at) + INVITE_LIFETIME
+    ):
+        return {"issued": True}
+    if frappe.db.exists("User", {"email": request.email}):
+        return {"issued": False}
+    token = token_hex(32)
+    link = f"{keycloak[0]}/start#invite={request_id}.{token}"
+    frappe.sendmail(
+        recipients=[request.email],
+        subject="Your openPractice QA invitation",
+        message=(
+            '<p>Accept your invitation to set up a practice in openPractice QA.</p>'
+            f'<p><a href="{link}">Accept invitation</a></p>'
+            '<p>This link expires after 24 hours.</p>'
+        ),
+        delayed=True,
+        add_unsubscribe_link=0,
+    )
+    request.keycloak_invite_digest = _digest(token)
+
+    request.invited_at = now
+    request.invited_by = frappe.session.user
+    request.save(ignore_permissions=True)
+    return {"issued": True}
+
+
+def pending_invites():
+    require_operator()
+    request = frappe.qb.DocType(DOCTYPE)
+    user = frappe.qb.DocType("User")
+    eligible = (
+        frappe.qb.from_(request)
+        .left_join(user).on(request.email == user.email)
+        .select(request.name, request.email, request.verified_at)
+        .where(request.verified_at.isnotnull() & user.name.isnull())
+    )
+    requests = (
+        eligible.where(request.invited_at.isnull())
+        .orderby(request.verified_at).limit(50).run(as_dict=True)
+    )
+    if len(requests) < 50:
+        requests.extend(
+            eligible.where(
+                request.keycloak_invite_digest.isnotnull()
+                & (request.invited_at <= now_datetime() - INVITE_LIFETIME)
+            )
+            .orderby(request.invited_at).limit(50 - len(requests)).run(as_dict=True)
+        )
+    return requests

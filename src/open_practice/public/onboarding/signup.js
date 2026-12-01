@@ -6,8 +6,10 @@ const notice = document.querySelector("#notice");
 const csrf = document.querySelector('meta[name="practicelab-csrf"]').content;
 const apiRoot = "/api/method/open_practice.frappe_account_signup.";
 
-async function send(method, values) {
-  const response = await fetch(apiRoot + method, {
+const keycloakRoot = "/api/method/open_practice.frappe_keycloak.";
+
+async function send(method, values, root = apiRoot) {
+  const response = await fetch(root + method, {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-Frappe-CSRF-Token": csrf},
     body: JSON.stringify(values),
@@ -41,10 +43,19 @@ function handle(form, action) {
 if (signup) {
   const options = document.querySelector("#access-options");
   const email = signup.elements.email;
+  const keycloak = signup.dataset.keycloak === "1";
+  const acceptance = document.querySelector("#accept-invite");
+  const access = document.querySelector("#request-access");
   let submittedEmail = "";
+  let invite;
 
   handle(signup, async () => {
     const value = email.value.trim().toLowerCase();
+    if (keycloak) {
+      const result = await send("begin", {email: value}, keycloakRoot);
+      location.assign(result.location);
+      return;
+    }
     await send("request_signup", {email: value});
     submittedEmail = value;
     signup.hidden = true;
@@ -58,18 +69,47 @@ if (signup) {
     email.focus();
   });
 
-  document.querySelector("#continue-to-login").addEventListener("click", () => {
-    try {
-      sessionStorage.setItem("openpractice-login-email", submittedEmail);
-    } catch {
-      // Native sign-in remains available when the browser blocks session storage.
-    }
-  });
+  for (const link of document.querySelectorAll("#continue-to-login, #existing-password-login")) {
+    link.addEventListener("click", () => {
+      try {
+        sessionStorage.setItem("openpractice-login-email", submittedEmail || email.value.trim().toLowerCase());
+      } catch {
+        // Sign-in remains available when the browser blocks session storage.
+      }
+    });
+  }
+
+  if (acceptance) {
+    handle(acceptance, async () => {
+      const result = await send("begin", {invite}, keycloakRoot);
+      location.assign(result.location);
+    });
+  }
+
+  if (access) {
+    handle(access, async () => {
+      await send("request_access", {}, keycloakRoot);
+      access.hidden = true;
+      notice.textContent = "Access requested. A QA operator will review your request.";
+    });
+  }
 
   let verification;
   function showVerification() {
+    const invitation = /^#invite=([0-9a-f]{64}\.[0-9a-f]{64})$/.exec(location.hash);
+    if (acceptance && invitation) {
+      history.replaceState(null, "", location.pathname);
+      invite = invitation[1];
+      signup.hidden = true;
+      options.hidden = true;
+      confirmation.hidden = true;
+      if (access) access.hidden = true;
+      acceptance.hidden = false;
+      acceptance.querySelector("button").focus();
+      return;
+    }
     const match = /^#verify=([0-9a-f]{64})\.([0-9a-f]{64})$/.exec(location.hash);
-    if (!match) return;
+    if (keycloak || !match) return;
 
     history.replaceState(null, "", location.pathname);
     verification = {request_id: match[1], token: match[2]};
@@ -77,6 +117,8 @@ if (signup) {
     signup.hidden = true;
     options.hidden = true;
     confirmation.hidden = false;
+    if (acceptance) acceptance.hidden = true;
+    if (access) access.hidden = true;
     confirmation.querySelector("button").focus();
   }
 
@@ -150,5 +192,17 @@ for (const form of document.querySelectorAll(".invite-provider")) {
     await send("invite_provider", Object.fromEntries(new FormData(form)));
     form.reset();
     notice.textContent = "Provider invitation queued.";
+  });
+}
+
+for (const form of document.querySelectorAll(".issue-invite")) {
+  handle(form, async () => {
+    const result = await send("issue_invite", {request_id: form.elements.request_id.value});
+    if (result.issued) {
+      form.remove();
+      notice.textContent = "Practice invitation queued.";
+    } else {
+      notice.textContent = "This address already has an account. Use the existing access process.";
+    }
   });
 }

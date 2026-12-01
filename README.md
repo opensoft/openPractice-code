@@ -631,3 +631,36 @@ With the shared provider conformance environment configured, run
 `python -m unittest -v open_practice.tests.test_horilla_adapter`.
 The test uses Horilla-shaped loopback responses, a synthetic scheduler,
 and synthetic evidence of approval for the same three RNs.
+
+## ADP Workforce Now attendance adapter
+
+Configure `ADPAttendanceAdapter` with a Workforce Now organization,
+manager or supervisor associate ID, tenant team filter, OAuth bearer
+token supplier, and a verifying mutual TLS context with the ADP-issued
+client certificate and key loaded. The token connection needs the
+`timeSheet.read` entitlement for Team Time Cards. The default gateway
+is `https://api.adp.com`. Use `https://uat-api.adp.com` for an entitled
+ADP test connection. [ADP authentication guide](https://developers.adp.com/guides/adp-marketplace-integration-guides/Making-Your-First-API-Call-With-POSTMAN) ·
+[Team Time Cards guide](https://marketplace-cdn.adp.com/dev-portal/pdf/protected/Team_Time_Cards_API_Guide_for_ADP_Workforce_Now#page=5)
+
+Bind the adapter to one roster series, site, reporting window and ADP pay
+period start date, with the corresponding timecard time zone. Select a
+period that includes the relevant time pairs, including any overnight work
+that contributes to the reporting window. Map `(associateOID, positionID)`
+to `ADPWorker` records and configure the tenant work pay codes and entry
+labor allocation codes that identify each site. Include the allocation
+codes of other sites that can occur in the feed so overlaps can be detected
+across sites. Call `adapter.reconcile(series, scheduler_evidence)` using
+published and revised roster evidence from the scheduler.
+
+The adapter reads one complete Team Time Cards collection with expanded
+day entries. It credits processed, manager-approved closed time pairs
+through any stated approval cutoff. It leaves duration-only work, paired
+entries with breaks or exceptions, and ambiguous site allocations
+unresolved. The adapter treats an incomplete collection as unavailable.
+The test exercises Workforce Now with a synthetic scheduler. Live
+Workforce Now validation and RUN staffing API verification are pending.
+[ADP Team Time Cards API contract](https://api-library-marketplace.adp.com/hcm-offrg-wfn/time/team-time-cards/v2/team-time-cards-swagger_v2-merged.json)
+
+With the shared provider conformance environment configured, run
+`python -m unittest -v open_practice.tests.test_adp_adapter`.

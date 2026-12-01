@@ -225,6 +225,7 @@ def verify(playwright, origin, password, pin):
     expect(provider_membership).to_contain_text("Provider")
 
     for email in (NEW_PROVIDER, PROVIDER):
+        invite_owner, invite_practice, invite_practice_id = new_admin, other_practice, practice_id
         if email == PROVIDER:
             config("open_practice_staff_sso_only", "1", parse=True)
             recovery = browser.new_page()
@@ -235,10 +236,18 @@ def verify(playwright, origin, password, pin):
             assert staff.request.post(
                 origin + "/api/method/login", data={"usr": PROVIDER, "pwd": password},
             ).status == 401, "An unlinked staff account must also use Keycloak"
+            # Reissue for the practice this provider already belongs to.
+            invite_owner, invite_practice = existing, PRACTICE
+            invite_owner.goto(origin + "/my-practices")
+            invite_practice_id = invite_owner.locator("[data-practice]").filter(
+                has_text=invite_practice,
+            ).get_attribute("data-practice")
+        assert invite_practice_id
         seen = {item["ID"] for item in captures(mailbox, email)}
-        new_admin.get_by_label("Provider work email").fill(email)
-        new_admin.get_by_role("button", name="Invite provider").click()
-        expect(new_admin.get_by_role("status")).to_have_text("Provider invitation queued.")
+        invite_card = invite_owner.locator("[data-practice]").filter(has_text=invite_practice)
+        invite_card.get_by_label("Provider work email").fill(email)
+        invite_card.get_by_role("button", name="Invite provider").click()
+        expect(invite_owner.get_by_role("status")).to_have_text("Provider invitation queued.")
         [instruction] = [item for item in captures(mailbox, email) if item["ID"] not in seen]
         invitation = mail_link(mailbox, instruction, JOIN_LINK)
         membership = browser.new_page()
@@ -253,13 +262,13 @@ def verify(playwright, origin, password, pin):
         membership.get_by_role("button", name="Accept practice invitation").click()
         authenticate(membership, email, password)
         expect(membership).to_have_url(
-            re.compile(r"/my-practices\?practice=" + re.escape(practice_id) + "$"), timeout=20_000,
+            re.compile(r"/my-practices\?practice=" + re.escape(invite_practice_id) + "$"), timeout=20_000,
         )
-        expect(membership.locator("[data-practice]").filter(has_text=other_practice)).to_contain_text("Provider")
+        expect(membership.locator("[data-practice]").filter(has_text=invite_practice)).to_contain_text("Provider")
         returning_provider = browser.new_page()
         start(returning_provider, origin, email, password)
         expect(returning_provider).to_have_url(origin + "/my-practices", timeout=20_000)
-        expect(returning_provider.locator("[data-practice]").filter(has_text=other_practice)).to_contain_text("Provider")
+        expect(returning_provider.locator("[data-practice]").filter(has_text=invite_practice)).to_contain_text("Provider")
         replay = browser.new_page()
         replay.goto(invitation)
         replay.get_by_role("button", name="Accept practice invitation").click()

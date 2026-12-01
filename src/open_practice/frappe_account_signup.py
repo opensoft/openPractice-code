@@ -234,13 +234,18 @@ def invite_provider(practice, email):
         )
     record = frappe.get_doc(ACCESS, identifier, for_update=True)
     now = now_datetime()
-    if record.member or (record.expires_at and now < get_datetime(record.expires_at)):
+    if record.token_digest and record.expires_at and now < get_datetime(record.expires_at):
         return {"invited": True}
+    if record.member:
+        from open_practice.frappe_keycloak import IDENTITY, configuration
+
+        if not configuration() or frappe.db.exists(IDENTITY, {"local_user": record.member}):
+            return {"invited": True}
     token = token_hex(32)
     link = f"{origin}/start#join={identifier}.{token}"
     frappe.sendmail(
         recipients=[email], subject="Join a practice in openPractice QA",
-        message=f'<p>You have been invited to join a synthetic practice as a provider.</p>'
+        message='<p>You can use this invitation to sign in as a provider for a synthetic practice.</p>'
                 f'<p><a href="{link}">Review practice invitation</a></p>'
                 '<p>The invitation expires in 24 hours.</p>',
         delayed=True, add_unsubscribe_link=0,
@@ -258,7 +263,7 @@ def _provider_invitation(request_id, token):
         record = frappe.get_doc(ACCESS, request_id, for_update=True)
     except frappe.DoesNotExistError:
         return None
-    if (record.member or not record.token_digest or not record.expires_at
+    if (not record.token_digest or not record.expires_at
             or now_datetime() >= get_datetime(record.expires_at)
             or not compare_digest(record.token_digest, _digest(token))):
         return None
@@ -289,6 +294,8 @@ def accept_provider_invite(request_id, token):
     viewer = frappe.session.user
     account = frappe.db.get_value("User", {"email": record.email}, "name")
     keycloak = bool(configuration())
+    if record.member and (not keycloak or record.member != account):
+        return {"status": "expired"}
     if viewer == "Guest":
         if keycloak:
             return {"status": "sign_in", "email": record.email, "keycloak": True}

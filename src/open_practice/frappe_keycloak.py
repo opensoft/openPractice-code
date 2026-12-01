@@ -255,6 +255,8 @@ def _accept_provider_oidc(invite, claims, linked_user):
     account = frappe.db.get_value(
         "User", {"email": record.email}, ["name", "enabled", "user_type"], as_dict=True,
     )
+    if record.member and (not account or record.member != account.name):
+        return None
     if linked_user:
         if not account or not account.enabled or account.name != linked_user:
             return None

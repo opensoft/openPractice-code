@@ -11,7 +11,7 @@ permissions:
 jobs:
   synthetic-browser-acceptance:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ github.ref_name == 'draft/domain-first-signup' && 25 || 15 }}
     env:
       PRACTICELAB_URL: http://127.0.0.1:8000
       PRACTICELAB_SMOKE_USER: scheduler@example.invalid

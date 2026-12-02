@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="practicelab-csrf" content="{{ csrf_token }}">
+  <title>Home · openPractice</title>
+  <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+</head>
+<body>
+  {% include "templates/includes/practicelab_header.html" %}
+  <main class="practice-home">
+    <h1>openPractice</h1>
+    <p class="home-intro">Manage your practice and coordinate patient sessions.</p>
+    {% if signed_in and (setup or my_practices or session_desk) %}
+      <nav class="home-links" aria-label="Practice tools">
+        {% if setup and not has_practice %}
+          <a href="/new-practice"><strong>New Practice</strong><span>Set up your practice.</span></a>
+        {% endif %}
+        {% if my_practices %}
+          <a href="/my-practices"><strong>My Practices</strong><span>Open a practice you own or have joined.</span></a>
+        {% endif %}
+        {% if session_desk %}
+          <a href="/practice"><strong>Session Desk</strong><span>Schedule and track patient sessions.</span></a>
+        {% endif %}
+        {% if setup and has_practice %}
+          <a href="/new-practice"><strong>Practice setup</strong><span>Update your office and organization details.</span></a>
+        {% endif %}
+      </nav>
+    {% elif signed_in %}
+      <p>This account has no practice access yet.</p>
+    {% elif can_start %}
+      <a class="primary-action" href="/start">Start now</a>
+    {% else %}
+      <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>
+    {% endif %}
+  </main>
+</body>
+</html>

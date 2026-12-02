@@ -17,7 +17,57 @@ header div {
 }
 header span { font-weight: 700; }
 header a { color: inherit; }
+.practice-brand { font-weight: 700; text-decoration: none; }
+.account-menu { position: relative; }
+.account-menu summary {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border: 1px solid #7bb7aa;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.account-menu summary::-webkit-details-marker { display: none; }
+.account-menu summary svg { fill: currentColor; }
+.account-menu summary:hover, .account-menu[open] summary { background: #23554d; }
+.account-menu summary:focus-visible { outline-color: white; }
+.account-panel {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  top: calc(100% + .55rem);
+  box-sizing: border-box;
+  width: min(17rem, calc(100vw - 2.5rem));
+  padding: .8rem;
+  border: 1px solid #c8d8d0;
+  border-radius: .65rem;
+  background: white;
+  color: #172c2d;
+  box-shadow: 0 6px 18px #172c2d22;
+}
+.account-panel p { margin: 0 0 .55rem; overflow-wrap: anywhere; }
+.account-panel button { width: 100%; background: white; color: #005c52; text-align: left; }
+.account-panel button:hover { background: #f3f7f5; }
+.account-panel .account-error { margin: .55rem 0 0; }
 main { max-width: 40rem; margin: 2rem auto; padding: 0 1.25rem 2rem; }
+.practice-home { margin-top: clamp(2.5rem, 8vw, 5rem); }
+.practice-home h1 { font-size: clamp(2.5rem, 8vw, 4.25rem); line-height: 1.05; }
+.home-intro { margin: 0 0 1.7rem; font-size: 1.15rem; }
+.primary-action, .home-links a { display: inline-block; text-decoration: none; }
+.primary-action { padding: .7rem 1rem; border-radius: .35rem; background: #005c52; color: white; font-weight: 650; }
+.primary-action:hover { background: #133e3a; }
+.home-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .8rem; }
+.home-links a {
+  padding: 1rem;
+  border: 1px solid #c8d8d0;
+  border-radius: .65rem;
+  background: white;
+  color: #172c2d;
+}
+.home-links a:hover { border-color: #005c52; }
+.home-links strong { color: #005c52; }
+.home-links span { display: block; margin-top: .35rem; }
 h1 { margin: 0 0 1.25rem; }
 h2 { margin: 0 0 1rem; font-size: 1.15rem; }
 form, .onboarding-panel {

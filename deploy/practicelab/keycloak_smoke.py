@@ -127,6 +127,12 @@ def start(page, origin, email, password):
     authenticate(page, email, password)
 
 
+def confirm_keycloak_logout(page, destination):
+    expect(page).to_have_url(re.compile(re.escape(ISSUER) + "/protocol/openid-connect/logout"))
+    page.locator("#kc-logout").click()
+    expect(page).to_have_url(destination)
+
+
 def verify(playwright, origin, password, pin):
     browser = playwright.chromium.launch(args=[f"--ignore-certificate-errors-spki-list={pin}"])
     existing = browser.new_page()
@@ -273,6 +279,25 @@ def verify(playwright, origin, password, pin):
         replay.goto(invitation)
         replay.get_by_role("button", name="Accept practice invitation").click()
         expect(replay.get_by_role("status")).to_contain_text("expired or has already been accepted")
+
+    existing.goto(origin + "/")
+    expect(existing.get_by_role("link", name=re.compile("^Practice setup"))).to_be_visible()
+    existing.locator(".account-menu summary").click()
+    expect(existing.locator(".account-identity")).to_contain_text(FRESH)
+    existing.get_by_role("button", name="Switch account").click()
+    confirm_keycloak_logout(existing, origin + "/start?sign-in=1#work-email")
+    email = existing.get_by_label("Work email")
+    expect(email).to_be_focused()
+    expect(email).to_have_value("")
+    email.fill(APPLICANT)
+    existing.get_by_role("button", name="Next").click()
+    authenticate(existing, APPLICANT, password)
+    expect(existing).to_have_url(origin + "/new-practice")
+    existing.locator(".account-menu summary").click()
+    expect(existing.locator(".account-identity")).to_contain_text(APPLICANT)
+    existing.get_by_role("button", name="Sign out").click()
+    confirm_keycloak_logout(existing, origin + "/")
+    expect(existing.get_by_role("link", name="Start now", exact=True)).to_be_visible()
 
     toggle_signup("0")
     returning = browser.new_page()

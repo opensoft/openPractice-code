@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import frappe
 import jwt
 import requests
+from frappe.handler import logout
 from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime
 
@@ -22,11 +23,15 @@ from open_practice.frappe_account_signup import (
     normalize_email, qa_site_origin, signup_origin,
 )
 from open_practice.frappe_practice_onboarding import ROLE
+from open_practice.frappe_session_desk import enabled
 
 
 IDENTITY = "OpenPractice Identity"
 QA_ISSUER = "https://keycloak.opensoft.dev/realms/opensoft"
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
+FRESH_SIGN_IN = "/start?sign-in=1#work-email"
+SIGN_OUT_STATE = "account-sign-out"
+SWITCH_ACCOUNT_STATE = "account-switch"
 FLOW_SECONDS = 600
 INVITE_LIFETIME = timedelta(days=1)
 
@@ -284,9 +289,33 @@ def _accept_provider_oidc(invite, claims, linked_user):
     return user, _join_provider(record, user)
 
 
+@frappe.whitelist(methods=["POST"])
+def end_session(switch_account=False):
+    if not enabled():
+        raise frappe.DoesNotExistError
+    config = configuration()
+    switch_account = switch_account is True
+    location = "/"
+    if switch_account:
+        location = FRESH_SIGN_IN if config else "/login?redirect-to=%2F"
+    if config:
+        origin, issuer, client, _ = config
+        if frappe.db.exists(IDENTITY, {"issuer": issuer, "local_user": frappe.session.user}):
+            query = urlencode({
+                "client_id": client,
+                "post_logout_redirect_uri": origin + CALLBACK,
+                "state": SWITCH_ACCOUNT_STATE if switch_account else SIGN_OUT_STATE,
+            })
+            location = issuer + "/protocol/openid-connect/logout?" + query
+    logout()
+    return {"location": location}
+
+
 @frappe.whitelist(allow_guest=True, methods=["GET"])
 def callback(state=None, code=None, error=None):
     config = _require_keycloak_guest()
+    if code is None and error is None and state in (SIGN_OUT_STATE, SWITCH_ACCOUNT_STATE):
+        return _redirect(FRESH_SIGN_IN if state == SWITCH_ACCOUNT_STATE else "/")
     browser = _browser_token()
     flow = _read("flow", state) if _valid_key(state) and browser else None
     if not flow or not compare_digest(flow["browser"], _digest(browser)):

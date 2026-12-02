@@ -10,9 +10,7 @@
   <script src="/assets/open_practice/onboarding/signup.js" defer></script>
 </head>
 <body>
-  <header><div><span>openPractice</span>
-    {% if signed_in %}<a href="/logout">Sign out</a>{% endif %}
-  </div></header>
+  {% include "templates/includes/practicelab_header.html" %}
   <main>
     <h1>{% if signed_in %}openPractice{% else %}Sign in or sign up{% endif %}</h1>
     {% if signed_in %}
@@ -31,7 +29,8 @@
       {% elif access_status == "unavailable" %}
       <p role="alert">Use a verified work email to request access.</p>
       {% endif %}
-      <label>Work email <input name="email" type="email" autocomplete="username" maxlength="140" required></label>
+      <label>Work email <input id="work-email" name="email" type="email" autocomplete="username"
+                              maxlength="140" required {% if fresh_sign_in %}autofocus{% endif %}></label>
       <button type="submit" disabled>Next</button>
       {% if keycloak and not staff_sso_required %}
       <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>

@@ -9,7 +9,7 @@
   <script src="/assets/open_practice/onboarding/signup.js" defer></script>
 </head>
 <body>
-  <header><div><span>openPractice</span><a href="/logout">Sign out</a></div></header>
+  {% include "templates/includes/practicelab_header.html" %}
   <main>
     <h1>My Practices</h1>
     <p><a href="/me">My Account</a>{% if can_create %} · <a href="/new-practice">New Practice</a>{% endif %}</p>

@@ -295,6 +295,13 @@ This runs the canonical fixtures, AP-10 and AP-11 tests, and the loopback
 openHR workflow. The adapter conformance assertions also run in both live
 openHR cases when the corresponding test environment is configured.
 
+Every code pull request runs the same Python suite and the disposable
+PracticeLab browser tests in [GitHub Actions](.github/workflows/practicelab-smoke.yml).
+The regression job reads the provider schema from the pinned spec revision.
+Update that revision when the tests adopt a change to the provider contract.
+Live T-26 and T-13 remain separate acceptance checks using the dedicated QA
+openHR site and Teams Shifts accounts.
+
 ### Run T-26
 
 The loopback rehearsal runs with the regular Python tests. It exercises the

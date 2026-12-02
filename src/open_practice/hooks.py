@@ -22,4 +22,7 @@ get_website_user_home_page = "open_practice.www.home.home_page"
 
 web_include_js = ["/assets/open_practice/onboarding/login_prefill.js"]
 
-on_login = "open_practice.frappe_keycloak.require_bound_user_sso"
+on_login = [
+    "open_practice.frappe_keycloak.require_bound_user_sso",
+    "open_practice.frappe_account_signup.set_signup_login_destination",
+]

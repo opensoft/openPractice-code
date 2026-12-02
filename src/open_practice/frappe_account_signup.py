@@ -68,6 +68,14 @@ def signup_home_page(user):
     return None
 
 
+def set_signup_login_destination(login_manager):
+    user = login_manager.user
+    if user and user != "Guest" and (destination := signup_home_page(user)):
+        # Frappe shares its homepage lookup with the native login response.
+        # Override that lookup only for this request so "/" keeps its own page.
+        frappe.flags.home_page = destination
+
+
 @frappe.whitelist(methods=["GET"])
 def account_destination():
     route = signup_home_page(frappe.session.user)

@@ -44,6 +44,8 @@ if (signup) {
   const options = document.querySelector("#access-options");
   const email = signup.elements.email;
   const keycloak = signup.dataset.keycloak === "1";
+  const domainSignup = signup.dataset.domainSignup === "1";
+  const domainMessage = document.querySelector("#domain-signup-message");
   const acceptance = document.querySelector("#accept-invite");
   const access = document.querySelector("#request-access");
   let submittedEmail = "";
@@ -51,6 +53,15 @@ if (signup) {
 
   handle(signup, async () => {
     const value = email.value.trim().toLowerCase();
+    if (domainSignup) {
+      const result = await send("start_domain_signup", {email: value});
+      if (!result.keycloak) {
+        signup.hidden = true;
+        domainMessage.hidden = false;
+        domainMessage.querySelector("h2").focus();
+        return;
+      }
+    }
     if (keycloak) {
       const result = await send("begin", {email: value}, keycloakRoot);
       location.assign(result.location);
@@ -65,6 +76,12 @@ if (signup) {
 
   document.querySelector("#change-email").addEventListener("click", () => {
     options.hidden = true;
+    signup.hidden = false;
+    email.focus();
+  });
+
+  document.querySelector("#change-domain-email")?.addEventListener("click", () => {
+    domainMessage.hidden = true;
     signup.hidden = false;
     email.focus();
   });
@@ -109,7 +126,7 @@ if (signup) {
       return;
     }
     const match = /^#verify=([0-9a-f]{64})\.([0-9a-f]{64})$/.exec(location.hash);
-    if (keycloak || !match) return;
+    if (!match || (keycloak && !domainSignup)) return;
 
     history.replaceState(null, "", location.pathname);
     verification = {request_id: match[1], token: match[2]};
@@ -117,13 +134,14 @@ if (signup) {
     signup.hidden = true;
     options.hidden = true;
     confirmation.hidden = false;
+    if (domainMessage) domainMessage.hidden = true;
     if (acceptance) acceptance.hidden = true;
     if (access) access.hidden = true;
     confirmation.querySelector("button").focus();
   }
 
   handle(confirmation, async () => {
-    const result = await send("verify_signup", verification);
+    const result = await send(domainSignup ? "verify_domain_signup" : "verify_signup", verification);
     verification = null;
     confirmation.hidden = true;
     signup.hidden = result.verified;

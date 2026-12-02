@@ -92,6 +92,9 @@ def test_signup(playwright, origin):
     mailbox = playwright.request.new_context(base_url="http://127.0.0.1:8025")
     owner = browser.new_page()
     owner.goto(origin + "/")
+    expect(owner.get_by_role("heading", name="openPractice", exact=True)).to_be_visible()
+    owner.get_by_role("link", name="Start now", exact=True).click()
+    expect(owner).to_have_url(origin + "/start")
     expect(owner.get_by_role("heading", name="Sign in or sign up")).to_be_visible()
     enter_email(owner, OWNER.upper())
 
@@ -156,6 +159,10 @@ def test_signup(playwright, origin):
     assert provider.request.get(origin + "/my-practices?practice=another-practice").status == 403
     provider.goto(origin + "/me")
     expect(provider.locator(".my-account-container").get_by_role("link", name="My Practices")).to_be_visible()
+    provider.goto(origin + "/")
+    provider_tools = provider.get_by_role("navigation", name="Practice tools")
+    expect(provider_tools.get_by_role("link")).to_have_count(1)
+    expect(provider_tools.get_by_role("link", name=re.compile("^My Practices"))).to_be_visible()
 
     replay = browser.new_page()
     replay.goto(origin + "/start")
@@ -173,6 +180,23 @@ def test_signup(playwright, origin):
     expect(returning.get_by_label("Office name")).to_have_value("Synthetic Signup Office")
     returning.goto(origin + "/me")
     expect(returning.locator(".my-account-container").get_by_role("link", name="New Practice")).to_be_visible()
+
+    returning.goto(origin + "/")
+    expect(returning.get_by_role("link", name=re.compile("^Practice setup"))).to_be_visible()
+    expect(returning.get_by_role("link", name=re.compile("^My Practices"))).to_be_visible()
+    returning.get_by_role("link", name=re.compile("^Practice setup")).click()
+    expect(returning).to_have_url(origin + "/new-practice")
+    account = returning.locator(".account-menu summary")
+    expect(returning.get_by_role("button", name="Sign out")).to_be_hidden()
+    account.click()
+    expect(returning.locator(".account-identity")).to_contain_text(OWNER)
+    returning.keyboard.press("Escape")
+    expect(account).to_be_focused()
+    expect(returning.get_by_role("button", name="Sign out")).to_be_hidden()
+    account.click()
+    returning.get_by_role("button", name="Sign out").click()
+    expect(returning).to_have_url(origin + "/")
+    expect(returning.get_by_role("link", name="Start now", exact=True)).to_be_visible()
 
     toggle_signup("0")
     assert replay.request.get(origin + "/start").status == 404

@@ -9,7 +9,7 @@
     <script src="/assets/open_practice/onboarding/setup.js" defer></script>
   </head>
   <body>
-    <header><div><span>openPractice</span><a href="/logout">Sign out</a></div></header>
+    {% include "templates/includes/practicelab_header.html" %}
     <main>
       <h1>New Practice</h1>
       {% if self_service %}<p>Use synthetic practice details in PracticeLab QA.</p>{% endif %}

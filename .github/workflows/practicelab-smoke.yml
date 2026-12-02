@@ -2,7 +2,7 @@ name: PracticeLab Frappe smoke
 
 on:
   push:
-    branches: [draft/practicelab-frappe, draft/practicelab-onboarding, draft/practicelab-start-now, draft/practicelab-staffing-qa, draft/practicelab-staffing-qa-screen, draft/practicelab-new-practice-npi, draft/practicelab-onboarding-navigation, draft/practicelab-keycloak-hosted, draft/practicelab-keycloak-activation, draft/practicelab-provider-sso]
+    branches: [draft/practicelab-frappe, draft/practicelab-onboarding, draft/practicelab-start-now, draft/practicelab-staffing-qa, draft/practicelab-staffing-qa-screen, draft/practicelab-new-practice-npi, draft/practicelab-onboarding-navigation, draft/practicelab-keycloak-hosted, draft/practicelab-keycloak-activation, draft/practicelab-provider-sso, draft/practicelab-home]
   workflow_dispatch:
 
 permissions:
@@ -72,13 +72,13 @@ jobs:
           python -m playwright install --with-deps chromium
           python deploy/practicelab/smoke.py
       - name: Verify self-service practice creation and provider invitation
-        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-staffing-qa","draft/practicelab-new-practice-npi","draft/practicelab-onboarding-navigation","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation"]'), github.ref_name) || github.ref_name == 'draft/practicelab-provider-sso'
+        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-staffing-qa","draft/practicelab-new-practice-npi","draft/practicelab-onboarding-navigation","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation"]'), github.ref_name) || github.ref_name == 'draft/practicelab-provider-sso' || github.ref_name == 'draft/practicelab-home'
         run: |
           docker run -d --name mailpit --network practicelab -p 127.0.0.1:8025:8025 axllent/mailpit:v1.27.8
           curl -fsS --retry 15 --retry-all-errors --retry-delay 1 http://127.0.0.1:8025/api/v1/messages >/dev/null
           python deploy/practicelab/signup_smoke.py
       - name: Verify Keycloak signup and existing admin access
-        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation","draft/practicelab-onboarding-navigation"]'), github.ref_name) || github.ref_name == 'draft/practicelab-provider-sso'
+        if: contains(fromJSON('["draft/practicelab-start-now","draft/practicelab-keycloak-hosted","draft/practicelab-keycloak-activation","draft/practicelab-onboarding-navigation"]'), github.ref_name) || github.ref_name == 'draft/practicelab-provider-sso' || github.ref_name == 'draft/practicelab-home'
         run: |
           echo '127.0.0.1 qa-oidc.test' | sudo tee -a /etc/hosts >/dev/null
           python deploy/practicelab/keycloak_smoke.py

@@ -21,5 +21,6 @@ def get_context(context):
     context.keycloak = keycloak
     context.staff_sso_required = staff_sso_required()
     context.signup_open = signup_open
-    context.request_only = context.keycloak and not context.signed_in and request_available()
+    context.fresh_sign_in = frappe.form_dict.get("sign-in") == "1"
+    context.request_only = keycloak and not context.signed_in and not context.fresh_sign_in and request_available()
     context.access_status = frappe.form_dict.get("access") if context.keycloak else None

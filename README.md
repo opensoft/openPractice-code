@@ -712,3 +712,23 @@ The adapter preserves the scheduler snapshots and requires approved
 segments to match the source punches, record version and total worked
 hours. With the conformance environment above, run
 `python -m unittest -v open_practice.tests.test_odoo_adapter`.
+
+### TimeTrex Community T-20
+
+Configure `TimeTrexAdapter` with a TimeTrex HTTPS JSON endpoint ending in
+`/api/json/api.php`, a scoped API session supplier, one company and pay
+period, the reporting window, and employee and branch mappings. Set the
+API user's date format to `Y-m-d`, time format to `G:i:s T`, and time zone
+to UTC. The API account needs read access to the mapped employees, their
+schedules, punches, worked totals, and timesheet verifications and
+authorizations.
+
+Use `read_scheduled_assignments()` to read Working slots for the site.
+Pass the scheduler's published roster, confirmed revisions, and coverage
+links to `reconcile(roster_series, evidence)`. The adapter joins closed
+punch pairs with exact Worked rows and the matching supervisor-authorized
+timesheet. Use a reporting window within the selected pay period and a
+workforce small enough for each scoped read to fit on one page.
+
+With the provider conformance environment above, run
+`python -m unittest -v open_practice.tests.test_timetrex_adapter`.

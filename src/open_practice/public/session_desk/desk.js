@@ -61,6 +61,7 @@ let appointments = [];
 let patients = [];
 let facilities = [];
 let selectedId = null;
+let staffingRequest;
 let newPatientReference;
 let groupReference;
 let groupMembers = [];
@@ -194,6 +195,41 @@ function render() {
       </span>
     </button>`).join("") : `<p class="empty">No appointments on this date.</p>`;
   renderSession(selected);
+}
+
+function staffingLine(row) {
+  const time = `${row.starts_at.slice(11, 16)}–${row.ends_at.slice(11, 16)}`;
+  const role = escapeHTML(row.role);
+  const qualification = escapeHTML(row.qualification);
+  return `${time} · ${row.headcount} ${qualification} ${role}${row.headcount === 1 ? "" : "s"} · ${row.staff_minutes} ${role}-minutes`;
+}
+
+async function loadStaffing() {
+  staffingRequest?.abort();
+  const controller = new AbortController();
+  staffingRequest = controller;
+  const results = get("staffing-results");
+  results.innerHTML = '<p class="empty">Loading staffing demand…</p>';
+  try {
+    const sites = await api(`/api/staffing/${viewDay.value}`, undefined, controller.signal);
+    if (controller.signal.aborted) return;
+    results.innerHTML = sites.length ? sites.map(({ location, demand, coverage }) => {
+      const name = facilities.find((facility) => facility.reference === location)?.name ?? "Patient home";
+      const coverageLines = coverage ? [
+        ["Published roster", coverage.published],
+        ["Revised roster", coverage.revised],
+        ["Approved attendance", coverage.approved],
+      ].map(([label, gaps]) => `<li>${label} · ${gaps === null ? "Unavailable" :
+        gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap)}</li>`).join("")}</ul>` :
+          "Meets demand"}</li>`).join("") : "<li>Roster coverage unavailable</li>";
+      return `<section class="staffing-site"><h3>${escapeHTML(name)}</h3>
+        <ul>${demand.map((row) => `<li>${staffingLine(row)}</li>`).join("")}</ul>
+        <ul class="staffing-coverage">${coverageLines}</ul>
+      </section>`;
+    }).join("") : '<p class="empty">No staffing requirements for this date.</p>';
+  } catch (error) {
+    if (!controller.signal.aborted) results.innerHTML = '<p class="empty">Staffing demand could not be loaded.</p>';
+  }
 }
 
 function renderSession(appointment) {
@@ -353,6 +389,7 @@ async function refresh() {
     api("/api/appointments"), api("/api/patients"), api("/api/facilities"),
   ]);
   render();
+  void loadStaffing();
   get("new-appointment").disabled = false;
   get("manage-facilities").disabled = false;
 }
@@ -579,8 +616,8 @@ form.addEventListener("submit", async (event) => {
   showError(get("booking-error"), "");
   try {
     const fields = Object.fromEntries(new FormData(form));
-    const { patient, location, location_kind, mode, day, time } = fields;
-    const values = { location, location_kind, mode, day, time };
+    const { patient, location, location_kind, mode, visit_type, day, time } = fields;
+    const values = { location, location_kind, mode, visit_type, day, time };
     if (appointmentType.value === "group") {
       if (groupPatientSelect.value) throw new Error("Add the selected patient to the group or clear the selection.");
       if (!groupMembers.length) throw new Error("Add at least one patient to the group.");
@@ -1004,5 +1041,6 @@ viewDay.value = `${today.year}-${today.month}-${today.day}`;
 viewDay.addEventListener("change", () => {
   if (!viewDay.value) viewDay.value = `${today.year}-${today.month}-${today.day}`;
   render();
+  void loadStaffing();
 });
 loadFacilityTypes().then(refresh).catch((error) => showError(get("desk-error"), error.message));

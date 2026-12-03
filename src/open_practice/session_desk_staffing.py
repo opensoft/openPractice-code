@@ -1,0 +1,94 @@
+"""Project saved Session Desk visits into the staffing engines."""
+
+from collections import defaultdict
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from open_practice.staffing_demand import BookedAppointment, StaffingWindow, calculate_demand
+from open_practice.staffing_variance import TimeWindow, compare_staffing
+
+
+SCHEDULE_ZONE = ZoneInfo("America/Denver")
+STAFFING_ROUTE = r"/api/staffing/([0-9]{4}-[0-9]{2}-[0-9]{2})"
+STANDARD_VISIT = "standard"
+VISIT_REQUIREMENTS = {
+    STANDARD_VISIT: (),
+    "procedure-rn-10": (StaffingWindow("RN", "procedure-qualified", timedelta(), timedelta(minutes=10)),),
+}
+
+
+def visit_type(values):
+    value = values.get("visit_type", STANDARD_VISIT)
+    if not isinstance(value, str) or value not in VISIT_REQUIREMENTS:
+        raise ValueError("Choose a visit type.")
+    if VISIT_REQUIREMENTS[value]:
+        starts = _booking_start(values["day"], values["time"])
+        if starts.astimezone(timezone.utc).astimezone(SCHEDULE_ZONE) != starts:
+            raise ValueError("Choose a time that exists in Mountain Time on the appointment date.")
+    return value
+
+
+def staffing_date(value):
+    try:
+        day = date.fromisoformat(value)
+        if date.min < day < date.max:
+            return day
+    except ValueError:
+        pass
+    raise ValueError("Choose a valid staffing date.")
+
+
+def _booking_start(day, slot):
+    return datetime.combine(date.fromisoformat(str(day)), time.fromisoformat(slot), SCHEDULE_ZONE)
+
+
+def _intervals(rows):
+    return [{
+        "role": row.role, "qualification": row.qualification, "headcount": row.headcount,
+        "starts_at": row.starts_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+        "ends_at": row.ends_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+        "staff_minutes": row.staff_minutes, "booking_ids": list(row.booking_ids),
+    } for row in rows]
+
+
+def _coverage(location, demand, period, evidence):
+    if evidence is None:
+        return None
+    assignments = [row for snapshot in (evidence.published, *evidence.revisions) for row in snapshot.assignments]
+    if evidence.attendance is not None:
+        assignments.extend(evidence.attendance.worked_intervals)
+    if any(row.location != location for row in assignments):
+        return None
+    report = compare_staffing(
+        demand, evidence.published, period=period, revisions=evidence.revisions, attendance=evidence.attendance,
+    )
+    return {
+        "published": _intervals(report.published_gaps),
+        "revised": _intervals(report.revised_gaps),
+        "approved": (_intervals(report.approved_attendance_gaps)
+                     if report.approved_attendance_gaps is not None else None),
+    }
+
+
+def staffing_report(bookings, day, read_evidence=None):
+    """Use the same booking intervals for demand and any available provider evidence."""
+    period = TimeWindow(datetime.combine(day, time.min, SCHEDULE_ZONE),
+                        datetime.combine(day + timedelta(days=1), time.min, SCHEDULE_ZONE))
+    candidates = []
+    for row in bookings:
+        windows = VISIT_REQUIREMENTS[row["visit_type"] or STANDARD_VISIT]
+        if windows:
+            starts = _booking_start(row["day"], row["slot"])
+            candidates.append(BookedAppointment(str(row["name"]), row["location"], starts, windows))
+
+    locations = defaultdict(list)
+    for interval in calculate_demand(candidates):
+        start, end = max(interval.starts_at, period.starts_at), min(interval.ends_at, period.ends_at)
+        if start < end:
+            locations[interval.location].append(replace(interval, starts_at=start, ends_at=end))
+    return [{
+        "location": location,
+        "demand": _intervals(intervals),
+        "coverage": _coverage(location, intervals, period, read_evidence(location, day) if read_evidence else None),
+    } for location, intervals in locations.items()]

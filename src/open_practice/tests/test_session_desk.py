@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from open_practice.session_desk import SessionDesk, make_server
+from open_practice.staff_schedule_provider import StaffScheduleEvidence
+from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
 
 
 ADDRESS = {
@@ -52,6 +55,55 @@ class SessionDeskTest(TestCase):
         return self.request("/api/appointments", {
             "patient": "demo-01", "location": location, "mode": mode, "day": "2026-11-26", "time": "09:00",
         })
+
+    def test_saved_procedures_feed_demand_and_reconciled_staffing_variance(self):
+        day = date(2027, 1, 12)
+        values = {
+            "location": "clinic", "mode": "in-person", "day": str(day), "time": "09:10",
+            "visit_type": "procedure-rn-10",
+        }
+        ids = [str(self.request("/api/appointments", dict(values, patient=patient))["id"])
+               for patient in ("demo-02", "demo-03")]
+        self.request("/api/appointments", dict(values, patient="demo-02"))
+        report, = self.request(f"/api/staffing/{day}")
+        self.assertIsNone(report["coverage"])
+        span, = report["demand"]
+        self.assertEqual(span["booking_ids"], sorted(ids))
+        self.assertEqual((span["starts_at"][11:16], span["ends_at"][11:16], span["headcount"], span["staff_minutes"]),
+                         ("09:10", "09:20", 2, 20))
+
+        start, end = (datetime.fromisoformat(span[key]) for key in ("starts_at", "ends_at"))
+        arrival = start.replace(minute=12)
+        original, callout, float_rn = (
+            StaffingAssignment(ref, "clinic", "RN", "procedure-qualified", TimeWindow(start, end))
+            for ref in ("original", "callout", "float")
+        )
+        published = RosterSnapshot("published", start, "qa", "Published", (original, callout))
+        callout_roster = RosterSnapshot("callout", start, "qa", "Callout", (original,))
+        replacement = RosterSnapshot("replacement", start, "qa", "Float confirmed", (original, float_rn))
+        attendance = ApprovedAttendance("replacement", (
+            original, StaffingAssignment("float", "clinic", "RN", "procedure-qualified", TimeWindow(arrival, end)),
+        ))
+        desk = SessionDesk(self.database)
+
+        def report_for(evidence):
+            def reader(location, report_day):
+                self.assertEqual((location, report_day), ("clinic", day))
+                return evidence
+            result, = desk.staffing(day, reader)
+            return result["coverage"]
+
+        pending = report_for(StaffScheduleEvidence(published, (callout_roster,), None, ()))
+        self.assertEqual(pending["published"], [])
+        self.assertIsNone(pending["approved"])
+        gap, = pending["revised"]
+        self.assertEqual((gap["headcount"], gap["staff_minutes"], gap["booking_ids"]), (1, 10, sorted(ids)))
+
+        confirmed = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), attendance, ()))
+        self.assertEqual(confirmed["published"], [])
+        self.assertEqual(confirmed["revised"], [])
+        gap, = confirmed["approved"]
+        self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]), ("09:10", "09:12", 2))
 
     def test_each_location_can_host_either_visit_mode(self):
         for location, pos_code in (("clinic", "11"), ("alf", "13")):

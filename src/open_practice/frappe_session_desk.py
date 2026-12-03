@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date, time
+from datetime import date, time, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
@@ -11,12 +11,14 @@ import frappe
 from open_practice.desk_billing import can_start_mock_billing, start_mock_billing
 from open_practice.mock_openchart import is_ready_demo_appointment
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
+from open_practice.openhr_adapter import FrappeClient, OpenHRAdapter, OpenHRError
 from open_practice.session_desk import (
     ADDRESS_FIELDS, CONTRACT_STATUSES, FACILITY_NAME_LIMIT, FACILITY_TYPES, HOSPITAL_SETTINGS,
     INSURANCE_FIELDS, LIVING_ARRANGEMENTS, NPI_SEARCH_FIELDS, PATIENT_FIELDS, PATIENT_REFERENCE,
     SITE_FIELDS, STAGES, TransitionConflict, _address_values, _appointment, _event, _facility,
     _insurance_values, _location_reference, _location_text, _patient_values, _site_values,
 )
+from open_practice.session_desk_staffing import STANDARD_VISIT, STAFFING_ROUTE, staffing_date, staffing_report, visit_type
 
 
 ROLE = "OpenPractice Scheduler"
@@ -30,7 +32,7 @@ FACILITY_FIELDS = (
     "label", "kind", "facility_type", "hospital_pos_code", "archived", "contract_status",
     "contract_pharmacy_reference", *SITE_FIELDS,
 )
-APPOINTMENT_FIELDS = ("patient", "location", "mode", "day", "slot", "group_name", "roster", "events")
+APPOINTMENT_FIELDS = ("patient", "location", "mode", "visit_type", "day", "slot", "group_name", "roster", "events")
 
 
 def enabled():
@@ -227,7 +229,8 @@ def _display_appointment(row, patients, facilities, homes):
     address = site or home or {}
     return _appointment({
         "id": row.name, "patient": row.patient, "group_reference": row.name if members else None,
-        "group_name": row.group_name, "location": row.location, "mode": row.mode, "day": str(row.day),
+        "group_name": row.group_name, "location": row.location, "mode": row.mode,
+        "visit_type": row.visit_type or STANDARD_VISIT, "day": str(row.day),
         "time": row.slot, "events": row.events, "member_count": len(members) if members else 1,
         "facility_name": site["name"] if site else "Patient home",
         "location_kind": site["kind"] if site else "home", "facility_type": site["facility_type"] if site else None,
@@ -262,6 +265,7 @@ def _book(values):
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Enter a valid appointment date and time.") from None
+    visit = visit_type(values)
     group = values.get("group")
     patient = None
     members = []
@@ -287,10 +291,11 @@ def _book(values):
     _book_location(location, host, values)
     booking = {
         "patient": patient, "location": location, "mode": mode, "day": day, "slot": slot,
-        "group_name": group_name, "roster": json.dumps(members),
+        "group_name": group_name, "roster": json.dumps(members), "visit_type": visit,
     }
     existing = _one(APPOINTMENT, reference, APPOINTMENT_FIELDS)
     if existing:
+        existing.visit_type = existing.visit_type or STANDARD_VISIT
         if any((str(existing[key]) if key == "day" else existing[key] or None) != value
                for key, value in booking.items()):
             raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
@@ -321,6 +326,21 @@ APPOINTMENT_REFERENCE = r"(?:visit-[0-9a-f]{64}|group-[0-9a-f]{32})"
 FACILITY_REFERENCE = r"clinic|(?:clinic|alf)-[0-9a-f]{32}"
 
 
+def _openhr_staffing(location, day):
+    """Read only the roster series configured for this Desk location and date."""
+    config = frappe.conf.get("open_practice_desk_openhr") or {}
+    try:
+        series = config.get("series", {}).get(location, {}).get(day.isoformat())
+        if not series:
+            return None
+        client = FrappeClient(config["url"], config["api_key"], config["api_secret"],
+                              site_name=config.get("site_name"),
+                              allow_practicelab_qa=frappe.local.site == "practicelab.opensoft.dev")
+        return OpenHRAdapter(client).get_staffing(series)
+    except (OpenHRError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _read(route):
     if route == "/api/facility-types":
         return {
@@ -335,6 +355,12 @@ def _read(route):
         return [_display_patient(row) for row in _all(PATIENT, PATIENT_FIELDS, order_by="last_name asc, first_name asc")]
     if route == "/api/appointments":
         return _appointments(_all(APPOINTMENT, APPOINTMENT_FIELDS, order_by="day asc, slot asc, creation asc"))
+    if match := re.fullmatch(STAFFING_ROUTE, route):
+        day = staffing_date(match[1])
+        rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type"), filters={
+            "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
+        })
+        return staffing_report(rows, day, _openhr_staffing)
     if match := re.fullmatch(rf"/api/facilities/npi/({NPI_PATTERN})", route):
         return lookup_facility(match[1])
     if match := re.fullmatch(rf"/api/patients/{PATIENT_REFERENCE}/homes", route):

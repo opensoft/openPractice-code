@@ -38,6 +38,10 @@
       </section>
       <section class="panel session" id="session" aria-label="Selected appointment"></section>
     </div>
+    <section class="panel staffing" aria-labelledby="staffing-heading">
+      <div class="panel-heading"><h2 id="staffing-heading">Staffing demand</h2></div>
+      <div id="staffing-results" aria-live="polite"></div>
+    </section>
     <p class="timezone">Times shown in Mountain Time</p>
     <p class="sr-only" id="notice" role="status"></p>
   </main>
@@ -49,6 +53,12 @@
         <select name="appointment_type" aria-labelledby="appointment-type-label" autofocus>
           <option value="individual">Individual visit</option>
           <option value="group">Group visit</option>
+        </select>
+      </label>
+      <label>Visit type
+        <select name="visit_type">
+          <option value="standard">Standard visit</option>
+          <option value="procedure-rn-10">10-minute RN procedure</option>
         </select>
       </label>
       <fieldset id="individual-patient-fields" class="field-group">

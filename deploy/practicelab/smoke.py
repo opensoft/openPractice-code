@@ -46,6 +46,38 @@ def check_desk_workspace(browser, appointment_reference):
         page.close()
 
 
+def check_staffing_demand(page):
+    day = "2027-01-12"
+    view_day = page.get_by_label("Schedule date")
+    view_day.fill(day)
+    staffing = page.get_by_role("region", name="Staffing demand")
+    expect(staffing).to_contain_text("No staffing requirements for this date.")
+    booking_ids = []
+    for patient in ("demo-02", "demo-03"):
+        page.get_by_role("button", name="New appointment").click()
+        booking = page.get_by_role("dialog", name="New appointment")
+        booking.get_by_label("Patient", exact=True).select_option(patient)
+        booking.get_by_label("Visit type", exact=True).select_option("procedure-rn-10")
+        booking.get_by_label("Location", exact=True).select_option("clinic")
+        booking.get_by_label("Time", exact=True).fill("09:10")
+        booking.get_by_role("button", name="Book appointment").click()
+        expect(booking).to_be_hidden()
+        booking_ids.append(page.locator(".appointment[aria-pressed=true]").get_attribute("data-appointment"))
+    expected = "09:10–09:20 · 2 procedure-qualified RNs · 20 RN-minutes"
+    expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    page.reload()
+    view_day.fill(day)
+    expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    response = page.request.get(BASE + API, params={"route": f"/api/staffing/{day}"})
+    assert response.ok
+    [clinic] = response.json()["message"]
+    [interval] = clinic["demand"]
+    assert clinic["location"] == "clinic" and len(set(booking_ids)) == 2
+    assert interval["booking_ids"] == sorted(booking_ids)
+    assert interval["headcount"] == 2 and interval["staff_minutes"] == 20
+    print("Passed booking two saved procedures and reading 2 qualified RNs from 09:10 to 09:20, for 20 RN-minutes.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -89,6 +121,7 @@ def main():
         if os.environ.get("PRACTICELAB_SMOKE_CHECK_DESK") == "1":
             expect(page.get_by_role("button", name="Open test billing case")).to_have_count(0)
             check_desk_workspace(browser, reference)
+        check_staffing_demand(page)
         browser.close()
 
 

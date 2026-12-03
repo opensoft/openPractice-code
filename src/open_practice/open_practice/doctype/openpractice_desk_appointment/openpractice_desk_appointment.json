@@ -10,6 +10,7 @@
     "patient",
     "location",
     "mode",
+    "visit_type",
     "day",
     "slot",
     "group_name",
@@ -35,6 +36,12 @@
       "label": "Mode",
       "fieldtype": "Data",
       "reqd": 1
+    },
+    {
+      "fieldname": "visit_type",
+      "label": "Visit type",
+      "fieldtype": "Data",
+      "default": "standard"
     },
     {
       "fieldname": "day",

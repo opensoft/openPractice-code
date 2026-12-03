@@ -47,6 +47,18 @@ shortcut from the sidebar. The scheduler records who booked the appointment
 and who advanced each stage.
 The host must serve Frappe with HTTPS and its normal session and CSRF handling.
 
+In Session Desk, selecting **10-minute RN procedure** reserves one
+procedure-qualified RN starting at the booked time. **Staffing demand** shows
+the exact overlap intervals for the selected date, grouped by location.
+
+For coverage comparison, set `open_practice_desk_openhr` in the Frappe site
+configuration with `url`, a read-only `api_key` and `api_secret`, and
+`series` mappings of Session Desk location reference to ISO date to openHR
+roster series. Set `site_name` if the openHR endpoint requires it. Each roster
+series must use the same location reference in its assignments. The desk
+shows shortages separately for the published roster, the confirmed revisions
+and approved attendance when that evidence is available.
+
 Use the browser acceptance script in `deploy/practicelab/smoke.py` with
 `PRACTICELAB_URL`, `PRACTICELAB_SMOKE_USER`, and
 `PRACTICELAB_SMOKE_PASSWORD` in the process environment. Run it against a
@@ -231,11 +243,12 @@ room or call can be released and administrative handoff can begin. Wrap-up
 requires explicit confirmation that the clinician finished charting and marks
 the session ready for billing. The chart stays in the charting system.
 
-The schedule uses Mountain Time. The session desk uses the Python standard
-library and stores bookings, progress timestamps and facility records in a local
-SQLite file. From this worktree in PowerShell, run the command below.
+The schedule uses Mountain Time. The session desk stores bookings, progress
+timestamps and facility records in a local SQLite file. Install the app to get
+its time zone data on Windows, then start the desk from this worktree.
 
 ```powershell
+python -m pip install -e .
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 python -m open_practice.session_desk --database (Join-Path $env:LOCALAPPDATA 'openPractice\session-desk.sqlite3')
 ```

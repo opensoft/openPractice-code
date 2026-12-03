@@ -311,7 +311,8 @@ def verify_domain_signup(request_id, token):
     request.save(ignore_permissions=True)
     frappe.flags.open_practice_email_link_user = user.name
     frappe.local.login_manager.login_as(user.name)
-    return {"verified": True, "next": "/new-practice"}
+    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else "/new-practice"
+    return {"verified": True, "next": destination}
 
 
 @frappe.whitelist(methods=["POST"])

@@ -38,6 +38,8 @@
     </form>
     {% if domain_signup %}
     <section id="domain-signup-message" class="onboarding-panel" hidden>
+      {% set setup_step = 1 %}
+      {% include "templates/includes/practice_setup_steps.html" %}
       <h2 tabindex="-1">Check your work email</h2>
       <p>Open the verification link to continue to New Practice.</p>
       <button id="change-domain-email" type="button">Change email or try again</button>
@@ -62,7 +64,14 @@
     {% endif %}
     {% endif %}
     <form id="confirm-signup" hidden>
-      <p>Confirm that you requested access with this work email.</p>
+      {% if domain_signup %}
+        {% set setup_step = 1 %}
+        {% include "templates/includes/practice_setup_steps.html" %}
+        <h2>Verify your work email</h2>
+        <p>Confirm your email to continue to Practice details.</p>
+      {% else %}
+        <p>Confirm that you requested access with this work email.</p>
+      {% endif %}
       <button type="submit">Verify work email</button>
     </form>
     {% endif %}

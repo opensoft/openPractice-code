@@ -10,29 +10,60 @@
 <body>
   {% include "templates/includes/practicelab_header.html" %}
   <main class="practice-home">
-    <h1>openPractice</h1>
-    <p class="home-intro">Manage your practice and coordinate patient sessions.</p>
-    {% if signed_in and (setup or my_practices or session_desk) %}
-      <nav class="home-links" aria-label="Practice tools">
-        {% if setup and not has_practice %}
-          <a href="/new-practice"><strong>New Practice</strong><span>Set up your practice.</span></a>
-        {% endif %}
-        {% if my_practices %}
-          <a href="/my-practices"><strong>My Practices</strong><span>Open a practice you own or have joined.</span></a>
-        {% endif %}
-        {% if session_desk %}
-          <a href="/practice"><strong>Session Desk</strong><span>Schedule and track patient sessions.</span></a>
-        {% endif %}
-        {% if setup and has_practice %}
-          <a href="/new-practice"><strong>Practice setup</strong><span>Update your office and organization details.</span></a>
-        {% endif %}
-      </nav>
+    {% if signed_in and practices %}
+      <div class="home-title">
+        <h1>My Practice</h1>
+        {% if my_practices %}<a href="/my-practices">My Practices</a>{% endif %}
+      </div>
+      <div class="practice-cards">
+        {% for practice in practices %}
+        <section class="practice-card" aria-labelledby="practice-{{ loop.index }}">
+          <div class="practice-card-title">
+            <p class="practice-role">{{ practice.role }}</p>
+            <h2 id="practice-{{ loop.index }}">{{ practice.legal_entity_name | e }}</h2>
+            <p>{{ practice.office_name | e }}</p>
+          </div>
+          <dl class="practice-summary">
+            <div><dt>Practice type</dt><dd>{{ (practice.practice_type or 'Not specified') | e }}</dd></div>
+            <div><dt>openHR Company</dt><dd>{{ 'Connected' if practice.openhr_company else 'Not connected' }}</dd></div>
+          </dl>
+          {% if can_setup and practice.role == "Owner" %}
+            <a class="practice-card-action" href="/new-practice">Practice setup <span aria-hidden="true">→</span></a>
+          {% endif %}
+          {% if my_practices and practice.role == "Provider" %}
+            <a class="practice-card-action" href="/my-practices?practice={{ practice.name | urlencode }}">Open practice <span aria-hidden="true">→</span></a>
+          {% endif %}
+        </section>
+        {% endfor %}
+      </div>
+    {% elif signed_in and can_setup %}
+      <section class="home-empty">
+        <span class="home-mark" aria-hidden="true">+</span>
+        <h1>Set up your practice</h1>
+        <p class="home-intro">Add your office and legal entity details to open your dashboard.</p>
+        <a class="primary-action" href="/new-practice?setup=1">Start setup <span aria-hidden="true">→</span></a>
+      </section>
     {% elif signed_in %}
-      <p>This account has no practice access yet.</p>
-    {% elif can_start %}
-      <a class="primary-action" href="/start">Start now</a>
+      <section class="home-empty">
+        <h1>My Practice</h1>
+        <p>This account has no practice access yet.</p>
+      </section>
     {% else %}
-      <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>
+      <section class="home-empty">
+        <span class="home-mark" aria-hidden="true">+</span>
+        <h1>Welcome to openPractice</h1>
+        <p class="home-intro">Sign in to your practice or set up a new one.</p>
+        {% if can_start %}
+          <a class="primary-action" href="/start">Start now <span aria-hidden="true">→</span></a>
+        {% else %}
+          <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>
+        {% endif %}
+      </section>
+    {% endif %}
+    {% if signed_in and session_desk %}
+      <nav class="home-links" aria-label="Practice tools">
+        <a href="/practice"><strong>Session Desk</strong><span>Schedule and track patient sessions.</span></a>
+      </nav>
     {% endif %}
   </main>
 </body>

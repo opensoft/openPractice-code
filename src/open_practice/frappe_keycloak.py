@@ -18,7 +18,7 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime
 
 from open_practice.frappe_account_signup import (
-    ACCESS, DOCTYPE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
+    ACCESS, DOCTYPE, PRACTICE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
     _provider_destination, _provider_invitation, _require_guest, _valid_key,
     normalize_email, qa_site_origin, signup_origin,
 )
@@ -342,7 +342,7 @@ def callback(state=None, code=None, error=None):
             return _redirect("/start?access=invalid-invite")
         user, destination = joined
     elif _enabled_admin(user):
-        destination = "/new-practice"
+        destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user}) else "/new-practice"
     elif user and frappe.db.get_value("User", user, "enabled") and frappe.db.exists(ACCESS, {"member": user}):
         destination = "/my-practices"
     if destination:

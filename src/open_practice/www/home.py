@@ -5,10 +5,11 @@ from html import escape
 import frappe
 from frappe.sessions import get_csrf_token
 
-from open_practice.frappe_account_signup import ACCESS, PRACTICE, signup_origin
+from open_practice.frappe_account_signup import signup_origin
 from open_practice.frappe_keycloak import configuration
 from open_practice.frappe_practice_onboarding import ROLE as ADMIN_ROLE
 from open_practice.frappe_session_desk import ROLE as SCHEDULER_ROLE, enabled
+from open_practice.www.my_practices import visible_practices
 
 
 no_cache = 1
@@ -32,9 +33,7 @@ def get_context(context):
         return
 
     roles = frappe.get_roles(user)
-    context.setup = ADMIN_ROLE in roles
-    context.has_practice = bool(frappe.db.exists(PRACTICE, {"practice_admin": user}))
-    context.my_practices = practice_access and (
-        context.setup or context.has_practice or bool(frappe.db.exists(ACCESS, {"member": user}))
-    )
+    context.practices = visible_practices(user)
+    context.can_setup = ADMIN_ROLE in roles
+    context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles

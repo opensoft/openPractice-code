@@ -2,6 +2,9 @@
 
 const setup = document.querySelector("#setup");
 const connection = document.querySelector("#connection");
+const review = document.querySelector("#setup-review");
+const editDetails = document.querySelector("#edit-details");
+const createPractice = document.querySelector("#create-practice");
 const notice = document.querySelector("#notice");
 const company = document.querySelector("#company");
 const actionLabel = document.querySelector("#action-label");
@@ -28,6 +31,7 @@ let registryTimer;
 let registryDetails;
 let busy = false;
 let connected = false;
+let reviewedDetails;
 
 async function api(method, values, signal) {
   const options = values ? {
@@ -216,6 +220,7 @@ async function run(action) {
   if (busy) return;
   busy = true;
   const buttons = [setup.querySelector('button[type="submit"]'), connect];
+  if (review) buttons.push(editDetails, createPractice);
   buttons.forEach(button => { button.disabled = true; });
   notice.textContent = "Working…";
   try {
@@ -233,9 +238,38 @@ async function run(action) {
 mode.addEventListener("change", updateLinkFields);
 setup.addEventListener("submit", event => {
   event.preventDefault();
+  if (busy) return;
   resetRegistryLookup();
-  void run(() => api("save_setup", Object.fromEntries(new FormData(setup))));
+  const details = Object.fromEntries(new FormData(setup));
+  if (review) {
+    reviewedDetails = details;
+    for (const value of review.querySelectorAll("[data-review-field]")) {
+      value.textContent = details[value.dataset.reviewField].trim() || "Not provided";
+    }
+    showReview(true);
+    return;
+  }
+  void run(() => api("save_setup", details));
 });
+
+function showReview(show) {
+  setup.hidden = show;
+  review.hidden = !show;
+  document.querySelector("#setup-progress").hidden = show;
+  document.querySelector("#review-progress").hidden = !show;
+  notice.textContent = "";
+  document.querySelector(show ? "#review-heading" : "#details-heading").focus();
+}
+
+if (review) {
+  editDetails.addEventListener("click", () => showReview(false));
+  createPractice.addEventListener("click", () => {
+    void run(async () => {
+      await api("save_setup", reviewedDetails);
+      location.assign("/");
+    });
+  });
+}
 connection.addEventListener("submit", event => {
   event.preventDefault();
   void run(() => api("connect_company", {

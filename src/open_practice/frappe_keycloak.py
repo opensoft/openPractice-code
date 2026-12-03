@@ -18,7 +18,7 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime
 
 from open_practice.frappe_account_signup import (
-    ACCESS, DOCTYPE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
+    ACCESS, DOCTYPE, PRACTICE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
     _provider_destination, _provider_invitation, _require_guest, _valid_key,
     normalize_email, qa_site_origin, signup_origin,
 )
@@ -207,6 +207,7 @@ def require_bound_user_sso(login_manager):
         user and user not in frappe.STANDARD_USERS
         and frappe.conf.get("open_practice_keycloak") == 1 and qa_site_origin()
         and frappe.flags.open_practice_oidc_user != user
+        and frappe.flags.open_practice_email_link_user != user
         and (staff_sso_required() or frappe.db.exists(IDENTITY, {"local_user": user}))
     ):
         frappe.throw("Use the openPractice Keycloak sign-in at /start.", frappe.AuthenticationError)
@@ -341,7 +342,7 @@ def callback(state=None, code=None, error=None):
             return _redirect("/start?access=invalid-invite")
         user, destination = joined
     elif _enabled_admin(user):
-        destination = "/new-practice"
+        destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user}) else "/new-practice"
     elif user and frappe.db.get_value("User", user, "enabled") and frappe.db.exists(ACCESS, {"member": user}):
         destination = "/my-practices"
     if destination:

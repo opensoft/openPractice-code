@@ -11,6 +11,15 @@ from open_practice.frappe_account_signup import ACCESS, PRACTICE, signup_home_pa
 no_cache = 1
 
 
+def visible_practices(user):
+    fields = ["name", "legal_entity_name", "office_name", "practice_type", "openhr_company"]
+    owned = frappe.get_all(PRACTICE, filters={"practice_admin": user}, fields=fields)
+    ids = set(frappe.get_all(ACCESS, filters={"member": user}, pluck="practice"))
+    ids.difference_update(row["name"] for row in owned)
+    joined = frappe.get_all(PRACTICE, filters={"name": ["in", sorted(ids)]}, fields=fields) if ids else []
+    return [{**row, "role": "Owner"} for row in owned] + [{**row, "role": "Provider"} for row in joined]
+
+
 def get_context(context):
     signup_open = bool(signup_origin())
     if not signup_open and not configuration():
@@ -21,11 +30,7 @@ def get_context(context):
             "/start" if configuration() else "/login?redirect-to=%2Fmy-practices"
         )
         raise frappe.Redirect
-    ids = frappe.get_all(ACCESS, filters={"member": user}, pluck="practice")
-    fields = ["name", "legal_entity_name", "office_name"]
-    owned = frappe.get_all(PRACTICE, filters={"practice_admin": user}, fields=fields)
-    joined = frappe.get_all(PRACTICE, filters={"name": ["in", ids]}, fields=fields) if ids else []
-    rows = [{**row, "role": "Owner"} for row in owned] + [{**row, "role": "Provider"} for row in joined]
+    rows = visible_practices(user)
     selected = frappe.form_dict.get("practice")
     if selected:
         rows = [row for row in rows if row["name"] == selected]

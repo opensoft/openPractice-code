@@ -1,0 +1,18 @@
+{% if frappe.session.user != "Guest" %}
+<details class="account-menu">
+  <summary aria-label="Account">
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24">
+      <circle cx="12" cy="8" r="4"></circle>
+      <path d="M4 21v-2a8 6 0 0 1 16 0v2Z"></path>
+    </svg>
+    {% if account_name is defined %}<span class="dashboard-account-name">{{ account_name | e }}</span>{% endif %}
+  </summary>
+  <section class="account-panel" aria-label="Account actions">
+    <p class="account-identity">Signed in as <strong>{{ frappe.session.user | e }}</strong></p>
+    <button type="button" data-switch-account="true" disabled>Switch account</button>
+    <button type="button" data-switch-account="false" disabled>Sign out</button>
+    <output class="account-error" hidden></output>
+  </section>
+</details>
+<script src="/assets/open_practice/onboarding/account-menu.js" defer></script>
+{% endif %}

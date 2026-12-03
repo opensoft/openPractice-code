@@ -1,0 +1,8 @@
+<ol class="setup-steps" aria-label="Practice setup progress">
+  {% for label in ('Verify email', 'Practice details', 'Review & create') %}
+  <li{% if loop.index == setup_step %} aria-current="step"{% elif loop.index < setup_step %} class="setup-step-complete"{% endif %}>
+    <span class="setup-step-number" aria-hidden="true">{{ '✓' if loop.index < setup_step else loop.index }}</span>
+    <span>{{ label }}{% if loop.index < setup_step %}<span class="setup-visually-hidden">, complete</span>{% endif %}</span>
+  </li>
+  {% endfor %}
+</ol>

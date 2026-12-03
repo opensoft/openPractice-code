@@ -1,3 +1,20 @@
+{% macro icon(name) -%}
+<svg class="dashboard-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  {% if name == 'home' %}
+  <rect x="3" y="3" width="8" height="11" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="3" y="18" width="8" height="3" rx="1"/><rect x="15" y="13" width="6" height="8" rx="1"/>
+  {% elif name == 'building' %}
+  <rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1m-4 6v-3h2v3"/>
+  {% elif name == 'calendar' %}
+  <rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4m8-4v4M3 10h18m-13 5h2m4 0h2"/>
+  {% elif name == 'ready' %}
+  <circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.3 2.3 4.7-4.7"/>
+  {% elif name == 'billing' %}
+  <rect x="6" y="5" width="12" height="16" rx="2"/><path d="M10 5V3h4v2m-5 8 2 2 4-4"/>
+  {% elif name == 'pin' %}
+  <path d="M19 10c0 5-7 10-7 10S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2"/>
+  {% endif %}
+</svg>
+{%- endmacro %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -6,34 +23,123 @@
   <meta name="practicelab-csrf" content="{{ csrf_token }}">
   <title>Home · openPractice</title>
   <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+  <link rel="stylesheet" href="/assets/open_practice/onboarding/dashboard.css">
 </head>
-<body>
-  {% include "templates/includes/practicelab_header.html" %}
-  <main class="practice-home">
-    <h1>openPractice</h1>
-    <p class="home-intro">Manage your practice and coordinate patient sessions.</p>
-    {% if signed_in and (setup or my_practices or session_desk) %}
-      <nav class="home-links" aria-label="Practice tools">
-        {% if setup and not has_practice %}
-          <a href="/new-practice"><strong>New Practice</strong><span>Set up your practice.</span></a>
+<body class="dashboard-page">
+  <div class="dashboard-shell{% if not signed_in %} dashboard-public{% endif %}">
+    <aside class="dashboard-rail">
+      <a class="dashboard-wordmark" href="/" aria-label="openPractice home">
+        <span aria-hidden="true">+</span><strong>openPractice</strong>
+      </a>
+      {% if signed_in %}
+        <nav class="dashboard-nav" aria-label="Practice workspace">
+          <a href="/" aria-current="page">{{ icon('home') }} Home</a>
+          {% if my_practices %}<a href="/my-practices">{{ icon('building') }} My Practices</a>{% endif %}
+          {% if session_desk %}<a href="/practice">{{ icon('calendar') }} Session Desk</a>{% endif %}
+        </nav>
+        {% if practice %}
+          <p class="dashboard-rail-practice">{{ icon('building') }} {{ practice.legal_entity_name | e }}</p>
         {% endif %}
-        {% if my_practices %}
-          <a href="/my-practices"><strong>My Practices</strong><span>Open a practice you own or have joined.</span></a>
+      {% endif %}
+    </aside>
+
+    <div class="dashboard-content">
+      <header class="dashboard-top">
+        <span>Home</span>
+        <div class="dashboard-controls">
+          {% if practices and practices | length > 1 %}
+          <details class="dashboard-picker">
+            <summary>Switch practice</summary>
+            <ul>
+              {% for item in practices %}
+              <li>
+                <a href="/?practice={{ item.name | urlencode }}"{% if item.name == practice.name %} aria-current="true"{% endif %}>
+                  {{ item.legal_entity_name | e }}
+                  <small>{{ item.role }}</small>
+                </a>
+              </li>
+              {% endfor %}
+            </ul>
+          </details>
+          {% endif %}
+          {% if signed_in %}
+            {% include "templates/includes/practicelab_account_menu.html" %}
+          {% elif can_start %}
+            <a class="dashboard-signin" href="/start">Sign in or sign up</a>
+          {% endif %}
+        </div>
+      </header>
+
+      <main class="dashboard-body">
+        {% if signed_in and practice %}
+          <section class="dashboard-hero" aria-labelledby="active-practice">
+            <div>
+              <h1 class="dashboard-eyebrow">My Practice</h1>
+              <h2 id="active-practice">{{ practice.legal_entity_name | e }}</h2>
+              <p>{% if practice.office_name %}{{ icon('pin') }} {{ practice.office_name | e }}{% endif %}</p>
+            </div>
+            {% if can_setup and practice.role == "Owner" %}
+              <a class="dashboard-hero-action" href="/new-practice">Practice setup <span aria-hidden="true">↗</span></a>
+            {% elif my_practices and practice.role == "Provider" %}
+              <a class="dashboard-hero-action" href="/my-practices?practice={{ practice.name | urlencode }}">Open practice <span aria-hidden="true">↗</span></a>
+            {% endif %}
+          </section>
+
+          <div class="dashboard-metrics" role="group" aria-label="Session activity">
+            {% for label, symbol in (("Today's sessions", "calendar"), ("Ready now", "ready"), ("Ready for billing", "billing")) %}
+              <div class="dashboard-metric">
+                <span class="dashboard-tile">{{ icon(symbol) }}</span>
+                <dl>
+                  <dt>{{ label }}</dt>
+                  <dd><span aria-hidden="true">—</span><span class="setup-visually-hidden">Unavailable</span></dd>
+                </dl>
+              </div>
+            {% endfor %}
+          </div>
+
+          <div class="dashboard-panels">
+            <section class="dashboard-panel" aria-labelledby="dashboard-sessions">
+              <div class="dashboard-panel-title">
+                <h2 id="dashboard-sessions">Today's sessions</h2>
+                {% if session_desk %}<a href="/practice">Open Session Desk <span aria-hidden="true">→</span></a>{% endif %}
+              </div>
+              <div class="dashboard-session-state">
+                <span class="dashboard-tile">{{ icon('calendar') }}</span>
+                <p>Session activity for this practice is unavailable.</p>
+              </div>
+            </section>
+            <section class="dashboard-panel dashboard-overview" aria-labelledby="dashboard-overview">
+              <div class="dashboard-panel-title"><h2 id="dashboard-overview">Practice overview</h2></div>
+              <dl>
+                <div><dt>Practice type</dt><dd>{{ (practice.practice_type or 'Not specified') | e }}</dd></div>
+                <div><dt>Office</dt><dd>{{ (practice.office_name or 'Not specified') | e }}</dd></div>
+                <div><dt>openHR Company</dt><dd>{{ 'Connected' if practice.openhr_company else 'Not connected' }}</dd></div>
+              </dl>
+            </section>
+          </div>
+        {% else %}
+          <section class="dashboard-empty">
+            <span class="dashboard-tile">{{ icon('building') }}</span>
+            {% if signed_in and can_setup %}
+              <h1>Set up your practice</h1>
+              <p>Add your office and legal entity details to open your dashboard.</p>
+              <a class="primary-action" href="/new-practice?setup=1">Start setup <span aria-hidden="true">→</span></a>
+            {% elif signed_in %}
+              <h1>My Practice</h1>
+              <p>This account has no practice access yet.</p>
+            {% else %}
+              <h1>Welcome to openPractice</h1>
+              <p>Sign in to your practice or set up a new one.</p>
+              {% if can_start %}
+                <a class="primary-action" href="/start">Start now <span aria-hidden="true">→</span></a>
+              {% else %}
+                <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>
+              {% endif %}
+            {% endif %}
+          </section>
         {% endif %}
-        {% if session_desk %}
-          <a href="/practice"><strong>Session Desk</strong><span>Schedule and track patient sessions.</span></a>
-        {% endif %}
-        {% if setup and has_practice %}
-          <a href="/new-practice"><strong>Practice setup</strong><span>Update your office and organization details.</span></a>
-        {% endif %}
-      </nav>
-    {% elif signed_in %}
-      <p>This account has no practice access yet.</p>
-    {% elif can_start %}
-      <a class="primary-action" href="/start">Start now</a>
-    {% else %}
-      <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>
-    {% endif %}
-  </main>
+      </main>
+    </div>
+  </div>
 </body>
 </html>

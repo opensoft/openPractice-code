@@ -18,6 +18,8 @@ from open_practice.frappe_session_desk import enabled as practicelab_enabled
 DOCTYPE = SIGNUP_REQUEST
 ACCESS = "OpenPractice Practice Access"
 OPERATOR_ROLE = "System Manager"
+NEW_PRACTICE = "/new-practice"
+WEBSITE_USER = "Website User"
 QA_ORIGIN = "https://openpractice.opensoft.dev"
 HEX_KEY = re.compile(r"[0-9a-f]{64}")
 TOKEN_LIFETIME = timedelta(minutes=30)
@@ -53,6 +55,10 @@ def signup_origin():
     return None
 
 
+def domain_signup_enabled():
+    return bool(frappe.conf.get("open_practice_domain_signup") == 1 and signup_origin())
+
+
 def signup_home_page(user):
     from open_practice.frappe_keycloak import configuration
 
@@ -60,7 +66,7 @@ def signup_home_page(user):
         return None
     if user == "Guest":
         return "start"
-    if frappe.db.get_value("User", user, "user_type") == "Website User":
+    if frappe.db.get_value("User", user, "user_type") == WEBSITE_USER:
         if ROLE in frappe.get_roles(user):
             return "new-practice"
         if frappe.db.exists(ACCESS, {"member": user}):
@@ -142,22 +148,18 @@ def _new_website_user(email, redirect, *, creator=False):
         "email": email,
         "first_name": "Practice administrator" if creator else "Practice provider",
         "enabled": 1,
-        "user_type": "Website User",
+        "user_type": WEBSITE_USER,
         "redirect_url": redirect,
         "send_welcome_email": 0,
         "roles": [{"role": ROLE}] if creator else [],
     }).insert(ignore_permissions=True)
 
 
-@frappe.whitelist(allow_guest=True, methods=["POST"])
-@rate_limit(limit=10, seconds=600)
-def request_signup(email):
-    origin = _require_native_guest()
-    email = _work_email(email)
+def _verification_digest(token, domain_signup):
+    return _digest("domain-signup:" + token if domain_signup else token)
 
-    accepted = {"accepted": True}
-    if frappe.db.exists("User", {"email": email}):
-        return accepted
+
+def _queue_verification(email, origin, *, domain_signup=False):
 
     request_id = _digest(email)
     if not frappe.db.exists(DOCTYPE, request_id):
@@ -168,12 +170,12 @@ def request_signup(email):
     request = _locked_request(request_id)
     now = now_datetime()
     if request.sent_at and now < get_datetime(request.sent_at) + RESEND_INTERVAL:
-        return accepted
+        return
     if not request.window_started_at or now >= get_datetime(request.window_started_at) + SEND_WINDOW:
         request.window_started_at = now
         request.sent_count = 0
     if request.sent_count >= MAX_EMAILS:
-        return accepted
+        return
 
     token = token_hex(32)
     link = f"{origin}/start#verify={request_id}.{token}"
@@ -188,41 +190,150 @@ def request_signup(email):
         delayed=True,
         add_unsubscribe_link=0,
     )
-    request.token_digest = _digest(token)
+    request.token_digest = _verification_digest(token, domain_signup)
     request.sent_at = now
     request.sent_count += 1
     request.save(ignore_permissions=True)
-    return accepted
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
-@rate_limit(limit=20, seconds=600)
-def verify_signup(request_id, token):
-    _require_native_guest()
+@rate_limit(limit=10, seconds=600)
+def request_signup(email):
+    origin = _require_native_guest()
+    email = _work_email(email)
+    if not frappe.db.exists("User", {"email": email}):
+        _queue_verification(email, origin)
+    return {"accepted": True}
+
+
+def _verification_request(request_id, token, *, domain_signup=False):
     if not _valid_key(request_id) or not _valid_key(token):
-        return {"verified": False}
+        return None
     try:
         request = _locked_request(request_id)
     except frappe.DoesNotExistError:
-        return {"verified": False}
+        return None
 
     now = now_datetime()
     if (
         not request.token_digest
         or not request.sent_at
         or now >= get_datetime(request.sent_at) + TOKEN_LIFETIME
-        or not compare_digest(request.token_digest, _digest(token))
+        or not compare_digest(request.token_digest, _verification_digest(token, domain_signup))
     ):
+        return None
+    return request
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=20, seconds=600)
+def verify_signup(request_id, token):
+    _require_native_guest()
+    request = _verification_request(request_id, token)
+    if not request:
         return {"verified": False}
 
     signup_path = "/login"
     if not frappe.db.exists("User", {"email": request.email}):
-        signup_path = _new_website_user(request.email, "/new-practice", creator=True)._reset_password()
+        signup_path = _new_website_user(request.email, NEW_PRACTICE, creator=True)._reset_password()
         request.self_service_creator = 1
-    request.verified_at = now
+    request.verified_at = now_datetime()
     request.token_digest = None
     request.save(ignore_permissions=True)
     return {"verified": True, "next": signup_path}
+
+
+def _require_domain_signup_guest():
+    from open_practice.frappe_keycloak import configuration
+
+    origin = _require_guest()
+    if not domain_signup_enabled() or not configuration():
+        raise frappe.DoesNotExistError
+    return origin
+
+
+def _can_use_email_link(email, user, request):
+    from open_practice.frappe_keycloak import IDENTITY
+
+    return bool(
+        request and request.email_link_user_created_at
+        and get_datetime(request.email_link_user_created_at) == get_datetime(user.creation)
+        and user.enabled and user.user_type == WEBSITE_USER
+        and {row.role for row in user.roles} == {ROLE}
+        and not frappe.db.exists(IDENTITY, {"local_user": email})
+        and not frappe.db.exists(ACCESS, {"member": email})
+    )
+
+
+@frappe.whitelist(methods=["POST"])
+def associate_signup_domain(practice, verified_domain):
+    """Register a domain after the QA operator confirms the existing practice owns it."""
+    require_operator()
+    if not domain_signup_enabled():
+        raise frappe.PermissionError
+    domain = _work_email(f"verification@{verified_domain}").rsplit("@", 1)[1]
+    record = frappe.get_doc(PRACTICE, practice, for_update=True)
+    if domain != _work_email(record.practice_admin).rsplit("@", 1)[1]:
+        frappe.throw("The verified domain must match the practice administrator’s work email.")
+    if record.signup_domain == domain:
+        return {"domain": domain}
+    if record.signup_domain or frappe.db.exists(PRACTICE, {"signup_domain": domain}):
+        frappe.throw("The practice or domain already has a signup association.")
+    record.signup_domain = domain
+    record.save(ignore_permissions=True)
+    return {"domain": domain}
+
+
+def _signup_domain_associated(email):
+    return frappe.db.exists(PRACTICE, {"signup_domain": email.rsplit("@", 1)[1]})
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=10, seconds=600)
+def start_domain_signup(email):
+    origin = _require_domain_signup_guest()
+    email = _work_email(email)
+    associated = _signup_domain_associated(email)
+    user_name = frappe.db.get_value("User", {"email": email}, "name")
+    if user_name:
+        request = frappe.db.get_value(DOCTYPE, _digest(email), ("email_link_user_created_at",), as_dict=True)
+        if not _can_use_email_link(email, frappe.get_doc("User", user_name), request):
+            return {"keycloak": True}
+    elif associated:
+        return {"keycloak": True}
+
+    _queue_verification(email, origin, domain_signup=True)
+    return {"keycloak": False}
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST"])
+@rate_limit(limit=20, seconds=600)
+def verify_domain_signup(request_id, token):
+    _require_domain_signup_guest()
+    request = _verification_request(request_id, token, domain_signup=True)
+    if not request:
+        return {"verified": False}
+
+    email = request.email
+    user_name = frappe.db.get_value("User", {"email": email}, "name")
+    if user_name:
+        user = frappe.get_doc("User", user_name)
+        if not _can_use_email_link(email, user, request):
+            return {"verified": False}
+    else:
+        if _signup_domain_associated(email):
+            return {"verified": False}
+        user = _new_website_user(email, NEW_PRACTICE, creator=True)
+        request.self_service_creator = 1
+        request.email_link_user_created_at = user.creation
+
+    request.verified_at = now_datetime()
+    request.token_digest = None
+    request.save(ignore_permissions=True)
+    frappe.flags.open_practice_email_link_user = user.name
+    frappe.local.login_manager.login_as(user.name)
+    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else NEW_PRACTICE
+    return {"verified": True, "next": destination}
 
 
 @frappe.whitelist(methods=["POST"])

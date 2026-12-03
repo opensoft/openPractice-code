@@ -10,13 +10,23 @@
   </head>
   <body>
     {% include "templates/includes/practicelab_header.html" %}
-    <main>
+    <main{% if setup_wizard %} class="setup-wizard" data-setup-wizard{% endif %}>
       <h1>New Practice</h1>
+      {% if setup_wizard %}
+        <div id="setup-progress">
+          {% set setup_step = 2 %}
+          {% include "templates/includes/practice_setup_steps.html" %}
+        </div>
+        <div id="review-progress" hidden>
+          {% set setup_step = 3 %}
+          {% include "templates/includes/practice_setup_steps.html" %}
+        </div>
+      {% endif %}
       {% if self_service %}<p>Use synthetic practice details in PracticeLab QA.</p>{% endif %}
       {% if practice_access %}<p><a id="my-practices" href="/my-practices" hidden>My Practices</a></p>{% endif %}
-      {% if staffing_qa %}<p><a href="/staffing-qa">Staffing QA</a></p>{% endif %}
+      {% if staffing_qa and not setup_wizard %}<p><a href="/staffing-qa">Staffing QA</a></p>{% endif %}
       <form id="setup">
-        <h2>Practice details</h2>
+        <h2 id="details-heading" tabindex="-1">Practice details</h2>
         <label>Organization NPI (optional)
           <input name="npi" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" aria-describedby="practice-npi-status">
         </label>
@@ -45,8 +55,26 @@
             <option>Group</option>
           </select>
         </label>
-        <button type="submit">Save practice</button>
+        <button type="submit">{{ 'Review practice' if setup_wizard else 'Save practice' }}</button>
       </form>
+      {% if setup_wizard %}
+      <section class="onboarding-panel" id="setup-review" aria-labelledby="review-heading" hidden>
+        <h2 id="review-heading" tabindex="-1">Review your practice</h2>
+        <p>Check these details before creating your practice.</p>
+        <dl class="setup-review-list">
+          <div><dt>Signed in as</dt><dd>{{ frappe.session.user | e }}</dd></div>
+          <div><dt>Office name</dt><dd data-review-field="office_name"></dd></div>
+          <div><dt>Office address</dt><dd data-review-field="office_address"></dd></div>
+          <div><dt>Legal entity name</dt><dd data-review-field="legal_entity_name"></dd></div>
+          <div><dt>Practice type</dt><dd data-review-field="practice_type"></dd></div>
+          <div><dt>Organization NPI</dt><dd data-review-field="npi"></dd></div>
+        </dl>
+        <div class="setup-actions">
+          <button type="button" id="edit-details" class="quiet-button">Edit details</button>
+          <button type="button" id="create-practice">Create practice</button>
+        </div>
+      </section>
+      {% endif %}
       <form id="connection" hidden>
         <h2>openHR Company</h2>
         <label id="action-label">Company action

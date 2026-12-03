@@ -49,7 +49,7 @@ header a { color: inherit; }
 .account-panel p { margin: 0 0 .55rem; overflow-wrap: anywhere; }
 .account-panel button { width: 100%; background: white; color: #005c52; text-align: left; }
 .account-panel button:hover { background: #f3f7f5; }
-.account-panel .account-error { margin: .55rem 0 0; }
+.account-panel .account-error:not([hidden]) { display: block; margin: .55rem 0 0; }
 main { max-width: 40rem; margin: 2rem auto; padding: 0 1.25rem 2rem; }
 .primary-action { display: inline-block; text-decoration: none; padding: .7rem 1rem; border-radius: .35rem; background: #005c52; color: white; font-weight: 650; }
 .primary-action:hover { background: #133e3a; }

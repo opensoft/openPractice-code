@@ -18,6 +18,8 @@ from open_practice.frappe_session_desk import enabled as practicelab_enabled
 DOCTYPE = SIGNUP_REQUEST
 ACCESS = "OpenPractice Practice Access"
 OPERATOR_ROLE = "System Manager"
+NEW_PRACTICE = "/new-practice"
+WEBSITE_USER = "Website User"
 QA_ORIGIN = "https://openpractice.opensoft.dev"
 HEX_KEY = re.compile(r"[0-9a-f]{64}")
 TOKEN_LIFETIME = timedelta(minutes=30)
@@ -64,7 +66,7 @@ def signup_home_page(user):
         return None
     if user == "Guest":
         return "start"
-    if frappe.db.get_value("User", user, "user_type") == "Website User":
+    if frappe.db.get_value("User", user, "user_type") == WEBSITE_USER:
         if ROLE in frappe.get_roles(user):
             return "new-practice"
         if frappe.db.exists(ACCESS, {"member": user}):
@@ -146,7 +148,7 @@ def _new_website_user(email, redirect, *, creator=False):
         "email": email,
         "first_name": "Practice administrator" if creator else "Practice provider",
         "enabled": 1,
-        "user_type": "Website User",
+        "user_type": WEBSITE_USER,
         "redirect_url": redirect,
         "send_welcome_email": 0,
         "roles": [{"role": ROLE}] if creator else [],
@@ -233,7 +235,7 @@ def verify_signup(request_id, token):
 
     signup_path = "/login"
     if not frappe.db.exists("User", {"email": request.email}):
-        signup_path = _new_website_user(request.email, "/new-practice", creator=True)._reset_password()
+        signup_path = _new_website_user(request.email, NEW_PRACTICE, creator=True)._reset_password()
         request.self_service_creator = 1
     request.verified_at = now_datetime()
     request.token_digest = None
@@ -256,11 +258,30 @@ def _can_use_email_link(email, user, request):
     return bool(
         request and request.email_link_user_created_at
         and get_datetime(request.email_link_user_created_at) == get_datetime(user.creation)
-        and user.enabled and user.user_type == "Website User"
+        and user.enabled and user.user_type == WEBSITE_USER
         and {row.role for row in user.roles} == {ROLE}
         and not frappe.db.exists(IDENTITY, {"local_user": email})
         and not frappe.db.exists(ACCESS, {"member": email})
     )
+
+
+@frappe.whitelist(methods=["POST"])
+def associate_signup_domain(practice, verified_domain):
+    """Register a domain after the QA operator confirms the existing practice owns it."""
+    require_operator()
+    if not domain_signup_enabled():
+        raise frappe.PermissionError
+    domain = _work_email(f"verification@{verified_domain}").rsplit("@", 1)[1]
+    record = frappe.get_doc(PRACTICE, practice, for_update=True)
+    if domain != _work_email(record.practice_admin).rsplit("@", 1)[1]:
+        frappe.throw("The verified domain must match the practice administrator’s work email.")
+    if record.signup_domain == domain:
+        return {"domain": domain}
+    if record.signup_domain or frappe.db.exists(PRACTICE, {"signup_domain": domain}):
+        frappe.throw("The practice or domain already has a signup association.")
+    record.signup_domain = domain
+    record.save(ignore_permissions=True)
+    return {"domain": domain}
 
 
 def _signup_domain_associated(email):
@@ -302,7 +323,7 @@ def verify_domain_signup(request_id, token):
     else:
         if _signup_domain_associated(email):
             return {"verified": False}
-        user = _new_website_user(email, "/new-practice", creator=True)
+        user = _new_website_user(email, NEW_PRACTICE, creator=True)
         request.self_service_creator = 1
         request.email_link_user_created_at = user.creation
 
@@ -311,7 +332,7 @@ def verify_domain_signup(request_id, token):
     request.save(ignore_permissions=True)
     frappe.flags.open_practice_email_link_user = user.name
     frappe.local.login_manager.login_as(user.name)
-    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else "/new-practice"
+    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else NEW_PRACTICE
     return {"verified": True, "next": destination}
 
 

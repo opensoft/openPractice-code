@@ -11,7 +11,7 @@
     <p class="account-identity">Signed in as <strong>{{ frappe.session.user | e }}</strong></p>
     <button type="button" data-switch-account="true" disabled>Switch account</button>
     <button type="button" data-switch-account="false" disabled>Sign out</button>
-    <p class="account-error" role="status" hidden></p>
+    <output class="account-error" hidden></output>
   </section>
 </details>
 <script src="/assets/open_practice/onboarding/account-menu.js" defer></script>

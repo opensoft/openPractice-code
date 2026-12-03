@@ -85,17 +85,17 @@
             {% endif %}
           </section>
 
-          <dl class="dashboard-metrics" aria-label="Session activity">
+          <div class="dashboard-metrics" role="group" aria-label="Session activity">
             {% for label, symbol in (("Today's sessions", "calendar"), ("Ready now", "ready"), ("Ready for billing", "billing")) %}
               <div class="dashboard-metric">
                 <span class="dashboard-tile">{{ icon(symbol) }}</span>
-                <div>
+                <dl>
                   <dt>{{ label }}</dt>
                   <dd><span aria-hidden="true">—</span><span class="setup-visually-hidden">Unavailable</span></dd>
-                </div>
+                </dl>
               </div>
             {% endfor %}
-          </dl>
+          </div>
 
           <div class="dashboard-panels">
             <section class="dashboard-panel" aria-labelledby="dashboard-sessions">

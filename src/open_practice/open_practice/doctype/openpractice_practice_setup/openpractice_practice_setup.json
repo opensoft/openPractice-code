@@ -7,6 +7,7 @@
   "track_changes": 1,
   "field_order": [
     "practice_admin",
+    "signup_domain",
     "npi",
     "office_name",
     "office_address",
@@ -28,6 +29,13 @@
       "options": "User",
       "unique": 1,
       "reqd": 1
+    },
+    {
+      "fieldname": "signup_domain",
+      "label": "Signup domain",
+      "fieldtype": "Data",
+      "unique": 1,
+      "read_only": 1
     },
     {
       "fieldname": "npi",

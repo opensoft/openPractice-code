@@ -15,7 +15,7 @@ from time import monotonic, sleep
 
 from playwright.sync_api import expect, sync_playwright
 
-from signup_smoke import JOIN_LINK, OWNER as FRESH, PRACTICE, PROVIDER, SITE, bench, captures, mail_link, toggle_signup
+from signup_smoke import JOIN_LINK, OWNER as FRESH, PRACTICE, PROVIDER, SITE, VERIFY_LINK, bench, captures, mail_link, toggle_signup
 
 
 ISSUER = "https://qa-oidc.test:8443/realms/practice-test"
@@ -131,6 +131,78 @@ def confirm_keycloak_logout(page, destination):
     expect(page).to_have_url(re.compile(re.escape(ISSUER) + "/protocol/openid-connect/logout"))
     page.locator("#kc-logout").click()
     expect(page).to_have_url(destination)
+
+
+def verify_domain_signup(browser, origin, password, mailbox):
+    config("open_practice_domain_signup", "1", parse=True)
+    address = "new-practice@first-practice.example.invalid"
+    setup = "/api/method/open_practice.frappe_practice_onboarding.get_setup"
+
+    prospect = browser.new_page()
+    prospect.goto(origin + "/start")
+    expect(prospect.locator("#request-signup")).to_have_attribute("data-domain-signup", "1")
+    prospect.get_by_label("Work email").fill(address)
+    prospect.get_by_role("button", name="Next", exact=True).click()
+    expect(prospect.get_by_role("heading", name="Check your work email")).to_be_visible()
+    expect(prospect).to_have_url(origin + "/start")
+    assert prospect.request.get(origin + setup).status in (401, 403)
+
+    [message] = captures(mailbox, address)
+    link = mail_link(mailbox, message, VERIFY_LINK)
+    # A fresh browser simulates opening the email on a different device.
+    recipient = browser.new_page()
+    recipient.goto(link)
+    expect(recipient.get_by_role("button", name="Verify work email")).to_be_visible()
+    assert recipient.request.get(origin + setup).status in (401, 403)
+    recipient.get_by_role("button", name="Verify work email").click()
+    expect(recipient).to_have_url(origin + "/new-practice", timeout=20_000)
+    expect(recipient.get_by_role("heading", name="New Practice")).to_be_visible()
+    expect(recipient.get_by_label("Office name")).to_have_value("")
+    assert recipient.request.get(origin + "/signup-review").status == 403
+    assert recipient.request.get(origin + "/api/resource/OpenPractice%20Claim%20Batch").status == 403
+
+    replay = browser.new_page()
+    replay.goto(link)
+    replay.get_by_role("button", name="Verify work email").click()
+    expect(replay.get_by_role("status")).to_contain_text("This link is no longer valid")
+    assert replay.request.get(origin + setup).status in (401, 403)
+
+    recipient.get_by_label("Office name").fill("Synthetic Domain First Office")
+    recipient.get_by_label("Office address").fill("1 Synthetic Avenue")
+    recipient.get_by_label("Legal entity name").fill("Synthetic Domain First LLC")
+    recipient.get_by_label("Practice type").select_option("Group")
+    recipient.get_by_role("button", name="Save practice").click()
+    expect(recipient.get_by_role("button", name="Connect Company")).to_be_visible()
+
+    same_domain = "other@first-practice.example.invalid"
+    teammate = browser.new_page()
+    teammate.goto(origin + "/start")
+    teammate.get_by_label("Work email").fill(same_domain)
+    teammate.get_by_role("button", name="Next", exact=True).click()
+    expect(teammate.locator("#username")).to_have_value(same_domain)
+    assert not captures(mailbox, same_domain)
+
+    returning_link_user = browser.new_page()
+    config("open_practice_staff_sso_only", "1", parse=True)
+    # Move the last issue back two minutes to exercise the existing resend limit.
+    bench("frappe.client.set_value", "OpenPractice Signup Request", sha256(address.encode()).hexdigest(), "sent_at", "2020-01-01 00:00:00")
+    returning_link_user.goto(origin + "/start")
+    returning_link_user.get_by_label("Work email").fill(address)
+    returning_link_user.get_by_role("button", name="Next", exact=True).click()
+    expect(returning_link_user.get_by_role("heading", name="Check your work email")).to_be_visible()
+    [new_message] = [item for item in captures(mailbox, address) if item["ID"] != message["ID"]]
+    returning_link_user.goto(mail_link(mailbox, new_message, VERIFY_LINK))
+    returning_link_user.get_by_role("button", name="Verify work email").click()
+    expect(returning_link_user).to_have_url(origin + "/new-practice", timeout=20_000)
+    expect(returning_link_user.get_by_label("Office name")).to_have_value("Synthetic Domain First Office")
+
+    existing = browser.new_page()
+    start(existing, origin, FRESH, password)
+    expect(existing).to_have_url(origin + "/new-practice", timeout=20_000)
+    expect(existing.get_by_label("Office name")).to_have_value("Synthetic Signup Office")
+    config("open_practice_staff_sso_only", "0", parse=True)
+    config("open_practice_domain_signup", "0", parse=True)
+    print("PASS: Domain-first signup verified the prospect by email, kept existing sign-in, and rejected replay.")
 
 
 def verify(playwright, origin, password, pin):
@@ -298,6 +370,8 @@ def verify(playwright, origin, password, pin):
     existing.get_by_role("button", name="Sign out").click()
     confirm_keycloak_logout(existing, origin + "/")
     expect(existing.get_by_role("link", name="Start now", exact=True)).to_be_visible()
+
+    verify_domain_signup(browser, origin, password, mailbox)
 
     toggle_signup("0")
     returning = browser.new_page()

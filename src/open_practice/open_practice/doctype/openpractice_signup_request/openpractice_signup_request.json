@@ -12,6 +12,7 @@
     "sent_count",
     "verified_at",
     "self_service_creator",
+    "email_link_user_created_at",
     "invited_at",
     "invited_by",
     "keycloak_invite_digest"
@@ -56,6 +57,12 @@
       "label": "Self-service creator",
       "fieldtype": "Check",
       "default": "0"
+    },
+    {
+      "fieldname": "email_link_user_created_at",
+      "label": "QA email link account creation",
+      "fieldtype": "Datetime",
+      "read_only": 1
     },
     {
       "fieldname": "invited_at",

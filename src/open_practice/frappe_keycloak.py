@@ -207,6 +207,7 @@ def require_bound_user_sso(login_manager):
         user and user not in frappe.STANDARD_USERS
         and frappe.conf.get("open_practice_keycloak") == 1 and qa_site_origin()
         and frappe.flags.open_practice_oidc_user != user
+        and frappe.flags.open_practice_email_link_user != user
         and (staff_sso_required() or frappe.db.exists(IDENTITY, {"local_user": user}))
     ):
         frappe.throw("Use the openPractice Keycloak sign-in at /start.", frappe.AuthenticationError)

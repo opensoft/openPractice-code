@@ -24,9 +24,9 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 class GustoTimeClient:
-    """Select one company's OAuth grant and read its employee timesheets."""
+    """Read company timesheets with a version accepted by the registered Gusto app."""
 
-    def __init__(self, company_uuid, token_provider, *, origin=DEMO_ORIGIN, timeout=10):
+    def __init__(self, company_uuid, token_provider, *, origin=DEMO_ORIGIN, timeout=10, api_version=API_VERSION):
         self.company_uuid = str(UUID(company_uuid))
         target = urlsplit(origin)
         loopback = (
@@ -38,6 +38,7 @@ class GustoTimeClient:
         self._url = f"{origin}/v1/companies/{self.company_uuid}/time_tracking/time_sheets"
         self._token_provider = token_provider
         self._timeout = timeout
+        self._api_version = api_version
         self._opener = build_opener(_NoRedirect)
 
     def _page(self, page):
@@ -53,7 +54,7 @@ class GustoTimeClient:
         })
         request = Request(f"{self._url}?{query}", headers={
             "Authorization": f"Bearer {token}", "Accept": "application/json",
-            "X-Gusto-API-Version": API_VERSION,
+            "X-Gusto-API-Version": self._api_version,
         })
         try:
             with self._opener.open(request, timeout=self._timeout) as response:

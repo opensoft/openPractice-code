@@ -53,6 +53,7 @@ class SyntheticGusto:
         self.requests = []
         self.failure = None
         self.repeat_page = False
+        self.api_version = "2026-06-15"
 
     def handler(self):
         api = self
@@ -80,7 +81,7 @@ class SyntheticGusto:
                 if self.headers.get("Authorization") != f"Bearer {api.tokens[company]}":
                     self.send_error(403)
                     return
-                if self.headers.get("X-Gusto-API-Version") != "2026-06-15" or query.get("entity_type") != ["Employee"]:
+                if self.headers.get("X-Gusto-API-Version") != api.api_version or query.get("entity_type") != ["Employee"]:
                     self.send_error(400)
                     return
                 page = int(query["page"][0])
@@ -246,6 +247,15 @@ class GustoAttendanceConformanceTest(TestCase):
         self.api.repeat_page = True
         with self.assertRaisesRegex(GustoTimeError, "duplicate timesheet"):
             self.read(self.baseline())
+
+    def test_company_app_can_select_a_newer_api_version(self):
+        self.api.api_version = "2026-12-01"
+        client = GustoTimeClient(
+            DENVER_COMPANY, self.api.tokens.__getitem__, origin=self.origin,
+            api_version="2026-12-01",
+        )
+        self.assertEqual(client.time_sheets(), {})
+        self.assertEqual([version for _, _, version in self.api.requests], ["2026-12-01"])
 
 
 def replace_status(record, status):

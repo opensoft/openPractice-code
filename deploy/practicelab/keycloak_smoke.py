@@ -161,7 +161,7 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(recipient).to_have_url(origin + "/new-practice", timeout=20_000)
     expect(recipient.get_by_role("heading", name="New Practice")).to_be_visible()
     expect(recipient.get_by_label("Office name")).to_have_value("")
-    expect(recipient.locator('[aria-current="step"]')).to_contain_text("Practice details")
+    expect(recipient.locator('#setup-progress [aria-current="step"]')).to_contain_text("Practice details")
     recipient.goto(origin + "/")
     expect(recipient.get_by_role("heading", name="Set up your practice")).to_be_visible()
     expect(recipient.get_by_role("heading", name="My Practice", exact=True)).to_have_count(0)

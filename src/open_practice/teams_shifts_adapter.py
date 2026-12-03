@@ -159,11 +159,9 @@ class TeamsShiftsAdapter:
         assignments = {}
         competing = set()
         scope = scope or self._roster.window
-        starts = scope.starts_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        ends = scope.ends_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        end_operator = "ge" if include_ending else "gt"
-        overlap = f"sharedShift/startDateTime lt {ends} and sharedShift/endDateTime {end_operator} {starts}"
-        for shift_id, row in self._client.rows("shifts", filter_query=overlap).items():
+        # Graph's supported date filters cannot return all shifts that overlap this window.
+        # Read every page and check the exact overlap locally.
+        for shift_id, row in self._client.rows("shifts").items():
             shared = row.get("sharedShift")
             # A copied or incomplete shift may lack an assignee. Count only mapped Graph users.
             user_id = row.get("userId")

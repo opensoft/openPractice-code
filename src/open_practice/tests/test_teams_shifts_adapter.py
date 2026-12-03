@@ -3,7 +3,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -97,15 +96,7 @@ class SyntheticGraph:
                 rows = list(collections[target.path].values())
                 query = parse_qs(target.query)
                 if target.path.endswith("/shifts") and "$filter" in query:
-                    _, _, end, _, _, end_operator, start = query["$filter"][0].split()
-                    start, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
-                    rows = [
-                        row for row in rows if row.get("sharedShift")
-                        and datetime.fromisoformat(row["sharedShift"]["startDateTime"]) < end
-                        and (datetime.fromisoformat(row["sharedShift"]["endDateTime"]) > start
-                             or (end_operator == "ge"
-                                 and datetime.fromisoformat(row["sharedShift"]["endDateTime"]) == start))
-                    ]
+                    return self.reply(400, {"error": {"code": "BadRequest"}})
                 if target.path.endswith(("/shifts", "/timeCards")) and len(rows) > 1:
                     if "$skiptoken" not in query:
                         continuation = target.query + "&" if target.query else ""
@@ -179,6 +170,14 @@ class TeamsShiftsConformanceTest(TestCase):
 
     def request(self):
         return OpenShiftRequest(uuid4().hex, "Denver", "RN", "procedure-qualified", PROCEDURE, 1)
+
+    def test_paged_shifts_include_coverage_starting_before_the_window(self):
+        callout = self.fixture.shifts["callout"]["sharedShift"]
+        callout["startDateTime"] = at(8, 50).isoformat()
+        callout["endDateTime"] = at(10, 0).isoformat()
+        evidence, result = self.read()
+        self.assertCountEqual([row.staff_id for row in evidence.published.assignments], ["RN-01", "RN-02"])
+        self.assertEqual(result.published_gaps, ())
 
     def test_t13_published_float_and_manager_confirmed_0912_arrival(self):
         summary, = summarize_demand(self.demand, PERIOD.starts_at, PERIOD.ends_at)
@@ -423,7 +422,8 @@ class TeamsShiftsConformanceTest(TestCase):
 
         evidence, _ = self.read()
         self.assertEqual(evidence.current, newer.current)
-        self.assertTrue(any("$filter" in parse_qs(urlsplit(query).query) for query in self.fixture.queries))
+        self.assertTrue(any("$skiptoken" in parse_qs(urlsplit(query).query)
+                            for query in self.fixture.queries if urlsplit(query).path.endswith("/shifts")))
 
     def test_manager_confirmed_attendance_survives_removal_from_roster(self):
         baseline, _ = self.read()

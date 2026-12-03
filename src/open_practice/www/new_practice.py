@@ -3,8 +3,8 @@ from html import escape
 import frappe
 from frappe.sessions import get_csrf_token
 
-from open_practice.frappe_practice_onboarding import require_admin, self_service_creator
-from open_practice.frappe_account_signup import signup_origin
+from open_practice.frappe_practice_onboarding import DOCTYPE, require_admin, self_service_creator
+from open_practice.frappe_account_signup import domain_signup_enabled, signup_origin
 from open_practice.frappe_keycloak import configuration
 from open_practice.frappe_session_desk import enabled
 from open_practice.frappe_staffing_qa import settings as staffing_qa_settings
@@ -23,5 +23,10 @@ def get_context(context):
     context.no_cache = 1
     context.staffing_qa = bool(staffing_qa_settings())
     context.practice_access = bool(signup_origin())
-    context.self_service = self_service_creator(frappe.session.user)
+    user = frappe.session.user
+    context.self_service = self_service_creator(user)
+    context.setup_wizard = (
+        (frappe.form_dict.get("setup") == "1" or (domain_signup_enabled() and context.self_service))
+        and not frappe.db.exists(DOCTYPE, {"practice_admin": user})
+    )
     context.csrf_token = escape(get_csrf_token(), quote=True)

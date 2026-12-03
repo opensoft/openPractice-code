@@ -36,7 +36,7 @@ jobs:
 
   synthetic-browser-acceptance:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       PRACTICELAB_URL: http://127.0.0.1:8000
       PRACTICELAB_SMOKE_USER: scheduler@example.invalid

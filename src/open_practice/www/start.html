@@ -18,7 +18,7 @@
       {% if can_create %}<a href="/new-practice">New Practice</a> · {% endif %}<a href="/my-practices">My Practices</a>
     </p>
     {% else %}
-    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
+    <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" data-domain-signup="{{ 1 if domain_signup else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
       <p>Enter your work email to {% if keycloak %}get started{% else %}sign in or create a synthetic practice{% endif %}.</p>
       {% if access_status == "retry" %}
       <p role="alert">Sign-in could not be completed. Select Next to try again.</p>
@@ -36,6 +36,15 @@
       <p><a id="existing-password-login" href="/login">Sign in with an existing password</a></p>
       {% endif %}
     </form>
+    {% if domain_signup %}
+    <section id="domain-signup-message" class="onboarding-panel" hidden>
+      {% set setup_step = 1 %}
+      {% include "templates/includes/practice_setup_steps.html" %}
+      <h2 tabindex="-1">Check your work email</h2>
+      <p>Open the verification link to continue to New Practice.</p>
+      <button id="change-domain-email" type="button">Change email or try again</button>
+    </section>
+    {% endif %}
     <section id="access-options" class="onboarding-panel" aria-labelledby="access-title" hidden>
       <h2 id="access-title" tabindex="-1">Continue with openPractice</h2>
       <p>Already have an account? <a id="continue-to-login" href="/login">Sign in with your password</a>.</p>
@@ -55,7 +64,14 @@
     {% endif %}
     {% endif %}
     <form id="confirm-signup" hidden>
-      <p>Confirm that you requested access with this work email.</p>
+      {% if domain_signup %}
+        {% set setup_step = 1 %}
+        {% include "templates/includes/practice_setup_steps.html" %}
+        <h2>Verify your work email</h2>
+        <p>Confirm your email to continue to Practice details.</p>
+      {% else %}
+        <p>Confirm that you requested access with this work email.</p>
+      {% endif %}
       <button type="submit">Verify work email</button>
     </form>
     {% endif %}

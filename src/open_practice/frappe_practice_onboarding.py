@@ -4,6 +4,7 @@ import re
 from uuid import uuid4
 
 import frappe
+from frappe.utils import get_datetime
 
 from open_practice.frappe_session_desk import enabled
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
@@ -117,6 +118,16 @@ def search_npis(practice_name="", city="", region="", postal_code=""):
     }
 
 
+def _email_link_domain(user):
+    created_at = frappe.db.get_value(SIGNUP_REQUEST, {"email": user}, "email_link_user_created_at")
+    if not created_at or get_datetime(created_at) != get_datetime(frappe.db.get_value("User", user, "creation")):
+        return None
+    domain = user.rsplit("@", 1)[1]
+    if frappe.db.exists(DOCTYPE, {"signup_domain": domain}):
+        frappe.throw("This work email domain is already associated with a practice.")
+    return domain
+
+
 @frappe.whitelist(methods=["POST"])
 def save_setup(office_name, office_address, legal_entity_name, practice_type, npi=None):
     require_admin()
@@ -136,6 +147,7 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
         draft = frappe.new_doc(DOCTYPE)
         draft.practice_admin = frappe.session.user
         draft.request_id = uuid4().hex
+        draft.signup_domain = _email_link_domain(draft.practice_admin)
     draft.update(values)
     draft.save(ignore_permissions=True)
     return _show(draft)

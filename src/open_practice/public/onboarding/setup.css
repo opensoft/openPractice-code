@@ -49,25 +49,10 @@ header a { color: inherit; }
 .account-panel p { margin: 0 0 .55rem; overflow-wrap: anywhere; }
 .account-panel button { width: 100%; background: white; color: #005c52; text-align: left; }
 .account-panel button:hover { background: #f3f7f5; }
-.account-panel .account-error { margin: .55rem 0 0; }
+.account-panel .account-error:not([hidden]) { display: block; margin: .55rem 0 0; }
 main { max-width: 40rem; margin: 2rem auto; padding: 0 1.25rem 2rem; }
-.practice-home { margin-top: clamp(2.5rem, 8vw, 5rem); }
-.practice-home h1 { font-size: clamp(2.5rem, 8vw, 4.25rem); line-height: 1.05; }
-.home-intro { margin: 0 0 1.7rem; font-size: 1.15rem; }
-.primary-action, .home-links a { display: inline-block; text-decoration: none; }
-.primary-action { padding: .7rem 1rem; border-radius: .35rem; background: #005c52; color: white; font-weight: 650; }
+.primary-action { display: inline-block; text-decoration: none; padding: .7rem 1rem; border-radius: .35rem; background: #005c52; color: white; font-weight: 650; }
 .primary-action:hover { background: #133e3a; }
-.home-links { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .8rem; }
-.home-links a {
-  padding: 1rem;
-  border: 1px solid #c8d8d0;
-  border-radius: .65rem;
-  background: white;
-  color: #172c2d;
-}
-.home-links a:hover { border-color: #005c52; }
-.home-links strong { color: #005c52; }
-.home-links span { display: block; margin-top: .35rem; }
 h1 { margin: 0 0 1.25rem; }
 h2 { margin: 0 0 1rem; font-size: 1.15rem; }
 form, .onboarding-panel {
@@ -127,4 +112,40 @@ button:disabled { opacity: .6; cursor: wait; }
 @media (max-width: 440px) {
   .registry-location { grid-template-columns: 1fr 1fr; }
   .registry-location label:first-child { grid-column: 1 / -1; }
+}
+
+.setup-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .65rem;
+  margin: 0 0 1.15rem;
+  padding: 0;
+  list-style: none;
+}
+.setup-steps li {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  padding-bottom: .65rem;
+  border-bottom: 2px solid #c8d8d0;
+  color: #435e58;
+  font-size: .88rem;
+  font-weight: 650;
+}
+.setup-steps li[aria-current="step"], .setup-steps .setup-step-complete { color: #005c52; border-color: #005c52; }
+.setup-step-number { display: grid; flex: 0 0 1.4rem; height: 1.4rem; place-items: center; border-radius: 50%; background: #e6efeb; }
+.setup-step-complete .setup-step-number { color: white; background: #005c52; }
+.setup-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.setup-wizard { max-width: 43rem; }
+.setup-wizard :is(form, .onboarding-panel) { padding: clamp(1rem, 4vw, 1.75rem); }
+.setup-review-list { margin: 1.25rem 0; }
+.setup-review-list dd { white-space: pre-line; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: .7rem; justify-content: space-between; }
+.quiet-button { background: #e6efeb; color: #005c52; }
+.quiet-button:hover { background: #d6ebe2; }
+
+@media (max-width: 440px) {
+  .setup-steps li { align-items: start; font-size: .75rem; gap: .3rem; }
+  .setup-step-number { flex-basis: 1.2rem; height: 1.2rem; }
+  .setup-review-list { grid-template-columns: 1fr; }
 }

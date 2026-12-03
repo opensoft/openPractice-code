@@ -34,6 +34,14 @@ def get_context(context):
 
     roles = frappe.get_roles(user)
     context.practices = visible_practices(user)
+    requested = frappe.form_dict.get("practice")
+    if requested:
+        context.practice = next((row for row in context.practices if row["name"] == requested), None)
+        if context.practice is None:
+            raise frappe.PermissionError
+    else:
+        context.practice = context.practices[0] if context.practices else None
+    context.account_name = frappe.get_cached_value("User", user, "full_name") or "Account"
     context.can_setup = ADMIN_ROLE in roles
     context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles

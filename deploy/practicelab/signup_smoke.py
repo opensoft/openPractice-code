@@ -162,6 +162,8 @@ def test_signup(playwright, origin):
     provider.goto(origin + "/")
     expect(provider.get_by_role("heading", name="My Practice", exact=True)).to_be_visible()
     expect(provider.get_by_role("heading", name=PRACTICE, exact=True)).to_be_visible()
+    expect(provider.get_by_role("heading", name="Practice overview")).to_be_visible()
+    assert provider.request.get(origin + "/?practice=another-practice").status == 403
     expect(provider.get_by_role("link", name="Open practice")).to_have_attribute("href", "/my-practices?practice=" + practice_id)
     expect(provider.get_by_role("link", name="Practice setup")).to_have_count(0)
     expect(provider.get_by_role("link", name="Start setup")).to_have_count(0)

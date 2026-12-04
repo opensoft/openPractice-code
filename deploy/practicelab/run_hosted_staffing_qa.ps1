@@ -110,7 +110,7 @@ try:
     cache = frappe.cache
     run_key = cache.make_key(f"practicelab_qa_run:{run_id}")
     with cache.lock(run_key + b":lock", timeout=300, blocking_timeout=10):
-        if time.time() > scope["mint_deadline"] or cache.exists(run_key):
+        if time.time() > scope["mint_deadline"] or cache.get(run_key) is not None:
             raise RuntimeError("This PracticeLab verification can no longer create a session.")
 
         class VerificationSession(Session):

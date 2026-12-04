@@ -38,6 +38,7 @@ frappe.connect()
 try:
     cache = frappe.cache
     run_key = cache.make_key(f"practicelab_qa_run:{run_id}")
+    # Use the raw hash to avoid Frappe prefixing it again or hiding a connection failure.
     cache_key = cache.make_key("session")
     with cache.lock(run_key + b":lock", timeout=300, blocking_timeout=10):
         state = json.loads(cache.get(run_key) or b"{}")
@@ -59,7 +60,7 @@ try:
             for row in rows:
                 if row.user != owner or not is_verification_session(decode_session(row.sessiondata)):
                     raise RuntimeError("The database session does not match the verification run.")
-            cached = cache.hexists(cache_key, session_key)
+            cached = cache.execute_command("HEXISTS", cache_key, session_key)
             if cached:
                 data = decode_session(cache.hget("session", session_key) or {})
                 if data.get("user") != owner or not is_verification_session(data):
@@ -69,7 +70,7 @@ try:
                 delete_session(**key_argument, user=owner, reason="PracticeLab Staffing QA browser run completed")
                 removed = True
 
-            if frappe.db.sql("select user from tabSessions where sid=%s", (session_key,)) or cache.hexists(cache_key, session_key):
+            if frappe.db.sql("select user from tabSessions where sid=%s", (session_key,)) or cache.execute_command("HEXISTS", cache_key, session_key):
                 raise RuntimeError("The PracticeLab session was still present after revocation.")
 
         print(json.dumps({"qa_evidence": "staffing_qa_session_removed", "run_id": run_id,

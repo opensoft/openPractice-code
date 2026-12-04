@@ -14,6 +14,14 @@ from open_practice.openhr_company import CompanyConflict, CompanyConnector, Comp
 DOCTYPE = "OpenPractice Practice Setup"
 SIGNUP_REQUEST = "OpenPractice Signup Request"
 ROLE = "OpenPractice Practice Administrator"
+SYNTHETIC_NPI_PATTERN = f"S{NPI_PATTERN}"
+SYNTHETIC_PRACTICES = {
+    "S1992677330": {
+        "office_name": "Synthetic Denver QA Office",
+        "legal_entity_name": "Synthetic Brett PracticeLab T13 LLC",
+        "office_address": "1 Synthetic Avenue, Denver, CO",
+    },
+}
 SETUP_FIELDS = {"office_name": 140, "office_address": 500, "legal_entity_name": 120}
 PUBLIC_FIELDS = (
     *SETUP_FIELDS, "npi", "practice_type", "connection_status", "connection_mode",
@@ -36,10 +44,19 @@ def _required(value, size):
     return value.strip()
 
 
+def synthetic_npis_enabled():
+    return frappe.local.site in ("practicelab.opensoft.dev", "practicelab.localhost") and enabled()
+
+
 def _npi(value):
-    if not isinstance(value, str) or not re.fullmatch(NPI_PATTERN, value.strip()):
-        frappe.throw("Enter a 10-digit NPI.")
-    return value.strip()
+    value = value.strip() if isinstance(value, str) else ""
+    if re.fullmatch(NPI_PATTERN, value):
+        return value
+    if synthetic_npis_enabled():
+        if re.fullmatch(SYNTHETIC_NPI_PATTERN, value):
+            return value
+        frappe.throw("Enter a 10-digit NPI or a synthetic identifier beginning with S followed by 10 digits.")
+    frappe.throw("Enter a 10-digit NPI.")
 
 
 def _practice_details(fields):
@@ -82,8 +99,12 @@ def get_setup():
 @frappe.whitelist(methods=["POST"])
 def lookup_npi(npi):
     require_admin()
+    npi = _npi(npi)
+    if npi.startswith("S"):
+        fields = SYNTHETIC_PRACTICES.get(npi)
+        return {"match": "synthetic", "fields": fields} if fields else {"match": "synthetic_not_found"}
     try:
-        result = lookup_facility(_npi(npi))
+        result = lookup_facility(npi)
     except RegistryUnavailable:
         return {"match": "unavailable"}
     if result["match"] == "organization":
@@ -134,7 +155,10 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
     values = dict(office_name=office_name, office_address=office_address, legal_entity_name=legal_entity_name)
     values = {field: _required(values[field], maximum) for field, maximum in SETUP_FIELDS.items()}
     if npi is not None:
-        values["npi"] = "" if isinstance(npi, str) and not npi.strip() else _npi(npi)
+        npi = "" if isinstance(npi, str) and not npi.strip() else _npi(npi)
+        if npi.startswith("S") and npi not in SYNTHETIC_PRACTICES:
+            frappe.throw("No synthetic practice found for this identifier.")
+        values["npi"] = npi
     if practice_type not in ("Single practitioner", "Group"):
         frappe.throw("Choose Single practitioner or Group.")
     values["practice_type"] = practice_type

@@ -34,6 +34,10 @@ jobs:
       - name: Run the full openPractice regression suite
         run: python -m unittest discover -s src/open_practice/tests -v
 
+      - name: Verify hosted session cleanup retries
+        shell: pwsh
+        run: ./deploy/practicelab/test_hosted_staffing_qa_cleanup.ps1
+
   synthetic-browser-acceptance:
     runs-on: ubuntu-latest
     timeout-minutes: 25

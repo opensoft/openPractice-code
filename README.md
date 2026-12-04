@@ -315,6 +315,29 @@ Update that revision when the tests adopt a change to the provider contract.
 Live T-26 and T-13 remain separate acceptance checks using the dedicated QA
 openHR site and Teams Shifts accounts.
 
+### Verify a hosted Staffing QA run after reload
+
+Use PowerShell 7.2 or newer with Python, Playwright Chromium and an Azure CLI
+session authorized to run commands on PracticeLab QA. Supply the running image
+digest, the synthetic practice admin, the booking date and both eight-character
+booking references displayed by Staffing QA. The two live checks must already
+show Passed for that pair.
+
+```powershell
+python -m pip install playwright==1.65.2
+python -m playwright install chromium
+./deploy/practicelab/run_hosted_staffing_qa.ps1 -Image $imageDigest `
+  -QaUser $syntheticAdmin -Practice $syntheticPractice -BookingDate $bookingDate `
+  -FirstBooking $firstReference -SecondBooking $secondReference `
+  -ReceiptPath $newReceiptPath
+```
+
+The runner reloads Staffing QA, checks the restored selections and saved T-26
+and T-13 results, and writes a JSON receipt and screenshot. It revokes its
+temporary session in Frappe and checks both the database and Redis. Azure
+confirmation can take up to four cleanup attempts. Treat the verification as
+successful only when the runner exits successfully.
+
 ### Run T-26
 
 The loopback rehearsal runs with the regular Python tests. It exercises the

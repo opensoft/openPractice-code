@@ -64,7 +64,19 @@ set -eu
 backend=deploy/practicelab-backend
 image="$(kubectl -n practicelab get "$backend" -o "jsonpath={.spec.template.spec.containers[?(@.name=='backend')].image}")"
 case "$image" in *"@__IMAGE__") ;; *) exit 1;; esac
-kubectl -n practicelab exec -i "$backend" -c backend -- sh -c 'cd /home/frappe/frappe-bench/sites && exec ../env/bin/python -' <<'PY'
+kubectl -n practicelab rollout status "$backend" --timeout=30s
+selector="$(kubectl -n practicelab get "$backend" -o 'go-template={{range $key, $value := .spec.selector.matchLabels}}{{$key}}={{$value}},{{end}}')"
+test -n "$selector"
+pods="$(kubectl -n practicelab get pods -l "${selector%,}" -o "jsonpath={range .items[*]}{.metadata.name}{' '}{.status.conditions[?(@.type=='Ready')].status}{' '}{.status.containerStatuses[?(@.name=='backend')].imageID}{'\n'}{end}")"
+# Refuse mixed ready replicas, even if the deployment already lists the requested digest.
+pod="$(printf '%s\n' "$pods" | awk -v digest="__IMAGE__" '
+  $2 == "True" {
+    if (substr($3, length($3) - length(digest) + 1) != digest) exit 1
+    if (!pod) pod = $1
+  }
+  END { if (!pod) exit 1; print pod }
+')"
+kubectl -n practicelab exec -i "$pod" -c backend -- sh -c 'cd /home/frappe/frappe-bench/sites && exec ../env/bin/python -' <<'PY'
 import base64
 import json
 import time

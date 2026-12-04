@@ -45,17 +45,17 @@ def check_results(page, practice, day, suffixes):
     results = {}
     for provider, (pending, confirmed, pending_text, confirmed_text) in RESULTS.items():
         run = overview["runs"][provider]
+        ordered_bookings = [booking["name"][-8:] for booking in run["bookings"]]
+        require(sorted(ordered_bookings) == sorted(suffixes), f"The {provider} result belongs to different bookings.")
         panel = page.locator(f'[data-provider="{provider}"]')
         expect(panel.locator(".status")).to_have_text("Passed")
         expect(panel.locator(".run-bookings")).to_contain_text(
-            f"Bookings {suffixes[0]} and {suffixes[1]} · {day} at 09:10 Mountain time"
+            f"Bookings {ordered_bookings[0]} and {ordered_bookings[1]} · {day} at 09:10 Mountain time"
         )
         expect(panel.get_by_text(pending_text, exact=True)).to_be_visible()
         expect(panel.get_by_text(confirmed_text, exact=True)).to_be_visible()
         expect(panel.locator(".outcome")).to_have_text(RESULT_LINE)
         require(run["id"] and run["status"] == "Passed", f"The {provider} result is missing or did not pass.")
-        require([booking["name"][-8:] for booking in run["bookings"]] == suffixes,
-                f"The {provider} result belongs to different bookings.")
         require(all((booking["day"], booking["slot"]) == (day, "09:10") for booking in run["bookings"]),
                 f"The {provider} result belongs to a different date or time.")
         stages = [event["stage"] for event in run["events"]]

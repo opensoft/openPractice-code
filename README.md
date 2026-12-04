@@ -334,9 +334,10 @@ python -m playwright install chromium
 
 The runner reloads Staffing QA, checks the restored selections and saved T-26
 and T-13 results, and writes a JSON receipt and screenshot. It revokes its
-temporary session in Frappe and checks both the database and Redis. Azure
-confirmation can take up to four cleanup attempts. Treat the verification as
-successful only when the runner exits successfully.
+temporary session in Frappe and checks both the database and Redis. Each run
+has an identifier that lets cleanup find the session even if the creation receipt
+is lost. Azure confirmation can take up to four cleanup attempts. Treat the
+verification as successful only when the runner exits successfully.
 
 ### Run T-26
 

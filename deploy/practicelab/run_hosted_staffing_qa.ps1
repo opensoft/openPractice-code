@@ -66,8 +66,8 @@ image="$(kubectl -n practicelab get "$backend" -o "jsonpath={.spec.template.spec
 case "$image" in *"@__IMAGE__") ;; *) exit 1;; esac
 kubectl -n practicelab exec -i "$backend" -c backend -- sh -c 'cd /home/frappe/frappe-bench/sites && exec ../env/bin/python -' <<'PY'
 import base64
-import hashlib
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import frappe
@@ -79,7 +79,7 @@ from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request
 
 scope = json.loads(base64.b64decode("__SCOPE__"))
-owner, company = scope["user"], scope["practice"]
+owner, company, run_id = scope["user"], scope["practice"], scope["run_id"]
 frappe.init(site="practicelab.opensoft.dev", sites_path=".")
 frappe.connect()
 try:
@@ -95,14 +95,26 @@ try:
     frappe.local.request = Request(request.get_environ())
     frappe.local.form_dict = frappe._dict()
     key = serialization.load_der_public_key(base64.b64decode("__PUBLIC_KEY__"))
-    expires = datetime.now(timezone.utc) + timedelta(minutes=25)
-    session = Session(owner, resume=False, session_end=expires.isoformat(), audit_user="Administrator")
-    frappe.db.commit()
-    sid = session.sid.encode()
-    sealed = key.encrypt(sid, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-    print(json.dumps({"qa_evidence": "staffing_qa_session_created",
-                      "sealed": base64.b64encode(sealed).decode(),
-                      "fingerprint": hashlib.sha256(sid).hexdigest()}))
+    cache = frappe.cache
+    run_key = cache.make_key(f"practicelab_qa_run:{run_id}")
+    with cache.lock(run_key + b":lock", timeout=300, blocking_timeout=10):
+        if time.time() > scope["mint_deadline"] or cache.exists(run_key):
+            raise RuntimeError("This PracticeLab verification can no longer create a session.")
+
+        class VerificationSession(Session):
+            def insert_session_record(self):
+                self.data["data"]["practicelab_qa_run"] = run_id
+                session_key = self.sid_hash if hasattr(Session, "sid_hash") else self.sid
+                cache.set(run_key, json.dumps({"session_key": session_key}), ex=3600)
+                super().insert_session_record()
+
+        expires = datetime.now(timezone.utc) + timedelta(minutes=25)
+        session = VerificationSession(owner, resume=False, session_end=expires.isoformat(), audit_user="Administrator")
+        frappe.db.commit()
+        sealed = key.encrypt(session.sid.encode(),
+                             padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        print(json.dumps({"qa_evidence": "staffing_qa_session_created", "run_id": run_id,
+                          "sealed": base64.b64encode(sealed).decode()}))
 finally:
     frappe.destroy()
 PY
@@ -116,7 +128,13 @@ if ([IO.Path]::GetExtension($receipt) -ine '.json' -or (Test-Path -LiteralPath $
 }
 $screenshot = [IO.Path]::ChangeExtension($receipt, '.png')
 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($receipt))
-$scopeJson = @{ user = $QaUser; practice = $Practice } | ConvertTo-Json -Compress
+$runId = [Guid]::NewGuid().ToString('N')
+$scopeJson = @{
+  user = $QaUser
+  practice = $Practice
+  run_id = $runId
+  mint_deadline = [DateTimeOffset]::UtcNow.AddMinutes(3).ToUnixTimeSeconds()
+} | ConvertTo-Json -Compress
 $scope = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scopeJson))
 $facts = @{
   image = $Image
@@ -126,14 +144,14 @@ $facts = @{
   bookings = @($FirstBooking.ToLowerInvariant(), $SecondBooking.ToLowerInvariant())
 }
 $rsa = [Security.Cryptography.RSA]::Create(2048)
-$fingerprint = $null
+$mintAttempted = $false
 try {
   $publicKey = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
+  $mintAttempted = $true
   $session = Invoke-QaCommand ($mint.Replace('__IMAGE__', $Image).Replace('__SCOPE__', $scope).Replace('__PUBLIC_KEY__', $publicKey))
-  if ($session.qa_evidence -cne 'staffing_qa_session_created' -or $session.fingerprint -cnotmatch '^[a-f0-9]{64}$') {
+  if ($session.qa_evidence -cne 'staffing_qa_session_created' -or $session.run_id -cne $runId) {
     throw 'Azure did not confirm creation of the protected PracticeLab session.'
   }
-  $fingerprint = $session.fingerprint
   $sid = $rsa.Decrypt([Convert]::FromBase64String($session.sealed), [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
   $facts.sid = [Text.Encoding]::UTF8.GetString($sid)
   $evidence = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N')))
@@ -152,8 +170,8 @@ try {
 } finally {
   $facts.Remove('sid')
   $rsa.Dispose()
-  if ($fingerprint) {
-    Confirm-QaSessionRevoked $fingerprint $scope
+  if ($mintAttempted) {
+    Confirm-QaSessionRevoked $runId $scope
   }
 }
 exit $browserExitCode

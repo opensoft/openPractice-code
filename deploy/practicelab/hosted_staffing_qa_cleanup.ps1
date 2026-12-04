@@ -1,77 +1,91 @@
 function Confirm-QaSessionRevoked(
-  [string]$Fingerprint,
+  [string]$RunId,
   [string]$Scope,
   [scriptblock]$Wait = { param($Seconds) Start-Sleep -Seconds $Seconds }
 ) {
-  if ($Fingerprint -cnotmatch '^[a-f0-9]{64}$' -or $Scope -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') {
+  if ($RunId -cnotmatch '^[a-f0-9]{32}$' -or $Scope -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') {
     throw 'Invalid protected PracticeLab session reference.'
   }
   $revoke = @'
 set -eu
 kubectl -n practicelab exec -i deploy/practicelab-backend -c backend -- sh -c 'cd /home/frappe/frappe-bench/sites && exec ../env/bin/python -' <<'PY'
+import ast
 import base64
-import hashlib
 import json
 
 import frappe
 from frappe.sessions import Session, delete_session
 
 scope = json.loads(base64.b64decode("__SCOPE__"))
-owner, company = scope["user"], scope["practice"]
-fingerprint = "__FINGERPRINT__"
+owner, run_id = scope["user"], scope["run_id"]
+
+
+def decode_session(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = ast.literal_eval(value)
+    return value.get("data", value)
+
+
+def is_verification_session(data):
+    return data.get("practicelab_qa_run") == run_id and data.get("audit_user") == "Administrator"
+
+
 frappe.init(site="practicelab.opensoft.dev", sites_path=".")
 frappe.connect()
 try:
-    practice_admin = frappe.db.get_value("OpenPractice Practice Setup", {"legal_entity_name": company}, "practice_admin")
-    if owner != practice_admin:
-        raise RuntimeError("The PracticeLab session scope could not be confirmed.")
     cache = frappe.cache
+    run_key = cache.make_key(f"practicelab_qa_run:{run_id}")
     cache_key = cache.make_key("session")
-    uses_hashed_keys = hasattr(Session, "sid_hash")
+    with cache.lock(run_key + b":lock", timeout=300, blocking_timeout=10):
+        state = json.loads(cache.get(run_key) or b"{}")
+        session_key = state.get("session_key")
+        if session_key is None:
+            # The database tag also identifies sessions if the Redis pointer was lost.
+            rows = frappe.db.sql("select sid,sessiondata from tabSessions where user=%s", (owner,), as_dict=True)
+            keys = [row.sid for row in rows if is_verification_session(decode_session(row.sessiondata))]
+            if len(keys) > 1:
+                raise RuntimeError("The verification run identifies multiple sessions.")
+            session_key = next(iter(keys), None)
 
-    if uses_hashed_keys:
-        stored_key = fingerprint
-    else:
-        owner_sessions = frappe.db.sql("select sid from tabSessions where user=%s", (owner,), pluck=True)
-        stored_key = next((sid for sid in owner_sessions if hashlib.sha256(sid.encode()).hexdigest() == fingerprint), None)
-        if stored_key is None:
-            # An interrupted delete can remove the database row before clearing Redis.
-            stored_key = next((key.decode() for key in cache.hkeys(cache_key)
-                               if hashlib.sha256(key).hexdigest() == fingerprint), None)
+        # Keep the run closed even when the mint command is still waiting to execute.
+        cache.set(run_key, json.dumps({"session_key": session_key}), ex=3600)
 
-    removed = False
-    if stored_key is not None:
-        row_owners = frappe.db.sql("select user from tabSessions where sid=%s", (stored_key,), pluck=True)
-        cached = cache.hexists(cache_key, stored_key)
-        if row_owners and row_owners != [owner]:
-            raise RuntimeError("The session belongs to a different PracticeLab account.")
-        if cached:
-            data = cache.hget("session", stored_key) or {}
-            data = data.get("data", data)
-            if data.get("user") != owner or data.get("audit_user") != "Administrator":
-                raise RuntimeError("The cached session does not match the verification session.")
-        if row_owners or cached:
-            key_argument = {"sid_hash" if uses_hashed_keys else "sid": stored_key}
-            delete_session(**key_argument, user=owner, reason="PracticeLab Staffing QA browser run completed")
-            removed = True
+        removed = False
+        if session_key is not None:
+            rows = frappe.db.sql("select user,sessiondata from tabSessions where sid=%s", (session_key,), as_dict=True)
+            for row in rows:
+                if row.user != owner or not is_verification_session(decode_session(row.sessiondata)):
+                    raise RuntimeError("The database session does not match the verification run.")
+            cached = cache.hexists(cache_key, session_key)
+            if cached:
+                data = decode_session(cache.hget("session", session_key) or {})
+                if data.get("user") != owner or not is_verification_session(data):
+                    raise RuntimeError("The cached session does not match the verification run.")
+            if rows or cached:
+                key_argument = {"sid_hash" if hasattr(Session, "sid_hash") else "sid": session_key}
+                delete_session(**key_argument, user=owner, reason="PracticeLab Staffing QA browser run completed")
+                removed = True
 
-        if frappe.db.sql("select user from tabSessions where sid=%s", (stored_key,)) or cache.hexists(cache_key, stored_key):
-            raise RuntimeError("The PracticeLab session was still present after revocation.")
+            if frappe.db.sql("select user from tabSessions where sid=%s", (session_key,)) or cache.hexists(cache_key, session_key):
+                raise RuntimeError("The PracticeLab session was still present after revocation.")
 
-    print(json.dumps({"qa_evidence": "staffing_qa_session_removed", "fingerprint": fingerprint,
-                      "verified_absent": True, "removed": removed}))
+        print(json.dumps({"qa_evidence": "staffing_qa_session_removed", "run_id": run_id,
+                          "verified_absent": True, "removed": removed}))
 finally:
     frappe.destroy()
 PY
 '@
 
-  $command = $revoke.Replace('__FINGERPRINT__', $Fingerprint).Replace('__SCOPE__', $Scope)
+  $command = $revoke.Replace('__SCOPE__', $Scope)
   $maxAttempts = 4
   for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     try {
       $receipt = Invoke-QaCommand $command -PollAttempts 12
       if ($receipt.qa_evidence -cne 'staffing_qa_session_removed' -or
-          $receipt.fingerprint -cne $Fingerprint -or
+          $receipt.run_id -cne $RunId -or
           $receipt.verified_absent -isnot [bool] -or -not $receipt.verified_absent) {
         throw 'Azure did not return the expected session revocation receipt.'
       }

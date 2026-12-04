@@ -51,27 +51,47 @@
     return booking.time + " · " + booking.location_name + " · " + booking.reference.slice(-8);
   }
 
-  function setOptions(select, options, placeholder) {
-    const prior = select.value;
+  function selectionKey() {
+    return "openpractice:staffing-qa:bookings:" + company;
+  }
+
+  function savedSelection() {
+    try {
+      return JSON.parse(sessionStorage.getItem(selectionKey())) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  function rememberSelection({ first = firstProcedure.value, second = secondProcedure.value } = {}) {
+    if (!company) return;
+    try {
+      sessionStorage.setItem(selectionKey(), JSON.stringify({ date: bookingDate.value, first, second }));
+    } catch {
+      // The picker also works when browser storage is unavailable.
+    }
+  }
+
+  function setOptions(select, options, placeholder, selected = select.value) {
     select.replaceChildren(new Option(placeholder, ""), ...options.map(
       (booking) => new Option(bookingLabel(booking), booking.reference)
     ));
-    if (options.some((booking) => booking.reference === prior)) select.value = prior;
+    if (options.some((booking) => booking.reference === selected)) select.value = selected;
     select.disabled = options.length === 0;
   }
 
-  function setSecondOptions() {
+  function setSecondOptions(selected) {
     const first = bookingOptions.find((booking) => booking.reference === firstProcedure.value);
     const matches = first ? bookingOptions.filter((booking) => booking.reference !== first.reference
       && booking.time === first.time && booking.location === first.location) : [];
-    setOptions(secondProcedure, matches, "Select second procedure");
+    setOptions(secondProcedure, matches, "Select second procedure", selected);
     if (!bookingDate.value) bookingStatus.textContent = "Choose a booking date.";
     else if (!bookingOptions.length) bookingStatus.textContent = "No saved procedure bookings on this date.";
     else if (first && !matches.length) bookingStatus.textContent = "No other procedure at this location and time.";
     else bookingStatus.textContent = "Choose two procedures at the same location and time.";
   }
 
-  async function loadBookings() {
+  async function loadBookings(selection = {}) {
     const revision = ++loadRequest;
     bookingOptions = [];
     setOptions(firstProcedure, [], "Select first procedure");
@@ -83,8 +103,10 @@
       const options = await request("booking_options", undefined, { day: bookingDate.value });
       if (revision !== loadRequest) return;
       bookingOptions = options;
-      setOptions(firstProcedure, options, "Select first procedure");
-      setSecondOptions();
+      setOptions(firstProcedure, options, "Select first procedure", selection.first);
+      setSecondOptions(selection.second);
+      rememberSelection();
+      renderRuns();
     } catch (error) {
       if (revision === loadRequest) bookingStatus.textContent = error.message;
     }
@@ -145,8 +167,12 @@
     document.getElementById("practice").textContent = company
       || "Create and connect an openHR Company with a name that starts with Synthetic, then return here.";
     bookingForm.hidden = !company;
-    if (companyChanged && !bookingDate.value) bookingDate.value = data.today;
-    if (companyChanged) await loadBookings();
+    if (companyChanged) {
+      const selection = company ? savedSelection() : {};
+      bookingDate.value = selection.date || "";
+      if (!bookingDate.value) bookingDate.value = data.today;
+      return loadBookings(selection);
+    }
     renderRuns();
   }
 
@@ -170,12 +196,19 @@
       renderRuns();
     }));
   });
-  bookingDate.addEventListener("change", () => void loadBookings());
+  bookingDate.addEventListener("change", () => {
+    rememberSelection({ first: "", second: "" });
+    void loadBookings();
+  });
   firstProcedure.addEventListener("change", () => {
     setSecondOptions();
+    rememberSelection();
     renderRuns();
   });
-  secondProcedure.addEventListener("change", renderRuns);
+  secondProcedure.addEventListener("change", () => {
+    rememberSelection();
+    renderRuns();
+  });
   void update(() => refresh(false));
   window.setInterval(() => update(() => refresh(true)), 5000);
 })();

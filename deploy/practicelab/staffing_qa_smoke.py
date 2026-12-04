@@ -10,6 +10,7 @@ from playwright.sync_api import expect, sync_playwright
 ORIGIN = "http://staffing-qa.test"
 APP = Path(__file__).resolve().parents[2] / "src" / "open_practice"
 DAY = "2026-12-03"
+TODAY = "2026-12-04"
 REFERENCES = ["visit-" + suffix * 64 for suffix in ("a", "b", "c")]
 OPTIONS = [
     {"reference": reference, "time": time, "location": "clinic", "location_name": "Demo clinic"}
@@ -20,6 +21,8 @@ OPTIONS = [
 def verify(page):
     runs = {}
     starts = []
+    company = "Synthetic Practice Staffing QA"
+    options = OPTIONS.copy()
 
     def handle(route):
         url = urlsplit(route.request.url)
@@ -31,9 +34,9 @@ def verify(page):
             return
         method = url.path.rsplit(".", 1)[-1]
         if method == "overview":
-            result = {"company": "Synthetic Practice Staffing QA", "today": DAY, "runs": runs}
+            result = {"company": company, "today": TODAY, "runs": runs}
         elif method == "booking_options":
-            result = OPTIONS if parse_qs(url.query)["day"] == [DAY] else []
+            result = options if parse_qs(url.query)["day"] == [DAY] else []
         elif method == "start":
             request = route.request.post_data_json
             starts.append(request)
@@ -54,9 +57,8 @@ def verify(page):
     second = page.get_by_label("Second procedure")
     openhr = page.get_by_role("button", name="Run T-26")
     teams = page.get_by_role("button", name="Run T-13")
-    expect(first).to_be_enabled()
     expect(openhr).to_be_disabled()
-    date.fill("2026-12-04")
+    expect(date).to_have_value(TODAY)
     expect(page.get_by_text("No saved procedure bookings on this date.")).to_be_visible()
     date.fill(DAY)
     expect(first).to_be_enabled()
@@ -66,6 +68,15 @@ def verify(page):
     first.select_option(REFERENCES[0])
     expect(second.locator("option")).to_have_count(2)
     second.select_option(REFERENCES[1])
+
+    page.reload()
+    expect(date).to_have_value(DAY)
+    expect(first).to_have_value(REFERENCES[0])
+    expect(second).to_have_value(REFERENCES[1])
+    expect(openhr).to_be_enabled()
+    expect(teams).to_be_enabled()
+    assert starts == []
+
     openhr.click()
     expect(page.get_by_text("Float is pending openHR confirmation.")).to_be_visible()
     expect(openhr).to_be_disabled()
@@ -84,7 +95,23 @@ def verify(page):
     expect(page.get_by_text("openHR confirmed the float. Planned coverage is complete.")).to_be_visible()
     expect(page.get_by_text("Teams published the float. Planned coverage is complete.")).to_be_visible()
     expect(page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")).to_have_count(2)
-    print("Staffing QA sent the two saved booking references and displayed pending, confirmation, and approved results.")
+    expect(date).to_have_value(DAY)
+    expect(first).to_have_value(REFERENCES[0])
+    expect(second).to_have_value(REFERENCES[1])
+
+    options.remove(OPTIONS[1])
+    page.reload()
+    expect(date).to_have_value(DAY)
+    expect(first).to_have_value(REFERENCES[0])
+    expect(second).to_have_value("")
+    expect(teams).to_be_disabled()
+
+    company = "Another Synthetic Practice"
+    page.reload()
+    expect(page.locator("#practice")).to_have_text(company)
+    expect(date).to_have_value(TODAY)
+    expect(first).to_have_value("")
+    print("Staffing QA restored the booking pair after reload and displayed pending, confirmation, and approved results.")
 
 
 if __name__ == "__main__":

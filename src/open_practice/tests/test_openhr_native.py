@@ -8,12 +8,13 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from open_practice.openhr_adapter import ATTENDANCE, REQUEST, ROSTER, FrappeClient, FrappeHTTPError, OpenHRAdapter, OpenShiftRequest
+from open_practice.qa_staffing_bookings import FLOAT_DELAY, local_time, rehearsal_period
 from open_practice.staffing_demand import calculate_demand, summarize_demand
 from open_practice.staffing_variance import TimeWindow, compare_staffing, rank_replacements
 from open_practice.tests.test_openhr_adapter import submit
 from open_practice.tests.staff_provider_conformance import StaffingConformance
-from open_practice.tests.test_staffing_demand import at, overlapping_procedures
-from open_practice.tests.test_staffing_variance import REPORTING_PERIOD, rn_callout_scenario
+from open_practice.tests.test_staffing_demand import overlapping_procedures
+from open_practice.tests.test_staffing_variance import rn_callout_scenario
 
 
 def ensure(client, doctype, name, fields):
@@ -46,7 +47,8 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         clients = tuple(map(client, ("SERVICE", "MANAGER", "SETUP")))
         self.run_scenario(*clients, company_name=os.environ.get("OPENHR_T26_COMPANY"))
 
-    def run_scenario(self, service, manager, setup, *, company_name, contracts_dir=None, progress=lambda **_: None):
+    def run_scenario(self, service, manager, setup, *, company_name, contracts_dir=None,
+                     progress=lambda **_: None, interval=None):
         identity_path = "/api/method/frappe.auth.get_logged_user"
         service_user = service.request(identity_path, response_key="message")
         manager_user = manager.request(identity_path, response_key="message")
@@ -56,12 +58,14 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         adapter = OpenHRAdapter(service)
         series = f"native-t26-{uuid4().hex}"
         conformance = StaffingConformance(self, series, contracts_dir)
-        published, _, _, worked, candidates = rn_callout_scenario()
+        if interval is None:
+            interval, = calculate_demand(overlapping_procedures())
+        demand = [interval]
+        period = rehearsal_period(interval)
+        procedure = TimeWindow(interval.starts_at, interval.ends_at)
+        published, _, _, worked, candidates = rn_callout_scenario(procedure, interval.location)
         first, called_out = published.assignments
-        demand = calculate_demand(overlapping_procedures())
-        interval, = demand
-        self.assertEqual((interval.starts_at, interval.ends_at), (at(9, 10), at(9, 20)))
-        summary, = summarize_demand(demand, REPORTING_PERIOD.starts_at, REPORTING_PERIOD.ends_at)
+        summary, = summarize_demand(demand, period.starts_at, period.ends_at)
         self.assertEqual((summary.peak_headcount, summary.staff_minutes), (2, 20))
 
         site_zone = setup.get("System Settings", "System Settings").get("time_zone") or "Asia/Kolkata"
@@ -119,7 +123,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         def read():
             evidence = conformance.read(adapter)
             return evidence, compare_staffing(
-                demand, evidence.published, period=REPORTING_PERIOD, revisions=evidence.revisions,
+                demand, evidence.published, period=period, revisions=evidence.revisions,
                 attendance=evidence.attendance,
             )
 
@@ -137,10 +141,11 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         gap, = after_callout.revised_gaps
         self.assertEqual(
             (gap.starts_at, gap.ends_at, gap.headcount, gap.staff_minutes, gap.booking_ids),
-            (at(9, 10), at(9, 20), 1, 10, ("procedure-1", "procedure-2")),
+            (interval.starts_at, interval.ends_at, 1, 10, interval.booking_ids),
         )
         self.assertEqual(rank_replacements(gap, candidates, after_callout.revised), [candidates[1]])
-        progress(stage="callout_gap", start="09:10", end="09:20", rn_minutes=gap.staff_minutes)
+        progress(stage="callout_gap", start=local_time(gap.starts_at), end=local_time(gap.ends_at),
+                 rn_minutes=gap.staff_minutes)
         request = OpenShiftRequest(
             uuid4().hex, gap.location, gap.role, gap.qualification, TimeWindow(gap.starts_at, gap.ends_at), gap.headcount,
         )
@@ -194,7 +199,7 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         evidence, actual = read()
         self.assertEqual(actual.attendance.worked_intervals, worked.worked_intervals)
         self.assertEqual(actual.attendance.unresolved_exceptions, ())
-        self.assertEqual(actual.approved_attendance_gaps, (replace(gap, ends_at=at(9, 12)),))
+        self.assertEqual(actual.approved_attendance_gaps, (replace(gap, ends_at=interval.starts_at + FLOAT_DELAY),))
         self.assertEqual(actual.approved_attendance_gaps[0].staff_minutes, 2)
         self.assertEqual((actual.revised_to_actual[0].staff_id, actual.revised_to_actual[0].staff_minutes), ("float-rn", -2))
         self.assertEqual(actual.revised_gaps, ())
@@ -213,9 +218,8 @@ class OpenHRNativeSiteAcceptanceTest(TestCase):
         self.assertEqual(corrected.approved_attendance_gaps, actual.approved_attendance_gaps)
         self.assertEqual(corrected.attendance.unresolved_exceptions, ())
         actual_gap, = corrected.approved_attendance_gaps
-        fixture_zone = at(0, 0).tzinfo
-        actual_start = actual_gap.starts_at.astimezone(fixture_zone).strftime("%H:%M")
-        actual_end = actual_gap.ends_at.astimezone(fixture_zone).strftime("%H:%M")
+        actual_start = local_time(actual_gap.starts_at)
+        actual_end = local_time(actual_gap.ends_at)
         return {
             "stage": "PASS", "arrival": actual_end,
             "actual_gap_start": actual_start,

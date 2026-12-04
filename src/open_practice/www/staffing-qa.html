@@ -15,11 +15,21 @@
       <h1>Staffing QA</h1>
       <p id="practice" aria-live="polite">Loading practice…</p>
       <p id="notice" role="alert"></p>
+      <fieldset class="qa-bookings" id="qa-bookings" hidden>
+        <legend>Saved Session Desk procedures</legend>
+        <div class="qa-booking-fields">
+          <label>Booking date <input type="date" id="booking-date"></label>
+          <label>First procedure <select id="first-procedure" disabled></select></label>
+          <label>Second procedure <select id="second-procedure" disabled></select></label>
+        </div>
+        <p id="booking-status" role="status">Choose two procedures at the same location and time.</p>
+      </fieldset>
       <div class="qa-tests">
         <section data-provider="T-26">
           <h2>openHR <small>T-26</small></h2>
           <button type="button" disabled>Run T-26</button>
           <p class="status" role="status"></p>
+          <p class="run-bookings" hidden></p>
           <ul class="events" hidden></ul>
           <p class="outcome"></p>
         </section>
@@ -27,6 +37,7 @@
           <h2>Teams Shifts <small>T-13</small></h2>
           <button type="button" disabled>Run T-13</button>
           <p class="status" role="status"></p>
+          <p class="run-bookings" hidden></p>
           <div class="auth" hidden>
             <p class="account"></p>
             <a href="https://www.microsoft.com/devicelogin" target="_blank" rel="noopener">Open Microsoft sign-in</a>

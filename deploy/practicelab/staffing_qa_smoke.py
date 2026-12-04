@@ -1,0 +1,96 @@
+"""Exercise Staffing QA's booking picker and result rendering in a browser."""
+
+import os
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ORIGIN = "http://staffing-qa.test"
+APP = Path(__file__).resolve().parents[2] / "src" / "open_practice"
+DAY = "2026-12-03"
+REFERENCES = ["visit-" + suffix * 64 for suffix in ("a", "b", "c")]
+OPTIONS = [
+    {"reference": reference, "time": time, "location": "clinic", "location_name": "Demo clinic"}
+    for reference, time in zip(REFERENCES, ("09:10", "09:10", "09:20"), strict=True)
+]
+
+
+def verify(page):
+    runs = {}
+    starts = []
+
+    def handle(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/staffing-qa":
+            route.fulfill(path=APP / "www" / "staffing-qa.html", content_type="text/html")
+            return
+        if url.path.startswith("/assets/open_practice/"):
+            route.fulfill(path=APP / "public" / url.path.removeprefix("/assets/open_practice/"))
+            return
+        method = url.path.rsplit(".", 1)[-1]
+        if method == "overview":
+            result = {"company": "Synthetic Practice Staffing QA", "today": DAY, "runs": runs}
+        elif method == "booking_options":
+            result = OPTIONS if parse_qs(url.query)["day"] == [DAY] else []
+        elif method == "start":
+            request = route.request.post_data_json
+            starts.append(request)
+            provider = request["provider"]
+            pending = "pending_float" if provider == "T-26" else "pending_float_claim"
+            result = {"status": "Running", "events": [{"stage": pending}],
+                      "bookings": [{"name": ref, "day": DAY, "slot": "09:10"} for ref in request["booking_ids"]]}
+            runs[provider] = result
+        else:
+            route.fulfill(status=404)
+            return
+        route.fulfill(json={"message": result})
+
+    page.route(ORIGIN + "/**", handle)
+    page.goto(ORIGIN + "/staffing-qa")
+    date = page.get_by_label("Booking date")
+    first = page.get_by_label("First procedure")
+    second = page.get_by_label("Second procedure")
+    openhr = page.get_by_role("button", name="Run T-26")
+    teams = page.get_by_role("button", name="Run T-13")
+    expect(first).to_be_enabled()
+    expect(openhr).to_be_disabled()
+    date.fill("2026-12-04")
+    expect(page.get_by_text("No saved procedure bookings on this date.")).to_be_visible()
+    date.fill(DAY)
+    expect(first).to_be_enabled()
+    first.select_option(REFERENCES[2])
+    expect(second).to_be_disabled()
+    expect(teams).to_be_disabled()
+    first.select_option(REFERENCES[0])
+    expect(second.locator("option")).to_have_count(2)
+    second.select_option(REFERENCES[1])
+    openhr.click()
+    expect(page.get_by_text("Float is pending openHR confirmation.")).to_be_visible()
+    expect(openhr).to_be_disabled()
+    teams.click()
+    expect(page.get_by_text("The float claimed the open shift and is pending publication.")).to_be_visible()
+    expect(teams).to_be_disabled()
+    assert starts == [{"provider": provider, "booking_ids": REFERENCES[:2]} for provider in ("T-26", "T-13")]
+
+    for provider, completed in (("T-26", "confirmed_float"), ("T-13", "confirmed_published_float")):
+        runs[provider]["status"] = "Passed"
+        runs[provider]["events"].append({"stage": completed})
+        runs[provider]["outcome"] = {"arrival": "09:12", "actual_rn_minutes_short": 2,
+                                     "actual_gap_start": "09:10", "actual_gap_end": "09:12"}
+    page.reload()
+    expect(page.get_by_text("Approved 09:12 arrival left 2 RN-minutes short (09:10–09:12).")).to_have_count(2)
+    expect(page.get_by_text("openHR confirmed the float. Planned coverage is complete.")).to_be_visible()
+    expect(page.get_by_text("Teams published the float. Planned coverage is complete.")).to_be_visible()
+    expect(page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")).to_have_count(2)
+    print("Staffing QA sent the two saved booking references and displayed pending, confirmation, and approved results.")
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=os.environ.get("PRACTICELAB_BROWSER_CHANNEL"))
+        try:
+            verify(browser.new_page())
+        finally:
+            browser.close()

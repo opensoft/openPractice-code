@@ -1,0 +1,39 @@
+"""Demand for a live staffing rehearsal with two saved procedures."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+from open_practice.session_desk_staffing import PROCEDURE_VISIT, SCHEDULE_ZONE, demand_for_bookings
+from open_practice.staffing_variance import TimeWindow
+
+
+FLOAT_DELAY = timedelta(minutes=2)
+
+
+def procedure_demand(bookings):
+    if len(bookings) != 2 or len({row["name"] for row in bookings}) != 2:
+        raise ValueError("Select two different saved procedure bookings.")
+    if (any(row["visit_type"] != PROCEDURE_VISIT for row in bookings)
+            or len({(row["day"], row["slot"], row["location"]) for row in bookings}) != 1):
+        raise ValueError("Choose two procedure bookings at the same location, date, and time.")
+    interval, = demand_for_bookings(bookings)
+    return interval
+
+
+def rehearsal_period(interval):
+    padding = timedelta(minutes=10)
+    return TimeWindow(interval.starts_at - padding, interval.ends_at + padding)
+
+
+def rehearsal_date(interval, day):
+    """Keep the saved local start and duration when Teams needs another QA date."""
+    clock = interval.starts_at.astimezone(SCHEDULE_ZONE).timetz()
+    local_start = datetime.combine(day, clock)
+    start = local_start.astimezone(timezone.utc)
+    if start.astimezone(SCHEDULE_ZONE).replace(tzinfo=None) != local_start.replace(tzinfo=None):
+        return None
+    return replace(interval, starts_at=start, ends_at=start + (interval.ends_at - interval.starts_at))
+
+
+def local_time(value):
+    return value.astimezone(SCHEDULE_ZONE).strftime("%H:%M")

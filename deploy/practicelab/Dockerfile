@@ -19,8 +19,7 @@ RUN chown 1000:1000 apps/open_practice/src apps/open_practice/integrations/openh
     && chmod 0444 apps/open_practice/scripts/setup_openhr_t26.py
 USER frappe
 RUN env/bin/pip install --no-deps -e apps/open_practice \
-    && if [ "$INCLUDE_OPENHR" = "1" ]; then \
-      ln -s open_practice/integrations/openhr_ext apps/openhr_ext && \
-      env/bin/pip install --no-deps -e apps/openhr_ext && env/bin/pip install "jsonschema>=4.18,<5" "rfc3339-validator==0.1.4"; \
-    fi \
+    && ln -s open_practice/integrations/openhr_ext apps/openhr_ext \
+    && env/bin/pip install --no-deps -e apps/openhr_ext \
+    && env/bin/pip install "jsonschema==4.26.0" "rfc3339-validator==0.1.4" \
     && ln -s /home/frappe/frappe-bench/apps/open_practice/src/open_practice/public assets/open_practice

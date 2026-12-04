@@ -1,3 +1,24 @@
+.qa-bookings {
+  border: 1px solid #c5d8d3;
+  border-radius: .75rem;
+  margin: 0 0 1.25rem;
+  padding: .75rem 1rem;
+}
+
+.qa-booking-fields {
+  display: grid;
+  gap: .75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+
+.qa-bookings legend {
+  font-weight: 600;
+}
+
+.qa-bookings p {
+  margin-bottom: .25rem;
+}
+
 .qa-tests {
   display: grid;
   gap: 1rem;

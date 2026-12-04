@@ -10,13 +10,13 @@ $script:sleeps = @()
 $script:sessionPresent = $true
 $script:alwaysLoseReceipt = $false
 
-function Start-Sleep([double]$Seconds) {
+$wait = { param([double]$Seconds)
   $script:sleeps += $Seconds
 }
 
 function Invoke-QaCommand([string]$Command, [int]$PollAttempts) {
   $script:commands += $Command
-  if ($PollAttempts -ne 12 -or !$Command.Contains($fingerprint) -or !$Command.Contains($scope)) {
+  if ($PollAttempts -ne 12 -or -not $Command.Contains($fingerprint) -or -not $Command.Contains($scope)) {
     throw 'The cleanup command did not target the expected session.'
   }
   $wasPresent = $script:sessionPresent
@@ -32,7 +32,7 @@ function Invoke-QaCommand([string]$Command, [int]$PollAttempts) {
   }
 }
 
-$result = Confirm-QaSessionRevoked $fingerprint $scope
+$result = Confirm-QaSessionRevoked $fingerprint $scope -Wait $wait
 if ($script:sessionPresent -or $script:commands.Count -ne 2 -or $script:commands[0] -cne $script:commands[1] -or
     ($script:sleeps -join ',') -ne '2' -or $result -notlike '*(attempt 2).') {
   throw 'Expected the same cleanup to retry and confirm the session was already absent.'
@@ -43,11 +43,11 @@ $script:commands = @()
 $script:sleeps = @()
 $failed = $false
 try {
-  Confirm-QaSessionRevoked $fingerprint $scope
+  Confirm-QaSessionRevoked $fingerprint $scope -Wait $wait
 } catch {
   $failed = $_.Exception.Message -eq 'Could not confirm PracticeLab QA session revocation after 4 Azure attempts.'
 }
-if (!$failed -or $script:commands.Count -ne 4 -or ($script:sleeps -join ',') -ne '2,4,8') {
+if (-not $failed -or $script:commands.Count -ne 4 -or ($script:sleeps -join ',') -ne '2,4,8') {
   throw 'Unconfirmed revocation should fail after four attempts.'
 }
 Write-Output 'PracticeLab revocation confirms cleanup after a missing receipt and fails if Azure never confirms.'

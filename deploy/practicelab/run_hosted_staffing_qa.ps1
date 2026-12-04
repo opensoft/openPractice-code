@@ -23,27 +23,40 @@ function Invoke-QaCommand([string]$Command, [int]$PollAttempts = 30) {
     [IO.File]::WriteAllText($tempFile, $Command.Replace("`r`n", "`n"))
     $started = az aks command invoke @flags --file $tempFile --command "sh $([IO.Path]::GetFileName($tempFile))" --no-wait 2>&1 | Out-String
     $id = [regex]::Match($started, 'command id: ([a-f0-9]{32})').Groups[1].Value
-    if (!$id) { throw 'Azure did not return a PracticeLab command ID.' }
+    if (-not $id) { throw 'Azure did not return a PracticeLab command ID.' }
   } finally {
     Remove-Item -LiteralPath $tempFile
   }
 
+  Wait-QaCommandReceipt $id $flags $PollAttempts
+}
+
+function Wait-QaCommandReceipt([string]$CommandId, [string[]]$Flags, [int]$PollAttempts) {
   for ($attempt = 0; $attempt -lt $PollAttempts; $attempt++) {
-    $raw = az aks command result @flags --command-id $id 2>$null | Out-String
-    if ($LASTEXITCODE -eq 0 -and $raw.TrimStart().StartsWith('{')) {
-      $result = ConvertFrom-Json $raw
-      if ($result.finishedAt -or $result.provisioningState -in @('Succeeded', 'Failed', 'Canceled')) {
-        if ($result.provisioningState -ne 'Succeeded' -or $null -eq $result.exitCode -or $result.exitCode -ne 0) {
-          throw 'The PracticeLab command did not complete successfully.'
-        }
-        $receipts = @($result.logs -split '\r?\n' | Where-Object { $_.StartsWith('{"qa_evidence":') })
-        if ($receipts.Count -ne 1) { throw 'Azure did not return a single PracticeLab receipt.' }
-        return ConvertFrom-Json $receipts[0]
-      }
+    $raw = az aks command result @Flags --command-id $CommandId 2>$null | Out-String
+    if ($LASTEXITCODE -ne 0 -or -not $raw.TrimStart().StartsWith('{')) {
+      Start-Sleep -Seconds 4
+      continue
     }
-    Start-Sleep -Seconds 4
+    $result = ConvertFrom-Json $raw
+    if (-not $result.finishedAt -and $result.provisioningState -notin @('Succeeded', 'Failed', 'Canceled')) {
+      Start-Sleep -Seconds 4
+      continue
+    }
+    if ($result.provisioningState -ne 'Succeeded' -or $null -eq $result.exitCode -or $result.exitCode -ne 0) {
+      throw 'The PracticeLab command did not complete successfully.'
+    }
+    $receipts = @($result.logs -split '\r?\n' | Where-Object { $_.StartsWith('{"qa_evidence":') })
+    if ($receipts.Count -ne 1) { throw 'Azure did not return a single PracticeLab receipt.' }
+    return ConvertFrom-Json $receipts[0]
   }
   throw 'Azure did not confirm the PracticeLab command in time.'
+}
+
+function Move-PracticeLabEvidence([string]$Path, [string]$Destination) {
+  if (Test-Path -LiteralPath $Path -PathType Leaf) {
+    [IO.File]::Move($Path, $Destination)
+  }
 }
 
 $mint = @'
@@ -101,6 +114,7 @@ if ([IO.Path]::GetExtension($receipt) -ine '.json' -or (Test-Path -LiteralPath $
     (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($receipt, '.png')))) {
   throw 'Choose a new JSON receipt path.'
 }
+$screenshot = [IO.Path]::ChangeExtension($receipt, '.png')
 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($receipt))
 $scopeJson = @{ user = $QaUser; practice = $Practice } | ConvertTo-Json -Compress
 $scope = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scopeJson))
@@ -110,7 +124,6 @@ $facts = @{
   practice = $Practice
   date = $BookingDate
   bookings = @($FirstBooking.ToLowerInvariant(), $SecondBooking.ToLowerInvariant())
-  receipt = $receipt
 }
 $rsa = [Security.Cryptography.RSA]::Create(2048)
 $fingerprint = $null
@@ -123,8 +136,19 @@ try {
   $fingerprint = $session.fingerprint
   $sid = $rsa.Decrypt([Convert]::FromBase64String($session.sealed), [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
   $facts.sid = [Text.Encoding]::UTF8.GetString($sid)
-  $facts | ConvertTo-Json -Compress | python -u (Join-Path $PSScriptRoot 'hosted_staffing_qa_verify.py')
-  $browserExitCode = $LASTEXITCODE
+  $evidence = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N')))
+  $report = Join-Path $evidence.FullName 'staffing-qa.json'
+  $imageFile = Join-Path $evidence.FullName 'staffing-qa.png'
+  Push-Location -LiteralPath $evidence.FullName
+  try {
+    $facts | ConvertTo-Json -Compress | python -u (Join-Path $PSScriptRoot 'hosted_staffing_qa_verify.py')
+    $browserExitCode = $LASTEXITCODE
+  } finally {
+    Pop-Location
+    Move-PracticeLabEvidence $report $receipt
+    Move-PracticeLabEvidence $imageFile $screenshot
+    Remove-Item -LiteralPath $evidence.FullName
+  }
 } finally {
   $facts.Remove('sid')
   $rsa.Dispose()

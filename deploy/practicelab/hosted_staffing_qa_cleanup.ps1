@@ -1,4 +1,8 @@
-function Confirm-QaSessionRevoked([string]$Fingerprint, [string]$Scope) {
+function Confirm-QaSessionRevoked(
+  [string]$Fingerprint,
+  [string]$Scope,
+  [scriptblock]$Wait = { param($Seconds) Start-Sleep -Seconds $Seconds }
+) {
   if ($Fingerprint -cnotmatch '^[a-f0-9]{64}$' -or $Scope -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') {
     throw 'Invalid protected PracticeLab session reference.'
   }
@@ -68,7 +72,7 @@ PY
       $receipt = Invoke-QaCommand $command -PollAttempts 12
       if ($receipt.qa_evidence -cne 'staffing_qa_session_removed' -or
           $receipt.fingerprint -cne $Fingerprint -or
-          $receipt.verified_absent -isnot [bool] -or !$receipt.verified_absent) {
+          $receipt.verified_absent -isnot [bool] -or -not $receipt.verified_absent) {
         throw 'Azure did not return the expected session revocation receipt.'
       }
       Write-Output "Verified the protected QA session is absent from the database and cache (attempt $attempt)."
@@ -78,7 +82,7 @@ PY
         throw "Could not confirm PracticeLab QA session revocation after $maxAttempts Azure attempts."
       }
       Write-Warning "Azure did not confirm PracticeLab QA session revocation on attempt $attempt. Retrying."
-      Start-Sleep -Seconds ([math]::Pow(2, $attempt))
+      & $Wait ([math]::Pow(2, $attempt))
     }
   }
 }

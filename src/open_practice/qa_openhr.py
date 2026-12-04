@@ -7,6 +7,7 @@ import frappe
 from frappe.utils.password import get_decrypted_password
 
 from open_practice.openhr_adapter import FrappeClient
+from open_practice.qa_staffing_bookings import procedure_demand
 from open_practice.tests.test_openhr_native import OpenHRNativeSiteAcceptanceTest
 
 
@@ -16,6 +17,7 @@ QA_BACKEND = "http://practicelab-backend:8000"
 
 def main():
     values = json.load(sys.stdin)
+    interval = procedure_demand(values["bookings"])
     frappe.init(site=QA_HR_SITE, sites_path=".")
     frappe.connect()
     try:
@@ -38,6 +40,7 @@ def main():
     record = OpenHRNativeSiteAcceptanceTest().run_scenario(
         *clients, company_name=values["company"], contracts_dir=values["contracts"],
         progress=lambda **values: print(json.dumps(values), flush=True),
+        interval=interval,
     )
     print(json.dumps(record), flush=True)
 

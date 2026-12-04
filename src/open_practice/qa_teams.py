@@ -2,7 +2,6 @@
 
 import json
 import time
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,16 +10,16 @@ from urllib.parse import quote
 from urllib.request import Request
 from unittest import TestCase
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
+from open_practice.qa_staffing_bookings import FLOAT_DELAY, local_time, rehearsal_date, rehearsal_period
+from open_practice.session_desk_staffing import SCHEDULE_ZONE
 from open_practice.staff_schedule_provider import OpenShiftRequest
-from open_practice.staffing_demand import calculate_demand, summarize_demand
+from open_practice.staffing_demand import summarize_demand
 from open_practice.staffing_variance import TimeWindow, compare_staffing
 from open_practice.teams_shifts_adapter import TeamsShiftsAdapter, TeamsShiftsRoster, TeamsShiftsWorker
 from open_practice.teams_shifts_client import TeamsShiftsClient
 from open_practice.tests.qa_staffing import T13_STAFFING, load_qa_run
 from open_practice.tests.staff_provider_conformance import StaffingConformance, validate_provider_message
-from open_practice.tests.test_staffing_demand import overlapping_procedures
 
 
 def graph_write(opener, graph_schedule, token, path, body=None):
@@ -56,13 +55,27 @@ def wait_read(label, get, ready, timeout=40):
         time.sleep(2)
 
 
-def run(settings, tokens, *, contracts_dir, progress):
-    """Run the live scenario against the fixed, dedicated QA team from site settings."""
+def _available_interval(interval, occupied, now):
+    today = now.astimezone(SCHEDULE_ZONE).date()
+    candidates = [interval]
+    candidates.extend(rehearsal_date(interval, today - timedelta(days=days_ago)) for days_ago in range(1, 31))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        period = rehearsal_period(candidate)
+        if period.ends_at <= now and not any(
+                start < period.ends_at and (end is None or period.starts_at < end) for start, end in occupied):
+            return candidate, period
+    raise RuntimeError("No unused Teams QA window was available in the last 30 days.")
+
+
+def run(settings, tokens, *, contracts_dir, progress, interval):
+    """Rehearse the saved booking demand against the dedicated Teams QA schedule."""
     with TemporaryDirectory(prefix="practice-t13-") as history:
-        return _run(settings, tokens, contracts_dir, history, progress)
+        return _run(settings, tokens, contracts_dir, history, progress, interval)
 
 
-def _run(settings, tokens, contracts_dir, history, progress):
+def _run(settings, tokens, contracts_dir, history, progress, interval):
     team, group_id = settings["team"], settings["group"]
     users = settings["workers"]
     original, callout, float_user = (users[staff] for staff in ("RN-01", "RN-02", "RN-03"))
@@ -99,31 +112,20 @@ def _run(settings, tokens, contracts_dir, history, progress):
             occupied.extend((datetime.fromisoformat(start), datetime.fromisoformat(end) if end else None)
                             for start, end in windows)
 
-    fixture_zone = ZoneInfo("America/Denver")
-
-    def local(hour, minute):
-        return datetime(fixture_date.year, fixture_date.month, fixture_date.day, hour, minute, tzinfo=fixture_zone)
-
-    today = datetime.now(fixture_zone).date()
-    for days_ago in range(1, 31):
-        fixture_date = today - timedelta(days=days_ago)
-        period = TimeWindow(local(9, 0), local(9, 30))
-        if not any(start < period.ends_at and (end is None or period.starts_at < end) for start, end in occupied):
-            break
-    else:
-        raise RuntimeError("No unused Teams QA slot was available in the last 30 days.")
-    procedure = TimeWindow(local(9, 10), local(9, 20))
+    interval, period = _available_interval(interval, occupied, datetime.now(SCHEDULE_ZONE))
+    fixture_date = interval.starts_at.astimezone(SCHEDULE_ZONE).date()
+    procedure = TimeWindow(interval.starts_at, interval.ends_at)
+    late_arrival = procedure.starts_at + FLOAT_DELAY
     run_id = uuid4().hex
 
     def evidence(stage, **data):
         progress(stage=stage, **data)
     progress(stage="live_preflight", fixture_date=str(fixture_date))
-    roster = TeamsShiftsRoster(run_id, "Denver", group_id, period)
+    roster = TeamsShiftsRoster(run_id, interval.location, group_id, period)
     adapter = TeamsShiftsAdapter(client, roster, workers=workers, history_path=Path(history) / "published.sqlite3")
     test = TestCase()
     checks = StaffingConformance(test, roster.series, contracts_dir)
-    demand = calculate_demand(replace(row, starts_at=local(row.starts_at.hour, row.starts_at.minute))
-                              for row in overlapping_procedures())
+    demand = [interval]
     summary, = summarize_demand(demand, period.starts_at, period.ends_at)
     test.assertEqual((summary.peak_headcount, summary.staff_minutes), (2, 20))
 
@@ -165,10 +167,11 @@ def _run(settings, tokens, contracts_dir, history, progress):
     _, callout_report = read()
     shortage, = callout_report.revised_gaps
     test.assertEqual((shortage.starts_at, shortage.ends_at, shortage.headcount, shortage.staff_minutes, shortage.booking_ids),
-                     (local(9, 10), local(9, 20), 1, 10, ("procedure-1", "procedure-2")))
-    evidence("callout_gap", start="09:10", end="09:20", rn_minutes=10)
+                     (procedure.starts_at, procedure.ends_at, 1, 10, interval.booking_ids))
+    evidence("callout_gap", start=local_time(shortage.starts_at), end=local_time(shortage.ends_at),
+             rn_minutes=shortage.staff_minutes)
 
-    request = OpenShiftRequest(run_id, "Denver", "RN", "procedure-qualified", procedure, 1)
+    request = OpenShiftRequest(run_id, interval.location, interval.role, interval.qualification, procedure, 1)
     adapter.post_open_shift(request)
     open_shift_id, = [key for key, row in client.rows("openShifts").items()
                       if (row.get("draftOpenShift") or row.get("sharedOpenShift") or {}).get("notes")
@@ -212,10 +215,10 @@ def _run(settings, tokens, contracts_dir, history, progress):
     evidence("confirmed_published_float", planned_shortfall_rn_minutes=0)
 
     cards = {}
-    for actor, start in ((original, local(9, 10)), (float_user, local(9, 12))):
+    for actor, start in ((original, procedure.starts_at), (float_user, late_arrival)):
         card = write("timeCards", {"userId": actor,
                                    "clockInEvent": {"dateTime": start.isoformat(), "isAtApprovedLocation": True},
-                                   "clockOutEvent": {"dateTime": local(9, 20).isoformat(), "isAtApprovedLocation": True}})
+                                   "clockOutEvent": {"dateTime": procedure.ends_at.isoformat(), "isAtApprovedLocation": True}})
         cards[actor] = card["id"]
         evidence("fixture_timecard_created", staff=workers[actor].staff_id, id=card["id"])
     unconfirmed, _ = read()
@@ -223,7 +226,7 @@ def _run(settings, tokens, contracts_dir, history, progress):
     clock_events = adapter.get_clock_events(period)
     validate_provider_message(checks.validator, clock_events)
     test.assertTrue(any(row["staff_id"] == "RN-03" and row["direction"] == "in"
-                        and datetime.fromisoformat(row["at"]) == local(9, 12)
+                        and datetime.fromisoformat(row["at"]) == late_arrival
                         for row in clock_events["data"]["records"]))
 
     for card_id in cards.values():
@@ -233,12 +236,12 @@ def _run(settings, tokens, contracts_dir, history, progress):
     approved, report = read()
     gap, = report.approved_attendance_gaps
     test.assertEqual((gap.starts_at, gap.ends_at, gap.headcount, gap.staff_minutes),
-                     (local(9, 10), local(9, 12), 1, 2))
+                     (procedure.starts_at, late_arrival, 1, 2))
     test.assertEqual(approved.attendance.unresolved_exceptions, ())
     test.assertEqual(approved.published, baseline.published)
     test.assertEqual(report.revised_gaps, ())
-    actual_start = gap.starts_at.astimezone(fixture_zone).strftime("%H:%M")
-    actual_end = gap.ends_at.astimezone(fixture_zone).strftime("%H:%M")
+    actual_start = local_time(gap.starts_at)
+    actual_end = local_time(gap.ends_at)
     return {"stage": "PASS", "fixture_date": str(fixture_date), "arrival": actual_end,
             "actual_gap_start": actual_start, "actual_gap_end": actual_end,
             "actual_rn_minutes_short": gap.staff_minutes}

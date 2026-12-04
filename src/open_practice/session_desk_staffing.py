@@ -12,9 +12,10 @@ from open_practice.staffing_variance import TimeWindow, compare_staffing
 SCHEDULE_ZONE = ZoneInfo("America/Denver")
 STAFFING_ROUTE = r"/api/staffing/([0-9]{4}-[0-9]{2}-[0-9]{2})"
 STANDARD_VISIT = "standard"
+PROCEDURE_VISIT = "procedure-rn-10"
 VISIT_REQUIREMENTS = {
     STANDARD_VISIT: (),
-    "procedure-rn-10": (StaffingWindow("RN", "procedure-qualified", timedelta(), timedelta(minutes=10)),),
+    PROCEDURE_VISIT: (StaffingWindow("RN", "procedure-qualified", timedelta(), timedelta(minutes=10)),),
 }
 
 
@@ -75,15 +76,8 @@ def staffing_report(bookings, day, read_evidence=None):
     """Use the same booking intervals for demand and any available provider evidence."""
     period = TimeWindow(datetime.combine(day, time.min, SCHEDULE_ZONE),
                         datetime.combine(day + timedelta(days=1), time.min, SCHEDULE_ZONE))
-    candidates = []
-    for row in bookings:
-        windows = VISIT_REQUIREMENTS[row["visit_type"] or STANDARD_VISIT]
-        if windows:
-            starts = _booking_start(row["day"], row["slot"])
-            candidates.append(BookedAppointment(str(row["name"]), row["location"], starts, windows))
-
     locations = defaultdict(list)
-    for interval in calculate_demand(candidates):
+    for interval in demand_for_bookings(bookings):
         start, end = max(interval.starts_at, period.starts_at), min(interval.ends_at, period.ends_at)
         if start < end:
             locations[interval.location].append(replace(interval, starts_at=start, ends_at=end))
@@ -92,3 +86,15 @@ def staffing_report(bookings, day, read_evidence=None):
         "demand": _intervals(intervals),
         "coverage": _coverage(location, intervals, period, read_evidence(location, day) if read_evidence else None),
     } for location, intervals in locations.items()]
+
+
+def demand_for_bookings(bookings):
+    """Project saved Session Desk fields using the configured visit requirements."""
+    candidates = []
+    for row in bookings:
+        windows = VISIT_REQUIREMENTS[row["visit_type"] or STANDARD_VISIT]
+        if windows:
+            starts = _booking_start(row["day"], row["slot"])
+            candidates.append(BookedAppointment(str(row["name"]), row["location"], starts, windows))
+
+    return calculate_demand(candidates)

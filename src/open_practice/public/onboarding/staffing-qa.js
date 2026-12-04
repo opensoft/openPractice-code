@@ -5,6 +5,11 @@
   const token = document.querySelector('meta[name="practicelab-csrf"]').content;
   const panels = Array.from(document.querySelectorAll("[data-provider]"));
   const notice = document.getElementById("notice");
+  const bookingForm = document.getElementById("qa-bookings");
+  const bookingDate = document.getElementById("booking-date");
+  const firstProcedure = document.getElementById("first-procedure");
+  const secondProcedure = document.getElementById("second-procedure");
+  const bookingStatus = document.getElementById("booking-status");
   const active = new Set(["Sign in to Teams", "Queued", "Running"]);
   const labels = {
     pending_draft: "Draft open shift is pending.",
@@ -14,9 +19,13 @@
     confirmed_float: "openHR confirmed the float. Planned coverage is complete.",
     confirmed_published_float: "Teams published the float. Planned coverage is complete.",
   };
+  let company;
+  let runs = {};
+  let bookingOptions = [];
+  let loadRequest = 0;
   let busy = false;
 
-  async function request(method, body) {
+  async function request(method, body, query) {
     const options = {
       headers: { Accept: "application/json", "X-Frappe-CSRF-Token": token },
       cache: "no-store",
@@ -26,7 +35,7 @@
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    const response = await fetch(methods + method, options);
+    const response = await fetch(methods + method + (query ? "?" + new URLSearchParams(query) : ""), options);
     if (!response.ok) throw new Error("PracticeLab could not complete that request. Try again.");
     return (await response.json()).message;
   }
@@ -38,9 +47,62 @@
     return labels[event.stage];
   }
 
-  function render(panel, run, allowed) {
-    panel.querySelector("button").disabled = !allowed || (run && active.has(run.status));
+  function bookingLabel(booking) {
+    return booking.time + " · " + booking.location_name + " · " + booking.reference.slice(-8);
+  }
+
+  function setOptions(select, options, placeholder) {
+    const prior = select.value;
+    select.replaceChildren(new Option(placeholder, ""), ...options.map(
+      (booking) => new Option(bookingLabel(booking), booking.reference)
+    ));
+    if (options.some((booking) => booking.reference === prior)) select.value = prior;
+    select.disabled = options.length === 0;
+  }
+
+  function setSecondOptions() {
+    const first = bookingOptions.find((booking) => booking.reference === firstProcedure.value);
+    const matches = first ? bookingOptions.filter((booking) => booking.reference !== first.reference
+      && booking.time === first.time && booking.location === first.location) : [];
+    setOptions(secondProcedure, matches, "Select second procedure");
+    if (!bookingDate.value) bookingStatus.textContent = "Choose a booking date.";
+    else if (!bookingOptions.length) bookingStatus.textContent = "No saved procedure bookings on this date.";
+    else if (first && !matches.length) bookingStatus.textContent = "No other procedure at this location and time.";
+    else bookingStatus.textContent = "Choose two procedures at the same location and time.";
+  }
+
+  async function loadBookings() {
+    const revision = ++loadRequest;
+    bookingOptions = [];
+    setOptions(firstProcedure, [], "Select first procedure");
+    setSecondOptions();
+    renderRuns();
+    if (!company || !bookingDate.value) return;
+    bookingStatus.textContent = "Loading saved bookings…";
+    try {
+      const options = await request("booking_options", undefined, { day: bookingDate.value });
+      if (revision !== loadRequest) return;
+      bookingOptions = options;
+      setOptions(firstProcedure, options, "Select first procedure");
+      setSecondOptions();
+    } catch (error) {
+      if (revision === loadRequest) bookingStatus.textContent = error.message;
+    }
+  }
+
+  function selectedIds() {
+    return [firstProcedure.value, secondProcedure.value].filter(Boolean);
+  }
+
+  function render(panel, run) {
+    panel.querySelector("button").disabled = !company || selectedIds().length !== 2
+      || Boolean(run && active.has(run.status));
     panel.querySelector(".status").textContent = run ? run.status : "Ready to run";
+    const bookingLine = panel.querySelector(".run-bookings");
+    const bookings = run && run.bookings;
+    bookingLine.hidden = !bookings || bookings.length !== 2;
+    bookingLine.textContent = bookingLine.hidden ? "" : "Bookings " + bookings.map((row) => row.name.slice(-8)).join(" and ")
+      + " · " + bookings[0].day + " at " + bookings[0].slot + " Mountain time";
     const events = panel.querySelector(".events");
     const lines = ((run && run.events) || []).map(message).filter(Boolean);
     events.replaceChildren(...lines.map((line) => {
@@ -67,15 +129,25 @@
       : (run && run.detail) || "";
   }
 
+  function renderRuns() {
+    panels.forEach((panel) => render(panel, runs[panel.dataset.provider]));
+  }
+
   async function refresh(advanceTeams) {
     const data = await request("overview");
     const teams = data.runs["T-13"];
     if (advanceTeams && teams && teams.status === "Sign in to Teams") {
       data.runs["T-13"] = await request("poll_teams", { run_id: teams.id });
     }
-    document.getElementById("practice").textContent = data.company
+    const companyChanged = company !== data.company;
+    company = data.company;
+    runs = data.runs;
+    document.getElementById("practice").textContent = company
       || "Create and connect an openHR Company with a name that starts with Synthetic, then return here.";
-    panels.forEach((panel) => render(panel, data.runs[panel.dataset.provider], Boolean(data.company)));
+    bookingForm.hidden = !company;
+    if (companyChanged && !bookingDate.value) bookingDate.value = data.today;
+    if (companyChanged) await loadBookings();
+    renderRuns();
   }
 
   async function update(work) {
@@ -93,9 +165,17 @@
 
   panels.forEach((panel) => {
     panel.querySelector("button").addEventListener("click", () => update(async () => {
-      render(panel, await request("start", { provider: panel.dataset.provider }), true);
+      const provider = panel.dataset.provider;
+      runs[provider] = await request("start", { provider, booking_ids: selectedIds() });
+      renderRuns();
     }));
   });
+  bookingDate.addEventListener("change", () => void loadBookings());
+  firstProcedure.addEventListener("change", () => {
+    setSecondOptions();
+    renderRuns();
+  });
+  secondProcedure.addEventListener("change", renderRuns);
   void update(() => refresh(false));
   window.setInterval(() => update(() => refresh(true)), 5000);
 })();

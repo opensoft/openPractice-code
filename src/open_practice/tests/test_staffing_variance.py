@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest import TestCase
 
+from open_practice.qa_staffing_bookings import FLOAT_DELAY
 from open_practice.staffing_demand import DemandInterval, calculate_demand
 from open_practice.staffing_variance import (
     ApprovedAttendance,
@@ -22,26 +23,32 @@ PROCEDURE_WINDOW = TimeWindow(at(9, 10), at(9, 20))
 PROCEDURE_QUALIFICATION = StaffQualification("RN", "procedure-qualified")
 
 
-def rn_assignment(staff_id, window=PROCEDURE_WINDOW):
-    return StaffingAssignment(staff_id, "Denver", "RN", "procedure-qualified", window)
+def rn_assignment(staff_id, window=PROCEDURE_WINDOW, location="Denver"):
+    return StaffingAssignment(staff_id, location, "RN", "procedure-qualified", window)
 
 
-def rn_candidate(staff_id, coverage_type="float"):
+def rn_candidate(staff_id, coverage_type="float", *, window=PROCEDURE_WINDOW, location="Denver"):
     return ReplacementCandidate(
-        staff_id, coverage_type, frozenset({"Denver"}), (PROCEDURE_QUALIFICATION,), (PROCEDURE_WINDOW,),
+        staff_id, coverage_type, frozenset({location}), (PROCEDURE_QUALIFICATION,), (window,),
     )
 
 
-def rn_callout_scenario():
-    first_rn, called_out, float_rn = map(rn_assignment, ("assigned-rn-1", "assigned-rn-2", "float-rn"))
-    published = RosterSnapshot("published", at(8, 0), "scheduler", "Published roster", (first_rn, called_out))
-    callout = RosterSnapshot("callout", at(8, 30), "charge-rn", "Assigned RN called out", (first_rn,))
-    revised = RosterSnapshot("float-confirmed", at(8, 40), "manager", "Confirmed float replacement", (first_rn, float_rn))
+def rn_callout_scenario(window=PROCEDURE_WINDOW, location="Denver"):
+    first_rn, called_out, float_rn = (
+        rn_assignment(staff_id, window, location) for staff_id in ("assigned-rn-1", "assigned-rn-2", "float-rn")
+    )
+    start = window.starts_at
+    published = RosterSnapshot("published", start - timedelta(minutes=70), "scheduler", "Published roster",
+                               (first_rn, called_out))
+    callout = RosterSnapshot("callout", start - timedelta(minutes=40), "charge-rn", "Assigned RN called out", (first_rn,))
+    revised = RosterSnapshot("float-confirmed", start - timedelta(minutes=30), "manager", "Confirmed float replacement",
+                             (first_rn, float_rn))
     worked = ApprovedAttendance(revised.reference, (
-        first_rn, replace(float_rn, window=TimeWindow(at(9, 12), at(9, 20))),
+        first_rn, replace(float_rn, window=TimeWindow(start + FLOAT_DELAY, window.ends_at)),
     ))
-    unqualified = replace(rn_candidate("unqualified-rn"), qualifications=(StaffQualification("RN", "triage-qualified"),))
-    return published, callout, revised, worked, (unqualified, rn_candidate("float-rn"))
+    unqualified = replace(rn_candidate("unqualified-rn", window=window, location=location),
+                          qualifications=(StaffQualification("RN", "triage-qualified"),))
+    return published, callout, revised, worked, (unqualified, rn_candidate("float-rn", window=window, location=location))
 
 
 class StaffingVarianceTest(TestCase):

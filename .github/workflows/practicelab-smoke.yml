@@ -98,6 +98,8 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           python -m playwright install --with-deps chromium
           python deploy/practicelab/smoke.py
+      - name: Select saved procedures and verify Staffing QA results
+        run: python deploy/practicelab/staffing_qa_smoke.py
       - name: Verify self-service practice creation and provider invitation
         run: |
           docker run -d --name mailpit --network practicelab -p 127.0.0.1:8025:8025 axllent/mailpit:v1.27.8

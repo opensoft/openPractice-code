@@ -1,8 +1,10 @@
 """PracticeLab QA staffing runs for an administrator's own synthetic Company."""
 
 import json
+import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -12,7 +14,10 @@ from redis.exceptions import LockError
 
 from open_practice import qa_teams_auth
 from open_practice.frappe_practice_onboarding import DOCTYPE, require_admin
+from open_practice.frappe_session_desk import APPOINTMENT, APPOINTMENT_REFERENCE, FACILITY
 from open_practice.frappe_session_desk import enabled as practicelab_enabled
+from open_practice.qa_staffing_bookings import procedure_demand
+from open_practice.session_desk_staffing import PROCEDURE_VISIT, SCHEDULE_ZONE, staffing_date
 
 
 PROVIDERS = ("T-26", "T-13")
@@ -20,6 +25,7 @@ ACTIVE = ("Sign in to Teams", "Queued", "Running")
 RESULT_TTL = 86400
 AUTH_TTL = 900
 JOB_TIMEOUT = 360
+BOOKING_FIELDS = ["name", "day", "slot", "location", "visit_type"]
 
 
 def settings():
@@ -94,22 +100,58 @@ def overview():
             if run["status"] in ACTIVE and _expired(run):
                 run = dict(run, status="Failed", authorization=None, detail="The QA run timed out. Start it again.")
             runs[provider] = run
-    return {"company": company, "runs": runs}
+    return {"company": company, "runs": runs, "today": datetime.now(SCHEDULE_ZONE).date().isoformat()}
+
+
+@frappe.whitelist(methods=["GET"])
+def booking_options(day):
+    _require()
+    if not _company():
+        raise frappe.PermissionError
+    try:
+        day = staffing_date(day)
+    except ValueError as error:
+        frappe.throw(str(error))
+    rows = frappe.get_all(APPOINTMENT, filters={"day": day, "visit_type": PROCEDURE_VISIT},
+                          fields=BOOKING_FIELDS, order_by="slot, location, name")
+    locations = {row.location for row in rows}
+    labels = {}
+    if locations:
+        labels = {row.name: row.label for row in frappe.get_all(
+            FACILITY, filters={"name": ["in", sorted(locations)]}, fields=["name", "label"])}
+    return [{"reference": row.name, "time": row.slot, "location": row.location,
+             "location_name": labels.get(row.location) or row.location} for row in rows]
+
+
+def _selected_bookings(booking_ids):
+    if (not isinstance(booking_ids, list) or len(booking_ids) != 2
+            or any(not isinstance(value, str) or not re.fullmatch(APPOINTMENT_REFERENCE, value)
+                   for value in booking_ids)):
+        raise ValueError("Select two different saved procedure bookings.")
+    rows = frappe.get_all(APPOINTMENT, filters={"name": ["in", booking_ids]},
+                          fields=BOOKING_FIELDS, order_by="name")
+    bookings = [dict(row, day=str(row.day)) for row in rows]
+    procedure_demand(bookings)
+    return bookings
 
 
 @frappe.whitelist(methods=["POST"])
-def start(provider):
+def start(provider, booking_ids=None):
     config = _require()
     company = _company()
     if not company:
         frappe.throw("Create and connect your own openHR Company with a name that starts with Synthetic.")
     key, _ = _keys(provider)
     try:
+        bookings = _selected_bookings(booking_ids)
+    except ValueError as error:
+        frappe.throw(str(error))
+    try:
         with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
             current = _get(key)
             if current and current["status"] in ACTIVE and not _expired(current):
                 return current
-            result = {"id": uuid4().hex, "company": company, "events": []}
+            result = {"id": uuid4().hex, "company": company, "bookings": bookings, "events": []}
             if provider == "T-26":
                 _enqueue(provider, key, result)
                 return result
@@ -162,10 +204,11 @@ def poll_teams(run_id):
         return _get(key)
 
 
-def _openhr(config, company, contracts, progress):
+def _openhr(config, company, contracts, bookings, progress):
     response = subprocess.run(
         [sys.executable, "-m", "open_practice.qa_openhr"],
-        input=json.dumps({"company": company, "contracts": contracts, "actors": config["openhr_actors"]}),
+        input=json.dumps({"company": company, "contracts": contracts, "actors": config["openhr_actors"],
+                          "bookings": bookings}),
         capture_output=True, text=True, cwd=str(Path(frappe.get_site_path()).resolve().parent),
         timeout=JOB_TIMEOUT - 30,
     )
@@ -202,9 +245,16 @@ def run_job(provider, run_id):
             company = _company()
             if not company or company != result["company"]:
                 raise RuntimeError("The synthetic Company connection changed before the run.")
+            saved = result.get("bookings") or []
+            try:
+                bookings = _selected_bookings([row["name"] for row in saved])
+            except ValueError:
+                raise RuntimeError("The saved bookings changed. Select the bookings again.") from None
+            if bookings != saved:
+                raise RuntimeError("The saved bookings changed. Select the bookings again.")
             contracts = str(Path(frappe.get_site_path("private", "staffing-qa", "contracts")).resolve())
             if provider == "T-26":
-                final = _openhr(config, company, contracts, progress)
+                final = _openhr(config, company, contracts, bookings, progress)
             else:
                 from open_practice import qa_teams
 
@@ -212,7 +262,8 @@ def run_job(provider, run_id):
                 if not tokens:
                     raise qa_teams_auth.DeviceSignInError("Microsoft sign-in expired. Start T-13 again.")
                 frappe.cache.delete_value(secret_key)
-                final = qa_teams.run(config["teams"], tokens, contracts_dir=contracts, progress=progress)
+                final = qa_teams.run(config["teams"], tokens, contracts_dir=contracts,
+                                     progress=progress, interval=procedure_demand(bookings))
             _put(key, result, "Passed", outcome=final)
     except LockError:
         _put(key, result, "Failed", detail="This live provider already has a QA run in progress. Try again shortly.")

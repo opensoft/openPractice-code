@@ -896,8 +896,10 @@ class _PatientRecordState extends State<PatientRecord> {
         _heading('Guarantor'),
         Text(_guarantorLabel(selectedGuarantor, patient)),
         if (_can('verify_guarantor_assignment') || _can('guarantor_update'))
-          SelectableText(
-            'Guarantor party reference ${selectedGuarantor['party_id']}',
+          SelectionArea(
+            child: Text(
+              'Guarantor party reference ${selectedGuarantor['party_id']}',
+            ),
           ),
         if (_can('verify_guarantor_assignment') && editable)
           TextButton(
@@ -906,7 +908,7 @@ class _PatientRecordState extends State<PatientRecord> {
           ),
         if (guarantorEvidence != null) ...[
           const Text('Guarantor verification reference'),
-          SelectableText(guarantorEvidence!),
+          SelectionArea(child: Text(guarantorEvidence!)),
         ],
         if (_can('guarantor_update') && editable)
           TextButton(
@@ -920,7 +922,9 @@ class _PatientRecordState extends State<PatientRecord> {
           for (final row in _rows(patient, 'guarantor_history')) ...[
             Text(_guarantorLabel(row, patient)),
             if (_can('verify_guarantor_assignment') || _can('guarantor_update'))
-              SelectableText('Guarantor party reference ${row['party_id']}'),
+              SelectionArea(
+                child: Text('Guarantor party reference ${row['party_id']}'),
+              ),
             Text(
               row['effective_through'] == null
                   ? 'From ${row['effective_on']}'

@@ -22,7 +22,7 @@ class OwnReviewRoute:
     roster_evidence: list[dict[str, object]]
 
 
-def route_own_review(proposer, roster):
+def route_own_review(proposer, roster, *, excluded_parties=()):
     """Apply the grant-based one-person rule to a same-party protected act."""
     others = sorted((member for member in roster if member.roster_id != proposer.roster_id),
                     key=lambda member: member.roster_id)
@@ -30,6 +30,7 @@ def route_own_review(proposer, roster):
     independent = [
         member for member in others
         if member.kind == "human" and member.party_id and member.party_id != proposer.party_id
+        and member.party_id not in excluded_parties
     ]
     reviewer = next((member for member in independent if member.act_role), None)
     if reviewer:

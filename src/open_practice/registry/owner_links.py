@@ -24,15 +24,17 @@ def parse_record(payload):
     return opaque_id(payload["owner_party_id"]), parse_read_date({"as_of": payload["effective_on"]}), opaque_id(payload["source_ref"])
 
 
-def parse_end(payload):
-    closed_fields(payload, {"practice_id", "action", "owner_link_id", "expected_revision", "effective_on",
-                            "reason_code", "source_ref"})
+def parse_end(payload, *, reviewed=False):
+    fields = {"practice_id", "action", "owner_link_id", "expected_revision", "effective_on", "reason_code", "source_ref"}
+    if reviewed and payload.get("reason_code") == "recorded_in_error":
+        fields.add("mistake_description")
+    closed_fields(payload, fields)
     if payload["action"] != "end":
         raise ApiFault(400, "invalid_request")
     reason = payload["reason_code"]
-    if reason == "recorded_in_error":
+    if reason == "recorded_in_error" and not reviewed:
         raise ApiFault(409, "action_held")
-    if reason not in ("ownership_ended", "deceased"):
+    if reason not in ("ownership_ended", "deceased", "recorded_in_error"):
         raise ApiFault(400, "invalid_request")
     return (
         opaque_id(payload["owner_link_id"]), opaque_id(payload["expected_revision"]),
@@ -178,18 +180,14 @@ def record(actor, payload, *, key, tokens, request_id):
 
 
 def end(actor, payload, *, key, tokens, request_id):
-    """Append an ordinary third-party ending. Review-gated endings use their own path."""
+    """Append an ordinary third-party ending."""
     import frappe
-    from . import audit
 
     link_id, expected, day, reason, source_ref = parse_end(payload)
     practice = actor.practice_id
     name = tokens.fingerprint("owner-ending-key", [practice, actor.roster_id, opaque_id(key)])
     digest = tokens.fingerprint("owner-ending-payload", payload)
-    owner = frappe.db.get_value(OWNER_LINK, {"name": link_id, "practice": practice},
-                                "*", as_dict=True, for_update=True)
-    if not owner:
-        raise ApiFault(404, "not_found")
+    owner = load_link(practice, link_id)
     if owner.owner_party == actor.party_id:
         raise ApiFault(409, "action_held")
     duplicate = frappe.db.get_value(ENDING, {"name": name, "practice": practice}, "*", as_dict=True, for_update=True)
@@ -197,23 +195,49 @@ def end(actor, payload, *, key, tokens, request_id):
         if not hmac.compare_digest(duplicate.intent_digest, digest):
             raise ApiFault(409, "idempotency_conflict")
         return _project(owner, duplicate)
-    if expected != owner.name or _ending(practice, link_id):
+    check_revision(owner, expected, day)
+    return append_ending(actor, owner, name, day, reason, source_ref, digest, tokens=tokens, request_id=request_id)
+
+
+def load_link(practice, link_id):
+    import frappe
+
+    owner = frappe.db.get_value(
+        OWNER_LINK, {"name": link_id, "practice": practice}, "*", as_dict=True, for_update=True,
+    )
+    if not owner:
+        raise ApiFault(404, "not_found")
+    return owner
+
+
+def check_revision(owner, expected, day):
+    if expected != owner.name or _ending(owner.practice, owner.name):
         raise ApiFault(409, "stale_revision")
     if day <= str(owner.effective_on):
         raise ApiFault(400, "invalid_request")
 
+
+def append_ending(actor, owner, name, day, reason, source_ref, digest, *, tokens, request_id, review=None):
+    import frappe
+    from . import audit
+
+    practice, link_id = owner.practice, owner.name
     recipients = _recipients(practice, for_update=True)
+    after = {"first_inactive_on": day, "source_ref": source_ref, "notice_recipients": list(recipients)}
+    subjects = [link_id, name, owner.organization_party, owner.owner_party]
+    if review:
+        subjects.append(review)
+        after["review_id"] = review
     audit_id = audit.record_event(
         actor, action="end_owner_link", request_id=request_id,
-        subjects=[owner.name, name, owner.organization_party, owner.owner_party], reason_code=reason,
-        before={"effective_on": str(owner.effective_on), "effective_through": None},
-        after={"first_inactive_on": day, "source_ref": source_ref, "notice_recipients": list(recipients)},
+        subjects=subjects, reason_code=reason,
+        before={"effective_on": str(owner.effective_on), "effective_through": None}, after=after,
     )
     version = frappe.get_doc({
         "doctype": ENDING, "practice": practice, "owner_link": link_id,
         "first_inactive_on": day, "reason_code": reason, "source_ref": source_ref,
         "recorded_actor": actor.roster_id, "recorded_role": actor.role,
-        "intent_digest": digest, "audit_event": audit_id,
+        "intent_digest": digest, "audit_event": audit_id, "review": review,
     }).insert(ignore_permissions=True, set_name=name)
     _notify(practice, link_id, "owner_link_ended", day, recipients, tokens=tokens)
     return _project(owner, version)

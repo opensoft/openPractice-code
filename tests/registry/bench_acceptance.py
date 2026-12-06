@@ -771,6 +771,18 @@ if __name__ == PROBE_MODULE:
                 for indexes in (range(25), [25])
             ]
             audit.verify_practice(PRACTICE_A)
+        elif action == "inspect-reviewed-owner-endings":
+            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["fresh_practice_id"]
+            confirmations = frappe.get_all("Registry Owner Link Ending", filters={
+                "practice": practice, "review": ["is", "set"],
+            }, fields=["review", "recorded_actor", "recorded_role", "audit_event"], order_by="first_inactive_on asc")
+            assert [row.recorded_actor for row in confirmations] == [OWNER_OTHER_ROSTER, OWNER_SOLE_ROSTER]
+            assert all(row.recorded_role == "practice_manager" for row in confirmations)
+            for row in confirmations:
+                review = frappe.get_doc("Registry Owner Link Review", row.review)
+                assert review.proposer_roster == OWNER_SOLE_ROSTER and review.decider_roster == row.recorded_actor
+                assert review.state == "approved"
+            audit.verify_practice(practice)
         elif action in {"enable-other-owner-manager", "disable-other-owner-manager"}:
             frappe.db.set_value("Registry Staff Grant", OWNER_OTHER_GRANT, "active",
                                 int(action == "enable-other-owner-manager"))
@@ -1316,12 +1328,12 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     accepted = api_ok(manager, "decide_owner_link_review", command)
     assert accepted["route"] == "one_person" and accepted["status"] == "approved"
     assert read_ending(fresh, second)["effective_through"] == "2025-06-30"
-    notice, = api_ok(accountant, "list_own_record_notices", fresh)["items"]
+    notice, = api_ok(accountant, "list_review_notices", fresh)["items"]
     assert notice["status"] == "open" and OWNER_OTHER_ROSTER in {row["roster_id"] for row in notice["roster"]}
-    assert api_ok(accountant, "acknowledge_own_record_notice", {
+    assert api_ok(accountant, "acknowledge_review_notice", {
         **fresh, "notice_id": notice["notice_id"],
     })["status"] == "acknowledged"
-    assert api_ok(accountant, "list_own_record_notices", fresh)["items"] == []
+    assert api_ok(accountant, "list_review_notices", fresh)["items"] == []
 
     scope = {"practice_id": scopes["practice_id"]}
     coowner = next(row for row in api_ok(manager, "list_owner_links", scope)["items"]
@@ -1337,6 +1349,7 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     rejected = api_ok(reviewer, "decide_owner_link_review", decision(scope, pending, "reject"))
     assert rejected["status"] == "rejected"
     assert read_ending(scope, coowner)["effective_through"] is None
+    run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
     print("PASS: Named owner-ending review, no-accountant hold, accountant acknowledgement, and error rejection")
 
 

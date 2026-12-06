@@ -14,7 +14,8 @@
     "recorded_actor",
     "recorded_role",
     "intent_digest",
-    "audit_event"
+    "audit_event",
+    "review"
   ],
   "fields": [
     {
@@ -78,6 +79,12 @@
       "label": "Ending Audit Event",
       "options": "Registry Audit Event",
       "reqd": 1
+    },
+    {
+      "fieldname": "review",
+      "fieldtype": "Link",
+      "label": "Approved Review",
+      "options": "Registry Owner Link Review"
     }
   ],
   "permissions": [],

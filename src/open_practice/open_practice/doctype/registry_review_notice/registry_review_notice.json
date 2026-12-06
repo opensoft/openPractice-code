@@ -8,6 +8,7 @@
     "practice",
     "office",
     "review",
+    "owner_review",
     "owner_roster",
     "state",
     "due_at",
@@ -27,15 +28,19 @@
       "fieldname": "office",
       "fieldtype": "Link",
       "label": "Office",
-      "options": "Registry Office",
-      "reqd": 1
+      "options": "Registry Office"
     },
     {
       "fieldname": "review",
       "fieldtype": "Link",
       "label": "Originating Review",
-      "options": "Registry Own Record Review",
-      "reqd": 1
+      "options": "Registry Own Record Review"
+    },
+    {
+      "fieldname": "owner_review",
+      "fieldtype": "Link",
+      "label": "Owner Link Review",
+      "options": "Registry Owner Link Review"
     },
     {
       "fieldname": "owner_roster",

@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, patients,
-    owner_links, privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
+    owner_links, owner_reviews, privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -610,20 +610,20 @@ def _list_coverage_reviews(payload, practice, request_id):
 
 
 def _list_own_record_notices(payload, practice, request_id):
-    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    closed_fields(payload, {"practice_id"}, {"after", "office_id"})
     actor = authorize_request(
-        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY, office_id=opaque_id(payload["office_id"]),
-        for_update=True,
+        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY,
+        office_id=opaque_id(payload["office_id"]) if "office_id" in payload else None, for_update=True,
     )
     after = opaque_id(payload["after"]) if "after" in payload else None
     return reviews.list_notices(actor, after=after, request_id=request_id)
 
 
 def _acknowledge_own_record_notice(payload, practice, request_id):
-    closed_fields(payload, {"practice_id", "office_id", "notice_id"})
+    closed_fields(payload, {"practice_id", "notice_id"}, {"office_id"})
     actor = authorize_request(
-        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY, office_id=opaque_id(payload["office_id"]),
-        for_update=True,
+        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY,
+        office_id=opaque_id(payload["office_id"]) if "office_id" in payload else None, for_update=True,
     )
     return reviews.acknowledge(actor, payload["notice_id"], request_id=request_id)
 
@@ -689,6 +689,29 @@ def _change_owner_link(payload, practice, request_id):
     apply = owner_links.end if action == "end" else owner_links.record
     return apply(
         actor, payload, key=frappe.request.headers.get("Idempotency-Key"),
+        tokens=_handle_key(), request_id=request_id,
+    )
+
+
+def _open_owner_link_review(payload, practice, request_id):
+    actor = owner_links.manager(practice, for_update=True)
+    return owner_reviews.open_review(
+        actor, payload, key=frappe.request.headers.get("Idempotency-Key"),
+        tokens=_handle_key(), request_id=request_id,
+    )
+
+
+def _read_owner_link_review(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "review_id"})
+    actor = owner_reviews.reviewer(practice, for_update=True)
+    return owner_reviews.read_review(actor, payload["review_id"], tokens=_handle_key(), request_id=request_id)
+
+
+def _decide_owner_link_review(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
+    actor = owner_reviews.reviewer(practice, for_update=True)
+    return owner_reviews.decide_review(
+        actor, payload["review_id"], revision=payload["review_revision"], decision=payload["decision"],
         tokens=_handle_key(), request_id=request_id,
     )
 
@@ -826,6 +849,21 @@ def list_owner_link_notices(request=None):
 
 
 @frappe.whitelist(methods=["POST"])
+def open_owner_link_review(request=None):
+    return _response(_open_owner_link_review, None, preflight=owner_links.manager)
+
+
+@frappe.whitelist(methods=["POST"])
+def read_owner_link_review(request=None):
+    return _response(_read_owner_link_review, None, preflight=owner_reviews.reviewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def decide_owner_link_review(request=None):
+    return _response(_decide_owner_link_review, None, preflight=owner_reviews.reviewer)
+
+
+@frappe.whitelist(methods=["POST"])
 def open_review(request=None):
     return _response(_open_own_record_review, reviews.CAPABILITY)
 
@@ -847,12 +885,12 @@ def list_coverage_reviews(request=None):
 
 @frappe.whitelist(methods=["POST"])
 def list_review_notices(request=None):
-    return _response(_list_own_record_notices, reviews.ACCOUNTANT_CAPABILITY, office_required=True)
+    return _response(_list_own_record_notices, reviews.ACCOUNTANT_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])
 def acknowledge_review_notice(request=None):
-    return _response(_acknowledge_own_record_notice, reviews.ACCOUNTANT_CAPABILITY, office_required=True)
+    return _response(_acknowledge_own_record_notice, reviews.ACCOUNTANT_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

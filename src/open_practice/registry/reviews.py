@@ -25,7 +25,7 @@ def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def _due():
+def review_due():
     # Until a practice work-inbox policy is configured, use a one-day review target.
     return _now() + timedelta(days=1)
 
@@ -34,7 +34,8 @@ def _instant(value):
     return value.isoformat(timespec="seconds") + "Z"
 
 
-def _roster(practice, office):
+def authority_roster(practice, office, *, may_act=None):
+    may_act = may_act or (lambda grant: grant.capability == CAPABILITY)
     bindings = frappe.db.get_values(
         "Registry Roster Binding", {"practice": practice, "active": 1},
         ["name", "user", "party_id", "actor_kind", "sponsor_roster"],
@@ -60,7 +61,7 @@ def _roster(practice, office):
         allowed = [grant for grant in recipes if not grant.office or grant.office == office]
         # Human authorization also requires a unique active binding and account.
         can_act = row.actor_kind == "agent" or (row.user in enabled and occurrences[row.user] == 1)
-        role = next((grant.role for grant in allowed if grant.capability == CAPABILITY), None) if can_act else None
+        role = next((grant.role for grant in allowed if may_act(grant)), None) if can_act else None
         roles = tuple(sorted({grant.role for grant in recipes}))
         accountant = (
             row.actor_kind == "human" and can_act and row.party_id and parties[row.party_id] == 1
@@ -74,7 +75,7 @@ def _roster(practice, office):
 
 
 def _route(practice, office, proposer_id, subject_party):
-    roster = _roster(practice, office)
+    roster = authority_roster(practice, office)
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)
     if not proposer or proposer.kind != "human" or proposer.party_id != subject_party or not proposer.act_role:
         raise ApiFault(409, "action_held")
@@ -97,7 +98,7 @@ def _subject(review):
     return patient
 
 
-def _summary(review, route=None):
+def review_summary(review, route=None):
     return {
         "review_id": review.name, "review_revision": review.revision, "status": review.state,
         "route": route.mode if route else review.route,
@@ -130,7 +131,7 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id):
     if prior:
         if not hmac.compare_digest(prior.intent_digest, intent):
             raise ApiFault(409, "idempotency_conflict")
-        return _summary(prior)
+        return review_summary(prior)
     if opaque_id(proposed["expected_revision"]) != patient["revision"]:
         raise ApiFault(409, "stale_revision")
     coverage.validate_own_review(patient, command, actor, tokens)
@@ -143,10 +144,10 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id):
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "patient": patient_id, "office": office,
         "subject_party": patient["party_id"], "proposer_roster": actor.roster_id, "proposer_role": actor.role,
-        "owner_roster": route.owner, "route": route.mode, "state": "pending", "due_at": _due(),
+        "owner_roster": route.owner, "route": route.mode, "state": "pending", "due_at": review_due(),
         "proposal_event": event_id, "intent_digest": intent, "revision": uuid4().hex,
     }).insert(ignore_permissions=True, set_name=name)
-    return _summary(item)
+    return review_summary(item)
 
 
 def review_actor(practice, review_id, *, authorize):
@@ -171,7 +172,7 @@ def _can_decide(route, actor):
 
 def list_coverage_reviews(actor, *, after, request_id):
     """Find pending work for this proposer or the current eligible owner."""
-    roster = _roster(actor.practice_id, actor.office_id)
+    roster = authority_roster(actor.practice_id, actor.office_id)
     routes = {member.roster_id: route_own_review(member, roster)
               for member in roster if member.kind == "human" and member.act_role and member.party_id}
     visible_proposers = {actor.roster_id, *(key for key, route in routes.items() if route.owner == actor.roster_id)}
@@ -226,22 +227,25 @@ def read_review(review, actor, *, tokens, request_id):
     )
     stale = proposed["expected_revision"] != patient["revision"] or not patient["active"]
     return {
-        **_summary(review, route), "can_decide": _can_decide(route, actor) and not stale,
+        **review_summary(review, route), "can_decide": _can_decide(route, actor) and not stale,
         "stale_proposal": review.state == "pending" and stale,
         "patient_legal_name": patient["legal_name"], "proposed_action": _masked_proposal(review.practice, proposed),
     }
 
 
-def _create_notice(review, actor, route, request_id):
+def create_accountant_notice(review, actor, route, request_id, *, subject_role="patient"):
+    owner_ending = subject_role == "owner"
     notice = frappe.get_doc({
-        "doctype": NOTICE, "practice": review.practice, "office": review.office, "review": review.name,
-        "owner_roster": route.accountant, "state": "open", "due_at": _due(),
+        "doctype": NOTICE, "practice": review.practice,
+        "owner_review" if owner_ending else "review": review.name,
+        "office": None if owner_ending else review.office,
+        "owner_roster": route.accountant, "state": "open", "due_at": review_due(),
         "roster_json": json.dumps(route.roster_evidence, separators=(",", ":")),
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
     audit.record_event(
         actor, action="open_review_notice", request_id=request_id, subjects=[notice.name, route.accountant],
         reason_code="one_person_alternative",
-        after={"roster": route.roster_evidence, "staff_role": actor.role, "subject_role": "patient"},
+        after={"roster": route.roster_evidence, "staff_role": actor.role, "subject_role": subject_role},
     )
 
 
@@ -255,7 +259,7 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
         if actor.roster_id not in {review.proposer_roster, review.decider_roster}:
             raise ApiFault(404, "not_found")
         if review.decider_roster == actor.roster_id and review.decision_revision == revision and review.state == state:
-            return _summary(review)
+            return review_summary(review)
         raise ApiFault(409, "stale_revision")
     if review.revision != revision:
         raise ApiFault(409, "stale_revision")
@@ -274,7 +278,7 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
         })
         apply_coverage(patient, actor, command, review_id=review.name)
         if route.mode == "one_person":
-            _create_notice(review, actor, route, request_id)
+            create_accountant_notice(review, actor, route, request_id)
     changes = {
         "state": state, "route": route.mode, "owner_roster": route.owner, "decider_roster": actor.roster_id,
         "decision_revision": revision, "revision": uuid4().hex,
@@ -287,21 +291,25 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
         after={"decision": decision, "route": route.mode, "subject_role": "patient",
                "proposer_role": review.proposer_role, "roster": route.roster_evidence},
     )
-    return _summary(review)
+    return review_summary(review)
 
 
 def _require_accountant(actor):
     if actor.role != ACCOUNTANT_ROLE or not any(
         member.roster_id == actor.roster_id and member.accountant
-        for member in _roster(actor.practice_id, actor.office_id)
+        for member in authority_roster(actor.practice_id, actor.office_id)
     ):
         raise ApiFault(403, "permission_denied")
+
+
+def _notice_office(actor):
+    return actor.office_id if actor.office_id else ["is", "not set"]
 
 
 def list_notices(actor, *, after, request_id):
     _require_accountant(actor)
     filters = {
-        "practice": actor.practice_id, "office": actor.office_id, "owner_roster": actor.roster_id, "state": "open",
+        "practice": actor.practice_id, "office": _notice_office(actor), "owner_roster": actor.roster_id, "state": "open",
     }
     if after is not None:
         filters["name"] = [">", opaque_id(after)]
@@ -320,7 +328,7 @@ def list_notices(actor, *, after, request_id):
 def acknowledge(actor, notice_id, *, request_id):
     _require_accountant(actor)
     notice = frappe.db.get_value(
-        NOTICE, {"practice": actor.practice_id, "office": actor.office_id, "name": opaque_id(notice_id),
+        NOTICE, {"practice": actor.practice_id, "office": _notice_office(actor), "name": opaque_id(notice_id),
                  "owner_roster": actor.roster_id},
         ["name", "state"], as_dict=True, for_update=True,
     )

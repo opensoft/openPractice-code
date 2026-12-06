@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, patients, receipts, sessions
+from .. import audit, contacts, coverage, patients, receipts, sessions, staff_workspace
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -366,8 +366,31 @@ def advance_session(request=None):
     return _response(sessions.advance_session, sessions.CAPABILITY, office_required=True)
 
 
+@frappe.whitelist(methods=["POST"])
+def staff_contexts(request=None):
+    request_id = uuid4().hex
+    frappe.flags.disable_traceback = True
+    try:
+        user = require_staff_session()
+        http = frappe.request
+        if http.args:
+            raise ApiFault(400, "invalid_request")
+        payload = request_payload(http.get_json(silent=True), http.mimetype)
+        closed_fields(payload, set())
+        return {"status": "ok", "request_id": request_id, "result": {
+            "contexts": staff_workspace.list_contexts(user),
+        }}
+    except ApiFault as fault:
+        frappe.local.response["http_status_code"] = fault.status
+        return {"status": "error", "request_id": request_id, "code": fault.code}
+    except frappe.PermissionError:
+        frappe.local.response["http_status_code"] = 403
+        return {"status": "error", "request_id": request_id, "code": "permission_denied"}
+
+
 def prevent_cache(request, response):
-    if response is not None and request.path.rsplit("/", 1)[-1].startswith(
-        "open_practice.registry.api.v1."
+    if response is not None and (
+        request.path.rstrip("/") == "/registry-staff"
+        or request.path.rsplit("/", 1)[-1].startswith("open_practice.registry.api.v1.")
     ):
         response.headers["Cache-Control"] = "no-store"

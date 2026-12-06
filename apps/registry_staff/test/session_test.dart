@@ -1,0 +1,93 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:registry_staff/registry_api.dart';
+
+void main() {
+  test(
+    'uses a same-origin POST body with CSRF and keeps identifiers out of URLs',
+    () async {
+      final api = RegistryApi(
+        MockClient((request) async {
+          expect(request.method, 'POST');
+          expect(
+            request.url.toString(),
+            '/api/method/open_practice.registry.api.v1.search_candidates',
+          );
+          expect(request.url.hasQuery, isFalse);
+          expect(request.headers['x-frappe-csrf-token'], 'synthetic-csrf');
+          expect(request.headers['cache-control'], 'no-store');
+          expect(
+            request.body,
+            '{"request":{"practice_id":"synthetic-practice"}}',
+          );
+          return http.Response(
+            '{"message":{"status":"ok","result":{"items":[]}}}',
+            200,
+          );
+        }),
+        'synthetic-csrf',
+      );
+      expect(
+        await api.call('search_candidates', {
+          'practice_id': 'synthetic-practice',
+        }),
+        {'items': []},
+      );
+    },
+  );
+
+  test(
+    'reports denied or expired sessions without showing response data',
+    () async {
+      for (final status in [401, 403]) {
+        final api = RegistryApi(
+          MockClient(
+            (_) async => http.Response('private server error', status),
+          ),
+          'csrf',
+        );
+        await expectLater(
+          api.call('staff_contexts', {}),
+          throwsA(
+            isA<RegistryFailure>()
+                .having((failure) => failure.accessLost, 'access lost', isTrue)
+                .having(
+                  (failure) => failure.message,
+                  'safe message',
+                  isNot(contains('private')),
+                ),
+          ),
+        );
+      }
+    },
+  );
+
+  test('rejects an absolute or unexpected API operation', () async {
+    final api = RegistryApi(
+      MockClient((_) async => throw StateError('unexpected request')),
+      'csrf',
+    );
+    await expectLater(
+      api.call('https://example.com/collect', {}),
+      throwsArgumentError,
+    );
+  });
+
+  test('handles a transport timeout without leaking an exception', () async {
+    final api = RegistryApi(
+      MockClient(
+        (_) => Future.delayed(
+          const Duration(seconds: 1),
+          () => http.Response('', 500),
+        ),
+      ),
+      'csrf',
+      timeout: const Duration(milliseconds: 1),
+    );
+    await expectLater(
+      api.call('staff_contexts', {}),
+      throwsA(isA<RegistryFailure>()),
+    );
+  });
+}

@@ -1,0 +1,53 @@
+"""Select staff registry scopes from active roster bindings and grants."""
+
+import frappe
+
+from .frappe_context import authorize_request
+from .practice_binding import CONNECTED, SETUP
+
+
+def _allows(practice, capability, office=None):
+    try:
+        authorize_request(practice_id=practice, capability=capability, office_id=office)
+    except frappe.PermissionError:
+        return False
+    return True
+
+
+def list_contexts(user):
+    """Return workspace labels and capabilities only within the caller's active scopes."""
+    practices = frappe.get_all(
+        "Registry Roster Binding", filters={"user": user, "actor_kind": "human", "active": 1},
+        pluck="practice", order_by="practice asc",
+    )
+    contexts = []
+    for practice in dict.fromkeys(practices):
+        bound = frappe.db.get_value(
+            "Registry Practice", {"name": practice, "active": 1},
+            ("setup_source", "primary_office"), as_dict=True,
+        )
+        if not bound or not bound.setup_source:
+            continue
+        offices = frappe.get_all(
+            "Registry Office", filters={"practice": practice, "active": 1},
+            pluck="name", order_by="name asc",
+        )
+        wide_search = _allows(practice, "patient.search")
+        allowed = [office for office in offices if wide_search or _allows(practice, "patient.search", office)]
+        if not allowed:
+            continue
+        setup = frappe.db.get_value(
+            SETUP, {"name": bound.setup_source, "connection_status": CONNECTED},
+            ("legal_entity_name", "office_name"), as_dict=True,
+        )
+        if not setup:
+            continue
+        for office in allowed:
+            contexts.append({
+                "practice_id": practice, "office_id": office,
+                "practice_label": setup.legal_entity_name,
+                "office_label": setup.office_name if office == bound.primary_office else office,
+                "can_register": wide_search and _allows(practice, "patient.register", office),
+                "can_schedule": _allows(practice, "session.schedule", office),
+            })
+    return contexts

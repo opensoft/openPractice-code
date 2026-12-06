@@ -1,0 +1,98 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+class RegistryFailure implements Exception {
+  final String message;
+  final bool accessLost;
+
+  const RegistryFailure(this.message, {this.accessLost = false});
+}
+
+/// Same-origin registry access. Session credentials and results are held in memory.
+class RegistryApi {
+  final http.Client _client;
+  final String _csrf;
+  final Duration timeout;
+
+  RegistryApi(
+    this._client,
+    this._csrf, {
+    this.timeout = const Duration(seconds: 20),
+  });
+
+  Future<Map<String, dynamic>> call(
+    String operation,
+    Map<String, dynamic> request, {
+    String? idempotencyKey,
+  }) async {
+    if (!RegExp(r'^[a-z_]+$').hasMatch(operation)) {
+      throw ArgumentError('Invalid registry operation.');
+    }
+    if (_csrf.isEmpty) {
+      throw const RegistryFailure(
+        'Sign in to open the Patient Registry.',
+        accessLost: true,
+      );
+    }
+    final http.Response response;
+    try {
+      response = await _client
+          .post(
+            Uri(path: '/api/method/open_practice.registry.api.v1.$operation'),
+            headers: {
+              'content-type': 'application/json',
+              'x-frappe-csrf-token': _csrf,
+              'cache-control': 'no-store',
+              if (idempotencyKey != null) 'idempotency-key': idempotencyKey,
+            },
+            body: jsonEncode({'request': request}),
+          )
+          .timeout(timeout);
+    } on TimeoutException {
+      throw const RegistryFailure(
+        'The request timed out. Check the saved result before retrying.',
+      );
+    } on http.ClientException {
+      throw const RegistryFailure(
+        'The registry is unavailable. Check the saved result before retrying.',
+      );
+    }
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw const RegistryFailure(
+        'Your session or registry access ended.',
+        accessLost: true,
+      );
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      throw const RegistryFailure('The registry is unavailable. Try again.');
+    }
+    final message = decoded is Map ? decoded['message'] : null;
+    final result = message is Map ? message['result'] : null;
+    if (response.statusCode == 200 &&
+        message is Map &&
+        message['status'] == 'ok' &&
+        result is Map<String, dynamic>) {
+      return result;
+    }
+    final code = message is Map ? message['code'] : null;
+    throw RegistryFailure(switch (code) {
+      'invalid_request' => 'Check the required fields and try again.',
+      'refresh_search' =>
+        'Patient matches changed. Search again before registering.',
+      'not_found' => 'The selected record is unavailable in this office.',
+      'session_conflict' =>
+        'This session has moved on. Load sessions to see its current status.',
+      'chart_confirmation_required' =>
+        'Confirm chart completion before wrapping up.',
+      'action_held' => 'The registry held this action for review.',
+      'outcome_indeterminate' =>
+        'The result is pending verification. Check the saved result before retrying.',
+      _ => 'The registry could not complete this request. Try again.',
+    });
+  }
+}

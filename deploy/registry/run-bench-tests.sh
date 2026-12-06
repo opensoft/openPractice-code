@@ -91,13 +91,20 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   printf '::add-mask::%s\n' "$REGISTRY_DB_ROOT_PASSWORD" "$REGISTRY_TEST_PASSWORD"
 fi
 
-docker network create --internal "$network" >/dev/null
+browser_port=()
+network_options=(--internal)
+if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+  test -f "$work/src/open_practice/public/registry_staff/flutter_bootstrap.js"
+  browser_port=(-p 127.0.0.1::8000)
+  network_options=()
+fi
+docker network create "${network_options[@]}" "$network" >/dev/null
 docker run -d --platform "$platform" --name "$db" --network "$network" --network-alias db \
   -e MARIADB_ROOT_PASSWORD="$REGISTRY_DB_ROOT_PASSWORD" "$mariadb_image" \
   --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
 docker run -d --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
-docker run -d --platform "$platform" --name "$bench" --network "$network" \
+docker run -d --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
   -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD "$test_image" sleep infinity >/dev/null
 
 printf '%s\n' 'Wait for database and cache readiness.'
@@ -171,12 +178,24 @@ docker exec "$bench" bench --site "$site" migrate --skip-search-index
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py setup-binding \
   --site "$site" --sites-path "$bench_path/sites"
 
-docker exec -d "$bench" bash -c '
-  exec env/bin/gunicorn --chdir sites --bind 127.0.0.1:8000 --workers 1 frappe.app:application \
-    >/tmp/registry-http.log 2>&1
-'
+if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+  docker exec "$bench" ln -sfn "$bench_path/apps/open_practice/src/open_practice/public" sites/assets/open_practice
+  docker exec -d "$bench" bash -c '
+    exec bench --site "$1" serve --port 8000 --noreload >/tmp/registry-http.log 2>&1
+  ' _ "$site"
+else
+  docker exec -d "$bench" bash -c '
+    exec env/bin/gunicorn --chdir sites --bind 127.0.0.1:8000 --workers 1 frappe.app:application \
+      >/tmp/registry-http.log 2>&1
+  '
+fi
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   -H "X-Frappe-Site-Name: $site" http://127.0.0.1:8000/api/method/ping >/dev/null
 docker exec "$bench" env/bin/python /tmp/registry_bench_acceptance.py http \
   --base-url http://127.0.0.1:8000 --site "$site"
 printf '%s\n' 'Fresh install, migration, scoped database and HTTP acceptance passed.'
+
+if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+  REGISTRY_BROWSER_ORIGIN="http://$(docker port "$bench" 8000/tcp)" \
+    REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_acceptance.py
+fi

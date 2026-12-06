@@ -13,6 +13,10 @@ py -3.12 -B -m unittest discover -s tests/registry -v
 
 The test-first increment covers Frappe package metadata and the internal named staff grant policy. An authenticated identity and current role grant must match the requested practice, office and capability. Unverified states and reserved or ungranted identities are denied. The caller resolves the session, grant, required capability and scope from server state. The unit tests run without network services and do not require patient data.
 
-## Planned bench verification
+## Pinned bench and staff browser
 
-Use the pinned Linux target in [runtime-lock.yml](runtime-lock.yml) when wiring the disposable bench and CI. The base packages ERPNext, while the standalone site installs Frappe and openPractice only. Check the running Frappe commit, Python, database and Redis images and the app list before counting integration evidence. The first hosted signup-to-registry smoke uses the qualified alpha.1 setup with a separately granted synthetic registrar. Bench install, HTTP session and storage verification are still pending.
+The disposable Linux bench uses [runtime-lock.yml](runtime-lock.yml) and installs Frappe and openPractice. Run `bash deploy/registry/run-bench-tests.sh` for the standalone install, migration and API checks.
+
+To include the staff workspace, check out the Flutter version and commit from the lock, then run `bash deploy/registry/build-staff-web.sh /path/to/flutter`. This builds the application into the app's public assets. Follow the registry CI workflow to install the pinned Playwright dependencies and set `REGISTRY_BROWSER_PYTHON` before running the bench. The browser enters through PracticeLab Home and uses the existing named Frappe session and CSRF token. Registry requests use same-origin POST bodies and `Cache-Control: no-store`. The workspace holds patient data in memory and starts without a selected patient after reload.
+
+Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setup and a separately granted synthetic registrar.

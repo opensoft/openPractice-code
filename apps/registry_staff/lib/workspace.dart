@@ -1,0 +1,580 @@
+import 'dart:math';
+
+import 'package:material_ui/material_ui.dart';
+
+import 'registry_api.dart';
+
+typedef Record = Map<String, dynamic>;
+
+List<Record> rows(Record response, String field) =>
+    (response[field] as List).cast<Record>();
+
+String patientName(Record patient) {
+  final name = patient['legal_name'] as Record;
+  return name['single'] as String? ??
+      [
+        ...(name['given'] as List),
+        name['family'],
+        if (name['suffix'] != null) name['suffix'],
+      ].join(' ');
+}
+
+const stages = <String, (String, String)>{
+  'scheduled': ('Scheduled', 'Mark available'),
+  'available': ('Available', 'Mark patient ready'),
+  'ready': ('Patient ready', 'Start session'),
+  'started': ('In session', 'End session'),
+  'ended': ('Session ended', 'Wrap up session'),
+  'wrapped': ('Ready for billing', ''),
+};
+
+class RegistryWorkspace extends StatefulWidget {
+  const RegistryWorkspace({required this.api, required this.goHome, super.key});
+
+  final RegistryApi api;
+  final VoidCallback goHome;
+
+  @override
+  State<RegistryWorkspace> createState() => _RegistryWorkspaceState();
+}
+
+class _RegistryWorkspaceState extends State<RegistryWorkspace> {
+  final given = TextEditingController();
+  final family = TextEditingController();
+  final birth = TextEditingController();
+  final day = TextEditingController(
+    text: DateTime.now().toIso8601String().split('T').first,
+  );
+  final time = TextEditingController(text: '09:00');
+  List<Record> contexts = [];
+  List<Record> matches = [];
+  List<Record> locations = [];
+  List<Record> sessions = [];
+  Record? scope;
+  Record? query;
+  Record? selected;
+  String? matchCheck;
+  String? nextCursor;
+  String? registerKey;
+  String? location;
+  String mode = 'in-person';
+  String? loadedDay;
+  bool singleName = false;
+  bool busy = true;
+  bool accessLost = false;
+  String? error;
+
+  @override
+  void initState() {
+    super.initState();
+    _startup();
+  }
+
+  Future<void> _startup() async {
+    await _operate(() async {
+      final result = await widget.api.call('staff_contexts', {});
+      if (!mounted) return;
+      setState(() {
+        contexts = rows(result, 'contexts');
+        scope = contexts.isEmpty ? null : contexts.first;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final controller in [given, family, birth, day, time]) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  void _resetPatient() {
+    matches = [];
+    query = null;
+    selected = null;
+    matchCheck = null;
+    nextCursor = null;
+    registerKey = null;
+    sessions = [];
+    locations = [];
+    location = null;
+    loadedDay = null;
+  }
+
+  void _changeScope(Record? value) {
+    setState(() {
+      scope = value;
+      _resetPatient();
+      given.clear();
+      family.clear();
+      birth.clear();
+      error = null;
+    });
+  }
+
+  Future<void> _operate(Future<void> Function() action) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await action();
+    } on RegistryFailure catch (failure) {
+      if (!mounted) return;
+      setState(() {
+        error = failure.message;
+        if (failure.accessLost) {
+          accessLost = true;
+          _resetPatient();
+          contexts = [];
+          scope = null;
+          given.clear();
+          family.clear();
+          birth.clear();
+        }
+      });
+    } on FormatException {
+      if (mounted)
+        setState(
+          () => error =
+              'The registry returned an unreadable response. Try again.',
+        );
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Record get _scopeArgs => {
+    'practice_id': scope!['practice_id'],
+    'office_id': scope!['office_id'],
+  };
+
+  void _identityChanged(String _) {
+    if (query != null || selected != null) setState(_resetPatient);
+  }
+
+  void _search() {
+    final first = given.text.trim();
+    final last = family.text.trim();
+    final dateOfBirth = birth.text.trim();
+    if (first.isEmpty || (!singleName && last.isEmpty) || !_date(dateOfBirth)) {
+      setState(
+        () =>
+            error = 'Enter the legal name and birth date in YYYY-MM-DD format.',
+      );
+      return;
+    }
+    final request = <String, dynamic>{
+      'practice_id': scope!['practice_id'],
+      'legal_name': singleName
+          ? {'single': first}
+          : {
+              'given': [first],
+              'family': last,
+            },
+      'birth_date': dateOfBirth,
+    };
+    _operate(() async {
+      setState(_resetPatient);
+      final result = await widget.api.call('search_candidates', request);
+      if (!mounted) return;
+      setState(() {
+        query = request;
+        matches = rows(result, 'items');
+        nextCursor = result['next_cursor'] as String?;
+        matchCheck = result['match_check'] as String?;
+        if (matches.isEmpty && matchCheck != null) {
+          final random = Random.secure();
+          registerKey = List.generate(
+            24,
+            (_) => random.nextInt(16).toRadixString(16),
+          ).join();
+        }
+      });
+    });
+  }
+
+  void _loadMoreMatches() {
+    _operate(() async {
+      final result = await widget.api.call('search_candidates', {
+        'practice_id': scope!['practice_id'],
+        'cursor': nextCursor,
+      });
+      if (!mounted) return;
+      setState(() {
+        matches = [...matches, ...rows(result, 'items')];
+        nextCursor = result['next_cursor'] as String?;
+      });
+    });
+  }
+
+  void _register() {
+    final request = {
+      ...query!,
+      ..._scopeArgs,
+      'match_check': matchCheck,
+      'registration_mode': 'new_party',
+      'administrative_sex': 'unknown',
+    };
+    _operate(() async {
+      final patient = await widget.api.call(
+        'register_patient',
+        request,
+        idempotencyKey: registerKey,
+      );
+      if (!mounted) return;
+      final registered = <String, dynamic>{
+        'patient_id': patient['patient_id'],
+        'legal_name': query!['legal_name'],
+        'active': true,
+      };
+      setState(() {
+        matches = [registered];
+        matchCheck = null;
+        registerKey = null;
+      });
+      await _select(registered);
+    });
+  }
+
+  Future<void> _select(Record patient) async {
+    setState(() {
+      selected = patient;
+      sessions = [];
+      loadedDay = null;
+    });
+    if (_canSchedule && patient['active'] != false) await _loadSessions();
+  }
+
+  bool get _canSchedule => scope?['can_schedule'] == true;
+
+  Future<void> _loadSessions() async {
+    final value = day.text.trim();
+    if (!_date(value)) {
+      setState(() => error = 'Enter the session date in YYYY-MM-DD format.');
+      return;
+    }
+    final result = await widget.api.call('list_sessions', {
+      ..._scopeArgs,
+      'day': value,
+    });
+    if (!mounted) return;
+    setState(() {
+      loadedDay = value;
+      locations = rows(result, 'locations');
+      sessions = rows(
+        result,
+        'sessions',
+      ).where((row) => row['patient_id'] == selected?['patient_id']).toList();
+      if (!locations.any((row) => row['location_id'] == location)) {
+        location = locations.isEmpty
+            ? null
+            : locations.first['location_id'] as String;
+      }
+    });
+  }
+
+  void _book() {
+    final value = day.text.trim();
+    final start = time.text.trim();
+    if (!_date(value) ||
+        !RegExp(r'^([01]\d|2[0-3]):[0-5]\d$').hasMatch(start)) {
+      setState(
+        () =>
+            error = 'Enter a session date and a time in 24-hour HH:MM format.',
+      );
+      return;
+    }
+    _operate(() async {
+      await widget.api.call('book_session', {
+        ..._scopeArgs,
+        'patient_id': selected!['patient_id'],
+        'location_id': location,
+        'mode': mode,
+        'day': value,
+        'time': start,
+      });
+      if (mounted) await _loadSessions();
+    });
+  }
+
+  Future<void> _advance(Record visit) async {
+    final stage = visit['stage'] as String;
+    if (stage == 'ended') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Confirm chart completion'),
+          content: const Text(
+            'Has the clinician finished their chart work for this session?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Confirm and wrap up'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    await _operate(() async {
+      await widget.api.call('advance_session', {
+        ..._scopeArgs,
+        'appointment_id': visit['appointment_id'],
+        'stage': stage,
+        if (stage == 'ended') 'chart_complete': true,
+      });
+      if (mounted) await _loadSessions();
+    });
+  }
+
+  static bool _date(String value) {
+    final parsed = DateTime.tryParse(value);
+    return parsed != null && value == parsed.toIso8601String().split('T').first;
+  }
+
+  Widget _field(
+    String label,
+    TextEditingController controller, {
+    ValueChanged<String>? changed,
+  }) => TextField(
+    controller: controller,
+    enabled: !busy,
+    onChanged: changed,
+    decoration: InputDecoration(
+      labelText: label,
+      border: const OutlineInputBorder(),
+    ),
+  );
+
+  Widget _heading(String label) => Semantics(
+    header: true,
+    child: Text(label, style: Theme.of(context).textTheme.titleLarge),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final active = selected?['active'] != false;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Patient Registry'),
+        actions: [
+          TextButton(onPressed: widget.goHome, child: const Text('Home')),
+        ],
+      ),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 920),
+          child: ListView(
+            padding: const EdgeInsets.all(24),
+            children: [
+              if (error != null)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+              if (busy)
+                const LinearProgressIndicator(semanticsLabel: 'Working'),
+              if (accessLost)
+                TextButton(
+                  onPressed: widget.goHome,
+                  child: const Text('Return home to sign in'),
+                )
+              else if (scope != null) ...[
+                DropdownButtonFormField<Record>(
+                  initialValue: scope,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Practice and office',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: contexts
+                      .map(
+                        (row) => DropdownMenuItem(
+                          value: row,
+                          child: Text(
+                            "${row['practice_label']} Â· ${row['office_label']}",
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: busy ? null : _changeScope,
+                ),
+                const SizedBox(height: 24),
+                _heading('Find a patient'),
+                CheckboxListTile(
+                  title: const Text('Patient uses one legal name'),
+                  value: singleName,
+                  contentPadding: EdgeInsets.zero,
+                  onChanged: busy
+                      ? null
+                      : (value) => setState(() {
+                          singleName = value == true;
+                          _resetPatient();
+                        }),
+                  controlAffinity: ListTileControlAffinity.leading,
+                ),
+                _field(
+                  singleName ? 'Legal name' : 'Legal first name',
+                  given,
+                  changed: _identityChanged,
+                ),
+                if (!singleName) ...[
+                  const SizedBox(height: 12),
+                  _field('Legal last name', family, changed: _identityChanged),
+                ],
+                const SizedBox(height: 12),
+                _field(
+                  'Birth date (YYYY-MM-DD)',
+                  birth,
+                  changed: _identityChanged,
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton(
+                    onPressed: busy ? null : _search,
+                    child: const Text('Search patients'),
+                  ),
+                ),
+                if (query != null && matches.isEmpty) ...[
+                  const Text('No exact match.'),
+                  if (registerKey != null && scope!['can_register'] == true)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton(
+                        onPressed: busy ? null : _register,
+                        child: const Text('Register patient'),
+                      ),
+                    ),
+                ],
+                ...matches.map(
+                  (patient) => ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(patientName(patient)),
+                    subtitle: Text(
+                      patient['active'] == false
+                          ? 'Inactive'
+                          : 'Select patient',
+                    ),
+                    onTap: busy ? null : () => _operate(() => _select(patient)),
+                  ),
+                ),
+                if (nextCursor != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(
+                      onPressed: busy ? null : _loadMoreMatches,
+                      child: const Text('Load more matches'),
+                    ),
+                  ),
+                if (selected != null) ...[
+                  const Divider(height: 38),
+                  _heading('Selected patient'),
+                  Text(patientName(selected!)),
+                  if (_canSchedule && active) ..._scheduleFields(),
+                ],
+              ] else if (!busy && error == null)
+                const Text(
+                  'No patient registry access is assigned to this account.',
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _scheduleFields() => [
+    const SizedBox(height: 18),
+    _heading('Sessions'),
+    _field(
+      'Session date (YYYY-MM-DD)',
+      day,
+      changed: (_) => setState(() {
+        loadedDay = null;
+        sessions = [];
+      }),
+    ),
+    Align(
+      alignment: Alignment.centerLeft,
+      child: TextButton(
+        onPressed: busy ? null : () => _operate(_loadSessions),
+        child: const Text('Load sessions'),
+      ),
+    ),
+    if (locations.isNotEmpty) ...[
+      DropdownButtonFormField<String>(
+        key: ValueKey(location),
+        initialValue: location,
+        decoration: const InputDecoration(
+          labelText: 'Location',
+          border: OutlineInputBorder(),
+        ),
+        items: locations
+            .map(
+              (row) => DropdownMenuItem(
+                value: row['location_id'] as String,
+                child: Text(row['label'] as String),
+              ),
+            )
+            .toList(),
+        onChanged: busy ? null : (value) => setState(() => location = value),
+      ),
+      const SizedBox(height: 12),
+      DropdownButtonFormField<String>(
+        initialValue: mode,
+        decoration: const InputDecoration(
+          labelText: 'Visit mode',
+          border: OutlineInputBorder(),
+        ),
+        items: const [
+          DropdownMenuItem(value: 'in-person', child: Text('In person')),
+          DropdownMenuItem(value: 'telemedicine', child: Text('Telemedicine')),
+        ],
+        onChanged: busy ? null : (value) => setState(() => mode = value!),
+      ),
+      const SizedBox(height: 12),
+      _field('Start time (HH:MM)', time),
+      const SizedBox(height: 12),
+      Align(
+        alignment: Alignment.centerLeft,
+        child: FilledButton(
+          onPressed: busy || location == null || loadedDay != day.text.trim()
+              ? null
+              : _book,
+          child: const Text('Book session'),
+        ),
+      ),
+    ] else if (loadedDay != null)
+      const Text('No locations are registered for this office.'),
+    for (final visit in sessions)
+      Card(
+        child: ListTile(
+          title: Text(stages[visit['stage']]?.$1 ?? 'Unknown stage'),
+          subtitle: Text(
+            "${visit['day']} at ${visit['time']} Â· ${visit['mode']}"
+            " Â· ${locations.where((row) => row['location_id'] == visit['location_id']).firstOrNull?['label'] ?? 'Saved location'}",
+          ),
+          trailing: stages[visit['stage']]?.$2.isNotEmpty == true
+              ? OutlinedButton(
+                  onPressed: busy ? null : () => _advance(visit),
+                  child: Text(stages[visit['stage']]!.$2),
+                )
+              : null,
+        ),
+      ),
+  ];
+}

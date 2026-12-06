@@ -157,7 +157,10 @@ def verify_coverage_editing(page, patient_id):
     add_coverage("SYNTHETIC-OVERLAP", "2025-02-01")
     refused = click_method(page, "Save coverage", "change_patient_fact", conflict="coverage_overlap")
     assert refused["conflict_fact_id"] == created["fact_id"]
-    expect(page.get_by_text("Coverage with this priority already overlaps these dates.")).to_be_visible()
+    error = page.locator("flt-semantics").get_by_text(
+        "Coverage with this priority already overlaps these dates.", exact=True
+    )
+    expect(error).to_be_visible()
     expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value("SYNTHETIC-OVERLAP")
     button(page, "Cancel edit").click()
     field(page, "As-of date (YYYY-MM-DD)", "2025-02-01")

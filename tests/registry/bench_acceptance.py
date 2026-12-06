@@ -1037,6 +1037,20 @@ if __name__ == PROBE_MODULE:
                 assert evidence["receipt"]["charge_state"] == "held"
                 assert evidence["dispositions"]["contact_policy"] == "keep_for_recheck"
             audit.verify_practice(practice)
+        elif action == "inspect-retained-split":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert frappe.db.get_value("Registry Split Review", patient_id, "state") == "resolved"
+            pairs = frappe.get_all("Registry Pair Protection", filters={"practice": practice, "split_review": patient_id},
+                                   fields=["name", "party_a", "party_b", "state", "charge_state", "decision_event"])
+            assert {pair.state for pair in pairs} == {"retained", "released"}
+            assert len(pairs) == 2 and {pair.charge_state for pair in pairs} == {"held"}
+            retained, = [pair for pair in pairs if pair.state == "retained"]
+            decision = audit.read_event_after(
+                practice, retained.decision_event, action="decide_split_pair",
+                subjects=[patient_id, retained.name, retained.party_a, retained.party_b],
+            )
+            assert decision["dispositions"]["restriction_policy"] == "retain"
+            audit.verify_practice(practice)
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
@@ -2364,6 +2378,8 @@ def check_split_disposition(registrar, staff, ending_signer, limited, manager, s
     first_comparison = api_ok(registrar, "read_review", first_pair)
     stale_comparison = api_ok(registrar, "read_review", second_pair)
     assert held_contact in first_comparison["affected_work"]["contact_work"]
+    assert first_comparison["restriction_codes"][SAFE_STAFF_PARTY] == ["no_email", "no_home_mail"]
+    assert "PO Box 451" not in json.dumps(first_comparison)
     api_error(limited, "read_review", first_pair, status=404, code="not_found")
 
     def release_request(target, compared, evidence):
@@ -2409,7 +2425,50 @@ def check_split_disposition(registrar, staff, ending_signer, limited, manager, s
     })
     assert fresh["status"] == "permitted" and fresh["destination"]["address"] == "synthetic-split-patient@registry.test"
     run_audit_fixture(manager, "inspect-split-disposition", patient_id=split)
+    assert "coverage_update" in api_ok(staff, "read_patient", {**patient, "include_staff_actions": True})["staff_actions"]
     print("PASS: Independent pair disposition releases only matched registry protections and preserves held work")
+
+    def approved_identity_review(kind, proposed_action, key):
+        target = {**scope, "kind": kind}
+        opened = api_ok(registrar, "open_review", {**target, "proposed_action": proposed_action}, key=key)
+        target["review_id"] = opened["review_id"]
+        compared = api_ok(ending_signer, "read_review", target)
+        result = api_ok(ending_signer, "decide_review", {
+            **target, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+            "decision": "approve", "confirmed_evidence": True,
+        })
+        assert result["status"] == "approved"
+        return result
+
+    relinked = approved_identity_review("same_person_link", {
+        "party_ids": [SAFE_PATIENT_PARTY, SAFE_STAFF_PARTY], "source_ref": "synthetic-new-identity-evidence",
+    }, "synthetic-split-relink")
+    ended = approved_identity_review("same_person_end", {
+        "edge_id": relinked["edge_id"], "expected_revision": relinked["edge_revision"],
+        "reason_code": "evidence_retracted", "source_ref": "synthetic-new-evidence-retracted",
+    }, "synthetic-relinked-ending")
+    second_case = {**case, "review_id": ended["split_review_id"]}
+    reopened = api_ok(registrar, "read_review", second_case)
+    items = {frozenset(row["party_ids"]): row["pair_id"] for row in reopened["pairs"]}
+    retain = {**second_case, "pair_id": items[frozenset((SAFE_PATIENT_PARTY, SAFE_STAFF_PARTY))]}
+    compared = api_ok(registrar, "read_review", retain)
+    retained = api_ok(registrar, "decide_review", {
+        **retain, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+        "decision": "retain", "reason_code": "retain_protection", "dispositions": {
+            **compared["affected_work"], "restriction_policy": "retain", "contact_policy": "keep_for_recheck",
+            "role_policy": "recheck_registration", "charge_policy": "retain",
+        },
+    })
+    assert retained["status"] == "pending" and retained["pair_state"] == "retained"
+    other = {**second_case, "pair_id": items[frozenset((SAFE_PATIENT_PARTY, SAFE_GUARANTOR))]}
+    compared = api_ok(registrar, "read_review", other)
+    closed = api_ok(registrar, "decide_review", release_request(other, compared, "synthetic-distinct-after-relink"))
+    assert closed["status"] == "resolved"
+    assert api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-retained-split-email",
+    })["status"] == "held"
+    run_audit_fixture(manager, "inspect-retained-split", patient_id=second_case["review_id"])
+    print("PASS: A named retained safeguard keeps applying after all split dispositions are recorded")
 
 
 def check_same_person_registration_race(registrar, verifier, manager, sites_path):

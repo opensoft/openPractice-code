@@ -12,7 +12,8 @@
     "owner_roster",
     "due_at",
     "state",
-    "pair_count"
+    "pair_count",
+    "revision"
   ],
   "fields": [
     {
@@ -64,6 +65,12 @@
       "label": "Affected Pairs",
       "fieldtype": "Int",
       "reqd": 1
+    },
+    {
+      "fieldname": "revision",
+      "label": "Review Revision",
+      "fieldtype": "Data",
+      "length": 64
     }
   ],
   "permissions": [],

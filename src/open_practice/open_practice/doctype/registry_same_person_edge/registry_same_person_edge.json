@@ -13,6 +13,7 @@
     "ended_at",
     "end_reason",
     "end_signer",
+    "end_signer_party",
     "end_event",
     "signer",
     "evidence_ref",
@@ -65,6 +66,12 @@
       "label": "Ending Roster Member",
       "fieldtype": "Link",
       "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "end_signer_party",
+      "label": "Ending Signer's Party",
+      "fieldtype": "Link",
+      "options": "Registry Party"
     },
     {
       "fieldname": "end_event",

@@ -10,7 +10,11 @@
     "split_review",
     "party_a",
     "party_b",
-    "state"
+    "state",
+    "charge_state",
+    "signer",
+    "decision_event",
+    "decision_digest"
   ],
   "fields": [
     {
@@ -49,8 +53,33 @@
       "fieldname": "state",
       "label": "State",
       "fieldtype": "Select",
-      "options": "open\nreleased",
+      "options": "open\nretained\nreleased",
       "reqd": 1
+    },
+    {
+      "fieldname": "charge_state",
+      "label": "Charge Protection",
+      "fieldtype": "Select",
+      "options": "held",
+      "default": "held"
+    },
+    {
+      "fieldname": "signer",
+      "label": "Independent Decision Signer",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "decision_event",
+      "label": "Protected Decision",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
+    },
+    {
+      "fieldname": "decision_digest",
+      "label": "Decision Digest",
+      "fieldtype": "Data",
+      "length": 64
     }
   ],
   "permissions": [],

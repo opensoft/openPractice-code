@@ -52,7 +52,7 @@ def protected_members(practice, party):
     slots = ", ".join("%s" for _ in names)
     crossing = frappe.db.sql(
         f"""SELECT party_a, party_b FROM `tabRegistry Pair Protection`
-             WHERE practice = %s AND state = 'open'
+             WHERE practice = %s AND state IN ('open', 'retained')
                AND (party_a IN ({slots}) OR party_b IN ({slots}))
              FOR UPDATE""",
         (practice, *names, *names),

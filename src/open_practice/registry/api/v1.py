@@ -588,6 +588,8 @@ def _open_review(payload, practice, request_id):
 
 
 def _read_review(payload, practice, request_id):
+    if payload.get("kind") == split_reviews.KIND:
+        return split_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id"})
@@ -597,6 +599,8 @@ def _read_review(payload, practice, request_id):
 
 
 def _decide_review(payload, practice, request_id):
+    if payload.get("kind") == split_reviews.KIND:
+        return split_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
@@ -624,7 +628,10 @@ def _list_coverage_reviews(payload, practice, request_id):
 
 
 def _review_capability(payload):
-    return identity_reviews.CAPABILITY if payload.get("kind") in identity_reviews.KINDS else reviews.CAPABILITY
+    kind = payload.get("kind")
+    if kind == split_reviews.KIND:
+        return split_reviews.CAPABILITY
+    return identity_reviews.CAPABILITY if kind in identity_reviews.KINDS else reviews.CAPABILITY
 
 
 def _list_own_record_notices(payload, practice, request_id):

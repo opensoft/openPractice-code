@@ -1,5 +1,7 @@
-"""Work and protections created when a signed edge ending separates a component."""
+"""Scoped work and independent dispositions after a same-person split."""
 
+import hmac
+import json
 from uuid import uuid4
 
 import frappe
@@ -13,6 +15,7 @@ from .transport import ApiFault, closed_fields, opaque_id
 
 CAPABILITY = "patient.identity.link"
 REVIEW = "Registry Split Review"
+KIND = "split_scope"
 
 
 def _review_owner(actor, parties):
@@ -29,20 +32,29 @@ def _review_owner(actor, parties):
 def _affected_registry_work(practice, parties):
     zone = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
     day = calendar_date(zone or get_system_timezone())
-    restrictions = {}
+    restrictions, codes = {}, {}
     for party in sorted(parties):
         instructions, _ = privacy.project(practice, party, day)
         if instructions:
             restrictions[party] = [row["version_id"] for row in instructions]
+            codes[party] = sorted({code for row in instructions for code in row["values"]["restrictions"]})
     contacts = frappe.get_all(
         privacy.HOLD, filters={"practice": practice, "recipient_party": ["in", sorted(parties)]},
-        pluck="name", order_by="name asc",
+        fields=["name", "office"], order_by="name asc",
     )
     roles = frappe.get_all(
         "Registry Patient Role Hold", filters={"practice": practice, "party": ["in", sorted(parties)], "state": "open"},
-        pluck="name", order_by="name asc",
+        fields=["name", "linked_patient"], order_by="name asc",
     )
-    return {"instruction_versions": restrictions, "contact_reviews": contacts, "role_holds": roles}
+    offices = {row.office for row in contacts}
+    if roles:
+        offices.update(frappe.get_all("Registry Patient Role", filters={
+            "practice": practice, "name": ["in", sorted({row.linked_patient for row in roles})],
+        }, pluck="office"))
+    return {
+        "instruction_versions": restrictions, "restriction_codes": codes, "contact_reviews": [row.name for row in contacts],
+        "role_holds": [row.name for row in roles], "work_offices": sorted(offices),
+    }
 
 
 def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
@@ -52,7 +64,7 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
     revision = uuid4().hex
     frappe.db.set_value(same_person.EDGE, edge.name, {
         "ended_at": ended_at, "revision": revision, "end_reason": reason,
-        "end_signer": actor.roster_id, "end_event": event_id,
+        "end_signer": actor.roster_id, "end_signer_party": actor.party_id, "end_event": event_id,
     })
     first = same_person.members(practice, edge.party_a)
     second = same_person.members(practice, edge.party_b)
@@ -63,12 +75,12 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "edge": edge.name, "ending_review": review_id,
         "owner_roster": _review_owner(actor, first | second), "due_at": reviews.review_due(),
-        "state": "pending", "pair_count": len(pairs),
+        "state": "pending", "pair_count": len(pairs), "revision": uuid4().hex,
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
     for party_a, party_b in pairs:
         frappe.get_doc({
             "doctype": same_person.PAIR_PROTECTION, "practice": practice, "split_review": item.name,
-            "party_a": party_a, "party_b": party_b, "state": "open",
+            "party_a": party_a, "party_b": party_b, "state": "open", "charge_state": "held",
         }).insert(ignore_permissions=True, set_name=uuid4().hex)
     # Keep the split's affected scopes in the protected record. A reviewer
     # resolves each current effect, including holds added after the ending.
@@ -109,3 +121,219 @@ def list_reviews(payload, practice, request_id):
     audit.record_event(actor, action="read_split_scope_queue", request_id=request_id,
                        subjects=[item["review_id"] for item in items])
     return {"items": items, "next_cursor": rows[24].name if len(rows) > 25 else None}
+
+
+def _load(actor, review_id):
+    practice = actor.practice_id
+    case = frappe.db.get_value(
+        REVIEW, {"name": opaque_id(review_id), "practice": practice}, "*", as_dict=True, for_update=True,
+    )
+    if not case:
+        raise ApiFault(404, "not_found")
+    ending = frappe.db.get_value(
+        same_person.EDGE, {"practice": practice, "name": case.edge},
+        ["end_signer", "end_signer_party", "ended_at"], as_dict=True, for_update=True,
+    )
+    if not ending or not ending.ended_at or not ending.end_signer:
+        raise audit.AuditUnavailable("The signed ending for this split is unavailable.")
+    ending_party = ending.end_signer_party or frappe.db.get_value(
+        "Registry Roster Binding", {"practice": practice, "name": ending.end_signer}, "party_id", for_update=True,
+    )
+    if not ending_party:
+        raise audit.AuditUnavailable("The ending signer's identity is unavailable.")
+    conflicts = same_person.protected_members(practice, actor.party_id)
+    if actor.roster_id == ending.end_signer or ending_party in conflicts:
+        raise ApiFault(409, "action_held")
+    return case, conflicts
+
+
+def _pair_rows(case, *, pair_id=None):
+    filters = {"practice": case.practice, "split_review": case.name}
+    if pair_id is not None:
+        filters["name"] = opaque_id(pair_id)
+    return frappe.db.get_values(
+        same_person.PAIR_PROTECTION, filters, "*", order_by="name asc", as_dict=True, for_update=True,
+    )
+
+
+def _authorize_offices(practice, offices):
+    if not offices:
+        return
+    try:
+        authorize_request(practice_id=practice, capability="patient.read", for_update=True)
+    except frappe.PermissionError:
+        for office in sorted(offices):
+            try:
+                authorize_request(practice_id=practice, capability="patient.read", office_id=office, for_update=True)
+            except frappe.PermissionError:
+                raise ApiFault(404, "not_found") from None
+
+
+def _pair_parties(actor, pair, conflicts):
+    parties = {pair.party_a, pair.party_b}
+    if not parties.isdisjoint(conflicts):
+        raise ApiFault(409, "action_held")
+    patients = frappe.db.get_values(
+        "Registry Patient Role", {"practice": actor.practice_id, "party": ["in", sorted(parties)]},
+        ["name", "party", "office", "active", "revision_token"],
+        order_by="name asc", as_dict=True, for_update=True,
+    )
+    _authorize_offices(actor.practice_id, {row.office for row in patients})
+    return parties, patients
+
+
+def _case_revision(case, tokens):
+    return case.revision or tokens.fingerprint("split-scope-revision", [case.name, str(case.modified)])
+
+
+def _summary(case, tokens):
+    return {"review_id": case.name, "review_revision": _case_revision(case, tokens), "status": case.state}
+
+
+def _pair_summary(pair):
+    return {"pair_id": pair.name, "party_ids": [pair.party_a, pair.party_b],
+            "state": pair.state, "charge_state": pair.charge_state or "held"}
+
+
+def _pair_comparison(actor, case, pair, parties, patients, tokens):
+    rows = frappe.db.get_values(
+        "Registry Party", {"practice": actor.practice_id, "kind": "person", "name": ["in", sorted(parties)]},
+        ["name", "legal_name_json", "birth_date", "modified"],
+        order_by="name asc", as_dict=True, for_update=True,
+    )
+    if {row.name for row in rows} != parties:
+        raise ApiFault(409, "action_held")
+    details = [{"party_id": row.name, "legal_name": json.loads(row.legal_name_json),
+                "birth_date": str(row.birth_date) if row.birth_date else None} for row in rows]
+    affected = _affected_registry_work(case.practice, parties)
+    _authorize_offices(actor.practice_id, affected["work_offices"])
+    basis = tokens.fingerprint("split-pair-basis", {
+        "scope": _pair_summary(pair), "review_revision": _case_revision(case, tokens),
+        "parties": [[row.name, str(row.modified)] for row in rows],
+        "patients": patients, "affected": affected,
+        "active": [sorted(same_person.members(case.practice, party)) for party in sorted(parties)],
+        "protected": [sorted(same_person.protected_members(case.practice, party)) for party in sorted(parties)],
+    })
+    return details, affected, basis
+
+
+def _session_scope(actor):
+    return [actor.practice_id, actor.roster_id, frappe.session.sid]
+
+
+def read_review(payload, practice, request_id, *, tokens):
+    closed_fields(payload, {"practice_id", "kind", "review_id"}, {"pair_id"})
+    actor = authorize_request(practice_id=practice, capability=CAPABILITY, for_update=True)
+    case, conflicts = _load(actor, payload["review_id"])
+    if "pair_id" not in payload:
+        pairs = []
+        for row in _pair_rows(case):
+            try:
+                _pair_parties(actor, row, conflicts)
+            except ApiFault as fault:
+                if fault.status not in (404, 409):
+                    raise
+            else:
+                pairs.append(_pair_summary(row))
+        if not pairs:
+            raise ApiFault(404, "not_found")
+        audit.record_event(actor, action="read_split_pairs", request_id=request_id,
+                           subjects=[case.name, *(pair["pair_id"] for pair in pairs)])
+        return {**_summary(case, tokens), "pairs": pairs}
+
+    rows = _pair_rows(case, pair_id=payload["pair_id"])
+    if not rows:
+        raise ApiFault(404, "not_found")
+    pair, = rows
+    parties, patients = _pair_parties(actor, pair, conflicts)
+    details, affected, basis = _pair_comparison(actor, case, pair, parties, patients, tokens)
+    audit.record_event(
+        actor, action="read_split_pair_comparison", request_id=request_id,
+        subjects=[case.name, pair.name, *sorted(parties), *(patient.name for patient in patients)],
+    )
+    can_decide = case.state == "pending" and pair.state == "open"
+    return {
+        **_summary(case, tokens), **_pair_summary(pair), "parties": details,
+        "affected_work": {"contact_work": affected["contact_reviews"], "role_work": affected["role_holds"]},
+        "restriction_codes": affected["restriction_codes"],
+        "can_decide": can_decide,
+        "comparison": tokens.seal(KIND, _session_scope(actor), {
+            "review_id": case.name, "pair_id": pair.name, "basis": basis,
+        }) if can_decide else None,
+    }
+
+
+def _disposition(payload, affected):
+    supplied = payload["dispositions"]
+    closed_fields(supplied, {"contact_work", "role_work", "restriction_policy",
+                            "contact_policy", "role_policy", "charge_policy"})
+    policy = "apply_remaining" if payload["decision"] == "release" else "retain"
+    if (supplied["restriction_policy"] != policy or supplied["contact_policy"] != "keep_for_recheck"
+            or supplied["role_policy"] != "recheck_registration" or supplied["charge_policy"] != "retain"):
+        raise ApiFault(400, "invalid_request")
+    for field, ids in (("contact_work", affected["contact_reviews"]), ("role_work", affected["role_holds"])):
+        if not isinstance(supplied[field], list):
+            raise ApiFault(400, "invalid_request")
+        references = sorted(opaque_id(value) for value in supplied[field])
+        if references != ids:
+            raise ApiFault(409, "incomplete_disposition")
+    return supplied
+
+
+def decide_review(payload, practice, request_id, *, tokens):
+    closed_fields(payload, {"practice_id", "kind", "review_id", "pair_id", "review_revision", "comparison",
+                            "decision", "reason_code", "dispositions"}, {"evidence_ref", "confirmed_distinct"})
+    decision = payload["decision"]
+    if decision == "release" and payload["reason_code"] == "verified_distinct" and payload.get("confirmed_distinct") is True:
+        evidence_ref = opaque_id(payload.get("evidence_ref"))
+        state = "released"
+    elif (decision == "retain" and payload["reason_code"] == "retain_protection"
+          and payload.get("confirmed_distinct", False) is False):
+        evidence_ref = opaque_id(payload["evidence_ref"]) if "evidence_ref" in payload else None
+        state = "retained"
+    else:
+        raise ApiFault(400, "invalid_request")
+    actor = authorize_request(practice_id=practice, capability=CAPABILITY, for_update=True)
+    case, conflicts = _load(actor, payload["review_id"])
+    rows = _pair_rows(case, pair_id=payload["pair_id"])
+    if not rows:
+        raise ApiFault(404, "not_found")
+    pair, = rows
+    parties, patients = _pair_parties(actor, pair, conflicts)
+    signature = tokens.fingerprint("split-pair-decision", payload)
+    subjects = [case.name, pair.name, pair.party_a, pair.party_b]
+    if pair.state != "open":
+        if pair.signer == actor.roster_id and hmac.compare_digest(pair.decision_digest or "", signature):
+            return audit.read_event_after(
+                practice, pair.decision_event, action="decide_split_pair", subjects=subjects,
+            )["receipt"]
+        raise ApiFault(409, "stale_revision")
+    if case.state != "pending" or opaque_id(payload["review_revision"]) != _case_revision(case, tokens):
+        raise ApiFault(409, "stale_revision")
+    _, affected, basis = _pair_comparison(actor, case, pair, parties, patients, tokens)
+    comparison = tokens.open(payload["comparison"], KIND, _session_scope(actor))
+    if comparison != {"review_id": case.name, "pair_id": pair.name, "basis": basis}:
+        raise ApiFault(409, "stale_revision")
+    dispositions = _disposition(payload, affected)
+    remaining = frappe.db.exists(same_person.PAIR_PROTECTION, {
+        "practice": practice, "split_review": case.name, "name": ["!=", pair.name], "state": "open",
+    })
+    receipt = {
+        "review_id": case.name, "review_revision": uuid4().hex, "status": "pending" if remaining else "resolved",
+        "pair_id": pair.name, "pair_state": state, "charge_state": pair.charge_state or "held",
+    }
+    # Registry release changes only this pair. Existing communication and
+    # registration work remains with its owner for a fresh authorization check.
+    event_id = audit.record_event(
+        actor, action="decide_split_pair", request_id=request_id, subjects=subjects,
+        reason_code=payload["reason_code"], after={
+            "receipt": receipt, "evidence_ref": evidence_ref, "comparison_basis": basis,
+            "instruction_versions": affected["instruction_versions"], "dispositions": dispositions,
+        },
+    )
+    frappe.db.set_value(same_person.PAIR_PROTECTION, pair.name, {
+        "state": state, "signer": actor.roster_id, "decision_event": event_id, "decision_digest": signature,
+        "charge_state": receipt["charge_state"],
+    })
+    frappe.db.set_value(REVIEW, case.name, {"state": receipt["status"], "revision": receipt["review_revision"]})
+    return receipt

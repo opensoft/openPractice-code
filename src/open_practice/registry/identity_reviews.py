@@ -30,7 +30,8 @@ def _load(practice, review_id):
 
 
 def _subject_rows(practice, pair):
-    group = same_person.members(practice, pair[0]) | same_person.members(practice, pair[1])
+    components = [same_person.members(practice, party) for party in pair]
+    group = set.union(*components)
     parties = frappe.db.get_values(
         "Registry Party", {"practice": practice, "kind": "person", "name": ["in", list(pair)]},
         ["name", "legal_name_json", "birth_date", "modified"], as_dict=True,
@@ -44,10 +45,13 @@ def _subject_rows(practice, pair):
         order_by="name asc", for_update=True,
     )
     display_offices = {row.office for row in patients if row.party in pair}
-    return group, parties, patients, display_offices
+    return components, group, parties, patients, display_offices
 
 
 def _readable_roster(practice, offices):
+    active_offices = {row[0] for row in frappe.db.get_values(
+        "Registry Office", {"practice": practice, "active": 1}, "name", for_update=True,
+    )}
     bindings = frappe.db.get_values(
         "Registry Roster Binding", {"practice": practice, "active": 1}, "name", for_update=True,
     )
@@ -60,7 +64,8 @@ def _readable_roster(practice, offices):
         )
         for roster_id, office in rows:
             scopes[roster_id].add(office or None)
-    return {roster_id for (roster_id,) in bindings if None in scopes[roster_id] or offices <= scopes[roster_id]}
+    return {roster_id for (roster_id,) in bindings
+            if None in scopes[roster_id] or offices <= (scopes[roster_id] & active_offices)}
 
 
 def _route(practice, proposer_id, group, readable):
@@ -71,21 +76,23 @@ def _route(practice, proposer_id, group, readable):
                      if member.roster_id == proposer_id and member.kind == "human" and member.act_role), None)
     if not proposer:
         raise ApiFault(409, "action_held")
-    own_record = proposer.party_id in group
-    if own_record:
-        roster = [replace(member, party_id=proposer.party_id) if member.party_id in group else member
-                  for member in roster]
+    proposer_parties = same_person.members(practice, proposer.party_id)
+    own_record = bool(proposer_parties & group)
+    related = (proposer_parties | group) if own_record else proposer_parties
+    roster = [replace(member, party_id=proposer.party_id) if member.party_id in related else member
+              for member in roster]
     route = route_own_review(proposer, roster, excluded_parties=group)
     if own_record or route.mode == "independent":
         return route
     return OwnReviewRoute("awaiting_independent_reviewer", proposer.roster_id, None, route.roster_evidence)
 
 
-def _basis(tokens, group, parties, patients):
+def _basis(tokens, components, parties, patients, sides):
     return tokens.fingerprint("same-person-review-basis", {
-        "group": sorted(group),
+        "components": [sorted(component) for component in components],
         "parties": [[row.name, str(row.modified)] for row in parties],
         "patients": patients,
+        "comparison": sides,
     })
 
 
@@ -119,16 +126,17 @@ def open_review(payload, practice, request_id, *, tokens, key):
             raise ApiFault(409, "idempotency_conflict")
         _comparison(existing, actor, tokens)
         return reviews.review_summary(existing)
-    group, parties, patients, offices = _subject_rows(practice, pair)
+    components, group, parties, patients, offices = _subject_rows(practice, pair)
     readable = _readable_roster(practice, offices)
     if actor.roster_id not in readable:
         raise ApiFault(404, "not_found")
     if _active_edge(practice, pair):
         raise ApiFault(409, "link_already_active")
     route = _route(practice, actor.roster_id, group, readable)
+    sides = [_party_side(practice, row, patients) for row in parties]
     event_id = audit.record_event(
         actor, action="open_same_person_link", request_id=request_id, subjects=[name, *pair],
-        after={"proposal": proposal, "basis": _basis(tokens, group, parties, patients)},
+        after={"proposal": proposal, "basis": _basis(tokens, components, parties, patients, sides)},
     )
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "party_a": pair[0], "party_b": pair[1],
@@ -140,7 +148,7 @@ def open_review(payload, practice, request_id, *, tokens, key):
 
 def _comparison(review, actor, tokens):
     pair = (review.party_a, review.party_b)
-    group, parties, patients, offices = _subject_rows(review.practice, pair)
+    components, group, parties, patients, offices = _subject_rows(review.practice, pair)
     readable = _readable_roster(review.practice, offices)
     if actor.roster_id not in readable:
         raise ApiFault(404, "not_found")
@@ -155,8 +163,9 @@ def _comparison(review, actor, tokens):
     proposal = saved["proposal"]
     if not hmac.compare_digest(review.intent_digest, tokens.fingerprint("same-person-proposal", proposal)):
         raise audit.AuditUnavailable("Same-person link evidence did not verify.")
-    current = _basis(tokens, group, parties, patients)
-    return route, parties, patients, proposal["source_ref"], current, saved["basis"] != current
+    sides = [_party_side(review.practice, row, patients) for row in parties]
+    current = _basis(tokens, components, parties, patients, sides)
+    return route, sides, patients, proposal["source_ref"], current, saved["basis"] != current
 
 
 def _comparison_scope(actor):
@@ -179,7 +188,7 @@ def read_review(payload, practice, request_id, *, tokens):
     closed_fields(payload, {"practice_id", "kind", "review_id"})
     actor = _actor(practice)
     review = _load(practice, payload["review_id"])
-    route, parties, patients, source, current, stale = _comparison(review, actor, tokens)
+    route, sides, patients, source, current, stale = _comparison(review, actor, tokens)
     can_decide = bool(route and route.owner == actor.roster_id and route.mode in {"independent", "one_person"}
                       and not stale)
     displayed_patients = [patient.name for patient in patients if patient.party in (review.party_a, review.party_b)]
@@ -190,7 +199,7 @@ def read_review(payload, practice, request_id, *, tokens):
     return {
         **reviews.review_summary(review, route), "can_decide": can_decide,
         "stale_proposal": review.state == "pending" and stale, "source_ref": source,
-        "parties": [_party_side(practice, row, patients) for row in parties],
+        "parties": sides,
         "comparison": tokens.seal(KIND, _comparison_scope(actor), {
             "review_id": review.name, "revision": review.revision, "basis": current,
         }) if can_decide else None,

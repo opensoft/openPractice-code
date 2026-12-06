@@ -947,6 +947,12 @@ if __name__ == PROBE_MODULE:
                                role="identity_reviewer", capability=LINK_REVIEW_GRANT, active=1)
                 insert_fixture(frappe, "Registry Staff Grant", f"{roster}-link-review-patient-read",
                                roster_binding=roster, role="identity_reviewer", capability="patient.read", active=1)
+            for roster in (GUARANTOR_READER_BINDING, AUTHORITY_ROSTER):
+                insert_fixture(frappe, "Registry Staff Grant", f"{roster}-identity-link", roster_binding=roster,
+                               role="identity_reviewer", capability=LINK_REVIEW_GRANT, active=1)
+            insert_fixture(frappe, "Registry Staff Grant", "synthetic-link-limited-patient-read",
+                           roster_binding=GUARANTOR_READER_BINDING, role="identity_reviewer",
+                           capability="patient.read", office=office, active=1)
         elif action == "revise-link-comparison-party":
             frappe.db.set_value("Registry Party", LINKED_GUARANTOR + "-middle", "birth_date", "1990-01-15")
         elif action == "seed-linked-role-edges":
@@ -1376,7 +1382,7 @@ def check_http(base_url, site, sites_path):
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
-    check_linked_role_guard(registrar, office_staff, setup_only, manager)
+    check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -1955,7 +1961,7 @@ def api_error(session, operation, request, *, status, code, key=None):
     return message
 
 
-def check_linked_role_guard(registrar, verifier, ungranted, manager):
+def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, manager):
     run_audit_fixture(manager, "seed-linked-role-parties")
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {"practice_id": scope["practice_id"], "legal_name": LINKED_NAME, "birth_date": SYNTHETIC_DOB}
@@ -1993,6 +1999,9 @@ def check_linked_role_guard(registrar, verifier, ungranted, manager):
     assert not read(stale, registrar)["can_decide"]
     api_error(ungranted, "read_review", {**base, "review_id": stale["review_id"]},
               status=403, code="permission_denied")
+    for staff in (limited, subject):
+        api_error(staff, "read_review", {**base, "review_id": stale["review_id"]},
+                  status=404, code="not_found")
     api_error(registrar, "decide_review", decision(stale, compared), status=409, code="action_held")
     run_audit_fixture(manager, "revise-link-comparison-party")
     api_error(verifier, "decide_review", decision(stale, compared), status=409, code="stale_revision")

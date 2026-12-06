@@ -2253,7 +2253,7 @@ def check_hard_delete_removal(registrar, verifier, manager):
 
 
 def check_backup_replay(registrar, reviewer, manager, sites_path):
-    """Restore and verify a real encrypted, pre-removal snapshot on a second site."""
+    """Restore a real encrypted snapshot and reapply later protective decisions."""
     from subprocess import check_output, run
     from tempfile import TemporaryDirectory
 
@@ -2261,7 +2261,10 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     from werkzeug.test import Client
     from werkzeug.wrappers import Response
 
-    from open_practice.registry import audit, recovery
+    from open_practice.registry import audit, patients, privacy, protective_effects, recovery
+    from open_practice.registry.api.v1 import _handle_key, _practice_day
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
 
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     practice = scope["practice_id"]
@@ -2297,6 +2300,17 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         "practice_id": practice, "kind": "hard_delete", "review_id": review["review_id"],
     })
     assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]["retained"]
+    revoked_grant = "synthetic-recovery-other-office-read"
+    revoked_scope = {"practice_id": practice, "office_id": OTHER_GUARANTOR_OFFICE, "capability": "patient.read"}
+    delivery = {"practice_id": practice, "patient_id": dependent["patient_id"], "role": "patient",
+                "channel": "email", "contact_ref": "synthetic-recovery-undeliverable"}
+
+    def assert_access_revoked():
+        try:
+            resolve_staff_actor(REGISTRAR, **revoked_scope)
+        except RegistryAccessDenied:
+            return
+        raise AssertionError("The revoked grant still authorizes its original scope.")
 
     def bench(site_name, *args):
         run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
@@ -2312,8 +2326,13 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         frappe.connect()
         try:
             require_disposable_site(frappe)
+            insert_fixture(
+                frappe, "Registry Staff Grant", revoked_grant, roster_binding="synthetic-registered-practice-roster",
+                capability="patient.read", role=ROLE, office=OTHER_GUARANTOR_OFFICE, active=1,
+            )
             frappe.db.set_single_value("System Settings", "encrypt_backup", 1)
             frappe.db.commit()
+            assert resolve_staff_actor(REGISTRAR, **revoked_scope).office_id == OTHER_GUARANTOR_OFFICE
         finally:
             frappe.destroy()
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(backup),
@@ -2322,6 +2341,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         with backup.open("rb") as source:
             sealed_digest = hashlib.file_digest(source, "sha256").hexdigest()
 
+        held = api_ok(registrar, "resolve_contact_delivery", delivery)
+        assert held == {"status": "held", "work_id": held["work_id"]}
         receipt = api_ok(reviewer, "hard_delete_patient", {
             **proposal, "review_id": review["review_id"], "review_revision": review["review_revision"],
             "confirmed_scope": True, "comparison": comparison["comparison"],
@@ -2330,9 +2351,14 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         frappe.connect()
         try:
             require_disposable_site(frappe)
+            revocation = protective_effects.revoke_grant(
+                practice, revoked_grant, operator_roster="synthetic-registered-practice-reader",
+            )
+            assert_access_revoked()
             expected_sequence, expected_digest = audit.verified_checkpoint(practice)
             source_anchor = audit._anchor_path(practice)
             anchor_bytes = source_anchor.read_bytes()
+            assert b"synthetic-recovery-undeliverable" not in anchor_bytes
             target_anchor = anchor_dir / source_anchor.name
             target_anchor.write_bytes(anchor_bytes)
             target_anchor.chmod(0o600)
@@ -2392,6 +2418,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert frappe.local.site == restored_site
             assert getattr(frappe.local, "request", None) is None
             assert frappe.db.exists("Registry Patient Role", patient["patient_id"])
+            assert resolve_staff_actor(REGISTRAR, **revoked_scope).office_id == OTHER_GUARANTOR_OFFICE
+            assert not frappe.db.exists(privacy.HOLD, held["work_id"])
             removal_evidence = audit.removal_record(practice, receipt["tombstone_id"])
             refs = removal_evidence["events"][0]["redactions"]
             assert refs and all(frappe.db.exists("Registry Audit Value", ref["value_id"]) for ref in refs)
@@ -2403,10 +2431,16 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 raise AssertionError("The old backup matched the newer independent audit checkpoint.")
 
             request = {"expected_sequence": expected_sequence, "expected_digest": expected_digest}
-            replayed = recovery.replay_patient_removals(practice, **request)
+            replayed = recovery.replay_registry(practice, **request)
             assert replayed["replayed_tombstones"] == [receipt["tombstone_id"]]
+            assert len(replayed["replayed_protections"]) == 2
+            assert replayed["replayed_protections"][-1] == revocation["event_id"]
+            assert_access_revoked()
+            assert resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=scope["office_id"],
+                                       capability="patient.read")
             assert audit.verified_checkpoint(practice) == (expected_sequence, expected_digest)
-            assert recovery.replay_patient_removals(practice, **request)["replayed_tombstones"] == []
+            repeated = recovery.replay_registry(practice, **request)
+            assert repeated["replayed_tombstones"] == repeated["replayed_protections"] == []
             assert not frappe.db.exists("Registry Patient Role", patient["patient_id"])
             assert not frappe.db.exists("Registry Contact Version", {"patient": patient["patient_id"]})
             for ref in refs:
@@ -2421,6 +2455,16 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 "practice": practice, "party": patient["party_id"],
             }, "contact_value")
             assert account == "synthetic-independent@registry.test"
+            target = patients.get_patient(practice, dependent["patient_id"])
+            actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=target["office_id"],
+                                        capability=privacy.RESOLVE_CAPABILITY)
+            assert privacy.resolve(
+                target, actor, role=delivery["role"], channel=delivery["channel"],
+                contact_ref=delivery["contact_ref"], day=_practice_day(practice),
+                request_id="synthetic-restored-hold-probe", tokens=_handle_key(),
+            ) == held
+            # The probe is readback only. Keep the independently reproduced head.
+            frappe.db.rollback()
 
             from frappe.utils.background_jobs import execute_job
 
@@ -2438,6 +2482,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         assert_quarantine()
         assert target_anchor.read_bytes() == anchor_bytes
     print("PASS: Encrypted pre-delete backup replays the signed removal under HTTP and job quarantine.")
+    print("PASS: Encrypted pre-revocation backup denies the revoked scope and preserves the held delivery.")
     print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")
 
 

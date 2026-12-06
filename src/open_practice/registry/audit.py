@@ -130,7 +130,7 @@ def record_event(actor, *, action, request_id, subjects, before=None, after=None
     return _append_event(actor, action, request_id, subjects, reason_code, values)
 
 
-def _append_event(actor, action, request_id, subjects, reason_code, values, *, proof=None):
+def _append_event(actor, action, request_id, subjects, reason_code, values, *, proof=None, source="staff_api"):
     practice_id = actor.practice_id
     key = _master_key()
     rows = _event_rows(practice_id, last=True)
@@ -141,7 +141,7 @@ def _append_event(actor, action, request_id, subjects, reason_code, values, *, p
         "event_id": event_id, "practice_id": practice_id, "sequence": sequence,
         "previous_digest": previous_digest, "actor_id": actor.roster_id, "role": actor.role,
         "office_id": actor.office_id, "action": action, "request_id": request_id,
-        "source": "staff_api", "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "source": source, "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "subjects": subjects, "reason_code": reason_code, "values": values,
         **(proof or {}),
     }
@@ -247,11 +247,13 @@ def _open_anchor(path, *, create=False):
         yield stream
 
 
-def _append_checkpoint(stream, practice_id, checkpoint, *, removals=None):
+def _append_checkpoint(stream, practice_id, checkpoint, *, removals=None, protections=None):
     sequence, digest = checkpoint
     coordinate = {"sequence": sequence, "digest": digest}
     if removals:
         coordinate["removals"] = removals
+    if protections:
+        coordinate["protections"] = protections
     signature = _digest(_master_key(), "audit-anchor", [practice_id, coordinate])
     stream.seek(0, os.SEEK_END)
     stream.write((_json(coordinate | {"signature": signature}) + "\n").encode())
@@ -478,15 +480,31 @@ def _removal_frames(events, *, after=0):
     return frames
 
 
-def _independent_removals(stream, practice):
+def _protection_frames(events, *, after=0):
+    frames = {}
+    try:
+        for event in events:
+            if event["sequence"] > after and "protection" in event:
+                from .protective_effects import validate_event
+
+                validate_event(event)
+                frames[event["event_id"]] = event
+        return frames
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise AuditUnavailable("Registry recovery protection evidence is invalid.") from None
+
+
+def _independent_frames(stream, practice):
     stream.seek(0)
-    result = {}
+    result = {"removals": {}, "protections": {}}
     try:
         for line in stream:
-            frames = _verified_checkpoint(line, practice).get("removals", {})
-            if not result.keys().isdisjoint(frames):
-                raise ValueError
-            result.update(frames)
+            fields = _verified_checkpoint(line, practice)
+            for kind, collected in result.items():
+                frames = fields.get(kind, {})
+                if not isinstance(frames, dict) or not collected.keys().isdisjoint(frames):
+                    raise ValueError
+                collected.update(frames)
         return result
     except (KeyError, TypeError, ValueError):
         raise AuditUnavailable("Registry restore evidence failed verification.") from None
@@ -496,7 +514,7 @@ def removal_record(practice, tombstone_id):
     """Read the independently published, PHI-free restore record."""
     try:
         with _open_anchor(_anchor_path(practice)) as stream:
-            records = _independent_removals(stream, practice)
+            records = _independent_frames(stream, practice)["removals"]
             if tombstone_id not in records:
                 raise AuditUnavailable("Registry restore record is unavailable.")
             return records[tombstone_id]
@@ -518,13 +536,14 @@ def commit_and_anchor(practice_id):
             checkpoint = _read_checkpoint(stream, practice_id)
             latest, events = _verify_tail(practice_id, checkpoint)
             removals = _removal_frames(events, after=checkpoint[0])
+            protections = _protection_frames(events, after=checkpoint[0])
             try:
                 frappe.db.commit()
             except Exception:
                 raise AuditOutcomeIndeterminate("Registry audit confirmation is pending.") from None
             committed = True
             if latest != checkpoint:
-                _append_checkpoint(stream, practice_id, latest, removals=removals)
+                _append_checkpoint(stream, practice_id, latest, removals=removals, protections=protections)
     except OSError:
         if committed:
             raise AuditOutcomeIndeterminate("Registry audit confirmation is pending.") from None
@@ -545,8 +564,8 @@ def verified_checkpoint(practice_id):
             latest, events = _verify_tail(practice_id, _GENESIS)
             if latest != checkpoint:
                 raise AuditUnavailable("Registry audit trail differs from the independent anchor.")
-            removals = _removal_frames(events)
-            if removals and _independent_removals(stream, practice_id) != removals:
+            frames = {"removals": _removal_frames(events), "protections": _protection_frames(events)}
+            if _independent_frames(stream, practice_id) != frames:
                 raise AuditUnavailable("Registry restore evidence does not match the audit trail.")
             return latest
     except OSError:

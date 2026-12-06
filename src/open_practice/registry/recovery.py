@@ -1,10 +1,10 @@
-"""Verify and replay independently anchored removals in an offline restore."""
+"""Verify and replay independently anchored protections in an offline restore."""
 
 import re
 
 import frappe
 
-from . import audit
+from . import audit, privacy, protective_effects
 
 
 _QUARANTINE = "registry_recovery_quarantine"
@@ -35,26 +35,26 @@ def require_serving(**_):
         raise RecoveryUnavailable("The registry site is in recovery quarantine.")
 
 
-def _authenticated_tail(practice, snapshot, expected, removals):
+def _authenticated_tail(practice, snapshot, expected, frames):
     """Build the entire gap-free suffix before changing rows in the restored database."""
     sequence, previous = snapshot
-    frames = sorted(removals.values(), key=lambda frame: frame["tombstone"]["sequence"])
-    tail = []
-    for frame in frames:
+    operations = [(event,) for event in frames["protections"].values()]
+    for frame in frames["removals"].values():
         tombstone = frame["tombstone"]
-        if tombstone["sequence"] <= snapshot[0]:
-            continue
         redaction, paired = frame["events"]
         if paired != tombstone or redaction["action"] != audit._REDACTION or paired["action"] != audit._TOMBSTONE:
             raise RecoveryUnavailable("The independent removal record does not contain its signed event pair.")
-        for event in (redaction, paired):
+        operations.append((redaction, paired))
+    tail = sorted((events for events in operations if events[-1]["sequence"] > snapshot[0]),
+                  key=lambda events: events[0]["sequence"])
+    for events in tail:
+        for event in events:
             sequence += 1
             if (event["practice_id"], event["sequence"], event["previous_digest"]) != (practice, sequence, previous):
-                raise RecoveryUnavailable("The independent removal records do not cover the restored audit sequence.")
+                raise RecoveryUnavailable("The independent records do not cover the restored audit sequence.")
             previous = audit._digest(audit._master_key(), "audit-event", event)
-        tail.append((redaction, paired))
     if (sequence, previous) != expected:
-        raise RecoveryUnavailable("The independent removal records do not reach the required checkpoint.")
+        raise RecoveryUnavailable("The independent records do not reach the required checkpoint.")
     return tail
 
 
@@ -86,41 +86,67 @@ def _replay_pair(practice, redaction, tombstone):
     for ref in redaction["redactions"]:
         for doctype in (audit._VALUE, audit._KEY):
             frappe.db.delete(doctype, {"name": ref["value_id"], "practice": practice})
-    for event in (redaction, tombstone):
-        audit._insert(
-            audit._EVENT, event["event_id"], practice=practice, sequence=event["sequence"],
-            metadata=audit._json(event), event_mac=audit._digest(audit._master_key(), "audit-event", event),
-        )
 
 
-def replay_patient_removals(practice_id, *, expected_sequence, expected_digest):
-    """Replay signed removals against an independently recorded checkpoint.
+def _verify_current_protections(practice, events):
+    current = {}
+    for event in events:
+        proof = event.get("protection")
+        if proof:
+            current[proof["kind"], proof["record"]] = proof
+        elif event["action"] == "review_contact_hold":
+            for subject in event["subjects"]:
+                current.pop(("delivery", subject), None)
+        elif event["action"] == audit._TOMBSTONE:
+            for doctype, name in event.get("removed_rows", ()):
+                if doctype == privacy.HOLD:
+                    current.pop(("delivery", name), None)
+    for proof in current.values():
+        protective_effects.apply(practice, proof, verify=True)
+
+
+def replay_registry(practice_id, *, expected_sequence, expected_digest):
+    """Replay signed removals, revocations and holds against an independent checkpoint.
 
     Invoke through the site operator's offline Bench process. The operation
     owns the SQL transaction and never clears quarantine or publishes a new
     checkpoint. Unsupported audit gaps keep the site held.
     """
     if (frappe.conf.get(_QUARANTINE) not in (1, "1")
-            or getattr(frappe.local, "request", None) is not None):
+            or getattr(frappe.local, "request", None) is not None
+            or getattr(frappe.local, "job", None) is not None):
         raise RecoveryUnavailable("Replay requires an offline quarantined registry site.")
     if (not isinstance(practice_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", practice_id)
             or type(expected_sequence) is not int or expected_sequence < 0
             or not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest)):
         raise RecoveryUnavailable("Supply the trusted practice checkpoint.")
     expected = expected_sequence, expected_digest
+    replayed = {"replayed_tombstones": [], "replayed_protections": []}
     try:
         audit._lock_practice(practice_id)
         with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
             if audit._read_checkpoint(stream, practice_id) != expected:
                 raise RecoveryUnavailable("The independent anchor does not match the trusted checkpoint.")
-            removals = audit._independent_removals(stream, practice_id)
+            frames = audit._independent_frames(stream, practice_id)
             snapshot, _ = audit._read_chain(practice_id, audit._GENESIS)
-            tail = _authenticated_tail(practice_id, snapshot, expected, removals)
-            for pair in tail:
-                _replay_pair(practice_id, *pair)
+            tail = _authenticated_tail(practice_id, snapshot, expected, frames)
+            for operation in tail:
+                if len(operation) == 2:
+                    _replay_pair(practice_id, *operation)
+                    replayed["replayed_tombstones"].append(operation[-1]["event_id"])
+                else:
+                    event, = operation
+                    protective_effects.validate_event(event)
+                    protective_effects.apply(practice_id, event["protection"])
+                    replayed["replayed_protections"].append(event["event_id"])
+                for event in operation:
+                    audit._insert(audit._EVENT, event["event_id"], practice=practice_id, sequence=event["sequence"],
+                                  metadata=audit._json(event), event_mac=audit._digest(audit._master_key(), "audit-event", event))
             latest, events = audit._verify_tail(practice_id, audit._GENESIS)
-            if latest != expected or audit._removal_frames(events) != removals:
+            actual = {"removals": audit._removal_frames(events), "protections": audit._protection_frames(events)}
+            if latest != expected or actual != frames:
                 raise RecoveryUnavailable("The restored registry differs from the independently verified trail.")
+            _verify_current_protections(practice_id, events)
             frappe.db.commit()
     except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
         frappe.db.rollback()
@@ -128,6 +154,12 @@ def replay_patient_removals(practice_id, *, expected_sequence, expected_digest):
     except Exception:
         frappe.db.rollback()
         raise
-    return {"sequence": expected_sequence, "digest": expected_digest,
-            "replayed_tombstones": [tombstone["event_id"] for _, tombstone in tail]}
+    return {"sequence": expected_sequence, "digest": expected_digest, **replayed}
+
+
+def replay_patient_removals(practice_id, *, expected_sequence, expected_digest):
+    """Keep the original offline command compatible with earlier rehearsals."""
+    result = replay_registry(practice_id, expected_sequence=expected_sequence, expected_digest=expected_digest)
+    result.pop("replayed_protections")
+    return result
 

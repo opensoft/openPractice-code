@@ -13,16 +13,27 @@ bench --site "$source_site" execute open_practice.registry.audit.verified_checkp
 
 Take a full Frappe database backup with backup encryption enabled. Confirm that the result is encrypted before transferring it. The pinned Bench rehearsal verifies the encrypted dump, imports it into a fresh synthetic site, and verifies that Frappe reseals the file after import. Keep the database backup and the configuration backup in their approved storage. Configuration material can contain credentials.
 
-## Replay patient removals
+## Record a staff-grant revocation
+
+An authorized site operator may deactivate an existing grant from offline Bench. Use the opaque grant reference and the named approver's active human roster reference in the same practice. Verify the approval through the practice's operating procedure before invoking the command. The journal stores the grant and roster references and a keyed scope commitment. A retry reconciles the existing event with the independent journal.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.protective_effects.revoke_grant \
+  --kwargs '{"practice_id":"practice-reference","grant_id":"grant-reference","operator_roster":"approver-roster-reference"}'
+```
+
+The registry records a delivery hold automatically when a contact decision opens or reopens work. The independent journal records the work scope, channel category, and hold decision. It omits destinations and contact reference inputs.
+
+## Replay registry protections
 
 Supply the independently recorded checkpoint for the exact practice. On the isolated site, configure its original registry audit key and a protected path to the independent journal. Invoke the replay from a dedicated offline Bench process.
 
 ```sh
-bench --site "$restore_site" execute open_practice.registry.recovery.replay_patient_removals \
+bench --site "$restore_site" execute open_practice.registry.recovery.replay_registry \
   --kwargs '{"practice_id":"practice-reference","expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}'
 ```
 
-The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies only the signed removal inventories, removes the associated audit values and keys, and restores the original signed event pairs. It verifies the completed audit chain before committing. An identical rerun returns an empty list of newly replayed removals. Quarantine stays active after success.
+The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies signed removal inventories, deactivates signed grants, and restores open delivery work with any stale channel approval cleared. It preserves the original event sequence and verifies the audit chain and protective state before committing. An identical rerun reports empty lists of newly applied events. Quarantine stays active after success.
 
-A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. Access-grant revocations and dispatch holds still require their own replay and acceptance before an operator can reopen a restored registry.
+A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. The operator verifies current access and delivery restrictions in the isolated environment. Other integration controls require their own recovery evidence before their workers resume.
 

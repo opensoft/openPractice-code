@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -10,9 +11,15 @@ from unittest.mock import Mock, patch
 
 from test_redaction import GUARANTOR, PATIENT, RedactionStore, audit
 from open_practice.registry.context import RegistryActor
+from open_practice.registry import privacy
 
 with patch.dict("sys.modules", {"frappe": Mock()}):
-    from open_practice.registry import recovery
+    from open_practice.registry import protective_effects, recovery
+
+
+GRANT = "synthetic-revoked-grant"
+BINDING = "synthetic-revoked-roster"
+WORK = "b" * 64
 
 
 class RestoredStore(RedactionStore):
@@ -20,13 +27,23 @@ class RestoredStore(RedactionStore):
         if isinstance(name, dict):
             for (kind, record_id), row in (self.records | self.pending).items():
                 if kind == doctype and (kind, record_id) not in self.deleted and self.matches(row, name):
-                    return super().get_value(doctype, record_id, fields, **kwargs)
+                    return self.get_value(doctype, record_id, fields, **kwargs)
             return None
-        return super().get_value(doctype, name, fields, **kwargs)
+        value = super().get_value(doctype, name, fields, **kwargs)
+        return Row(value) if isinstance(value, dict) and kwargs.get("as_dict") else value
 
     def delete(self, doctype, filters):
         if self.get_value(doctype, filters, "name") is not None:
             self.deleted.add((doctype, filters["name"]))
+
+    def set_value(self, doctype, name, values):
+        coordinate = (doctype, name)
+        row = self.pending.get(coordinate, self.records.get(coordinate))
+        self.pending[coordinate] = {**row, **values}
+
+
+class Row(dict):
+    __getattr__ = dict.__getitem__
 
 
 class RegistryRecoveryTests(TestCase):
@@ -41,13 +58,22 @@ class RegistryRecoveryTests(TestCase):
         self.store.local = SimpleNamespace(request=None)
         self.store.flags = SimpleNamespace(disable_traceback=False)
         self.store.db.rollback.side_effect = self.store.rollback
-        for module in (audit, recovery):
+        self.store.db.set_value.side_effect = self.store.set_value
+        module_name = "open_practice.registry.protective_effects"
+        previous_module = sys.modules.get(module_name)
+        sys.modules[module_name] = protective_effects
+        if previous_module is None:
+            self.addCleanup(sys.modules.pop, module_name)
+        else:
+            self.addCleanup(sys.modules.__setitem__, module_name, previous_module)
+        for module in (audit, protective_effects, recovery):
             override = patch.object(module, "frappe", self.store)
             override.start()
             self.addCleanup(override.stop)
-        shared_audit = patch.object(recovery, "audit", audit)
-        shared_audit.start()
-        self.addCleanup(shared_audit.stop)
+        for module in (recovery, protective_effects):
+            shared_audit = patch.object(module, "audit", audit)
+            shared_audit.start()
+            self.addCleanup(shared_audit.stop)
         audit.initialize_practice_anchor(self.practice)
 
     def audited_value(self, owner, label):
@@ -93,6 +119,82 @@ class RegistryRecoveryTests(TestCase):
 
     def replay(self, expected):
         return recovery.replay_patient_removals(self.practice, **expected)
+
+    def prepare_protective_snapshot(self, *, previously_reviewed=False):
+        self.store.conf["registry_recovery_quarantine"] = 0
+        patient = {"practice_id": self.practice, "patient_id": PATIENT, "party_id": GUARANTOR,
+                   "office_id": self.actor.office_id, "active": True}
+        base = {"practice": self.practice}
+        records = [
+            ("Registry Office", self.actor.office_id, {**base, "active": 1}),
+            ("Registry Patient Role", PATIENT, {**base, "party": GUARANTOR, "office": self.actor.office_id}),
+            ("Registry Party", GUARANTOR, base),
+            ("Registry Roster Binding", BINDING, {**base, "user": "synthetic-revoked@registry.test",
+                                                  "party_id": "target-party", "active": 1, "actor_kind": "human"}),
+            ("Registry Roster Binding", self.actor.roster_id, {**base, "user": "synthetic-operator@registry.test",
+                                                              "party_id": self.actor.party_id, "active": 1,
+                                                              "actor_kind": "human"}),
+            ("Registry Staff Grant", GRANT, {"roster_binding": BINDING, "active": 1, "role": "registrar",
+                                             "capability": "patient.read", "office": self.actor.office_id}),
+        ]
+        if previously_reviewed:
+            records.append((privacy.HOLD, WORK, {
+                **base, "patient": PATIENT, "office": self.actor.office_id, "recipient_party": GUARANTOR,
+                "relationship_ref": None, "owner_roster": self.actor.roster_id, "role_kind": "patient",
+                "channel_kind": "email", "opened_on": "2026-01-10", "intent_digest": "c" * 64,
+                "state": "Reviewed", "reviewed_channel": "email", "review_digest": "d" * 64,
+            }))
+        self.store.records.update({(kind, name): {**row, "name": name} for kind, name, row in records})
+        snapshot = deepcopy(self.store.records)
+        protective_effects.revoke_grant(self.practice, GRANT, operator_roster=self.actor.roster_id)
+        tokens = Mock()
+        tokens.fingerprint.side_effect = lambda domain, _: WORK if domain == "contact-hold" else "c" * 64
+        with patch.dict("sys.modules", {"frappe": self.store}), patch(
+            "open_practice.registry.audit", audit,
+        ), patch.object(privacy, "_evaluate", return_value=(GUARANTOR, None, None, [PATIENT, GUARANTOR])):
+            result = privacy.resolve(patient, self.actor, role="patient", channel="email",
+                                     contact_ref="synthetic-transport-contact", day="2026-01-11",
+                                     request_id="synthetic-contact-request", tokens=tokens)
+        self.assertEqual(result, {"status": "held", "work_id": WORK})
+        audit.commit_and_anchor(self.practice)
+        sequence, digest = audit.verified_checkpoint(self.practice)
+        self.store.records = snapshot
+        self.store.conf["registry_recovery_quarantine"] = 1
+        return {"expected_sequence": sequence, "expected_digest": digest}
+
+    def test_restores_named_revocation_and_held_delivery_without_field_values(self):
+        expected = self.prepare_protective_snapshot()
+        anchored = audit._anchor_path(self.practice).read_bytes()
+        self.assertNotIn(b"synthetic-revoked@registry.test", anchored)
+        self.assertNotIn(b"synthetic-transport-contact", anchored)
+        self.assertNotIn(self.store.conf["registry_audit_key"].encode(), anchored)
+        result = recovery.replay_registry(self.practice, **expected)
+        self.assertEqual(len(result["replayed_protections"]), 2)
+        self.assertEqual(self.store.records["Registry Staff Grant", GRANT]["active"], 0)
+        self.assertEqual(self.store.records[privacy.HOLD, WORK]["state"], "Open")
+        self.assertEqual(audit.verified_checkpoint(self.practice), (result["sequence"], result["digest"]))
+        self.assertEqual(recovery.replay_registry(self.practice, **expected)["replayed_protections"], [])
+        self.assertEqual(audit._anchor_path(self.practice).read_bytes(), anchored)
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.require_serving()
+
+    def test_replay_clears_stale_delivery_approval(self):
+        expected = self.prepare_protective_snapshot(previously_reviewed=True)
+        recovery.replay_registry(self.practice, **expected)
+        hold = self.store.records[privacy.HOLD, WORK]
+        self.assertEqual((hold["state"], hold["reviewed_channel"], hold["review_digest"]), ("Open", None, None))
+        hold["state"] = "Reviewed"
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.replay_registry(self.practice, **expected)
+
+    def test_wrong_patient_scope_rolls_back_an_already_applied_revocation(self):
+        expected = self.prepare_protective_snapshot()
+        self.store.records["Registry Patient Role", PATIENT]["office"] = "synthetic-other-office"
+        before = deepcopy(self.store.records)
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.replay_registry(self.practice, **expected)
+        self.assertEqual(self.store.records, before)
+        self.assertEqual(self.store.pending, {})
 
     def test_replays_exact_removal_with_original_events_and_keeps_quarantine(self):
         expected, receipt, patient_ref, guarantor_ref, _ = self.prepare_older_snapshot()

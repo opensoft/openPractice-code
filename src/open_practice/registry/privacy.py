@@ -246,7 +246,7 @@ def _review_digest(tokens, work_id, party, relationship, channel, destination):
 def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, tokens):
     """Resolve a current destination or keep review work with the named requester."""
     import frappe
-    from . import audit
+    from . import audit, protective_effects
 
     if not isinstance(role, str) or role not in ROLES or not isinstance(channel, str) or channel not in CHANNELS:
         raise ApiFault(400, "invalid_request")
@@ -268,15 +268,13 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
 
     use_channel = prior.reviewed_channel if prior and prior.state == "Reviewed" else channel
     party, relationship, destination, subjects = _evaluate(patient, role, use_channel, day)
+    reopened = False
     if prior and prior.state == "Reviewed":
         current = destination and _review_digest(tokens, work_id, party, relationship, use_channel, destination)
         if current != prior.review_digest:
             frappe.db.set_value(HOLD, work_id, {"state": "Open", "reviewed_channel": None, "review_digest": None})
             prior.state = "Open"
-            audit.record_event(
-                actor, action="reopen_contact_hold", request_id=request_id, subjects=[work_id, patient_id, party],
-                reason_code="delivery_changed",
-            )
+            reopened = True
     if (prior and prior.state == "Open") or destination is None:
         if not prior:
             frappe.get_doc({
@@ -290,10 +288,15 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
         result = {"status": "permitted", "channel": use_channel, "destination": destination}
     if prior or result["status"] == "held":
         subjects.append(work_id)
-    audit.record_event(
-        actor, action="read_patient", request_id=request_id, subjects=list(dict.fromkeys(subjects)),
-        reason_code="contact_delivery", after={"role": role, "channel": use_channel, "status": result["status"]},
-    )
+    subjects = list(dict.fromkeys(subjects))
+    if result["status"] == "held":
+        protective_effects.record_delivery_hold(actor, work_id, request_id=request_id, subjects=subjects,
+                                                reopened=reopened)
+    else:
+        audit.record_event(
+            actor, action="read_patient", request_id=request_id, subjects=subjects,
+            reason_code="contact_delivery", after={"role": role, "channel": use_channel, "status": result["status"]},
+        )
     return result
 
 

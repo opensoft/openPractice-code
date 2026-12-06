@@ -34,6 +34,16 @@ class ContactPrivacyTests(TestCase):
         policy = instruction("no_home_mail", alternates={"postal_address": relabelled})
         self.assertIsNone(choose_destination("guarantor", "postal_mail", [policy], [], day=DAY, home_addresses=[HOME]))
 
+    def test_inherited_flags_protect_delivery_using_only_the_recipients_alternate(self):
+        self.assertIsNone(choose_destination("patient", "postal_mail", [], [HOME], day=DAY,
+                                             inherited_restrictions={"no_home_mail"}))
+        local = instruction("no_home_mail", alternates={"postal_address": ALT})
+        self.assertEqual(choose_destination("patient", "postal_mail", [local], [HOME], day=DAY,
+                                            inherited_restrictions={"no_home_mail"}), ALT)
+        email = instruction("alternate_channel_only", alternates={"email": EMAIL})
+        self.assertIsNone(choose_destination("guarantor", "email", [email], [], day=DAY,
+                                             inherited_restrictions={"no_email"}))
+
     def test_only_an_explicit_exception_changes_one_roles_rules(self):
         policy = instruction("no_home_mail", role_exception={
             "role": "guarantor", "effective_on": DAY, "effective_through": "2026-01-03",

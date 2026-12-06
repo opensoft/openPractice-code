@@ -36,6 +36,14 @@ class OwnRecordAuthorityTests(TestCase):
         route = route_own_review(PROPOSER, [PROPOSER, duplicate, ACCOUNTANT])
         self.assertEqual(route.mode, "one_person")
 
+    def test_linked_alias_and_their_sponsored_agent_do_not_supply_independence(self):
+        alias = AuthorityMember("alias", "linked-party", "human", ("manager",), act_role="manager")
+        agent = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor="alias")
+        route = route_own_review(PROPOSER, [PROPOSER, alias, agent, ACCOUNTANT],
+                                 proposer_parties={"linked-party"})
+        self.assertEqual((route.mode, route.owner, route.accountant), ("one_person", "staff", "accountant"))
+        self.assertIn({"roster_id": "alias", "roles": ["manager"]}, route.roster_evidence)
+
     def test_agents_block_the_alternative_only_with_an_independent_or_unknown_sponsor(self):
         sponsored = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor="staff")
         self.assertEqual(route_own_review(PROPOSER, [PROPOSER, sponsored, ACCOUNTANT]).mode, "one_person")

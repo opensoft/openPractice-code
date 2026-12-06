@@ -40,7 +40,7 @@ def prepare(patient, review, route):
     practice, patient_id, party = (patient[field] for field in ("practice_id", "patient_id", "party_id"))
     subject = {"practice": practice, "patient": patient_id}
     party_filter = {"practice": practice, "party": party}
-    if frappe.db.get_value("Registry Party", {**party_filter, "name": party}, "kind", for_update=True) != "person":
+    if frappe.db.get_value("Registry Party", {"practice": practice, "name": party}, "kind", for_update=True) != "person":
         raise audit.AuditUnavailable("The subject's party ownership could not be established.")
     pending = frappe.db.get_values(reviews.REVIEW, {**subject, "state": "pending"}, "purpose", for_update=True)
     if _rows(lifecycle.WORK, {**subject, "state": "open"}) or any(

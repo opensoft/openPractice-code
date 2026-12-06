@@ -338,6 +338,7 @@ def verify_setup_binding(site, sites_path):
             ("patient.update", scope.primary_office),
             ("patient.contact.update", scope.primary_office),
             ("patient.coverage.update", scope.primary_office),
+            ("patient.guarantor.update", scope.primary_office),
             ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
@@ -829,6 +830,7 @@ def check_http(base_url, site):
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
     check_guarantor_reuse(registrar, office_staff, other_staff, manager)
+    check_guarantor_assignment(registrar, office_staff)
 
 
 
@@ -908,6 +910,61 @@ def check_guarantor_reuse(registrar, verifier, other_staff, manager):
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-guarantor-reuse", patient_id=patient["patient_id"])
     print("PASS: Verified guarantor reuse preserves party, relationship and named verifier audit")
+
+
+def check_guarantor_assignment(registrar, read_only):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {
+        "practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Child"},
+        "birth_date": "2014-02-01",
+    }
+    match = api_ok(registrar, "search_candidates", identity)
+    patient = api_ok(registrar, "register_patient", {
+        **identity, **scope, "match_check": match["match_check"],
+        "registration_mode": "new_party", "administrative_sex": "unknown",
+    }, key="synthetic-assignment-child")
+    selection = {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]}
+    assert patient["guarantor"] == {"party_id": patient["party_id"], "relationship": "self"}
+    proposed = fact_request(selection, patient["revision"], "guarantor_assignment", "2025-01-01",
+        values={"relationship": "parent", "new_guarantor": {
+            "legal_name": {"single": "Synthetic Assignment Parent"},
+            "contact": {"kind": "email", "address": "parent@registry.test"},
+        }})
+    api_error(read_only, "change_patient_fact", proposed, status=403, code="permission_denied",
+              key="synthetic-assign-unauthorized")
+    created = api_ok(registrar, "change_patient_fact", proposed, key="synthetic-assign-parent")
+    parent = created["fact"]
+    assert parent["party_id"] != patient["party_id"] and parent["relationship"] == "parent"
+    assert api_ok(registrar, "change_patient_fact", proposed, key="synthetic-assign-parent") == {
+        "patient_id": patient["patient_id"], "revision": created["revision"],
+    }
+    parent_match = {
+        "practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Parent"},
+        "birth_date": "1990-01-15",
+    }
+    guarantor, = api_ok(registrar, "search_candidates", parent_match)["guarantors"]
+    assert guarantor["birth_date"] is None and "contact" not in guarantor
+    api_error(registrar, "change_patient_fact",
+              {**proposed, "expected_revision": created["revision"], "effective_on": "2025-02-01"},
+              status=409, code="action_held", key="synthetic-assign-existing-name")
+    replaced = api_ok(registrar, "change_patient_fact", fact_request(
+        selection, created["revision"], "guarantor_assignment", "2025-03-01",
+        action="revise", fact_id=parent["version_id"], values={"relationship": "self"},
+    ), key="synthetic-assign-return-to-self")
+    assert replaced["fact"]["party_id"] == patient["party_id"]
+    at = lambda day: api_ok(registrar, "read_patient", {
+        **selection, "as_of": day, "include_history": True,
+    })
+    assert at("2024-12-31")["guarantor"]["relationship"] == "self"
+    feb = at("2025-02-28")
+    mar = at("2025-03-01")
+    assert feb["guarantor"]["party_id"] == parent["party_id"]
+    assert mar["guarantor"]["party_id"] == patient["party_id"]
+    old, current = mar["guarantor_history"]
+    assert old["version_id"] == parent["version_id"] and old["effective_through"] == "2025-02-28"
+    assert current["effective_on"] == "2025-03-01" and current["effective_through"] is None
+    assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
+    print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
 
 
 def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):

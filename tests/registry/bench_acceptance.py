@@ -985,12 +985,13 @@ if __name__ == PROBE_MODULE:
             events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
             edges = frappe.db.get_values("Registry Same Person Edge", {"practice": practice, "ended_at": ["is", "not set"]},
                                          ["name", "party_a", "party_b", "signer", "evidence_ref"], as_dict=True)
-            assert {frozenset((edge.party_a, edge.party_b)) for edge in edges} == {
-                frozenset((LINKED_GUARANTOR, LINKED_GUARANTOR + "-middle")),
-                frozenset((AUTHORITY_PARTY, LINKED_GUARANTOR + "-middle")),
+            signers = {
+                frozenset((LINKED_GUARANTOR, LINKED_GUARANTOR + "-middle")): GUARANTOR_READER_BINDING,
+                frozenset((AUTHORITY_PARTY, LINKED_GUARANTOR + "-middle")): "synthetic-registered-practice-reader",
             }
+            assert {frozenset((edge.party_a, edge.party_b)) for edge in edges} == set(signers)
             for edge in edges:
-                assert edge.party_a < edge.party_b and edge.signer == "synthetic-registered-practice-reader"
+                assert edge.party_a < edge.party_b and edge.signer == signers[frozenset((edge.party_a, edge.party_b))]
                 event, = [event for event in events if event["event_id"] == edge.evidence_ref]
                 assert event["actor_id"] == edge.signer and event["action"] == "decide_same_person_link"
                 assert {edge.name, edge.party_a, edge.party_b} <= set(event["subjects"])
@@ -2010,13 +2011,17 @@ def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, ma
     for index, parties in enumerate((comparison_parties, [LINKED_GUARANTOR, middle])):
         proposal = propose(parties, str(index))
         assert propose(parties, str(index)) == proposal
-        compared = read(proposal, verifier)
+        approver = verifier if index == 0 else limited
+        compared = read(proposal, approver)
+        assert {side["party_id"] for side in compared["parties"]} == set(parties)
+        if index == 1:
+            assert AUTHORITY_PARTY not in json.dumps(compared) and AUTHORITY_PATIENT not in json.dumps(compared)
         command = decision(proposal, compared)
-        api_error(verifier, "decide_review", {**command, "confirmed_evidence": False},
+        api_error(approver, "decide_review", {**command, "confirmed_evidence": False},
                   status=400, code="invalid_request")
-        approved = api_ok(verifier, "decide_review", command)
+        approved = api_ok(approver, "decide_review", command)
         assert approved["status"] == "approved" and approved["edge_id"]
-        assert api_ok(verifier, "decide_review", command) == approved
+        assert api_ok(approver, "decide_review", command) == approved
     run_audit_fixture(manager, "seed-linked-role-edges")
     first = api_error(registrar, "register_patient", request, status=409, code="linked_patient_role",
                       key="synthetic-linked-role-registration")

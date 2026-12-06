@@ -655,6 +655,33 @@ if __name__ == PROBE_MODULE:
             assert detail["verified_by"] == proof.verifier
             assert detail["source_ref"] == proof.source_ref
             audit.verify_practice(practice)
+        elif action == "inspect-existing-guarantor-assignment":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assigned = frappe.get_doc("Registry Guarantor Assignment", {"practice": practice, "patient": patient_id})
+            account = frappe.get_doc("Registry Guarantor Account", assigned.account_ref)
+            assert account.party == assigned.guarantor_party
+            assert account.contact_kind == "email" and account.contact_value == "parent@registry.test"
+            assert frappe.db.count("Registry Guarantor Account", {"practice": practice, "party": account.party}) == 1
+            originals = frappe.get_all("Registry Guarantor Assignment", filters={
+                "practice": practice, "guarantor_party": account.party, "patient": ["!=", patient_id],
+            }, fields=["name", "account_ref", "relationship", "effective_on"])
+            original, = originals
+            assert original.account_ref == assigned.account_ref
+            assert original.relationship == "parent" and str(original.effective_on) == "2025-01-01"
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                      for row in frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])]
+            verified, = [event for event in events if event["action"] == "verify_guarantor_assignment"
+                         and patient_id in event["subjects"]]
+            saved, = [event for event in events if event["action"] == "change_patient_fact"
+                      and assigned.name in event["subjects"]]
+            proof_id = audit._decrypt_value(practice, saved["values"]["after"])["guarantor_verification"]
+            assert proof_id in saved["subjects"] and proof_id in verified["subjects"]
+            proof = frappe.get_doc("Registry Guarantor Verification", proof_id)
+            assert proof.patient == patient_id and proof.verifier == verified["actor_id"]
+            assert proof.verifier == "synthetic-registered-practice-reader"
+            assert saved["actor_id"] == "synthetic-registered-practice-roster"
+            assert proof.source_ref == "synthetic-existing-guarantor-evidence"
+            audit.verify_practice(practice)
         elif action == "inspect-guarantor-assignment":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             rows = frappe.get_all(
@@ -1044,13 +1071,18 @@ def check_existing_guarantor_assignment(registrar, verifier, manager):
               "effective_on": "2025-06-01", "party_id": parent_party,
               "legal_name": {"single": "Synthetic Assignment Parent"},
               "source_ref": "synthetic-existing-guarantor-evidence"}
+    api_error(verifier, "verify_guarantor_assignment", {
+        **review, "legal_name": {"single": "Synthetic Different Person"},
+    }, status=409, code="action_held", key="synthetic-guarantor-wrong-identity")
+    review["contact"] = {"kind": "email", "address": "verified-but-existing@registry.test"}
     verification = api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification")
     assert api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification") == verification
     api_error(registrar, "verify_guarantor_assignment", review, status=403, code="permission_denied",
               key="synthetic-guarantor-verifier-denied")
 
     values = {"relationship": "parent",
-              "existing_guarantor": {"party_id": parent_party, "evidence_ref": verification["evidence_ref"]}}
+              "existing_guarantor": {"party_id": parent_party, "evidence_ref": verification["evidence_ref"],
+                                     "contact": review["contact"]}}
     command = fact_request(selection, dependent["revision"], "guarantor_assignment", "2025-06-01", values=values)
     command_for_wrong_patient = fact_request(
         old_selection, old_record["revision"], "guarantor_assignment", "2025-06-01",
@@ -1060,7 +1092,14 @@ def check_existing_guarantor_assignment(registrar, verifier, manager):
               status=409, code="action_held", key="synthetic-known-guarantor-other-patient")
     api_error(registrar, "change_patient_fact", {**command, "effective_on": "2025-06-02"},
               status=409, code="action_held", key="synthetic-known-guarantor-other-date")
+    withheld_contact = {"relationship": "parent", "existing_guarantor": {
+        "party_id": parent_party, "evidence_ref": verification["evidence_ref"],
+    }}
+    api_error(registrar, "change_patient_fact", {**command, "values": withheld_contact},
+              status=409, code="action_held", key="synthetic-known-guarantor-altered-contact")
     saved = api_ok(registrar, "change_patient_fact", command, key="synthetic-known-guarantor-assignment")
+    replay = api_ok(registrar, "change_patient_fact", command, key="synthetic-known-guarantor-assignment")
+    assert replay == {"patient_id": saved["patient_id"], "revision": saved["revision"]}
     assert saved["fact"]["party_id"] == parent_party
     assert "account_ref" not in saved["fact"]
     assert api_ok(registrar, "read_patient", selection)["guarantor"] == {

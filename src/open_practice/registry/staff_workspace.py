@@ -76,6 +76,8 @@ def patient_actions(patient):
     verifier = _actor(practice, VERIFY_CAPABILITY, office)
     if verifier is not None and verifier.party_id != patient["party_id"]:
         actions.append("verify_subscriber")
+        if verifier.party_id != patient["guarantor"]["party_id"]:
+            actions.append("verify_guarantor_assignment")
     guarantor_actor = _actor(practice, GUARANTOR_CAPABILITY, office)
     if guarantor_actor is not None and guarantor_actor.party_id not in {
         patient["party_id"], patient["guarantor"]["party_id"],

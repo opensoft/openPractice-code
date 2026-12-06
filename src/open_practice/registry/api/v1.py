@@ -7,7 +7,10 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, guarantor_registration, guarantors, patients, receipts, sessions, staff_workspace, subscribers
+from .. import (
+    audit, contacts, coverage, guarantor_registration, guarantors, patients,
+    receipts, relationship_review, sessions, staff_workspace, subscribers,
+)
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -358,8 +361,18 @@ def _update(payload, practice, request_id):
 def _verify_coverage_subscriber(payload, practice, request_id):
     closed_fields(payload, {"practice_id", "patient_id", "expected_revision",
                             "subscriber", "relationship", "source_ref"})
+    return _verify_relationship(payload, practice, request_id, "subscriber", subscribers.EVIDENCE)
+
+
+def _verify_guarantor_assignment(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id", "expected_revision", "relationship",
+                            "effective_on", "party_id", "legal_name", "source_ref"}, {"birth_date", "contact"})
+    return _verify_relationship(payload, practice, request_id, "guarantor-assignment", guarantors.EVIDENCE)
+
+
+def _verify_relationship(payload, practice, request_id, purpose, doctype):
     patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
-    actor = authorize_request(practice_id=practice, capability=subscribers.VERIFY_CAPABILITY,
+    actor = authorize_request(practice_id=practice, capability=guarantor_registration.VERIFY_CAPABILITY,
                               office_id=patient["office_id"], for_update=True)
     authorize_request(practice_id=practice, capability="patient.read",
                       office_id=patient["office_id"], for_update=True)
@@ -367,24 +380,32 @@ def _verify_coverage_subscriber(payload, practice, request_id):
     expected = opaque_id(payload["expected_revision"])
     tokens = _handle_key()
     key = opaque_id(frappe.request.headers.get("Idempotency-Key"))
-    evidence_id = tokens.fingerprint("subscriber-verification-key", [practice, actor.roster_id, key])
-    intent = tokens.fingerprint("subscriber-verification-intent", payload)
-    saved = frappe.db.get_value(subscribers.EVIDENCE, evidence_id, "intent_digest", for_update=True)
+    evidence_id = tokens.fingerprint(purpose + "-verification-key", [practice, actor.roster_id, key])
+    intent = tokens.fingerprint(purpose + "-verification-intent", payload)
+    action = "verify_coverage_subscriber" if purpose == "subscriber" else "verify_guarantor_assignment"
+    saved = frappe.db.get_value(doctype, evidence_id, "intent_digest", for_update=True)
+    subjects = [patient["patient_id"], evidence_id]
     if saved:
         if not hmac.compare_digest(saved, intent):
             raise ApiFault(409, "idempotency_conflict")
-        _record(actor, "replay_verify_coverage_subscriber", request_id, [patient["patient_id"], evidence_id])
+        _record(actor, "replay_" + action, request_id, subjects)
         return {"evidence_ref": evidence_id}
     if not hmac.compare_digest(expected, patient["revision"]):
         raise ApiFault(409, "stale_revision")
-    checked = subscribers.proposal(patient, actor, payload["relationship"], payload["subscriber"])
-    subscribers.attest(patient, actor, tokens, evidence_id, intent, checked, source)
-    subjects = [patient["patient_id"], evidence_id]
+    relationship = payload["relationship"]
+    after = {"source_ref": source, "relationship": relationship}
+    if purpose == "subscriber":
+        checked = subscribers.proposal(patient, actor, relationship, payload["subscriber"])
+        after["subscriber"] = checked["projection"]
+    else:
+        start = parse_read_date({"as_of": payload["effective_on"]})
+        details = {key: payload[key] for key in ("party_id", "legal_name", "birth_date", "contact") if key in payload}
+        checked = guarantors.verification_proposal(patient, actor, _practice_day(practice), start, relationship, details)
+        after["effective_on"] = start
+    relationship_review.attest(doctype, purpose, patient, actor, tokens, evidence_id, intent, checked, source)
     if checked["party_id"]:
         subjects.append(checked["party_id"])
-    _record(actor, "verify_coverage_subscriber", request_id, subjects,
-            after={"source_ref": source, "subscriber": checked["projection"],
-                   "relationship": checked["relationship"]})
+    _record(actor, action, request_id, subjects, after=after)
     return {"evidence_ref": evidence_id}
 
 
@@ -410,7 +431,7 @@ def _change_fact(payload, practice, request_id):
 
     if kind == "guarantor_assignment":
         command.pop("fact_kind")
-        change = guarantors.change(patient, actor, _practice_day(practice), **command)
+        change = guarantors.change(patient, actor, _practice_day(practice), tokens=tokens, **command)
     elif kind == "coverage":
         command.pop("fact_kind")
         change = coverage.change(patient, actor=actor, tokens=tokens, **command)
@@ -421,6 +442,11 @@ def _change_fact(payload, practice, request_id):
     rows = [*change["before"], *change["after"]]
     subjects = [patient_id, *(row["version_id"] for row in rows)]
     after = {"fact_kind": kind, "facts": change["after"]}
+    if kind == "guarantor_assignment":
+        subjects.extend(row["party_id"] for row in rows)
+        if existing := (command["values"] or {}).get("existing_guarantor"):
+            subjects.append(existing["evidence_ref"])
+            after["guarantor_verification"] = existing["evidence_ref"]
     if kind == "coverage":
         subjects.extend(row["values"]["subscriber_party_id"] for row in rows
                         if row["values"]["subscriber"] != "self")
@@ -521,7 +547,12 @@ def update_patient(request=None):
 
 @frappe.whitelist(methods=["POST"])
 def verify_coverage_subscriber(request=None):
-    return _response(_verify_coverage_subscriber, subscribers.VERIFY_CAPABILITY)
+    return _response(_verify_coverage_subscriber, guarantor_registration.VERIFY_CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def verify_guarantor_assignment(request=None):
+    return _response(_verify_guarantor_assignment, guarantor_registration.VERIFY_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

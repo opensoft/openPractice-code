@@ -60,6 +60,34 @@ const guarantorRelationships = {
   'other': 'Other',
 };
 
+const guarantorIdentityFields = [
+  FieldSpec(
+    'name_format',
+    'Guarantor name format',
+    options: {
+      'structured': 'Given and family names',
+      'single': 'Single legal name',
+    },
+  ),
+  FieldSpec(
+    'given',
+    'Guarantor legal given names (one per line)',
+    multiline: true,
+  ),
+  FieldSpec('family', 'Guarantor legal family name'),
+  FieldSpec('single', 'Guarantor single legal name'),
+  FieldSpec('birth_date', 'Guarantor birth date (optional YYYY-MM-DD)'),
+];
+
+const guarantorContactFields = [
+  FieldSpec(
+    'contact_kind',
+    'Guarantor contact method',
+    options: {'email': 'Email', 'phone': 'Phone'},
+  ),
+  FieldSpec('contact', 'Guarantor email or phone'),
+];
+
 class PatientRecord extends StatefulWidget {
   const PatientRecord({
     required this.api,
@@ -89,6 +117,7 @@ class _PatientRecordState extends State<PatientRecord> {
   String? savedMessage;
   String? pendingIntent;
   String? subscriberEvidence;
+  String? guarantorEvidence;
   String? pendingKey;
   bool includeVersions = false;
   bool busy = true;
@@ -127,6 +156,7 @@ class _PatientRecordState extends State<PatientRecord> {
         if (failure.accessLost) {
           accessLost = true;
           subscriberEvidence = null;
+          guarantorEvidence = null;
           record = null;
           editor = null;
           pendingIntent = null;
@@ -395,25 +425,7 @@ class _PatientRecordState extends State<PatientRecord> {
             'relationship': input['subscriber_relationship'],
             'source_ref': input['source_ref'],
           };
-          final intent = jsonEncode(payload);
-          if (intent != pendingIntent) {
-            pendingIntent = intent;
-            pendingKey = newRequestKey();
-          }
-          _operate(() async {
-            final verified = await widget.api.call(
-              'verify_coverage_subscriber',
-              payload,
-              idempotencyKey: pendingKey,
-            );
-            if (!mounted) return;
-            setState(() {
-              subscriberEvidence = verified['evidence_ref'] as String;
-              editor = null;
-              pendingIntent = null;
-              pendingKey = null;
-            });
-          });
+          _verifyRelationship('verify_coverage_subscriber', payload);
           return null;
         },
       ),
@@ -553,6 +565,114 @@ class _PatientRecordState extends State<PatientRecord> {
     );
   }
 
+  bool _guarantorFieldVisible(FieldSpec field, Record input) =>
+      switch (field.key) {
+        'single' => input['name_format'] == 'single',
+        'given' || 'family' => input['name_format'] != 'single',
+        _ => true,
+      };
+
+  Record? _guarantorName(Record input) {
+    if (input['name_format'] == 'single') {
+      return input['single'] == null ? null : {'single': input['single']};
+    }
+    final given = lines(input['given']);
+    return given.isEmpty || input['family'] == null
+        ? null
+        : {'given': given, 'family': input['family']};
+  }
+
+  Record? _guarantorContact(Record input) {
+    final contact = input['contact'];
+    if (contact == null) return null;
+    final kind = input['contact_kind'];
+    return {
+      'kind': kind,
+      if (kind == 'email') 'address': contact else 'number': contact,
+    };
+  }
+
+  void _verifyRelationship(String method, Record payload) {
+    final intent = jsonEncode(payload);
+    if (intent != pendingIntent) {
+      pendingIntent = intent;
+      pendingKey = newRequestKey();
+    }
+    _operate(() async {
+      final result = await widget.api.call(
+        method,
+        payload,
+        idempotencyKey: pendingKey,
+      );
+      if (!mounted) return;
+      setState(() {
+        final evidence = result['evidence_ref'] as String;
+        if (method == 'verify_guarantor_assignment') {
+          guarantorEvidence = evidence;
+        } else {
+          subscriberEvidence = evidence;
+        }
+        editor = null;
+        pendingIntent = null;
+        pendingKey = null;
+      });
+    });
+  }
+
+  void _verifyGuarantor() {
+    _edit(
+      RecordEditor(
+        fields: [
+          const FieldSpec('party_ref', 'Existing guarantor party reference'),
+          ...guarantorIdentityFields,
+          FieldSpec(
+            'relationship',
+            'Guarantor relationship',
+            options: Map.of(guarantorRelationships)..remove('self'),
+          ),
+          effectiveFrom,
+          const FieldSpec('source_ref', 'Guarantor evidence source reference'),
+          ...guarantorContactFields,
+        ],
+        initial: {
+          'name_format': 'structured',
+          'relationship': 'parent',
+          'effective_on': record!['facts_as_of'],
+          'contact_kind': 'email',
+        },
+        visible: _guarantorFieldVisible,
+        saveLabel: 'Confirm guarantor verification',
+        cancel: _cancel,
+        save: (input) {
+          final name = _guarantorName(input);
+          final start = input['effective_on'];
+          final birth = input['birth_date'];
+          if (name == null ||
+              input['party_ref'] == null ||
+              input['source_ref'] == null ||
+              !validRecordDate(start)) {
+            return 'Enter the party reference, legal name, evidence source, and effective date.';
+          }
+          if (birth != null && !validRecordDate(birth))
+            return 'Enter a valid birth date or leave it empty.';
+          _verifyRelationship('verify_guarantor_assignment', {
+            ..._subject,
+            'expected_revision': record!['revision'],
+            'party_id': input['party_ref'],
+            'legal_name': name,
+            'relationship': input['relationship'],
+            'effective_on': start,
+            'source_ref': input['source_ref'],
+            if (birth != null) 'birth_date': birth,
+            if (_guarantorContact(input) case final Record contact)
+              'contact': contact,
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
   void _editGuarantor() {
     final previous = record!['guarantor_edit'] as Record?;
     final today = record!['facts_as_of'] as String;
@@ -571,31 +691,22 @@ class _PatientRecordState extends State<PatientRecord> {
             options: guarantorRelationships,
           ),
           FieldSpec(
-            'name_format',
-            'Guarantor name format',
+            'selection',
+            'Guarantor record',
             options: {
-              'structured': 'Given and family names',
-              'single': 'Single legal name',
+              'new': 'New person',
+              'existing': 'Verified existing person',
             },
           ),
-          FieldSpec(
-            'given',
-            'Guarantor legal given names (one per line)',
-            multiline: true,
-          ),
-          FieldSpec('family', 'Guarantor legal family name'),
-          FieldSpec('single', 'Guarantor single legal name'),
-          FieldSpec('birth_date', 'Guarantor birth date (optional YYYY-MM-DD)'),
-          FieldSpec(
-            'contact_kind',
-            'Guarantor contact method',
-            options: {'email': 'Email', 'phone': 'Phone'},
-          ),
-          FieldSpec('contact', 'Guarantor email or phone'),
+          FieldSpec('party_ref', 'Existing guarantor party reference'),
+          FieldSpec('evidence_ref', 'Guarantor verification reference'),
+          ...guarantorIdentityFields,
+          ...guarantorContactFields,
           effectiveFrom,
         ],
         initial: {
           'relationship': 'self',
+          'selection': 'new',
           'name_format': 'structured',
           'contact_kind': 'email',
           'effective_on': nextDay,
@@ -604,11 +715,11 @@ class _PatientRecordState extends State<PatientRecord> {
           if (field.key == 'relationship' || field.key == 'effective_on')
             return true;
           if (input['relationship'] == 'self') return false;
-          final single = input['name_format'] == 'single';
+          final existing = input['selection'] == 'existing';
           return switch (field.key) {
-            'single' => single,
-            'given' || 'family' => !single,
-            _ => true,
+            'party_ref' || 'evidence_ref' => existing,
+            'selection' || 'contact' || 'contact_kind' => true,
+            _ => !existing && _guarantorFieldVisible(field, input),
           };
         },
         saveLabel: 'Save guarantor',
@@ -623,30 +734,31 @@ class _PatientRecordState extends State<PatientRecord> {
           }
           final relationship = input['relationship'];
           final values = <String, dynamic>{'relationship': relationship};
-          if (relationship != 'self') {
-            final single = input['name_format'] == 'single';
-            final given = lines(input['given']);
-            if (single
-                ? input['single'] == null
-                : given.isEmpty || input['family'] == null) {
+          if (relationship != 'self' && input['selection'] == 'existing') {
+            if (input['party_ref'] == null || input['evidence_ref'] == null) {
+              return 'Enter the existing party and verification references.';
+            }
+            values['existing_guarantor'] = {
+              'party_id': input['party_ref'],
+              'evidence_ref': input['evidence_ref'],
+              if (_guarantorContact(input) case final Record contact)
+                'contact': contact,
+            };
+          } else if (relationship != 'self') {
+            final name = _guarantorName(input);
+            if (name == null) {
               return 'Enter the guarantor’s full legal name.';
             }
             final birth = input['birth_date'];
             if (birth != null && !validRecordDate(birth))
               return 'Enter a valid birth date or leave it empty.';
-            final contact = input['contact'];
+            final contact = _guarantorContact(input);
             if (contact == null)
               return 'Enter an email address or a phone number.';
-            final kind = input['contact_kind'];
             values['new_guarantor'] = {
-              'legal_name': single
-                  ? {'single': input['single']}
-                  : {'given': given, 'family': input['family']},
+              'legal_name': name,
               if (birth != null) 'birth_date': birth,
-              'contact': {
-                'kind': kind,
-                if (kind == 'email') 'address': contact else 'number': contact,
-              },
+              'contact': contact,
             };
           }
           _save('change_patient_fact', {
@@ -783,6 +895,19 @@ class _PatientRecordState extends State<PatientRecord> {
         const Divider(),
         _heading('Guarantor'),
         Text(_guarantorLabel(selectedGuarantor, patient)),
+        if (_can('verify_guarantor_assignment') || _can('guarantor_update'))
+          SelectableText(
+            'Guarantor party reference ${selectedGuarantor['party_id']}',
+          ),
+        if (_can('verify_guarantor_assignment') && editable)
+          TextButton(
+            onPressed: _verifyGuarantor,
+            child: const Text('Verify guarantor assignment'),
+          ),
+        if (guarantorEvidence != null) ...[
+          const Text('Guarantor verification reference'),
+          SelectableText(guarantorEvidence!),
+        ],
         if (_can('guarantor_update') && editable)
           TextButton(
             onPressed: _editGuarantor,
@@ -794,6 +919,8 @@ class _PatientRecordState extends State<PatientRecord> {
             const Text('No recorded guarantor changes.'),
           for (final row in _rows(patient, 'guarantor_history')) ...[
             Text(_guarantorLabel(row, patient)),
+            if (_can('verify_guarantor_assignment') || _can('guarantor_update'))
+              SelectableText('Guarantor party reference ${row['party_id']}'),
             Text(
               row['effective_through'] == null
                   ? 'From ${row['effective_on']}'

@@ -225,6 +225,51 @@ def verify_guarantor_assignment(page, patient_id):
     ]
     expect(page.get_by_role("heading", name="Guarantor history")).to_be_visible()
     print("Registry staff browser passed parent guarantor assignment, replacement and dated readback.")
+    return assigned["fact"]["party_id"]
+
+
+def verify_existing_guarantor_assignment(browser, patient_id, parent_party):
+    def open_record(login):
+        context, page = open_staff(browser, login, from_home=True)
+        matches = search(page)
+        assert [row["patient_id"] for row in matches["items"]] == [patient_id]
+        button(page, "Synthetic Browser Registry Select patient").click()
+        click_method(page, "Open patient record", "read_patient")
+        return context, page
+
+    def choose(page, label, option):
+        page.get_by_role("button", name=re.compile("^" + label)).click()
+        page.get_by_role("menuitem", name=option, exact=True).click()
+
+    context, page = open_record(OFFICE_REGISTRAR)
+    try:
+        button(page, "Verify guarantor assignment").click()
+        field(page, "Existing guarantor party reference", parent_party)
+        choose(page, "Guarantor name format", "Single legal name")
+        field(page, "Guarantor single legal name", "Synthetic Browser Parent")
+        field(page, "Effective from (YYYY-MM-DD)", "2025-06-01")
+        field(page, "Guarantor evidence source reference", "synthetic-browser-guarantor-source")
+        proof = click_method(page, "Confirm guarantor verification", "verify_guarantor_assignment")
+        expect(page.get_by_text(proof["evidence_ref"], exact=True)).to_be_visible()
+    finally:
+        context.close()
+
+    context, page = open_record(REGISTRAR)
+    try:
+        expect(button(page, "Verify guarantor assignment")).to_have_count(0)
+        button(page, "Change guarantor").click()
+        choose(page, "Guarantor relationship", "Parent")
+        choose(page, "Guarantor record", "Verified existing person")
+        field(page, "Existing guarantor party reference", parent_party)
+        field(page, "Guarantor verification reference", proof["evidence_ref"])
+        field(page, "Effective from (YYYY-MM-DD)", "2025-06-01")
+        assigned = click_method(page, "Save guarantor", "change_patient_fact")
+        assert assigned["fact"]["party_id"] == parent_party
+        expect(page.get_by_text("Synthetic Browser Parent (Parent)", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed verification and assignment of an existing guarantor.")
 
 
 def verify_distinct_registration(browser, original_id):
@@ -386,7 +431,7 @@ def main():
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
         verify_record_editing(page, patient["patient_id"])
         verify_coverage_editing(page, patient["patient_id"])
-        verify_guarantor_assignment(page, patient["patient_id"])
+        parent_party = verify_guarantor_assignment(page, patient["patient_id"])
         assert_no_browser_storage(page)
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()
@@ -396,7 +441,7 @@ def main():
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         button(page, "Synthetic Browser Registry Select patient").click()
         read_only = click_method(page, "Open patient record", "read_patient")
-        assert read_only["staff_actions"] == ["verify_subscriber"]
+        assert read_only["staff_actions"] == ["verify_subscriber", "verify_guarantor_assignment"]
         assert "coverage_payers" not in read_only
         assert list(read_only["coverage_payer_names"].values()) == ["Synthetic Denver Payer"]
         expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
@@ -407,6 +452,7 @@ def main():
         expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
 
+        verify_existing_guarantor_assignment(browser, patient["patient_id"], parent_party)
         verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])
         verify_guarantor_registration(browser)

@@ -1,0 +1,82 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Guarantor Verification",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "field_order": [
+    "practice",
+    "patient",
+    "office",
+    "patient_revision",
+    "proposal_digest",
+    "intent_digest",
+    "source_ref",
+    "verifier",
+    "verifier_role"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Practice"
+    },
+    {
+      "fieldname": "patient",
+      "label": "Patient",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Patient Role"
+    },
+    {
+      "fieldname": "office",
+      "label": "Office",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Office"
+    },
+    {
+      "fieldname": "patient_revision",
+      "label": "Patient revision",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "proposal_digest",
+      "label": "Proposal digest",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "label": "Intent digest",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "label": "Evidence source",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "verifier",
+      "label": "Verifying roster entry",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "verifier_role",
+      "label": "Verifying role",
+      "fieldtype": "Data",
+      "reqd": 1
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "DESC"
+}

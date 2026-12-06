@@ -1,11 +1,8 @@
 """Purpose-bound verification of another person's coverage subscriber identity."""
 
-import hmac
-
 import frappe
 
-from . import patients
-from .guarantor_registration import VERIFY_CAPABILITY
+from . import patients, relationship_review
 from .transport import ApiFault, closed_fields, opaque_id
 
 EVIDENCE = "Registry Subscriber Verification"
@@ -60,32 +57,12 @@ def proposal(patient, actor, relationship, subscriber):
     }
 
 
-def attest(patient, actor, tokens, evidence_id, intent, checked, source):
-    return frappe.get_doc({
-        "doctype": EVIDENCE, "practice": patient["practice_id"], "office": patient["office_id"],
-        "patient": patient["patient_id"], "patient_revision": patient["revision"],
-        "proposal_digest": tokens.fingerprint("subscriber-proposal", checked),
-        "intent_digest": intent, "source_ref": source,
-        "verifier": actor.roster_id, "verifier_role": actor.role,
-    }).insert(ignore_permissions=True, set_name=evidence_id)
-
-
 def resolve(patient, actor, tokens, relationship, subscriber):
     if actor is None or tokens is None or "evidence_ref" not in subscriber:
-        raise ApiFault(409, "action_held")
-    reference = opaque_id(subscriber["evidence_ref"])
-    evidence = frappe.db.get_value(
-        EVIDENCE,
-        {"name": reference, "practice": patient["practice_id"], "patient": patient["patient_id"],
-         "office": patient["office_id"], "patient_revision": patient["revision"]},
-        "proposal_digest", for_update=True,
-    )
-    if not evidence:
         raise ApiFault(409, "action_held")
     checked = proposal(patient, actor, relationship, {
         key: value for key, value in subscriber.items() if key != "evidence_ref"
     })
-    if not hmac.compare_digest(evidence, tokens.fingerprint("subscriber-proposal", checked)):
-        raise ApiFault(409, "action_held")
+    relationship_review.require(EVIDENCE, "subscriber", patient, tokens, subscriber["evidence_ref"], checked)
     party = checked["party_id"] or patients.create_person(patient["practice_id"], checked["identity"]).name
     return checked["projection"], party

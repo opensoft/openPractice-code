@@ -6,12 +6,13 @@ from uuid import uuid4
 
 import frappe
 
-from . import contacts, patients
-from .transport import ApiFault, closed_fields
+from . import contacts, patients, relationship_review
+from .transport import ApiFault, closed_fields, opaque_id
 
 
 ASSIGNMENT = "Registry Guarantor Assignment"
 ACCOUNT = "Registry Guarantor Account"
+EVIDENCE = "Registry Guarantor Verification"
 CAPABILITY = "patient.guarantor.update"
 RELATIONSHIPS = {"self", "parent", "guardian", "spouse", "partner", "adult_child", "other"}
 
@@ -64,7 +65,7 @@ def names(practice, party_ids):
     return {row.name: json.loads(row.legal_name_json) for row in rows}
 
 
-def _account(practice, party, contact=None):
+def _account(practice, party, contact=None, *, require_contact=False):
     previous = frappe.db.get_value(ACCOUNT, {"practice": practice, "party": party}, "name", for_update=True)
     if previous:
         return previous
@@ -73,7 +74,7 @@ def _account(practice, party, contact=None):
         ASSIGNMENT, filters={"practice": practice, "guarantor_party": party},
         pluck="account_ref", distinct=True, order_by="account_ref asc", limit_page_length=2,
     )
-    if len(assigned) > 1:
+    if len(assigned) > 1 or (require_contact and not assigned and contact is None):
         raise ApiFault(409, "action_held")
     kind, value = contact if contact else (None, None)
     return frappe.get_doc({
@@ -82,12 +83,7 @@ def _account(practice, party, contact=None):
     }).insert(ignore_permissions=True, set_name=assigned[0] if assigned else uuid4().hex).name
 
 
-def _new_party(practice, request):
-    closed_fields(request, {"legal_name", "contact"}, {"birth_date"})
-    birth = request.get("birth_date")
-    data = (patients.parse_identity(request["legal_name"], birth) if birth is not None
-            else {**patients.parse_party_name(request["legal_name"]), "birth_date": None})
-    contact = request["contact"]
+def _contact(contact):
     if not isinstance(contact, dict) or contact.get("kind") not in ("email", "phone"):
         raise ApiFault(400, "invalid_request")
     if contact["kind"] == "email":
@@ -98,6 +94,15 @@ def _new_party(practice, request):
         value = contacts.parse_values("phone", {
             "use": "other", "number": contact["number"], "preferred": False,
         })["number"]
+    return contact["kind"], value
+
+
+def _new_party(practice, request):
+    closed_fields(request, {"legal_name", "contact"}, {"birth_date"})
+    birth = request.get("birth_date")
+    data = (patients.parse_identity(request["legal_name"], birth) if birth is not None
+            else {**patients.parse_party_name(request["legal_name"]), "birth_date": None})
+    contact = _contact(request["contact"])
 
     # A matching or unknown birth date requires a verified existing-party decision.
     birth_filter = "AND (birth_date = %s OR birth_date IS NULL)" if birth is not None else ""
@@ -110,13 +115,48 @@ def _new_party(practice, request):
         args,
     ):
         raise ApiFault(409, "action_held")
-    return patients.create_person(practice, data).name, (contact["kind"], value)
+    return patients.create_person(practice, data).name, contact
 
 
-def change(patient, actor, today, *, action, effective_on, effective_through=None, fact_id=None, values=None):
+def _party_proposal(patient, actor, history, today, effective_on, relationship, request):
+    if not isinstance(relationship, str) or relationship not in RELATIONSHIPS - {"self"}:
+        raise ApiFault(400, "invalid_request")
+    party_id = opaque_id(request["party_id"])
+    if party_id == patient["party_id"] or actor.party_id in {
+        party_id, patient["party_id"], effective(patient, history, today)["party_id"],
+        effective(patient, history, effective_on)["party_id"],
+    }:
+        raise ApiFault(409, "action_held")
+    row = frappe.db.get_value(
+        "Registry Party", {"practice": patient["practice_id"], "name": party_id, "kind": "person"},
+        ("modified", "legal_name_key", "birth_date"), as_dict=True, for_update=True,
+    )
+    if row is None:
+        raise ApiFault(409, "action_held")
+    contact = _contact(request["contact"]) if "contact" in request else None
+    return row, {
+        "party_id": party_id, "party_revision": str(row.modified), "effective_on": effective_on,
+        "relationship": relationship, "contact": contact,
+    }
+
+
+def verification_proposal(patient, actor, today, effective_on, relationship, request):
+    closed_fields(request, {"party_id", "legal_name"}, {"birth_date", "contact"})
+    row, checked = _party_proposal(patient, actor, timeline(patient), today, effective_on, relationship, request)
+    birth = request.get("birth_date")
+    identity = (patients.parse_party_name(request["legal_name"]) if birth is None
+                else patients.parse_identity(request["legal_name"], birth))
+    if row.legal_name_key != identity["match_key"] or (
+        row.birth_date and str(row.birth_date) != identity.get("birth_date")
+    ):
+        raise ApiFault(409, "action_held")
+    return checked
+
+
+def change(patient, actor, today, *, tokens, action, effective_on, effective_through=None, fact_id=None, values=None):
     if action not in ("create", "revise") or effective_through is not None:
         raise ApiFault(400, "invalid_request")
-    closed_fields(values, {"relationship"}, {"new_guarantor"})
+    closed_fields(values, {"relationship"}, {"new_guarantor", "existing_guarantor"})
     relationship = values["relationship"]
     if not isinstance(relationship, str) or relationship not in RELATIONSHIPS:
         raise ApiFault(400, "invalid_request")
@@ -135,15 +175,21 @@ def change(patient, actor, today, *, action, effective_on, effective_through=Non
         raise ApiFault(409, "stale_revision")
 
     practice = patient["practice_id"]
+    choices = values.keys() & {"new_guarantor", "existing_guarantor"}
+    if len(choices) != (0 if relationship == "self" else 1):
+        raise ApiFault(400, "invalid_request")
+    existing = "existing_guarantor" in values
     if relationship == "self":
-        if "new_guarantor" in values:
-            raise ApiFault(400, "invalid_request")
         party, contact = patient["party_id"], None
+    elif existing:
+        request = values["existing_guarantor"]
+        closed_fields(request, {"party_id", "evidence_ref"}, {"contact"})
+        _, checked = _party_proposal(patient, actor, history, today, effective_on, relationship, request)
+        relationship_review.require(EVIDENCE, "guarantor-assignment", patient, tokens, request["evidence_ref"], checked)
+        party, contact = checked["party_id"], checked["contact"]
     else:
-        if "new_guarantor" not in values:
-            raise ApiFault(400, "invalid_request")
         party, contact = _new_party(practice, values["new_guarantor"])
-    account = _account(practice, party, contact)
+    account = _account(practice, party, contact, require_contact=existing)
     frappe.get_doc({
         "doctype": ASSIGNMENT, "practice": practice, "patient": patient["patient_id"],
         "guarantor_party": party, "relationship": relationship,

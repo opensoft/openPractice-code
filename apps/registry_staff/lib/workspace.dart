@@ -748,6 +748,13 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                             : () => _openIdentityPage(IdentityPage.reviews),
                         child: const Text('Identity reviews'),
                       ),
+                    if (scope?['can_retire_duplicates'] == true)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => _openIdentityPage(IdentityPage.retirements),
+                        child: Text(IdentityPage.retirements.title),
+                      ),
                     if (scope?['can_read_split_reviews'] == true)
                       TextButton(
                         onPressed: busy

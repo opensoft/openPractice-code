@@ -7,10 +7,11 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from bench_acceptance import (
-    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT,
+    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
+    BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, run_audit_fixture,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_ok, run_audit_fixture,
 )
 
 
@@ -834,6 +835,84 @@ def verify_identity_review_workflow(browser):
     print("Registry staff browser passed named link, ending, and independent split comparison decisions.")
 
 
+def verify_duplicate_retirement_workflow(browser):
+    password = os.environ["REGISTRY_TEST_PASSWORD"]
+    manager = HttpSession(BASE, SITE)
+    manager.login(SYSTEM_MANAGER, password)
+    run_audit_fixture(manager, "seed-browser-retirement")
+    registrar = HttpSession(BASE, SITE)
+    registrar.login(REGISTRAR, password)
+    link_signer = HttpSession(BASE, SITE)
+    link_signer.login(GUARANTOR_READER, password)
+    proposer_context, proposer = open_staff(browser, REGISTRAR)
+    reviewer_context, reviewer = open_staff(browser, OFFICE_REGISTRAR)
+
+    def comparison(page, review_id):
+        queue = click_method(page, "Duplicate retirement reviews", "list_duplicate_reviews")
+        assert any(item["review_id"] == review_id for item in queue["items"])
+        row = page.get_by_role("group", name=f"Review {review_id[:8]}", exact=True)
+        return click_method(page, "Compare records", "read_review", within=row)
+
+    try:
+        proposer.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(proposer, "Legal name", BROWSER_DUPLICATE_NAME)
+        field(proposer, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
+        match, = click_method(proposer, "Search patients", "search_candidates")["items"]
+        assert match["patient_id"] == BROWSER_DUPLICATE_RECORD
+        button(proposer, f"{BROWSER_DUPLICATE_NAME} Select patient").click()
+        record = click_method(proposer, "Open patient record", "read_patient")
+        scope = {"practice_id": record["practice_id"]}
+        expect(button(proposer, "Propose duplicate retirement")).to_have_count(0)
+        link = {**scope, "kind": "same_person_link"}
+        linked = api_ok(registrar, "open_review", {**link, "proposed_action": {
+            "party_ids": [BROWSER_DUPLICATE_RECORD + "-party", BROWSER_STAYING_RECORD + "-party"],
+            "source_ref": "synthetic-browser-duplicate-identity-evidence",
+        }}, key="synthetic-browser-duplicate-same-person")
+        target = {**link, "review_id": linked["review_id"]}
+        compared = api_ok(link_signer, "read_review", target)
+        api_ok(link_signer, "decide_review", {
+            **target, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+            "decision": "approve", "confirmed_evidence": True,
+        })
+        proposer.get_by_role("button", name=re.compile("^Back")).click()
+        click_method(proposer, "Open patient record", "read_patient")
+        button(proposer, "Propose duplicate retirement").click()
+        expect(button(proposer, "Submit retirement review")).to_be_disabled()
+        proposer.get_by_role("button", name=re.compile("^Record to keep")).click()
+        proposer.get_by_role("menuitem", name=f"{BROWSER_STAYING_NAME} · {BROWSER_STAYING_RECORD}", exact=True).click()
+        field(proposer, "Effective date (YYYY-MM-DD)", "2025-06-02")
+        hold = click_method(proposer, "Submit retirement review", "open_review", conflict="dependency_unavailable")
+        expect(proposer.get_by_text(re.compile(f"Work reference {hold['work_id']}"))).to_be_visible()
+        run_audit_fixture(manager, "browser-retirement-evidence")
+        opened = click_method(proposer, "Submit retirement review", "open_review")
+        assert opened["status"] == "pending" and opened["relationship_work_id"]
+        proposer.get_by_role("button", name=re.compile("^Back")).click()
+        assert not comparison(proposer, opened["review_id"])["can_decide"]
+        expect(button(proposer, "Approve retirement")).to_have_count(0)
+
+        details = comparison(reviewer, opened["review_id"])
+        assert details["can_decide"] and details["effective_on"] == "2025-06-02"
+        assert details["duplicate"]["patient_id"] == BROWSER_DUPLICATE_RECORD
+        assert details["staying"]["patient_id"] == BROWSER_STAYING_RECORD
+        expect(reviewer.get_by_text("Record to retire", exact=True)).to_be_visible()
+        expect(reviewer.get_by_text("Record to keep", exact=True)).to_be_visible()
+        expect(button(reviewer, "Approve retirement")).to_be_disabled()
+        reviewer.get_by_role("checkbox", name="I compared the records and confirmed which one stays").click()
+        retired = click_method(reviewer, "Approve retirement", "retire_duplicate")
+        assert not retired["duplicate_active"] and retired["reason_code"] == "duplicate"
+        expect(reviewer.get_by_text("Retirement approved for 2025-06-02.", exact=True)).to_be_visible()
+        updated = api_ok(registrar, "read_patient", {**scope, "patient_id": BROWSER_DUPLICATE_RECORD})
+        staying = api_ok(registrar, "read_patient", {**scope, "patient_id": BROWSER_STAYING_RECORD})
+        assert not updated["active"] and updated["party_id"] == record["party_id"]
+        assert staying["active"] and staying["party_id"] == BROWSER_STAYING_RECORD + "-party"
+        run_audit_fixture(manager, "inspect-browser-retirement", patient_id=retired["review_id"])
+        assert_no_browser_storage(reviewer)
+    finally:
+        proposer_context.close()
+        reviewer_context.close()
+    print("Registry staff browser passed held duplicate work, same-group comparison and named retirement approval.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -907,6 +986,7 @@ def main():
         verify_guarantor_registration(browser)
         verify_staff_identity_group(browser)
         verify_identity_review_workflow(browser)
+        verify_duplicate_retirement_workflow(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

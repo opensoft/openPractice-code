@@ -15,8 +15,14 @@ class RegistryFailure implements Exception {
   final String message;
   final bool accessLost;
   final String? code;
+  final String? workId;
 
-  const RegistryFailure(this.message, {this.accessLost = false, this.code});
+  const RegistryFailure(
+    this.message, {
+    this.accessLost = false,
+    this.code,
+    this.workId,
+  });
 }
 
 /// Same-origin registry access. Session credentials and results are held in memory.
@@ -90,24 +96,30 @@ class RegistryApi {
     }
     final rawCode = message is Map ? message['code'] : null;
     final code = rawCode is String ? rawCode : null;
-    throw RegistryFailure(switch (code) {
-      'invalid_request' => 'Check the required fields and try again.',
-      'refresh_search' =>
-        'Patient matches changed. Search again before registering.',
-      'not_found' => 'The selected record is unavailable in this office.',
-      'session_conflict' =>
-        'This session has moved on. Load sessions to see its current status.',
-      'chart_confirmation_required' =>
-        'Confirm chart completion before wrapping up.',
-      'stale_revision' => 'The record changed. Reload it before editing again.',
-      'coverage_overlap' =>
-        'Coverage with this priority already overlaps these dates.',
-      'action_held' => 'The registry held this action for review.',
-      'linked_patient_role' =>
-        'A linked party already has a patient role. The registry opened work to review the link.',
-      'outcome_indeterminate' =>
-        'The result is pending verification. Check the saved result before retrying.',
-      _ => 'The registry could not complete this request. Try again.',
-    }, code: code);
+    final workId = message is Map ? message['work_id'] : null;
+    throw RegistryFailure(
+      switch (code) {
+        'invalid_request' => 'Check the required fields and try again.',
+        'refresh_search' =>
+          'Patient matches changed. Search again before registering.',
+        'not_found' => 'The selected record is unavailable in this office.',
+        'session_conflict' =>
+          'This session has moved on. Load sessions to see its current status.',
+        'chart_confirmation_required' =>
+          'Confirm chart completion before wrapping up.',
+        'stale_revision' =>
+          'The record changed. Reload it before editing again.',
+        'coverage_overlap' =>
+          'Coverage with this priority already overlaps these dates.',
+        'action_held' => 'The registry held this action for review.',
+        'linked_patient_role' =>
+          'A linked party already has a patient role. The registry opened work to review the link.',
+        'outcome_indeterminate' =>
+          'The result is pending verification. Check the saved result before retrying.',
+        _ => 'The registry could not complete this request. Try again.',
+      },
+      code: code,
+      workId: workId is String ? workId : null,
+    );
   }
 }

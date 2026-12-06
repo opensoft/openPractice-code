@@ -102,6 +102,10 @@ BROWSER_REVIEW_PATIENT = "synthetic-browser-identity-patient"
 BROWSER_REVIEW_GUARANTOR = "synthetic-browser-identity-guarantor"
 DUPLICATE_RECORD = "synthetic-retirement-duplicate"
 STAYING_RECORD = "synthetic-retirement-staying"
+BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
+BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
+BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
+BROWSER_STAYING_NAME = "Synthetic Browser Staying"
 SOLO_RETIREMENT_RECORD = "synthetic-retirement-solo-duplicate"
 SOLO_STAYING_RECORD = "synthetic-retirement-solo-staying"
 RETIREMENT_ACCOUNTANT_USER = "synthetic.retirement-accountant@registry.test"
@@ -1077,15 +1081,25 @@ if __name__ == PROBE_MODULE:
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
-        elif action in {"seed-duplicate-retirement", "seed-solo-retirement"}:
+        elif action in {"seed-duplicate-retirement", "seed-solo-retirement", "seed-browser-retirement"}:
             from open_practice.registry.patients import parse_identity
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             office = frappe.db.get_value("Registry Practice", practice, "primary_office")
-            identity = parse_identity({"single": "Synthetic Retired Duplicate"}, SYNTHETIC_DOB)
-            record_ids = ((DUPLICATE_RECORD, STAYING_RECORD) if action == "seed-duplicate-retirement"
-                          else (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD))
-            for patient in record_ids:
+            role_fixtures = {
+                "seed-duplicate-retirement": (
+                    (DUPLICATE_RECORD, "Synthetic Retired Duplicate"), (STAYING_RECORD, "Synthetic Retired Duplicate"),
+                ),
+                "seed-solo-retirement": (
+                    (SOLO_RETIREMENT_RECORD, "Synthetic Retired Duplicate"),
+                    (SOLO_STAYING_RECORD, "Synthetic Retired Duplicate"),
+                ),
+                "seed-browser-retirement": (
+                    (BROWSER_DUPLICATE_RECORD, BROWSER_DUPLICATE_NAME), (BROWSER_STAYING_RECORD, BROWSER_STAYING_NAME),
+                ),
+            }
+            for patient, name in role_fixtures[action]:
+                identity = parse_identity({"single": name}, SYNTHETIC_DOB)
                 insert_fixture(frappe, "Registry Party", patient + "-party", practice=practice, kind="person",
                                legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
                                birth_date=identity["birth_date"])
@@ -1099,14 +1113,18 @@ if __name__ == PROBE_MODULE:
                                    roster_binding=roster, capability="patient.identity.retire", role="identity_reviewer",
                                    active=1)
         elif action in {"retirement-evidence", "retirement-pending", "retirement-conflict",
-                        "retirement-uncharged", "retirement-unbilled", "retirement-clear", "solo-retirement-evidence"}:
+                        "retirement-uncharged", "retirement-unbilled", "retirement-clear", "solo-retirement-evidence",
+                        "browser-retirement-evidence"}:
             from open_practice.registry.dependencies import EVIDENCE
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
-            if action in {"retirement-evidence", "solo-retirement-evidence"}:
-                record_ids = ((DUPLICATE_RECORD, STAYING_RECORD) if action == "retirement-evidence"
-                              else (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD))
-                for index, patient in enumerate(record_ids):
+            evidence_roles = {
+                "retirement-evidence": (DUPLICATE_RECORD, STAYING_RECORD),
+                "solo-retirement-evidence": (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD),
+                "browser-retirement-evidence": (BROWSER_DUPLICATE_RECORD, BROWSER_STAYING_RECORD),
+            }
+            if action in evidence_roles:
+                for index, patient in enumerate(evidence_roles[action]):
                     remaining = index == 1
                     insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
                                    source_ref="synthetic-controlled-retirement", valid_until=datetime(2099, 1, 1),
@@ -1159,6 +1177,13 @@ if __name__ == PROBE_MODULE:
             assert notice.owner_roster == RETIREMENT_ACCOUNTANT and notice.state == "acknowledged"
             assert any(item["roster_id"] == RETIREMENT_ACCOUNTANT for item in json.loads(notice.roster_json))
             assert "Synthetic Retired Duplicate" not in notice.roster_json
+            audit.verify_practice(practice)
+        elif action == "inspect-browser-retirement":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            review = frappe.get_doc("Registry Person Link Review", patient_id)
+            assert review.state == "approved"
+            assert review.proposer_roster == "synthetic-registered-practice-roster"
+            assert review.decider_roster == "synthetic-registered-practice-reader"
             audit.verify_practice(practice)
         elif action == "inspect-duplicate-retirement":
             from open_practice.frappe_session_desk import APPOINTMENT

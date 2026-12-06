@@ -57,9 +57,13 @@ Future<void> openWorkspace(
             'can_search': false,
             'can_review_identity': true,
             'can_read_split_reviews': true,
+            'can_retire_duplicates': true,
           },
         ],
       });
+    }
+    if (operation == 'retire_duplicate') {
+      expect(request.headers['idempotency-key'], matches(r'^[a-f0-9]{24}$'));
     }
     expect(payload['practice_id'], 'synthetic-practice');
     return dispatch(operation, payload);
@@ -83,6 +87,106 @@ Future<void> tap(WidgetTester tester, String text) async {
 }
 
 void main() {
+  for (final reviewer in [false, true]) {
+    testWidgets(
+      'duplicate retirement uses current signing eligibility: $reviewer',
+      (tester) async {
+        final writes = <Record>[];
+        var blocked = false;
+        final comparison = {
+          'review_id': 'synthetic-retirement',
+          'kind': 'duplicate_retirement',
+          'status': 'pending',
+          'route': 'independent',
+          'review_revision': 'review-version',
+          'effective_on': '2026-01-04',
+          'relationship_work_id': 'relationship-work',
+          'duplicate': {
+            ...parties[0],
+            'patient_id': 'retiring-role',
+            'revision': 'duplicate-version',
+          },
+          'staying': {
+            ...parties[1],
+            'patient_id': 'staying-role',
+            'revision': 'staying-version',
+          },
+        };
+        await openWorkspace(tester, (operation, payload) {
+          switch (operation) {
+            case 'list_duplicate_reviews':
+              return reply({
+                'items': [
+                  {
+                    'review_id': 'synthetic-retirement',
+                    'kind': 'duplicate_retirement',
+                  },
+                ],
+              });
+            case 'read_review':
+              expect(payload['kind'], 'duplicate_retirement');
+              expect(payload['review_id'], 'synthetic-retirement');
+              return reply({
+                ...comparison,
+                'can_decide': reviewer && !blocked,
+                'blocker': blocked ? 'future_appointment' : null,
+                'comparison': reviewer && !blocked ? 'current-proof' : null,
+              });
+            case 'retire_duplicate':
+              writes.add(payload);
+              blocked = true;
+              return http.Response(
+                jsonEncode({
+                  'message': {
+                    'code': 'future_appointment',
+                    'work_id': 'competing-work',
+                  },
+                }),
+                409,
+              );
+            default:
+              throw StateError(operation);
+          }
+        });
+        await tap(tester, 'Duplicate retirement reviews');
+        await tap(tester, 'Compare records');
+        expect(find.text('Record to retire'), findsOneWidget);
+        expect(find.text('Record to keep'), findsOneWidget);
+        expect(find.text('Synthetic Patient Identity'), findsOneWidget);
+        expect(find.text('Synthetic Guarantor Identity'), findsOneWidget);
+        expect(find.text('Effective date 2026-01-04'), findsOneWidget);
+        if (!reviewer) {
+          expect(find.text('Approve retirement'), findsNothing);
+          expect(writes, isEmpty);
+          return;
+        }
+        final approve = find.widgetWithText(FilledButton, 'Approve retirement');
+        expect(tester.widget<FilledButton>(approve).onPressed, isNull);
+        await tap(
+          tester,
+          'I compared the records and confirmed which one stays',
+        );
+        await tap(tester, 'Approve retirement');
+        expect(writes.single, {
+          'practice_id': 'synthetic-practice',
+          'review_id': 'synthetic-retirement',
+          'review_revision': 'review-version',
+          'duplicate_patient_id': 'retiring-role',
+          'staying_patient_id': 'staying-role',
+          'expected_duplicate_revision': 'duplicate-version',
+          'expected_staying_revision': 'staying-version',
+          'effective_on': '2026-01-04',
+          'comparison': 'current-proof',
+          'confirmed_comparison': true,
+        });
+        expect(find.textContaining('future appointment'), findsOneWidget);
+        expect(find.textContaining('competing-work'), findsOneWidget);
+        await tap(tester, 'Reload comparison');
+        expect(find.text('Approve retirement'), findsNothing);
+        expect(writes, hasLength(1));
+      },
+    );
+  }
   for (final reviewer in [false, true]) {
     testWidgets('link comparison uses current signing eligibility: $reviewer', (
       tester,

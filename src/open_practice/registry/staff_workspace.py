@@ -3,6 +3,7 @@
 import frappe
 
 from . import owner_escalations, owner_links, owner_reviews, same_person
+from .duplicate_retirement import CAPABILITY as RETIRE_CAPABILITY
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
@@ -73,6 +74,7 @@ def list_contexts(user):
         )
         wide_search = _allows(practice, "patient.search")
         identity_review = _allows(practice, IDENTITY_REVIEW_CAPABILITY)
+        retire_duplicates = _allows(practice, RETIRE_CAPABILITY)
         setup = frappe.db.get_value(
             SETUP, {"name": bound.setup_source, "connection_status": CONNECTED},
             ("legal_entity_name", "office_name"), as_dict=True,
@@ -88,7 +90,7 @@ def list_contexts(user):
             acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
             actions = owner_actions if office == owner_office else {}
             if not (search or coverage_review or acknowledge or any(actions.values())
-                    or (identity_review and office == owner_office)):
+                    or ((identity_review or retire_duplicates) and office == owner_office)):
                 continue
             contexts.append({
                 "practice_id": practice, "office_id": office,
@@ -101,6 +103,7 @@ def list_contexts(user):
                 "can_read": _allows(practice, "patient.read", office),
                 "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
                 "can_review_identity": identity_review,
+                "can_retire_duplicates": retire_duplicates,
                 "can_read_split_reviews": identity_review or owner_actions["can_manage_owners"],
                 "can_schedule": _allows(practice, "session.schedule", office),
                 **actions,
@@ -125,6 +128,8 @@ def patient_actions(patient):
         )
         if _allows(practice, capability, office)
     ]
+    if patient["active"] and not patient.get("deactivated_on") and _allows(practice, RETIRE_CAPABILITY):
+        actions.append("propose_duplicate_retirement")
     coverage_actor = _actor(practice, COVERAGE_CAPABILITY, office)
     if coverage_actor is not None:
         if not acts_on_own_record(coverage_actor, patient["party_id"]):

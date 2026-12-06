@@ -3,10 +3,12 @@ import 'package:material_ui/material_ui.dart';
 import '../patients/record.dart' show patientName;
 import '../registry_api.dart';
 import 'coverage_reviews.dart' show reviewRoutes;
+import 'duplicate_retirement.dart' show duplicateRetirementIssue;
 
 const _link = 'same_person_link';
 const _end = 'same_person_end';
 const _split = 'split_scope';
+const _retirement = 'duplicate_retirement';
 const _endReasons = {
   'mistaken': 'Link was mistaken',
   'evidence_retracted': 'Evidence was retracted',
@@ -25,6 +27,7 @@ String identityReviewReceipt(Record value) =>
 enum IdentityPage {
   reviews('Identity reviews', 'list_identity_reviews'),
   separated('Separated-record reviews', 'list_split_reviews'),
+  retirements('Duplicate retirement reviews', 'list_duplicate_reviews'),
   links('Active identity links', 'list_active_identity_links');
 
   const IdentityPage(this.title, this.operation);
@@ -140,6 +143,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
           : 'Link records for one person',
     IdentityPage.links => _rows(item, 'parties').map(patientName).join(' · '),
     IdentityPage.separated => 'Separated pairs: ${item['pair_count']}',
+    IdentityPage.retirements => 'Duplicate retirement',
   };
 
   @override
@@ -193,7 +197,8 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                           TextButton(
                             onPressed: busy ? null : () => _open(item),
                             child: Text(switch (widget.page) {
-                              IdentityPage.reviews => 'Compare records',
+                              IdentityPage.reviews ||
+                              IdentityPage.retirements => 'Compare records',
                               IdentityPage.separated => 'View separated pairs',
                               IdentityPage.links => 'Propose ending',
                             }),
@@ -249,9 +254,11 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   bool confirmed = false;
   bool accessLost = false;
   final evidence = TextEditingController();
+  var retirementKey = newRequestKey();
 
   bool get split => widget.kind == _split;
   bool get ending => widget.kind == _end;
+  bool get retirement => widget.kind == _retirement;
   bool get pairList => split && widget.pairId == null;
 
   Record get target => {
@@ -290,7 +297,14 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         error = switch (failure.code) {
           'stale_revision' || 'refresh_search' || 'incomplete_disposition' =>
             'The review changed. Reload the comparison before deciding.',
-          _ => failure.message,
+          _ =>
+            retirement
+                ? duplicateRetirementIssue(
+                        failure.code,
+                        workId: failure.workId,
+                      ) ??
+                      failure.message
+                : failure.message,
         };
       });
       if (failure.accessLost) widget.onAccessLost();
@@ -304,6 +318,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     if (!mounted) return;
     setState(() {
       details = row;
+      if (retirement) retirementKey = newRequestKey();
       confirmed = false;
       evidence.clear();
     });
@@ -311,9 +326,38 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
 
   Future<void> _decide(String decision) => _run(() async {
     final reviewed = details!;
+    final result = retirement
+        ? await _approveRetirement(reviewed)
+        : await _decideIdentity(reviewed, decision);
+    if (!mounted) return;
+    setState(() {
+      receipt = result;
+      confirmed = false;
+      evidence.clear();
+    });
+  });
+
+  Future<Record> _approveRetirement(Record reviewed) {
+    final duplicate = reviewed['duplicate'] as Record;
+    final staying = reviewed['staying'] as Record;
+    return widget.api.call('retire_duplicate', {
+      'practice_id': widget.practiceId,
+      'review_id': widget.reviewId,
+      'review_revision': reviewed['review_revision'],
+      'duplicate_patient_id': duplicate['patient_id'],
+      'staying_patient_id': staying['patient_id'],
+      'expected_duplicate_revision': duplicate['revision'],
+      'expected_staying_revision': staying['revision'],
+      'effective_on': reviewed['effective_on'],
+      'comparison': reviewed['comparison'],
+      'confirmed_comparison': true,
+    }, idempotencyKey: retirementKey);
+  }
+
+  Future<Record> _decideIdentity(Record reviewed, String decision) {
     final work = reviewed['affected_work'] as Record?;
     final release = decision == 'release';
-    final result = await widget.api.call('decide_review', {
+    return widget.api.call('decide_review', {
       ...target,
       'review_revision': reviewed['review_revision'],
       'comparison': reviewed['comparison'],
@@ -333,13 +377,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         },
       },
     });
-    if (!mounted) return;
-    setState(() {
-      receipt = result;
-      confirmed = false;
-      evidence.clear();
-    });
-  });
+  }
 
   Future<void> _openPair(Record pair) async {
     await Navigator.of(context).push<void>(
@@ -384,6 +422,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           ? '$outcome Charge protection remains held.'
           : outcome;
     }
+    if (retirement) return 'Retirement approved for ${value['effective_on']}.';
     if (value['status'] == 'rejected') return 'Review declined.';
     if (!ending) return 'Same-person link approved.';
     return value['split_review_id'] != null
@@ -405,12 +444,29 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
       if (row['reason_code'] case final String reason)
         Text(_endReasons[reason] ?? reason),
       _IdentitySides(
-        parties: _rows(row, 'parties'),
+        parties: retirement
+            ? [row['duplicate'] as Record, row['staying'] as Record]
+            : _rows(row, 'parties'),
+        labels: retirement
+            ? const ['Record to retire', 'Record to keep']
+            : null,
         restrictions: row['restriction_codes'] as Record?,
       ),
+      if (retirement) ...[
+        Text('Effective date ${row['effective_on']}'),
+        if (row['relationship_work_id'] case final String workId)
+          Text(
+            'Coverage, guarantor and preferences review ${_shortRef(workId)}',
+          ),
+        if (duplicateRetirementIssue(row['blocker'] as String?)
+            case final String issue)
+          Text(issue),
+      ],
       if (row['stale_proposal'] == true)
-        const Text(
-          'Identity details changed. Submit a new review from current records.',
+        Text(
+          retirement
+              ? 'The retirement basis changed. Submit a new review from the current records.'
+              : 'Identity details changed. Submit a new review from current records.',
         ),
       if (split && affected != null) ...[
         Text(
@@ -439,6 +495,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           title: Text(
             split
                 ? 'I verified that these are different people'
+                : retirement
+                ? 'I compared the records and confirmed which one stays'
                 : ending
                 ? 'I verified the evidence for ending this link'
                 : 'I verified the matching identity evidence',
@@ -457,17 +515,20 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
               child: Text(
                 split
                     ? 'Release pair protections'
+                    : retirement
+                    ? 'Approve retirement'
                     : ending
                     ? 'Approve ending'
                     : 'Approve link',
               ),
             ),
-            OutlinedButton(
-              onPressed: busy
-                  ? null
-                  : () => _decide(split ? 'retain' : 'reject'),
-              child: Text(split ? 'Keep pair protections' : 'Decline review'),
-            ),
+            if (!retirement)
+              OutlinedButton(
+                onPressed: busy
+                    ? null
+                    : () => _decide(split ? 'retain' : 'reject'),
+                child: Text(split ? 'Keep pair protections' : 'Decline review'),
+              ),
           ],
         ),
       ],
@@ -477,7 +538,13 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: Text(pairList ? 'Separated pairs' : 'Compare identities'),
+      title: Text(
+        pairList
+            ? 'Separated pairs'
+            : retirement
+            ? 'Compare patient records'
+            : 'Compare identities',
+      ),
     ),
     body: Center(
       child: ConstrainedBox(
@@ -507,10 +574,11 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
 }
 
 class _IdentitySides extends StatelessWidget {
-  const _IdentitySides({required this.parties, this.restrictions});
+  const _IdentitySides({required this.parties, this.restrictions, this.labels});
 
   final List<Record> parties;
   final Record? restrictions;
+  final List<String>? labels;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -521,7 +589,7 @@ class _IdentitySides extends StatelessWidget {
         spacing: 12,
         runSpacing: 12,
         children: [
-          for (final party in parties)
+          for (final (index, party) in parties.indexed)
             SizedBox(
               width: width,
               child: Card(
@@ -531,6 +599,7 @@ class _IdentitySides extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (labels case final headings?) Text(headings[index]),
                       Text(
                         patientName(party),
                         style: Theme.of(context).textTheme.titleMedium,
@@ -538,6 +607,8 @@ class _IdentitySides extends StatelessWidget {
                       Text(
                         'Birth date ${party['birth_date'] ?? 'unavailable'}',
                       ),
+                      if (labels != null)
+                        Text('Patient record ${party['patient_id']}'),
                       if (party['role_kinds'] case final List roles
                           when roles.isNotEmpty)
                         Text(roles.join(' · ')),

@@ -3,18 +3,12 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../registry_api.dart';
+import '../reviews/duplicate_retirement.dart';
+import 'identity_label.dart';
 import 'communication_editor.dart';
 import 'record_editor.dart';
 
-String patientName(Record patient) {
-  final name = patient['legal_name'] as Record;
-  return name['single'] as String? ??
-      [
-        ...(name['given'] as List),
-        name['family'],
-        if (name['suffix'] != null) name['suffix'],
-      ].join(' ');
-}
+export 'identity_label.dart' show patientName;
 
 String identityRoleLabel(Record member) => switch (member['role_kind']) {
   'guarantor' => 'Guarantor record',
@@ -1194,6 +1188,26 @@ class _PatientRecordState extends State<PatientRecord> {
   List<Record> _rows(Record values, String key) =>
       ((values[key] as List?) ?? const []).cast<Record>();
 
+  Future<void> _proposeDuplicate(
+    Record duplicate,
+    List<Record> stayingOptions,
+  ) => _operate(() async {
+    final saved = await openDuplicateRetirementProposal(
+      context,
+      api: widget.api,
+      practiceId: widget.practiceId,
+      duplicate: duplicate,
+      stayingOptions: stayingOptions,
+    );
+    if (mounted && saved != null) {
+      final id = saved['review_id'] as String;
+      setState(
+        () => savedMessage =
+            'Duplicate retirement review ${id.substring(0, id.length < 8 ? id.length : 8)} submitted.',
+      );
+    }
+  });
+
   List<Widget> _recordContents(Record patient) {
     final contacts = patient['contacts'] as Record;
     final editable = !busy && !stale && editor == null;
@@ -1212,6 +1226,17 @@ class _PatientRecordState extends State<PatientRecord> {
       for (final row in versions) row['fact_id']: row,
     };
     final identityGroup = patient['identity_group'] as Record?;
+    final stayingOptions = [
+      if (identityGroup != null &&
+          editable &&
+          asOf == null &&
+          _can('propose_duplicate_retirement'))
+        for (final member in _rows(identityGroup, 'members'))
+          if (member['role_kind'] == 'patient' &&
+              member['active'] == true &&
+              member['patient_id'] != patient['patient_id'])
+            member,
+    ];
     return [
       _heading(patientName(patient)),
       Text('Date of birth: ${patient['birth_date']}'),
@@ -1245,6 +1270,11 @@ class _PatientRecordState extends State<PatientRecord> {
               title: Text(patientName(member)),
               subtitle: Text(identityRoleLabel(member)),
             ),
+          ),
+        if (stayingOptions.isNotEmpty)
+          TextButton(
+            onPressed: () => _proposeDuplicate(patient, stayingOptions),
+            child: const Text('Propose duplicate retirement'),
           ),
       ],
       const Divider(height: 36),

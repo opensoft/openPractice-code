@@ -985,6 +985,32 @@ if __name__ == PROBE_MODULE:
             assert any(event["action"] == "open_own_record" and event["actor_id"] == LINKED_STAFF_ROSTER
                        and SAFE_PATIENT in event["subjects"] for event in events)
             audit.verify_practice(practice)
+        elif action == "grant-linked-staff-unlink-review":
+            insert_fixture(frappe, "Registry Staff Grant", "synthetic-linked-own-unlink-grant",
+                           roster_binding=LINKED_STAFF_ROSTER, capability=LINK_REVIEW_GRANT,
+                           role="identity_reviewer", active=1)
+        elif action == "age-and-inspect-split-review":
+            from open_practice.registry.same_person import members, protected_members
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            assert members(practice, SAFE_PATIENT_PARTY) == {SAFE_PATIENT_PARTY}
+            assert members(practice, SAFE_GUARANTOR) == {SAFE_GUARANTOR, SAFE_STAFF_PARTY}
+            assert protected_members(practice, SAFE_PATIENT_PARTY) == {SAFE_PATIENT_PARTY, SAFE_STAFF_PARTY, SAFE_GUARANTOR}
+            split, = frappe.get_all("Registry Split Review", filters={"practice": practice}, fields=["name", "edge"])
+            assert split.name == patient_id
+            pairs = frappe.get_all("Registry Pair Protection", filters={"practice": practice, "split_review": split.name},
+                                   fields=["party_a", "party_b", "state"])
+            assert {(row.party_a, row.party_b, row.state) for row in pairs} == {
+                (*sorted((SAFE_PATIENT_PARTY, other)), "open") for other in (SAFE_STAFF_PARTY, SAFE_GUARANTOR)
+            }
+            edge = frappe.get_doc("Registry Same Person Edge", split.edge)
+            assert edge.ended_at and edge.end_reason == "mistaken" and edge.end_event
+            assert edge.signer == edge.end_signer == "synthetic-registered-practice-reader"
+            assert edge.evidence_ref != edge.end_event
+            assert not frappe.db.exists("Registry Patient Role", {"practice": practice, "party": SAFE_GUARANTOR})
+            audit.verify_practice(practice)
+            frappe.db.set_value("Registry Split Review", split.name, "due_at", datetime(2024, 1, 1))
+        elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
         elif action == "seed-link-race-party":
@@ -1469,7 +1495,7 @@ def check_http(base_url, site, sites_path):
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
-    check_linked_safeguards(registrar, office_staff, manager, password)
+    check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -2120,7 +2146,7 @@ def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, ma
     print("PASS: Transitive same-person role guard preserves existing records and creates one audited hold")
 
 
-def check_linked_safeguards(registrar, reviewer, manager, password):
+def check_linked_safeguards(registrar, reviewer, limited, manager, password):
     run_audit_fixture(manager, "seed-linked-safeguards-roster")
     staff = HttpSession(registrar.base_url, registrar.site)
     staff.login(RACE_REGISTRAR, password)
@@ -2130,6 +2156,7 @@ def check_linked_safeguards(registrar, reviewer, manager, password):
     patient = {**scope, "patient_id": SAFE_PATIENT}
     child = {**scope, "patient_id": SAFE_CHILD}
     link = {**scope, "kind": "same_person_link"}
+    edges = {}
     for other in (SAFE_STAFF_PARTY, SAFE_GUARANTOR):
         proposal = api_ok(registrar, "open_review", {
             **link, "proposed_action": {"party_ids": [SAFE_PATIENT_PARTY, other],
@@ -2137,10 +2164,11 @@ def check_linked_safeguards(registrar, reviewer, manager, password):
         }, key="synthetic-safeguards-link-" + other)
         review = {**link, "review_id": proposal["review_id"]}
         compared = api_ok(reviewer, "read_review", review)
-        assert api_ok(reviewer, "decide_review", {
+        edges[other] = api_ok(reviewer, "decide_review", {
             **review, "review_revision": proposal["review_revision"], "decision": "approve",
             "comparison": compared["comparison"], "confirmed_evidence": True,
-        })["status"] == "approved"
+        })
+        assert edges[other]["status"] == "approved"
     home = {"use": "home", "lines": ["72 Synthetic Linked Road"], "city": "Denver", "region": "CO",
             "country": "US", "postal_code": "80202", "preferred": True}
     initial = api_ok(registrar, "read_patient", patient)
@@ -2220,6 +2248,81 @@ def check_linked_safeguards(registrar, reviewer, manager, password):
     assert api_ok(registrar, "decide_owner_link_review", owner_decision)["status"] == "approved"
     run_audit_fixture(manager, "inspect-linked-safeguards")
     print("PASS: Signed groups carry contact restrictions and govern linked coverage, guarantor and owner actions")
+    check_safe_link_ending(registrar, staff, reviewer, limited, manager, scope, edges)
+    run_audit_fixture(manager, "finish-linked-safeguards")
+
+
+def check_safe_link_ending(registrar, staff, reviewer, limited, manager, scope, edges):
+    link = {**scope, "kind": "same_person_link"}
+    third = api_ok(registrar, "open_review", {**link, "proposed_action": {
+        "party_ids": [SAFE_GUARANTOR, SAFE_STAFF_PARTY], "source_ref": "synthetic-redundant-edge-review",
+    }}, key="synthetic-redundant-edge")
+    target = {**link, "review_id": third["review_id"]}
+    comparison = api_ok(limited, "read_review", target)["comparison"]
+    api_ok(limited, "decide_review", {
+        **target, "review_revision": third["review_revision"], "decision": "approve",
+        "comparison": comparison, "confirmed_evidence": True,
+    })
+    run_audit_fixture(manager, "grant-linked-staff-unlink-review")
+    end = {**scope, "kind": "same_person_end"}
+
+    def end_edge(other):
+        original = edges[other]
+        proposal = api_ok(staff, "open_review", {**end, "proposed_action": {
+            "edge_id": original["edge_id"], "expected_revision": original["edge_revision"],
+            "reason_code": "mistaken", "source_ref": "synthetic-end-link-evidence",
+        }}, key="synthetic-end-" + other)
+        target = {**end, "review_id": proposal["review_id"]}
+        compared = api_ok(reviewer, "read_review", target)
+        assert compared["can_decide"] and compared["edge_id"] == original["edge_id"]
+        assert not api_ok(staff, "read_review", target)["can_decide"]
+        command = {**target, "review_revision": proposal["review_revision"], "decision": "approve",
+                   "comparison": compared["comparison"], "confirmed_evidence": True}
+        api_error(staff, "decide_review", command, status=409, code="action_held")
+        result = api_ok(reviewer, "decide_review", command)
+        assert result == api_ok(reviewer, "decide_review", command)
+        assert result["status"] == "approved" and result["edge_id"] == original["edge_id"]
+        return result
+
+    assert not end_edge(SAFE_STAFF_PARTY)["split_review_id"]
+    assert api_ok(registrar, "list_split_reviews", scope)["items"] == []
+    patient = {**scope, "patient_id": SAFE_PATIENT}
+    before = api_ok(registrar, "read_patient", patient)
+    email = api_ok(registrar, "change_patient_fact", fact_request(
+        patient, before["revision"], "email", "2025-01-01", values={"address": "synthetic-split-patient@registry.test"},
+    ), key="synthetic-split-patient-email")
+    assert api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-redundant-path-email",
+    })["status"] == "held"
+    split = end_edge(SAFE_GUARANTOR)["split_review_id"]
+    assert split
+    held = api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-split-path-email",
+    })
+    assert held["status"] == "held" and "destination" not in held
+    api_error(staff, "change_patient_fact", fact_request(patient, email["revision"], "coverage", "2025-01-01", values={
+        "payer_party_id": SCOPE_PAYER, "member_id": "SYNTHETIC-SPLIT-HOLD", "priority": "secondary",
+        "subscriber": "self", "relationship": "self",
+    }), status=409, code="action_held", key="synthetic-split-own-conflict")
+    identity = {**scope, "legal_name": {"single": "Synthetic Linked Guarantor Record"}, "birth_date": SYNTHETIC_DOB}
+    registration_scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    found = api_ok(registrar, "search_candidates", identity)
+    candidate, = found["guarantors"]
+    checked, = api_ok(reviewer, "search_candidates", identity)["guarantors"]
+    evidence = api_ok(reviewer, "verify_guarantor_match", {
+        **registration_scope, "candidate_token": checked["candidate_token"],
+        "method": "identity_document_and_prior_record", "source_ref": "synthetic-unlink-role-proof",
+    }, key="synthetic-split-guarantor-proof")
+    api_error(registrar, "register_patient", {**registration_scope, **identity,
+        "match_check": found["match_check"], "registration_mode": "reuse_party",
+        "candidate_token": candidate["candidate_token"], "administrative_sex": "unknown",
+        "evidence_ref": evidence["evidence_ref"],
+    }, status=409, code="linked_patient_role", key="synthetic-split-role-hold")
+    run_audit_fixture(manager, "age-and-inspect-split-review", patient_id=split)
+    item, = api_ok(registrar, "list_split_reviews", scope)["items"]
+    assert item["review_id"] == split and item["past_due"] and item["status"] == "pending" and item["pair_count"] == 2
+    assert SAFE_PATIENT_PARTY not in json.dumps(item) and SAFE_GUARANTOR not in json.dumps(item)
+    print("PASS: Signed link ending preserves alternate paths and holds separated pairs for independent review")
 
 
 def check_same_person_registration_race(registrar, verifier, manager, sites_path):

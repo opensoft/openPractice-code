@@ -61,6 +61,8 @@ def button(page, label):
 def field(page, label, value):
     target = page.get_by_role("textbox", name=label, exact=True)
     target.click()
+    # Flutter attaches the inline editor to a form when it receives focus.
+    expect(target).to_have_attribute("form", re.compile(".+"))
     target.fill(value)
     expect(target).to_have_value(value)
 
@@ -607,11 +609,23 @@ def verify_owner_workspace(browser):
     def open_as(user):
         return open_staff(browser, user, practice=FUTURE_SCOPE_ENTITY)
 
+    def owner_field(page, label, value):
+        # The web engine can replace its focused input as a dialog settles.
+        target = page.get_by_role("textbox", name=label, exact=True)
+        target.click()
+        expect(target).to_be_focused()
+        for _ in range(3):
+            target.press("ControlOrMeta+a")
+            target.press_sequentially(value, delay=15)
+            if target.input_value() == value:
+                break
+        expect(target).to_have_value(value)
+
     def record(page, party, day):
         button(page, "Record owner").click()
-        field(page, "Owner party reference", party)
-        field(page, "First active date (YYYY-MM-DD)", day)
-        field(page, "Evidence reference", "synthetic-browser-owner-source")
+        owner_field(page, "Owner party reference", party)
+        owner_field(page, "First active date (YYYY-MM-DD)", day)
+        owner_field(page, "Evidence reference", "synthetic-browser-owner-source")
         return click_method(page, "Save owner record", "change_owner_link")
 
     def owner_card(page, link):
@@ -630,8 +644,8 @@ def verify_owner_workspace(browser):
         click_method(page, "Practice owners", "list_owner_links")
         own = record(page, OWNER_SOLE_PARTY, "2025-11-01")
         owner_card(page, own).get_by_role("button", name="Correct start date").click()
-        field(page, "First active date (YYYY-MM-DD)", "2025-11-02")
-        field(page, "Evidence reference", "synthetic-browser-owner-date")
+        owner_field(page, "First active date (YYYY-MM-DD)", "2025-11-02")
+        owner_field(page, "Evidence reference", "synthetic-browser-owner-date")
         proposed = click_method(page, "Submit for review", "open_owner_link_review")
         assert proposed["status"] == "pending" and proposed["route"] == "independent"
         page.reload()
@@ -658,11 +672,11 @@ def verify_owner_workspace(browser):
         assert saved["effective_on"] == "2025-11-01" and saved["requires_own_review"]
         added = record(page, OWNER_BROWSER_PARTY, "2025-11-01")
         owner_card(page, added).get_by_role("button", name="End ownership").click()
-        field(page, "First inactive date (YYYY-MM-DD)", "2025-12-01")
-        field(page, "Evidence reference", "synthetic-browser-owner-error-evidence")
+        owner_field(page, "First inactive date (YYYY-MM-DD)", "2025-12-01")
+        owner_field(page, "Evidence reference", "synthetic-browser-owner-error-evidence")
         page.get_by_role("button", name=re.compile("^Ending reason")).click()
         page.get_by_role("menuitem", name="Recorded in error", exact=True).click()
-        field(page, "Describe the ownership error", "Synthetic owner registration correction")
+        owner_field(page, "Describe the ownership error", "Synthetic owner registration correction")
         error_review = click_method(page, "Submit for review", "open_owner_link_review")
         assert error_review["status"] == "pending"
     finally:
@@ -684,7 +698,7 @@ def verify_owner_workspace(browser):
         work = click_method(page, "Owner notice work", "list_owner_notice_work")
         assert work["items"] and {item["review_id"] for item in work["items"]} == {error_review["review_id"]}
         assert all(set(item) == {"work_id", "review_id", "owner_roster", "status"} for item in work["items"])
-        expect(page.get_by_text("Notice undelivered", exact=True).first).to_be_visible()
+        expect(page.get_by_role("group", name=re.compile("^Notice undelivered")).first).to_be_visible()
         assert_no_browser_storage(page)
     finally:
         context.close()

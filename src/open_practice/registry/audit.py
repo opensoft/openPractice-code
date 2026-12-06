@@ -242,6 +242,22 @@ def _verify_event(practice_id, row, expected_sequence, *, previous=None, verify_
         raise AuditUnavailable("Registry audit event failed verification.") from None
 
 
+def read_event_after(practice_id, event_id, *, action, subjects):
+    """Read an authenticated payload for a previously scoped internal command."""
+    row = frappe.db.get_value(
+        _EVENT, {"name": event_id, "practice": practice_id},
+        ["name", "sequence", "event_mac", "metadata"], as_dict=True, for_update=True,
+    )
+    if not row:
+        raise AuditUnavailable("Registry audit event is unavailable.")
+    _verify_event(practice_id, row, int(row["sequence"]), verify_values=False)
+    metadata = json.loads(row["metadata"])
+    after = metadata["values"].get("after")
+    if metadata["action"] != action or metadata["subjects"] != subjects or not after:
+        raise AuditUnavailable("Registry audit event does not match the requested command.")
+    return _decrypt_value(practice_id, after)
+
+
 def _verify_tail(practice_id, checkpoint):
     sequence, previous_digest = checkpoint
     if sequence:

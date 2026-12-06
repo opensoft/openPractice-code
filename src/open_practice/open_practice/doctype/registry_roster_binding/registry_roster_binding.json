@@ -9,7 +9,8 @@
     "practice",
     "party_id",
     "actor_kind",
-    "active"
+    "active",
+    "sponsor_roster"
   ],
   "fields": [
     {
@@ -45,6 +46,12 @@
       "fieldtype": "Check",
       "label": "Active",
       "default": "1"
+    },
+    {
+      "fieldname": "sponsor_roster",
+      "fieldtype": "Link",
+      "label": "Sponsoring Roster Entry",
+      "options": "Registry Roster Binding"
     }
   ],
   "permissions": [],

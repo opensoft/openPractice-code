@@ -202,12 +202,14 @@ def project(patient, *, as_of, include_history=False):
     return sorted(current, key=lambda version: PRIORITIES.index(version["values"]["priority"]))
 
 
-def _transition(patient, action, start, through, values, previous, actor, tokens):
+def _transition(patient, action, start, through, values, previous, actor, tokens, *, reviewed_self):
     if action == "create":
         return True, through, _values(patient, values, actor=actor, tokens=tokens)
 
     existing = json.loads(previous["values_json"])
-    if actor is not None and actor.party_id == existing["subscriber_party_id"]:
+    if reviewed_self and existing["subscriber"] != "self":
+        raise ApiFault(409, "action_held")
+    if not reviewed_self and actor is not None and actor.party_id == existing["subscriber_party_id"]:
         raise ApiFault(409, "action_held")
     previous_start, previous_end = previous["effective_on"], previous["effective_through"]
     if start < previous_start:
@@ -285,10 +287,11 @@ def _write_event(patient, row, predecessor):
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
 
 
-def change(patient, *, action, effective_on, effective_through=None, fact_id=None, values=None,
-           actor=None, tokens=None):
-    """Append a coverage version and local event under the caller's practice lock."""
-    import frappe
+def _plan_change(patient, *, action, effective_on, effective_through, fact_id, values, actor, tokens, reviewed_self):
+    if reviewed_self and values is not None and (
+        values.get("subscriber") != "self" or values.get("relationship") != "self"
+    ):
+        raise ApiFault(409, "action_held")
 
     if not isinstance(action, str) or action not in ACTIONS:
         raise ApiFault(400, "invalid_request")
@@ -309,7 +312,9 @@ def change(patient, *, action, effective_on, effective_through=None, fact_id=Non
             raise ApiFault(404, "not_found")
         previous = lineage[-1]
 
-    active, through, data = _transition(patient, action, start, through, values, previous, actor, tokens)
+    active, through, data = _transition(
+        patient, action, start, through, values, previous, actor, tokens, reviewed_self=reviewed_self,
+    )
     if active:
         _check_priority(timelines, fact_id, start, through, data["priority"])
 
@@ -318,6 +323,23 @@ def change(patient, *, action, effective_on, effective_through=None, fact_id=Non
         "effective_on": start, "effective_through": through, "active": int(active),
         "values_json": json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
     }
+    return record, previous
+
+
+def validate_own_review(patient, command, actor, tokens):
+    """Validate proposed self-subscriber coverage without changing the record."""
+    _plan_change(patient, actor=actor, tokens=tokens, reviewed_self=True, **command)
+
+
+def change(patient, *, action, effective_on, effective_through=None, fact_id=None, values=None,
+           actor=None, tokens=None, reviewed_self=False):
+    """Append a coverage version and local event under the caller's practice lock."""
+    import frappe
+
+    record, previous = _plan_change(
+        patient, action=action, effective_on=effective_on, effective_through=effective_through,
+        fact_id=fact_id, values=values, actor=actor, tokens=tokens, reviewed_self=reviewed_self,
+    )
     new_version = uuid4().hex
     frappe.get_doc({"doctype": VERSION, **_scope(patient), **record}).insert(
         ignore_permissions=True, set_name=new_version

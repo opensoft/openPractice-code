@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, patients,
-    privacy, receipts, relationship_review, sessions, staff_workspace, subscribers,
+    privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -506,12 +506,24 @@ def _change_fact(payload, practice, request_id):
     if not hmac.compare_digest(expected, patient["revision"]):
         raise ApiFault(409, "stale_revision")
 
+    result = _apply_fact_change(patient, actor, command, request_id, tokens,
+                                relationship_id=relationship_id, recipient=recipient)
+    receipts.record(saved_name, intent, patient_id)
+    return result
+
+
+def _apply_fact_change(patient, actor, command, request_id, tokens, *,
+                       relationship_id=None, recipient=None, review_id=None):
+    practice, patient_id = patient["practice_id"], patient["patient_id"]
+    kind = command["fact_kind"]
     if kind == "guarantor_assignment":
         command.pop("fact_kind")
         change = guarantors.change(patient, actor, _practice_day(practice), tokens=tokens, **command)
     elif kind == "coverage":
         command.pop("fact_kind")
-        change = coverage.change(patient, actor=actor, tokens=tokens, **command)
+        change = coverage.change(
+            patient, actor=actor, tokens=tokens, reviewed_self=review_id is not None, **command,
+        )
     elif kind == privacy.KIND:
         command.pop("fact_kind")
         change = privacy.change({**patient, "party_id": recipient}, **command)
@@ -536,6 +548,8 @@ def _change_fact(payload, practice, request_id):
             subjects.append(existing["evidence_ref"])
             after["guarantor_verification"] = existing["evidence_ref"]
     if kind == "coverage":
+        if review_id is not None:
+            subjects.append(review_id)
         subjects.extend(row["values"]["subscriber_party_id"] for row in rows
                         if row["values"]["subscriber"] != "self")
         subscriber = (command["values"] or {}).get("subscriber")
@@ -546,8 +560,60 @@ def _change_fact(payload, practice, request_id):
         actor, "change_patient_fact", request_id, list(dict.fromkeys(subjects)),
         before={"fact_kind": kind, "facts": change["before"]}, after=after,
     )
-    receipts.record(saved_name, intent, patient_id)
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
+
+
+def _open_own_record_review(payload, practice, request_id):
+    proposed, command = reviews.parse_proposal(payload)
+    actors = _actors(practice, reviews.CAPABILITY)
+    patient = patients.get_patient(practice, opaque_id(proposed["patient_id"]))
+    actor = _actor_for(actors, patient["office_id"])
+    return reviews.open_review(
+        patient, actor, proposed, command, tokens=_handle_key(), request_id=request_id,
+        key=frappe.request.headers.get("Idempotency-Key"),
+    )
+
+
+def _read_own_record_review(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "review_id"})
+    actors = _actors(practice, reviews.CAPABILITY)
+    review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
+    return reviews.read_review(review, actor, tokens=_handle_key(), request_id=request_id)
+
+
+def _decide_own_record_review(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
+    actors = _actors(practice, reviews.CAPABILITY)
+    review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
+    tokens = _handle_key()
+
+    def apply_coverage(patient, decider, command, *, review_id):
+        return _apply_fact_change(patient, decider, {"fact_kind": "coverage", **command},
+                                  request_id, tokens, review_id=review_id)
+
+    return reviews.decide_review(
+        review, actor, revision=payload["review_revision"], decision=payload["decision"], tokens=tokens,
+        request_id=request_id, apply_coverage=apply_coverage,
+    )
+
+
+def _list_own_record_notices(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    actor = authorize_request(
+        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY, office_id=opaque_id(payload["office_id"]),
+        for_update=True,
+    )
+    after = opaque_id(payload["after"]) if "after" in payload else None
+    return reviews.list_notices(actor, after=after, request_id=request_id)
+
+
+def _acknowledge_own_record_notice(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id", "notice_id"})
+    actor = authorize_request(
+        practice_id=practice, capability=reviews.ACCOUNTANT_CAPABILITY, office_id=opaque_id(payload["office_id"]),
+        for_update=True,
+    )
+    return reviews.acknowledge(actor, payload["notice_id"], request_id=request_id)
 
 
 def _read_guarantor_communication(payload, practice, request_id):
@@ -704,6 +770,31 @@ def verify_guarantor_assignment(request=None):
 @frappe.whitelist(methods=["POST"])
 def change_patient_fact(request=None):
     return _response(_change_fact, fact_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def open_review(request=None):
+    return _response(_open_own_record_review, reviews.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def read_review(request=None):
+    return _response(_read_own_record_review, reviews.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def decide_review(request=None):
+    return _response(_decide_own_record_review, reviews.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_review_notices(request=None):
+    return _response(_list_own_record_notices, reviews.ACCOUNTANT_CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def acknowledge_review_notice(request=None):
+    return _response(_acknowledge_own_record_notice, reviews.ACCOUNTANT_CAPABILITY, office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])

@@ -726,7 +726,8 @@ if __name__ == PROBE_MODULE:
             frappe.db.commit()
         elif action == "inspect-own-coverage-review":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
-            rows = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            rows = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"],
+                                  order_by="sequence asc")
             events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata for row in rows]
             approved = [event for event in events if event["action"] == "decide_own_record"]
             assert [event["actor_id"] for event in approved] == [

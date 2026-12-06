@@ -1,0 +1,270 @@
+"""Own-coverage review, accountable decision and accountant acknowledgement."""
+
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+import hmac
+import json
+from uuid import uuid4
+
+import frappe
+
+from . import audit, coverage, patients
+from .authority import AuthorityMember, route_own_review
+from .fact_commands import parse_fact_command
+from .transport import ApiFault, closed_fields, opaque_id
+
+
+CAPABILITY = "patient.coverage.update"
+ACCOUNTANT_CAPABILITY = "registry.review.accountant"
+ACCOUNTANT_ROLE = "outside_accountant"
+REVIEW = "Registry Own Record Review"
+NOTICE = "Registry Review Notice"
+
+
+def _now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _due():
+    # Until a practice work-inbox policy is configured, use a one-day review target.
+    return _now() + timedelta(days=1)
+
+
+def _instant(value):
+    return value.isoformat(timespec="seconds") + "Z"
+
+
+def _roster(practice, office):
+    bindings = frappe.db.get_values(
+        "Registry Roster Binding", {"practice": practice, "active": 1},
+        ["name", "user", "party_id", "actor_kind", "sponsor_roster"],
+        as_dict=True, order_by="name asc", for_update=True,
+    )
+    if not bindings:
+        return []
+    grants = frappe.db.get_values(
+        "Registry Staff Grant", {"roster_binding": ["in", [row.name for row in bindings]], "active": 1},
+        ["roster_binding", "role", "office", "capability"], order_by="name asc", as_dict=True, for_update=True,
+    )
+    enabled = {row[0] for row in frappe.db.get_values(
+        "User", {"name": ["in", list({row.user for row in bindings})], "enabled": 1}, "name", for_update=True,
+    )}
+    by_binding = defaultdict(list)
+    for grant in grants:
+        by_binding[grant.roster_binding].append(grant)
+    occurrences = Counter(row.user for row in bindings)
+    roster = []
+    for row in bindings:
+        recipes = by_binding[row.name]
+        allowed = [grant for grant in recipes if not grant.office or grant.office == office]
+        # Human authorization also requires a unique active binding and account.
+        can_act = row.actor_kind == "agent" or (row.user in enabled and occurrences[row.user] == 1)
+        role = next((grant.role for grant in allowed if grant.capability == CAPABILITY), None) if can_act else None
+        accountant = row.actor_kind == "human" and can_act and any(
+            grant.capability == ACCOUNTANT_CAPABILITY and grant.role == ACCOUNTANT_ROLE for grant in allowed
+        )
+        roster.append(AuthorityMember(
+            row.name, row.party_id, row.actor_kind, tuple(sorted({grant.role for grant in recipes})),
+            act_role=role, accountant=accountant, sponsor=row.sponsor_roster,
+        ))
+    return roster
+
+
+def _route(practice, office, proposer_id, subject_party):
+    roster = _roster(practice, office)
+    proposer = next((member for member in roster if member.roster_id == proposer_id), None)
+    if not proposer or proposer.kind != "human" or proposer.party_id != subject_party or not proposer.act_role:
+        raise ApiFault(409, "action_held")
+    return route_own_review(proposer, roster)
+
+
+def _get(practice, review_id):
+    review = frappe.db.get_value(
+        REVIEW, {"practice": practice, "name": opaque_id(review_id)}, "*", as_dict=True, for_update=True,
+    )
+    if not review:
+        raise ApiFault(404, "not_found")
+    return review
+
+
+def _subject(review):
+    patient = patients.get_patient(review.practice, review.patient)
+    if patient["party_id"] != review.subject_party or patient["office_id"] != review.office:
+        raise ApiFault(409, "stale_revision")
+    return patient
+
+
+def _summary(review, route=None):
+    return {
+        "review_id": review.name, "review_revision": review.revision, "status": review.state,
+        "route": route.mode if route else review.route,
+        "owner_roster": route.owner if route else review.owner_roster,
+        "due_at": _instant(review.due_at),
+        "past_due": review.state == "pending" and _now() > review.due_at,
+    }
+
+
+def parse_proposal(payload):
+    closed_fields(payload, {"practice_id", "kind", "proposed_action", "reason_code"})
+    if payload["kind"] != "own_record" or payload["reason_code"] != "request_coverage_change":
+        raise ApiFault(400, "invalid_request")
+    proposed = payload["proposed_action"]
+    if not isinstance(proposed, dict) or "practice_id" in proposed:
+        raise ApiFault(400, "invalid_request")
+    command = parse_fact_command({**proposed, "practice_id": payload["practice_id"]})
+    if command.pop("fact_kind") != "coverage":
+        raise ApiFault(400, "invalid_request")
+    return proposed, command
+
+
+def open_review(patient, actor, proposed, command, *, tokens, key, request_id):
+    if not patient["active"] or actor.party_id != patient["party_id"]:
+        raise ApiFault(409, "action_held")
+    practice, patient_id, office = patient["practice_id"], patient["patient_id"], patient["office_id"]
+    name = tokens.fingerprint("own-review-key", [practice, actor.roster_id, opaque_id(key)])
+    intent = tokens.fingerprint("own-review-proposal", proposed)
+    prior = frappe.db.get_value(REVIEW, {"practice": practice, "name": name}, "*", as_dict=True, for_update=True)
+    if prior:
+        if not hmac.compare_digest(prior.intent_digest, intent):
+            raise ApiFault(409, "idempotency_conflict")
+        return _summary(prior)
+    if opaque_id(proposed["expected_revision"]) != patient["revision"]:
+        raise ApiFault(409, "stale_revision")
+    coverage.validate_own_review(patient, command, actor, tokens)
+    route = _route(practice, office, actor.roster_id, patient["party_id"])
+    event_id = audit.record_event(
+        actor, action="open_own_record", request_id=request_id, subjects=[name, patient_id, patient["party_id"]],
+        reason_code="request_coverage_change",
+        after={"proposed_action": proposed, "route": route.mode, "subject_role": "patient"},
+    )
+    item = frappe.get_doc({
+        "doctype": REVIEW, "practice": practice, "patient": patient_id, "office": office,
+        "subject_party": patient["party_id"], "proposer_roster": actor.roster_id, "proposer_role": actor.role,
+        "owner_roster": route.owner, "route": route.mode, "state": "pending", "due_at": _due(),
+        "proposal_event": event_id, "intent_digest": intent, "revision": uuid4().hex,
+    }).insert(ignore_permissions=True, set_name=name)
+    return _summary(item)
+
+
+def review_actor(practice, review_id, *, authorize):
+    review = _get(practice, review_id)
+    return review, authorize(review.office)
+
+
+def _proposal(review, tokens):
+    payload = audit.read_event_after(
+        review.practice, review.proposal_event, action="open_own_record",
+        subjects=[review.name, review.patient, review.subject_party],
+    )
+    proposed = payload["proposed_action"]
+    if not hmac.compare_digest(tokens.fingerprint("own-review-proposal", proposed), review.intent_digest):
+        raise audit.AuditUnavailable("Registry review proposal failed verification.")
+    return proposed
+
+
+def read_review(review, actor, *, tokens, request_id):
+    patient = _subject(review)
+    route = _route(review.practice, review.office, review.proposer_roster, review.subject_party) \
+        if review.state == "pending" else None
+    owner = route.owner if route else review.owner_roster
+    if actor.roster_id not in {review.proposer_roster, owner, review.decider_roster}:
+        raise ApiFault(404, "not_found")
+    proposed = _proposal(review, tokens)
+    audit.record_event(
+        actor, action="read_patient", request_id=request_id,
+        subjects=[review.name, patient["patient_id"], patient["party_id"]], reason_code="own_record_review",
+    )
+    return {**_summary(review, route), "proposed_action": proposed}
+
+
+def _create_notice(review, actor, route, request_id):
+    notice = frappe.get_doc({
+        "doctype": NOTICE, "practice": review.practice, "office": review.office, "review": review.name,
+        "owner_roster": route.accountant, "state": "open", "due_at": _due(),
+        "roster_json": json.dumps(route.roster_evidence, separators=(",", ":")),
+    }).insert(ignore_permissions=True, set_name=uuid4().hex)
+    audit.record_event(
+        actor, action="open_review_notice", request_id=request_id, subjects=[notice.name, route.accountant],
+        reason_code="one_person_alternative",
+        after={"roster": route.roster_evidence, "staff_role": actor.role, "subject_role": "patient"},
+    )
+
+
+def decide_review(review, actor, *, revision, decision, tokens, request_id, apply_coverage):
+    if decision not in ("approve", "reject"):
+        raise ApiFault(400, "invalid_request")
+    revision = opaque_id(revision)
+    state = "approved" if decision == "approve" else "rejected"
+    patient = _subject(review)
+    if review.state != "pending":
+        if review.decider_roster == actor.roster_id and review.decision_revision == revision and review.state == state:
+            return _summary(review)
+        raise ApiFault(409, "stale_revision")
+    if review.revision != revision:
+        raise ApiFault(409, "stale_revision")
+    route = _route(review.practice, review.office, review.proposer_roster, review.subject_party)
+    if actor.roster_id != route.owner or route.mode not in {"independent", "one_person"}:
+        raise ApiFault(409, "action_held")
+    proposed = _proposal(review, tokens)
+    if not patient["active"] or proposed["expected_revision"] != patient["revision"]:
+        raise ApiFault(409, "stale_revision")
+    if state == "approved":
+        _, command = parse_proposal({
+            "practice_id": review.practice, "kind": "own_record",
+            "reason_code": "request_coverage_change", "proposed_action": proposed,
+        })
+        apply_coverage(patient, actor, command, review_id=review.name)
+        if route.mode == "one_person":
+            _create_notice(review, actor, route, request_id)
+    changes = {
+        "state": state, "route": route.mode, "owner_roster": route.owner, "decider_roster": actor.roster_id,
+        "decision_revision": revision, "revision": uuid4().hex,
+    }
+    frappe.db.set_value(REVIEW, review.name, changes)
+    review.update(changes)
+    audit.record_event(
+        actor, action="decide_own_record", request_id=request_id,
+        subjects=[review.name, patient["patient_id"], patient["party_id"]],
+        after={"decision": decision, "route": route.mode, "subject_role": "patient",
+               "proposer_role": review.proposer_role, "roster": route.roster_evidence},
+    )
+    return _summary(review)
+
+
+def list_notices(actor, *, after, request_id):
+    if actor.role != ACCOUNTANT_ROLE:
+        raise ApiFault(403, "permission_denied")
+    filters = {
+        "practice": actor.practice_id, "office": actor.office_id, "owner_roster": actor.roster_id, "state": "open",
+    }
+    if after is not None:
+        filters["name"] = [">", opaque_id(after)]
+    rows = frappe.get_all(NOTICE, filters=filters, fields=["name", "state", "due_at", "roster_json"],
+                          order_by="name asc", limit_page_length=26)
+    items = [{
+        "notice_id": row.name, "status": row.state, "due_at": _instant(row.due_at),
+        "past_due": _now() > row.due_at, "roster": json.loads(row.roster_json),
+    } for row in rows[:25]]
+    audit.record_event(
+        actor, action="read_review_notices", request_id=request_id, subjects=[item["notice_id"] for item in items],
+    )
+    return {"items": items, "next_cursor": rows[24].name if len(rows) > 25 else None}
+
+
+def acknowledge(actor, notice_id, *, request_id):
+    if actor.role != ACCOUNTANT_ROLE:
+        raise ApiFault(403, "permission_denied")
+    notice = frappe.db.get_value(
+        NOTICE, {"practice": actor.practice_id, "office": actor.office_id, "name": opaque_id(notice_id),
+                 "owner_roster": actor.roster_id},
+        ["name", "state"], as_dict=True, for_update=True,
+    )
+    if not notice:
+        raise ApiFault(404, "not_found")
+    if notice.state == "open":
+        frappe.db.set_value(NOTICE, notice.name, {"state": "acknowledged", "acknowledged_at": _now()})
+        audit.record_event(
+            actor, action="acknowledge_review_notice", request_id=request_id, subjects=[notice.name],
+            before={"status": "open"}, after={"status": "acknowledged"},
+        )
+    return {"notice_id": notice.name, "status": "acknowledged"}

@@ -1607,7 +1607,7 @@ if __name__ == PROBE_MODULE:
                 assert all(row.owner_roster == "synthetic-registered-practice-roster"
                            and row.state == "open" and row.due_at for row in work)
                 role = frappe.get_doc("Registry Patient Role", patient_id)
-                role.update(active=0, deactivation_reason="duplicate")
+                role.update({"active": 0, "deactivation_reason": "duplicate"})
                 try:
                     role.save(ignore_permissions=True)
                 except frappe.ValidationError as error:

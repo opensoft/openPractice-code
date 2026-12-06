@@ -621,7 +621,8 @@ if __name__ == PROBE_MODULE:
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
         elif action == "inspect-guarantor-reuse":
-            scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert practice
             assert frappe.db.get_value("Registry Patient Role", patient_id, "party") == GUARANTOR
             assert frappe.db.count("Registry Patient Role", {"party": GUARANTOR}) == 1
             assignment = frappe.get_doc("Registry Guarantor Assignment", GUARANTOR_ASSIGNMENT)
@@ -631,7 +632,7 @@ if __name__ == PROBE_MODULE:
             )
             events = [
                 json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
-                for row in frappe.get_all("Registry Audit Event", filters={"practice": scope["practice_id"]},
+                for row in frappe.get_all("Registry Audit Event", filters={"practice": practice},
                                           fields=["metadata"])
             ]
             verified, = [event for event in events if event["action"] == "verify_guarantor_match"]
@@ -646,13 +647,13 @@ if __name__ == PROBE_MODULE:
             proof = frappe.get_doc("Registry Identity Verification", evidence_ref)
             assert proof.verifier == verified["actor_id"]
             assert frappe.db.get_value("Registry Roster Binding", proof.verifier, "user") == OFFICE_REGISTRAR
-            assert audit._decrypt_value(scope["practice_id"], verified["values"]["after"]) == {
+            assert audit._decrypt_value(practice, verified["values"]["after"]) == {
                 "source_ref": "synthetic-verifier-artifact",
             }
-            detail = audit._decrypt_value(scope["practice_id"], promoted["values"]["after"])
+            detail = audit._decrypt_value(practice, promoted["values"]["after"])
             assert detail["verified_by"] == proof.verifier
             assert detail["source_ref"] == proof.source_ref
-            audit.verify_practice(scope["practice_id"])
+            audit.verify_practice(practice)
         else:
             raise frappe.PermissionError("Unknown audit fixture check.")
         return {"passed": True}

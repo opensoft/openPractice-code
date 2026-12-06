@@ -899,7 +899,7 @@ if __name__ == PROBE_MODULE:
             ack, = [event for event in events if event["action"] == "acknowledge_review_notice"]
             assert ack["actor_id"] == AUTHORITY_ACCOUNTANT and ack["role"] == "outside_accountant"
             audit.verify_practice(practice)
-        elif action == "seed-linked-role-guard":
+        elif action == "seed-linked-role-parties":
             from open_practice.registry.patients import parse_identity
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
@@ -907,7 +907,7 @@ if __name__ == PROBE_MODULE:
             identity = parse_identity(LINKED_NAME, SYNTHETIC_DOB)
             insert_fixture(frappe, "Registry Party", LINKED_GUARANTOR, practice=practice, kind="person",
                            legal_name_json=json.dumps(LINKED_NAME), legal_name_key=identity["match_key"])
-            middle = insert_fixture(
+            insert_fixture(
                 frappe, "Registry Party", LINKED_GUARANTOR + "-middle", practice=practice, kind="person",
                 legal_name_json=json.dumps({"single": "Synthetic Linked Role Staff Record"}),
                 legal_name_key="fixture-linked-role-middle",
@@ -925,13 +925,16 @@ if __name__ == PROBE_MODULE:
             insert_fixture(frappe, "Registry Guarantor Assignment", LINKED_GUARANTOR + "-assignment",
                            practice=practice, patient=child.name, guarantor_party=LINKED_GUARANTOR,
                            relationship="parent", account_ref=LINKED_GUARANTOR + "-account", effective_on="2025-01-01")
-            for index, pair in enumerate(((LINKED_GUARANTOR, middle.name), (middle.name, AUTHORITY_PARTY))):
+        elif action == "seed-linked-role-edges":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            middle = LINKED_GUARANTOR + "-middle"
+            for index, pair in enumerate(((LINKED_GUARANTOR, middle), (middle, AUTHORITY_PARTY))):
                 first, second = sorted(pair)
                 insert_fixture(frappe, "Registry Same Person Edge", f"synthetic-linked-role-edge-{index}",
                                practice=practice, party_a=first, party_b=second,
                                opened_at=datetime(2025, 1, 1),
                                signer="synthetic-registered-practice-reader", evidence_ref="fixture-link-evidence")
-            first, second = sorted((middle.name, child_party.name))
+            first, second = sorted((middle, LINKED_GUARANTOR + "-child"))
             insert_fixture(frappe, "Registry Same Person Edge", "synthetic-linked-role-edge-ended",
                            practice=practice, party_a=first, party_b=second,
                            opened_at=datetime(2025, 1, 1), ended_at=datetime(2025, 1, 2),
@@ -1342,8 +1345,8 @@ def check_http(base_url, site, sites_path):
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
-    check_payer_identity_projection(registrar, sites_path)
     check_linked_role_guard(registrar, office_staff, manager)
+    check_payer_identity_projection(registrar, sites_path)
 
 
 
@@ -1921,7 +1924,7 @@ def api_error(session, operation, request, *, status, code, key=None):
 
 
 def check_linked_role_guard(registrar, verifier, manager):
-    run_audit_fixture(manager, "seed-linked-role-guard")
+    run_audit_fixture(manager, "seed-linked-role-parties")
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {"practice_id": scope["practice_id"], "legal_name": LINKED_NAME, "birth_date": SYNTHETIC_DOB}
     candidates = api_ok(registrar, "search_candidates", identity)
@@ -1934,6 +1937,7 @@ def check_linked_role_guard(registrar, verifier, manager):
     request = {**scope, **identity, "match_check": candidates["match_check"], "registration_mode": "reuse_party",
                "candidate_token": candidate["candidate_token"], "administrative_sex": "unknown",
                "evidence_ref": evidence["evidence_ref"]}
+    run_audit_fixture(manager, "seed-linked-role-edges")
     first = api_error(registrar, "register_patient", request, status=409, code="linked_patient_role",
                       key="synthetic-linked-role-registration")
     retry = api_error(registrar, "register_patient", request, status=409, code="linked_patient_role",

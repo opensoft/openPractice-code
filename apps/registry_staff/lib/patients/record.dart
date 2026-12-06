@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../registry_api.dart';
 import '../reviews/duplicate_retirement.dart';
 import 'identity_label.dart';
+import 'lifecycle.dart';
 import 'communication_editor.dart';
 import 'record_editor.dart';
 
@@ -130,6 +131,7 @@ class _PatientRecordState extends State<PatientRecord> {
   bool busy = true;
   bool stale = false;
   bool accessLost = false;
+  bool offerLifecycleReview = false;
 
   Record get _subject => {
     'practice_id': widget.practiceId,
@@ -149,7 +151,10 @@ class _PatientRecordState extends State<PatientRecord> {
     super.dispose();
   }
 
-  Future<void> _operate(Future<void> Function() action) async {
+  Future<void> _operate(
+    Future<void> Function() action, {
+    String? Function(RegistryFailure)? explain,
+  }) async {
     setState(() {
       busy = true;
       error = null;
@@ -159,7 +164,7 @@ class _PatientRecordState extends State<PatientRecord> {
     } on RegistryFailure catch (failure) {
       if (!mounted) return;
       setState(() {
-        error = failure.message;
+        error = explain?.call(failure) ?? failure.message;
         stale = failure.code == 'stale_revision' || stale;
         if (failure.accessLost) {
           accessLost = true;
@@ -209,6 +214,7 @@ class _PatientRecordState extends State<PatientRecord> {
       asOf = day;
       includeVersions = versions;
       stale = false;
+      offerLifecycleReview = false;
       editor = null;
       date.text = day ?? result['facts_as_of'] as String;
     });
@@ -238,63 +244,155 @@ class _PatientRecordState extends State<PatientRecord> {
 
   bool _can(String action) => asOf == null && !stale && _hasAction(action);
 
-  void _save(String method, Record args) {
+  void _save(String method, Record args, {String? reviewKind}) {
     if (busy || stale || record == null) return;
     final payload = {
       ..._subject,
       'expected_revision': record!['revision'],
       ...args,
     };
-    final review =
+    final coverageReview =
         method == 'change_patient_fact' &&
         args['fact_kind'] == 'coverage' &&
         _can('coverage_review_request');
-    final request = review
-        ? <String, dynamic>{
+    final kind = coverageReview ? 'own_record' : reviewKind;
+    final request = kind == null
+        ? payload
+        : <String, dynamic>{
             'practice_id': widget.practiceId,
-            'kind': 'own_record',
-            'reason_code': 'request_coverage_change',
-            'proposed_action': {...payload}..remove('practice_id'),
-          }
-        : payload;
+            'kind': kind,
+            if (coverageReview) 'reason_code': 'request_coverage_change',
+            'proposed_action': {
+              ...payload,
+              if (kind == 'patient_lifecycle') 'operation': method,
+            }..remove('practice_id'),
+          };
     final intent = jsonEncode(request);
     if (intent != pendingIntent) {
       pendingIntent = intent;
       pendingKey = newRequestKey();
     }
     final key = pendingKey;
-    _operate(() async {
-      final result = await widget.api.call(
-        review ? 'open_review' : method,
-        request,
-        idempotencyKey: key,
-      );
-      if (!mounted) return;
-      setState(() {
-        editor = null;
-        record = null;
-        pendingIntent = null;
-        pendingKey = null;
-        savedMessage = switch (args['fact_kind']) {
-          'coverage' =>
-            review ? 'Coverage change sent for review.' : 'Coverage saved.',
-          'guarantor_assignment' => 'Guarantor saved.',
-          'communication_instruction' => 'Communication instruction saved.',
-          null => 'Demographics saved.',
-          _ => 'Contact saved.',
-        };
-      });
-      if (method == 'update_patient' && result.containsKey('legal_name')) {
-        widget.onDemographicsChanged(result);
-      }
-      await _load(null, includeVersions);
-      if (mounted &&
-          method == 'update_patient' &&
-          !result.containsKey('legal_name')) {
-        widget.onDemographicsChanged(record!);
-      }
-    });
+    final lifecycleChange =
+        method == 'deactivate_patient' || method == 'reactivate_patient';
+    _operate(
+      () async {
+        final result = await widget.api.call(
+          kind == null ? method : 'open_review',
+          request,
+          idempotencyKey: key,
+        );
+        if (!mounted) return;
+        setState(() {
+          editor = null;
+          record = null;
+          pendingIntent = null;
+          pendingKey = null;
+          savedMessage = switch ((kind, method, args['fact_kind'])) {
+            ('hard_delete', _, _) => 'Hard-delete review requested.',
+            ('patient_lifecycle', _, _) =>
+              'Patient lifecycle review requested.',
+            ('own_record', _, 'coverage') => 'Coverage change sent for review.',
+            (_, 'deactivate_patient', _) =>
+              'Deactivation recorded for ${args['effective_on']}.',
+            (_, 'reactivate_patient', _) =>
+              'Reactivation recorded for ${args['effective_on']}.',
+            (_, _, 'coverage') => 'Coverage saved.',
+            (_, _, 'guarantor_assignment') => 'Guarantor saved.',
+            (_, _, 'communication_instruction') =>
+              'Communication instruction saved.',
+            (_, _, null) => 'Demographics saved.',
+            _ => 'Contact saved.',
+          };
+          final id = result['review_id'];
+          if (kind != null && kind != 'own_record' && id is String) {
+            savedMessage =
+                "$savedMessage Review reference: ${id.split('').take(8).join()}.";
+          }
+          final work = result['review_work_ids'];
+          if (work is List && work.isNotEmpty) {
+            savedMessage = '$savedMessage Related roles were sent for review.';
+          }
+        });
+        if (method == 'update_patient' && result.containsKey('legal_name')) {
+          widget.onDemographicsChanged(result);
+        }
+        await _load(null, includeVersions);
+        if (mounted &&
+            method == 'update_patient' &&
+            !result.containsKey('legal_name')) {
+          widget.onDemographicsChanged(record!);
+        }
+      },
+      explain: (failure) {
+        if (kind == 'hard_delete' &&
+            [
+              'linked_activity',
+              'dependency_unavailable',
+              'scope_unavailable',
+            ].contains(failure.code)) {
+          editor = null;
+          return removalRefusal(failure.code);
+        }
+        if (lifecycleChange && kind == null && failure.code == 'action_held') {
+          offerLifecycleReview = true;
+        }
+        return null;
+      },
+    );
   }
+
+  void _editLifecycle({required bool deactivate, bool requestReview = false}) {
+    final review = requestReview || _hasAction('lifecycle_review_request');
+    _edit(
+      RecordEditor(
+        fields: [
+          const FieldSpec('effective_on', 'Effective date (YYYY-MM-DD)'),
+          FieldSpec(
+            'reason_code',
+            deactivate
+                ? 'Deactivation reason'
+                : 'Reactivation reason (optional)',
+            options: deactivate ? deactivationReasons : reactivationReasons,
+          ),
+        ],
+        initial: {'effective_on': record!['facts_as_of']},
+        saveLabel: review
+            ? 'Submit lifecycle review'
+            : (deactivate ? 'Confirm deactivation' : 'Confirm reactivation'),
+        cancel: _cancel,
+        save: (values) {
+          if (!validRecordDate(values['effective_on'])) {
+            return 'Enter an effective date in YYYY-MM-DD format.';
+          }
+          if (deactivate && values['reason_code'] == null) {
+            return 'Choose a deactivation reason.';
+          }
+          _save(deactivate ? 'deactivate_patient' : 'reactivate_patient', {
+            'effective_on': values['effective_on'],
+            if (values['reason_code'] != null)
+              'reason_code': values['reason_code'],
+          }, reviewKind: review ? 'patient_lifecycle' : null);
+          return null;
+        },
+      ),
+    );
+  }
+
+  void _requestHardDelete() => _edit(
+    RecordEditor(
+      fields: const [],
+      initial: const {},
+      saveLabel: 'Check removal eligibility',
+      cancel: _cancel,
+      save: (_) {
+        _save('hard_delete_patient', {
+          'reason_code': 'recorded_in_error',
+        }, reviewKind: 'hard_delete');
+        return null;
+      },
+    ),
+  );
 
   void _editDemographics() {
     final before = record!;
@@ -1242,6 +1340,45 @@ class _PatientRecordState extends State<PatientRecord> {
       Text('Date of birth: ${patient['birth_date']}'),
       Text('Administrative sex: ${patient['administrative_sex']}'),
       if (patient['active'] == false) const Text('Inactive patient'),
+      if (patient['deactivated_on'] case final String day)
+        Text('Inactive from $day'),
+      if (patient['lifecycle_history'] case final List history)
+        for (final row in history.cast<Record>())
+          Text(
+            "${row['operation'] == 'deactivate_patient' ? 'Deactivation' : 'Reactivation'} effective ${row['effective_on']}",
+          ),
+      if (editable &&
+          asOf == null &&
+          ['deactivate', 'reactivate', 'propose_hard_delete'].any(_can))
+        Wrap(
+          spacing: 12,
+          children: [
+            if (_can('deactivate'))
+              TextButton(
+                onPressed: () => _editLifecycle(deactivate: true),
+                child: const Text('Deactivate patient'),
+              ),
+            if (_can('reactivate'))
+              TextButton(
+                onPressed: () => _editLifecycle(deactivate: false),
+                child: const Text('Reactivate patient'),
+              ),
+            if (offerLifecycleReview &&
+                (_can('deactivate') || _can('reactivate')))
+              TextButton(
+                onPressed: () => _editLifecycle(
+                  deactivate: _can('deactivate'),
+                  requestReview: true,
+                ),
+                child: const Text('Request lifecycle review'),
+              ),
+            if (_can('propose_hard_delete'))
+              TextButton(
+                onPressed: _requestHardDelete,
+                child: const Text('Request hard-delete review'),
+              ),
+          ],
+        ),
       for (final key in demographicLabels.keys)
         if (patient[key] != null)
           Text(

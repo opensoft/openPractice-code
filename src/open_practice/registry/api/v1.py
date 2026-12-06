@@ -687,11 +687,17 @@ def _read_review(payload, practice, request_id):
     if payload.get("kind") == hard_delete.KIND:
         closed_fields(payload, {"practice_id", "kind", "review_id"})
         review, actor, patient = _scoped_hard_delete_review(practice, payload["review_id"])
-        return hard_delete.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id)
+        return {
+            **hard_delete.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id),
+            "patient_legal_name": patient["legal_name"], "patient_birth_date": patient["birth_date"],
+        }
     if payload.get("kind") == lifecycle_reviews.KIND:
         closed_fields(payload, {"practice_id", "kind", "review_id"})
         review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])
-        return lifecycle_reviews.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id)
+        return {
+            **lifecycle_reviews.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id),
+            "patient_legal_name": patient["legal_name"], "patient_birth_date": patient["birth_date"],
+        }
     if payload.get("kind") == duplicate_retirement.KIND:
         return duplicate_retirement.read_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") == split_reviews.KIND:
@@ -729,6 +735,42 @@ def _decide_review(payload, practice, request_id):
         review, actor, revision=payload["review_revision"], decision=payload["decision"], tokens=tokens,
         request_id=request_id, apply_coverage=apply_coverage,
     )
+
+
+def _list_patient_lifecycle_reviews(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    office = opaque_id(payload["office_id"])
+    _actor_for(_actors(practice, "patient.read"), office)
+    actors = staff_workspace.patient_review_actors(practice, office, for_update=True)
+    if not actors:
+        raise ApiFault(403, "permission_denied")
+    tokens = _handle_key()
+
+    def project(review):
+        try:
+            patient = reviews._subject(review)
+        except patients.PatientNotFound as error:
+            raise ApiFault(404, "not_found") from error
+        except ApiFault as fault:
+            if fault.code != "stale_revision":
+                raise
+            raise ApiFault(404, "not_found") from fault
+        actor = actors[review.purpose]
+        if review.purpose == hard_delete.KIND:
+            route = hard_delete.visible_route(review, actor, patient)
+        else:
+            command = reviews._proposal(review, tokens)
+            route = lifecycle_reviews.visible_route(review, actor, patient, command)
+        return {**reviews.review_summary(review, route), "kind": review.purpose}
+
+    actor = next(iter(actors.values()))
+    items, cursor = identity_reviews._visible_page(
+        payload, actor, tokens, "patient-lifecycle-review-cursor", reviews.REVIEW,
+        {"practice": practice, "office": office, "purpose": ["in", list(actors)], "state": "pending"},
+        project, anchor=office,
+    )
+    _record(actor, "list_patient_lifecycle_reviews", request_id, [item["review_id"] for item in items])
+    return {"items": items, "next_cursor": cursor}
 
 
 def _list_coverage_reviews(payload, practice, request_id):
@@ -1248,6 +1290,11 @@ def decide_gateway_handoff(request=None):
 @frappe.whitelist(methods=["POST"])
 def list_charge_reconciliation(request=None):
     return _response(_list_charge_reconciliation, None, preflight=duplicate_retirement.work_reader)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_patient_lifecycle_reviews(request=None):
+    return _response(_list_patient_lifecycle_reviews, "patient.read", office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])

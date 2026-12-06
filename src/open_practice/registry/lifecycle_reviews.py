@@ -77,7 +77,7 @@ def scoped_review(practice, review_id, authorize):
     return review, actor, patient
 
 
-def _visible_route(review, actor, patient, command):
+def visible_route(review, actor, patient, command):
     route = _route(patient, review.proposer_roster, command["effective_on"]) if review.state == "pending" else None
     if actor.roster_id not in {review.proposer_roster, route.owner if route else review.decider_roster}:
         raise ApiFault(404, "not_found")
@@ -86,7 +86,7 @@ def _visible_route(review, actor, patient, command):
 
 def read_review(review, actor, patient, *, tokens, request_id):
     command = reviews._proposal(review, tokens)
-    route = _visible_route(review, actor, patient, command)
+    route = visible_route(review, actor, patient, command)
     stale = command["expected_revision"] != patient["revision"]
     audit.record_event(actor, action="read_lifecycle_review", request_id=request_id,
                        subjects=[review.name, review.patient, review.subject_party])
@@ -105,7 +105,7 @@ def decide(review, actor, patient, *, revision, decision, tokens, request_id, su
     command = reviews._proposal(review, tokens)
     if submitted_command is not None and submitted_command != command:
         raise ApiFault(409, "stale_revision")
-    route = _visible_route(review, actor, patient, command)
+    route = visible_route(review, actor, patient, command)
     accepted = decision == "approve"
     state = "approved" if accepted else "rejected"
     if route is None:

@@ -149,11 +149,16 @@ def open_review(patient, actor, command, *, tokens, key, request_id):
     return reviews.review_summary(item)
 
 
-def _comparison(review, actor, patient, tokens):
-    proposal = reviews._proposal(review, tokens)
+def visible_route(review, actor, patient):
     route = _route(patient, review.proposer_roster)
     if actor.roster_id not in {review.proposer_roster, route.owner}:
         raise ApiFault(404, "not_found")
+    return route
+
+
+def _comparison(review, actor, patient, tokens):
+    route = visible_route(review, actor, patient)
+    proposal = reviews._proposal(review, tokens)
     assessment = _assess(patient)
     blocker = hard_delete_policy.confirmation_blocker(assessment, tuple(proposal["evidence_basis"]))
     if not blocker and (review.state != "pending" or proposal["command"]["expected_revision"] != patient["revision"]):

@@ -5,6 +5,7 @@ import 'registry_api.dart';
 import 'reviews/coverage_reviews.dart';
 import 'reviews/identity_reviews.dart';
 import 'reviews/owner_workspace.dart';
+import 'reviews/patient_lifecycle_reviews.dart';
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
@@ -241,6 +242,29 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           office: office,
           notices: true,
           practiceNotices: true,
+        ),
+      ),
+    );
+  }
+
+  void _openLifecycleReviews() {
+    final office = scope!;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PatientLifecycleReviews(
+          api: widget.api,
+          office: office,
+          onRemoved: () {
+            if (!mounted) return;
+            setState(() {
+              _resetPatient();
+              identityPicks = [];
+              identityNotice = null;
+            });
+          },
+          onAccessLost: () {
+            if (mounted) setState(_clearSession);
+          },
         ),
       ),
     );
@@ -747,6 +771,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                             ? null
                             : () => _openIdentityPage(IdentityPage.reviews),
                         child: const Text('Identity reviews'),
+                      ),
+                    if (scope?['can_review_patient_lifecycle'] == true)
+                      TextButton(
+                        onPressed: busy ? null : _openLifecycleReviews,
+                        child: const Text('Patient lifecycle reviews'),
                       ),
                     if (scope?['can_retire_duplicates'] == true)
                       TextButton(

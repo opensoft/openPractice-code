@@ -223,6 +223,7 @@ void main() {
   ) async {
     var reads = 0;
     var submissions = 0;
+    String? retryKey;
     final api = testApi((method, body, key) {
       if (method == 'read_review') {
         return ok(comparison(++reads));
@@ -240,6 +241,11 @@ void main() {
           'confirmed_scope': true,
         });
         if (++submissions == 1) return refused('stale_revision');
+        if (submissions == 2) {
+          retryKey = key;
+          return refused('outcome_indeterminate', status: 503);
+        }
+        expect(key, retryKey);
         return ok({
           'patient_id': patient,
           'tombstone_id': 'audit-tombstone',
@@ -267,6 +273,9 @@ void main() {
     await tap(tester, 'I reviewed the removal and retained records');
     await tap(tester, 'Remove patient role');
     expect(submissions, 2);
+    expect(find.text('Patient role removed'), findsNothing);
+    await tap(tester, 'Check removal result');
+    expect(submissions, 3);
     expect(find.text('Patient role removed'), findsOneWidget);
     expect(find.text('Tombstone reference: audit-tombstone'), findsOneWidget);
     expect(

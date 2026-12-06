@@ -2,7 +2,7 @@
 
 import frappe
 
-from . import owner_escalations, owner_links, owner_reviews, same_person
+from . import hard_delete, lifecycle, owner_escalations, owner_links, owner_reviews, same_person
 from .duplicate_retirement import CAPABILITY as RETIRE_CAPABILITY
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
@@ -15,9 +15,9 @@ from .practice_binding import CONNECTED, SETUP
 from .transport import ApiFault
 
 
-def _actor(practice, capability, office=None):
+def _actor(practice, capability, office=None, *, for_update=False):
     try:
-        return authorize_request(practice_id=practice, capability=capability, office_id=office)
+        return authorize_request(practice_id=practice, capability=capability, office_id=office, for_update=for_update)
     except frappe.PermissionError:
         return None
 
@@ -51,6 +51,15 @@ def _owner_actions(practice):
             notice_actor is not None and notice_actor.role == ACCOUNTANT_ROLE
         ),
         "can_acknowledge_owner_review": accountant is not None and accountant.role == ACCOUNTANT_ROLE,
+    }
+
+
+def patient_review_actors(practice, office, *, for_update=False):
+    return {
+        kind: actor for kind, capability in (
+            ("patient_lifecycle", lifecycle.CAPABILITY), (hard_delete.KIND, hard_delete.CAPABILITY),
+        )
+        if (actor := _actor(practice, capability, office, for_update=for_update)) is not None
     }
 
 
@@ -89,7 +98,9 @@ def list_contexts(user):
             accountant = _actor(practice, ACCOUNTANT_CAPABILITY, office)
             acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
             actions = owner_actions if office == owner_office else {}
-            if not (search or coverage_review or acknowledge or any(actions.values())
+            can_read = _allows(practice, "patient.read", office)
+            lifecycle_review = can_read and bool(patient_review_actors(practice, office))
+            if not (search or coverage_review or acknowledge or lifecycle_review or any(actions.values())
                     or ((identity_review or retire_duplicates) and office == owner_office)):
                 continue
             contexts.append({
@@ -100,7 +111,8 @@ def list_contexts(user):
                 "can_review_coverage": coverage_review,
                 "can_acknowledge_review": acknowledge,
                 "can_register": wide_search and _allows(practice, "patient.register", office),
-                "can_read": _allows(practice, "patient.read", office),
+                "can_read": can_read,
+                "can_review_patient_lifecycle": lifecycle_review,
                 "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
                 "can_review_identity": identity_review,
                 "can_retire_duplicates": retire_duplicates,
@@ -138,6 +150,19 @@ def patient_actions(patient):
         )
         if _allows(practice, capability, office)
     ]
+    lifecycle_actor = _actor(practice, lifecycle.CAPABILITY, office)
+    if lifecycle_actor is not None:
+        state = frappe.db.get_value(lifecycle.PATIENT, {"practice": practice, "name": patient["patient_id"]},
+                                    ["active", "deactivation_reason", "deactivated_on"], as_dict=True)
+        operation = "deactivate" if state.active else (
+            "reactivate" if state.deactivated_on and state.deactivation_reason != "duplicate" else None
+        )
+        if operation:
+            actions.append(operation)
+            if lifecycle_actor.party_id in lifecycle.affected_parties(patient, lifecycle.practice_calendar_day(practice)):
+                actions.append("lifecycle_review_request")
+    if _allows(practice, hard_delete.CAPABILITY, office):
+        actions.append("propose_hard_delete")
     coverage_actor = _actor(practice, COVERAGE_CAPABILITY, office)
     if coverage_actor is not None:
         if not acts_on_own_record(coverage_actor, patient["party_id"]):

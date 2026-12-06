@@ -11,7 +11,7 @@ from bench_acceptance import (
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_ok, run_audit_fixture,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, fact_request, run_audit_fixture,
 )
 
 
@@ -915,6 +915,126 @@ def verify_duplicate_retirement_workflow(browser):
     print("Registry staff browser passed held duplicate work, same-group comparison and named retirement approval.")
 
 
+
+def verify_patient_lifecycle_workflow(browser):
+    password = os.environ["REGISTRY_TEST_PASSWORD"]
+    manager = HttpSession(BASE, SITE)
+    manager.login(SYSTEM_MANAGER, password)
+    registrar = HttpSession(BASE, SITE)
+    registrar.login(REGISTRAR, password)
+    outsider = HttpSession(BASE, SITE)
+    outsider.login(OTHER_REGISTRAR, password)
+    scope_row, = [item for item in api_ok(registrar, "staff_contexts", {})["contexts"]
+                  if item["practice_label"] == SCOPE_ENTITY and item["office_label"] == SCOPE_OFFICE]
+    scope = {key: scope_row[key] for key in ("practice_id", "office_id")}
+    api_error(outsider, "list_patient_lifecycle_reviews", scope, status=403, code="permission_denied")
+
+    def register(suffix):
+        label = f"Synthetic Browser Lifecycle {suffix}"
+        identity = {"practice_id": scope["practice_id"], "legal_name": {"single": label}, "birth_date": SYNTHETIC_DOB}
+        match = api_ok(registrar, "search_candidates", identity)
+        return label, api_ok(registrar, "register_patient", {
+            **scope, **identity, "match_check": match["match_check"], "registration_mode": "new_party",
+            "administrative_sex": "unknown",
+        }, key=f"synthetic-browser-lifecycle-{suffix}")
+
+    held_name, held = register("Historical")
+    remove_name, removable = register("Remove")
+    _, dependent = register("Dependent")
+    run_audit_fixture(manager, "seed-historical-ehr", patient_id=held["patient_id"])
+    run_audit_fixture(manager, "seed-clear-lifetime", patient_id=removable["patient_id"])
+    api_ok(registrar, "change_patient_fact", fact_request(
+        {"practice_id": scope["practice_id"], "patient_id": removable["patient_id"]},
+        removable["revision"], "guarantor_assignment", "2025-02-15", values={"relationship": "self"},
+    ), key="synthetic-browser-removal-account")
+
+    def open_record(page, name, patient_id):
+        selector = page.get_by_role("checkbox", name="Patient uses one legal name")
+        if not selector.is_checked():
+            selector.click()
+        field(page, "Legal name", name)
+        field(page, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
+        found, = click_method(page, "Search patients", "search_candidates")["items"]
+        assert found["patient_id"] == patient_id
+        button(page, f"{name} Select patient").click()
+        assert click_method(page, "Open patient record", "read_patient")["patient_id"] == patient_id
+
+    def reviewed(page, review_id):
+        row = page.get_by_role("group", name=f"Review {review_id[:8]}", exact=True)
+        return click_method(page, "Review removal", "read_review", within=row)
+
+    def go_back(page):
+        page.get_by_role("button", name=re.compile("^Back")).click()
+
+    registrar_context, proposer = open_staff(browser, REGISTRAR)
+    reviewer_context, reviewer = open_staff(browser, OFFICE_REGISTRAR)
+    try:
+        open_record(proposer, held_name, held["patient_id"])
+        button(proposer, "Request hard-delete review").click()
+        click_method(proposer, "Check removal eligibility", "open_review", conflict="linked_activity")
+        expect(proposer.get_by_text("Linked activity prevents hard deletion.", exact=True)).to_be_visible()
+        button(proposer, "Deactivate patient").click()
+        field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-16")
+        proposer.get_by_role("button", name=re.compile("^Deactivation reason")).click()
+        proposer.get_by_role("menuitem", name="No longer a patient", exact=True).click()
+        deactivated = click_method(proposer, "Confirm deactivation", "deactivate_patient")
+        assert deactivated["patient_id"] == held["patient_id"] and not deactivated["active"]
+        expect(proposer.get_by_text("Inactive patient", exact=True)).to_be_visible()
+        button(proposer, "Reactivate patient").click()
+        field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-18")
+        reactivated = click_method(proposer, "Confirm reactivation", "reactivate_patient")
+        assert reactivated["active"] and reactivated["effective_on"] == "2025-02-18"
+        expect(proposer.get_by_text("Inactive patient", exact=True)).to_have_count(0)
+        go_back(proposer)
+
+        open_record(proposer, remove_name, removable["patient_id"])
+        button(proposer, "Request hard-delete review").click()
+        request = click_method(proposer, "Check removal eligibility", "open_review")
+        assert request["route"] == "independent"
+        go_back(proposer)
+        proposal_queue = click_method(proposer, "Patient lifecycle reviews", "list_patient_lifecycle_reviews")
+        assert any(item["review_id"] == request["review_id"] for item in proposal_queue["items"])
+        proposal_view = reviewed(proposer, request["review_id"])
+        assert not proposal_view["can_confirm_eligibility"] and proposal_view["removal_scope"] is None
+        expect(button(proposer, "Remove patient role")).to_have_count(0)
+
+        review_queue = click_method(reviewer, "Patient lifecycle reviews", "list_patient_lifecycle_reviews")
+        assert any(item["review_id"] == request["review_id"] for item in review_queue["items"])
+        original = reviewed(reviewer, request["review_id"])
+        assert original["can_confirm_eligibility"] and not original["removal_scope"]["retained"]
+        expect(reviewer.get_by_text(remove_name, exact=True)).to_be_visible()
+        expect(button(reviewer, "Remove patient role")).to_be_disabled()
+        confirm = reviewer.get_by_role("checkbox", name="I reviewed the removal and retained records")
+        run_audit_fixture(manager, "seed-independent-guarantor:" + dependent["patient_id"],
+                          patient_id=removable["patient_id"])
+        confirm.click()
+        click_method(reviewer, "Remove patient role", "hard_delete_patient", conflict="stale_revision")
+        expect(reviewer.get_by_text("Removal scope changed. Review it again.", exact=True)).to_be_visible()
+
+        refreshed = reviewed(reviewer, request["review_id"])
+        assert refreshed["removal_scope"]["retained"]
+        expect(reviewer.get_by_text("Guarantor account and contact", exact=True)).to_be_visible()
+        expect(button(reviewer, "Remove patient role")).to_be_disabled()
+        confirm.click()
+        receipt = click_method(reviewer, "Remove patient role", "hard_delete_patient")
+        assert receipt["removal_scope"] == refreshed["removal_scope"]
+        expect(reviewer.get_by_text("Tombstone reference: " + receipt["tombstone_id"], exact=True)).to_be_visible()
+        expect(reviewer.get_by_text("Backup copies age out on the backup retention schedule.", exact=True)).to_be_visible()
+        expect(reviewer.get_by_text(remove_name, exact=True)).to_have_count(0)
+        api_error(registrar, "read_patient", {"practice_id": scope["practice_id"],
+                  "patient_id": removable["patient_id"]}, status=404, code="not_found")
+        surviving = api_ok(registrar, "read_patient", {
+            "practice_id": scope["practice_id"], "patient_id": dependent["patient_id"],
+        })
+        assert surviving["guarantor"] == {"party_id": removable["party_id"], "relationship": "parent"}
+        run_audit_fixture(manager, "inspect-guarded-removal:" + removable["party_id"],
+                          patient_id=removable["patient_id"])
+        assert_no_browser_storage(reviewer)
+    finally:
+        registrar_context.close()
+        reviewer_context.close()
+    print("Registry staff browser passed dated lifecycle, protected removal refusal, reapproval and scoped receipt.")
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -967,7 +1087,10 @@ def main():
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         button(page, "Synthetic Browser Registry Select patient").click()
         read_only = click_method(page, "Open patient record", "read_patient")
-        assert read_only["staff_actions"] == ["verify_subscriber", "verify_guarantor_assignment"]
+        assert set(read_only["staff_actions"]) == {
+            "verify_subscriber", "verify_guarantor_assignment", "propose_hard_delete",
+        }
+        expect(button(page, "Deactivate patient")).to_have_count(0)
         assert "coverage_payers" not in read_only
         assert list(read_only["coverage_payer_names"].values()) == ["Synthetic Denver Payer"]
         expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
@@ -989,6 +1112,7 @@ def main():
         verify_staff_identity_group(browser)
         verify_identity_review_workflow(browser)
         verify_duplicate_retirement_workflow(browser)
+        verify_patient_lifecycle_workflow(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

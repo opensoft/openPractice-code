@@ -191,6 +191,36 @@ def verify_coverage_editing(page, patient_id):
     assert restored["values"]["member_id"] == "SYNTHETIC-CORRECTED"
 
 
+def verify_distinct_registration(browser, original_id):
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        matches = search(page)
+        assert [row["patient_id"] for row in matches["items"]] == [original_id]
+        registrations = []
+        page.on("request", lambda request: registrations.append(request)
+                if urlsplit(request.url).path == PREFIX + "register_patient" else None)
+        button(page, "Register a different patient").click()
+        expect(button(page, "Confirm registration")).to_be_disabled()
+        button(page, "Cancel").click()
+        assert not registrations
+
+        button(page, "Register a different patient").click()
+        page.get_by_role("button", name=re.compile("^Reason for separate registration")).click()
+        page.get_by_role("menuitem", name="Verified as a different person", exact=True).click()
+        new_patient = click_method(page, "Confirm registration", "register_patient")
+        assert new_patient["patient_id"] != original_id
+        assert len(registrations) == 1
+        command = registrations[0].post_data_json["request"]
+        assert command["distinct_reason_code"] == "verified_distinct"
+        assert command["registration_mode"] == "new_party"
+        assert registrations[0].headers["idempotency-key"]
+        expect(page.get_by_role("heading", name="Selected patient")).to_be_visible()
+        kept = search(page)
+        assert {row["patient_id"] for row in kept["items"]} == {original_id, new_patient["patient_id"]}
+    finally:
+        context.close()
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -249,14 +279,17 @@ def main():
         expect(button(page, "Revise coverage")).to_have_count(0)
         expect(button(page, "Edit demographics")).to_have_count(0)
         expect(button(page, "Revise email")).to_have_count(0)
+        expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
+
+        verify_distinct_registration(browser, patient["patient_id"])
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)
         expect(button(page, "Search patients")).to_have_count(0)
         assert_no_browser_storage(page)
         context.close()
-        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, contact and coverage edits, overlap refusal, dated history, and staff access boundaries.")
+        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, contact and coverage edits, overlap refusal, dated history, distinct registration, and staff access boundaries.")
 
 
 if __name__ == "__main__":

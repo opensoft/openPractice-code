@@ -6,6 +6,7 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:registry_staff/patients/record.dart';
 import 'package:registry_staff/registry_api.dart';
+import 'package:registry_staff/workspace.dart';
 
 void main() {
   testWidgets('revises a patient and shows the earlier dated email', (
@@ -363,4 +364,101 @@ void main() {
       expect(find.text('Member ID: SYNTHETIC-CURRENT'), findsOneWidget);
     },
   );
+  testWidgets('requires a coded decision before creating a distinct patient', (
+    tester,
+  ) async {
+    var writes = 0;
+    final api = RegistryApi(
+      MockClient((request) async {
+        final operation = request.url.path.split('.').last;
+        final body = (jsonDecode(request.body) as Map)['request'] as Map;
+        final result = switch (operation) {
+          'staff_contexts' => {
+            'contexts': [
+              {
+                'practice_id': 'practice',
+                'practice_label': 'Synthetic Practice',
+                'office_id': 'office',
+                'office_label': 'Synthetic Office',
+                'can_register': true,
+                'can_read': false,
+                'can_schedule': false,
+              },
+            ],
+          },
+          'search_candidates' => {
+            'items': [
+              {
+                'patient_id': 'old-patient',
+                'active': false,
+                'legal_name': {
+                  'given': ['Synthetic'],
+                  'family': 'Patient',
+                },
+              },
+            ],
+            'match_check': 'synthetic-match',
+          },
+          'register_patient' => {'patient_id': 'new-patient'},
+          _ => throw StateError('Unexpected operation: $operation'),
+        };
+        if (operation == 'register_patient') {
+          writes++;
+          expect(body['match_check'], 'synthetic-match');
+          expect(body['registration_mode'], 'new_party');
+          expect(body['distinct_reason_code'], 'verified_distinct');
+          expect(request.headers['idempotency-key'], isNotEmpty);
+        }
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+    tester.view.physicalSize = const Size(1200, 1500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final (label, value) in [
+      ('Legal first name', 'Synthetic'),
+      ('Legal last name', 'Patient'),
+      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+    ]) {
+      await tester.enterText(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField && widget.decoration?.labelText == label,
+        ),
+        value,
+      );
+    }
+    await tester.tap(find.text('Search patients'));
+    await tester.pumpAndSettle();
+    expect(find.text('Inactive'), findsOneWidget);
+    await tester.tap(find.text('Register a different patient'));
+    await tester.pumpAndSettle();
+    expect(writes, 0);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(writes, 0);
+    await tester.tap(find.text('Register a different patient'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verified as a different person').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm registration'));
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+    expect(find.text('Selected patient'), findsOneWidget);
+  });
 }

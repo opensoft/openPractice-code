@@ -43,6 +43,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   String? matchCheck;
   String? nextCursor;
   String? registerKey;
+  String? registrationReason;
   String? location;
   String mode = 'in-person';
   String? loadedDay;
@@ -83,6 +84,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     matchCheck = null;
     nextCursor = null;
     registerKey = null;
+    registrationReason = null;
     sessions = [];
     locations = [];
     location = null;
@@ -201,9 +203,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         matches = rows(result, 'items');
         nextCursor = result['next_cursor'] as String?;
         matchCheck = result['match_check'] as String?;
-        if (matches.isEmpty && matchCheck != null) {
-          registerKey = newRequestKey();
-        }
+        registerKey = matchCheck == null ? null : newRequestKey();
       });
     });
   }
@@ -218,17 +218,79 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       setState(() {
         matches = [...matches, ...rows(result, 'items')];
         nextCursor = result['next_cursor'] as String?;
+        matchCheck = result['match_check'] as String?;
+        registerKey = matchCheck == null ? null : newRequestKey();
       });
     });
   }
 
-  void _register() {
+  Future<void> _registerDistinct() async {
+    String? reason = registrationReason;
+    final decision = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSelection) => AlertDialog(
+          title: const Text('Register a different patient'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'A record already matches the name and birth date. Review '
+                'the matches and record why you are creating a separate patient.',
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: reason,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Reason for separate registration',
+                ),
+                items: const [
+                  DropdownMenuItem(
+                    value: 'verified_distinct',
+                    child: Text('Verified as a different person'),
+                  ),
+                  DropdownMenuItem(
+                    value: 'identity_unconfirmed',
+                    child: Text('Identity could not be confirmed'),
+                  ),
+                ],
+                onChanged: (value) => setSelection(() => reason = value),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: reason == null
+                  ? null
+                  : () => Navigator.pop(context, reason),
+              child: const Text('Confirm registration'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted && decision != null) _register(reason: decision);
+  }
+
+  void _register({String? reason}) {
+    if (busy || query == null || matchCheck == null || registerKey == null)
+      return;
+    if (reason != registrationReason) {
+      registrationReason = reason;
+      registerKey = newRequestKey();
+    }
     final request = {
       ...query!,
       ..._scopeArgs,
       'match_check': matchCheck,
       'registration_mode': 'new_party',
       'administrative_sex': 'unknown',
+      if (reason != null) 'distinct_reason_code': reason,
     };
     _operate(() async {
       final patient = await widget.api.call(
@@ -246,6 +308,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         matches = [registered];
         matchCheck = null;
         registerKey = null;
+        registrationReason = null;
       });
       await _select(registered);
     });
@@ -462,17 +525,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                     child: const Text('Search patients'),
                   ),
                 ),
-                if (query != null && matches.isEmpty) ...[
+                if (query != null && matches.isEmpty)
                   const Text('No exact match.'),
-                  if (registerKey != null && scope!['can_register'] == true)
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: OutlinedButton(
-                        onPressed: busy ? null : _register,
-                        child: const Text('Register patient'),
-                      ),
-                    ),
-                ],
                 ...matches.map(
                   (patient) => ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -491,6 +545,22 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                     child: TextButton(
                       onPressed: busy ? null : _loadMoreMatches,
                       child: const Text('Load more matches'),
+                    ),
+                  ),
+                if (registerKey != null && scope!['can_register'] == true)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton(
+                      onPressed: busy
+                          ? null
+                          : matches.isEmpty
+                          ? () => _register()
+                          : _registerDistinct,
+                      child: Text(
+                        matches.isEmpty
+                            ? 'Register patient'
+                            : 'Register a different patient',
+                      ),
                     ),
                   ),
                 if (selected != null) ...[

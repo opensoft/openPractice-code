@@ -376,6 +376,8 @@ def verify_setup_binding(site, sites_path):
             ("patient.coverage.update", scope.primary_office),
             ("patient.guarantor.update", scope.primary_office),
             ("patient.guarantor.read", scope.primary_office),
+            ("patient.communication.update", scope.primary_office),
+            ("patient.communication.resolve", scope.primary_office),
             ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
@@ -717,6 +719,22 @@ if __name__ == PROBE_MODULE:
             assert detail["verified_by"] == proof.verifier
             assert detail["source_ref"] == proof.source_ref
             audit.verify_practice(practice)
+        elif action == "inspect-confidential-communication":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            versions = frappe.get_all("Registry Communication Version", filters={"practice": practice, "party": GUARANTOR},
+                                      fields=["fact_id", "effective_on", "values_json"])
+            assert len(versions) == 4
+            assert sum("PO Box 100" in row.values_json for row in versions) == 1
+            holds = frappe.get_all("Registry Contact Hold", filters={"practice": practice, "patient": GUARANTOR_CHILD},
+                                   fields=["owner_roster", "recipient_party", "state"])
+            assert len(holds) == 2
+            assert all(row.owner_roster == "synthetic-registered-practice-roster"
+                       and row.recipient_party == GUARANTOR and row.state == "Open" for row in holds)
+            records = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata for row in records]
+            assert any(event["action"] == "read_patient" and event.get("reason_code") == "contact_delivery"
+                       and {GUARANTOR, GUARANTOR_CHILD, patient_id} <= set(event["subjects"]) for event in events)
+            audit.verify_practice(practice)
         elif action == "inspect-guarantor-role-read":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             events = [
@@ -1015,6 +1033,7 @@ def check_http(base_url, site, sites_path):
     role_reader.login(GUARANTOR_READER, password)
     check_guarantor_role_read(registrar, role_reader, office_staff, other_staff, setup_only, manager,
                               dual_role_patient, expired_assignment)
+    check_confidential_communication(registrar, role_reader, manager, dual_role_patient)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1297,6 +1316,76 @@ def check_guarantor_reuse(registrar, verifier, other_staff, manager):
     run_audit_fixture(manager, "inspect-guarantor-reuse", patient_id=patient["patient_id"])
     print("PASS: Verified guarantor reuse preserves party, relationship and named verifier audit")
     return patient["patient_id"]
+
+
+def check_confidential_communication(registrar, role_reader, manager, patient_id):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    patient = {"practice_id": scope["practice_id"], "patient_id": patient_id}
+    child = {**patient, "patient_id": GUARANTOR_CHILD}
+    home = {"use": "home", "lines": ["10 Synthetic Home Street"], "city": "Denver",
+            "region": "CO", "postal_code": "80202", "country": "US", "preferred": True}
+    alternate = {**home, "use": "mailing", "lines": ["PO Box 100"]}
+    for selection in (patient, child):
+        current = api_ok(registrar, "read_patient", selection)
+        api_ok(registrar, "change_patient_fact", fact_request(
+            selection, current["revision"], "postal_address", "2025-01-01", values=home,
+        ), key="synthetic-home-" + selection["patient_id"])
+
+    current = api_ok(registrar, "read_patient", patient)
+    instruction = fact_request(
+        patient, current["revision"], "communication_instruction", "2025-02-01",
+        values={"restrictions": ["no_home_mail"], "alternate_channels": {"postal_address": alternate},
+                "source_ref": "synthetic-person-instruction"},
+    )
+    api_error(role_reader, "change_patient_fact", instruction, status=403, code="permission_denied",
+              key="synthetic-unauthorized-instruction")
+    created = api_ok(registrar, "change_patient_fact", instruction, key="synthetic-no-home-mail")
+    prior = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-01-31", "include_history": True})
+    assert prior["communication_instructions"] == []
+    assert prior["communication_instruction_history"][0]["version_id"] == created["fact"]["version_id"]
+    projection = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-02-01"})
+    assert projection["communication_instructions"] == [created["fact"]]
+    request = {**child, "role": "guarantor", "channel": "postal_mail", "contact_ref": "synthetic-child-statement"}
+    api_error(role_reader, "resolve_contact_delivery", request, status=403, code="permission_denied")
+    assert api_ok(registrar, "resolve_contact_delivery", request) == {
+        "status": "permitted", "channel": "postal_mail", "destination": alternate,
+    }
+    api_error(registrar, "resolve_contact_delivery", {**request, "as_of": "2025-01-31"},
+              status=400, code="invalid_request")
+
+    conflict = fact_request(
+        patient, created["revision"], "communication_instruction", "2025-02-02",
+        values={"restrictions": ["no_home_mail"],
+                "alternate_channels": {"postal_address": {**alternate, "lines": ["PO Box 101"]}},
+                "source_ref": "synthetic-person-second-instruction"},
+    )
+    added = api_ok(registrar, "change_patient_fact", conflict, key="synthetic-competing-address")
+    held_request = {**request, "contact_ref": "synthetic-child-statement-conflict"}
+    held = api_ok(registrar, "resolve_contact_delivery", held_request)
+    assert held["status"] == "held" and set(held) == {"status", "work_id"}
+    assert held == api_ok(registrar, "resolve_contact_delivery", held_request)
+    api_error(registrar, "resolve_contact_delivery", {**held_request, "channel": "email"},
+              status=409, code="idempotency_conflict")
+    ended = api_ok(registrar, "change_patient_fact", fact_request(
+        patient, added["revision"], "communication_instruction", "2025-02-03",
+        action="deactivate", fact_id=added["fact"]["fact_id"],
+    ), key="synthetic-end-competing-address")
+    without_alternate = api_ok(registrar, "change_patient_fact", fact_request(
+        patient, ended["revision"], "communication_instruction", "2025-02-04",
+        action="revise", fact_id=created["fact"]["fact_id"],
+        values={"restrictions": ["no_home_mail"], "source_ref": "synthetic-person-withdrew-address"},
+    ), key="synthetic-withdraw-alternate")
+    assert without_alternate["fact"]["values"]["alternate_channels"] == {}
+    no_destination = api_ok(registrar, "resolve_contact_delivery", {
+        **request, "contact_ref": "synthetic-child-statement-no-alternate",
+    })
+    assert no_destination["status"] == "held" and no_destination["work_id"] != held["work_id"]
+    holds = api_ok(registrar, "list_contact_holds", child)["items"]
+    assert {item["work_id"] for item in holds} == {held["work_id"], no_destination["work_id"]}
+    assert all(set(item) == {"work_id", "channel", "role", "opened_on"} for item in holds)
+    api_error(role_reader, "list_contact_holds", child, status=403, code="permission_denied")
+    run_audit_fixture(manager, "inspect-confidential-communication", patient_id=patient_id)
+    print("PASS: Confidential communication follows the party and creates owned work without a safe destination")
 
 
 def check_guarantor_assignment(registrar, read_only, manager):

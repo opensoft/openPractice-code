@@ -2301,13 +2301,16 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     })
     assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]["retained"]
     revoked_grant = "synthetic-recovery-other-office-read"
+    revoked_user = "synthetic.recovery-reader@registry.test"
+    revoked_binding = "synthetic-recovery-reader-roster"
     revoked_scope = {"practice_id": practice, "office_id": OTHER_GUARANTOR_OFFICE, "capability": "patient.read"}
     delivery = {"practice_id": practice, "patient_id": dependent["patient_id"], "role": "patient",
                 "channel": "email", "contact_ref": "synthetic-recovery-undeliverable"}
 
     def assert_access_revoked():
+        assert frappe.db.get_value("Registry Staff Grant", revoked_grant, "active") == 0
         try:
-            resolve_staff_actor(REGISTRAR, **revoked_scope)
+            resolve_staff_actor(revoked_user, **revoked_scope)
         except RegistryAccessDenied:
             return
         raise AssertionError("The revoked grant still authorizes its original scope.")
@@ -2326,13 +2329,18 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         frappe.connect()
         try:
             require_disposable_site(frappe)
+            seed_user(frappe, revoked_user, read_password())
             insert_fixture(
-                frappe, "Registry Staff Grant", revoked_grant, roster_binding="synthetic-registered-practice-roster",
+                frappe, "Registry Roster Binding", revoked_binding, user=revoked_user, practice=practice,
+                party_id="synthetic-recovery-reader-party", actor_kind="human", active=1,
+            )
+            insert_fixture(
+                frappe, "Registry Staff Grant", revoked_grant, roster_binding=revoked_binding,
                 capability="patient.read", role=ROLE, office=OTHER_GUARANTOR_OFFICE, active=1,
             )
             frappe.db.set_single_value("System Settings", "encrypt_backup", 1)
             frappe.db.commit()
-            assert resolve_staff_actor(REGISTRAR, **revoked_scope).office_id == OTHER_GUARANTOR_OFFICE
+            assert resolve_staff_actor(revoked_user, **revoked_scope).roster_id == revoked_binding
         finally:
             frappe.destroy()
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(backup),
@@ -2359,6 +2367,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             source_anchor = audit._anchor_path(practice)
             anchor_bytes = source_anchor.read_bytes()
             assert b"synthetic-recovery-undeliverable" not in anchor_bytes
+            assert revoked_user.encode() not in anchor_bytes
             target_anchor = anchor_dir / source_anchor.name
             target_anchor.write_bytes(anchor_bytes)
             target_anchor.chmod(0o600)
@@ -2418,7 +2427,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert frappe.local.site == restored_site
             assert getattr(frappe.local, "request", None) is None
             assert frappe.db.exists("Registry Patient Role", patient["patient_id"])
-            assert resolve_staff_actor(REGISTRAR, **revoked_scope).office_id == OTHER_GUARANTOR_OFFICE
+            assert resolve_staff_actor(revoked_user, **revoked_scope).roster_id == revoked_binding
             assert not frappe.db.exists(privacy.HOLD, held["work_id"])
             removal_evidence = audit.removal_record(practice, receipt["tombstone_id"])
             refs = removal_evidence["events"][0]["redactions"]
@@ -2436,6 +2445,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert len(replayed["replayed_protections"]) == 2
             assert replayed["replayed_protections"][-1] == revocation["event_id"]
             assert_access_revoked()
+            event = json.loads(frappe.db.get_value("Registry Audit Event", revocation["event_id"], "metadata"))
+            assert event["actor_id"] == "synthetic-registered-practice-reader"
             assert resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=scope["office_id"],
                                        capability="patient.read")
             assert audit.verified_checkpoint(practice) == (expected_sequence, expected_digest)

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import contacts, patients, relationship_review
+from . import contacts, patients, relationship_review, same_person
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -123,13 +123,15 @@ def _party_proposal(patient, actor, history, today, effective_on, relationship, 
     if not isinstance(relationship, str) or relationship not in RELATIONSHIPS - {"self"}:
         raise ApiFault(400, "invalid_request")
     party_id = opaque_id(request["party_id"])
-    if party_id == patient["party_id"] or actor.party_id in {
+    practice = patient["practice_id"]
+    actor_parties = same_person.members(practice, actor.party_id)
+    if party_id in same_person.members(practice, patient["party_id"]) or not actor_parties.isdisjoint({
         party_id, patient["party_id"], effective(patient, history, today)["party_id"],
         effective(patient, history, effective_on)["party_id"],
-    }:
+    }):
         raise ApiFault(409, "action_held")
     row = frappe.db.get_value(
-        "Registry Party", {"practice": patient["practice_id"], "name": party_id, "kind": "person"},
+        "Registry Party", {"practice": practice, "name": party_id, "kind": "person"},
         ("modified", "legal_name_key", "birth_date"), as_dict=True, for_update=True,
     )
     if row is None:
@@ -164,10 +166,11 @@ def change(patient, actor, today, *, tokens, action, effective_on, effective_thr
 
     history = timeline(patient)
     previous = history[-1] if history else None
-    if actor.party_id in {
+    practice = patient["practice_id"]
+    if not same_person.members(practice, actor.party_id).isdisjoint({
         patient["party_id"], effective(patient, history, today)["party_id"],
         effective(patient, history, effective_on)["party_id"],
-    }:
+    }):
         raise ApiFault(409, "action_held")
     if previous:
         if action == "create" or fact_id != previous["version_id"] or effective_on <= previous["effective_on"]:
@@ -175,7 +178,6 @@ def change(patient, actor, today, *, tokens, action, effective_on, effective_thr
     elif action == "revise":
         raise ApiFault(409, "stale_revision")
 
-    practice = patient["practice_id"]
     choices = values.keys() & {"new_guarantor", "existing_guarantor"}
     if len(choices) != (0 if relationship == "self" else 1):
         raise ApiFault(400, "invalid_request")

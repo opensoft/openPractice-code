@@ -22,14 +22,15 @@ class OwnReviewRoute:
     roster_evidence: list[dict[str, object]]
 
 
-def route_own_review(proposer, roster, *, excluded_parties=()):
-    """Apply the grant-based one-person rule to a same-party protected act."""
+def route_own_review(proposer, roster, *, proposer_parties=(), excluded_parties=()):
+    """Apply independent review and the grant-based one-person alternative."""
+    own_parties = {proposer.party_id, *proposer_parties}
     others = sorted((member for member in roster if member.roster_id != proposer.roster_id),
                     key=lambda member: member.roster_id)
     evidence = [{"roster_id": member.roster_id, "roles": list(member.roles)} for member in others]
     independent = [
         member for member in others
-        if member.kind == "human" and member.party_id and member.party_id != proposer.party_id
+        if member.kind == "human" and member.party_id and member.party_id not in own_parties
         and member.party_id not in excluded_parties
     ]
     reviewer = next((member for member in independent if member.act_role), None)
@@ -42,7 +43,7 @@ def route_own_review(proposer, roster, *, excluded_parties=()):
     for member in others:
         if member.kind == "agent" and member.act_role:
             sponsor = by_roster.get(member.sponsor)
-            if not sponsor or sponsor.kind != "human" or sponsor.party_id != proposer.party_id:
+            if not sponsor or sponsor.kind != "human" or sponsor.party_id not in own_parties:
                 return OwnReviewRoute("awaiting_independent_reviewer", proposer.roster_id, None, evidence)
 
     accountant = next((member for member in independent if member.accountant), None)

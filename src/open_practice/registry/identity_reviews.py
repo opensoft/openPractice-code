@@ -79,9 +79,7 @@ def _route(practice, proposer_id, group, readable):
     proposer_parties = same_person.members(practice, proposer.party_id)
     own_record = bool(proposer_parties & group)
     related = (proposer_parties | group) if own_record else proposer_parties
-    roster = [replace(member, party_id=proposer.party_id) if member.party_id in related else member
-              for member in roster]
-    route = route_own_review(proposer, roster, excluded_parties=group)
+    route = route_own_review(proposer, roster, proposer_parties=related, excluded_parties=group)
     if own_record or route.mode == "independent":
         return route
     return OwnReviewRoute("awaiting_independent_reviewer", proposer.roster_id, None, route.roster_evidence)

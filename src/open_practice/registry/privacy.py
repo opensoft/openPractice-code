@@ -4,7 +4,7 @@ import json
 import re
 from uuid import uuid4
 
-from . import contacts
+from . import contacts, same_person
 from .fact_commands import parse_read_date
 from .dated_versions import is_current, new_version, previous_version, windows
 from .transport import ApiFault, closed_fields, opaque_id
@@ -116,16 +116,17 @@ def _destination_key(kind, value):
     return tuple(re.sub(r"[\W_]+", "", part.casefold()) for part in parts)
 
 
-def choose_destination(role, channel, instructions, ordinary, *, day, home_addresses=()):
+def _applies_to_role(instruction, role, day):
+    exception = instruction.get("role_exception")
+    return not (exception and exception["role"] == role and exception["effective_on"] <= day <= exception["effective_through"])
+
+
+def choose_destination(role, channel, instructions, ordinary, *, day, home_addresses=(), inherited_restrictions=()):
     """Select only a unique destination for the intended recipient and medium."""
     kind = CHANNELS[channel]
-    applicable = []
-    for item in instructions:
-        exception = item.get("role_exception")
-        if exception and exception["role"] == role and exception["effective_on"] <= day <= exception["effective_through"]:
-            continue
-        applicable.append(item)
-    restrictions = {code for item in applicable for code in item["restrictions"]}
+    applicable = [item for item in instructions if _applies_to_role(item, role, day)]
+    restrictions = set(inherited_restrictions)
+    restrictions.update(code for item in applicable for code in item["restrictions"])
     if PROHIBITIONS.get(channel) in restrictions:
         return None
     no_home = kind == "postal_address" and "no_home_mail" in restrictions
@@ -147,6 +148,20 @@ def choose_destination(role, channel, instructions, ordinary, *, day, home_addre
     preferred = [value for value in ordinary if value.get("preferred")]
     choices = {_destination_key(kind, value): value for value in preferred or ordinary}
     return next(iter(choices.values())) if len(choices) == 1 else None
+
+
+def _delivery_policies(practice, party, role, day):
+    """Keep a recipient's instructions local and inherit only applicable flags."""
+    instructions, _ = project(practice, party, day)
+    flags = set()
+    subjects = [row["version_id"] for row in instructions]
+    for linked in sorted(same_person.members(practice, party) - {party}):
+        linked_instructions, _ = project(practice, linked, day)
+        for row in linked_instructions:
+            if _applies_to_role(row["values"], role, day):
+                flags.update(row["values"]["restrictions"])
+                subjects.append(row["version_id"])
+    return [row["values"] for row in instructions], flags, subjects
 
 
 def _role_contacts(patient, party, assignment, channel, day):
@@ -188,12 +203,13 @@ def _role_contacts(patient, party, assignment, channel, day):
 
 def owner_notice_destination(practice, party, day):
     """Use only the recipient's own current contacts and applicable restrictions."""
-    instructions, _ = project(practice, party, day)
-    policies = [row["values"] for row in instructions]
+    policies, flags, _ = _delivery_policies(practice, party, "owner", day)
     person = {"practice_id": practice, "party_id": party}
     for channel in ("email", "postal_mail", "voice_call"):
         ordinary, home, _ = _role_contacts(person, party, None, channel, day)
-        destination = choose_destination("owner", channel, policies, ordinary, day=day, home_addresses=home)
+        destination = choose_destination(
+            "owner", channel, policies, ordinary, day=day, home_addresses=home, inherited_restrictions=flags,
+        )
         if destination:
             return channel, destination
     return None, None
@@ -206,12 +222,12 @@ def _evaluate(patient, role, channel, day):
     assignment = guarantors.effective(patient, guarantors.timeline(patient), day) if role == "guarantor" else None
     party = assignment["party_id"] if assignment else patient["party_id"]
     relationship = assignment.get("version_id") if assignment else None
-    instructions, _ = project(practice, party, day)
+    policies, flags, policy_subjects = _delivery_policies(practice, party, role, day)
     ordinary, home, contact_subjects = _role_contacts(patient, party, assignment, channel, day)
     destination = choose_destination(
-        role, channel, [row["values"] for row in instructions], ordinary, day=day, home_addresses=home,
+        role, channel, policies, ordinary, day=day, home_addresses=home, inherited_restrictions=flags,
     )
-    subjects = [patient_id, party, *(row["version_id"] for row in instructions), *contact_subjects]
+    subjects = [patient_id, party, *policy_subjects, *contact_subjects]
     if relationship:
         subjects.append(relationship)
     return party, relationship, destination, subjects

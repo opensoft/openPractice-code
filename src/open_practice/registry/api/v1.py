@@ -493,7 +493,8 @@ def _change_fact(payload, practice, request_id):
     actors = _actors(practice, fact_capability(payload))
     patient = patients.get_patient(practice, patient_id)
     actor = _actor_for(actors, patient["office_id"])
-    if kind in {"coverage", privacy.KIND} and actor.party_id == patient["party_id"]:
+    if (kind in {"coverage", privacy.KIND}
+            and patient["party_id"] in same_person.members(practice, actor.party_id)):
         raise ApiFault(409, "action_held")
 
     relationship_id = command.pop("relationship_id", None)
@@ -502,7 +503,7 @@ def _change_fact(payload, practice, request_id):
         if not patient["active"]:
             raise ApiFault(404, "not_found")
         recipient = _current_guarantor(patient, relationship_id)["party_id"]
-        if actor.party_id == recipient:
+        if recipient in same_person.members(practice, actor.party_id):
             raise ApiFault(409, "action_held")
 
     tokens = _handle_key()

@@ -6,6 +6,7 @@ import json
 import unicodedata
 from uuid import uuid4
 
+from . import same_person
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -209,7 +210,8 @@ def _transition(patient, action, start, through, values, previous, actor, tokens
     existing = json.loads(previous["values_json"])
     if reviewed_self and existing["subscriber"] != "self":
         raise ApiFault(409, "action_held")
-    if not reviewed_self and actor is not None and actor.party_id == existing["subscriber_party_id"]:
+    if (not reviewed_self and actor is not None
+            and existing["subscriber_party_id"] in same_person.members(patient["practice_id"], actor.party_id)):
         raise ApiFault(409, "action_held")
     previous_start, previous_end = previous["effective_on"], previous["effective_through"]
     if start < previous_start:

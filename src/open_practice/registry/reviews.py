@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import audit, coverage, patients
+from . import audit, coverage, patients, same_person
 from .authority import AuthorityMember, route_own_review
 from .fact_commands import parse_fact_command
 from .transport import ApiFault, closed_fields, opaque_id
@@ -77,9 +77,10 @@ def authority_roster(practice, office, *, may_act=None):
 def _route(practice, office, proposer_id, subject_party):
     roster = authority_roster(practice, office)
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)
-    if not proposer or proposer.kind != "human" or proposer.party_id != subject_party or not proposer.act_role:
+    group = same_person.members(practice, subject_party)
+    if not proposer or proposer.kind != "human" or proposer.party_id not in group or not proposer.act_role:
         raise ApiFault(409, "action_held")
-    return route_own_review(proposer, roster)
+    return route_own_review(proposer, roster, proposer_parties=group)
 
 
 def _get(practice, review_id):
@@ -122,7 +123,7 @@ def parse_proposal(payload):
 
 
 def open_review(patient, actor, proposed, command, *, tokens, key, request_id):
-    if not patient["active"] or actor.party_id != patient["party_id"]:
+    if not patient["active"] or actor.party_id not in same_person.members(patient["practice_id"], patient["party_id"]):
         raise ApiFault(409, "action_held")
     practice, patient_id, office = patient["practice_id"], patient["patient_id"], patient["office_id"]
     name = tokens.fingerprint("own-review-key", [practice, actor.roster_id, opaque_id(key)])
@@ -173,8 +174,15 @@ def _can_decide(route, actor):
 def list_coverage_reviews(actor, *, after, request_id):
     """Find pending work for this proposer or the current eligible owner."""
     roster = authority_roster(actor.practice_id, actor.office_id)
-    routes = {member.roster_id: route_own_review(member, roster)
-              for member in roster if member.kind == "human" and member.act_role and member.party_id}
+    groups = {}
+    routes = {}
+    for member in roster:
+        if member.kind != "human" or not member.act_role or not member.party_id:
+            continue
+        if member.party_id not in groups:
+            group = same_person.members(actor.practice_id, member.party_id)
+            groups.update({party: group for party in group})
+        routes[member.roster_id] = route_own_review(member, roster, proposer_parties=groups[member.party_id])
     visible_proposers = {actor.roster_id, *(key for key, route in routes.items() if route.owner == actor.roster_id)}
     filters = {
         "practice": actor.practice_id, "office": actor.office_id, "state": "pending",
@@ -188,7 +196,11 @@ def list_coverage_reviews(actor, *, after, request_id):
     )
     items = []
     for row in records[:25]:
-        route = routes.get(row.proposer_roster)
+        group = groups.get(row.subject_party, set())
+        proposer = next((member for member in roster if member.roster_id == row.proposer_roster), None)
+        route = routes.get(row.proposer_roster) if proposer and proposer.party_id in group else None
+        if row.proposer_roster != actor.roster_id and not _can_decide(route, actor):
+            continue
         items.append({
             "review_id": row.name, "route": route.mode if route else "awaiting_independent_reviewer",
             "can_decide": _can_decide(route, actor), "status": row.state,

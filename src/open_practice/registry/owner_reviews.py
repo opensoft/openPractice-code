@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import audit, owner_links, owner_notices, reviews
+from . import audit, owner_links, owner_notices, reviews, same_person
 from .authority import route_own_review
 from .context import RegistryAccessDenied
 from .frappe_context import require_staff_session, resolve_staff_actor
@@ -53,9 +53,11 @@ def _route(practice, proposer_id, subject_party, reason):
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)
     if not proposer or proposer.kind != "human" or not proposer.act_role:
         raise ApiFault(409, "action_held")
-    if not error and subject_party != proposer.party_id:
+    proposer_parties = same_person.members(practice, proposer.party_id)
+    if not error and subject_party not in proposer_parties:
         raise ApiFault(409, "action_held")
-    return route_own_review(proposer, roster, excluded_parties={subject_party})
+    return route_own_review(proposer, roster, proposer_parties=proposer_parties,
+                            excluded_parties=same_person.members(practice, subject_party))
 
 
 def open_review(actor, payload, *, key, tokens, request_id):

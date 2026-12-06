@@ -2,7 +2,7 @@
 
 import frappe
 
-from . import owner_escalations, owner_links, owner_reviews
+from . import owner_escalations, owner_links, owner_reviews, same_person
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
@@ -106,6 +106,13 @@ def list_contexts(user):
 def patient_actions(patient):
     """Describe editing affordances for a patient the caller has already read."""
     practice, office = patient["practice_id"], patient["office_id"]
+    groups = {}
+
+    def acts_on_own_record(actor, *parties):
+        if actor.party_id not in groups:
+            groups[actor.party_id] = same_person.members(practice, actor.party_id)
+        return not groups[actor.party_id].isdisjoint(parties)
+
     actions = [
         action for action, capability in (
             ("update", "patient.update"),
@@ -115,30 +122,30 @@ def patient_actions(patient):
     ]
     coverage_actor = _actor(practice, COVERAGE_CAPABILITY, office)
     if coverage_actor is not None:
-        if coverage_actor.party_id != patient["party_id"]:
+        if not acts_on_own_record(coverage_actor, patient["party_id"]):
             actions.append("coverage_update")
         elif patient["active"]:
             actions.append("coverage_review_request")
     verifier = _actor(practice, VERIFY_CAPABILITY, office)
-    if verifier is not None and verifier.party_id != patient["party_id"]:
+    if verifier is not None and not acts_on_own_record(verifier, patient["party_id"]):
         actions.append("verify_subscriber")
-        if verifier.party_id != patient["guarantor"]["party_id"]:
+        if not acts_on_own_record(verifier, patient["guarantor"]["party_id"]):
             actions.append("verify_guarantor_assignment")
     if patient["guarantor"]["relationship"] != "self" and _allows(practice, GUARANTOR_READ_CAPABILITY, office):
         actions.append("guarantor_read")
     guarantor_actor = _actor(practice, GUARANTOR_CAPABILITY, office)
-    if guarantor_actor is not None and guarantor_actor.party_id not in {
-        patient["party_id"], patient["guarantor"]["party_id"],
-    }:
+    if guarantor_actor is not None and not acts_on_own_record(
+        guarantor_actor, patient["party_id"], patient["guarantor"]["party_id"],
+    ):
         actions.append("guarantor_update")
     if _allows(practice, RESOLVE_CAPABILITY, office):
         actions.append("contact_holds")
     communication_actor = _actor(practice, UPDATE_CAPABILITY, office)
     if communication_actor:
         actions.append("patient_communication_read")
-        if patient["active"] and communication_actor.party_id != patient["party_id"]:
+        if patient["active"] and not acts_on_own_record(communication_actor, patient["party_id"]):
             actions.append("patient_communication_update")
             if (patient["guarantor"]["relationship"] != "self"
-                    and communication_actor.party_id != patient["guarantor"]["party_id"]):
+                    and not acts_on_own_record(communication_actor, patient["guarantor"]["party_id"])):
                 actions.append("guarantor_communication")
     return actions

@@ -1241,6 +1241,24 @@ def check_owner_link_recording(manager, controller, recorded_owner, accountant, 
     }
     api_error(recorded_owner, "change_owner_link", command, status=403, code="permission_denied",
               key="synthetic-unauthorized-owner")
+    frappe.init(site=manager.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        checkpoint = audit._anchor_path(fresh)
+        held = checkpoint.with_name(checkpoint.name + ".owner-fixture-held")
+        assert checkpoint.is_file() and not held.exists()
+        checkpoint.rename(held)
+        try:
+            api_error(manager, "change_owner_link", command, status=503, code="temporarily_unavailable",
+                      key="synthetic-first-sole-owner")
+        finally:
+            held.rename(checkpoint)
+        assert not frappe.db.get_value("Registry Practice", fresh, "first_owner_link")
+        assert not frappe.db.exists("Registry Owner Link", {"practice": fresh})
+    finally:
+        frappe.destroy()
+
     first = api_ok(manager, "change_owner_link", command, key="synthetic-first-sole-owner")
     assert first["first_record"] is True and first["recorded_role"] == "practice_manager"
     assert first == api_ok(manager, "change_owner_link", command, key="synthetic-first-sole-owner")

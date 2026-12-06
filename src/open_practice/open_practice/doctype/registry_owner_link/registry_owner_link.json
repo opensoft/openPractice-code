@@ -1,0 +1,92 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Link",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "organization_party",
+    "owner_party",
+    "effective_on",
+    "source_ref",
+    "recorded_actor",
+    "recorded_role",
+    "first_record",
+    "intent_digest",
+    "audit_event"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "organization_party",
+      "fieldtype": "Link",
+      "label": "Practice Organization",
+      "options": "Registry Party",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_party",
+      "fieldtype": "Link",
+      "label": "Recorded Owner",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Effective On",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "fieldtype": "Data",
+      "label": "Ownership Evidence Reference",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_actor",
+      "fieldtype": "Link",
+      "label": "Recorded By",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_role",
+      "fieldtype": "Data",
+      "label": "Recording Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "first_record",
+      "fieldtype": "Check",
+      "label": "First Recorded Link"
+    },
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Command Digest",
+      "reqd": 1,
+      "length": 64
+    },
+    {
+      "fieldname": "audit_event",
+      "fieldtype": "Link",
+      "label": "Recording Audit Event",
+      "options": "Registry Audit Event",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

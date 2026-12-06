@@ -10,7 +10,8 @@
     "setup_source",
     "setup_source_revision",
     "organization_party",
-    "primary_office"
+    "primary_office",
+    "first_owner_link"
   ],
   "fields": [
     {
@@ -50,6 +51,13 @@
       "fieldtype": "Link",
       "label": "Primary Office",
       "options": "Registry Office",
+      "read_only": 1
+    },
+    {
+      "fieldname": "first_owner_link",
+      "fieldtype": "Link",
+      "label": "First Recorded Owner Link",
+      "options": "Registry Owner Link",
       "read_only": 1
     }
   ],

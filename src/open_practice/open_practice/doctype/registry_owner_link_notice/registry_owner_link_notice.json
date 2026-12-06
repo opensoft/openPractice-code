@@ -1,0 +1,55 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Link Notice",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "owner_link",
+    "recipient_roster",
+    "event_kind",
+    "effective_on"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "owner_link",
+      "fieldtype": "Link",
+      "label": "Owner Link",
+      "options": "Registry Owner Link",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recipient_roster",
+      "fieldtype": "Link",
+      "label": "Recipient Roster Entry",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "event_kind",
+      "fieldtype": "Data",
+      "label": "Ownership Event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Effective On",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

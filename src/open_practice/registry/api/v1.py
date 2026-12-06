@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, patients,
-    privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
+    owner_links, privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -681,7 +681,29 @@ def _list_contact_holds(payload, practice, request_id):
     return result
 
 
-def _response(handler, capability, *, office_required=False):
+def _change_owner_link(payload, practice, request_id):
+    actor = owner_links.manager(practice, for_update=True)
+    if payload.get("action") in ("change", "end"):
+        raise ApiFault(409, "action_held")
+    return owner_links.record(
+        actor, payload, key=frappe.request.headers.get("Idempotency-Key"),
+        tokens=_handle_key(), request_id=request_id,
+    )
+
+
+def _list_owner_links(payload, practice, request_id):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = owner_links.manager(practice, for_update=True)
+    return owner_links.list_links(actor, after=payload.get("after"), request_id=request_id)
+
+
+def _list_owner_link_notices(payload, practice, request_id):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = owner_links.notice_reader(practice, for_update=True)
+    return owner_links.list_notices(actor, after=payload.get("after"), request_id=request_id)
+
+
+def _response(handler, capability, *, office_required=False, preflight=None):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
     conflict_fact_id = None
@@ -696,7 +718,9 @@ def _response(handler, capability, *, office_required=False):
             capability = capability(payload)
         # Preflight prevents requests without a relevant grant from taking a
         # practice lock. The handler rechecks current grants under the lock.
-        if office_required:
+        if preflight is not None:
+            preflight(practice)
+        elif office_required:
             authorize_request(
                 practice_id=practice, capability=capability,
                 office_id=opaque_id(payload.get("office_id")),
@@ -782,6 +806,21 @@ def verify_guarantor_assignment(request=None):
 @frappe.whitelist(methods=["POST"])
 def change_patient_fact(request=None):
     return _response(_change_fact, fact_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def change_owner_link(request=None):
+    return _response(_change_owner_link, owner_links.CAPABILITY, preflight=owner_links.manager)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_owner_links(request=None):
+    return _response(_list_owner_links, owner_links.CAPABILITY, preflight=owner_links.manager)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_owner_link_notices(request=None):
+    return _response(_list_owner_link_notices, None, preflight=owner_links.notice_reader)
 
 
 @frappe.whitelist(methods=["POST"])

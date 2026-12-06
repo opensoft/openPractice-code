@@ -1,0 +1,70 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Same Person Edge",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "party_a",
+    "party_b",
+    "opened_at",
+    "ended_at",
+    "signer",
+    "evidence_ref"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_a",
+      "label": "First Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_b",
+      "label": "Second Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "opened_at",
+      "label": "Opened At",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    },
+    {
+      "fieldname": "ended_at",
+      "label": "Ended At",
+      "fieldtype": "Datetime"
+    },
+    {
+      "fieldname": "signer",
+      "label": "Signing Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "evidence_ref",
+      "label": "Verified Evidence Reference",
+      "fieldtype": "Data",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

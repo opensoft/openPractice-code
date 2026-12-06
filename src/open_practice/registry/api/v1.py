@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, owner_escalations, patients,
-    owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, sessions,
+    owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
@@ -343,10 +343,14 @@ def _register(payload, practice, request_id):
         )
         if candidate["identity"] != {field: data[field] for field in ("match_key", "birth_date")}:
             raise ApiFault(409, "refresh_search")
-        if actor.party_id == candidate["party"]:
+        group = same_person.members(practice, candidate["party"])
+        if actor.party_id in group:
             raise ApiFault(409, "action_held")
         evidence_ref = payload["evidence_ref"]
         evidence = guarantor_registration.require_verified(actor, candidate, evidence_ref, tokens)
+        hold = same_person.hold_role_creation(actor, candidate["party"], group, tokens=tokens, request_id=request_id)
+        if hold is not None:
+            return hold
         patient = patients.reuse_patient_party(practice, office, candidate["party"], data)
         _record(
             actor, "reuse_guarantor_party", request_id,
@@ -393,7 +397,7 @@ def _verify_guarantor(payload, practice, request_id):
         practice, None if None in search_actors else search_actors,
         _practice_day(practice), tokens, _search_scope(practice, search_actors), payload["candidate_token"],
     )
-    if actor.party_id == candidate["party"]:
+    if actor.party_id in same_person.members(practice, candidate["party"]):
         raise ApiFault(409, "action_held")
     verified = guarantor_registration.attest(actor, candidate, source, tokens, evidence_id, intent)
     _record(actor, "verify_guarantor_match", request_id, [candidate["party"], verified.name],
@@ -785,6 +789,10 @@ def _response(handler, capability, *, office_required=False, preflight=None):
             raise ApiFault(403, "permission_denied")
         result = handler(payload, practice, request_id)
         audit.commit_and_anchor(practice)
+        if isinstance(result, same_person.RegistrationHold):
+            frappe.local.response["http_status_code"] = 409
+            return {"status": "error", "request_id": request_id, "code": "linked_patient_role",
+                    "work_id": result.work_id}
         return {"status": "ok", "request_id": request_id, "result": result}
     except ApiFault as fault:
         status, code = fault.status, fault.code

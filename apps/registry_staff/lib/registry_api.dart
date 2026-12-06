@@ -103,6 +103,8 @@ class RegistryApi {
       'coverage_overlap' =>
         'Coverage with this priority already overlaps these dates.',
       'action_held' => 'The registry held this action for review.',
+      'linked_patient_role' =>
+        'A linked party already has a patient role. The registry opened work to review the link.',
       'outcome_indeterminate' =>
         'The result is pending verification. Check the saved result before retrying.',
       _ => 'The registry could not complete this request. Try again.',

@@ -907,6 +907,11 @@ if __name__ == PROBE_MODULE:
             identity = parse_identity(LINKED_NAME, SYNTHETIC_DOB)
             insert_fixture(frappe, "Registry Party", LINKED_GUARANTOR, practice=practice, kind="person",
                            legal_name_json=json.dumps(LINKED_NAME), legal_name_key=identity["match_key"])
+            middle = insert_fixture(
+                frappe, "Registry Party", LINKED_GUARANTOR + "-middle", practice=practice, kind="person",
+                legal_name_json=json.dumps({"single": "Synthetic Linked Role Staff Record"}),
+                legal_name_key="fixture-linked-role-middle",
+            )
             child_party = insert_fixture(
                 frappe, "Registry Party", LINKED_GUARANTOR + "-child", practice=practice, kind="person",
                 legal_name_json=json.dumps({"single": "Synthetic Linked Role Child"}),
@@ -916,19 +921,28 @@ if __name__ == PROBE_MODULE:
                                    practice=practice, office=office, party=child_party.name,
                                    active=1, revision_token="fixture-linked-role-child", administrative_sex="unknown")
             insert_fixture(frappe, "Registry Guarantor Account", LINKED_GUARANTOR + "-account", practice=practice,
-                           guarantor_party=LINKED_GUARANTOR)
+                           party=LINKED_GUARANTOR)
             insert_fixture(frappe, "Registry Guarantor Assignment", LINKED_GUARANTOR + "-assignment",
                            practice=practice, patient=child.name, guarantor_party=LINKED_GUARANTOR,
                            relationship="parent", account_ref=LINKED_GUARANTOR + "-account", effective_on="2025-01-01")
-            for index, pair in enumerate(((LINKED_GUARANTOR, OWNER_MANAGER_PARTY),
-                                          (OWNER_MANAGER_PARTY, AUTHORITY_PARTY))):
+            for index, pair in enumerate(((LINKED_GUARANTOR, middle.name), (middle.name, AUTHORITY_PARTY))):
                 first, second = sorted(pair)
                 insert_fixture(frappe, "Registry Same Person Edge", f"synthetic-linked-role-edge-{index}",
                                practice=practice, party_a=first, party_b=second,
                                opened_at=datetime(2025, 1, 1),
                                signer="synthetic-registered-practice-reader", evidence_ref="fixture-link-evidence")
+            first, second = sorted((middle.name, child_party.name))
+            insert_fixture(frappe, "Registry Same Person Edge", "synthetic-linked-role-edge-ended",
+                           practice=practice, party_a=first, party_b=second,
+                           opened_at=datetime(2025, 1, 1), ended_at=datetime(2025, 1, 2),
+                           signer="synthetic-registered-practice-reader", evidence_ref="fixture-ended-link-evidence")
         elif action == "inspect-linked-role-guard":
+            from open_practice.registry.same_person import members
+
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert members(practice, LINKED_GUARANTOR) == {
+                LINKED_GUARANTOR, LINKED_GUARANTOR + "-middle", AUTHORITY_PARTY,
+            }
             assert not frappe.db.exists("Registry Patient Role", {"practice": practice, "party": LINKED_GUARANTOR})
             assert frappe.db.get_value("Registry Patient Role", AUTHORITY_PATIENT, "party") == AUTHORITY_PARTY
             assert not frappe.db.get_value("Registry Party", LINKED_GUARANTOR, "birth_date")
@@ -940,6 +954,13 @@ if __name__ == PROBE_MODULE:
                 patient_id, LINKED_GUARANTOR, AUTHORITY_PATIENT, "open",
             )
             assert hold.owner_roster == "synthetic-registered-practice-roster"
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            holds = [event for event in events if event["action"] == "hold_linked_patient_role_creation"]
+            assert len(holds) == 2 and all(
+                event["actor_id"] == hold.owner_roster and hold.name in event["subjects"]
+                for event in holds
+            )
             audit.verify_practice(practice)
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")

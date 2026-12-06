@@ -2,7 +2,7 @@
 
 from unittest import TestCase
 
-from open_practice.registry.owner_links import parse_end, parse_record
+from open_practice.registry.owner_links import parse_change, parse_end, parse_record
 from open_practice.registry.transport import ApiFault
 
 
@@ -44,3 +44,20 @@ class OwnerLinkCommands(TestCase):
         with self.assertRaises(ApiFault) as held:
             parse_end({**payload, "reason_code": "recorded_in_error"})
         self.assertEqual(held.exception.code, "action_held")
+
+
+    def test_dated_owner_change_keeps_the_link_identity_and_requires_evidence(self):
+        payload = {
+            "practice_id": "synthetic-practice", "action": "change", "owner_link_id": "synthetic-link",
+            "expected_revision": "synthetic-revision", "effective_on": "2025-03-01",
+            "source_ref": "synthetic-verified-date",
+        }
+        self.assertEqual(parse_change(payload), (
+            "synthetic-link", "synthetic-revision", "2025-03-01", "synthetic-verified-date",
+        ))
+        for invalid in (
+            {"owner_party_id": "substitute"}, {"effective_on": "2025-02-30"}, {"source_ref": ""},
+            {"expected_revision": ""}, {"first_record": True},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ApiFault):
+                parse_change({**payload, **invalid})

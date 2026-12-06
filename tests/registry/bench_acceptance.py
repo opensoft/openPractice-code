@@ -812,6 +812,22 @@ if __name__ == PROBE_MODULE:
                 else:
                     assert "channel" not in value and "destination" not in value
             audit.verify_practice(practice)
+        elif action == "inspect-dated-owner-link-changes":
+            from open_practice.registry.owner_links import active_owners
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": FUTURE_SETUP}, "name")
+            first = frappe.db.get_value("Registry Practice", practice, "first_owner_link")
+            assert frappe.db.get_value("Registry Owner Link", first, "effective_on").isoformat() == "2025-01-01"
+            assert OWNER_OTHER_PARTY not in active_owners(practice, "2025-02-14")
+            assert OWNER_OTHER_PARTY in active_owners(practice, "2025-02-15")
+            changes = frappe.get_all("Registry Owner Link Change", filters={"practice": practice},
+                                     fields=["name", "owner_link", "recorded_actor", "review", "audit_event"])
+            assert len(changes) == 4
+            published, = [row for row in changes if row.review]
+            assert published.recorded_actor == OWNER_OTHER_ROSTER
+            review = frappe.get_doc("Registry Owner Link Review", published.review)
+            assert review.proposer_roster == OWNER_SOLE_ROSTER and review.decider_roster == OWNER_OTHER_ROSTER
+            audit.verify_practice(practice)
         elif action == "inspect-reviewed-owner-endings":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": FUTURE_SETUP}, "name")
             assert practice
@@ -1232,6 +1248,7 @@ def check_http(base_url, site, sites_path):
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
     check_owner_ending_review(registrar, office_staff, own_staff, other_staff, manager)
+    check_owner_link_changes(registrar, office_staff, own_staff, other_staff, manager)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1405,6 +1422,88 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     run_audit_fixture(audit_tester, "inspect-owner-error-notice", patient_id=next_review["review_id"])
     run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
     print("PASS: Named owner-ending review, accountant acknowledgement, and confidential error notice disposition")
+
+
+def check_owner_link_changes(manager, peer, recorded_owner, accountant, audit_tester):
+    scopes = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))
+    fresh = {"practice_id": scopes["fresh_practice_id"]}
+
+    def record(party, day, key):
+        return api_ok(manager, "change_owner_link", {
+            **fresh, "action": "record", "owner_party_id": party, "effective_on": day,
+            "source_ref": "synthetic-original-owner-document",
+        }, key=key)
+
+    def correction(link, day, ref):
+        return {
+            **fresh, "action": "change", "owner_link_id": link["owner_link_id"],
+            "expected_revision": link["revision"], "effective_on": day, "source_ref": ref,
+        }
+
+    def history(session, link):
+        return api_ok(session, "list_owner_link_changes", {**fresh, "owner_link_id": link["owner_link_id"]})
+
+    other = next(row for row in api_ok(manager, "list_owner_links", fresh)["items"]
+                 if row["owner_party_id"] == OWNER_OTHER_PARTY)
+    command = correction(other, "2025-02-12", "synthetic-corrected-owner-document")
+    api_error(recorded_owner, "change_owner_link", command, status=403, code="permission_denied",
+              key="synthetic-denied-owner-date-change")
+    revised = api_ok(manager, "change_owner_link", command, key="synthetic-owner-date-change")
+    assert revised["owner_link_id"] == other["owner_link_id"] and revised["revision"] != other["revision"]
+    assert revised["effective_on"] == "2025-02-12" and revised["owner_party_id"] == OWNER_OTHER_PARTY
+    assert revised == api_ok(manager, "change_owner_link", command, key="synthetic-owner-date-change")
+    api_error(manager, "change_owner_link", command, status=409, code="stale_revision",
+              key="synthetic-stale-owner-date-change")
+    assert history(manager, other)["original"]["effective_on"] == other["effective_on"]
+    assert history(manager, other)["items"][0]["effective_on"] == "2025-02-12"
+
+    first = next(row for row in api_ok(manager, "list_owner_links", fresh)["items"] if row["first_record"])
+    invalid = correction(first, "2025-02-01", "synthetic-impossible-owner-date")
+    run_audit_fixture(audit_tester, "enable-other-owner-manager")
+    api_error(peer, "change_owner_link", invalid, status=400, code="invalid_request",
+              key="synthetic-owner-date-after-ending")
+    ended = api_ok(peer, "change_owner_link", correction(first, "2025-01-04", "synthetic-corrected-first-owner"),
+                   key="synthetic-corrected-first-owner")
+    assert ended["first_record"] is True and ended["effective_on"] == "2025-01-04"
+    assert ended["end_reason"] == first["end_reason"] and ended["effective_through"] == "2025-01-31"
+
+    own = record(OWNER_SOLE_PARTY, "2025-09-01", "synthetic-own-owner-date")
+    overlaps = correction(own, "2025-06-15", "synthetic-overlapping-owner-date")
+    api_error(manager, "open_owner_link_review", overlaps, status=409, code="owner_link_exists",
+              key="synthetic-overlap-own-owner-date")
+    own_command = correction(own, "2025-08-15", "synthetic-corrected-own-owner-date")
+    api_error(manager, "change_owner_link", own_command, status=409, code="action_held",
+              key="synthetic-direct-own-owner-date")
+    review = api_ok(manager, "open_owner_link_review", own_command, key="synthetic-review-own-owner-date")
+    assert review["status"] == "pending" and review["route"] == "independent"
+    assert history(manager, own)["items"] == []
+    decision = {**fresh, "review_id": review["review_id"], "review_revision": review["review_revision"],
+                "decision": "approve"}
+    api_error(manager, "decide_owner_link_review", decision, status=409, code="action_held")
+    detail = api_ok(peer, "read_owner_link_review", {**fresh, "review_id": review["review_id"]})
+    assert detail["can_decide"] and detail["proposal"]["action"] == "change"
+    accepted = api_ok(peer, "decide_owner_link_review", decision)
+    assert accepted["status"] == "approved" and accepted == api_ok(peer, "decide_owner_link_review", decision)
+    item, = history(manager, own)["items"]
+    assert item["recorded_actor"] == OWNER_OTHER_ROSTER and item["review_id"] == review["review_id"]
+    assert item["source_ref"] == own_command["source_ref"]
+    end_cmd = {**fresh, "action": "end", "owner_link_id": own["owner_link_id"],
+               "expected_revision": own["revision"], "effective_on": "2025-10-01",
+               "reason_code": "ownership_ended", "source_ref": "synthetic-owner-date-ending"}
+    api_error(peer, "change_owner_link", end_cmd, status=409, code="stale_revision",
+              key="synthetic-stale-owner-ending-revision")
+    final = api_ok(peer, "change_owner_link", {**end_cmd, "expected_revision": item["revision"]},
+                   key="synthetic-change-then-end")
+    assert final["effective_on"] == "2025-08-15" and final["effective_through"] == "2025-09-30"
+
+    again = api_ok(manager, "change_owner_link", correction(revised, "2025-02-15", "synthetic-later-owner-document"),
+                   key="synthetic-second-owner-date-change")
+    assert again["revision"] != revised["revision"]
+    dates = [row for row in api_ok(accountant, "list_owner_link_notices", fresh)["items"]
+             if row["event"] == "owner_link_changed" and row["owner_link_id"] == other["owner_link_id"]]
+    assert {row["effective_on"] for row in dates} == {"2025-02-12", "2025-02-15"}
+    run_audit_fixture(audit_tester, "inspect-dated-owner-link-changes")
+    print("PASS: Dated owner-link changes preserve lineage, gated own review, interval guards and distinct notices")
 
 
 def check_owner_link_recording(manager, controller, recorded_owner, accountant, audit_tester, password, sites_path):

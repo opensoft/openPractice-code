@@ -256,85 +256,99 @@ void main() {
     });
   }
 
-  testWidgets('releases one verified pair and keeps the recorded charge hold', (
-    tester,
-  ) async {
-    final writes = <Record>[];
-    const pair = {
-      'pair_id': 'synthetic-pair',
-      'state': 'open',
-      'charge_state': 'held',
-    };
-    await openWorkspace(tester, (operation, payload) {
-      switch (operation) {
-        case 'list_split_reviews':
-          return reply({
-            'items': [
-              {
-                'review_id': 'synthetic-split',
+  for (final returnChargeWork in [false, true]) {
+    testWidgets(
+      'releases one verified pair with explicit charge handling: $returnChargeWork',
+      (tester) async {
+        final writes = <Record>[];
+        const pair = {
+          'pair_id': 'synthetic-pair',
+          'state': 'open',
+          'charge_state': 'held',
+        };
+        await openWorkspace(tester, (operation, payload) {
+          switch (operation) {
+            case 'list_split_reviews':
+              return reply({
+                'items': [
+                  {
+                    'review_id': 'synthetic-split',
+                    'status': 'pending',
+                    'pair_count': 1,
+                  },
+                ],
+              });
+            case 'read_review':
+              expect(payload['kind'], 'split_scope');
+              if (!payload.containsKey('pair_id')) {
+                return reply({
+                  'status': 'pending',
+                  'pairs': [pair],
+                });
+              }
+              return reply({
+                ...pair,
                 'status': 'pending',
-                'pair_count': 1,
-              },
-            ],
-          });
-        case 'read_review':
-          expect(payload['kind'], 'split_scope');
-          if (!payload.containsKey('pair_id')) {
-            return reply({
-              'status': 'pending',
-              'pairs': [pair],
-            });
+                'parties': parties,
+                'review_revision': 'synthetic-split-revision',
+                'comparison': 'synthetic-pair-proof',
+                'can_decide': true,
+                'affected_work': {
+                  'contact_work': ['synthetic-contact-hold'],
+                  'role_work': ['synthetic-role-hold'],
+                  'charge_work': ['synthetic-charge-hold'],
+                },
+              });
+            case 'decide_review':
+              writes.add(payload);
+              return reply({
+                'status': 'resolved',
+                'pair_state': 'released',
+                'charge_state': returnChargeWork ? 'released' : 'held',
+              });
+            default:
+              throw StateError(operation);
           }
-          return reply({
-            ...pair,
-            'status': 'pending',
-            'parties': parties,
-            'review_revision': 'synthetic-split-revision',
-            'comparison': 'synthetic-pair-proof',
-            'can_decide': true,
-            'affected_work': {
-              'contact_work': ['synthetic-contact-hold'],
-              'role_work': ['synthetic-role-hold'],
-            },
-          });
-        case 'decide_review':
-          writes.add(payload);
-          return reply({
-            'status': 'resolved',
-            'pair_state': 'released',
-            'charge_state': 'held',
-          });
-        default:
-          throw StateError(operation);
-      }
-    });
-    await tap(tester, 'Separated-record reviews');
-    await tap(tester, 'View separated pairs');
-    await tap(tester, 'Compare pair');
-    final evidence = find.byWidgetPredicate(
-      (widget) =>
-          widget is TextField &&
-          widget.decoration?.labelText ==
-              'Distinct identity evidence reference',
+        });
+        await tap(tester, 'Separated-record reviews');
+        await tap(tester, 'View separated pairs');
+        await tap(tester, 'Compare pair');
+        final evidence = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.decoration?.labelText ==
+                  'Distinct identity evidence reference',
+        );
+        await tester.enterText(evidence, 'synthetic-distinct-evidence');
+        await tap(tester, 'I verified that these are different people');
+        if (returnChargeWork) {
+          await tap(tester, 'Return the listed charge work to finalization');
+        }
+        await tap(tester, 'Release pair protections');
+        expect(writes.single['pair_id'], 'synthetic-pair');
+        expect(writes.single['comparison'], 'synthetic-pair-proof');
+        expect(writes.single['evidence_ref'], 'synthetic-distinct-evidence');
+        expect(writes.single['confirmed_distinct'], true);
+        expect(writes.single['dispositions'], {
+          'contact_work': ['synthetic-contact-hold'],
+          'role_work': ['synthetic-role-hold'],
+          'restriction_policy': 'apply_remaining',
+          'contact_policy': 'keep_for_recheck',
+          'role_policy': 'recheck_registration',
+          'charge_work': ['synthetic-charge-hold'],
+          'charge_policy': returnChargeWork
+              ? 'return_for_finalization'
+              : 'retain',
+        });
+        expect(
+          find.text(
+            returnChargeWork
+                ? 'Pair released. Listed charge work returned to finalization.'
+                : 'Pair released. Charge protection remains held.',
+          ),
+          findsOneWidget,
+        );
+      },
     );
-    await tester.enterText(evidence, 'synthetic-distinct-evidence');
-    await tap(tester, 'I verified that these are different people');
-    await tap(tester, 'Release pair protections');
-    expect(writes.single['pair_id'], 'synthetic-pair');
-    expect(writes.single['comparison'], 'synthetic-pair-proof');
-    expect(writes.single['evidence_ref'], 'synthetic-distinct-evidence');
-    expect(writes.single['confirmed_distinct'], true);
-    expect(writes.single['dispositions'], {
-      'contact_work': ['synthetic-contact-hold'],
-      'role_work': ['synthetic-role-hold'],
-      'restriction_policy': 'apply_remaining',
-      'contact_policy': 'keep_for_recheck',
-      'role_policy': 'recheck_registration',
-      'charge_policy': 'retain',
-    });
-    expect(
-      find.text('Pair released. Charge protection remains held.'),
-      findsOneWidget,
-    );
-  });
+  }
 }

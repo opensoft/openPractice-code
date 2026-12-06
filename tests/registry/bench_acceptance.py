@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from time import monotonic, sleep
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import (
@@ -983,6 +984,7 @@ def check_http(base_url, site, sites_path):
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
+    check_payer_identity_projection(registrar, sites_path)
 
 
 
@@ -1076,6 +1078,110 @@ def check_candidate_pages(registrar, office_staff, manager):
     assert all(set(row) == {"patient_id", "legal_name", "birth_date", "active"} for row in first["items"])
     run_audit_fixture(manager, "inspect-candidate-pages")
     print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
+
+
+def check_payer_identity_projection(registrar, sites_path):
+    import frappe
+
+    from claimlab.x837p import parse
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV, sample_flu_case
+
+    identity = {"practice_id": PRACTICE_A, "legal_name": {"given": ["EXAMPLE"], "family": "ROSTERTEST"},
+                "birth_date": "1950-01-01"}
+    match = api_ok(registrar, "search_candidates", identity)
+    patient = api_ok(registrar, "register_patient", {
+        **identity, "office_id": OFFICE_A, "registration_mode": "new_party", "match_check": match["match_check"],
+        "administrative_sex": "female", "gender_identity": "SYNTHETIC-STAFF-IDENTITY",
+        "pronouns": "SYNTHETIC-STAFF-PRONOUNS", "preferred_language": "es",
+    }, key="synthetic-payer-identity")
+    staff_record = api_ok(registrar, "read_patient", {"practice_id": PRACTICE_A, "patient_id": patient["patient_id"]})
+    assert staff_record["administrative_sex"] == "female" and staff_record["preferred_language"] == "es"
+    markers = [staff_record["gender_identity"], staff_record["pronouns"]]
+    assert markers == ["SYNTHETIC-STAFF-IDENTITY", "SYNTHETIC-STAFF-PRONOUNS"]
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        roster_path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
+        registry = {"practice_id": PRACTICE_A, "subscribers": {"BILLING-TEST-000001": patient["patient_id"]}}
+        config = {"open_practice_novitas_test": 1, "open_practice_novitas_roster_mode": "approved-synthetic",
+                  "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
+                  "open_practice_novitas_registry": registry}
+        with roster_path.open("x", encoding="utf-8") as fixture:
+            fixture.write(SYNTHETIC_ROSTER_CSV)
+        try:
+            with patch.dict(frappe.conf, config):
+                frappe.set_user("Administrator")
+                frappe.get_doc("User", REGISTRAR).add_roles("OpenPractice Test Biller", "OpenPractice Billing Evidence")
+                frappe.get_doc("User", OTHER_REGISTRAR).add_roles("OpenPractice Test Biller")
+                settings = frappe.get_single("OpenPractice EDI Settings")
+                settings.update({**FLU_SETTINGS, "first_interchange_control": 710_001})
+                settings.save()
+
+                frappe.set_user(REGISTRAR)
+                values = sample_flu_case("60")
+                for field in ("name", "subscriber_ref", "chart_revision"):
+                    del values[field]
+                case = frappe.get_doc(doctype="OpenPractice Billing Case", **values).insert()
+
+                frappe.set_user(OTHER_REGISTRAR)
+                try:
+                    case.submit()
+                except frappe.PermissionError:
+                    pass
+                else:
+                    raise AssertionError("A biller from another practice approved the linked registry identity.")
+
+                frappe.set_user(REGISTRAR)
+                case.reload().submit()
+                assert case.registry_binding_sha256
+                rows = [{"billing_case": case.name}]
+                batch = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=rows).insert()
+
+                with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
+                    try:
+                        batch.submit()
+                    except frappe.ValidationError as error:
+                        assert "registry binding" in str(error)
+                    else:
+                        raise AssertionError("Removing the approved registry link did not hold release.")
+                assert not batch.reload().phi_snapshot_ref
+
+                frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "male")
+                try:
+                    batch.submit()
+                except frappe.ValidationError as error:
+                    assert "administrative sex" in str(error)
+                else:
+                    raise AssertionError("Release used the roster alone after registry administrative sex changed.")
+                assert not batch.reload().phi_snapshot_ref
+
+                frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "female")
+                batch.submit()
+                frappe.local.response = frappe._dict()
+                download_837p(batch.name)
+                payload = frappe.local.response["filecontent"]
+                segments = parse(payload.decode("ascii"))
+                assert [row for row in segments if row[0] == "DMG"] == [["DMG", "D8", "19500101", "F"]]
+                assert segments[0][15] == "T" and ["HI", "ABK:Z23"] in segments
+                assert any(row[:2] == ["SV1", "HC:G0008"] for row in segments)
+                assert hashlib.sha256(payload).hexdigest() == batch.file_sha256
+                protected = frappe.db.get_value("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref, "frozen_phi")
+                for marker in markers:
+                    assert marker not in batch.frozen_billing and marker not in protected
+                    assert marker.encode() not in payload
+
+                frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "male")
+                with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
+                    download_837p(batch.name)
+                assert frappe.local.response["filecontent"] == payload
+        finally:
+            roster_path.unlink()
+    finally:
+        frappe.destroy()
+    print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
 
 
 def api_ok(session, operation, request, *, key=None):

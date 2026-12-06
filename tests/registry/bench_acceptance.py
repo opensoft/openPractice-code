@@ -2166,6 +2166,13 @@ def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, ma
     middle = LINKED_GUARANTOR + "-middle"
     comparison_parties = [middle, AUTHORITY_PARTY]
     stale = propose(comparison_parties, "stale")
+    for assigned in (registrar, verifier):
+        queue = api_ok(assigned, "list_identity_reviews", {"practice_id": scope["practice_id"]})["items"]
+        queued = next(item for item in queue if item["review_id"] == stale["review_id"])
+        assert queued["kind"] == "same_person_link" and "parties" not in queued and "source_ref" not in queued
+    assert not api_ok(limited, "list_identity_reviews", {"practice_id": scope["practice_id"]})["items"]
+    api_error(ungranted, "list_identity_reviews", {"practice_id": scope["practice_id"]},
+              status=403, code="permission_denied")
     compared = read(stale, verifier)
     assert {side["party_id"] for side in compared["parties"]} == set(comparison_parties)
     assert all(set(side) == {"party_id", "legal_name", "birth_date", "role_kinds"} for side in compared["parties"])

@@ -700,6 +700,32 @@ if __name__ == PROBE_MODULE:
                 self_signed.guarantor_party
             )
             audit.verify_practice(practice)
+        elif action == "inspect-subscriber-reactivation":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            facts = frappe.get_all(
+                "Registry Coverage Version", filters={"practice": practice, "patient": patient_id},
+                fields=["name", "active", "fact_id", "effective_on", "values_json"], order_by="ordinal asc",
+            )
+            original, ended, restored = facts
+            assert [row.active for row in facts] == [1, 0, 1]
+            assert [str(row.effective_on) for row in facts] == ["2025-01-01", "2025-03-01", "2025-04-01"]
+            assert len({row.fact_id for row in facts}) == 1
+            assert original.values_json == ended.values_json == restored.values_json
+            assert json.loads(restored.values_json)["subscriber_party_id"] == GUARANTOR
+            assert frappe.db.count("Registry Coverage Event", {"practice": practice, "patient": patient_id}) == 3
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                      for row in frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])]
+            saved, = [event for event in events if event["action"] == "change_patient_fact"
+                      and restored.name in event["subjects"]]
+            proof_id = audit._decrypt_value(practice, saved["values"]["after"])["subscriber_verification"]
+            verified, = [event for event in events if event["action"] == "verify_coverage_subscriber"
+                         and proof_id in event["subjects"]]
+            proof = frappe.get_doc("Registry Subscriber Verification", proof_id)
+            assert proof.patient == patient_id and proof.verifier == verified["actor_id"]
+            assert proof.verifier == "synthetic-registered-practice-reader"
+            assert saved["actor_id"] == "synthetic-registered-practice-roster"
+            assert proof.source_ref == "synthetic-current-eligibility-evidence"
+            audit.verify_practice(practice)
         elif action == "inspect-subscriber-coverage":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             events = []
@@ -911,6 +937,7 @@ def check_http(base_url, site):
     check_guarantor_assignment(registrar, office_staff, manager)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
+    check_subscriber_reactivation(registrar, office_staff, manager)
 
 
 
@@ -1164,6 +1191,59 @@ def check_nonself_coverage(registrar, verifier, foreign, manager):
     api_error(foreign, "read_patient", selection, status=403, code="permission_denied")
     run_audit_fixture(manager, "inspect-subscriber-coverage", patient_id=patient["patient_id"])
     print("PASS: Verified nonpatient subscriber coverage preserves the original version and scoped subscriber facts")
+
+
+def check_subscriber_reactivation(registrar, verifier, manager):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {"practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Reactivation Dependent"},
+                "birth_date": "2014-02-01"}
+    match = api_ok(registrar, "search_candidates", identity)
+    patient = api_ok(registrar, "register_patient", {
+        **identity, **scope, "match_check": match["match_check"], "registration_mode": "new_party",
+        "administrative_sex": "unknown",
+    }, key="synthetic-reactivation-dependent")
+    selection = {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]}
+    subscriber = {"party_id": GUARANTOR, "legal_name": GUARANTOR_NAME,
+                  "birth_date": SYNTHETIC_DOB, "administrative_sex": "unknown"}
+    review = {**selection, "expected_revision": patient["revision"], "subscriber": subscriber,
+              "relationship": "child", "source_ref": "synthetic-existing-subscriber-source"}
+    initial = api_ok(verifier, "verify_coverage_subscriber", review, key="synthetic-coverage-original-proof")
+    opened = api_ok(registrar, "change_patient_fact", fact_request(
+        selection, patient["revision"], "coverage", "2025-01-01", values={
+            "payer_party_id": SCOPE_PAYER, "member_id": "SYNTHETIC-EXISTING-SUBSCRIBER", "priority": "primary",
+            "subscriber": {**subscriber, "evidence_ref": initial["evidence_ref"]}, "relationship": "child",
+        },
+    ), key="synthetic-coverage-existing-subscriber")
+    original = opened["fact"]
+    assert original["values"]["subscriber_party_id"] == GUARANTOR
+    lineage = original["fact_id"]
+    ended = api_ok(registrar, "change_patient_fact", fact_request(
+        selection, opened["revision"], "coverage", "2025-03-01", action="deactivate", fact_id=lineage,
+    ), key="synthetic-end-existing-subscriber")
+    restore = fact_request(
+        selection, ended["revision"], "coverage", "2025-04-01", action="reactivate", fact_id=lineage,
+    )
+    api_error(registrar, "change_patient_fact", restore, status=409, code="action_held",
+              key="synthetic-restore-missing-evidence")
+    api_error(registrar, "change_patient_fact", {**restore, "values": {
+        "subscriber": {**subscriber, "evidence_ref": initial["evidence_ref"]},
+    }}, status=409, code="action_held", key="synthetic-restore-stale-evidence")
+    fresh = api_ok(verifier, "verify_coverage_subscriber", {
+        **review, "expected_revision": ended["revision"], "source_ref": "synthetic-current-eligibility-evidence",
+    }, key="synthetic-coverage-restoration-proof")
+    verified = {**subscriber, "evidence_ref": fresh["evidence_ref"]}
+    api_error(registrar, "change_patient_fact", {**restore, "values": {"subscriber": {"retain": True}}},
+              status=409, code="action_held", key="synthetic-restore-with-retain")
+    restored = api_ok(registrar, "change_patient_fact", {**restore, "values": {"subscriber": verified}},
+                      key="synthetic-restore-existing-subscriber")
+    assert restored["fact"]["fact_id"] == lineage
+    assert restored["fact"]["values"] == original["values"]
+    for day, version in (("2025-02-28", original["version_id"]), ("2025-03-01", None),
+                         ("2025-03-31", None), ("2025-04-01", restored["fact"]["version_id"])):
+        readback = api_ok(registrar, "read_patient", {**selection, "as_of": day})
+        assert [row["version_id"] for row in readback["coverages"]] == ([version] if version else [])
+    run_audit_fixture(manager, "inspect-subscriber-reactivation", patient_id=patient["patient_id"])
+    print("PASS: Existing subscriber coverage restored with fresh verification and preserved dated history")
 
 
 def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):

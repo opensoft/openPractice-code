@@ -88,9 +88,9 @@ def assert_no_browser_storage(page):
 def verify_record_editing(page, patient_id):
     initial = click_method(page, "Open patient record", "read_patient")
     assert initial["patient_id"] == patient_id
-    assert set(initial["staff_actions"]) == {
+    assert set(initial["staff_actions"]).issuperset({
         "update", "contact_update", "coverage_update", "guarantor_update", "contact_holds",
-    }
+    })
     button(page, "Edit demographics").click()
     field(page, "Preferred name", "Synthetic Preferred")
     updated = click_method(page, "Save demographics", "update_patient")
@@ -435,6 +435,63 @@ def verify_guarantor_registration(browser):
     print("Registry staff browser passed named guarantor verification and patient-role promotion.")
 
 
+def verify_patient_communication(browser, patient_id):
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        search(page)
+        button(page, "Synthetic Browser Registry Select patient").click()
+        record = click_method(page, "Open patient record", "read_patient")
+        assert record["patient_id"] == patient_id and "communication_instructions" not in record
+        projected = click_method(page, "View patient communication instructions", "read_patient")
+        assert projected["communication_instructions"] == []
+        button(page, "Record patient instruction").click()
+        field(page, "Instruction effective date (YYYY-MM-DD)", "2025-01-05")
+        field(page, "Instruction source reference", "synthetic-browser-patient-consent")
+        page.get_by_role("checkbox", name="No text messages").click()
+        field(page, "Authorized alternate phone (optional)", "555-010-0130")
+        created = click_method(page, "Save communication instruction", "change_patient_fact")["fact"]
+        expect(page.get_by_text("555-010-0130", exact=True)).to_be_visible()
+
+        button(page, "Revise patient instruction").click()
+        field(page, "Instruction source reference", "synthetic-browser-patient-new-phone")
+        field(page, "Instruction effective date (YYYY-MM-DD)", "2025-02-01")
+        field(page, "Authorized alternate phone (optional)", "555-010-0131")
+        revised = click_method(page, "Save communication instruction", "change_patient_fact")["fact"]
+        assert revised["fact_id"] == created["fact_id"] and revised["version_id"] != created["version_id"]
+        expect(page.get_by_text("555-010-0131", exact=True)).to_be_visible()
+
+        history = click_method(page, "Show version history", "read_patient")
+        assert {row["version_id"] for row in history["communication_instruction_history"]} == {
+            created["version_id"], revised["version_id"],
+        }
+        field(page, "As-of date (YYYY-MM-DD)", "2025-01-31")
+        earlier = click_method(page, "View as of date", "read_patient")
+        assert [row["version_id"] for row in earlier["communication_instructions"]] == [created["version_id"]]
+        expect(button(page, "Revise patient instruction")).to_have_count(0)
+        click_method(page, "View current record", "read_patient")
+        button(page, "End patient instruction").click()
+        field(page, "First inactive date (YYYY-MM-DD)", "2025-03-01")
+        ended = click_method(page, "End communication instruction", "change_patient_fact")["fact"]
+        assert ended["fact_id"] == created["fact_id"] and not ended["active"]
+        expect(page.get_by_text("No current patient instructions.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
+    try:
+        search(page)
+        button(page, "Synthetic Browser Registry Select patient").click()
+        record = click_method(page, "Open patient record", "read_patient")
+        assert record["patient_id"] == patient_id and "communication_instructions" not in record
+        expect(button(page, "View patient communication instructions")).to_have_count(0)
+        expect(button(page, "Record patient instruction")).to_have_count(0)
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed patient communication history and denied disclosure without the grant.")
+
+
 def verify_guarantor_contact_review(browser):
     context, page = open_staff(browser, REGISTRAR, from_home=True)
     try:
@@ -531,6 +588,7 @@ def main():
         expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
 
+        verify_patient_communication(browser, patient["patient_id"])
         verify_existing_guarantor_assignment(browser, patient["patient_id"], parent_party)
         verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])

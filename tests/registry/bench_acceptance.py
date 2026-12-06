@@ -466,7 +466,6 @@ def verify_setup_binding(site, sites_path):
                 office=scope.primary_office, facility=location,
             )
         initialize_practice_anchor(scope.name)
-        frappe.db.commit()
         insert_fixture(frappe, "Registry Office", AUTHORITY_OFFICE, practice=scope.name, active=1)
         identity = parse_identity({"single": "Synthetic Staff Coverage Patient"}, SYNTHETIC_DOB)
         insert_fixture(frappe, "Registry Party", AUTHORITY_PARTY, practice=scope.name, kind="person",
@@ -494,6 +493,9 @@ def verify_setup_binding(site, sites_path):
                        capability="patient.read", office=AUTHORITY_OFFICE, active=0)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name
+        assert resolve_staff_actor(AUTHORITY_STAFF, practice_id=scope.name, office_id=AUTHORITY_OFFICE,
+                                   capability="patient.read").roster_id == AUTHORITY_ROSTER
+        frappe.db.commit()
         BOUND_SCOPE_FILE.write_text(
             json.dumps({"practice_id": scope.name, "office_id": scope.primary_office}),
             encoding="utf-8",

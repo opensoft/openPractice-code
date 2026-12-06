@@ -186,6 +186,19 @@ def _role_contacts(patient, party, assignment, channel, day):
     return [], home, subjects
 
 
+def owner_notice_destination(practice, party, day):
+    """Use only the recipient's own current contacts and applicable restrictions."""
+    instructions, _ = project(practice, party, day)
+    policies = [row["values"] for row in instructions]
+    person = {"practice_id": practice, "party_id": party}
+    for channel in ("email", "postal_mail", "voice_call"):
+        ordinary, home, _ = _role_contacts(person, party, None, channel, day)
+        destination = choose_destination("owner", channel, policies, ordinary, day=day, home_addresses=home)
+        if destination:
+            return channel, destination
+    return None, None
+
+
 def _evaluate(patient, role, channel, day):
     from . import guarantors
 

@@ -44,7 +44,7 @@
       "fieldname": "reason_code",
       "fieldtype": "Select",
       "label": "Reason",
-      "options": "ownership_ended\ndeceased",
+      "options": "ownership_ended\ndeceased\nrecorded_in_error",
       "reqd": 1
     },
     {

@@ -210,6 +210,21 @@ def load_link(practice, link_id):
     return owner
 
 
+def active_owners(practice, day):
+    import frappe
+
+    rows = frappe.db.sql(
+        """SELECT link.owner_party
+             FROM `tabRegistry Owner Link` AS link
+        LEFT JOIN `tabRegistry Owner Link Ending` AS ending
+               ON ending.owner_link = link.name AND ending.practice = link.practice
+            WHERE link.practice = %s AND link.effective_on <= %s
+              AND (ending.name IS NULL OR ending.first_inactive_on > %s) FOR UPDATE""",
+        (practice, day, day),
+    )
+    return {party for (party,) in rows}
+
+
 def check_revision(owner, expected, day):
     if expected != owner.name or _ending(owner.practice, owner.name):
         raise ApiFault(409, "stale_revision")
@@ -243,7 +258,7 @@ def append_ending(actor, owner, name, day, reason, source_ref, digest, *, tokens
     return _project(owner, version)
 
 
-def _page(doctype, filters, *, after, fields):
+def page(doctype, filters, *, after, fields):
     import frappe
 
     if after is not None:
@@ -255,7 +270,7 @@ def _page(doctype, filters, *, after, fields):
 def list_links(actor, *, after, request_id):
     from . import audit
 
-    rows, cursor = _page(OWNER_LINK, {"practice": actor.practice_id}, after=after,
+    rows, cursor = page(OWNER_LINK, {"practice": actor.practice_id}, after=after,
                          fields=["name", "organization_party", "owner_party", "effective_on", "recorded_role",
                                  "source_ref", "first_record", "audit_event"])
     audit.record_event(actor, action="read_owner_links", request_id=request_id,
@@ -266,7 +281,7 @@ def list_links(actor, *, after, request_id):
 def list_notices(actor, *, after, request_id):
     from . import audit
 
-    rows, cursor = _page(NOTICE, {"practice": actor.practice_id, "recipient_roster": actor.roster_id},
+    rows, cursor = page(NOTICE, {"practice": actor.practice_id, "recipient_roster": actor.roster_id},
                          after=after, fields=["name", "owner_link", "event_kind", "effective_on"])
     audit.record_event(actor, action="read_owner_link_notices", request_id=request_id,
                        subjects=[row.name for row in rows])

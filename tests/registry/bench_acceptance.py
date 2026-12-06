@@ -771,6 +771,45 @@ if __name__ == PROBE_MODULE:
                 for indexes in (range(25), [25])
             ]
             audit.verify_practice(PRACTICE_A)
+        elif action == "seed-owner-notice-contact":
+            from open_practice.registry import contacts, privacy
+
+            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+            identity = {"practice_id": practice, "patient_id": AUTHORITY_PATIENT, "party_id": AUTHORITY_PARTY}
+            contacts.change(identity, fact_kind="email", action="create", effective_on="2025-01-01",
+                            values={"address": "synthetic-owner-home@registry.test"})
+            contacts.change(identity, fact_kind="postal_address", action="create", effective_on="2025-01-01",
+                            values={"use": "home", "lines": ["11 Synthetic Avenue"], "city": "Denver",
+                                    "region": "CO", "postal_code": "80202", "country": "US", "preferred": True})
+            privacy.change(identity, action="create", effective_on="2025-01-01", effective_through=None,
+                           fact_id=None, values={"restrictions": ["no_email", "no_home_mail"],
+                                                "alternate_channels": {"postal_address": {
+                                                    "use": "mailing", "lines": ["PO Box 345"], "city": "Denver",
+                                                    "region": "CO", "postal_code": "80202",
+                                                    "country": "US", "preferred": True,
+                                                }},
+                                                "source_ref": "synthetic-owner-contact-policy"})
+            frappe.db.commit()
+        elif action == "inspect-owner-error-notice":
+            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+            records = frappe.get_all("Registry Owner Notice Work", filters={"practice": practice, "review": patient_id},
+                                    fields=["name", "recipient_party", "owner_roster", "status", "notice_event"])
+            rows = {row.recipient_party: row for row in records}
+            assert set(rows) == {AUTHORITY_PARTY, OWNER_MANAGER_PARTY}
+            eligible, held = rows[AUTHORITY_PARTY], rows[OWNER_MANAGER_PARTY]
+            assert eligible.status == "ready_for_delivery" and held.status == "open"
+            for row in records:
+                assert row.owner_roster == "synthetic-registered-practice-reader"
+                value = audit.read_event_after(practice, row.notice_event, action="prepare_owner_ending_notice",
+                                               subjects=[row.name, row.recipient_party, patient_id])
+                assert value["template"] == "owner_link_corrected"
+                assert "mistake_description" not in value
+                if row.status == "ready_for_delivery":
+                    assert value["channel"] == "postal_mail"
+                    assert value["destination"]["lines"] == ["PO Box 345"]
+                else:
+                    assert "channel" not in value and "destination" not in value
+            audit.verify_practice(practice)
         elif action == "inspect-reviewed-owner-endings":
             practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["fresh_practice_id"]
             confirmations = frappe.get_all("Registry Owner Link Ending", filters={
@@ -1349,8 +1388,20 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     rejected = api_ok(reviewer, "decide_owner_link_review", decision(scope, pending, "reject"))
     assert rejected["status"] == "rejected"
     assert read_ending(scope, coowner)["effective_through"] is None
+    run_audit_fixture(audit_tester, "seed-owner-notice-contact")
+    next_review = api_ok(manager, "open_owner_link_review", mistake, key="synthetic-reopened-owner-error-ending")
+    decision_command = decision(scope, next_review, "approve")
+    committed = api_ok(reviewer, "decide_owner_link_review", decision_command)
+    assert committed["status"] == "approved" and committed == api_ok(reviewer, "decide_owner_link_review", decision_command)
+    assert read_ending(scope, coowner)["end_reason"] == "recorded_in_error"
+    work, = api_ok(reviewer, "list_owner_notice_work", scope)["items"]
+    assert work["status"] == "open" and work["review_id"] == next_review["review_id"]
+    assert "party_id" not in work and "destination" not in work and "mistake_description" not in work
+    assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [work]
+    assert api_ok(manager, "list_owner_notice_work", scope)["items"] == []
+    run_audit_fixture(audit_tester, "inspect-owner-error-notice", patient_id=next_review["review_id"])
     run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
-    print("PASS: Named owner-ending review, no-accountant hold, accountant acknowledgement, and error rejection")
+    print("PASS: Named owner-ending review, accountant acknowledgement, and confidential error notice disposition")
 
 
 def check_owner_link_recording(manager, controller, recorded_owner, accountant, audit_tester, password, sites_path):

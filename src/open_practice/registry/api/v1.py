@@ -10,7 +10,8 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, patients,
-    owner_links, owner_reviews, privacy, receipts, relationship_review, reviews, sessions, staff_workspace, subscribers,
+    owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, sessions,
+    staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -716,6 +717,24 @@ def _decide_owner_link_review(payload, practice, request_id):
     )
 
 
+def _owner_notice_reader(practice, *, for_update=False):
+    try:
+        return owner_reviews.reviewer(practice, for_update=for_update)
+    except ApiFault as error:
+        if error.code != "permission_denied":
+            raise
+    actor = owner_links.notice_reader(practice, for_update=for_update)
+    if actor.role != reviews.ACCOUNTANT_ROLE:
+        raise ApiFault(403, "permission_denied")
+    return actor
+
+
+def _list_owner_notice_work(payload, practice, request_id):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = _owner_notice_reader(practice, for_update=True)
+    return owner_notices.list_work(actor, after=payload.get("after"), request_id=request_id)
+
+
 def _list_owner_links(payload, practice, request_id):
     closed_fields(payload, {"practice_id"}, {"after"})
     actor = owner_links.manager(practice, for_update=True)
@@ -861,6 +880,11 @@ def read_owner_link_review(request=None):
 @frappe.whitelist(methods=["POST"])
 def decide_owner_link_review(request=None):
     return _response(_decide_owner_link_review, None, preflight=owner_reviews.reviewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_owner_notice_work(request=None):
+    return _response(_list_owner_notice_work, None, preflight=_owner_notice_reader)
 
 
 @frappe.whitelist(methods=["POST"])

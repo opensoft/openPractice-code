@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import audit, owner_links, reviews
+from . import audit, owner_links, owner_notices, reviews
 from .authority import route_own_review
 from .context import RegistryAccessDenied
 from .frappe_context import require_staff_session, resolve_staff_actor
@@ -143,8 +143,7 @@ def decide_review(actor, review_id, *, revision, decision, tokens, request_id):
     owner_links.check_revision(owner, proposal["expected_revision"], day)
     if state == "approved":
         if reason == "recorded_in_error":
-            # Approval commits together with affected-owner notices.
-            raise ApiFault(409, "action_held")
+            owner_notices.prepare(actor, owner, item.name, tokens=tokens, request_id=request_id)
         ending = tokens.fingerprint("reviewed-owner-ending", [item.practice, item.name])
         owner_links.append_ending(
             actor, owner, ending, day, reason, proposal["source_ref"], item.intent_digest,

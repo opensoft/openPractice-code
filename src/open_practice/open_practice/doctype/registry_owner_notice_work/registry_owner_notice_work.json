@@ -1,0 +1,70 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Notice Work",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "review",
+      "label": "Owner Link Review",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Owner Link Review",
+      "search_index": 1
+    },
+    {
+      "fieldname": "recipient_party",
+      "label": "Intended Recipient",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Party"
+    },
+    {
+      "fieldname": "owner_roster",
+      "label": "Responsible Reviewer",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "status",
+      "label": "Status",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "options": "open\nready_for_delivery"
+    },
+    {
+      "fieldname": "notice_event",
+      "label": "Protected Delivery Evidence",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Registry Audit Event"
+    },
+    {
+      "fieldname": "due_at",
+      "label": "Delivery Due Time",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    }
+  ],
+  "field_order": [
+    "practice",
+    "review",
+    "recipient_party",
+    "owner_roster",
+    "status",
+    "notice_event",
+    "due_at"
+  ]
+}

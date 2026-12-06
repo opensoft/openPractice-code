@@ -293,6 +293,9 @@ def _read(payload, practice, request_id):
         group = _identity_groups(practice, _handle_key(), request_id, patient_readers=actors).disclose(patient["party_id"])
         if group is not None:
             patient["identity_group"] = group
+            if ("staff_actions" in patient and "as_of" not in payload
+                    and staff_workspace.can_propose_duplicate_retirement(patient, group)):
+                patient["staff_actions"].append("propose_duplicate_retirement")
     return patient
 
 

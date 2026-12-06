@@ -111,6 +111,16 @@ def list_contexts(user):
     return contexts
 
 
+def can_propose_duplicate_retirement(patient, group):
+    if not patient["active"] or patient.get("deactivated_on"):
+        return False
+    has_staying_candidate = any(
+        member["role_kind"] == "patient" and member["active"] and member["patient_id"] != patient["patient_id"]
+        for member in group["members"]
+    )
+    return has_staying_candidate and _allows(patient["practice_id"], RETIRE_CAPABILITY)
+
+
 def patient_actions(patient):
     """Describe editing affordances for a patient the caller has already read."""
     practice, office = patient["practice_id"], patient["office_id"]
@@ -128,8 +138,6 @@ def patient_actions(patient):
         )
         if _allows(practice, capability, office)
     ]
-    if patient["active"] and not patient.get("deactivated_on") and _allows(practice, RETIRE_CAPABILITY):
-        actions.append("propose_duplicate_retirement")
     coverage_actor = _actor(practice, COVERAGE_CAPABILITY, office)
     if coverage_actor is not None:
         if not acts_on_own_record(coverage_actor, patient["party_id"]):

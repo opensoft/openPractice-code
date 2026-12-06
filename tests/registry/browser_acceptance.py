@@ -862,6 +862,7 @@ def verify_duplicate_retirement_workflow(browser):
         button(proposer, f"{BROWSER_DUPLICATE_NAME} Select patient").click()
         record = click_method(proposer, "Open patient record", "read_patient")
         scope = {"practice_id": record["practice_id"]}
+        assert "propose_duplicate_retirement" not in record["staff_actions"]
         expect(button(proposer, "Propose duplicate retirement")).to_have_count(0)
         link = {**scope, "kind": "same_person_link"}
         linked = api_ok(registrar, "open_review", {**link, "proposed_action": {
@@ -875,7 +876,8 @@ def verify_duplicate_retirement_workflow(browser):
             "decision": "approve", "confirmed_evidence": True,
         })
         proposer.get_by_role("button", name=re.compile("^Back")).click()
-        click_method(proposer, "Open patient record", "read_patient")
+        linked_record = click_method(proposer, "Open patient record", "read_patient")
+        assert "propose_duplicate_retirement" in linked_record["staff_actions"]
         button(proposer, "Propose duplicate retirement").click()
         expect(button(proposer, "Submit retirement review")).to_be_disabled()
         proposer.get_by_role("button", name=re.compile("^Record to keep")).click()

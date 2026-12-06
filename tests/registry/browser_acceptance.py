@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from bench_acceptance import OFFICE_REGISTRAR, REGISTRAR, SETUP_ONLY
+from bench_acceptance import OFFICE_REGISTRAR, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY
 
 
 BASE = os.environ["REGISTRY_BROWSER_ORIGIN"]
@@ -40,7 +40,15 @@ def open_staff(browser, user, *, from_home=False):
         response = page.goto("/registry-staff")
     assert response.ok and "no-store" in response.headers.get("cache-control", "")
     expect(page).to_have_url(re.compile("/registry-staff$"))
+    if user != SETUP_ONLY:
+        select_primary_office(page)
     return context, page
+
+
+def select_primary_office(page):
+    page.get_by_role("button", name=re.compile("^Practice and office")).click()
+    primary = re.compile(rf"^{re.escape(SCOPE_ENTITY)}.*{re.escape(SCOPE_OFFICE)}$")
+    page.get_by_role("menuitem", name=primary).click()
 
 
 def button(page, label):
@@ -555,6 +563,7 @@ def main():
         assert_no_browser_storage(page)
 
         page.reload()
+        select_primary_office(page)
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         sessions = click_method(

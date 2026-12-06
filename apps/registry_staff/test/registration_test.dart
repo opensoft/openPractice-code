@@ -9,6 +9,95 @@ import 'package:registry_staff/registry_api.dart';
 import 'package:registry_staff/workspace.dart';
 
 void main() {
+  testWidgets('shows a linked identity once and keeps each role labeled', (
+    tester,
+  ) async {
+    final patient = {
+      'party_id': 'synthetic-patient-party',
+      'patient_id': 'synthetic-patient',
+      'role_kind': 'patient',
+      'legal_name': {'single': 'Synthetic Linked Patient'},
+      'active': true,
+    };
+    final guarantor = {
+      'party_id': 'synthetic-guarantor-party',
+      'role_kind': 'guarantor',
+      'legal_name': {'single': 'Synthetic Linked Guarantor'},
+    };
+    final group = {
+      'group_id': 'synthetic-group',
+      'members': [patient, guarantor],
+    };
+    final api = RegistryApi(
+      MockClient((request) async {
+        final result = switch (request.url.path.split('.').last) {
+          'staff_contexts' => {
+            'contexts': [
+              {
+                'practice_id': 'synthetic-practice',
+                'office_id': 'synthetic-office',
+                'office_label': 'Synthetic Office',
+                'practice_label': 'Synthetic Practice',
+                'can_read': true,
+                'can_verify_identity': true,
+              },
+            ],
+          },
+          'search_candidates' => {
+            'items': [
+              {...patient, 'identity_group': group},
+            ],
+            'guarantors': [
+              {...guarantor, 'identity_group': group},
+            ],
+            'match_check': 'synthetic-match',
+          },
+          _ => throw StateError('Unexpected request'),
+        };
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+    tester.view.physicalSize = const Size(1200, 1500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final (label, value) in [
+      ('Legal first name', 'Synthetic'),
+      ('Legal last name', 'Linked'),
+      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+    ]) {
+      await tester.enterText(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField && widget.decoration?.labelText == label,
+        ),
+        value,
+      );
+    }
+    await tester.tap(find.text('Search patients'));
+    await tester.pumpAndSettle();
+    expect(find.text('Linked records'), findsOneWidget);
+    expect(find.text('Synthetic Linked Patient'), findsOneWidget);
+    expect(find.text('Synthetic Linked Guarantor'), findsOneWidget);
+    expect(find.text('Patient record'), findsOneWidget);
+    expect(find.text('Verify identity'), findsOneWidget);
+    await tester.tap(find.text('Synthetic Linked Patient'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open patient record'), findsOneWidget);
+  });
+
   testWidgets('revises a patient and shows the earlier dated email', (
     tester,
   ) async {

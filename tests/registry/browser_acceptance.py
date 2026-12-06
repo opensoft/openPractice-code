@@ -7,9 +7,9 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from bench_acceptance import (
-    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, FUTURE_SCOPE_ENTITY, OFFICE_REGISTRAR,
+    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, FUTURE_SCOPE_ENTITY, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYSTEM_MANAGER, HttpSession, run_audit_fixture,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, run_audit_fixture,
 )
 
 
@@ -729,6 +729,27 @@ def verify_owner_workspace(browser):
     print("Registry staff browser passed scoped overdue ownership work with no decision controls.")
 
 
+def verify_staff_identity_group(browser):
+    context, page = open_staff(browser, REGISTRAR)
+    page.get_by_role("checkbox", name="Patient uses one legal name").click()
+    field(page, "Legal name", LINKED_NAME["single"])
+    field(page, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
+    found = click_method(page, "Search patients", "search_candidates")
+    assert found["items"] == []
+    group = found["guarantors"][0]["identity_group"]
+    assert {member["role_kind"] for member in group["members"]} == {"patient", "guarantor"}
+    expect(page.get_by_role("heading", name="Linked records")).to_have_count(1)
+    expect(page.get_by_text("Synthetic Linked Role Staff Record", exact=True)).to_have_count(0)
+    button(page, "Synthetic Staff Coverage Patient Patient record").click()
+    read = click_method(page, "Open patient record", "read_patient")
+    assert read["patient_id"] == AUTHORITY_PATIENT and read["identity_group"] == group
+    expect(page.get_by_text(LINKED_NAME["single"], exact=True)).to_be_visible()
+    expect(page.get_by_text("Guarantor record", exact=True)).to_be_visible()
+    assert_no_browser_storage(page)
+    context.close()
+    print("Registry staff browser passed linked identity search and labeled record display.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -800,6 +821,7 @@ def main():
         verify_distinct_registration(browser, patient["patient_id"])
         verify_guarantor_contact_review(browser)
         verify_guarantor_registration(browser)
+        verify_staff_identity_group(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

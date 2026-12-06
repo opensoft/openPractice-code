@@ -245,7 +245,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     };
     _operate(() async {
       setState(_resetPatient);
-      final result = await widget.api.call('search_candidates', request);
+      final result = await widget.api.call('search_candidates', {
+        ...request,
+        'include_identity_group': true,
+      });
       if (!mounted) return;
       setState(() {
         query = request;
@@ -690,6 +693,87 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
+  Widget _patientMatch(Record patient, {bool linked = false}) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    title: Text(patientName(patient)),
+    subtitle: Text(
+      linked
+          ? identityRoleLabel(patient)
+          : patient['active'] == false
+          ? 'Inactive'
+          : 'Select patient',
+    ),
+    onTap: busy ? null : () => _operate(() => _select(patient)),
+  );
+
+  Widget _guarantorMatch(Record candidate, {bool linked = false}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(patientName(candidate)),
+      Text(
+        linked
+            ? identityRoleLabel(candidate)
+            : candidate['birth_date'] == null
+            ? 'Guarantor · Birth date on file unavailable'
+            : 'Guarantor · Birth date ${candidate['birth_date']}',
+      ),
+      Wrap(
+        spacing: 12,
+        children: [
+          if (scope!['can_verify_identity'] == true)
+            TextButton(
+              onPressed: busy ? null : () => _verifyGuarantor(candidate),
+              child: const Text('Verify identity'),
+            ),
+          if (registerKey != null && scope!['can_register'] == true)
+            TextButton(
+              onPressed: busy ? null : () => _reuseGuarantor(candidate),
+              child: const Text('Register this guarantor'),
+            ),
+        ],
+      ),
+    ],
+  );
+
+  Widget _matchCard(Widget child) => Card(
+    child: Padding(padding: const EdgeInsets.all(12), child: child),
+  );
+
+  Iterable<Widget> _searchResults() sync* {
+    final rendered = <Object?>{};
+    final guarantorMatches = {
+      for (final candidate in guarantors) candidate['party_id']: candidate,
+    };
+    for (final candidate in [...matches, ...guarantors]) {
+      final group = candidate['identity_group'] as Record?;
+      if (group == null) {
+        yield candidate.containsKey('patient_id')
+            ? _patientMatch(candidate)
+            : _matchCard(_guarantorMatch(candidate));
+      } else if (rendered.add(group['group_id'])) {
+        yield _matchCard(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _heading('Linked records'),
+              for (final member in rows(group, 'members'))
+                if (member['role_kind'] == 'patient')
+                  _patientMatch(member, linked: true)
+                else if (guarantorMatches[member['party_id']] case final match?)
+                  _guarantorMatch(match, linked: true)
+                else
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(patientName(member)),
+                    subtitle: Text(identityRoleLabel(member)),
+                  ),
+            ],
+          ),
+        );
+      }
+    }
+  }
+
   List<Widget> _searchAndSchedule(bool active) => [
     const SizedBox(height: 24),
     _heading('Find a patient'),
@@ -729,50 +813,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         guarantors.isEmpty &&
         nextCursor == null)
       const Text('No exact match.'),
-    ...matches.map(
-      (patient) => ListTile(
-        contentPadding: EdgeInsets.zero,
-        title: Text(patientName(patient)),
-        subtitle: Text(
-          patient['active'] == false ? 'Inactive' : 'Select patient',
-        ),
-        onTap: busy ? null : () => _operate(() => _select(patient)),
-      ),
-    ),
-    for (final candidate in guarantors)
-      Card(
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(patientName(candidate)),
-              Text(
-                candidate['birth_date'] == null
-                    ? 'Guarantor · Birth date on file unavailable'
-                    : 'Guarantor · Birth date ${candidate['birth_date']}',
-              ),
-              Wrap(
-                spacing: 12,
-                children: [
-                  if (scope!['can_verify_identity'] == true)
-                    TextButton(
-                      onPressed: busy
-                          ? null
-                          : () => _verifyGuarantor(candidate),
-                      child: const Text('Verify identity'),
-                    ),
-                  if (registerKey != null && scope!['can_register'] == true)
-                    TextButton(
-                      onPressed: busy ? null : () => _reuseGuarantor(candidate),
-                      child: const Text('Register this guarantor'),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
+    ..._searchResults(),
     if (issuedEvidence != null) ...[
       const Text('Verification reference'),
       SelectableText(issuedEvidence!),

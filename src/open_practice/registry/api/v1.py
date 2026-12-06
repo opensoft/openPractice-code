@@ -9,7 +9,8 @@ import frappe
 from frappe.utils import get_system_timezone
 
 from .. import (
-    audit, contacts, coverage, guarantor_registration, guarantors, identity_reviews, owner_escalations, patients,
+    audit, contacts, coverage, guarantor_registration, guarantors, identity_reviews, identity_views,
+    owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     split_reviews, staff_workspace, subscribers,
 )
@@ -24,7 +25,7 @@ DISTINCT_REASONS = {"verified_distinct", "identity_unconfirmed"}
 UPDATE_REASONS = {"verified_correction", "recorded_in_error", "patient_reported"}
 
 
-def _actors(practice, capability, *, for_update=True):
+def _actors(practice, capability, *, for_update=True, required=True):
     try:
         return {None: authorize_request(
             practice_id=practice, capability=capability, for_update=for_update
@@ -42,7 +43,7 @@ def _actors(practice, capability, *, for_update=True):
             )
         except frappe.PermissionError:
             continue
-    if not actors:
+    if required and not actors:
         raise ApiFault(403, "permission_denied")
     return actors
 
@@ -88,6 +89,18 @@ def _practice_day(practice):
     return calendar_date(zone or get_system_timezone())
 
 
+def _identity_groups(practice, tokens, request_id, *, patient_readers=None, searchers=None):
+    if patient_readers is None:
+        patient_readers = _actors(practice, "patient.read", required=False)
+    guarantor_readers = _actors(practice, guarantors.READ_CAPABILITY, required=False)
+    if searchers is not None:
+        patient_readers = identity_views.within_search_scope(patient_readers, searchers)
+        guarantor_readers = identity_views.within_search_scope(guarantor_readers, searchers)
+    return identity_views.StaffIdentityGroups(
+        practice, tokens, _practice_day(practice), patient_readers, guarantor_readers, request_id,
+    )
+
+
 def _search(payload, practice, request_id):
     actors = _actors(practice, "patient.search")
     tokens = _handle_key()
@@ -100,8 +113,12 @@ def _search(payload, practice, request_id):
         digest = position["digest"]
         count = position["count"]
         phase = position["phase"]
+        include_identity_group = position.get("include_identity_group", False)
     else:
-        closed_fields(payload, {"practice_id", "legal_name", "birth_date"})
+        closed_fields(payload, {"practice_id", "legal_name", "birth_date"}, {"include_identity_group"})
+        include_identity_group = payload.get("include_identity_group", False)
+        if type(include_identity_group) is not bool:
+            raise ApiFault(400, "invalid_request")
         identity = patients.parse_identity(payload["legal_name"], payload["birth_date"])
         after, digest, count, phase = None, "", 0, "patient"
     offices = None if None in actors else list(actors)
@@ -113,12 +130,15 @@ def _search(payload, practice, request_id):
     handle = {"identity": identity, "digest": _extend_digest(digest, page), "count": count + len(page)}
     subjects = {}
     result = {"items": []}
+    group_seeds = []
     for row in page:
         actor = _actor_for(actors, row["office_id"])
         subjects.setdefault(actor, []).extend([row["patient_id"], row["party_id"]])
-        result["items"].append({
+        candidate = {
             field: row[field] for field in ("patient_id", "legal_name", "birth_date", "active")
-        })
+        }
+        result["items"].append(candidate)
+        group_seeds.append((candidate, row["party_id"]))
     if len(rows) > PAGE_SIZE:
         cursor = {**handle, "after": page[-1]["patient_id"], "phase": "patient"}
     else:
@@ -132,8 +152,9 @@ def _search(payload, practice, request_id):
             result["guarantors"] = [
                 guarantor_registration.candidate_view(row, tokens, scope, identity) for row in visible
             ]
-            for row in visible:
+            for candidate, row in zip(result["guarantors"], visible, strict=True):
                 subjects.setdefault(_actor_for(actors, row.office_id), []).append(row.party_id)
+                group_seeds.append((candidate, row.party_id))
         cursor = None
         if len(matches) > available:
             cursor = {**handle, "after": visible[-1].party_id if visible else None, "phase": "guarantor"}
@@ -141,7 +162,15 @@ def _search(payload, practice, request_id):
         subjects[next(iter(actors.values()))] = []
     for actor, keys in subjects.items():
         _record(actor, "search_candidates", request_id, keys)
+    if include_identity_group and group_seeds:
+        groups = _identity_groups(practice, tokens, request_id, searchers=actors)
+        for candidate, party in group_seeds:
+            group = groups.disclose(party)
+            if group is not None:
+                candidate.update(party_id=party, identity_group=group)
     if cursor is not None:
+        if include_identity_group:
+            cursor["include_identity_group"] = True
         result["next_cursor"] = tokens.seal("cursor", scope, cursor)
     else:
         result["match_check"] = tokens.seal("match", scope, handle)
@@ -160,7 +189,7 @@ def _current_match_set(practice, identity):
 
 
 def _read(payload, practice, request_id):
-    flags = {"include_history", "include_staff_actions", "include_communication"}
+    flags = {"include_history", "include_staff_actions", "include_communication", "include_identity_group"}
     closed_fields(payload, {"practice_id", "patient_id"}, {"as_of", *flags})
     if any(type(payload[flag]) is not bool for flag in flags & payload.keys()):
         raise ApiFault(400, "invalid_request")
@@ -242,6 +271,10 @@ def _read(payload, practice, request_id):
     _record(actor, "read_patient", request_id, list(dict.fromkeys([
         patient["patient_id"], *other_parties, *subscriber_parties, *current_assignment, *versions, *related_roles,
     ])))
+    if payload.get("include_identity_group"):
+        group = _identity_groups(practice, _handle_key(), request_id, patient_readers=actors).disclose(patient["party_id"])
+        if group is not None:
+            patient["identity_group"] = group
     return patient
 
 

@@ -16,6 +16,12 @@ String patientName(Record patient) {
       ].join(' ');
 }
 
+String identityRoleLabel(Record member) => switch (member['role_kind']) {
+  'guarantor' => 'Guarantor record',
+  'patient' when member['active'] == false => 'Inactive patient record',
+  _ => 'Patient record',
+};
+
 const subscriberFields = [
   FieldSpec(
     'subscriber_name_format',
@@ -191,6 +197,7 @@ class _PatientRecordState extends State<PatientRecord> {
     final result = await widget.api.call('read_patient', {
       ..._subject,
       'include_staff_actions': true,
+      'include_identity_group': true,
       if (versions) 'include_history': true,
       if (includeCommunication ?? showPatientCommunication)
         'include_communication': true,
@@ -1204,6 +1211,7 @@ class _PatientRecordState extends State<PatientRecord> {
     final latest = <Object?, Record>{
       for (final row in versions) row['fact_id']: row,
     };
+    final identityGroup = patient['identity_group'] as Record?;
     return [
       _heading(patientName(patient)),
       Text('Date of birth: ${patient['birth_date']}'),
@@ -1226,6 +1234,16 @@ class _PatientRecordState extends State<PatientRecord> {
           ignoring: busy || stale,
           child: editor!,
         ),
+      if (identityGroup != null) ...[
+        const Divider(height: 36),
+        _heading('Linked records'),
+        for (final member in _rows(identityGroup, 'members'))
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(patientName(member)),
+            subtitle: Text(identityRoleLabel(member)),
+          ),
+      ],
       const Divider(height: 36),
       _heading('Contact and coverage'),
       Text('As of ${patient['facts_as_of']}'),

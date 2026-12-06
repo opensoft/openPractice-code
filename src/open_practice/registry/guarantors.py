@@ -16,6 +16,15 @@ EVIDENCE = "Registry Guarantor Verification"
 CAPABILITY = "patient.guarantor.update"
 READ_CAPABILITY = "patient.guarantor.read"
 RELATIONSHIPS = {"self", "parent", "guardian", "spouse", "partner", "adult_child", "other"}
+CURRENT_ASSIGNMENT_FILTERS = (
+    "assignment.effective_on <= %s",
+    "(assignment.effective_through IS NULL OR assignment.effective_through >= %s)",
+    """NOT EXISTS (
+        SELECT 1 FROM `tabRegistry Guarantor Assignment` AS newer
+         WHERE newer.practice = assignment.practice AND newer.patient = assignment.patient
+           AND newer.effective_on > assignment.effective_on AND newer.effective_on <= %s
+    )""",
+)
 
 
 def timeline(patient):

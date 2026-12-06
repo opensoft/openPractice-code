@@ -5,6 +5,7 @@ import json
 
 import frappe
 
+from .guarantors import CURRENT_ASSIGNMENT_FILTERS
 from .transport import ApiFault, opaque_id
 
 VERIFY_CAPABILITY = "patient.identity.verify"
@@ -18,13 +19,7 @@ def candidates(practice, offices, identity, day, *, after=None, limit=26, party_
     filters = [
         "party.practice = %s", "party.kind = 'person'", "party.legal_name_key = %s",
         "(party.birth_date = %s OR party.birth_date IS NULL)",
-        "assignment.effective_on <= %s",
-        "(assignment.effective_through IS NULL OR assignment.effective_through >= %s)",
-        """NOT EXISTS (
-            SELECT 1 FROM `tabRegistry Guarantor Assignment` AS newer
-             WHERE newer.practice = assignment.practice AND newer.patient = assignment.patient
-               AND newer.effective_on > assignment.effective_on AND newer.effective_on <= %s
-        )""",
+        *CURRENT_ASSIGNMENT_FILTERS,
         "existing.name IS NULL",
     ]
     args = [practice, identity["match_key"], identity["birth_date"], day, day, day]

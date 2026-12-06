@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import get_system_timezone
 
 from .. import (
-    audit, contacts, coverage, guarantor_registration, guarantors, patients,
+    audit, contacts, coverage, guarantor_registration, guarantors, owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, sessions,
     staff_workspace, subscribers,
 )
@@ -723,6 +723,12 @@ def _list_owner_link_reviews(payload, practice, request_id):
     return owner_reviews.list_reviews(actor, after=payload.get("after"), tokens=_handle_key(), request_id=request_id)
 
 
+def _list_owner_escalations(payload, practice, request_id):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = owner_escalations.reader(practice, for_update=True)
+    return owner_escalations.list_work(actor, after=payload.get("after"), tokens=_handle_key(), request_id=request_id)
+
+
 def _list_owner_notice_work(payload, practice, request_id):
     closed_fields(payload, {"practice_id"}, {"after"})
     actor = owner_reviews.notice_work_reader(practice, for_update=True)
@@ -892,6 +898,11 @@ def read_owner_link_review(request=None):
 @frappe.whitelist(methods=["POST"])
 def decide_owner_link_review(request=None):
     return _response(_decide_owner_link_review, None, preflight=owner_reviews.reviewer)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_owner_escalations(request=None):
+    return _response(_list_owner_escalations, None, preflight=owner_escalations.reader)
 
 
 @frappe.whitelist(methods=["POST"])

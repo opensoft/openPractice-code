@@ -661,6 +661,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                       ('can_review_owners', OwnerPage.reviews),
                       ('can_read_owner_notices', OwnerPage.notices),
                       ('can_read_owner_notice_work', OwnerPage.work),
+                      ('can_read_owner_escalations', OwnerPage.escalations),
                     ])
                       if (scope?[item.$1] == true)
                         TextButton(

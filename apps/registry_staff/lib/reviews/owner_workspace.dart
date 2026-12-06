@@ -13,6 +13,11 @@ enum OwnerPage {
     'Owner notice work',
     'list_owner_notice_work',
     'No open owner notice work.',
+  ),
+  escalations(
+    'Overdue owner work',
+    'list_owner_escalations',
+    'No overdue owner work.',
   );
 
   const OwnerPage(this.title, this.operation, this.empty);
@@ -202,13 +207,13 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
     });
   });
 
-  String _due(Record item) {
+  String _due(Record item, {bool overdue = false}) {
     final due = DateTime.tryParse(item['due_at'] as String? ?? '')?.toLocal();
     if (due == null) return '';
     final labels = MaterialLocalizations.of(context);
     final date = labels.formatMediumDate(due);
     final time = labels.formatTimeOfDay(TimeOfDay.fromDateTime(due));
-    return item['past_due'] == true
+    return overdue || item['past_due'] == true
         ? 'Overdue since $date $time'
         : 'Due $date $time';
   }
@@ -288,14 +293,18 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
       ),
     ),
     OwnerPage.work => _workItem(item),
+    OwnerPage.escalations => _escalationItem(item),
+  };
+
+  String _deliveryStatus(Record item) => switch (item['status']) {
+    'delivery_indeterminate' => 'Delivery needs confirmation',
+    'delivery_pending' => 'Delivery pending',
+    'ready_for_delivery' => 'Waiting for delivery',
+    _ => 'Notice undelivered',
   };
 
   Widget _workItem(Record item) {
-    final status = switch (item['status']) {
-      'delivery_indeterminate' => 'Delivery needs confirmation',
-      'delivery_pending' => 'Delivery pending',
-      _ => 'Notice undelivered',
-    };
+    final status = _deliveryStatus(item);
     final work = _shortReference(item['work_id']);
     final review = _shortReference(item['review_id']);
     return Semantics(
@@ -305,6 +314,31 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
       child: ListTile(
         title: Text(status),
         subtitle: Text('Work $work · Review $review'),
+      ),
+    );
+  }
+
+  Widget _escalationItem(Record item) {
+    final status = switch (item['kind']) {
+      'owner_review' => 'Owner review',
+      'owner_acknowledgement' => 'Owner accountant acknowledgement',
+      'owner_delivery' => _deliveryStatus(item),
+      _ => 'Owner work',
+    };
+    final reference = _shortReference(item['work_id']);
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: 'Overdue work $reference',
+      child: ListTile(
+        title: Text(status),
+        subtitle: Text(
+          [
+            'Work $reference',
+            'Assigned to ${item['owner_roster']}',
+            if (_due(item, overdue: true).isNotEmpty) _due(item, overdue: true),
+          ].join(' · '),
+        ),
       ),
     );
   }

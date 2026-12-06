@@ -21,16 +21,16 @@ REVIEW = "Registry Own Record Review"
 NOTICE = "Registry Review Notice"
 
 
-def _now():
+def work_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def review_due():
     # Until a practice work-inbox policy is configured, use a one-day review target.
-    return _now() + timedelta(days=1)
+    return work_now() + timedelta(days=1)
 
 
-def _instant(value):
+def format_due_at(value):
     return value.isoformat(timespec="seconds") + "Z"
 
 
@@ -103,8 +103,8 @@ def review_summary(review, route=None):
         "review_id": review.name, "review_revision": review.revision, "status": review.state,
         "route": route.mode if route else review.route,
         "owner_roster": route.owner if route else review.owner_roster,
-        "due_at": _instant(review.due_at),
-        "past_due": review.state == "pending" and _now() > review.due_at,
+        "due_at": format_due_at(review.due_at),
+        "past_due": review.state == "pending" and work_now() > review.due_at,
     }
 
 
@@ -192,7 +192,7 @@ def list_coverage_reviews(actor, *, after, request_id):
         items.append({
             "review_id": row.name, "route": route.mode if route else "awaiting_independent_reviewer",
             "can_decide": _can_decide(route, actor), "status": row.state,
-            "due_at": _instant(row.due_at), "past_due": _now() > row.due_at,
+            "due_at": format_due_at(row.due_at), "past_due": work_now() > row.due_at,
         })
     audit.record_event(
         actor, action="list_coverage_reviews", request_id=request_id, subjects=[row["review_id"] for row in items],
@@ -316,8 +316,8 @@ def list_notices(actor, *, after, request_id):
     rows = frappe.get_all(NOTICE, filters=filters, fields=["name", "state", "due_at", "roster_json"],
                           order_by="name asc", limit_page_length=26)
     items = [{
-        "notice_id": row.name, "status": row.state, "due_at": _instant(row.due_at),
-        "past_due": _now() > row.due_at, "roster": json.loads(row.roster_json),
+        "notice_id": row.name, "status": row.state, "due_at": format_due_at(row.due_at),
+        "past_due": work_now() > row.due_at, "roster": json.loads(row.roster_json),
     } for row in rows[:25]]
     audit.record_event(
         actor, action="read_review_notices", request_id=request_id, subjects=[item["notice_id"] for item in items],
@@ -335,7 +335,7 @@ def acknowledge(actor, notice_id, *, request_id):
     if not notice:
         raise ApiFault(404, "not_found")
     if notice.state == "open":
-        frappe.db.set_value(NOTICE, notice.name, {"state": "acknowledged", "acknowledged_at": _now()})
+        frappe.db.set_value(NOTICE, notice.name, {"state": "acknowledged", "acknowledged_at": work_now()})
         audit.record_event(
             actor, action="acknowledge_review_notice", request_id=request_id, subjects=[notice.name],
             before={"status": "open"}, after={"status": "acknowledged"},

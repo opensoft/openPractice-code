@@ -2,7 +2,7 @@
 
 import frappe
 
-from . import owner_links, owner_reviews
+from . import owner_escalations, owner_links, owner_reviews
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
@@ -44,6 +44,7 @@ def _owner_actions(practice):
         "can_manage_owners": manager is not None,
         "can_review_owners": reviewer is not None,
         "can_read_owner_notices": notice_actor is not None,
+        "can_read_owner_escalations": manager is not None or _owner_access(practice, owner_escalations.reader) is not None,
         "can_read_owner_notice_work": reviewer is not None or (
             notice_actor is not None and notice_actor.role == ACCOUNTANT_ROLE
         ),

@@ -254,7 +254,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         builder: (_) => PatientLifecycleReviews(
           api: widget.api,
           office: office,
-          onRemoved: () {
+          onPatientChanged: () {
             if (!mounted) return;
             setState(() {
               _resetPatient();
@@ -280,13 +280,14 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           practiceId: practiceId,
           patientId: patientId,
           onAccessLost: () => setState(_clearSession),
-          onDemographicsChanged: (record) {
+          onPatientChanged: (record) {
             if (!mounted || selected?['patient_id'] != patientId) return;
             setState(() {
               selected = {
                 ...selected!,
                 'legal_name': record['legal_name'],
                 'birth_date': record['birth_date'],
+                if (record.containsKey('active')) 'active': record['active'],
               };
               query = null;
               matches = [];

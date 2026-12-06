@@ -97,7 +97,7 @@ class PatientRecord extends StatefulWidget {
     required this.practiceId,
     required this.patientId,
     required this.onAccessLost,
-    required this.onDemographicsChanged,
+    required this.onPatientChanged,
     super.key,
   });
 
@@ -105,7 +105,7 @@ class PatientRecord extends StatefulWidget {
   final String practiceId;
   final String patientId;
   final VoidCallback onAccessLost;
-  final ValueChanged<Record> onDemographicsChanged;
+  final ValueChanged<Record> onPatientChanged;
 
   @override
   State<PatientRecord> createState() => _PatientRecordState();
@@ -315,13 +315,13 @@ class _PatientRecordState extends State<PatientRecord> {
           }
         });
         if (method == 'update_patient' && result.containsKey('legal_name')) {
-          widget.onDemographicsChanged(result);
+          widget.onPatientChanged(result);
         }
         await _load(null, includeVersions);
-        if (mounted &&
-            method == 'update_patient' &&
-            !result.containsKey('legal_name')) {
-          widget.onDemographicsChanged(record!);
+        if (!mounted) return;
+        if ((method == 'update_patient' && !result.containsKey('legal_name')) ||
+            (lifecycleChange && kind == null)) {
+          widget.onPatientChanged(record!);
         }
       },
       explain: (failure) {

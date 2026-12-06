@@ -980,6 +980,10 @@ def verify_patient_lifecycle_workflow(browser):
         deactivated = click_method(proposer, "Confirm deactivation", "deactivate_patient")
         assert deactivated["patient_id"] == held["patient_id"] and not deactivated["active"]
         expect(proposer.get_by_text("Inactive patient", exact=True)).to_be_visible()
+        go_back(proposer)
+        expect(button(proposer, "Book session")).to_have_count(0)
+        inactive = click_method(proposer, "Open patient record", "read_patient")
+        assert not inactive["active"]
         button(proposer, "Reactivate patient").click()
         field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-18")
         reactivated = click_method(proposer, "Confirm reactivation", "reactivate_patient")

@@ -25,14 +25,14 @@ class PatientLifecycleReviews extends StatefulWidget {
     required this.api,
     required this.office,
     required this.onAccessLost,
-    required this.onRemoved,
+    required this.onPatientChanged,
     super.key,
   });
 
   final RegistryApi api;
   final Record office;
   final VoidCallback onAccessLost;
-  final VoidCallback onRemoved;
+  final VoidCallback onPatientChanged;
 
   @override
   State<PatientLifecycleReviews> createState() =>
@@ -188,7 +188,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
         confirmed = false;
         uncertain = false;
       });
-      widget.onRemoved();
+      widget.onPatientChanged();
     }, removal: true);
   }
 
@@ -209,6 +209,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
           ? 'Lifecycle change approved. Related roles were sent for review.'
           : 'Lifecycle change approved.';
     });
+    if (decision == 'approve') widget.onPatientChanged();
   });
 
   void _openPatient(String patientId) {
@@ -223,7 +224,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
             setState(_clearAccess);
             widget.onAccessLost();
           },
-          onDemographicsChanged: (_) {},
+          onPatientChanged: (_) {},
         ),
       ),
     );
@@ -341,46 +342,47 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
                 const Text(_backupNotice),
                 const Divider(),
               ],
-              for (final item in items)
-                Semantics(
-                  container: true,
-                  label:
-                      "Review ${(item['review_id'] as String).split('').take(8).join()}",
-                  child: ListTile(
-                    title: Text(
-                      item['kind'] == 'hard_delete'
-                          ? 'Hard-delete request'
-                          : 'Dated lifecycle change',
-                    ),
-                    subtitle: Text(
-                      "Reference ${(item['review_id'] as String).split('').take(8).join()} · "
-                      "${reviewRoutes[item['route']] ?? 'Pending review'}",
-                    ),
-                    trailing: TextButton(
-                      onPressed: busy || uncertain ? null : () => _view(item),
-                      child: Text(
+              if (selected == null) ...[
+                for (final item in items)
+                  Semantics(
+                    container: true,
+                    explicitChildNodes: true,
+                    label:
+                        "Review ${(item['review_id'] as String).split('').take(8).join()}",
+                    child: ListTile(
+                      title: Text(
                         item['kind'] == 'hard_delete'
-                            ? 'Review removal'
-                            : 'Review lifecycle change',
+                            ? 'Hard-delete request'
+                            : 'Dated lifecycle change',
+                      ),
+                      subtitle: Text(
+                        "Reference ${(item['review_id'] as String).split('').take(8).join()} · "
+                        "${reviewRoutes[item['route']] ?? 'Pending review'}",
+                      ),
+                      trailing: TextButton(
+                        onPressed: busy || uncertain ? null : () => _view(item),
+                        child: Text(
+                          item['kind'] == 'hard_delete'
+                              ? 'Review removal'
+                              : 'Review lifecycle change',
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (items.isEmpty && !busy && error == null)
-                const Text('No open patient lifecycle reviews.'),
-              if (nextCursor case final String cursor)
+                if (items.isEmpty && !busy && error == null)
+                  const Text('No open patient lifecycle reviews.'),
+                if (nextCursor case final String cursor)
+                  TextButton(
+                    onPressed: busy || uncertain
+                        ? null
+                        : () => _run(() => _load(cursor)),
+                    child: const Text('Load more reviews'),
+                  ),
                 TextButton(
-                  onPressed: busy || uncertain
-                      ? null
-                      : () => _run(() => _load(cursor)),
-                  child: const Text('Load more reviews'),
+                  onPressed: busy || uncertain ? null : () => _run(_load),
+                  child: const Text('Refresh reviews'),
                 ),
-              TextButton(
-                onPressed: busy || uncertain ? null : () => _run(_load),
-                child: const Text('Refresh reviews'),
-              ),
-              if (selected case final Record detail) ...[
-                const Divider(),
+              ] else if (selected case final Record detail) ...[
                 if (detail['patient_legal_name'] is Record)
                   Text(
                     patientName({'legal_name': detail['patient_legal_name']}),
@@ -391,6 +393,16 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
                   ..._removal(detail)
                 else
                   ..._lifecycle(detail),
+                TextButton(
+                  onPressed: busy || uncertain
+                      ? null
+                      : () => setState(() {
+                          selected = null;
+                          confirmed = false;
+                          removalKey = null;
+                        }),
+                  child: const Text('Back to reviews'),
+                ),
               ],
             ],
           ],

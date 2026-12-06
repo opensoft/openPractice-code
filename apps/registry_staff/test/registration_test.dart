@@ -195,7 +195,7 @@ void main() {
           practiceId: 'synthetic-practice',
           patientId: 'synthetic-patient',
           onAccessLost: () => fail('Unexpected access loss'),
-          onDemographicsChanged: (_) {},
+          onPatientChanged: (_) {},
         ),
       ),
     );
@@ -288,7 +288,7 @@ void main() {
           practiceId: 'synthetic-practice',
           patientId: 'synthetic-patient',
           onAccessLost: () => fail('Unexpected access loss'),
-          onDemographicsChanged: (_) =>
+          onPatientChanged: (_) =>
               fail('Rejected changes must not replace the selection'),
         ),
       ),
@@ -406,8 +406,7 @@ void main() {
             practiceId: 'synthetic-practice',
             patientId: 'synthetic-patient',
             onAccessLost: () => fail('Unexpected access loss'),
-            onDemographicsChanged: (_) =>
-                fail('Coverage is not a demographic edit'),
+            onPatientChanged: (_) => fail('Coverage is not a demographic edit'),
           ),
         ),
       );

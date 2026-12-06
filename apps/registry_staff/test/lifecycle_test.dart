@@ -48,7 +48,7 @@ Future<void> openPatient(WidgetTester tester, RegistryApi api) async {
         practiceId: practice,
         patientId: patient,
         onAccessLost: () {},
-        onDemographicsChanged: (_) {},
+        onPatientChanged: (_) {},
       ),
     ),
   );

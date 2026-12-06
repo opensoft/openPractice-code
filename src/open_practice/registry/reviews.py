@@ -53,6 +53,7 @@ def _roster(practice, office):
     for grant in grants:
         by_binding[grant.roster_binding].append(grant)
     occurrences = Counter(row.user for row in bindings)
+    parties = Counter(row.party_id for row in bindings if row.actor_kind == 'human')
     roster = []
     for row in bindings:
         recipes = by_binding[row.name]
@@ -60,11 +61,13 @@ def _roster(practice, office):
         # Human authorization also requires a unique active binding and account.
         can_act = row.actor_kind == "agent" or (row.user in enabled and occurrences[row.user] == 1)
         role = next((grant.role for grant in allowed if grant.capability == CAPABILITY), None) if can_act else None
-        accountant = row.actor_kind == "human" and can_act and any(
-            grant.capability == ACCOUNTANT_CAPABILITY and grant.role == ACCOUNTANT_ROLE for grant in allowed
+        roles = tuple(sorted({grant.role for grant in recipes}))
+        accountant = (
+            row.actor_kind == "human" and can_act and row.party_id and parties[row.party_id] == 1
+            and roles == (ACCOUNTANT_ROLE,) and any(grant.capability == ACCOUNTANT_CAPABILITY for grant in allowed)
         )
         roster.append(AuthorityMember(
-            row.name, row.party_id, row.actor_kind, tuple(sorted({grant.role for grant in recipes})),
+            row.name, row.party_id, row.actor_kind, roles,
             act_role=role, accountant=accountant, sponsor=row.sponsor_roster,
         ))
     return roster
@@ -231,9 +234,16 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
     return _summary(review)
 
 
-def list_notices(actor, *, after, request_id):
-    if actor.role != ACCOUNTANT_ROLE:
+def _require_accountant(actor):
+    if actor.role != ACCOUNTANT_ROLE or not any(
+        member.roster_id == actor.roster_id and member.accountant
+        for member in _roster(actor.practice_id, actor.office_id)
+    ):
         raise ApiFault(403, "permission_denied")
+
+
+def list_notices(actor, *, after, request_id):
+    _require_accountant(actor)
     filters = {
         "practice": actor.practice_id, "office": actor.office_id, "owner_roster": actor.roster_id, "state": "open",
     }
@@ -252,8 +262,7 @@ def list_notices(actor, *, after, request_id):
 
 
 def acknowledge(actor, notice_id, *, request_id):
-    if actor.role != ACCOUNTANT_ROLE:
-        raise ApiFault(403, "permission_denied")
+    _require_accountant(actor)
     notice = frappe.db.get_value(
         NOTICE, {"practice": actor.practice_id, "office": actor.office_id, "name": opaque_id(notice_id),
                  "owner_roster": actor.roster_id},

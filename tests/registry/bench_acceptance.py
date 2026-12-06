@@ -31,6 +31,7 @@ AUTHORITY_ROSTER = "synthetic-own-coverage-roster"
 AUTHORITY_PEER_GRANT = "synthetic-own-coverage-peer-grant"
 AUTHORITY_ACCOUNTANT = "synthetic-outside-accountant"
 AUTHORITY_NOTICE_GRANT = "synthetic-own-coverage-accountant-grant"
+AUTHORITY_STAFF_GRANT = "synthetic-conflicting-accountant-role"
 RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
 OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
@@ -488,6 +489,9 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_NOTICE_GRANT,
                        roster_binding=AUTHORITY_ACCOUNTANT, role="outside_accountant",
                        capability="registry.review.accountant", office=AUTHORITY_OFFICE, active=0)
+        insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_STAFF_GRANT,
+                       roster_binding=AUTHORITY_ACCOUNTANT, role="front_desk",
+                       capability="patient.read", office=AUTHORITY_OFFICE, active=0)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name
         BOUND_SCOPE_FILE.write_text(
@@ -723,6 +727,10 @@ if __name__ == PROBE_MODULE:
             frappe.db.commit()
         elif action == "enable-authority-accountant":
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_NOTICE_GRANT, "active", 1)
+            frappe.db.commit()
+        elif action in {"add-accountant-staff-role", "remove-accountant-staff-role"}:
+            frappe.db.set_value("Registry Staff Grant", AUTHORITY_STAFF_GRANT, "active",
+                                int(action == "add-accountant-staff-role"))
             frappe.db.commit()
         elif action == "inspect-own-coverage-review":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
@@ -1598,6 +1606,9 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
     api_error(own_staff, "decide_review", request, status=409, code="action_held")
     assert api_ok(own_staff, "read_patient", scope)["coverages"] == [original]
     run_audit_fixture(manager, "enable-authority-accountant")
+    run_audit_fixture(manager, "add-accountant-staff-role")
+    api_error(own_staff, "decide_review", request, status=409, code="action_held")
+    run_audit_fixture(manager, "remove-accountant-staff-role")
     done = api_ok(own_staff, "decide_review", request)
     assert done["status"] == "approved" and done["route"] == "one_person"
     assert api_ok(own_staff, "decide_review", request) == done
@@ -1610,6 +1621,9 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
     assert not any(key in notice for key in ("patient_id", "proposed_action", "member_id"))
     acknowledgement = {**notice_scope, "notice_id": notice["notice_id"]}
     api_error(own_staff, "acknowledge_review_notice", acknowledgement, status=403, code="permission_denied")
+    run_audit_fixture(manager, "add-accountant-staff-role")
+    api_error(accountant, "acknowledge_review_notice", acknowledgement, status=403, code="permission_denied")
+    run_audit_fixture(manager, "remove-accountant-staff-role")
     ack = api_ok(accountant, "acknowledge_review_notice", acknowledgement)
     assert ack == {"notice_id": notice["notice_id"], "status": "acknowledged"}
     assert api_ok(accountant, "acknowledge_review_notice", acknowledgement) == ack

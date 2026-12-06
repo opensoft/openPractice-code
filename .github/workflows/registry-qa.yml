@@ -21,6 +21,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/registry-tests"
           "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --disable-pip-version-check 'cryptography==50.0.0'
           PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest discover -s tests/registry -v
+          PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest open_practice.tests.test_billing claimlab.test_x837p -v
       - name: Build the staff app with the pinned Flutter SDK
         run: |
           version=$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' deploy/registry/runtime-lock.yml)

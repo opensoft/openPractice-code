@@ -12,6 +12,7 @@
     "diagnosis_count",
     "chart_revision",
     "synthetic_roster_sha256",
+    "registry_binding_sha256",
     "coverage_verified",
     "charges",
     "claim_batch",
@@ -80,6 +81,14 @@
     {
       "fieldname": "synthetic_roster_sha256",
       "label": "Approved synthetic roster digest",
+      "fieldtype": "Data",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "registry_binding_sha256",
+      "label": "Approved synthetic registry binding digest",
       "fieldtype": "Data",
       "hidden": 1,
       "read_only": 1,

@@ -8,7 +8,7 @@ from frappe.utils import now_datetime
 
 from open_practice.billing import prepare_test_batch, validate_test_batch
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
-from open_practice.site import load_site_roster, require_test_site
+from open_practice.site import load_site_registry_identity, load_site_roster, require_test_site
 
 
 class OpenPracticeClaimBatch(Document):
@@ -50,7 +50,13 @@ class OpenPracticeClaimBatch(Document):
             control_number = first_control + int(self.name.removeprefix("OPB-")) - 1
             now = now_datetime()
             roster = load_site_roster()
-            data = prepare_test_batch(settings.as_dict(), cases, control_number=control_number, now=now, roster=roster)
+            registry_identities = {
+                ref: load_site_registry_identity(ref) for ref in sorted({case["subscriber_ref"] for case in cases})
+            }
+            data = prepare_test_batch(
+                settings.as_dict(), cases, control_number=control_number, now=now, roster=roster,
+                registry_identities=registry_identities,
+            )
             billing, phi = freeze_837p(data, control_number=control_number, now=now)
         except ValueError as error:
             frappe.throw(str(error))

@@ -55,6 +55,11 @@ class PatientInputsTest(unittest.TestCase):
         self.assertEqual(values["pronouns"], "they/them")
         self.assertEqual(values["preferred_language"], "zh-Hant-TW")
 
+    def test_optional_reported_identity_is_not_inferred_from_administrative_sex(self):
+        record = patients.parse_registration(self.registration)
+        self.assertNotIn("gender_identity", record)
+        self.assertNotIn("pronouns", record)
+
     def test_structured_name_normalizes_first_given_as_a_list(self):
         values = patients.parse_identity(
             {"family": "Synthetic Hernández", "given": "Álex"}, "1992-02-29"
@@ -79,7 +84,7 @@ class PatientInputsTest(unittest.TestCase):
                     patients.parse_identity(legal_name, "1992-02-29")
 
     def test_unknown_and_clinical_fields_never_enter_demographic_projection(self):
-        for field in ("diagnosis", "sex_assigned_at_birth", "encounter", "office_id", "match_check"):
+        for field in ("diagnosis", "sex_assigned_at_birth", "sexual_orientation", "encounter", "office_id", "match_check"):
             with self.subTest(field=field):
                 with self.assertRaises(patients.PatientInputError):
                     patients.parse_registration({**self.registration, field: "synthetic excluded"})

@@ -1,3 +1,5 @@
+from hashlib import sha256
+import json
 from pathlib import Path
 
 import frappe
@@ -24,3 +26,51 @@ def load_site_roster():
         raise ValueError("The Novitas test roster mode must be rehearsal or approved-synthetic.")
     path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
     return load_approved_synthetic_roster(path, frappe.conf.get("open_practice_novitas_roster_approval"))
+
+
+def load_site_registry_identity(subscriber_ref):
+    """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+    config = frappe.conf.get("open_practice_novitas_registry")
+    if config is None:
+        return None
+
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
+    from open_practice.registry.transport import ApiFault, opaque_id
+
+    require_test_site()
+    if (frappe.conf.get("open_practice_novitas_roster_mode") != "approved-synthetic"
+            or not isinstance(config, dict) or set(config) != {"practice_id", "subscribers"}
+            or not isinstance(config["subscribers"], dict)):
+        raise ValueError("Configure the Novitas registry binding for the approved synthetic roster.")
+    try:
+        practice = opaque_id(config["practice_id"])
+        patient = opaque_id(config["subscribers"].get(subscriber_ref))
+    except ApiFault:
+        raise ValueError("The selected subscriber needs an explicit synthetic registry binding.") from None
+
+    if not frappe.db.get_value("Registry Practice", {"name": practice, "active": 1}, "name", for_update=True):
+        frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
+    role = frappe.db.get_value(
+        "Registry Patient Role", {"name": patient, "practice": practice},
+        ("party", "office", "administrative_sex"), as_dict=True, for_update=True,
+    )
+    if not role:
+        frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
+    try:
+        resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=role.office,
+                            capability="patient.read", for_update=True)
+    except RegistryAccessDenied:
+        frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
+    party = frappe.db.get_value(
+        "Registry Party", {"name": role.party, "practice": practice, "kind": "person"},
+        ("legal_name_key", "birth_date"), as_dict=True, for_update=True,
+    )
+    if not party:
+        raise ValueError("The registry binding has no eligible patient identity.")
+    return {
+        "binding_sha256": sha256(json.dumps([practice, patient], separators=(",", ":")).encode("utf-8")).hexdigest(),
+        "legal_name_key": party.legal_name_key,
+        "birth_date": str(party.birth_date),
+        "administrative_sex": role.administrative_sex,
+    }

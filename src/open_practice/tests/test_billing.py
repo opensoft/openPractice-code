@@ -10,6 +10,7 @@ from open_practice.billing import build_test_batch, prepare_test_batch, validate
 from open_practice.charting import read_billing_facts
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
 from open_practice.mock_openchart import desk_encounter_reference, read_mock_billing_facts, read_mock_response
+from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import load_approved_synthetic_roster
 
 
@@ -143,6 +144,29 @@ class BillingTest(TestCase):
                 self.assertIn(b"*PI*04112~", payload)
                 self.assertEqual(segments[0][15], "T")
                 self.assertNotIn(b"NM1*77*", payload)
+
+    def test_linked_subscriber_must_agree_with_the_approved_roster(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "roster.csv"
+            path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+            roster = load_approved_synthetic_roster(path, "LOCAL-IDENTITY-ACCEPTANCE")
+        patient = parse_identity({"given": ["Example"], "family": "Rostertest"}, "1950-01-01")
+        identity = {"binding_sha256": "a" * 64, "legal_name_key": patient["match_key"],
+                    "birth_date": patient["birth_date"], "administrative_sex": "female"}
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256,
+                "registry_binding_sha256": identity["binding_sha256"]}
+        options = {"control_number": 121, "now": NOW, "roster": roster}
+        reference = case["subscriber_ref"]
+        payload = build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: identity}, **options)
+        self.assertIn(b"DMG*D8*19500101*F~", payload)
+        for updated, problem in (
+            ({"administrative_sex": "other"}, "administrative sex"),
+            ({"administrative_sex": "unknown"}, "administrative sex"),
+            ({"birth_date": "1950-01-02"}, "legal name and birth date"),
+            ({"binding_sha256": "b" * 64}, "registry binding"),
+        ):
+            with self.subTest(updated=updated), self.assertRaisesRegex(ValueError, problem):
+                build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: {**identity, **updated}}, **options)
 
     def test_flu_administration_exports_2310c_with_optional_facility_npi(self):
         for npi in (SYNTHETIC_ALF["service_facility_npi"], ""):

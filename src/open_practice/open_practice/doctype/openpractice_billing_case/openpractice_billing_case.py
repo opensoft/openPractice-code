@@ -5,7 +5,7 @@ from frappe.utils import getdate
 from open_practice.billing import case_to_claim
 from open_practice.desk_billing import validate_mock_source
 from open_practice.mock_openchart import read_mock_billing_facts
-from open_practice.site import load_site_roster, require_test_site
+from open_practice.site import load_site_registry_identity, load_site_roster, require_test_site
 
 
 class OpenPracticeBillingCase(Document):
@@ -30,11 +30,14 @@ class OpenPracticeBillingCase(Document):
             self.diagnosis_count = len(facts.diagnoses)
             self.chart_revision = facts.revision
             self.claim_batch = None
+            self.registry_binding_sha256 = None
 
     def before_submit(self):
         try:
             roster = load_site_roster()
-            case_to_claim(self.as_dict(), today=getdate(), roster=roster)
+            identity = load_site_registry_identity(self.subscriber_ref)
+            case_to_claim(self.as_dict(), today=getdate(), roster=roster, registry_identity=identity)
         except ValueError as error:
             frappe.throw(str(error))
         self.synthetic_roster_sha256 = roster.sha256 if roster else None
+        self.registry_binding_sha256 = identity["binding_sha256"] if identity else None

@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from claimlab import x837p
 from open_practice.mock_openchart import FLU_ENCOUNTER_PREFIX, read_mock_billing_facts
+from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import get_test_subscriber
 
 
@@ -92,7 +93,24 @@ def _charge(line, service_date, diagnosis_count):
     }
 
 
-def case_to_claim(case, *, today, roster=None):
+def _payer_sex(subscriber, registry_identity):
+    roster_sex = _field(subscriber, "administrative_sex", r"[FM]")
+    if registry_identity is None:
+        return roster_sex
+    sex = {"female": "F", "male": "M"}.get(registry_identity["administrative_sex"])
+    if sex != roster_sex:
+        raise ValueError("The registry administrative sex must match the approved synthetic roster.")
+    name = {"given": [_field(subscriber, "patient_first_name", limit=35)],
+            "family": _field(subscriber, "patient_last_name")}
+    identity = parse_identity(name, subscriber["date_of_birth"])
+    if (identity["match_key"], identity["birth_date"]) != (
+        registry_identity["legal_name_key"], registry_identity["birth_date"],
+    ):
+        raise ValueError("The registry legal name and birth date must match the approved synthetic roster.")
+    return sex
+
+
+def case_to_claim(case, *, today, roster=None, registry_identity=None):
     if not case.get("coverage_verified"):
         raise ValueError("Verify primary Medicare Part B coverage for the date of service.")
     encounter_ref = case.get("chart_encounter_ref")
@@ -129,7 +147,7 @@ def case_to_claim(case, *, today, roster=None):
             "last": _field(subscriber, "patient_last_name"),
             "member_id": _field(subscriber, "member_id", r"[A-Z0-9]{11}"),
             "dob": birth_date.strftime("%Y%m%d"),
-            "sex": _field(subscriber, "administrative_sex", r"[FM]"),
+            "sex": _payer_sex(subscriber, registry_identity),
             **_address(subscriber),
         },
         "payer": {"name": "MEDICARE PART B", "id": PAYER_ID, "filing": "MB"},
@@ -137,14 +155,17 @@ def case_to_claim(case, *, today, roster=None):
     }
 
 
-def build_test_batch(settings, cases, *, control_number, now, roster=None):
-    data = prepare_test_batch(settings, cases, control_number=control_number, now=now, roster=roster)
+def build_test_batch(settings, cases, *, control_number, now, roster=None, registry_identities=None):
+    data = prepare_test_batch(
+        settings, cases, control_number=control_number, now=now, roster=roster,
+        registry_identities=registry_identities,
+    )
     payload = "".join(x837p.build_segments(data, ctrl=control_number, test=True, now=now)).encode("ascii")
     validate_test_batch(payload)
     return payload
 
 
-def prepare_test_batch(settings, cases, *, control_number, now, roster=None):
+def prepare_test_batch(settings, cases, *, control_number, now, roster=None, registry_identities=None):
     """Export original test claims for one Colorado billing provider."""
     if type(control_number) is not int or not 1 <= control_number <= 999_999_999:
         raise ValueError("Interchange control number must be between 1 and 999999999.")
@@ -153,7 +174,13 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None):
     roster_digest = roster.sha256 if roster else None
     if any((case.get("synthetic_roster_sha256") or None) != roster_digest for case in cases):
         raise ValueError("The selected cases must be approved against the current synthetic test roster.")
-    claims = [case_to_claim(case, today=now.date(), roster=roster) for case in cases]
+    registry_identities = registry_identities or {}
+    claims = []
+    for case in cases:
+        identity = registry_identities.get(case.get("subscriber_ref"))
+        if (case.get("registry_binding_sha256") or None) != (identity["binding_sha256"] if identity else None):
+            raise ValueError("The selected case must be approved against the current registry binding.")
+        claims.append(case_to_claim(case, today=now.date(), roster=roster, registry_identity=identity))
     if len({row["claim"]["id"] for row in claims}) != len(claims):
         raise ValueError("Each billing case may appear once in a claim batch.")
 

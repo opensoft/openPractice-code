@@ -5,6 +5,7 @@ import re
 from uuid import uuid4
 
 from . import contacts
+from .fact_commands import parse_read_date
 from .dated_versions import is_current, new_version, previous_version, windows
 from .transport import ApiFault, closed_fields, opaque_id
 
@@ -24,7 +25,7 @@ PROHIBITIONS = {"voicemail": "no_voicemail", "text_message": "no_text_messages",
 
 
 def parse_instruction(values):
-    closed_fields(values, {"restrictions", "source_ref"}, {"alternate_channels", "except_role"})
+    closed_fields(values, {"restrictions", "source_ref"}, {"alternate_channels", "role_exception"})
     restrictions = values["restrictions"]
     if (
         not isinstance(restrictions, list) or not restrictions
@@ -34,14 +35,21 @@ def parse_instruction(values):
         raise ApiFault(400, "invalid_request")
     alternates = values.get("alternate_channels", {})
     closed_fields(alternates, set(), set(CHANNELS.values()))
-    role = values.get("except_role")
-    if "except_role" in values and (not isinstance(role, str) or role not in ROLES):
-        raise ApiFault(400, "invalid_request")
+    exception = None
+    if "role_exception" in values:
+        exception = values["role_exception"]
+        closed_fields(exception, {"role", "effective_on", "effective_through"})
+        role = exception["role"]
+        start = parse_read_date({"as_of": exception["effective_on"]})
+        end = parse_read_date({"as_of": exception["effective_through"]})
+        if not isinstance(role, str) or role not in ROLES or end < start:
+            raise ApiFault(400, "invalid_request")
+        exception = {"role": role, "effective_on": start, "effective_through": end}
     return {
         "restrictions": sorted(restrictions),
         "alternate_channels": {kind: contacts.parse_values(kind, value) for kind, value in alternates.items()},
         "source_ref": opaque_id(values["source_ref"]),
-        **({"except_role": role} if role is not None else {}),
+        **({"role_exception": exception} if exception is not None else {}),
     }
 
 
@@ -106,10 +114,15 @@ def _destination_key(kind, value):
     return tuple(re.sub(r"[\W_]+", "", part.casefold()) for part in parts)
 
 
-def choose_destination(role, channel, instructions, ordinary, home_addresses=()):
+def choose_destination(role, channel, instructions, ordinary, *, day, home_addresses=()):
     """Select only a unique destination for the intended recipient and medium."""
     kind = CHANNELS[channel]
-    applicable = [item for item in instructions if item.get("except_role") != role]
+    applicable = []
+    for item in instructions:
+        exception = item.get("role_exception")
+        if exception and exception["role"] == role and exception["effective_on"] <= day <= exception["effective_through"]:
+            continue
+        applicable.append(item)
     restrictions = {code for item in applicable for code in item["restrictions"]}
     if PROHIBITIONS.get(channel) in restrictions:
         return None
@@ -197,7 +210,9 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
 
     instructions, _ = project(practice, party, day)
     ordinary, home, contact_subjects = _role_contacts(patient, party, assignment, channel, day)
-    destination = choose_destination(role, channel, [row["values"] for row in instructions], ordinary, home)
+    destination = choose_destination(
+        role, channel, [row["values"] for row in instructions], ordinary, day=day, home_addresses=home,
+    )
     # A held intent needs human review even when its instructions later change.
     held = prior is not None or destination is None
     subjects = [patient_id, party, *(row["version_id"] for row in instructions), *contact_subjects]

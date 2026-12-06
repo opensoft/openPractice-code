@@ -1392,11 +1392,15 @@ def check_confidential_communication(registrar, read_only, manager, patient_id):
     end = (today + timedelta(days=1)).isoformat()
     exception = api_ok(registrar, "change_patient_fact", fact_request(
         patient, without_alternate["revision"], "communication_instruction", start,
-        effective_through=end, action="revise", fact_id=created["fact"]["fact_id"],
-        values={"restrictions": ["no_home_mail"], "except_role": "patient",
-                "source_ref": "synthetic-person-dated-exception"},
+        action="revise", fact_id=created["fact"]["fact_id"],
+        values={"restrictions": ["no_home_mail"], "source_ref": "synthetic-person-dated-exception",
+                "role_exception": {"role": "patient", "effective_on": start, "effective_through": end}},
     ), key="synthetic-dated-patient-exception")
-    assert exception["fact"]["effective_through"] == end
+    assert exception["fact"]["values"]["role_exception"]["effective_through"] == end
+    after_exception = api_ok(registrar, "read_patient", {
+        **patient, "as_of": (today + timedelta(days=2)).isoformat(), "include_communication": True,
+    })
+    assert after_exception["communication_instructions"] == [exception["fact"]]
     assert api_ok(registrar, "resolve_contact_delivery", {
         **patient, "role": "patient", "channel": "postal_mail", "contact_ref": "synthetic-own-letter",
     }) == {"status": "permitted", "channel": "postal_mail", "destination": home}

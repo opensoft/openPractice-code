@@ -228,7 +228,7 @@ def verify_guarantor_registration(browser):
         field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
         result = click_method(page, "Search patients", "search_candidates")
         assert result["items"] == [] and len(result["guarantors"]) == 1
-        expect(page.get_by_text("Synthetic Browser Guarantor", exact=True)).to_be_visible()
+        expect(page.get_by_role("group", name=re.compile("^Synthetic Browser Guarantor"))).to_be_visible()
 
     context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
     try:

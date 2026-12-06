@@ -22,6 +22,10 @@ get_website_user_home_page = "open_practice.www.home.home_page"
 
 web_include_js = ["/assets/open_practice/onboarding/login_prefill.js"]
 
+doc_events = {
+    "OpenPractice Practice Setup": {"on_update": "open_practice.registry.practice_binding.on_setup_update"},
+}
+
 after_request = ["open_practice.registry.api.v1.prevent_cache"]
 
 on_login = [

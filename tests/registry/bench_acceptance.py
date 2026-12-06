@@ -38,6 +38,14 @@ GRANT_B = "synthetic-qa-grant-b"
 CAPABILITY = "patient.read"
 ROLE = "registrar"
 APP_NAME = "open_practice"
+LEGACY_SETUP = "synthetic-legacy-practice-setup"
+FUTURE_SETUP = "synthetic-future-practice-setup"
+SCOPE_OFFICE = "Synthetic primary office"
+SCOPE_ADDRESS = "1 Synthetic Way"
+SCOPE_ENTITY = "Synthetic Binding Practice LLC"
+SCOPE_SITE = "synthetic-openhr"
+SCOPE_COMPANY = "Synthetic linked Company"
+BOUND_SCOPE_FILE = Path(__file__).with_name("registry-bound-scope.json")
 PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
 REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
 SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
@@ -234,10 +242,105 @@ def seed(site, sites_path):
         frappe.db.commit()
         assert frappe.db.get_value("Registry Staff Grant", GRANT_REVOKED, "active") == 0
         must_deny("a grant revoked in the database", office=OFFICE_REVOKED)
+        for name, owner in ((LEGACY_SETUP, SETUP_ONLY), (FUTURE_SETUP, SYSTEM_MANAGER)):
+            insert_fixture(
+                frappe, "OpenPractice Practice Setup", name,
+                practice_admin=owner, office_name=SCOPE_OFFICE, office_address=SCOPE_ADDRESS,
+                legal_entity_name=SCOPE_ENTITY, practice_type="Group", request_id=f"{name}-company-request",
+            )
+        # Model a connected setup already persisted by the older application before the registry existed.
+        frappe.db.set_value(
+            "OpenPractice Practice Setup", LEGACY_SETUP,
+            {"openhr_site": SCOPE_SITE, "openhr_company": SCOPE_COMPANY, "connection_status": "Company connected"},
+        )
+        assert not frappe.db.exists("Registry Practice", {"setup_source": LEGACY_SETUP})
+        frappe.db.commit()
         print("PASS: Installed registry tables, persisted grants, and fail-closed database authorization")
     finally:
         frappe.destroy()
 
+
+
+def verify_setup_binding(site, sites_path):
+    """Exercise upgrade replay and a separate named grant against persisted rows."""
+    import frappe
+
+    from open_practice.patches.bind_registry_practices import execute
+    from open_practice.registry.audit import initialize_practice_anchor
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    frappe.set_user("Administrator")
+    try:
+        require_disposable_site(frappe)
+        setup = frappe.get_doc("OpenPractice Practice Setup", LEGACY_SETUP)
+        original = (setup.office_name, setup.office_address, setup.legal_entity_name,
+                    setup.openhr_site, setup.openhr_company)
+        assert original == (SCOPE_OFFICE, SCOPE_ADDRESS, SCOPE_ENTITY, SCOPE_SITE, SCOPE_COMPANY)
+        fields = ("name", "primary_office", "organization_party", "setup_source_revision")
+        filters = {"setup_source": LEGACY_SETUP}
+        scope = frappe.db.get_value("Registry Practice", filters, fields, as_dict=True)
+        assert scope and scope.primary_office and scope.organization_party
+        assert scope.setup_source_revision == str(setup.modified)
+        execute()
+        execute()
+        assert frappe.db.count("Registry Practice", filters) == 1
+        assert frappe.db.get_value("Registry Practice", filters, fields, as_dict=True) == scope
+        assert frappe.db.count("Registry Office", {"practice": scope.name}) == 1
+        assert frappe.db.count("Registry Party", {"practice": scope.name, "kind": "organization"}) == 1
+        assert not frappe.db.exists("Registry Practice", {"setup_source": FUTURE_SETUP})
+
+        candidate = frappe.get_doc("OpenPractice Practice Setup", FUTURE_SETUP)
+        candidate.openhr_site = SCOPE_SITE
+        candidate.openhr_company = "Synthetic future Company"
+        candidate.connection_status = "Company connected"
+        candidate.save(ignore_permissions=True)
+        fresh = frappe.db.get_value(
+            "Registry Practice", {"setup_source": FUTURE_SETUP}, fields, as_dict=True,
+        )
+        assert fresh and fresh.name != scope.name and fresh.primary_office != scope.primary_office
+        assert frappe.db.get_value("Registry Office", fresh.primary_office, "practice") == fresh.name
+        setup.reload()
+        assert (setup.office_name, setup.office_address, setup.legal_entity_name,
+                setup.openhr_site, setup.openhr_company) == original
+        assert not frappe.db.exists("Registry Roster Binding", {"practice": scope.name})
+
+        for user in (SETUP_ONLY, REGISTRAR, OTHER_REGISTRAR):
+            try:
+                resolve_staff_actor(user, practice_id=scope.name, office_id=scope.primary_office,
+                                    capability="patient.read")
+            except RegistryAccessDenied:
+                continue
+            raise AssertionError("Practice setup alone granted registry access.")
+
+        # This explicit grant is part of the synthetic fixture, independent of setup and migration.
+        roster = insert_fixture(
+            frappe, "Registry Roster Binding", "synthetic-registered-practice-roster",
+            user=REGISTRAR, practice=scope.name, party_id="synthetic-registered-practice-actor",
+            actor_kind="human", active=1,
+        )
+        for capability, office in (
+            ("patient.search", None),
+            ("patient.register", scope.primary_office),
+            ("patient.read", scope.primary_office),
+        ):
+            insert_fixture(
+                frappe, "Registry Staff Grant", f"synthetic-registered-practice-{capability}",
+                roster_binding=roster.name, role=ROLE, capability=capability, office=office, active=1,
+            )
+        initialize_practice_anchor(scope.name)
+        frappe.db.commit()
+        assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
+                                   capability="patient.read").roster_id == roster.name
+        BOUND_SCOPE_FILE.write_text(
+            json.dumps({"practice_id": scope.name, "office_id": scope.primary_office}),
+            encoding="utf-8",
+        )
+        print("PASS: Existing setup maps once after migration, new setup binds on save, and grants stay explicit")
+    finally:
+        frappe.destroy()
 
 
 def assert_audit_evidence(frappe, audit, patient_id):
@@ -618,6 +721,7 @@ def check_http(base_url, site):
     office_staff = HttpSession(base_url, site)
     office_staff.login(OFFICE_REGISTRAR, password)
     check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff)
+    check_bound_patient(registrar, other_staff, setup_only)
 
 
 
@@ -649,6 +753,30 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
     return message
+
+
+def check_bound_patient(registrar, other_staff, setup_only):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    search = {
+        "practice_id": scope["practice_id"],
+        "legal_name": {"single": "Synthetic Bound Registry Patient"},
+        "birth_date": SYNTHETIC_DOB,
+    }
+    for session in (other_staff, setup_only):
+        api_error(session, "search_candidates", search, status=403, code="permission_denied")
+    results = api_ok(registrar, "search_candidates", search)
+    assert results["items"] == [] and results["match_check"]
+    created = api_ok(
+        registrar, "register_patient",
+        {**search, "office_id": scope["office_id"], "match_check": results["match_check"],
+         "administrative_sex": "unknown", "registration_mode": "new_party"},
+        key="synthetic-bound-practice-registration",
+    )
+    read = {"practice_id": scope["practice_id"], "patient_id": created["patient_id"]}
+    assert api_ok(registrar, "read_patient", read)["legal_name"] == search["legal_name"]
+    for session in (other_staff, setup_only):
+        api_error(session, "read_patient", read, status=403, code="permission_denied")
+    print("PASS: A separately granted registrar can register in the migrated practice; both other actors are denied")
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):
@@ -1060,14 +1188,18 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     seed_parser = modes.add_parser("seed")
     seed_parser.add_argument("--sites-path", required=True)
+    setup_parser = modes.add_parser("setup-binding")
+    setup_parser.add_argument("--sites-path", required=True)
     http_parser = modes.add_parser("http")
     http_parser.add_argument("--base-url", required=True)
-    for command in (seed_parser, http_parser):
+    for command in (seed_parser, setup_parser, http_parser):
         command.add_argument("--site", choices=(SITE,), required=True)
 
     args = parser.parse_args()
     if args.mode == "seed":
         seed(args.site, args.sites_path)
+    elif args.mode == "setup-binding":
+        verify_setup_binding(args.site, args.sites_path)
     else:
         check_http(args.base_url, args.site)
 

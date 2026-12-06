@@ -139,7 +139,6 @@ docker exec "$bench" bash -euc '
     --db-root-password "$REGISTRY_DB_ROOT_PASSWORD" --admin-password "$REGISTRY_TEST_PASSWORD"
   bench --site "$site" set-config -p open_practice_practicelab 1
   bench --site "$site" install-app open_practice
-  bench --site "$site" migrate --skip-search-index
   bench --site "$site" set-config -p registry_bench_acceptance 1
   mkdir -m 700 /home/frappe/registry-audit-anchor
   python_audit_key=$(env/bin/python -c "import secrets; print(secrets.token_hex(32))")
@@ -164,6 +163,12 @@ docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \
+  --site "$site" --sites-path "$bench_path/sites"
+
+# Fresh installs may mark historical patches as run. Invoke the upgrade patch on the legacy fixture.
+docker exec "$bench" bench --site "$site" execute open_practice.patches.bind_registry_practices.execute
+docker exec "$bench" bench --site "$site" migrate --skip-search-index
+docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py setup-binding \
   --site "$site" --sites-path "$bench_path/sites"
 
 docker exec -d "$bench" bash -c '

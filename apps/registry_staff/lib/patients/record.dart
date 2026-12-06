@@ -111,6 +111,7 @@ class PatientRecord extends StatefulWidget {
 
 class _PatientRecordState extends State<PatientRecord> {
   final date = TextEditingController();
+  final recordScroll = ScrollController();
   Record? record;
   Widget? editor;
   String? asOf;
@@ -139,6 +140,7 @@ class _PatientRecordState extends State<PatientRecord> {
   @override
   void dispose() {
     date.dispose();
+    recordScroll.dispose();
     super.dispose();
   }
 
@@ -508,6 +510,7 @@ class _PatientRecordState extends State<PatientRecord> {
         },
       ),
     );
+    if (recordScroll.hasClients) recordScroll.jumpTo(0);
   }
 
   void _editCoverage(String action, [Record? row]) {
@@ -1164,6 +1167,7 @@ class _PatientRecordState extends State<PatientRecord> {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 800),
         child: ListView(
+          controller: recordScroll,
           padding: const EdgeInsets.all(24),
           children: [
             if (busy) const LinearProgressIndicator(semanticsLabel: 'Working'),

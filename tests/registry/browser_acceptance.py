@@ -371,7 +371,11 @@ def verify_nonself_coverage(browser, patient_id):
 
     context, page = open_record(REGISTRAR)
     try:
-        click_method(page, "Show version history", "read_patient")
+        history = click_method(page, "Show version history", "read_patient")
+        prior_versions = [row for row in history["coverage_history"] if row["fact_id"] == lineage]
+        assert len(prior_versions) == 2 and prior_versions[-1]["active"] is False
+        page.mouse.move(720, 900)
+        page.mouse.wheel(0, 1200)
         button(page, "Reactivate coverage").click()
         field(page, "Subscriber verification reference", fresh["evidence_ref"])
         field(page, "Effective from (YYYY-MM-DD)", "2025-06-01")

@@ -250,7 +250,7 @@ def verify_existing_guarantor_assignment(browser, patient_id, parent_party):
         field(page, "Effective from (YYYY-MM-DD)", "2025-06-01")
         field(page, "Guarantor evidence source reference", "synthetic-browser-guarantor-source")
         proof = click_method(page, "Confirm guarantor verification", "verify_guarantor_assignment")
-        expect(page.get_by_text(proof["evidence_ref"], exact=True)).to_be_visible()
+        expect(page.get_by_role("group", name=proof["evidence_ref"], exact=True)).to_be_visible()
     finally:
         context.close()
 

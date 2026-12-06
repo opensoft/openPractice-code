@@ -698,7 +698,12 @@ def verify_owner_workspace(browser):
         work = click_method(page, "Owner notice work", "list_owner_notice_work")
         assert work["items"] and {item["review_id"] for item in work["items"]} == {error_review["review_id"]}
         assert all(set(item) == {"work_id", "review_id", "owner_roster", "status"} for item in work["items"])
-        expect(page.get_by_role("group", name=re.compile("^Notice undelivered")).first).to_be_visible()
+        for item in work["items"]:
+            assert item["status"] == "open"
+            reference = item["work_id"][-8:]
+            row = page.get_by_role("group", name=re.compile(f"^Notice work {reference}"))
+            expect(row).to_be_visible()
+            assert "Notice undelivered" in row.aria_snapshot()
         assert_no_browser_storage(page)
     finally:
         context.close()

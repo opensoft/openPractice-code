@@ -287,15 +287,27 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
         'Effective ${item['effective_on']} · Link ${_shortReference(item['owner_link_id'])}',
       ),
     ),
-    OwnerPage.work => ListTile(
-      title: Text(switch (item['status']) {
-        'delivery_indeterminate' => 'Delivery needs confirmation',
-        'delivery_pending' => 'Delivery pending',
-        _ => 'Notice undelivered',
-      }),
-      subtitle: Text('Review ${_shortReference(item['review_id'])}'),
-    ),
+    OwnerPage.work => _workItem(item),
   };
+
+  Widget _workItem(Record item) {
+    final status = switch (item['status']) {
+      'delivery_indeterminate' => 'Delivery needs confirmation',
+      'delivery_pending' => 'Delivery pending',
+      _ => 'Notice undelivered',
+    };
+    final work = _shortReference(item['work_id']);
+    final review = _shortReference(item['review_id']);
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: 'Notice work $work',
+      child: ListTile(
+        title: Text(status),
+        subtitle: Text('Work $work · Review $review'),
+      ),
+    );
+  }
 
   List<Widget> _reviewDetail(Record item) {
     final proposal = item['proposal'] as Record;

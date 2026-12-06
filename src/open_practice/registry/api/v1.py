@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, charge_reconciliation, contacts, coverage, duplicate_retirement, gateway_handoff, guarantor_registration, guarantors, identity_reviews, identity_views,
-    lifecycle, lifecycle_reviews, owner_escalations, patients,
+    hard_delete, lifecycle, lifecycle_reviews, owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     split_reviews, staff_workspace, subscribers,
 )
@@ -629,6 +629,15 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
 
 
 def _open_review(payload, practice, request_id):
+    if payload.get("kind") == hard_delete.KIND:
+        closed_fields(payload, {"practice_id", "kind", "proposed_action"})
+        command = hard_delete.parse_proposal(payload["proposed_action"])
+        patient = patients.get_patient(practice, command["patient_id"])
+        actor = _hard_delete_actor(practice, patient["office_id"])
+        return hard_delete.open_review(
+            patient, actor, command, tokens=_handle_key(), request_id=request_id,
+            key=frappe.request.headers.get("Idempotency-Key"),
+        )
     if payload.get("kind") == lifecycle_reviews.KIND:
         closed_fields(payload, {"practice_id", "kind", "proposed_action"})
         command = lifecycle_reviews.read_command(payload["proposed_action"])
@@ -658,6 +667,10 @@ def _open_review(payload, practice, request_id):
 
 
 def _read_review(payload, practice, request_id):
+    if payload.get("kind") == hard_delete.KIND:
+        closed_fields(payload, {"practice_id", "kind", "review_id"})
+        review, actor, patient = _scoped_hard_delete_review(practice, payload["review_id"])
+        return hard_delete.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id)
     if payload.get("kind") == lifecycle_reviews.KIND:
         closed_fields(payload, {"practice_id", "kind", "review_id"})
         review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])
@@ -712,6 +725,8 @@ def _list_coverage_reviews(payload, practice, request_id):
 
 def _review_capability(payload):
     kind = payload.get("kind")
+    if kind == hard_delete.KIND:
+        return hard_delete.CAPABILITY
     if kind == lifecycle_reviews.KIND:
         return lifecycle.CAPABILITY
     if kind == split_reviews.KIND:
@@ -903,6 +918,9 @@ def _response(handler, capability, *, office_required=False, preflight=None):
         if isinstance(result, duplicate_retirement.RetirementHold):
             frappe.local.response["http_status_code"] = 409
             return {"status": "error", "request_id": request_id, "code": result.code, "work_id": result.work_id}
+        if isinstance(result, hard_delete.EligibilityHold):
+            frappe.local.response["http_status_code"] = 409
+            return {"status": "error", "request_id": request_id, "code": result.code}
         return {"status": "ok", "request_id": request_id, "result": result}
     except ApiFault as fault:
         status, code = fault.status, fault.code
@@ -1075,6 +1093,18 @@ def _lifecycle_actor(practice, office):
     actor = _actor_for(_actors(practice, lifecycle.CAPABILITY), office)
     _actor_for(_actors(practice, "patient.read"), office)
     return actor
+
+
+def _hard_delete_actor(practice, office):
+    actor = _actor_for(_actors(practice, hard_delete.CAPABILITY), office)
+    _actor_for(_actors(practice, "patient.read"), office)
+    return actor
+
+
+def _scoped_hard_delete_review(practice, review_id):
+    review = reviews._get(practice, review_id, purpose=hard_delete.KIND)
+    actor = _hard_delete_actor(practice, review.office)
+    return review, actor, reviews._subject(review)
 
 
 def _scoped_lifecycle_review(practice, review_id):

@@ -19,7 +19,8 @@
     "claim_in_flight",
     "open_balance",
     "charge_history_json",
-    "gateway_evidence_json"
+    "gateway_evidence_json",
+    "lifetime_activity_json"
   ],
   "fields": [
     {
@@ -102,6 +103,11 @@
       "fieldname": "gateway_evidence_json",
       "fieldtype": "Long Text",
       "label": "Controlled gateway link and notice evidence"
+    },
+    {
+      "fieldname": "lifetime_activity_json",
+      "fieldtype": "Long Text",
+      "label": "Controlled lifetime activity and hold evidence"
     }
   ],
   "permissions": [],

@@ -812,6 +812,23 @@ if __name__ == PROBE_MODULE:
         return result
 
     @frappe.whitelist(methods=["POST"])
+    def hard_delete_eligibility(request=None):
+        from open_practice.registry import hard_delete
+        from open_practice.registry.api import v1
+
+        require_disposable_site(frappe)
+
+        def confirm(payload, practice, request_id):
+            review, actor, patient = v1._scoped_hard_delete_review(practice, payload.get("review_id"))
+            result = hard_delete.recheck(review, actor, patient, payload, tokens=v1._handle_key(),
+                                        request_id=request_id)
+            if isinstance(result, hard_delete.EligibilityHold):
+                return result
+            return {"eligible": True, "route": result.mode, "patient_id": patient["patient_id"]}
+
+        return v1._response(confirm, hard_delete.CAPABILITY)
+
+    @frappe.whitelist(methods=["POST"])
     def audit_fixture(action, patient_id=None):
         from open_practice.registry import audit
 
@@ -834,6 +851,10 @@ if __name__ == PROBE_MODULE:
             assert_dated_audit_evidence(frappe, audit, patient_id)
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
+        elif action in {"seed-hard-delete-grants", "seed-clear-lifetime", "seed-refreshed-lifetime", "seed-historical-ehr",
+                        "seed-expired-lifetime", "seed-unknown-lifetime", "seed-historical-edge",
+                        "seed-open-identity-review", "close-fixture-identity-review"}:
+            seed_hard_delete_evidence(frappe, audit, action, patient_id)
         elif action == "inspect-candidate-pages":
             _, events = audit_fixture_events(frappe)
             pages = [
@@ -2013,13 +2034,14 @@ def check_http(base_url, site, sites_path):
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
     check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
+    check_hard_delete_eligibility(registrar, office_staff, other_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
 
 
 
-def _wait_for_practice_locks(frappe, practice):
+def _wait_for_practice_locks(frappe, practice, expected=2):
     deadline = monotonic() + 10
     while monotonic() < deadline:
         waiting = set()
@@ -2027,10 +2049,128 @@ def _wait_for_practice_locks(frappe, practice):
             query = (connection.Info or "").lower()
             if "tabregistry practice" in query and practice.casefold() in query and "for update" in query:
                 waiting.add(connection.Id)
-        if len(waiting) == 2:
+        if len(waiting) == expected:
             return
         sleep(0.05)
-    raise AssertionError("Two requests did not reach the held MariaDB practice lock.")
+    raise AssertionError(f"{expected} requests did not reach the held MariaDB practice lock.")
+
+
+def check_hard_delete_eligibility(registrar, verifier, ungranted, manager, sites_path):
+    import frappe
+
+    from open_practice.registry import audit
+
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    practice = scope["practice_id"]
+    run_audit_fixture(manager, "seed-hard-delete-grants")
+
+    def register(label):
+        identity = {"practice_id": practice, "legal_name": {"single": f"Synthetic Hard Delete {label}"},
+                    "birth_date": SYNTHETIC_DOB}
+        match = api_ok(registrar, "search_candidates", identity)
+        return api_ok(registrar, "register_patient", {
+            **identity, **scope, "administrative_sex": "unknown", "registration_mode": "new_party",
+            "match_check": match["match_check"],
+        }, key="synthetic-delete-registrar-" + label)
+
+    def request_for(patient):
+        return {"practice_id": practice, "kind": "hard_delete", "proposed_action": {
+            "patient_id": patient["patient_id"], "expected_revision": patient["revision"],
+            "reason_code": "recorded_in_error",
+        }}
+
+    def confirm(staff, payload):
+        return staff.request("POST", f"/api/method/{PROBE_MODULE}.hard_delete_eligibility",
+                             {"request": payload}, csrf=staff.csrf)
+
+    patient = register("candidate")
+    patient_id = patient["patient_id"]
+    proposal = request_for(patient)
+    api_error(ungranted, "open_review", proposal, status=403, code="permission_denied",
+              key="synthetic-delete-ungranted")
+    api_error(registrar, "open_review", {**proposal, "proposed_action": {
+        **proposal["proposed_action"], "reason_code": "other",
+    }}, status=400, code="invalid_request", key="synthetic-delete-wrong-reason")
+    for case, expected in (("missing", "dependency_unavailable"), ("expired-lifetime", "dependency_unavailable"),
+                           ("unknown-lifetime", "dependency_unavailable"), ("historical-ehr", "linked_activity")):
+        if case != "missing":
+            run_audit_fixture(manager, "seed-" + case, patient_id=patient_id)
+        api_error(registrar, "open_review", proposal, status=409, code=expected, key="synthetic-delete-" + case)
+
+    for case in ("historical-edge", "open-identity-review", "prior-appointment"):
+        subject = register(case)
+        if case == "prior-appointment":
+            day = "2025-07-11"
+            clinic = next(row for row in api_ok(registrar, "list_sessions", {**scope, "day": day})["locations"]
+                          if row["kind"] == "clinic")
+            api_ok(registrar, "book_session", {**scope, "patient_id": subject["patient_id"],
+                                              "location_id": clinic["location_id"], "day": day,
+                                              "time": "17:15", "mode": "in-person"})
+        else:
+            run_audit_fixture(manager, "seed-" + case, patient_id=subject["patient_id"])
+        api_error(registrar, "open_review", request_for(subject), status=409, code="linked_activity",
+                  key="synthetic-delete-" + case)
+        if case == "open-identity-review":
+            run_audit_fixture(manager, "close-fixture-identity-review", patient_id=subject["patient_id"])
+
+    run_audit_fixture(manager, "seed-clear-lifetime", patient_id=patient_id)
+
+    def comparison(key):
+        review = api_ok(registrar, "open_review", proposal, key=key)
+        assert review["status"] == "pending" and review["route"] == "independent"
+        assert api_ok(registrar, "open_review", proposal, key=key) == review
+        target = {"practice_id": practice, "kind": "hard_delete", "review_id": review["review_id"]}
+        proposed = api_ok(registrar, "read_review", target)
+        assert proposed["eligible"] and not proposed["can_confirm_eligibility"] and proposed["comparison"] is None
+        inspected = api_ok(verifier, "read_review", target)
+        assert inspected["eligible"] and inspected["can_confirm_eligibility"] and inspected["comparison"]
+        return {"practice_id": practice, "review_id": review["review_id"], "review_revision": review["review_revision"],
+                **proposal["proposed_action"], "confirmed_scope": True, "comparison": inspected["comparison"]}
+
+    command = comparison("synthetic-delete-comparison")
+    status, response = confirm(registrar, command)
+    assert status == 409 and response["message"]["code"] == "action_held"
+    status, response = confirm(verifier, {**command, "confirmed_scope": False})
+    assert status == 400 and response["message"]["code"] == "invalid_request"
+    status, response = confirm(verifier, command)
+    assert status == 200 and response["message"]["result"] == {
+        "eligible": True, "route": "independent", "patient_id": patient_id,
+    }
+    run_audit_fixture(manager, "seed-refreshed-lifetime", patient_id=patient_id)
+    status, response = confirm(verifier, command)
+    assert status == 409 and response["message"]["code"] == "stale_revision"
+    command = comparison("synthetic-delete-race")
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                waiting = pool.submit(confirm, verifier, command)
+                _wait_for_practice_locks(frappe, practice, expected=1)
+                record = patient_id + "-delete-evidence"
+                history = json.loads(frappe.db.get_value("Registry Retirement Evidence", record, "lifetime_activity_json"))
+                history["legal_hold"] = "present"
+                frappe.db.set_value("Registry Retirement Evidence", record, "lifetime_activity_json", json.dumps(history))
+                frappe.db.commit()
+            finally:
+                frappe.db.rollback()
+            status, response = waiting.result()
+        assert status == 409 and response["message"]["code"] == "linked_activity"
+        assert frappe.db.get_value("Registry Patient Role", patient_id, "revision_token") == patient["revision"]
+        assert frappe.db.get_value("Registry Own Record Review", command["review_id"], "state") == "pending"
+        events = [json.loads(raw) for (raw,) in frappe.db.get_values(
+            "Registry Audit Event", {"practice": practice}, "metadata", for_update=True,
+        )]
+        refusal, = [event for event in events if event["action"] == "hold_hard_delete"
+                    and event["reason_code"] == "linked_activity" and command["review_id"] in event["subjects"]]
+        assert refusal["actor_id"] == "synthetic-registered-practice-reader"
+        audit.verify_practice(practice)
+    finally:
+        frappe.destroy()
+    print("PASS: Named hard-delete eligibility refuses lifetime activity, missing evidence, and a concurrent hold")
 
 
 def check_registration_race(registrar, password, sites_path):
@@ -4649,6 +4789,57 @@ def assert_owner_notice_reconciliation(frappe, review_id):
     assert evidence["attempt_id"] == receipt.attempt_id and evidence["receipt_source"] == "reconciliation"
     assert evidence["receipt_ref"] == "synthetic-reconciled-receipt"
     audit.verify_practice(practice)
+
+
+def seed_hard_delete_evidence(frappe, audit, action, patient_id):
+    from open_practice.registry import hard_delete_policy
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    practice = scope["practice_id"]
+    office = scope["office_id"]
+    assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+    proposer, confirmer = "synthetic-registered-practice-roster", "synthetic-registered-practice-reader"
+    if action == "seed-hard-delete-grants":
+        for roster in (proposer, confirmer):
+            insert_fixture(frappe, "Registry Staff Grant", roster + "-hard-delete", roster_binding=roster,
+                           capability="patient.identity.delete", role="registry_reviewer", office=office, active=1)
+        return
+    party = frappe.db.get_value("Registry Patient Role", {"practice": practice, "name": patient_id}, "party")
+    assert party
+    if action == "seed-historical-edge":
+        insert_fixture(frappe, "Registry Same Person Edge", patient_id + "-prior-edge", practice=practice,
+                       party_a=min(party, OWNER_MANAGER_PARTY), party_b=max(party, OWNER_MANAGER_PARTY),
+                       opened_at=datetime(2024, 1, 1), ended_at=datetime(2024, 2, 1), signer=confirmer,
+                       evidence_ref="synthetic-ended-edge")
+    elif action == "close-fixture-identity-review":
+        frappe.db.set_value("Registry Person Link Review", patient_id + "-pending-link", "state", "rejected")
+    elif action == "seed-open-identity-review":
+        actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=office,
+                                    capability="patient.identity.delete", for_update=True)
+        event = audit.record_event(actor, action="synthetic_pending_identity_review", request_id=action,
+                                   subjects=[party, OWNER_MANAGER_PARTY])
+        insert_fixture(frappe, "Registry Person Link Review", patient_id + "-pending-link", practice=practice,
+                       kind="same_person_link", party_a=min(party, OWNER_MANAGER_PARTY),
+                       party_b=max(party, OWNER_MANAGER_PARTY), proposer_roster=proposer, owner_roster=confirmer,
+                       proposal_event=event, intent_digest="a" * 64, revision="b" * 32, due_at=datetime(2099, 1, 1),
+                       state="pending", route="independent")
+        audit.commit_and_anchor(practice)
+    else:
+        report = dict.fromkeys(hard_delete_policy.LIFETIME_SOURCES, "absent")
+        if action == "seed-historical-ehr":
+            report["ehr_historical_link"] = "present"
+        if action == "seed-unknown-lifetime":
+            report["audit_hold"] = "unknown"
+        fields = {"source_ref": action, "valid_until": datetime(
+            2000 if action == "seed-expired-lifetime" else 2099, 1, 1
+        ), "lifetime_activity_json": json.dumps(report)}
+        name = patient_id + "-delete-evidence"
+        if frappe.db.exists("Registry Retirement Evidence", name):
+            frappe.db.set_value("Registry Retirement Evidence", name, fields)
+        else:
+            insert_fixture(frappe, "Registry Retirement Evidence", name,
+                           practice=practice, patient=patient_id, ehr_state="none", **fields)
 
 
 def assert_sanctioned_redaction(frappe, audit):

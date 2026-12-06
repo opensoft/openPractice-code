@@ -27,7 +27,7 @@
       "fieldname": "purpose",
       "fieldtype": "Select",
       "label": "Review Purpose",
-      "options": "\npatient_lifecycle"
+      "options": "\npatient_lifecycle\nhard_delete"
     },
     {
       "fieldname": "practice",

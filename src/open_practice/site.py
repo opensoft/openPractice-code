@@ -28,6 +28,10 @@ def load_site_roster():
     return load_approved_synthetic_roster(path, frappe.conf.get("open_practice_novitas_roster_approval"))
 
 
+def registry_binding_fingerprint(practice, patient):
+    return sha256(json.dumps([practice, patient], separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def load_site_registry_identity(subscriber_ref, *, service_dates=()):
     """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
     config = frappe.conf.get("open_practice_novitas_registry")
@@ -72,7 +76,7 @@ def load_site_registry_identity(subscriber_ref, *, service_dates=()):
     if not party:
         raise ValueError("The registry binding has no eligible patient identity.")
     return {
-        "binding_sha256": sha256(json.dumps([practice, patient], separators=(",", ":")).encode("utf-8")).hexdigest(),
+        "binding_sha256": registry_binding_fingerprint(practice, patient),
         "legal_name_key": party.legal_name_key,
         "birth_date": str(party.birth_date),
         "administrative_sex": role.administrative_sex,

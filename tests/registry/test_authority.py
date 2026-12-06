@@ -1,0 +1,45 @@
+"""Registry own-record review rules with synthetic roster evidence."""
+
+from unittest import TestCase
+
+from open_practice.registry.authority import AuthorityMember, route_own_review
+
+
+PROPOSER = AuthorityMember("staff", "covered-party", "human", ("front_desk",), act_role="front_desk")
+REVIEWER = AuthorityMember("peer", "peer-party", "human", ("manager",), act_role="manager")
+ACCOUNTANT = AuthorityMember("accountant", "accountant-party", "human", ("outside_accountant",),
+                             accountant=True)
+FRONT_DESK = AuthorityMember("observer", "observer-party", "human", ("front_desk",))
+
+
+class OwnRecordAuthorityTests(TestCase):
+    def test_another_eligible_human_owns_the_review_even_if_an_accountant_exists(self):
+        route = route_own_review(PROPOSER, [PROPOSER, REVIEWER, ACCOUNTANT])
+        self.assertEqual((route.mode, route.owner), ("independent", "peer"))
+
+    def test_only_grant_holders_count_but_the_notice_evidence_keeps_everyone(self):
+        route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK, ACCOUNTANT])
+        self.assertEqual((route.mode, route.owner, route.accountant), ("one_person", "staff", "accountant"))
+        self.assertEqual(route.roster_evidence, [
+            {"roster_id": "accountant", "roles": ["outside_accountant"]},
+            {"roster_id": "observer", "roles": ["front_desk"]},
+        ])
+
+    def test_missing_or_conflicted_accountant_keeps_the_act_held(self):
+        conflicted = AuthorityMember("same-human", "covered-party", "human", ("outside_accountant",),
+                                     accountant=True)
+        route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK, conflicted])
+        self.assertEqual((route.mode, route.owner, route.accountant), ("awaiting_accountant", "staff", None))
+
+    def test_duplicate_human_identity_cannot_supply_independent_approval(self):
+        duplicate = AuthorityMember("other-binding", "covered-party", "human", ("manager",), act_role="manager")
+        route = route_own_review(PROPOSER, [PROPOSER, duplicate, ACCOUNTANT])
+        self.assertEqual(route.mode, "one_person")
+
+    def test_agents_block_the_alternative_only_with_an_independent_or_unknown_sponsor(self):
+        sponsored = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor="staff")
+        self.assertEqual(route_own_review(PROPOSER, [PROPOSER, sponsored, ACCOUNTANT]).mode, "one_person")
+        for sponsor in ("observer", None):
+            other = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor=sponsor)
+            route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK, other, ACCOUNTANT])
+            self.assertEqual((route.mode, route.owner), ("awaiting_independent_reviewer", "staff"))

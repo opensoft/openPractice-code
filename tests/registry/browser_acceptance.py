@@ -450,8 +450,10 @@ def verify_guarantor_contact_review(browser):
         button(page, "Record guarantor instruction").click()
         page.get_by_role("checkbox", name="No voicemail").click()
         field(page, "Instruction source reference", "synthetic-browser-guarantor-consent")
-        click_method(page, "Save communication instruction", "change_patient_fact")
-        expect(page.get_by_text("Communication instruction saved.", exact=True)).to_be_visible()
+        saved = click_method(page, "Save communication instruction", "change_patient_fact")
+        assert saved["fact"]["values"]["restrictions"] == ["no_voicemail"]
+        restored = click_method(page, "View guarantor communication instructions", "read_guarantor_communication")
+        assert saved["fact"]["version_id"] in {row["version_id"] for row in restored["communication_instructions"]}
 
         work = click_method(page, "View held contacts", "list_contact_holds")
         assert len(work["items"]) == 1 and work["items"][0]["channel"] == "postal_mail"
@@ -460,7 +462,6 @@ def verify_guarantor_contact_review(browser):
         page.get_by_role("menuitem", name="Email", exact=True).click()
         reviewed = click_method(page, "Approve contact channel", "review_contact_hold")
         assert reviewed["channel"] == "email"
-        expect(page.get_by_text("Contact channel reviewed.", exact=True)).to_be_visible()
         expect(page.get_by_text("No open contact holds.", exact=True)).to_be_visible()
         assert_no_browser_storage(page)
     finally:

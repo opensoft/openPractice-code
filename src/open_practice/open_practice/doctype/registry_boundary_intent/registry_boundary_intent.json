@@ -1,0 +1,53 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Boundary Intent",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "field_order": [
+    "practice",
+    "patient",
+    "kind",
+    "source_event",
+    "audit_event"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient role",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "kind",
+      "fieldtype": "Select",
+      "label": "Intent type",
+      "options": "ehr_snapshot_refresh",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_event",
+      "fieldtype": "Data",
+      "label": "Source audit event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "audit_event",
+      "fieldtype": "Data",
+      "label": "Intent audit event",
+      "reqd": 1
+    }
+  ]
+}

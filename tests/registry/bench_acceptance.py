@@ -2519,6 +2519,16 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     assert any(item["work_id"] == work["work_id"] and item["past_due"]
                for item in api_ok(registrar, "list_duplicate_work", scope)["items"])
     run_audit_fixture(manager, "inspect-boundary-linked", patient_id=linked["edge_id"])
+    assert api_error(registrar, "open_review", {
+        **scope, "kind": "duplicate_retirement", "proposed_action": {
+            "duplicate_patient_id": BOUNDARY_LEFT, "staying_patient_id": BOUNDARY_RIGHT,
+            "expected_duplicate_revision": "synthetic-retirement-initial",
+            "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-03",
+        },
+    }, status=409, code="ehr_identity_conflict", key="synthetic-boundary-duplicate-block")["work_id"] == work["work_id"]
+    raw = f"/api/resource/{quote('Registry Boundary Intent', safe='')}"
+    for session in (registrar, link_signer):
+        check_status("raw refresh intent read", session.request("GET", raw)[0], (403, 404))
 
     ended = decide_link("same_person_end", {
         "edge_id": linked["edge_id"], "expected_revision": linked["edge_revision"], "reason_code": "mistaken",

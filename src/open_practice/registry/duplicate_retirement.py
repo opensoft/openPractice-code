@@ -7,7 +7,7 @@ import frappe
 
 from open_practice import frappe_session_desk as desk
 
-from . import audit, identity_reviews, owner_links, patients, reviews, same_person
+from . import audit, effects, identity_reviews, owner_links, patients, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
 from .dependencies import retirement_blocker, retirement_evidence
 from .fact_commands import parse_read_date, practice_calendar_day
@@ -18,7 +18,7 @@ from .transport import ApiFault, closed_fields, opaque_id
 CAPABILITY = "patient.identity.retire"
 KIND = "duplicate_retirement"
 REVIEW = identity_reviews.REVIEW
-WORK = "Registry Duplicate Work"
+WORK = effects.DUPLICATE_WORK
 ACTION_FIELDS = {
     "duplicate_patient_id", "staying_patient_id", "expected_duplicate_revision", "expected_staying_revision",
     "effective_on",
@@ -131,32 +131,11 @@ def _route(practice, proposer_id, offices, affected, edges):
     return route
 
 
-def _work(actor, action, code, *, tokens, request_id, owner=None, evidence=None):
-    if code == "relationship_review":
-        kind = code
-    else:
-        kind = "ehr_identity_conflict" if code == "ehr_identity_conflict" else "retirement_hold"
-    duplicate, staying = action["duplicate_patient_id"], action["staying_patient_id"]
-    targets = sorted((duplicate, staying)) if kind == "ehr_identity_conflict" else [duplicate, staying]
-    name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, code, targets])
-    if not frappe.db.exists(WORK, name):
-        frappe.get_doc({
-            "doctype": WORK, "practice": actor.practice_id, "duplicate_patient": duplicate,
-            "staying_patient": staying, "kind": kind, "reason_code": code,
-            "owner_roster": owner or actor.roster_id, "state": "open", "due_at": reviews.review_due(),
-        }).insert(ignore_permissions=True, set_name=name)
-    audit.record_event(
-        actor, action="record_duplicate_work", request_id=request_id, subjects=[name, duplicate, staying],
-        reason_code=code,
-        after={"kind": kind, "review_categories": ["coverages", "guarantor_assignment", "preferences"]}
-        if kind == "relationship_review" else ({"source_evidence": evidence} if evidence is not None else None),
-    )
-    return name
-
-
 def _hold(actor, action, code, *, tokens, request_id, owner=None, evidence=None):
-    return RetirementHold(code, _work(actor, action, code, tokens=tokens, request_id=request_id,
-                                     owner=owner, evidence=evidence))
+    pair = (action["duplicate_patient_id"], action["staying_patient_id"])
+    work = effects.record_duplicate_work(actor, pair, code, tokens=tokens, request_id=request_id,
+                                         owner=owner, evidence=evidence)
+    return RetirementHold(code, work)
 
 
 def _read_proposal(review, tokens):
@@ -189,7 +168,10 @@ def open_review(payload, practice, request_id, *, tokens, key):
     if blocker:
         return _hold(actor, action, blocker, tokens=tokens, request_id=request_id, evidence=source)
     route = _route(practice, actor.roster_id, offices, affected, edges)
-    work = _work(actor, action, "relationship_review", tokens=tokens, request_id=request_id)
+    work = effects.record_duplicate_work(
+        actor, (duplicate["patient_id"], staying["patient_id"]), "relationship_review",
+        tokens=tokens, request_id=request_id,
+    )
     pair = [duplicate["party_id"], staying["party_id"]]
     event = audit.record_event(
         actor, action="open_duplicate_retirement", request_id=request_id, subjects=[name, *pair],
@@ -328,22 +310,30 @@ def list_reviews(payload, practice, request_id, *, tokens):
 
 def work_reader(practice, *, for_update=False):
     try:
-        return owner_links.manager(practice, for_update=for_update), True
+        return owner_links.manager(practice, for_update=for_update), "manager"
     except (frappe.PermissionError, ApiFault):
-        return authorize_request(practice_id=practice, capability=CAPABILITY, for_update=for_update), False
+        pass
+    try:
+        return authorize_request(practice_id=practice, capability=CAPABILITY, for_update=for_update), "retirement"
+    except frappe.PermissionError:
+        return authorize_request(
+            practice_id=practice, capability=identity_reviews.CAPABILITY, for_update=for_update,
+        ), "link"
 
 
 def list_work(payload, practice, request_id, *, tokens):
     closed_fields(payload, {"practice_id"}, {"after"})
-    actor, manager = work_reader(practice, for_update=True)
-    scope = _scope(actor)
+    actor, access = work_reader(practice, for_update=True)
+    scope = [*_scope(actor), access]
     filters = {"practice": practice, "state": "open"}
+    if access == "link":
+        filters["kind"] = "ehr_identity_conflict"
     if "after" in payload:
         after = tokens.open(payload["after"], "duplicate-work-cursor", scope)["after"]
         filters["name"] = [">", opaque_id(after)]
     now = reviews.work_now()
     visible = {"owner_roster": actor.roster_id}
-    if manager:
+    if access == "manager":
         visible["due_at"] = ["<", now]
     rows = frappe.get_all(WORK, filters=filters, or_filters=visible, order_by="name asc", limit_page_length=26,
                           fields=["name", "kind", "reason_code", "owner_roster", "state", "due_at"])

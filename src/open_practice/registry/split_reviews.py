@@ -7,8 +7,8 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from . import audit, owner_links, privacy, reviews, same_person
-from .fact_commands import calendar_date
+from . import audit, effects, owner_links, privacy, reviews, same_person
+from .fact_commands import calendar_date, practice_calendar_day
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
 
@@ -337,9 +337,17 @@ def decide_review(payload, practice, request_id, *, tokens):
             "instruction_versions": affected["instruction_versions"], "dispositions": dispositions,
         },
     )
+    before = {}
+    if state == "released":
+        refresh_parties = same_person.members(practice, pair.party_a) | same_person.members(practice, pair.party_b)
+        day = practice_calendar_day(practice)
+        before = effects.snapshot_flags(practice, refresh_parties, day)
     frappe.db.set_value(same_person.PAIR_PROTECTION, pair.name, {
         "state": state, "signer": actor.roster_id, "decision_event": event_id, "decision_digest": signature,
         "charge_state": receipt["charge_state"],
     })
     frappe.db.set_value(REVIEW, case.name, {"state": receipt["status"], "revision": receipt["review_revision"]})
+    if before:
+        after = effects.snapshot_flags(practice, refresh_parties, day)
+        effects.record_split_refreshes(actor, before, after, event_id, tokens=tokens, request_id=request_id)
     return receipt

@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import audit, guarantor_registration, guarantors, owner_links, patients, reviews, same_person, split_reviews
+from . import audit, effects, guarantor_registration, guarantors, owner_links, patients, reviews, same_person, split_reviews
 from .authority import OwnReviewRoute, route_own_review
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
@@ -371,12 +371,14 @@ def decide_review(payload, practice, request_id, *, tokens):
                 actor, ending_edge, review.name, event, proposal["reason_code"], request_id=request_id,
             )
         else:
+            first, second = (same_person.members(practice, party) for party in pair)
             edge_revision = uuid4().hex
             frappe.get_doc({
                 "doctype": EDGE, "practice": practice, "party_a": pair[0], "party_b": pair[1],
                 "opened_at": reviews.work_now(), "signer": actor.roster_id, "evidence_ref": event,
                 "review": review.name, "revision": edge_revision,
             }).insert(ignore_permissions=True, set_name=edge)
+            effects.record_link_effects(actor, first, second, event, tokens=tokens, request_id=request_id)
         if route.mode == "one_person":
             reviews.create_accountant_notice(review, actor, route, request_id, subject_role=kind)
     changes = {"state": "approved" if approving else "rejected", "route": route.mode, "owner_roster": route.owner,

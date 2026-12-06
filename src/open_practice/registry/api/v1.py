@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, guarantor_registration, guarantors, patients, receipts, sessions, staff_workspace
+from .. import audit, contacts, coverage, guarantor_registration, guarantors, patients, receipts, sessions, staff_workspace, subscribers
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -196,6 +196,11 @@ def _read(payload, practice, request_id):
     versions = (fact["version_id"] for group in groups for fact in group)
     disclosed_guarantors = assignments if include_history else [selected_guarantor]
     other_parties = [row["party_id"] for row in disclosed_guarantors if row["relationship"] != "self"]
+    coverage_versions = [*current_coverage, *patient.get("coverage_history", [])]
+    subscriber_parties = [
+        row["values"]["subscriber_party_id"] for row in coverage_versions
+        if row["values"]["subscriber"] != "self"
+    ]
     current_assignment = [selected_guarantor["version_id"]] if "version_id" in selected_guarantor else []
     editable_assignment = patient.get("guarantor_edit")
     if editable_assignment is not None:
@@ -205,7 +210,7 @@ def _read(payload, practice, request_id):
     if payload.get("include_staff_actions"):
         patient["guarantor_names"] = guarantors.names(practice, other_parties)
     _record(actor, "read_patient", request_id, list(dict.fromkeys([
-        patient["patient_id"], *other_parties, *current_assignment, *versions,
+        patient["patient_id"], *other_parties, *subscriber_parties, *current_assignment, *versions,
     ])))
     return patient
 
@@ -350,6 +355,39 @@ def _update(payload, practice, request_id):
     return updated
 
 
+def _verify_coverage_subscriber(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id", "expected_revision",
+                            "subscriber", "relationship", "source_ref"})
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = authorize_request(practice_id=practice, capability=subscribers.VERIFY_CAPABILITY,
+                              office_id=patient["office_id"], for_update=True)
+    authorize_request(practice_id=practice, capability="patient.read",
+                      office_id=patient["office_id"], for_update=True)
+    source = opaque_id(payload["source_ref"])
+    expected = opaque_id(payload["expected_revision"])
+    tokens = _handle_key()
+    key = opaque_id(frappe.request.headers.get("Idempotency-Key"))
+    evidence_id = tokens.fingerprint("subscriber-verification-key", [practice, actor.roster_id, key])
+    intent = tokens.fingerprint("subscriber-verification-intent", payload)
+    saved = frappe.db.get_value(subscribers.EVIDENCE, evidence_id, "intent_digest", for_update=True)
+    if saved:
+        if not hmac.compare_digest(saved, intent):
+            raise ApiFault(409, "idempotency_conflict")
+        _record(actor, "replay_verify_coverage_subscriber", request_id, [patient["patient_id"], evidence_id])
+        return {"evidence_ref": evidence_id}
+    if not hmac.compare_digest(expected, patient["revision"]):
+        raise ApiFault(409, "stale_revision")
+    checked = subscribers.proposal(patient, actor, payload["relationship"], payload["subscriber"])
+    subscribers.attest(patient, actor, tokens, evidence_id, intent, checked, source)
+    subjects = [patient["patient_id"], evidence_id]
+    if checked["party_id"]:
+        subjects.append(checked["party_id"])
+    _record(actor, "verify_coverage_subscriber", request_id, subjects,
+            after={"source_ref": source, "subscriber": checked["projection"],
+                   "relationship": checked["relationship"]})
+    return {"evidence_ref": evidence_id}
+
+
 def _change_fact(payload, practice, request_id):
     command = parse_fact_command(payload)
     patient_id = opaque_id(payload["patient_id"])
@@ -361,8 +399,9 @@ def _change_fact(payload, practice, request_id):
     if kind == "coverage" and actor.party_id == patient["party_id"]:
         raise ApiFault(409, "action_held")
 
+    tokens = _handle_key()
     saved_name, intent, stored = receipts.lookup(
-        _handle_key(), actor, "change_patient_fact", frappe.request.headers.get("Idempotency-Key"), payload
+        tokens, actor, "change_patient_fact", frappe.request.headers.get("Idempotency-Key"), payload
     )
     if stored:
         return _replay(actor, practice, stored, "change_patient_fact", request_id)
@@ -374,18 +413,24 @@ def _change_fact(payload, practice, request_id):
         change = guarantors.change(patient, actor, _practice_day(practice), **command)
     elif kind == "coverage":
         command.pop("fact_kind")
-        change = coverage.change(patient, **command)
+        change = coverage.change(patient, actor=actor, tokens=tokens, **command)
     else:
         change = contacts.change(patient, **command)
     revision = uuid4().hex
     frappe.db.set_value("Registry Patient Role", patient_id, "revision_token", revision)
-    subjects = list(dict.fromkeys([
-        patient_id, *(entry["version_id"] for entry in [*change["before"], *change["after"]])
-    ]))
+    rows = [*change["before"], *change["after"]]
+    subjects = [patient_id, *(row["version_id"] for row in rows)]
+    after = {"fact_kind": kind, "facts": change["after"]}
+    if kind == "coverage":
+        subjects.extend(row["values"]["subscriber_party_id"] for row in rows
+                        if row["values"]["subscriber"] != "self")
+        subscriber = (command["values"] or {}).get("subscriber")
+        if isinstance(subscriber, dict) and "evidence_ref" in subscriber:
+            subjects.append(subscriber["evidence_ref"])
+            after["subscriber_verification"] = subscriber["evidence_ref"]
     _record(
-        actor, "change_patient_fact", request_id, subjects,
-        before={"fact_kind": kind, "facts": change["before"]},
-        after={"fact_kind": kind, "facts": change["after"]},
+        actor, "change_patient_fact", request_id, list(dict.fromkeys(subjects)),
+        before={"fact_kind": kind, "facts": change["before"]}, after=after,
     )
     receipts.record(saved_name, intent, patient_id)
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
@@ -472,6 +517,11 @@ def read_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def update_patient(request=None):
     return _response(_update, "patient.update")
+
+
+@frappe.whitelist(methods=["POST"])
+def verify_coverage_subscriber(request=None):
+    return _response(_verify_coverage_subscriber, subscribers.VERIFY_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

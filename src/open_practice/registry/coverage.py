@@ -83,16 +83,30 @@ def _verify_payer(patient, payer):
         raise ApiFault(404, "not_found")
 
 
-def _values(patient, values):
-    closed_fields(values, REQUIRED, {"group_number"})
+def _subscriber(patient, values, previous, actor, tokens):
     subscriber = values["subscriber"]
-    if isinstance(subscriber, dict):
-        closed_fields(subscriber, {"party_id"})
-        opaque_id(subscriber["party_id"])
-        if values["relationship"] in ("spouse", "child", "other"):
-            raise ApiFault(409, "action_held")
+    relationship = values["relationship"]
+    if subscriber == "self" and relationship == "self":
+        return subscriber, patient["party_id"]
+    if not isinstance(subscriber, dict) or relationship not in ("spouse", "child", "other"):
         raise ApiFault(400, "invalid_request")
-    if subscriber != "self" or values["relationship"] != "self" or values["priority"] not in PRIORITIES:
+    if subscriber == {"retain": True} and subscriber.get("retain") is True:
+        if (not previous or not isinstance(previous["subscriber"], dict)
+                or relationship != previous["relationship"] or actor is None):
+            raise ApiFault(409, "action_held")
+        return previous["subscriber"], previous["subscriber_party_id"]
+    # Legacy clients supplied an unverified party ID by itself. Keep that request held.
+    if set(subscriber) == {"party_id"}:
+        opaque_id(subscriber["party_id"])
+        raise ApiFault(409, "action_held")
+    from . import subscribers
+
+    return subscribers.resolve(patient, actor, tokens, relationship, subscriber)
+
+
+def _values(patient, values, *, previous=None, actor=None, tokens=None):
+    closed_fields(values, REQUIRED, {"group_number"})
+    if values["priority"] not in PRIORITIES:
         raise ApiFault(400, "invalid_request")
 
     payer = opaque_id(values["payer_party_id"])
@@ -101,10 +115,11 @@ def _values(patient, values):
     if group is not None:
         group = _identifier(group)
     _verify_payer(patient, payer)
+    subscriber, party = _subscriber(patient, values, previous, actor, tokens)
     return {
         "payer_party_id": payer, "member_id": member, "group_number": group,
-        "priority": values["priority"], "subscriber": "self",
-        "subscriber_party_id": patient["party_id"], "relationship": "self",
+        "priority": values["priority"], "subscriber": subscriber,
+        "subscriber_party_id": party, "relationship": values["relationship"],
     }
 
 
@@ -187,10 +202,13 @@ def project(patient, *, as_of, include_history=False):
     return sorted(current, key=lambda version: PRIORITIES.index(version["values"]["priority"]))
 
 
-def _transition(patient, action, start, through, values, previous):
+def _transition(patient, action, start, through, values, previous, actor, tokens):
     if action == "create":
-        return True, through, _values(patient, values)
+        return True, through, _values(patient, values, actor=actor, tokens=tokens)
 
+    existing = json.loads(previous["values_json"])
+    if actor is not None and actor.party_id == existing["subscriber_party_id"]:
+        raise ApiFault(409, "action_held")
     previous_start, previous_end = previous["effective_on"], previous["effective_through"]
     if start < previous_start:
         raise ApiFault(409, "action_held")
@@ -199,14 +217,16 @@ def _transition(patient, action, start, through, values, previous):
         if not currently_effective:
             raise ApiFault(409, "action_held")
         # Omitting the end of a correction preserves the last scheduled end.
-        return True, through if through is not None else previous_end, _values(patient, values)
+        end = through if through is not None else previous_end
+        return True, end, _values(patient, values, previous=existing, actor=actor, tokens=tokens)
 
     if values is not None or (action == "deactivate" and through is not None):
         raise ApiFault(400, "invalid_request")
     if currently_effective != (action == "deactivate"):
         raise ApiFault(409, "action_held")
-    existing = json.loads(previous["values_json"])
     if action == "reactivate":
+        if existing["subscriber"] != "self":
+            raise ApiFault(409, "action_held")
         _verify_payer(patient, existing["payer_party_id"])
     return action == "reactivate", through, existing
 
@@ -249,7 +269,8 @@ def _write_event(patient, row, predecessor):
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
 
 
-def change(patient, *, action, effective_on, effective_through=None, fact_id=None, values=None):
+def change(patient, *, action, effective_on, effective_through=None, fact_id=None, values=None,
+           actor=None, tokens=None):
     """Append a coverage version and local event under the caller's practice lock."""
     import frappe
 
@@ -272,7 +293,7 @@ def change(patient, *, action, effective_on, effective_through=None, fact_id=Non
             raise ApiFault(404, "not_found")
         previous = lineage[-1]
 
-    active, through, data = _transition(patient, action, start, through, values, previous)
+    active, through, data = _transition(patient, action, start, through, values, previous, actor, tokens)
     if active:
         _check_priority(timelines, fact_id, start, through, data["priority"])
 

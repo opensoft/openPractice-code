@@ -673,6 +673,39 @@ if __name__ == PROBE_MODULE:
                 self_signed.guarantor_party
             )
             audit.verify_practice(practice)
+        elif action == "inspect-subscriber-coverage":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            events = []
+            for row in frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"]):
+                event = json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                if patient_id in event["subjects"]:
+                    events.append(event)
+            verification, = [event for event in events if event["action"] == "verify_coverage_subscriber"]
+            assert verification["actor_id"] == "synthetic-registered-practice-reader"
+            evidence, = set(verification["subjects"]) - {patient_id}
+            proof = frappe.get_doc("Registry Subscriber Verification", evidence)
+            assert proof.verifier == verification["actor_id"]
+            assert proof.source_ref == "synthetic-subscriber-card-and-identity"
+            changes = [event for event in events if event["action"] == "change_patient_fact"]
+            release, = [event for event in changes if evidence in event["subjects"]]
+            assert release["actor_id"] == "synthetic-registered-practice-roster"
+            released = audit._decrypt_value(practice, release["values"]["after"])
+            assert released["subscriber_verification"] == evidence
+            stored = frappe.get_all(
+                "Registry Coverage Version", filters={"practice": practice, "patient": patient_id},
+                fields=["name", "values_json", "effective_through"], order_by="ordinal asc",
+            )
+            original, corrected = stored
+            before = json.loads(original.values_json)
+            after = json.loads(corrected.values_json)
+            assert original.effective_through is None
+            assert before["subscriber"] == after["subscriber"]
+            assert before["subscriber_party_id"] == after["subscriber_party_id"]
+            assert "evidence_ref" not in before["subscriber"]
+            assert frappe.db.get_value("Registry Party", before["subscriber_party_id"], "kind") == "person"
+            assert not frappe.db.exists("Registry Patient Role", {"party": before["subscriber_party_id"]})
+            assert frappe.db.count("Registry Coverage Event", {"practice": practice, "patient": patient_id}) == 2
+            audit.verify_practice(practice)
         else:
             raise frappe.PermissionError("Unknown audit fixture check.")
         return {"passed": True}
@@ -1002,6 +1035,9 @@ def check_nonself_coverage(registrar, verifier, foreign, manager):
                   "administrative_sex": "female"}
     review = {**selection, "expected_revision": patient["revision"], "subscriber": subscriber,
               "relationship": "child", "source_ref": "synthetic-subscriber-card-and-identity"}
+    api_error(verifier, "verify_coverage_subscriber", {
+        **review, "subscriber": {**subscriber, "party_id": "synthetic-nonpatient-party"},
+    }, status=409, code="action_held", key="synthetic-foreign-subscriber")
     verified = api_ok(verifier, "verify_coverage_subscriber", review, key="synthetic-subscriber-verification")
     assert api_ok(verifier, "verify_coverage_subscriber", review, key="synthetic-subscriber-verification") == verified
     api_error(registrar, "verify_coverage_subscriber", review, status=403, code="permission_denied",

@@ -15,6 +15,41 @@ String patientName(Record patient) {
       ].join(' ');
 }
 
+const subscriberFields = [
+  FieldSpec(
+    'subscriber_name_format',
+    'Subscriber name format',
+    options: {
+      'structured': 'Given and family names',
+      'single': 'Single legal name',
+    },
+  ),
+  FieldSpec(
+    'subscriber_given',
+    'Subscriber legal given names (one per line)',
+    multiline: true,
+  ),
+  FieldSpec('subscriber_family', 'Subscriber legal family name'),
+  FieldSpec('subscriber_single', 'Subscriber single legal name'),
+  FieldSpec('subscriber_birth_date', 'Subscriber birth date (YYYY-MM-DD)'),
+  FieldSpec(
+    'subscriber_sex',
+    'Subscriber administrative sex',
+    options: {
+      'female': 'Female',
+      'male': 'Male',
+      'other': 'Other',
+      'unknown': 'Unknown',
+    },
+  ),
+  FieldSpec(
+    'subscriber_relationship',
+    'Patient’s relationship to subscriber',
+    options: {'spouse': 'Spouse', 'child': 'Child', 'other': 'Other'},
+  ),
+  FieldSpec('subscriber_party', 'Existing party reference (optional)'),
+];
+
 const guarantorRelationships = {
   'self': 'Patient (self)',
   'parent': 'Parent',
@@ -53,6 +88,7 @@ class _PatientRecordState extends State<PatientRecord> {
   String? error;
   String? savedMessage;
   String? pendingIntent;
+  String? subscriberEvidence;
   String? pendingKey;
   bool includeVersions = false;
   bool busy = true;
@@ -90,6 +126,7 @@ class _PatientRecordState extends State<PatientRecord> {
         stale = failure.code == 'stale_revision' || stale;
         if (failure.accessLost) {
           accessLost = true;
+          subscriberEvidence = null;
           record = null;
           editor = null;
           pendingIntent = null;
@@ -310,10 +347,93 @@ class _PatientRecordState extends State<PatientRecord> {
       payer['id'] as String: payer['name'] as String,
   };
 
+  Record? _subscriberDetails(Record values) {
+    final single = values['subscriber_name_format'] == 'single';
+    final given = lines(values['subscriber_given']);
+    final birth = values['subscriber_birth_date'];
+    if (!validRecordDate(birth) ||
+        (single
+            ? values['subscriber_single'] == null
+            : given.isEmpty || values['subscriber_family'] == null)) {
+      return null;
+    }
+    return {
+      'legal_name': single
+          ? {'single': values['subscriber_single']}
+          : {'given': given, 'family': values['subscriber_family']},
+      'birth_date': birth,
+      'administrative_sex': values['subscriber_sex'],
+      if (values['subscriber_party'] != null)
+        'party_id': values['subscriber_party'],
+    };
+  }
+
+  void _verifySubscriber() {
+    _edit(
+      RecordEditor(
+        fields: const [
+          ...subscriberFields,
+          FieldSpec('source_ref', 'Verified evidence source reference'),
+        ],
+        initial: const {
+          'subscriber_name_format': 'structured',
+          'subscriber_sex': 'unknown',
+          'subscriber_relationship': 'child',
+        },
+        visible: _subscriberFieldVisible,
+        saveLabel: 'Confirm subscriber verification',
+        cancel: _cancel,
+        save: (input) {
+          final details = _subscriberDetails(input);
+          if (details == null || input['source_ref'] == null) {
+            return 'Enter the verified subscriber name, birth date, and evidence reference.';
+          }
+          final payload = {
+            ..._subject,
+            'expected_revision': record!['revision'],
+            'subscriber': details,
+            'relationship': input['subscriber_relationship'],
+            'source_ref': input['source_ref'],
+          };
+          final intent = jsonEncode(payload);
+          if (intent != pendingIntent) {
+            pendingIntent = intent;
+            pendingKey = newRequestKey();
+          }
+          _operate(() async {
+            final verified = await widget.api.call(
+              'verify_coverage_subscriber',
+              payload,
+              idempotencyKey: pendingKey,
+            );
+            if (!mounted) return;
+            setState(() {
+              subscriberEvidence = verified['evidence_ref'] as String;
+              editor = null;
+              pendingIntent = null;
+              pendingKey = null;
+            });
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  bool _subscriberFieldVisible(FieldSpec field, Record input) =>
+      switch (field.key) {
+        'subscriber_single' => input['subscriber_name_format'] == 'single',
+        'subscriber_given' ||
+        'subscriber_family' => input['subscriber_name_format'] != 'single',
+        _ => true,
+      };
+
   void _editCoverage(String action, [Record? row]) {
     final hasValues = action == 'create' || action == 'revise';
     final choices = _payerChoices;
     final old = row?['values'] as Record? ?? {};
+    final canRetainSubscriber =
+        action == 'revise' && old['subscriber'] is Record;
     final day = record!['facts_as_of'] as String;
     final previousEnd = row?['effective_through'] as String?;
     final start = row?['effective_on'] as String?;
@@ -338,6 +458,20 @@ class _PatientRecordState extends State<PatientRecord> {
             ),
             const FieldSpec('member_id', 'Member ID'),
             const FieldSpec('group_number', 'Group number (optional)'),
+            FieldSpec(
+              'subscriber_mode',
+              'Coverage subscriber',
+              options: {
+                'self': 'Patient (self)',
+                if (canRetainSubscriber) 'retain': 'Keep verified subscriber',
+                'verified': 'Use a new verification',
+              },
+            ),
+            ...subscriberFields,
+            const FieldSpec(
+              'subscriber_evidence',
+              'Subscriber verification reference',
+            ),
           ],
           effectiveFrom,
           if (action != 'deactivate') effectiveThrough,
@@ -348,8 +482,19 @@ class _PatientRecordState extends State<PatientRecord> {
               ? old['payer_party_id']
               : null,
           'priority': old['priority'] ?? 'primary',
+          'subscriber_mode': canRetainSubscriber ? 'retain' : 'self',
+          'subscriber_name_format': 'structured',
+          'subscriber_sex': 'unknown',
+          'subscriber_relationship': 'child',
           'effective_on': useExistingStart ? start : day,
           if (action == 'revise') 'effective_through': previousEnd,
+        },
+        visible: (field, input) {
+          if (!field.key.startsWith('subscriber_') ||
+              field.key == 'subscriber_mode')
+            return true;
+          return input['subscriber_mode'] == 'verified' &&
+              _subscriberFieldVisible(field, input);
         },
         saveLabel: 'Save coverage',
         cancel: _cancel,
@@ -368,6 +513,23 @@ class _PatientRecordState extends State<PatientRecord> {
                   input['member_id'] == null)) {
             return 'Choose a payer organization and enter the member ID.';
           }
+          Object subscriber = 'self';
+          Object? relationship = 'self';
+          if (hasValues && input['subscriber_mode'] == 'retain') {
+            subscriber = {'retain': true};
+            relationship = old['relationship'];
+          }
+          if (hasValues && input['subscriber_mode'] == 'verified') {
+            final details = _subscriberDetails(input);
+            if (details == null || input['subscriber_evidence'] == null) {
+              return 'Enter the verified subscriber details and reference.';
+            }
+            subscriber = {
+              ...details,
+              'evidence_ref': input['subscriber_evidence'],
+            };
+            relationship = input['subscriber_relationship'];
+          }
           _save('change_patient_fact', {
             'fact_kind': 'coverage',
             'action': action,
@@ -381,8 +543,8 @@ class _PatientRecordState extends State<PatientRecord> {
                 if (input['group_number'] != null)
                   'group_number': input['group_number'],
                 'priority': input['priority'],
-                'subscriber': 'self',
-                'relationship': 'self',
+                'subscriber': subscriber,
+                'relationship': relationship,
               },
           });
           return null;
@@ -676,6 +838,15 @@ class _PatientRecordState extends State<PatientRecord> {
       ],
       const Divider(),
       _heading('Coverage'),
+      if (_can('verify_subscriber') && editable)
+        TextButton(
+          onPressed: _verifySubscriber,
+          child: const Text('Verify subscriber'),
+        ),
+      if (subscriberEvidence != null) ...[
+        const Text('Subscriber verification reference'),
+        SelectableText(subscriberEvidence!),
+      ],
       if (coverages.isEmpty) const Text('No coverage on this date.'),
       for (final row in coverages) ...[
         ..._coverage(row),
@@ -731,10 +902,11 @@ class _PatientRecordState extends State<PatientRecord> {
                 onPressed: () => _editCoverage('revise', row),
                 child: const Text('Revise coverage'),
               ),
-            if ((row['effective_on'] as String).compareTo(
-                  patient['facts_as_of'] as String,
-                ) <=
-                0)
+            if (row['values']['subscriber'] == 'self' &&
+                (row['effective_on'] as String).compareTo(
+                      patient['facts_as_of'] as String,
+                    ) <=
+                    0)
               TextButton(
                 onPressed: () => _editCoverage('reactivate', row),
                 child: const Text('Reactivate coverage'),
@@ -749,10 +921,19 @@ class _PatientRecordState extends State<PatientRecord> {
     final values = row['values'] as Record;
     final names = record?['coverage_payer_names'] as Record?;
     final payer = names?[values['payer_party_id']];
+    final subscriber = values['subscriber'];
     return [
       Text('${values['priority']} coverage'),
       if (payer is String) Text('Payer: $payer'),
       Text('Member ID: ${values['member_id']}'),
+      if (subscriber is Record) ...[
+        Text('Subscriber: ${patientName(subscriber)}'),
+        Text('Subscriber birth date: ${subscriber['birth_date']}'),
+        Text(
+          'Subscriber administrative sex: ${subscriber['administrative_sex']}',
+        ),
+        Text('Patient relationship: ${values['relationship']}'),
+      ],
       if (values['group_number'] != null)
         Text('Group: ${values['group_number']}'),
       if (row.containsKey('recorded_effective_through') &&

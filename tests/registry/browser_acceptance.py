@@ -257,6 +257,57 @@ def verify_distinct_registration(browser, original_id):
         context.close()
 
 
+def verify_nonself_coverage(browser, patient_id):
+    def open_record(user):
+        context, page = open_staff(browser, user, from_home=True)
+        found = search(page)
+        assert [row["patient_id"] for row in found["items"]] == [patient_id]
+        button(page, "Synthetic Browser Registry Select patient").click()
+        details = click_method(page, "Open patient record", "read_patient")
+        assert details["patient_id"] == patient_id
+        return context, page
+
+    def choose(page, label, option):
+        page.get_by_role("button", name=re.compile("^" + label)).click()
+        page.get_by_role("menuitem", name=option, exact=True).click()
+
+    def enter_subscriber(page):
+        choose(page, "Subscriber name format", "Single legal name")
+        field(page, "Subscriber single legal name", "Synthetic Browser Subscriber")
+        field(page, "Subscriber birth date (YYYY-MM-DD)", "1984-04-05")
+        choose(page, "Subscriber administrative sex", "Female")
+
+    context, page = open_record(OFFICE_REGISTRAR)
+    try:
+        expect(button(page, "Add coverage")).to_have_count(0)
+        button(page, "Verify subscriber").click()
+        enter_subscriber(page)
+        field(page, "Verified evidence source reference", "synthetic-browser-subscriber-evidence")
+        verification = click_method(page, "Confirm subscriber verification", "verify_coverage_subscriber")
+    finally:
+        context.close()
+
+    context, page = open_record(REGISTRAR)
+    try:
+        expect(button(page, "Verify subscriber")).to_have_count(0)
+        button(page, "Add coverage").click()
+        choose(page, "Payer organization", "Synthetic Denver Payer")
+        choose(page, "Coverage priority", "Secondary")
+        field(page, "Member ID", "SYNTHETIC-NONSELF-BROWSER")
+        choose(page, "Coverage subscriber", "Use a new verification")
+        enter_subscriber(page)
+        field(page, "Subscriber verification reference", verification["evidence_ref"])
+        field(page, "Effective from (YYYY-MM-DD)", "2025-04-01")
+        saved = click_method(page, "Save coverage", "change_patient_fact")
+        assert saved["fact"]["values"]["subscriber"]["administrative_sex"] == "female"
+        expect(page.get_by_text("Subscriber: Synthetic Browser Subscriber", exact=True)).to_be_visible()
+        expect(page.get_by_text("Patient relationship: child", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed verification and registration of non-self subscriber coverage.")
+
+
 def verify_guarantor_registration(browser):
     def find_guarantor(page):
         page.get_by_role("checkbox", name="Patient uses one legal name").click()
@@ -345,7 +396,7 @@ def main():
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         button(page, "Synthetic Browser Registry Select patient").click()
         read_only = click_method(page, "Open patient record", "read_patient")
-        assert read_only["staff_actions"] == []
+        assert read_only["staff_actions"] == ["verify_subscriber"]
         assert "coverage_payers" not in read_only
         assert list(read_only["coverage_payer_names"].values()) == ["Synthetic Denver Payer"]
         expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
@@ -356,6 +407,7 @@ def main():
         expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
 
+        verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])
         verify_guarantor_registration(browser)
 

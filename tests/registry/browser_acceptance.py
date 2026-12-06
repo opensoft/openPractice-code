@@ -972,7 +972,7 @@ def verify_patient_lifecycle_workflow(browser):
         open_record(proposer, held_name, held["patient_id"])
         button(proposer, "Request hard-delete review").click()
         click_method(proposer, "Check removal eligibility", "open_review", conflict="linked_activity")
-        expect(proposer.get_by_text("Linked activity prevents hard deletion.", exact=True)).to_be_visible()
+        expect(proposer.locator("span").and_(proposer.get_by_text("Linked activity prevents hard deletion.", exact=True))).to_be_visible()
         button(proposer, "Deactivate patient").click()
         field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-16")
         proposer.get_by_role("button", name=re.compile("^Deactivation reason")).click()
@@ -1013,7 +1013,7 @@ def verify_patient_lifecycle_workflow(browser):
                           patient_id=removable["patient_id"])
         confirm.click()
         click_method(reviewer, "Remove patient role", "hard_delete_patient", conflict="stale_revision")
-        expect(reviewer.get_by_text("Removal scope changed. Review it again.", exact=True)).to_be_visible()
+        expect(reviewer.locator("span").and_(reviewer.get_by_text("Removal scope changed. Review it again.", exact=True))).to_be_visible()
 
         refreshed = reviewed(reviewer, request["review_id"])
         assert refreshed["removal_scope"]["retained"]

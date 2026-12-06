@@ -12,7 +12,6 @@ from bench_acceptance import REGISTRAR, SETUP_ONLY
 BASE = os.environ["REGISTRY_BROWSER_ORIGIN"]
 SITE = os.environ["REGISTRY_BROWSER_SITE"]
 PREFIX = "/api/method/open_practice.registry.api.v1."
-DAY = "2026-12-12"
 STAGES = (
     ("Mark available", "available"),
     ("Mark patient ready", "ready"),
@@ -49,7 +48,12 @@ def button(page, label):
 
 
 def field(page, label, value):
-    page.get_by_role("textbox", name=re.compile(re.escape(label))).fill(value)
+    target = page.get_by_role("textbox", name=label, exact=True)
+    target.click()
+    expect(target).to_be_focused()
+    target.press("ControlOrMeta+a")
+    target.press_sequentially(value)
+    expect(target).to_have_value(value)
 
 
 def click_method(page, label, method):
@@ -88,13 +92,10 @@ def main():
         expect(page.get_by_text("No exact match.")).to_be_visible()
         patient = click_method(page, "Register patient", "register_patient")
         expect(page.get_by_role("heading", name="Selected patient")).to_be_visible()
-        field(page, "Session date (YYYY-MM-DD)", DAY)
-        click_method(page, "Load sessions", "list_sessions")
         page.get_by_role("button", name=re.compile("Location")).click()
-        page.get_by_text("Synthetic Registry ALF", exact=True).click()
+        page.get_by_role("menuitem", name="Synthetic Registry ALF", exact=True).click()
         page.get_by_role("button", name=re.compile("Visit mode")).click()
-        page.get_by_text("Telemedicine", exact=True).click()
-        field(page, "Start time (HH:MM)", "09:10")
+        page.get_by_role("menuitem", name="Telemedicine", exact=True).click()
         appointment = click_method(page, "Book session", "book_session")
         assert appointment["patient_id"] == patient["patient_id"]
         assert appointment["location_kind"] == "alf" and appointment["mode"] == "telemedicine"
@@ -105,20 +106,20 @@ def main():
         expect(page.get_by_text("Confirm chart completion", exact=True)).to_be_visible()
         result = click_method(page, "Confirm and wrap up", "advance_session")
         assert result["appointment_id"] == appointment["appointment_id"] and result["ready_for_billing"]
-        expect(page.get_by_text("Ready for billing", exact=True)).to_be_visible()
+        expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
         assert_no_browser_storage(page)
 
         page.reload()
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
-        page.get_by_text("Select patient", exact=True).click()
-        field(page, "Session date (YYYY-MM-DD)", DAY)
-        sessions = click_method(page, "Load sessions", "list_sessions")["sessions"]
+        sessions = click_method(
+            page, "Synthetic Browser Registry Select patient", "list_sessions"
+        )["sessions"]
         assert [
             row["appointment_id"] for row in sessions if row["ready_for_billing"]
             and row["patient_id"] == patient["patient_id"]
         ] == [appointment["appointment_id"]]
-        expect(page.get_by_text("Ready for billing", exact=True)).to_be_visible()
+        expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
         assert_no_browser_storage(page)
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()

@@ -2485,7 +2485,7 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
     patient = {**scope, "patient_id": BOUNDARY_LEFT}
     original = api_ok(registrar, "read_patient", patient)
-    api_ok(registrar, "change_patient_fact", fact_request(
+    restricted = api_ok(registrar, "change_patient_fact", fact_request(
         patient, original["revision"], "communication_instruction", "2025-01-01",
         values={"restrictions": ["no_email"], "source_ref": "synthetic-boundary-restriction",
                 "alternate_channels": {"email": {"address": "synthetic-foreign-alternate@registry.test"}}},
@@ -2519,11 +2519,12 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     assert any(item["work_id"] == work["work_id"] and item["past_due"]
                for item in api_ok(registrar, "list_duplicate_work", scope)["items"])
     run_audit_fixture(manager, "inspect-boundary-linked", patient_id=linked["edge_id"])
+    staying = api_ok(registrar, "read_patient", {**scope, "patient_id": BOUNDARY_RIGHT})
     assert api_error(registrar, "open_review", {
         **scope, "kind": "duplicate_retirement", "proposed_action": {
             "duplicate_patient_id": BOUNDARY_LEFT, "staying_patient_id": BOUNDARY_RIGHT,
-            "expected_duplicate_revision": "synthetic-retirement-initial",
-            "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-03",
+            "expected_duplicate_revision": restricted["revision"],
+            "expected_staying_revision": staying["revision"], "effective_on": "2025-06-03",
         },
     }, status=409, code="ehr_identity_conflict", key="synthetic-boundary-duplicate-block")["work_id"] == work["work_id"]
     raw = f"/api/resource/{quote('Registry Boundary Intent', safe='')}"

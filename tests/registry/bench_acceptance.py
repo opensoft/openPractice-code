@@ -56,6 +56,10 @@ REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
 SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
 SYNTHETIC_DOB = "1990-01-15"
 SYNTHETIC_CORRECTED_DOB = "1990-01-16"
+PAGED_NAME = {"single": "Synthetic Paginated Identity"}
+PAGED_BIRTH = "1993-02-08"
+PAGED_PATIENT = "synthetic-page-patient-"
+PAGED_PARTY = "synthetic-page-party-"
 SYNTHETIC_PAYER = "synthetic-qa-payer"
 SCOPE_PAYER = "synthetic-bound-practice-payer"
 GUARANTOR = "synthetic-bound-guarantor"
@@ -232,6 +236,22 @@ def seed(site, sites_path):
             legal_name_json=json.dumps(other_role_identity["legal_name"]),
             legal_name_key=other_role_identity["match_key"],
         )
+        frappe.db.commit()
+
+        candidate = parse_identity(PAGED_NAME, PAGED_BIRTH)
+        for index in range(27):
+            suffix = f"{index:02d}"
+            insert_fixture(
+                frappe, "Registry Party", PAGED_PARTY + suffix,
+                practice=PRACTICE_A, kind="person", legal_name_json=json.dumps(candidate["legal_name"]),
+                legal_name_key=candidate["match_key"], birth_date=PAGED_BIRTH,
+            )
+            insert_fixture(
+                frappe, "Registry Patient Role", PAGED_PATIENT + suffix, practice=PRACTICE_A,
+                office=OFFICE_A if index < 26 else OFFICE_REVOKED, party=PAGED_PARTY + suffix,
+                active=int(index != 25), revision_token=f"synthetic-page-revision-{suffix}",
+                administrative_sex="unknown",
+            )
         frappe.db.commit()
 
         assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
@@ -632,6 +652,18 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
+        elif action == "inspect-candidate-pages":
+            _, events = audit_fixture_events(frappe)
+            pages = [
+                set(event["subjects"]) for event in events
+                if event["action"] == "search_candidates" and event["actor_id"] == OFFICE_BINDING
+                and any(subject.startswith(PAGED_PATIENT) for subject in event["subjects"])
+            ]
+            assert pages == [
+                {f"{prefix}{index:02d}" for index in indexes for prefix in (PAGED_PATIENT, PAGED_PARTY)}
+                for indexes in (range(25), [25])
+            ]
+            audit.verify_practice(PRACTICE_A)
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assert practice
@@ -950,6 +982,7 @@ def check_http(base_url, site, sites_path):
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, password, sites_path)
+    check_candidate_pages(registrar, office_staff, manager)
 
 
 
@@ -1026,6 +1059,23 @@ def check_registration_race(registrar, password, sites_path):
     finally:
         frappe.destroy()
     print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
+
+
+def check_candidate_pages(registrar, office_staff, manager):
+    subject = {"practice_id": PRACTICE_A, "legal_name": PAGED_NAME, "birth_date": PAGED_BIRTH}
+    first = api_ok(office_staff, "search_candidates", subject)
+    assert "match_check" not in first
+    assert [row["patient_id"] for row in first["items"]] == [f"{PAGED_PATIENT}{index:02d}" for index in range(25)]
+    assert all(row["active"] is True for row in first["items"])
+    cursor = {"practice_id": PRACTICE_A, "cursor": first["next_cursor"]}
+    api_error(registrar, "search_candidates", cursor, status=409, code="refresh_search")
+    last = api_ok(office_staff, "search_candidates", cursor)
+    assert "next_cursor" not in last and last["match_check"]
+    assert last["items"] == [{"patient_id": f"{PAGED_PATIENT}25", "legal_name": PAGED_NAME,
+                              "birth_date": PAGED_BIRTH, "active": False}]
+    assert all(set(row) == {"patient_id", "legal_name", "birth_date", "active"} for row in first["items"])
+    run_audit_fixture(manager, "inspect-candidate-pages")
+    print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
 
 
 def api_ok(session, operation, request, *, key=None):

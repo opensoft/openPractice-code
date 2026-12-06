@@ -1562,6 +1562,18 @@ if __name__ == PROBE_MODULE:
                 for event in holds
             )
             audit.verify_practice(practice)
+        elif action in {"seed-lifecycle-review", "disable-lifecycle-peer", "enable-lifecycle-peer"}:
+            peer = "synthetic-lifecycle-authority-peer"
+            if action == "seed-lifecycle-review":
+                for roster, grant in ((AUTHORITY_ROSTER, "synthetic-lifecycle-authority-proposer"),
+                                      ("synthetic-registered-practice-reader", peer)):
+                    insert_fixture(frappe, "Registry Staff Grant", grant, roster_binding=roster,
+                                   capability="patient.lifecycle", role=ROLE, office=AUTHORITY_OFFICE, active=1)
+                insert_fixture(frappe, "Registry Staff Grant", "synthetic-lifecycle-authority-read",
+                               roster_binding="synthetic-registered-practice-reader",
+                               capability="patient.read", role=ROLE, office=AUTHORITY_OFFICE, active=1)
+            else:
+                frappe.db.set_value("Registry Staff Grant", peer, "active", int(action == "enable-lifecycle-peer"))
         elif action in {"seed-patient-lifecycle", "inspect-patient-lifecycle"}:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             if action == "seed-patient-lifecycle":
@@ -1582,6 +1594,15 @@ if __name__ == PROBE_MODULE:
                         assignment.relationship, assignment.effective_through) == (
                     GUARANTOR_CHILD, GUARANTOR, GUARANTOR_ACCOUNT, "parent", None,
                 )
+                work = frappe.get_all(
+                    "Registry Role Review Work", filters={"practice": practice, "patient": patient_id},
+                    fields=["role_kind", "role_ref", "owner_roster", "state", "due_at"],
+                )
+                assert {("guarantor", GUARANTOR_ASSIGNMENT), ("ehr_link", ledger.name)} <= {
+                    (row.role_kind, row.role_ref) for row in work
+                }
+                assert all(row.owner_roster == "synthetic-registered-practice-roster"
+                           and row.state == "open" and row.due_at for row in work)
                 events = [
                     json.loads(raw) if isinstance(raw, str) else raw
                     for (raw,) in frappe.db.get_values("Registry Audit Event", {"practice": practice}, "metadata")
@@ -1977,8 +1998,9 @@ def check_http(base_url, site, sites_path):
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
     check_retired_encounter_charge(registrar, role_reader, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
-    check_payer_identity_projection(registrar, sites_path)
     check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
+    check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
+    check_payer_identity_projection(registrar, sites_path)
 
 
 
@@ -2423,6 +2445,7 @@ def check_candidate_pages(registrar, office_staff, manager):
 
 def check_payer_identity_projection(registrar, sites_path):
     import frappe
+    from frappe.utils import getdate
 
     from claimlab.x837p import parse
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
@@ -2499,7 +2522,20 @@ def check_payer_identity_projection(registrar, sites_path):
                     raise AssertionError("Release used the roster alone after registry administrative sex changed.")
                 assert not batch.reload().phi_snapshot_ref
 
+                previous_day = getdate(case.service_date) - timedelta(days=1)
+                frappe.db.set_value("Registry Patient Role", patient["patient_id"], {
+                    "active": 0, "deactivated_on": previous_day, "deactivation_reason": "no_longer_a_patient",
+                })
+                try:
+                    batch.submit()
+                except frappe.ValidationError as error:
+                    assert "inactive for the date of service" in str(error)
+                else:
+                    raise AssertionError("Release accepted a charge after the registry cutoff.")
+                assert not batch.reload().phi_snapshot_ref
+
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "female")
+                frappe.db.set_value("Registry Patient Role", patient["patient_id"], "deactivated_on", case.service_date)
                 batch.submit()
                 frappe.local.response = frappe._dict()
                 download_837p(batch.name)
@@ -2689,6 +2725,10 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     assert inactive["patient_id"] == patient_id and inactive["deactivated_on"] == "2025-02-16"
     assert not inactive["active"] and inactive["deactivation_reason"] == "deceased"
     assert inactive["review_work_ids"]
+    work_scope = {key: scope[key] for key in ("practice_id", "office_id")}
+    items = api_ok(registrar, "list_death_reviews", work_scope)["items"]
+    assert {item["work_id"] for item in items if item["patient_id"] == patient_id} == set(inactive["review_work_ids"])
+    api_error(ungranted, "list_death_reviews", work_scope, status=403, code="permission_denied")
     assert api_ok(registrar, "deactivate_patient", command, key="synthetic-lifecycle-deactivate") == inactive
     api_error(registrar, "deactivate_patient", {**command, "reason_code": "other"}, status=409,
               code="idempotency_conflict", key="synthetic-lifecycle-deactivate")
@@ -2719,6 +2759,58 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-patient-lifecycle", patient_id=patient_id)
     print("PASS: Dated lifecycle preserves activity, ledger evidence and distinct roles with anchored attribution")
+
+
+def check_own_patient_lifecycle(staff, verifier, accountant, manager):
+    run_audit_fixture(manager, "seed-lifecycle-review")
+    run_audit_fixture(manager, "enable-authority-accountant")
+    run_audit_fixture(manager, "remove-accountant-staff-role")
+    practice = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+    scope = {"practice_id": practice, "patient_id": AUTHORITY_PATIENT}
+    original = api_ok(staff, "read_patient", scope)
+    command = {**scope, "expected_revision": original["revision"], "effective_on": "2025-02-16",
+               "reason_code": "no_longer_a_patient"}
+    api_error(staff, "deactivate_patient", command, status=409, code="action_held",
+              key="synthetic-lifecycle-own-direct")
+
+    def open_case(operation, action, key):
+        opened = api_ok(staff, "open_review", {
+            "practice_id": practice, "kind": "patient_lifecycle",
+            "proposed_action": {"operation": operation, **{k: v for k, v in action.items() if k != "practice_id"}},
+        }, key=key)
+        target = {"practice_id": practice, "kind": "patient_lifecycle", "review_id": opened["review_id"]}
+        return opened, target, {**target, "review_revision": opened["review_revision"], "decision": "approve"}
+
+    opened, target, decision = open_case("deactivate_patient", command, "synthetic-lifecycle-own-deactivation")
+    assert opened["route"] == "independent"
+    assert not api_ok(staff, "read_review", target)["can_decide"]
+    assert api_ok(verifier, "read_review", target)["can_decide"]
+    api_error(staff, "decide_review", decision, status=409, code="action_held")
+    api_error(verifier, "deactivate_patient", {
+        **command, "effective_on": "2025-02-17", "review_id": opened["review_id"],
+        "review_revision": opened["review_revision"],
+    }, status=409, code="stale_revision")
+    inactive = api_ok(verifier, "decide_review", decision)
+    assert inactive["status"] == "approved" and not inactive["active"]
+    assert api_ok(verifier, "decide_review", decision) == inactive
+
+    restoration = {**scope, "expected_revision": inactive["revision"], "effective_on": "2025-02-18"}
+    run_audit_fixture(manager, "disable-lifecycle-peer")
+    notices = {"practice_id": practice, "office_id": AUTHORITY_OFFICE}
+    initial_notices = {row["notice_id"] for row in api_ok(accountant, "list_review_notices", notices)["items"]}
+    opened, target, decision = open_case("reactivate_patient", restoration, "synthetic-lifecycle-own-restoration")
+    assert opened["route"] == "one_person"
+    restored = api_ok(staff, "decide_review", decision)
+    assert restored["status"] == "approved" and restored["active"]
+    assert api_ok(staff, "decide_review", decision) == restored
+    notice, = [row for row in api_ok(accountant, "list_review_notices", notices)["items"]
+               if row["notice_id"] not in initial_notices]
+    assert notice["status"] == "open" and "patient_id" not in notice and "proposed_action" not in notice
+    ack = api_ok(accountant, "acknowledge_review_notice", {**notices, "notice_id": notice["notice_id"]})
+    assert ack["status"] == "acknowledged"
+    assert api_ok(staff, "read_patient", scope)["coverages"] == original["coverages"]
+    run_audit_fixture(manager, "enable-lifecycle-peer")
+    print("PASS: Own-record lifecycle requires a matched independent decision or accountable one-person alternative")
 
 
 def check_link_boundary_effects(registrar, link_signer, split_signer, manager):

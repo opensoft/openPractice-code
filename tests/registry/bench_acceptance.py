@@ -95,6 +95,7 @@ GUARANTOR_NAME = {"single": "Synthetic Existing Guarantor"}
 GUARANTOR_VERIFIER = "synthetic-bound-registry-guarantor-verifier"
 LINKED_GUARANTOR = "synthetic-linked-role-guarantor"
 LINKED_NAME = {"single": "Synthetic Linked Role Guarantor"}
+LINK_REVIEW_GRANT = "patient.identity.link"
 GUARANTOR_READER_BINDING = "synthetic-bound-guarantor-reader"
 OTHER_GUARANTOR_OFFICE = "synthetic-bound-other-guarantor-office"
 
@@ -925,15 +926,16 @@ if __name__ == PROBE_MODULE:
             insert_fixture(frappe, "Registry Guarantor Assignment", LINKED_GUARANTOR + "-assignment",
                            practice=practice, patient=child.name, guarantor_party=LINKED_GUARANTOR,
                            relationship="parent", account_ref=LINKED_GUARANTOR + "-account", effective_on="2025-01-01")
+            for roster in ("synthetic-registered-practice-roster", "synthetic-registered-practice-reader"):
+                insert_fixture(frappe, "Registry Staff Grant", f"{roster}-identity-link", roster_binding=roster,
+                               role="identity_reviewer", capability=LINK_REVIEW_GRANT, active=1)
+                insert_fixture(frappe, "Registry Staff Grant", f"{roster}-link-review-patient-read",
+                               roster_binding=roster, role="identity_reviewer", capability="patient.read", active=1)
+        elif action == "revise-link-comparison-party":
+            frappe.db.set_value("Registry Party", LINKED_GUARANTOR + "-middle", "birth_date", "1990-01-15")
         elif action == "seed-linked-role-edges":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             middle = LINKED_GUARANTOR + "-middle"
-            for index, pair in enumerate(((LINKED_GUARANTOR, middle), (middle, AUTHORITY_PARTY))):
-                first, second = sorted(pair)
-                insert_fixture(frappe, "Registry Same Person Edge", f"synthetic-linked-role-edge-{index}",
-                               practice=practice, party_a=first, party_b=second,
-                               opened_at=datetime(2025, 1, 1),
-                               signer="synthetic-registered-practice-reader", evidence_ref="fixture-link-evidence")
             first, second = sorted((middle, LINKED_GUARANTOR + "-child"))
             insert_fixture(frappe, "Registry Same Person Edge", "synthetic-linked-role-edge-ended",
                            practice=practice, party_a=first, party_b=second,
@@ -959,6 +961,19 @@ if __name__ == PROBE_MODULE:
             assert hold.owner_roster == "synthetic-registered-practice-roster"
             metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
             events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            edges = frappe.db.get_values("Registry Same Person Edge", {"practice": practice, "ended_at": ["is", "not set"]},
+                                         ["name", "party_a", "party_b", "signer", "evidence_ref"], as_dict=True)
+            assert {frozenset((edge.party_a, edge.party_b)) for edge in edges} == {
+                frozenset((LINKED_GUARANTOR, LINKED_GUARANTOR + "-middle")),
+                frozenset((AUTHORITY_PARTY, LINKED_GUARANTOR + "-middle")),
+            }
+            for edge in edges:
+                assert edge.party_a < edge.party_b and edge.signer == "synthetic-registered-practice-reader"
+                event, = [event for event in events if event["event_id"] == edge.evidence_ref]
+                assert event["actor_id"] == edge.signer and event["action"] == "decide_same_person_link"
+                assert {edge.name, edge.party_a, edge.party_b} <= set(event["subjects"])
+                confirmed = audit._decrypt_value(practice, event["values"]["after"])
+                assert confirmed["source_ref"].startswith("synthetic-link-evidence-")
             holds = [event for event in events if event["action"] == "hold_linked_patient_role_creation"]
             assert len(holds) == 2 and all(
                 event["actor_id"] == hold.owner_roster and hold.name in event["subjects"]
@@ -1345,7 +1360,7 @@ def check_http(base_url, site, sites_path):
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
-    check_linked_role_guard(registrar, office_staff, manager)
+    check_linked_role_guard(registrar, office_staff, setup_only, manager)
     check_payer_identity_projection(registrar, sites_path)
 
 
@@ -1923,7 +1938,7 @@ def api_error(session, operation, request, *, status, code, key=None):
     return message
 
 
-def check_linked_role_guard(registrar, verifier, manager):
+def check_linked_role_guard(registrar, verifier, ungranted, manager):
     run_audit_fixture(manager, "seed-linked-role-parties")
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {"practice_id": scope["practice_id"], "legal_name": LINKED_NAME, "birth_date": SYNTHETIC_DOB}
@@ -1937,6 +1952,45 @@ def check_linked_role_guard(registrar, verifier, manager):
     request = {**scope, **identity, "match_check": candidates["match_check"], "registration_mode": "reuse_party",
                "candidate_token": candidate["candidate_token"], "administrative_sex": "unknown",
                "evidence_ref": evidence["evidence_ref"]}
+    base = {"kind": "same_person_link", "practice_id": scope["practice_id"]}
+
+    def propose(parties, suffix):
+        return api_ok(registrar, "open_review", {
+            **base, "proposed_action": {"party_ids": parties, "source_ref": "synthetic-link-evidence-" + suffix},
+        }, key="synthetic-link-proposal-" + suffix)
+
+    def read(proposal, reader):
+        return api_ok(reader, "read_review", {**base, "review_id": proposal["review_id"]})
+
+    def decision(proposal, compared):
+        return {**base, "review_id": proposal["review_id"], "review_revision": proposal["review_revision"],
+                "decision": "approve", "comparison": compared["comparison"], "confirmed_evidence": True}
+
+    middle = LINKED_GUARANTOR + "-middle"
+    comparison_parties = [middle, AUTHORITY_PARTY]
+    stale = propose(comparison_parties, "stale")
+    compared = read(stale, verifier)
+    assert {side["party_id"] for side in compared["parties"]} == set(comparison_parties)
+    assert all(set(side) == {"party_id", "legal_name", "birth_date", "role_kinds"} for side in compared["parties"])
+    assert compared["source_ref"] == "synthetic-link-evidence-stale" and compared["can_decide"]
+    assert not read(stale, registrar)["can_decide"]
+    api_error(ungranted, "read_review", {**base, "review_id": stale["review_id"]},
+              status=403, code="permission_denied")
+    api_error(registrar, "decide_review", decision(stale, compared), status=409, code="action_held")
+    run_audit_fixture(manager, "revise-link-comparison-party")
+    api_error(verifier, "decide_review", decision(stale, compared), status=409, code="stale_revision")
+    assert read(stale, verifier)["stale_proposal"]
+
+    for index, parties in enumerate((comparison_parties, [LINKED_GUARANTOR, middle])):
+        proposal = propose(parties, str(index))
+        assert propose(parties, str(index)) == proposal
+        compared = read(proposal, verifier)
+        command = decision(proposal, compared)
+        api_error(verifier, "decide_review", {**command, "confirmed_evidence": False},
+                  status=400, code="invalid_request")
+        approved = api_ok(verifier, "decide_review", command)
+        assert approved["status"] == "approved" and approved["edge_id"]
+        assert api_ok(verifier, "decide_review", command) == approved
     run_audit_fixture(manager, "seed-linked-role-edges")
     first = api_error(registrar, "register_patient", request, status=409, code="linked_patient_role",
                       key="synthetic-linked-role-registration")

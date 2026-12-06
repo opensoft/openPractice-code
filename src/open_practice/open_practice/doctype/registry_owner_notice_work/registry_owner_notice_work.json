@@ -42,7 +42,7 @@
       "label": "Status",
       "fieldtype": "Select",
       "reqd": 1,
-      "options": "open\nready_for_delivery"
+      "options": "open\nready_for_delivery\ndelivery_pending\ndelivery_indeterminate\ndelivered"
     },
     {
       "fieldname": "notice_event",
@@ -56,6 +56,18 @@
       "label": "Delivery Due Time",
       "fieldtype": "Datetime",
       "reqd": 1
+    },
+    {
+      "fieldname": "attempt_id",
+      "label": "Current Delivery Attempt",
+      "fieldtype": "Data",
+      "length": 32
+    },
+    {
+      "fieldname": "dispatch_event",
+      "label": "Latest Delivery Audit Event",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
     }
   ],
   "field_order": [
@@ -65,6 +77,8 @@
     "owner_roster",
     "status",
     "notice_event",
-    "due_at"
+    "due_at",
+    "attempt_id",
+    "dispatch_event"
   ]
 }

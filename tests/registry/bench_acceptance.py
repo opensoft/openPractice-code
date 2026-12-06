@@ -70,6 +70,7 @@ SCOPE_ENTITY = "Synthetic Binding Practice LLC"
 SCOPE_SITE = "synthetic-openhr"
 SCOPE_COMPANY = "Synthetic linked Company"
 BOUND_SCOPE_FILE = Path(__file__).with_name("registry-bound-scope.json")
+OWNER_SCOPE_FILE = Path(__file__).with_name("registry-owner-scope.json")
 PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
 REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
 SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
@@ -529,8 +530,11 @@ def verify_setup_binding(site, sites_path):
                                    capability="patient.read").roster_id == AUTHORITY_ROSTER
         frappe.db.commit()
         BOUND_SCOPE_FILE.write_text(
-            json.dumps({"practice_id": scope.name, "office_id": scope.primary_office,
-                        "fresh_practice_id": fresh.name}),
+            json.dumps({"practice_id": scope.name, "office_id": scope.primary_office}),
+            encoding="utf-8",
+        )
+        OWNER_SCOPE_FILE.write_text(
+            json.dumps({"practice_id": scope.name, "fresh_practice_id": fresh.name}),
             encoding="utf-8",
         )
         print("PASS: Existing setup maps once after migration, new setup binds on save, and grants stay explicit")
@@ -1247,7 +1251,7 @@ def check_owner_link_recording(manager, controller, recorded_owner, accountant, 
     import frappe
     from open_practice.registry import audit
 
-    scopes = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    scopes = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))
     practice, fresh = scopes["practice_id"], scopes["fresh_practice_id"]
     command = {
         "practice_id": fresh, "action": "record", "owner_party_id": OWNER_SOLE_PARTY,

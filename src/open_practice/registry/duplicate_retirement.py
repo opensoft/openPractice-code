@@ -7,7 +7,7 @@ import frappe
 
 from open_practice import frappe_session_desk as desk
 
-from . import audit, effects, identity_reviews, owner_links, patients, reviews, same_person
+from . import audit, effects, gateway_handoff, identity_reviews, owner_links, patients, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
 from .dependencies import retirement_blocker, retirement_evidence
 from .fact_commands import parse_read_date, practice_calendar_day
@@ -267,12 +267,17 @@ def retire(payload, practice, request_id, *, tokens):
     change = {"active": 0, "deactivated_on": action["effective_on"], "deactivation_reason": "duplicate",
               "revision_token": uuid4().hex}
     frappe.db.set_value("Registry Patient Role", duplicate["patient_id"], change)
+    handoff = gateway_handoff.record_retirement(
+        actor, duplicate["patient_id"], staying["patient_id"], review.name, action["effective_on"],
+        tokens=tokens, request_id=request_id,
+    )
     receipt = {
         "status": "approved", "review_id": review.name, "duplicate_patient_id": duplicate["patient_id"],
         "staying_patient_id": staying["patient_id"], "duplicate_revision": change["revision_token"],
         "staying_revision": staying["revision"], "effective_on": change["deactivated_on"],
         "reason_code": "duplicate", "relationship_work_id": work,
         "duplicate_active": practice_calendar_day(practice) < change["deactivated_on"],
+        **({"gateway_handoff_id": handoff} if handoff else {}),
     }
     event = audit.record_event(
         actor, action="retire_duplicate", request_id=request_id, subjects=subjects, reason_code="duplicate",

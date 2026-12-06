@@ -34,7 +34,7 @@
       "fieldname": "kind",
       "fieldtype": "Select",
       "label": "Intent type",
-      "options": "ehr_snapshot_refresh",
+      "options": "ehr_snapshot_refresh\ngateway_link_request\ngateway_link_revocation",
       "reqd": 1
     },
     {

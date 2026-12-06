@@ -1170,6 +1170,84 @@ if __name__ == PROBE_MODULE:
                     "uncharged_visit": int(action == "retirement-uncharged"),
                     "unbilled_charge": int(action == "retirement-unbilled"),
                 })
+        elif action in {"seed-gateway-handoff", "seed-existing-gateway-replacement", "gateway-verified",
+                        "gateway-notice-failed", "gateway-notice-delivered", "gateway-continuity",
+                        "gateway-result-other-request", "gateway-result-confirmed", "gateway-prior-revoked",
+                        "inspect-gateway-intents", "inspect-existing-gateway-intents"}:
+            from open_practice.registry.dependencies import EVIDENCE
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            account = ["synthetic-healthlinc", "healthlinc", "synthetic-account"]
+            duplicate = SOLO_RETIREMENT_RECORD if "existing-gateway" in action else DUPLICATE_RECORD
+            staying = SOLO_STAYING_RECORD if "existing-gateway" in action else STAYING_RECORD
+
+            def current(patient):
+                raw = frappe.db.get_value(EVIDENCE, patient + "-evidence", "gateway_evidence_json")
+                return json.loads(raw) if raw else {}
+
+            def save(patient, values):
+                frappe.db.set_value(EVIDENCE, patient + "-evidence", "gateway_evidence_json", json.dumps(values),
+                                    update_modified=False)
+
+            old_link = duplicate + "-app"
+            replacement_link = staying + "-app"
+            if action.startswith("seed-"):
+                save(duplicate, {"state": "active", "link_ref": old_link, "account": account,
+                                 "granted": ["clinical_messaging_nonurgent", "medical_ai_consult",
+                                             "scheduling_new_nonurgent"]})
+                target = {"state": "active", "link_ref": replacement_link, "account": account} if (
+                    action == "seed-existing-gateway-replacement"
+                ) else {"state": "none"}
+                save(staying, target)
+                if action == "seed-gateway-handoff":
+                    insert_fixture(frappe, "Registry Staff Grant", "synthetic-registered-gateway-reviewer",
+                                   roster_binding="synthetic-registered-practice-reader",
+                                   capability="patient.gateway.handoff", role="gateway_reviewer", active=1)
+            elif action == "gateway-verified":
+                save(staying, {**current(staying), "verification": {
+                    "method": "identity_document_and_prior_record", "evidence_ref": "synthetic-gateway-evidence",
+                    "verified_at": "2025-03-01T09:00:00Z", "account": account, "patient_id": staying,
+                }})
+            elif action in {"gateway-notice-failed", "gateway-notice-delivered", "gateway-continuity"}:
+                notice = {"policy_ref": "synthetic-approved-grace", "grace_seconds": 86400,
+                          "outcome": "failed" if action == "gateway-notice-failed" else "delivered",
+                          "delivered_at": "2025-06-01T00:00:00Z", "permitted_channel": True}
+                if action == "gateway-continuity":
+                    notice["continuity_until"] = "2099-01-01T00:00:00Z"
+                save(duplicate, {**current(duplicate), "notice": notice})
+            elif action in {"gateway-result-other-request", "gateway-result-confirmed"}:
+                request = frappe.db.get_value("Registry Gateway Handoff", patient_id, "request_intent")
+                assert request
+                save(staying, {"state": "active", "link_ref": replacement_link, "account": account,
+                               "request_ref": request if action == "gateway-result-confirmed" else "different-request"})
+            elif action == "gateway-prior-revoked":
+                save(duplicate, {**current(duplicate), "state": "revoked"})
+            else:
+                work = frappe.get_doc("Registry Gateway Handoff", patient_id)
+                assert (work.practice, work.duplicate_patient, work.staying_patient) == (practice, duplicate, staying)
+                assert bool(work.request_intent) == (action == "inspect-gateway-intents")
+                assert work.revocation_intent
+                for ref, kind, target in (
+                    (work.request_intent, "gateway_link_request", staying),
+                    (work.revocation_intent, "gateway_link_revocation", duplicate),
+                ):
+                    if not ref:
+                        continue
+                    row = frappe.get_doc("Registry Boundary Intent", ref)
+                    assert (row.kind, row.patient, row.source_event) == (kind, target, work.binding_event)
+                    values = audit.read_event_after(practice, row.audit_event, action="queue_gateway_retirement_intent",
+                                                    subjects=[ref, work.name, work.binding_event])
+                    assert values["prior_link_ref"] == old_link and values["staying_patient"] == staying
+                    metadata = frappe.db.get_value("Registry Audit Event", row.audit_event, "metadata")
+                    assert json.loads(metadata)["actor_id"] == "synthetic-registered-practice-reader"
+                    if kind == "gateway_link_request":
+                        assert values["verification"]["evidence_ref"] == "synthetic-gateway-evidence"
+                    else:
+                        assert values["replacement_link_ref"] == replacement_link
+                        assert values["cause"] == "duplicate_retirement"
+                assert frappe.db.get_value("Registry Patient Role", duplicate, "active") == 0
+                assert frappe.db.get_value("Registry Patient Role", staying, "active") == 1
+                audit.verify_practice(practice)
         elif action == "boundary-ehr-evidence":
             from open_practice.registry.dependencies import EVIDENCE
 
@@ -2483,6 +2561,7 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
             assert any(row["work_id"] == work and row["past_due"] for row in overdue)
             assert not any(row["work_id"] == work for row in api_ok(link_signer, "list_duplicate_work", scope)["items"])
     run_audit_fixture(manager, "retirement-clear")
+    run_audit_fixture(manager, "seed-gateway-handoff")
     opened = api_ok(registrar, "open_review", draft, key="synthetic-duplicate-retirement-approved")
     target = {**scope, "kind": "duplicate_retirement", "review_id": opened["review_id"]}
     assert api_ok(registrar, "open_review", draft, key="synthetic-duplicate-retirement-approved")["review_id"] == (
@@ -2524,7 +2603,8 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
               key="synthetic-duplicate-new-booking-refused")
     run_audit_fixture(manager, "inspect-duplicate-retirement", patient_id=receipt["review_id"])
     print("PASS: Duplicate retirement preserves the linked survivor, historical ownership and anchored signature")
-    check_lone_duplicate_signer(registrar, link_signer, manager, scope)
+    check_gateway_handoff(verifier, ungranted, manager, scope, receipt["gateway_handoff_id"])
+    check_lone_duplicate_signer(registrar, link_signer, verifier, manager, scope)
 
 
 def assess_fixture_charge(session, action):
@@ -2645,7 +2725,53 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     print("PASS: Same-date charges hold through split and filing escalation until scoped signed disposition")
 
 
-def check_lone_duplicate_signer(registrar, link_signer, manager, scope):
+def check_gateway_handoff(reviewer, ungranted, manager, scope, handoff_id):
+    query = {**scope, "handoff_id": handoff_id}
+    safety = {"urgent_escalation", "billing_contact", "own_records_access"}
+    clinical = {"clinical_messaging_nonurgent", "medical_ai_consult"}
+    read = lambda: api_ok(reviewer, "read_gateway_handoff", query)
+    api_error(ungranted, "read_gateway_handoff", query, status=403, code="permission_denied")
+    view = read()
+    assert not view["can_decide"] and view["action"] == "awaiting_verification"
+    assert set(view["prior_access"]["granted"]) == safety | clinical
+    assert view["prior_access"]["withheld"] == {"scheduling_new_nonurgent": "registry_inactive"}
+    assert "synthetic-account" not in json.dumps(view)
+    run_audit_fixture(manager, "gateway-notice-failed")
+    assert set(read()["prior_access"]["granted"]) == safety | clinical
+    run_audit_fixture(manager, "gateway-notice-delivered")
+    assert set(read()["prior_access"]["granted"]) == safety
+    run_audit_fixture(manager, "gateway-continuity")
+    assert set(read()["prior_access"]["granted"]) == safety | clinical
+
+    run_audit_fixture(manager, "gateway-verified")
+    view = read()
+    assert view["can_decide"] and view["action"] == "request_replacement"
+    assert view["verification_ref"] == "synthetic-gateway-evidence"
+    command = {**query, "decision": "request_replacement", "proof": view["proof"], "confirmed_comparison": True}
+    api_error(reviewer, "decide_gateway_handoff", {**command, "confirmed_comparison": False},
+              status=400, code="invalid_request")
+    request = api_ok(reviewer, "decide_gateway_handoff", command)
+    assert api_ok(reviewer, "decide_gateway_handoff", command) == request
+    assert read()["action"] == "awaiting_replacement"
+    api_error(reviewer, "decide_gateway_handoff", {**command, "decision": "revoke_prior"},
+              status=409, code="action_held")
+    run_audit_fixture(manager, "gateway-result-other-request", patient_id=handoff_id)
+    assert read()["action"] == "awaiting_replacement"
+    run_audit_fixture(manager, "gateway-result-confirmed", patient_id=handoff_id)
+    view = read()
+    assert view["can_decide"] and view["action"] == "revoke_prior"
+    revoke = {**command, "decision": "revoke_prior", "proof": view["proof"]}
+    result = api_ok(reviewer, "decide_gateway_handoff", revoke)
+    assert api_ok(reviewer, "decide_gateway_handoff", revoke) == result
+    assert read()["action"] == "awaiting_revocation" and set(read()["prior_access"]["granted"]) == safety | clinical
+    run_audit_fixture(manager, "gateway-prior-revoked")
+    ended = read()
+    assert ended["action"] == "link_revoked" and ended["prior_access"] is None and not ended["can_decide"]
+    run_audit_fixture(manager, "inspect-gateway-intents", patient_id=handoff_id)
+    print("PASS: Gateway replacement uses named verification, correlated readback and prior-link revocation with grace protection")
+
+
+def check_lone_duplicate_signer(registrar, link_signer, gateway_reviewer, manager, scope):
     run_audit_fixture(manager, "seed-solo-retirement")
     link = {**scope, "kind": "same_person_link"}
     proposed = api_ok(registrar, "open_review", {**link, "proposed_action": {
@@ -2659,6 +2785,7 @@ def check_lone_duplicate_signer(registrar, link_signer, manager, scope):
         "decision": "approve", "confirmed_evidence": True,
     })
     run_audit_fixture(manager, "solo-retirement-evidence")
+    run_audit_fixture(manager, "seed-existing-gateway-replacement")
     run_audit_fixture(manager, "solo-retirement-authority")
     try:
         action = {"duplicate_patient_id": SOLO_RETIREMENT_RECORD, "staying_patient_id": SOLO_STAYING_RECORD,
@@ -2687,6 +2814,15 @@ def check_lone_duplicate_signer(registrar, link_signer, manager, scope):
     finally:
         run_audit_fixture(manager, "restore-retirement-authority")
     print("PASS: Sole qualified link signer waits for an outside accountant and records the acknowledged alternative")
+    query = {**scope, "handoff_id": receipt["gateway_handoff_id"]}
+    view = api_ok(gateway_reviewer, "read_gateway_handoff", query)
+    assert view["action"] == "revoke_prior" and view["can_decide"]
+    api_ok(gateway_reviewer, "decide_gateway_handoff", {
+        **query, "decision": "revoke_prior", "proof": view["proof"], "confirmed_comparison": True,
+    })
+    run_audit_fixture(manager, "inspect-existing-gateway-intents", patient_id=receipt["gateway_handoff_id"])
+    print("PASS: An existing gateway replacement needs only the named prior-link revocation intent")
+
 
 
 def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, manager):

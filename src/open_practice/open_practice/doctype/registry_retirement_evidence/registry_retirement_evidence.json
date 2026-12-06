@@ -18,7 +18,8 @@
     "unbilled_charge",
     "claim_in_flight",
     "open_balance",
-    "charge_history_json"
+    "charge_history_json",
+    "gateway_evidence_json"
   ],
   "fields": [
     {
@@ -96,6 +97,11 @@
       "fieldname": "charge_history_json",
       "fieldtype": "Long Text",
       "label": "Controlled charge and encounter history"
+    },
+    {
+      "fieldname": "gateway_evidence_json",
+      "fieldtype": "Long Text",
+      "label": "Controlled gateway link and notice evidence"
     }
   ],
   "permissions": [],

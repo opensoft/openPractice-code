@@ -1,7 +1,7 @@
 """Controlled EHR and ledger evidence for registry safeguards."""
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import json
 
 
@@ -138,3 +138,50 @@ def charge_history(practice, patient, now):
         return entries
     except (ValueError, TypeError):
         return None
+
+
+@dataclass(frozen=True)
+class GatewayLink:
+    state: str
+    link_ref: str | None = None
+    account: tuple[str, str, str] | None = None
+    request_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class GatewayNotice:
+    policy_ref: str | None
+    grace_seconds: int | None
+    delivered_at: datetime | None = None
+    continuity_until: datetime | None = None
+
+
+def gateway_handoff_action(prior, staying, *, verified=False, request_ref=None):
+    if prior is None:
+        return "held"
+    if prior.state == "revoked":
+        return "link_revoked"
+    if prior.state != "active" or staying is None:
+        return "held"
+    if staying.state == "active":
+        if staying.account != prior.account or staying.link_ref == prior.link_ref:
+            return "held"
+        if request_ref and staying.request_ref != request_ref:
+            return "awaiting_replacement"
+        return "revoke_prior"
+    if request_ref or staying.state == "pending":
+        return "awaiting_replacement"
+    return "request_replacement" if verified else "awaiting_verification"
+
+
+def inactive_gateway_access(baseline, notice, now):
+    mandatory = {"urgent_escalation", "billing_contact", "own_records_access"}
+    routine = {"clinical_messaging_nonurgent", "medical_ai_consult"}
+    grace_elapsed = (
+        notice is not None and notice.policy_ref and notice.grace_seconds is not None
+        and notice.delivered_at is not None
+        and (now - notice.delivered_at).total_seconds() >= notice.grace_seconds
+        and (notice.continuity_until is None or now >= notice.continuity_until)
+    )
+    granted = mandatory | (set() if grace_elapsed else routine & set(baseline))
+    return {"granted": sorted(granted), "withheld": dict.fromkeys(sorted(set(baseline) - granted), "registry_inactive")}

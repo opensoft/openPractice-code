@@ -74,3 +74,47 @@ class ChargeReconciliationPolicyTest(unittest.TestCase):
             ("void_rebill", "2026-03-01"),
         )
         self.assertIsNone(charge_hold(history, "2026-01-03", "previous-resource"))
+
+class GatewayRetirementPolicyTest(unittest.TestCase):
+    def test_replacement_requires_verified_identity_and_matching_link_result(self):
+        from open_practice.registry.dependencies import GatewayLink, gateway_handoff_action
+
+        account = ("synthetic-healthlinc", "healthlinc", "synthetic-person")
+        old = GatewayLink("active", "prior-link", account)
+        absent = GatewayLink("none")
+        new = GatewayLink("active", "replacement-link", account, "queued-request")
+
+        self.assertEqual(gateway_handoff_action(old, None), "held")
+        self.assertEqual(gateway_handoff_action(old, absent), "awaiting_verification")
+        self.assertEqual(gateway_handoff_action(old, absent, verified=True), "request_replacement")
+        self.assertEqual(gateway_handoff_action(old, absent, request_ref="queued-request"), "awaiting_replacement")
+        self.assertEqual(gateway_handoff_action(old, new, request_ref="different-request"), "awaiting_replacement")
+        self.assertEqual(gateway_handoff_action(old, new, request_ref="queued-request"), "revoke_prior")
+        self.assertEqual(gateway_handoff_action(old, new), "revoke_prior")
+        self.assertEqual(gateway_handoff_action(old, GatewayLink("active", "prior-link", account)), "held")
+        self.assertEqual(gateway_handoff_action(old, GatewayLink("active", "other",
+                         ("another-issuer", "healthlinc", "synthetic-person"))), "held")
+        self.assertEqual(gateway_handoff_action(GatewayLink("revoked", "prior-link", account), new), "link_revoked")
+
+    def test_inactive_access_preserves_safety_and_waits_for_delivered_grace(self):
+        from datetime import datetime, timedelta, timezone
+        from open_practice.registry.dependencies import GatewayNotice, inactive_gateway_access
+
+        delivered = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        now = delivered + timedelta(days=7)
+        safety = {"urgent_escalation", "billing_contact", "own_records_access"}
+        clinical = {"clinical_messaging_nonurgent", "medical_ai_consult"}
+        baseline = clinical | {"scheduling_new_nonurgent"}
+        for notice in (None, GatewayNotice("approved-policy", 86400),
+                       GatewayNotice(None, 86400, delivered),
+                       GatewayNotice("approved-policy", 86400, now - timedelta(minutes=1)),
+                       GatewayNotice("approved-policy", 86400, delivered, now + timedelta(seconds=1))):
+            self.assertEqual(inactive_gateway_access(baseline, notice, now), {
+                "granted": sorted(safety | clinical),
+                "withheld": {"scheduling_new_nonurgent": "registry_inactive"},
+            })
+        elapsed = GatewayNotice("approved-policy", 86400, delivered)
+        self.assertEqual(inactive_gateway_access(baseline, elapsed, now), {
+            "granted": sorted(safety), "withheld": dict.fromkeys(baseline, "registry_inactive"),
+        })
+        self.assertEqual(inactive_gateway_access({"scheduling_new_nonurgent"}, None, now)["granted"], sorted(safety))

@@ -35,6 +35,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   final time = TextEditingController(text: '09:00');
   List<Record> contexts = [];
   List<Record> matches = [];
+  List<Record> guarantors = [];
   List<Record> locations = [];
   List<Record> sessions = [];
   Record? scope;
@@ -43,7 +44,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   String? matchCheck;
   String? nextCursor;
   String? registerKey;
-  String? registrationReason;
+  (String?, String?, String?)? registrationIntent;
+  (String, String)? verificationIntent;
+  String? verificationKey;
+  String? issuedEvidence;
   String? location;
   String mode = 'in-person';
   String? loadedDay;
@@ -79,12 +83,16 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
 
   void _resetPatient() {
     matches = [];
+    guarantors = [];
+    issuedEvidence = null;
+    verificationIntent = null;
+    verificationKey = null;
     query = null;
     selected = null;
     matchCheck = null;
     nextCursor = null;
     registerKey = null;
-    registrationReason = null;
+    registrationIntent = null;
     sessions = [];
     locations = [];
     location = null;
@@ -201,6 +209,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       setState(() {
         query = request;
         matches = rows(result, 'items');
+        guarantors = (result['guarantors'] as List? ?? const []).cast<Record>();
         nextCursor = result['next_cursor'] as String?;
         matchCheck = result['match_check'] as String?;
         registerKey = matchCheck == null ? null : newRequestKey();
@@ -217,6 +226,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       if (!mounted) return;
       setState(() {
         matches = [...matches, ...rows(result, 'items')];
+        guarantors = [
+          ...guarantors,
+          ...(result['guarantors'] as List? ?? const []).cast<Record>(),
+        ];
         nextCursor = result['next_cursor'] as String?;
         matchCheck = result['match_check'] as String?;
         registerKey = matchCheck == null ? null : newRequestKey();
@@ -225,7 +238,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   Future<void> _registerDistinct() async {
-    String? reason = registrationReason;
+    String? reason = registrationIntent?.$1;
     final decision = await showDialog<String>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -277,18 +290,103 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     if (mounted && decision != null) _register(reason: decision);
   }
 
-  void _register({String? reason}) {
+  Future<String?> _evidencePrompt({required bool verifying}) async {
+    String reference = '';
+    return showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(
+            verifying
+                ? 'Verify guarantor identity'
+                : 'Register existing guarantor',
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                verifying
+                    ? 'Compare the identity document with the prior verified record. Enter the reference to the evidence you reviewed.'
+                    : 'Enter the reference issued by the staff member who verified this identity.',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                autofocus: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                onChanged: (value) => update(() => reference = value.trim()),
+                decoration: InputDecoration(
+                  labelText: verifying
+                      ? 'Source evidence reference'
+                      : 'Verification reference',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: RegExp(r'^[A-Za-z0-9_.:-]{1,140}$').hasMatch(reference)
+                  ? () => Navigator.pop(context, reference)
+                  : null,
+              child: Text(
+                verifying ? 'Confirm verification' : 'Add patient role',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _verifyGuarantor(Record candidate) async {
+    final source = await _evidencePrompt(verifying: true);
+    if (!mounted || source == null) return;
+    final token = candidate['candidate_token'] as String;
+    final intent = (token, source);
+    if (intent != verificationIntent) {
+      verificationIntent = intent;
+      verificationKey = newRequestKey();
+    }
+    await _operate(() async {
+      final response = await widget.api.call('verify_guarantor_match', {
+        ..._scopeArgs,
+        'candidate_token': token,
+        'method': 'identity_document_and_prior_record',
+        'source_ref': source,
+      }, idempotencyKey: verificationKey);
+      if (mounted)
+        setState(() => issuedEvidence = response['evidence_ref'] as String);
+    });
+  }
+
+  Future<void> _reuseGuarantor(Record candidate) async {
+    final reference = await _evidencePrompt(verifying: false);
+    if (mounted && reference != null) {
+      _register(candidate: candidate, evidence: reference);
+    }
+  }
+
+  void _register({String? reason, Record? candidate, String? evidence}) {
     if (busy || query == null || matchCheck == null || registerKey == null)
       return;
-    if (reason != registrationReason) {
-      registrationReason = reason;
+    final intent = (reason, candidate?['candidate_token'] as String?, evidence);
+    if (intent != registrationIntent) {
+      registrationIntent = intent;
       registerKey = newRequestKey();
     }
     final request = {
       ...query!,
       ..._scopeArgs,
       'match_check': matchCheck,
-      'registration_mode': 'new_party',
+      'registration_mode': candidate == null ? 'new_party' : 'reuse_party',
+      if (candidate != null) 'candidate_token': candidate['candidate_token'],
+      if (evidence != null) 'evidence_ref': evidence,
       'administrative_sex': 'unknown',
       if (reason != null) 'distinct_reason_code': reason,
     };
@@ -301,14 +399,19 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       if (!mounted) return;
       final registered = <String, dynamic>{
         'patient_id': patient['patient_id'],
-        'legal_name': query!['legal_name'],
+        'legal_name':
+            patient['legal_name'] ??
+            candidate?['legal_name'] ??
+            query!['legal_name'],
         'active': true,
       };
       setState(() {
         matches = [registered];
         matchCheck = null;
         registerKey = null;
-        registrationReason = null;
+        registrationIntent = null;
+        guarantors = [];
+        issuedEvidence = null;
       });
       await _select(registered);
     });
@@ -525,7 +628,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                     child: const Text('Search patients'),
                   ),
                 ),
-                if (query != null && matches.isEmpty)
+                if (query != null &&
+                    matches.isEmpty &&
+                    guarantors.isEmpty &&
+                    nextCursor == null)
                   const Text('No exact match.'),
                 ...matches.map(
                   (patient) => ListTile(
@@ -539,6 +645,47 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                     onTap: busy ? null : () => _operate(() => _select(patient)),
                   ),
                 ),
+                for (final candidate in guarantors)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(patientName(candidate)),
+                          Text(
+                            candidate['birth_date'] == null
+                                ? 'Guarantor · Birth date on file unavailable'
+                                : 'Guarantor · Birth date ${candidate['birth_date']}',
+                          ),
+                          Wrap(
+                            spacing: 12,
+                            children: [
+                              if (scope!['can_verify_identity'] == true)
+                                TextButton(
+                                  onPressed: busy
+                                      ? null
+                                      : () => _verifyGuarantor(candidate),
+                                  child: const Text('Verify identity'),
+                                ),
+                              if (registerKey != null &&
+                                  scope!['can_register'] == true)
+                                TextButton(
+                                  onPressed: busy
+                                      ? null
+                                      : () => _reuseGuarantor(candidate),
+                                  child: const Text('Register this guarantor'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                if (issuedEvidence != null) ...[
+                  const Text('Verification reference'),
+                  SelectableText(issuedEvidence!),
+                ],
                 if (nextCursor != null)
                   Align(
                     alignment: Alignment.centerLeft,
@@ -547,7 +694,9 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                       child: const Text('Load more matches'),
                     ),
                   ),
-                if (registerKey != null && scope!['can_register'] == true)
+                if (registerKey != null &&
+                    guarantors.isEmpty &&
+                    scope!['can_register'] == true)
                   Align(
                     alignment: Alignment.centerLeft,
                     child: OutlinedButton(

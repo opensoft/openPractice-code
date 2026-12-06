@@ -1,0 +1,94 @@
+{
+  "doctype": "DocType",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "sort_field": "creation",
+  "sort_order": "DESC",
+  "name": "Registry Identity Verification",
+  "field_order": [
+    "practice",
+    "office",
+    "party",
+    "party_revision",
+    "identity_fingerprint",
+    "method",
+    "source_ref",
+    "verifier",
+    "verifier_role",
+    "intent_digest"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "office",
+      "label": "Registration office",
+      "fieldtype": "Link",
+      "options": "Registry Office",
+      "reqd": 1
+    },
+    {
+      "fieldname": "party",
+      "label": "Verified party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1
+    },
+    {
+      "fieldname": "party_revision",
+      "label": "Party revision",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "identity_fingerprint",
+      "label": "Verified identity fingerprint",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "length": 64
+    },
+    {
+      "fieldname": "method",
+      "label": "Verification method",
+      "fieldtype": "Select",
+      "options": "identity_document_and_prior_record",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "label": "Verified evidence source",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "length": 140
+    },
+    {
+      "fieldname": "verifier",
+      "label": "Verifying roster entry",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "verifier_role",
+      "label": "Verifying role",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "label": "Intent digest",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "length": 64
+    }
+  ]
+}

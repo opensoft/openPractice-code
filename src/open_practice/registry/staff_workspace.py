@@ -3,6 +3,7 @@
 import frappe
 
 from .frappe_context import authorize_request
+from .guarantor_registration import VERIFY_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
 
 
@@ -52,6 +53,7 @@ def list_contexts(user):
                 "office_label": setup.office_name if office == bound.primary_office else office,
                 "can_register": wide_search and _allows(practice, "patient.register", office),
                 "can_read": _allows(practice, "patient.read", office),
+                "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
                 "can_schedule": _allows(practice, "session.schedule", office),
             })
     return contexts

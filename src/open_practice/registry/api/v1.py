@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, patients, receipts, sessions, staff_workspace
+from .. import audit, contacts, coverage, guarantor_registration, patients, receipts, sessions, staff_workspace
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -78,6 +78,11 @@ def _record(actor, action, request_id, subjects, **changes):
     )
 
 
+def _practice_day(practice):
+    zone = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
+    return calendar_date(zone or get_system_timezone())
+
+
 def _search(payload, practice, request_id):
     actors = _actors(practice, "patient.search")
     tokens = _handle_key()
@@ -89,28 +94,53 @@ def _search(payload, practice, request_id):
         after = position["after"]
         digest = position["digest"]
         count = position["count"]
+        phase = position["phase"]
     else:
         closed_fields(payload, {"practice_id", "legal_name", "birth_date"})
         identity = patients.parse_identity(payload["legal_name"], payload["birth_date"])
-        after, digest, count = None, "", 0
+        after, digest, count, phase = None, "", 0, "patient"
     offices = None if None in actors else list(actors)
-    rows = patients.find_candidates(practice, offices, identity, after=after, limit=PAGE_SIZE + 1)
+    rows = (
+        patients.find_candidates(practice, offices, identity, after=after, limit=PAGE_SIZE + 1)
+        if phase == "patient" else []
+    )
     page = rows[:PAGE_SIZE]
+    handle = {"identity": identity, "digest": _extend_digest(digest, page), "count": count + len(page)}
     subjects = {}
-    result = []
+    result = {"items": []}
     for row in page:
         actor = _actor_for(actors, row["office_id"])
         subjects.setdefault(actor, []).extend([row["patient_id"], row["party_id"]])
-        result.append({field: row[field] for field in ("patient_id", "legal_name", "birth_date", "active")})
+        result["items"].append({
+            field: row[field] for field in ("patient_id", "legal_name", "birth_date", "active")
+        })
+    if len(rows) > PAGE_SIZE:
+        cursor = {**handle, "after": page[-1]["patient_id"], "phase": "patient"}
+    else:
+        available = PAGE_SIZE - len(page)
+        matches = guarantor_registration.candidates(
+            practice, offices, identity, _practice_day(practice),
+            after=after if phase == "guarantor" else None, limit=available + 1,
+        )
+        visible = matches[:available]
+        if visible:
+            result["guarantors"] = [
+                guarantor_registration.candidate_view(row, tokens, scope, identity) for row in visible
+            ]
+            for row in visible:
+                subjects.setdefault(_actor_for(actors, row.office_id), []).append(row.party_id)
+        cursor = None
+        if len(matches) > available:
+            cursor = {**handle, "after": visible[-1].party_id if visible else None, "phase": "guarantor"}
     if not subjects:
         subjects[next(iter(actors.values()))] = []
     for actor, keys in subjects.items():
         _record(actor, "search_candidates", request_id, keys)
-    handle = {"identity": identity, "digest": _extend_digest(digest, page), "count": count + len(page)}
-    if len(rows) > PAGE_SIZE:
-        handle["after"] = page[-1]["patient_id"]
-        return {"items": result, "next_cursor": tokens.seal("cursor", scope, handle)}
-    return {"items": result, "match_check": tokens.seal("match", scope, handle)}
+    if cursor is not None:
+        result["next_cursor"] = tokens.seal("cursor", scope, cursor)
+    else:
+        result["match_check"] = tokens.seal("match", scope, handle)
+    return result
 
 
 def _current_match_set(practice, identity):
@@ -134,8 +164,8 @@ def _read(payload, practice, request_id):
     actor = _actor_for(actors, patient["office_id"])
     as_of = parse_read_date(payload)
     if as_of is None:
-        zone_name = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
-        as_of = calendar_date(zone_name or get_system_timezone())
+        as_of = _practice_day(practice)
+    patient["guarantor"] = guarantor_registration.assignment(patient, as_of)
     include_history = payload.get("include_history", False)
     contact_view = contacts.project(patient, as_of=as_of, include_history=include_history)
     current_coverage = coverage.project(patient, as_of=as_of)
@@ -158,7 +188,8 @@ def _read(payload, practice, request_id):
         if can_choose:
             patient["coverage_payers"] = organizations
     versions = (fact["version_id"] for group in groups for fact in group)
-    _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *versions])))
+    other_party = [patient["guarantor"]["party_id"]] if patient["guarantor"]["relationship"] != "self" else []
+    _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *other_party, *versions])))
     return patient
 
 
@@ -180,9 +211,12 @@ def _register(payload, practice, request_id):
     actor = authorize_request(
         practice_id=practice, capability="patient.register", office_id=office, for_update=True
     )
-    if payload["registration_mode"] == "reuse_party":
-        raise ApiFault(409, "action_held")
-    if payload["registration_mode"] != "new_party" or {"candidate_token", "evidence_ref"} & payload.keys():
+    mode = payload["registration_mode"]
+    evidence_fields = {"candidate_token", "evidence_ref"}
+    if mode == "reuse_party":
+        if not evidence_fields <= payload.keys() or "distinct_reason_code" in payload:
+            raise ApiFault(400, "invalid_request")
+    elif mode != "new_party" or evidence_fields & payload.keys():
         raise ApiFault(400, "invalid_request")
     reason = payload.get("distinct_reason_code")
     if reason is not None and (not isinstance(reason, str) or reason not in DISTINCT_REASONS):
@@ -199,20 +233,75 @@ def _register(payload, practice, request_id):
     # Registration must review matches across the practice. A narrower search
     # scope cannot authorize creation or learn whether a hidden match exists.
     reviewer = authorize_request(practice_id=practice, capability="patient.search", for_update=True)
-    match = tokens.open(payload["match_check"], "match", _search_scope(practice, {None: reviewer}))
+    scope = _search_scope(practice, {None: reviewer})
+    match = tokens.open(payload["match_check"], "match", scope)
     if any(data[field] != match["identity"][field] for field in ("match_key", "birth_date")):
         raise ApiFault(409, "refresh_search")
     digest, count = _current_match_set(practice, data)
     if not hmac.compare_digest(match["digest"], digest) or match["count"] != count:
         raise ApiFault(409, "refresh_search")
-    if count and reason is None:
-        raise ApiFault(400, "invalid_request")
-    if patients.has_unreviewed_party_match(practice, data):
-        raise ApiFault(409, "action_held")
-    patient = patients.create_patient(practice, office, data)
-    _record(actor, "register_patient", request_id, [patient["patient_id"]], after=patient, reason_code=reason)
+    if mode == "reuse_party":
+        candidate = guarantor_registration.resolve(
+            practice, None, _practice_day(practice), tokens, scope, payload["candidate_token"],
+        )
+        if candidate["identity"] != {field: data[field] for field in ("match_key", "birth_date")}:
+            raise ApiFault(409, "refresh_search")
+        if actor.party_id == candidate["party"]:
+            raise ApiFault(409, "action_held")
+        evidence_ref = payload["evidence_ref"]
+        evidence = guarantor_registration.require_verified(actor, candidate, evidence_ref, tokens)
+        patient = patients.reuse_patient_party(practice, office, candidate["party"], data)
+        _record(
+            actor, "reuse_guarantor_party", request_id,
+            [patient["patient_id"], patient["party_id"], evidence_ref],
+            after={"patient": patient, "verified_by": evidence.verifier,
+                   "verifier_role": evidence.verifier_role, "source_ref": evidence.source_ref},
+        )
+    else:
+        if count and reason is None:
+            raise ApiFault(400, "invalid_request")
+        if patients.has_unreviewed_party_match(practice, data):
+            raise ApiFault(409, "action_held")
+        patient = patients.create_patient(practice, office, data)
+        _record(actor, "register_patient", request_id, [patient["patient_id"]], after=patient,
+                reason_code=reason)
     receipts.record(receipt, intent, patient["patient_id"])
     return patient
+
+
+def _verify_guarantor(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id", "candidate_token", "method", "source_ref"})
+    office = opaque_id(payload["office_id"])
+    actor = authorize_request(
+        practice_id=practice, capability=guarantor_registration.VERIFY_CAPABILITY,
+        office_id=office, for_update=True,
+    )
+    search_actors = _actors(practice, "patient.search")
+    source = opaque_id(payload["source_ref"])
+    if payload["method"] != guarantor_registration.VERIFY_METHOD:
+        raise ApiFault(400, "invalid_request")
+    tokens = _handle_key()
+    key = opaque_id(frappe.request.headers.get("Idempotency-Key"))
+    evidence_id = tokens.fingerprint("guarantor-verification-key", [practice, actor.roster_id, key])
+    intent = tokens.fingerprint("guarantor-verification-intent", payload)
+    stored = frappe.db.get_value(
+        guarantor_registration.EVIDENCE, evidence_id, "intent_digest", for_update=True,
+    )
+    if stored:
+        if not hmac.compare_digest(stored, intent):
+            raise ApiFault(409, "idempotency_conflict")
+        _record(actor, "replay_verify_guarantor_match", request_id, [evidence_id])
+        return {"evidence_ref": evidence_id}
+    candidate = guarantor_registration.resolve(
+        practice, None if None in search_actors else search_actors,
+        _practice_day(practice), tokens, _search_scope(practice, search_actors), payload["candidate_token"],
+    )
+    if actor.party_id == candidate["party"]:
+        raise ApiFault(409, "action_held")
+    verified = guarantor_registration.attest(actor, candidate, source, tokens, evidence_id, intent)
+    _record(actor, "verify_guarantor_match", request_id, [candidate["party"], verified.name],
+            after={"source_ref": source}, reason_code=verified.method)
+    return {"evidence_ref": verified.name}
 
 
 def _update(payload, practice, request_id):
@@ -348,6 +437,11 @@ def search_candidates(request=None):
 @frappe.whitelist(methods=["POST"])
 def register_patient(request=None):
     return _response(_register, "patient.register", office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def verify_guarantor_match(request=None):
+    return _response(_verify_guarantor, guarantor_registration.VERIFY_CAPABILITY, office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])

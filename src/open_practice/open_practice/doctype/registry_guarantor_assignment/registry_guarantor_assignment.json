@@ -1,0 +1,69 @@
+{
+  "doctype": "DocType",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "sort_field": "creation",
+  "sort_order": "DESC",
+  "name": "Registry Guarantor Assignment",
+  "field_order": [
+    "practice",
+    "patient",
+    "guarantor_party",
+    "relationship",
+    "account_ref",
+    "effective_on",
+    "effective_through"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "label": "Patient",
+      "fieldtype": "Link",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "guarantor_party",
+      "label": "Guarantor party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "relationship",
+      "label": "Relationship",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "account_ref",
+      "label": "Account reference",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "label": "Effective on",
+      "fieldtype": "Date",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_through",
+      "label": "Effective through",
+      "fieldtype": "Date"
+    }
+  ]
+}

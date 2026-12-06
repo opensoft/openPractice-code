@@ -257,10 +257,25 @@ def create_patient(practice_id, office_id, data):
         "kind": "person",
         **_party_identity(data),
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
+    return _create_patient_role(practice_id, office_id, party.name, data)
+
+
+def reuse_patient_party(practice_id, office_id, party_id, data):
+    """Add only a patient role and fill a verified missing date of birth."""
+    import frappe
+
+    if frappe.db.get_value("Registry Party", party_id, "birth_date", for_update=True) is None:
+        frappe.db.set_value("Registry Party", party_id, "birth_date", data["birth_date"])
+    return _create_patient_role(practice_id, office_id, party_id, data)
+
+
+def _create_patient_role(practice_id, office_id, party_id, data):
+    import frappe
+
     patient = frappe.get_doc({
         "doctype": "Registry Patient Role",
         "practice": practice_id,
-        "party": party.name,
+        "party": party_id,
         "office": office_id,
         "active": 1,
         "revision_token": uuid4().hex,

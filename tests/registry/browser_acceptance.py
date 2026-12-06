@@ -221,6 +221,43 @@ def verify_distinct_registration(browser, original_id):
         context.close()
 
 
+def verify_guarantor_registration(browser):
+    def find_guarantor(page):
+        page.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(page, "Legal name", "Synthetic Browser Guarantor")
+        field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
+        result = click_method(page, "Search patients", "search_candidates")
+        assert result["items"] == [] and len(result["guarantors"]) == 1
+        expect(page.get_by_text("Synthetic Browser Guarantor", exact=True)).to_be_visible()
+
+    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
+    try:
+        find_guarantor(page)
+        expect(button(page, "Register this guarantor")).to_have_count(0)
+        button(page, "Verify identity").click()
+        expect(button(page, "Confirm verification")).to_be_disabled()
+        field(page, "Source evidence reference", "synthetic-browser-review-artifact")
+        evidence = click_method(page, "Confirm verification", "verify_guarantor_match")
+        assert evidence["evidence_ref"]
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        find_guarantor(page)
+        expect(button(page, "Verify identity")).to_have_count(0)
+        button(page, "Register this guarantor").click()
+        field(page, "Verification reference", evidence["evidence_ref"])
+        registered = click_method(page, "Add patient role", "register_patient")
+        assert registered["party_id"] == "synthetic-bound-guarantor-browser"
+        expect(page.get_by_role("heading", name="Selected patient")).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed named guarantor verification and patient-role promotion.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -283,6 +320,7 @@ def main():
         context.close()
 
         verify_distinct_registration(browser, patient["patient_id"])
+        verify_guarantor_registration(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

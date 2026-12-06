@@ -25,6 +25,7 @@ REGISTRAR = "synthetic.registrar@registry.test"
 RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
 OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
+GUARANTOR_READER = "synthetic.guarantor-reader@registry.test"
 SETUP_ONLY = "synthetic.setup@registry.test"
 SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
 SETUP_ROLE = "OpenPractice Practice Administrator"
@@ -69,6 +70,8 @@ GUARANTOR_ACCOUNT = "synthetic-bound-guarantor-account"
 GUARANTOR_CHILD = "synthetic-bound-guarantor-child"
 GUARANTOR_NAME = {"single": "Synthetic Existing Guarantor"}
 GUARANTOR_VERIFIER = "synthetic-bound-registry-guarantor-verifier"
+GUARANTOR_READER_BINDING = "synthetic-bound-guarantor-reader"
+OTHER_GUARANTOR_OFFICE = "synthetic-bound-other-guarantor-office"
 
 
 def read_password():
@@ -138,6 +141,7 @@ def seed(site, sites_path):
         seed_user(frappe, RACE_REGISTRAR, password)
         seed_user(frappe, OTHER_REGISTRAR, password)
         seed_user(frappe, OFFICE_REGISTRAR, password)
+        seed_user(frappe, GUARANTOR_READER, password)
         seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
         seed_user(frappe, SYSTEM_MANAGER, password, role="System Manager")
         seed_user(frappe, DESK_ONLY, password, role="OpenPractice Scheduler")
@@ -371,6 +375,7 @@ def verify_setup_binding(site, sites_path):
             ("patient.contact.update", scope.primary_office),
             ("patient.coverage.update", scope.primary_office),
             ("patient.guarantor.update", scope.primary_office),
+            ("patient.guarantor.read", scope.primary_office),
             ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
@@ -392,12 +397,25 @@ def verify_setup_binding(site, sites_path):
                 roster_binding=reader.name, role=ROLE, capability=capability,
                 office=scope.primary_office, active=1,
             )
+        insert_fixture(
+            frappe, "Registry Roster Binding", GUARANTOR_READER_BINDING, user=GUARANTOR_READER,
+            practice=scope.name, party_id="synthetic-guarantor-reader-actor", actor_kind="human", active=1,
+        )
+        insert_fixture(
+            frappe, "Registry Staff Grant", "synthetic-guarantor-relationship-read", roster_binding=GUARANTOR_READER_BINDING,
+            role="guarantor_reader", capability="patient.guarantor.read", office=scope.primary_office, active=1,
+        )
+        insert_fixture(frappe, "Registry Office", OTHER_GUARANTOR_OFFICE, practice=scope.name, active=1)
         payer = parse_identity({"single": "Synthetic Denver Payer"}, SYNTHETIC_DOB)
         insert_fixture(
             frappe, "Registry Party", SCOPE_PAYER, practice=scope.name, kind="organization",
             legal_name_json=json.dumps(payer["legal_name"]), legal_name_key=payer["match_key"],
         )
-        for suffix, name in (("", GUARANTOR_NAME), ("-browser", {"single": "Synthetic Browser Guarantor"})):
+        for suffix, name, office in (
+            ("", GUARANTOR_NAME, scope.primary_office),
+            ("-browser", {"single": "Synthetic Browser Guarantor"}, scope.primary_office),
+            ("-other-office", {"single": "Synthetic Other Office Guarantor"}, OTHER_GUARANTOR_OFFICE),
+        ):
             guarantor = parse_identity(name, SYNTHETIC_DOB)
             insert_fixture(
                 frappe, "Registry Party", GUARANTOR + suffix, practice=scope.name, kind="person",
@@ -411,7 +429,7 @@ def verify_setup_binding(site, sites_path):
             )
             insert_fixture(
                 frappe, "Registry Patient Role", GUARANTOR_CHILD + suffix, practice=scope.name,
-                office=scope.primary_office, party=child_party.name, active=1,
+                office=office, party=child_party.name, active=1,
                 revision_token="synthetic-child-revision", administrative_sex="unknown",
             )
             insert_fixture(
@@ -699,6 +717,20 @@ if __name__ == PROBE_MODULE:
             assert detail["verified_by"] == proof.verifier
             assert detail["source_ref"] == proof.source_ref
             audit.verify_practice(practice)
+        elif action == "inspect-guarantor-role-read":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            events = [
+                json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                for row in frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            ]
+            direct, = [event for event in events if event["actor_id"] == GUARANTOR_READER_BINDING]
+            assert direct["action"] == "read_patient" and direct["reason_code"] == "guarantor_role"
+            assert direct["role"] == "guarantor_reader" and direct["source"] == "staff_api"
+            assert set(direct["subjects"]) == {GUARANTOR, GUARANTOR_ASSIGNMENT, patient_id}
+            assert any(event["action"] == "read_patient"
+                       and {GUARANTOR_CHILD, GUARANTOR, patient_id} <= set(event["subjects"])
+                       for event in events)
+            audit.verify_practice(practice)
         elif action == "inspect-existing-guarantor-assignment":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assigned = frappe.get_doc("Registry Guarantor Assignment", {"practice": practice, "patient": patient_id})
@@ -977,8 +1009,12 @@ def check_http(base_url, site, sites_path):
     desk_only = HttpSession(base_url, site)
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
-    check_guarantor_reuse(registrar, office_staff, other_staff, manager)
-    check_guarantor_assignment(registrar, office_staff, manager)
+    dual_role_patient = check_guarantor_reuse(registrar, office_staff, other_staff, manager)
+    expired_assignment = check_guarantor_assignment(registrar, office_staff, manager)
+    role_reader = HttpSession(base_url, site)
+    role_reader.login(GUARANTOR_READER, password)
+    check_guarantor_role_read(registrar, role_reader, office_staff, other_staff, setup_only, manager,
+                              dual_role_patient, expired_assignment)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1260,6 +1296,7 @@ def check_guarantor_reuse(registrar, verifier, other_staff, manager):
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-guarantor-reuse", patient_id=patient["patient_id"])
     print("PASS: Verified guarantor reuse preserves party, relationship and named verifier audit")
+    return patient["patient_id"]
 
 
 def check_guarantor_assignment(registrar, read_only, manager):
@@ -1317,6 +1354,38 @@ def check_guarantor_assignment(registrar, read_only, manager):
     assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
     run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
     print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
+
+    return old["party_id"], old["version_id"]
+
+
+def check_guarantor_role_read(registrar, role_reader, read_only, other_staff, setup_only, manager,
+                              patient_id, expired_assignment):
+    practice = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+    request = {"practice_id": practice, "role_kind": "guarantor", "party_id": GUARANTOR,
+               "relationship_id": GUARANTOR_ASSIGNMENT}
+    projection = api_ok(role_reader, "read_role_party", request)
+    assert projection == {"party_id": GUARANTOR, "role_kind": "guarantor", "legal_name": GUARANTOR_NAME,
+                          "relationship_id": GUARANTOR_ASSIGNMENT, "relationship": "parent",
+                          "effective_on": "2025-01-01"}
+    api_error(role_reader, "read_patient", {"practice_id": practice, "patient_id": patient_id},
+              status=403, code="permission_denied")
+    for denied in (read_only, other_staff, setup_only):
+        api_error(denied, "read_role_party", request, status=403, code="permission_denied")
+    expired_party, expired_link = expired_assignment
+    for target in (
+        {"party_id": GUARANTOR + "-browser"},
+        {"relationship_id": "synthetic-unknown-guarantor-link"},
+        {"party_id": GUARANTOR + "-other-office", "relationship_id": GUARANTOR_ASSIGNMENT + "-other-office"},
+        {"party_id": expired_party, "relationship_id": expired_link},
+    ):
+        api_error(role_reader, "read_role_party", {**request, **target}, status=404, code="not_found")
+    dependent = api_ok(registrar, "read_patient", {"practice_id": practice, "patient_id": GUARANTOR_CHILD,
+                                                   "include_staff_actions": True})
+    assert dependent["guarantor_names"] == {GUARANTOR: GUARANTOR_NAME}
+    assert dependent["guarantor_relationship_id"] == GUARANTOR_ASSIGNMENT
+    run_audit_fixture(manager, "inspect-guarantor-role-read", patient_id=patient_id)
+    print("PASS: Guarantor role reads disclose only the assigned role and audit the related patient record")
+
 
 
 def check_existing_guarantor_assignment(registrar, verifier, manager):

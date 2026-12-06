@@ -796,6 +796,10 @@ if __name__ == PROBE_MODULE:
             "retired-retraction": (STAYING_RECORD, "2025-06-04", "synthetic-original-encounter", "retracted"),
             "ended-link-retraction": (DUPLICATE_RECORD, "2025-06-01", "synthetic-original-encounter", "retracted"),
         }
+        if action in {"lifecycle-prior-service", "lifecycle-after-cutoff"}:
+            patient = frappe.db.get_value("Registry Patient Role", {"practice": practice, "party": GUARANTOR}, "name")
+            day = "2025-02-14" if action == "lifecycle-prior-service" else "2025-02-17"
+            facts[action] = (patient, day, "synthetic-lifecycle-encounter", "new")
         patient, day, encounter, event = facts[action]
         result = charge_reconciliation.assess_fact(actor, {
             "patient_id": patient, "service_on": day, "encounter_ref": encounter,
@@ -1558,6 +1562,35 @@ if __name__ == PROBE_MODULE:
                 for event in holds
             )
             audit.verify_practice(practice)
+        elif action in {"seed-patient-lifecycle", "inspect-patient-lifecycle"}:
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            if action == "seed-patient-lifecycle":
+                office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+                insert_fixture(frappe, "Registry Staff Grant", "synthetic-office-lifecycle",
+                               roster_binding="synthetic-registered-practice-roster",
+                               capability="patient.lifecycle", role=ROLE, office=office, active=1)
+                insert_fixture(frappe, "Registry Retirement Evidence", "synthetic-lifecycle-evidence",
+                               practice=practice, patient=patient_id, source_ref="synthetic-lifecycle-ledger",
+                               valid_until=datetime(2099, 1, 1), activity_complete=1, open_balance=1,
+                               claim_in_flight=1, ehr_state="active", ehr_target="synthetic-lifecycle-ehr")
+            else:
+                ledger = frappe.get_doc("Registry Retirement Evidence", "synthetic-lifecycle-evidence")
+                assert (ledger.patient, ledger.open_balance, ledger.claim_in_flight, ledger.ehr_state,
+                        ledger.ehr_target) == (patient_id, 1, 1, "active", "synthetic-lifecycle-ehr")
+                assignment = frappe.get_doc("Registry Guarantor Assignment", GUARANTOR_ASSIGNMENT)
+                assert (assignment.patient, assignment.guarantor_party, assignment.account_ref,
+                        assignment.relationship, assignment.effective_through) == (
+                    GUARANTOR_CHILD, GUARANTOR, GUARANTOR_ACCOUNT, "parent", None,
+                )
+                events = [
+                    json.loads(raw) if isinstance(raw, str) else raw
+                    for (raw,) in frappe.db.get_values("Registry Audit Event", {"practice": practice}, "metadata")
+                ]
+                for operation in ("deactivate_patient", "reactivate_patient"):
+                    event, = [e for e in events if e["action"] == operation and patient_id in e["subjects"]]
+                    assert event["actor_id"] == "synthetic-registered-practice-roster"
+                    assert event["values"]["before"] and event["values"]["after"]
+                audit.verify_practice(practice)
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assert practice
@@ -1945,6 +1978,7 @@ def check_http(base_url, site, sites_path):
     check_retired_encounter_charge(registrar, role_reader, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
+    check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
 
 
 
@@ -2638,6 +2672,53 @@ def check_retired_encounter_charge(manager_view, biller, manager):
         run_audit_fixture(manager, "inspect-duplicate-encounter-reconciliation", patient_id=work)
     assert assess_fixture_charge(biller, "retired-correction") == correction
     print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
+
+
+def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
+    run_audit_fixture(manager, "seed-patient-lifecycle", patient_id=patient_id)
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    patient = {"practice_id": scope["practice_id"], "patient_id": patient_id}
+    original = api_ok(registrar, "read_patient", patient)
+    command = {**patient, "expected_revision": original["revision"],
+               "effective_on": "2025-02-16", "reason_code": "deceased"}
+    api_error(ungranted, "deactivate_patient", command, status=403, code="permission_denied",
+              key="synthetic-lifecycle-ungranted")
+    api_error(registrar, "deactivate_patient", {**command, "reason_code": "duplicate"}, status=400,
+              code="invalid_request", key="synthetic-lifecycle-duplicate")
+    inactive = api_ok(registrar, "deactivate_patient", command, key="synthetic-lifecycle-deactivate")
+    assert inactive["patient_id"] == patient_id and inactive["deactivated_on"] == "2025-02-16"
+    assert not inactive["active"] and inactive["deactivation_reason"] == "deceased"
+    assert inactive["review_work_ids"]
+    assert api_ok(registrar, "deactivate_patient", command, key="synthetic-lifecycle-deactivate") == inactive
+    api_error(registrar, "deactivate_patient", {**command, "reason_code": "other"}, status=409,
+              code="idempotency_conflict", key="synthetic-lifecycle-deactivate")
+
+    locations = api_ok(registrar, "list_sessions", {**scope, "day": "2025-02-16"})["locations"]
+    location = next(row["location_id"] for row in locations if row["kind"] == "clinic")
+    booking = {**scope, "patient_id": patient_id, "location_id": location,
+               "mode": "in-person", "time": "16:10"}
+    for day in ("2025-02-14", "2025-02-16"):
+        visit = api_ok(registrar, "book_session", {**booking, "day": day})
+        assert visit["patient_id"] == patient_id
+    api_error(registrar, "book_session", {**booking, "day": "2025-02-17"}, status=409, code="patient_inactive")
+    assert assess_fixture_charge(biller, "lifecycle-prior-service") == {
+        "status": "normal_finalization", "work_ids": [],
+    }
+    assert assess_fixture_charge(biller, "lifecycle-after-cutoff") == {
+        "status": "patient_inactive", "work_ids": [],
+    }
+
+    restoration = {**patient, "expected_revision": inactive["revision"], "effective_on": "2025-02-18"}
+    restored = api_ok(registrar, "reactivate_patient", restoration, key="synthetic-lifecycle-reactivate")
+    assert restored["active"] and restored["patient_id"] == patient_id and restored["revision"] != inactive["revision"]
+    assert api_ok(registrar, "reactivate_patient", restoration, key="synthetic-lifecycle-reactivate") == restored
+    api_ok(registrar, "book_session", {**booking, "day": "2025-02-18"})
+    api_error(registrar, "book_session", {**booking, "day": "2025-02-17"}, status=409, code="patient_inactive")
+    assert assess_fixture_charge(biller, "lifecycle-after-cutoff")["status"] == "patient_inactive"
+    child = api_ok(registrar, "read_patient", {**patient, "patient_id": GUARANTOR_CHILD})
+    assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
+    run_audit_fixture(manager, "inspect-patient-lifecycle", patient_id=patient_id)
+    print("PASS: Dated lifecycle preserves activity, ledger evidence and distinct roles with anchored attribution")
 
 
 def check_link_boundary_effects(registrar, link_signer, split_signer, manager):

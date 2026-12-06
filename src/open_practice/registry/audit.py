@@ -532,7 +532,12 @@ def commit_and_anchor(practice_id):
 
 
 def verify_practice(practice_id):
-    """Verify the full trail and require the independently published head."""
+    """Verify the complete published trail and return its sequence."""
+    return verified_checkpoint(practice_id)[0]
+
+
+def verified_checkpoint(practice_id):
+    """Verify the complete trail and return its independently published coordinate."""
     _lock_practice(practice_id)
     try:
         with _open_anchor(_anchor_path(practice_id)) as stream:
@@ -543,6 +548,6 @@ def verify_practice(practice_id):
             removals = _removal_frames(events)
             if removals and _independent_removals(stream, practice_id) != removals:
                 raise AuditUnavailable("Registry restore evidence does not match the audit trail.")
-            return latest[0]
+            return latest
     except OSError:
         raise AuditUnavailable("Registry audit anchor is unavailable.") from None

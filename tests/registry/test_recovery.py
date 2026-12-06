@@ -15,6 +15,20 @@ with patch.dict("sys.modules", {"frappe": Mock()}):
     from open_practice.registry import recovery
 
 
+class RestoredStore(RedactionStore):
+    def get_value(self, doctype, name, fields, **kwargs):
+        if isinstance(name, dict):
+            for (kind, record_id), row in (self.records | self.pending).items():
+                if kind == doctype and (kind, record_id) not in self.deleted and self.matches(row, name):
+                    return super().get_value(doctype, record_id, fields, **kwargs)
+            return None
+        return super().get_value(doctype, name, fields, **kwargs)
+
+    def delete(self, doctype, filters):
+        if self.get_value(doctype, filters, "name") is not None:
+            self.deleted.add((doctype, filters["name"]))
+
+
 class RegistryRecoveryTests(TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -22,14 +36,18 @@ class RegistryRecoveryTests(TestCase):
         self.actor = RegistryActor("synthetic-reviewer", "synthetic-staff-party", "registry_reviewer",
                                    "synthetic-practice", "synthetic-office")
         self.practice = self.actor.practice_id
-        self.store = RedactionStore(str(Path(directory.name).resolve()))
+        self.store = RestoredStore(str(Path(directory.name).resolve()))
         self.store.conf["registry_recovery_quarantine"] = 1
         self.store.local = SimpleNamespace(request=None)
+        self.store.flags = SimpleNamespace(disable_traceback=False)
         self.store.db.rollback.side_effect = self.store.rollback
         for module in (audit, recovery):
             override = patch.object(module, "frappe", self.store)
             override.start()
             self.addCleanup(override.stop)
+        shared_audit = patch.object(recovery, "audit", audit)
+        shared_audit.start()
+        self.addCleanup(shared_audit.stop)
         audit.initialize_practice_anchor(self.practice)
 
     def audited_value(self, owner, label):
@@ -49,7 +67,9 @@ class RegistryRecoveryTests(TestCase):
             ["Registry Patient Role", PATIENT],
         ]
         for doctype, name in inventory:
-            self.store.records[doctype, name] = {"name": name, "practice": self.practice}
+            self.store.records[doctype, name] = {
+                "name": name, "practice": self.practice, "patient": PATIENT, "party": "synthetic-source-party",
+            }
         snapshot = deepcopy(self.store.records)
         anchor = audit._anchor_path(self.practice)
         old_anchor = anchor.read_bytes()
@@ -98,15 +118,17 @@ class RegistryRecoveryTests(TestCase):
         audit._anchor_path(self.practice).write_bytes(previous)
         self.assertEqual(audit.verify_practice(self.practice), 2)
         before = deepcopy(self.store.records)
-        with self.assertRaises(recovery.RecoveryUnavailable):
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "does not match the trusted checkpoint"):
             self.replay(expected)
         self.assertEqual(self.store.records, before)
 
     def test_uncovered_audit_sequence_refuses_before_any_mutation(self):
         expected, _, _, _, _ = self.prepare_older_snapshot(gap=True)
         before = deepcopy(self.store.records)
-        with self.assertRaises(recovery.RecoveryUnavailable):
+        self.store.db.delete.reset_mock()
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover the restored audit sequence"):
             self.replay(expected)
+        self.store.db.delete.assert_not_called()
         self.assertEqual(self.store.records, before)
         self.assertEqual(self.store.pending, {})
         self.assertEqual(self.store.deleted, set())
@@ -133,12 +155,25 @@ class RegistryRecoveryTests(TestCase):
         self.store.conf["registry_recovery_quarantine"] = 0
         recovery.require_serving()
 
+    def test_signed_inventory_cannot_remove_a_row_rebound_to_another_patient(self):
+        expected, _, _, _, _ = self.prepare_older_snapshot()
+        changed = self.store.records["Registry Contact Version", "synthetic-patient-contact"]
+        changed["patient"] = GUARANTOR
+        snapshot = deepcopy(self.store.records)
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "evidence failed verification"):
+            self.replay(expected)
+        self.assertEqual(self.store.records, snapshot)
+        self.assertEqual(self.store.pending, {})
+        self.assertEqual(self.store.deleted, set())
+
     def test_failed_integrity_check_after_replay_rolls_back_deletions_and_events(self):
         expected, _, _, guarantor_ref, _ = self.prepare_older_snapshot()
         self.store.records.pop(("Registry Audit Key", guarantor_ref["value_id"]))
         before = deepcopy(self.store.records)
-        with self.assertRaises(recovery.RecoveryUnavailable):
+        self.store.db.delete.reset_mock()
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "evidence failed verification"):
             self.replay(expected)
+        self.store.db.delete.assert_any_call("Registry Patient Role", {"name": PATIENT, "practice": self.practice})
         self.assertEqual(self.store.records, before)
         self.assertEqual(self.store.pending, {})
         self.assertEqual(self.store.deleted, set())

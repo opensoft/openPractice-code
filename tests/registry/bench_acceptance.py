@@ -2039,6 +2039,7 @@ def check_http(base_url, site, sites_path):
     check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
     check_hard_delete_eligibility(registrar, office_staff, other_staff, manager, sites_path)
     check_hard_delete_removal(registrar, office_staff, manager)
+    check_backup_replay(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
@@ -2249,6 +2250,160 @@ def check_hard_delete_removal(registrar, verifier, manager):
             assert remaining["guarantor"] == {"party_id": patient["party_id"], "relationship": "parent"}
         run_audit_fixture(manager, "inspect-guarded-removal:" + patient["party_id"], patient_id=patient_id)
     print("PASS: Guarded hard deletion removes an eligible role and preserves an independent guarantor")
+
+
+def check_backup_replay(registrar, reviewer, manager, sites_path):
+    """Restore and verify a real encrypted, pre-removal snapshot on a second site."""
+    from subprocess import check_output, run
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import frappe
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+
+    from open_practice.registry import audit, recovery
+
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    practice = scope["practice_id"]
+    sites_path = Path(sites_path).resolve()
+    bench_dir = sites_path.parent
+
+    def register(label):
+        identity = {"practice_id": practice, "legal_name": {"single": "Synthetic Recovery " + label},
+                    "birth_date": SYNTHETIC_DOB}
+        match = api_ok(registrar, "search_candidates", identity)
+        return api_ok(registrar, "register_patient", {
+            **identity, **scope, "administrative_sex": "unknown", "registration_mode": "new_party",
+            "match_check": match["match_check"],
+        }, key="synthetic-recovery-register-" + label)
+
+    patient, dependent = register("Guarantor"), register("Dependent")
+    subject = {"practice_id": practice, "patient_id": patient["patient_id"]}
+    contact = api_ok(registrar, "change_patient_fact", fact_request(
+        subject, patient["revision"], "email", "2025-02-13",
+        values={"address": "synthetic-removed-recovery@registry.test"},
+    ), key="synthetic-recovery-patient-contact")
+    updated = api_ok(registrar, "change_patient_fact", fact_request(
+        subject, contact["revision"], "guarantor_assignment", "2025-02-14", values={"relationship": "self"},
+    ), key="synthetic-recovery-self-assignment")
+    run_audit_fixture(manager, "seed-independent-guarantor:" + dependent["patient_id"], patient_id=patient["patient_id"])
+    run_audit_fixture(manager, "seed-clear-lifetime", patient_id=patient["patient_id"])
+    proposal = {**subject, "expected_revision": updated["revision"], "reason_code": "recorded_in_error"}
+    review = api_ok(registrar, "open_review", {
+        "practice_id": practice, "kind": "hard_delete",
+        "proposed_action": {key: value for key, value in proposal.items() if key != "practice_id"},
+    }, key="synthetic-recovery-review")
+    comparison = api_ok(reviewer, "read_review", {
+        "practice_id": practice, "kind": "hard_delete", "review_id": review["review_id"],
+    })
+    assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]["retained"]
+
+    def bench(site_name, *args):
+        run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
+
+    restored_site = "registry-recovery.localhost"
+    with TemporaryDirectory(prefix="openpractice-recovery-") as temporary:
+        work = Path(temporary)
+        backup = work / "database-enc.sql.gz"
+        anchor_dir = work / "independent-anchor"
+        anchor_dir.mkdir(mode=0o700)
+
+        frappe.init(site=registrar.site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            frappe.db.set_single_value("System Settings", "encrypt_backup", 1)
+            frappe.db.commit()
+        finally:
+            frappe.destroy()
+        bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(backup),
+              "--ignore-backup-conf")
+        assert "AES" in check_output(["file", "-b", str(backup)], text=True), "Backup encryption was not verified."
+
+        receipt = api_ok(reviewer, "hard_delete_patient", {
+            **proposal, "review_id": review["review_id"], "review_revision": review["review_revision"],
+            "confirmed_scope": True, "comparison": comparison["comparison"],
+        }, key="synthetic-recovery-removal")
+        frappe.init(site=registrar.site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            expected_sequence, expected_digest = audit.verified_checkpoint(practice)
+            source_anchor = audit._anchor_path(practice)
+            anchor_bytes = source_anchor.read_bytes()
+            target_anchor = anchor_dir / source_anchor.name
+            target_anchor.write_bytes(anchor_bytes)
+            target_anchor.chmod(0o600)
+            recovery_configuration = {
+                "registry_audit_key": frappe.conf.registry_audit_key,
+                "backup_encryption_key": frappe.conf.backup_encryption_key,
+                "registry_audit_anchor_dir": str(anchor_dir),
+                "registry_recovery_quarantine": 1,
+            }
+            assert recovery_configuration["backup_encryption_key"]
+        finally:
+            frappe.destroy()
+
+        password = os.environ["REGISTRY_DB_ROOT_PASSWORD"]
+        run(["bench", "new-site", restored_site, "--mariadb-user-host-login-scope=%",
+             "--db-root-password", password, "--admin-password", read_password()], check=True, cwd=bench_dir)
+        config_path = sites_path / restored_site / "site_config.json"
+        target_config = json.loads(config_path.read_text(encoding="utf-8"))
+        config_path.write_text(json.dumps({**target_config, **recovery_configuration}), encoding="utf-8")
+        config_path.chmod(0o600)
+        bench(restored_site, "restore", str(backup), "--db-root-password", password)
+        assert "AES" in check_output(["file", "-b", str(backup)], text=True), "Restore left the backup unsealed."
+
+        def assert_quarantine():
+            from frappe import app
+
+            with patch.object(app, "_sites_path", str(sites_path)):
+                response = Client(app.application, Response).get(
+                    "/api/method/ping", headers={"X-Frappe-Site-Name": restored_site},
+                )
+            assert response.status_code == 503, f"Expected recovery quarantine, got HTTP {response.status_code}."
+
+        assert_quarantine()
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            assert frappe.local.site == restored_site
+            assert frappe.db.exists("Registry Patient Role", patient["patient_id"])
+            removal_evidence = audit.removal_record(practice, receipt["tombstone_id"])
+            refs = removal_evidence["events"][0]["redactions"]
+            assert refs and all(frappe.db.exists("Registry Audit Value", ref["value_id"]) for ref in refs)
+            try:
+                audit.verify_practice(practice)
+            except audit.AuditUnavailable:
+                frappe.db.rollback()
+            else:
+                raise AssertionError("The old backup matched the newer independent audit checkpoint.")
+
+            request = {"expected_sequence": expected_sequence, "expected_digest": expected_digest}
+            replayed = recovery.replay_patient_removals(practice, **request)
+            assert replayed["replayed_tombstones"] == [receipt["tombstone_id"]]
+            assert audit.verified_checkpoint(practice) == (expected_sequence, expected_digest)
+            assert recovery.replay_patient_removals(practice, **request)["replayed_tombstones"] == []
+            assert not frappe.db.exists("Registry Patient Role", patient["patient_id"])
+            assert not frappe.db.exists("Registry Contact Version", {"patient": patient["patient_id"]})
+            for ref in refs:
+                assert not frappe.db.exists("Registry Audit Value", ref["value_id"])
+                assert not frappe.db.exists("Registry Audit Key", ref["value_id"])
+            assert frappe.db.exists("Registry Party", patient["party_id"])
+            assert frappe.db.exists("Registry Guarantor Assignment", {
+                "practice": practice, "patient": dependent["patient_id"], "guarantor_party": patient["party_id"],
+                "relationship": "parent",
+            })
+            account = frappe.db.get_value("Registry Guarantor Account", {
+                "practice": practice, "party": patient["party_id"],
+            }, "contact_value")
+            assert account == "synthetic-independent@registry.test"
+        finally:
+            frappe.destroy()
+        assert_quarantine()
+        assert target_anchor.read_bytes() == anchor_bytes
+    print("PASS: Encrypted pre-delete backup restores under HTTP quarantine and replays only the signed removal.")
 
 
 def check_registration_race(registrar, password, sites_path):

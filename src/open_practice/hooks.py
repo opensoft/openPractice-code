@@ -35,6 +35,7 @@ has_permission = {
                                       ".openpractice_desk_appointment.legacy_has_permission",
 }
 
+before_request = ["open_practice.registry.recovery.require_serving"]
 after_request = ["open_practice.registry.api.v1.prevent_cache"]
 
 on_login = [

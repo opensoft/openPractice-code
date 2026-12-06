@@ -1,0 +1,21 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Role Review Work",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": ["practice", "patient", "office", "source_event", "role_kind", "role_ref", "owner_roster", "state", "due_at"],
+  "fields": [
+    {"fieldname": "practice", "fieldtype": "Link", "label": "Practice", "options": "Registry Practice", "reqd": 1},
+    {"fieldname": "patient", "fieldtype": "Link", "label": "Patient Role", "options": "Registry Patient Role", "reqd": 1, "search_index": 1},
+    {"fieldname": "office", "fieldtype": "Link", "label": "Office", "options": "Registry Office", "reqd": 1},
+    {"fieldname": "source_event", "fieldtype": "Data", "label": "Lifecycle Event", "reqd": 1},
+    {"fieldname": "role_kind", "fieldtype": "Data", "label": "Role or Link Kind", "reqd": 1},
+    {"fieldname": "role_ref", "fieldtype": "Data", "label": "Role or Link Reference", "reqd": 1},
+    {"fieldname": "owner_roster", "fieldtype": "Link", "label": "Review Owner", "options": "Registry Roster Binding", "reqd": 1, "search_index": 1},
+    {"fieldname": "state", "fieldtype": "Select", "label": "State", "options": "open", "reqd": 1},
+    {"fieldname": "due_at", "fieldtype": "Datetime", "label": "Due At", "reqd": 1}
+  ],
+  "permissions": []
+}

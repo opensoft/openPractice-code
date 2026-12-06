@@ -1,3 +1,4 @@
+from collections import defaultdict
 import json
 import re
 from hashlib import sha256
@@ -50,8 +51,12 @@ class OpenPracticeClaimBatch(Document):
             control_number = first_control + int(self.name.removeprefix("OPB-")) - 1
             now = now_datetime()
             roster = load_site_roster()
+            service_dates = defaultdict(set)
+            for case in cases:
+                service_dates[case["subscriber_ref"]].add(case["service_date"])
             registry_identities = {
-                ref: load_site_registry_identity(ref) for ref in sorted({case["subscriber_ref"] for case in cases})
+                ref: load_site_registry_identity(ref, service_dates=service_dates[ref])
+                for ref in sorted(service_dates)
             }
             data = prepare_test_batch(
                 settings.as_dict(), cases, control_number=control_number, now=now, roster=roster,

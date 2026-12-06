@@ -5,6 +5,7 @@
   "autoname": "hash",
   "engine": "InnoDB",
   "field_order": [
+    "purpose",
     "practice",
     "patient",
     "office",
@@ -22,6 +23,12 @@
     "decision_revision"
   ],
   "fields": [
+    {
+      "fieldname": "purpose",
+      "fieldtype": "Select",
+      "label": "Review Purpose",
+      "options": "\npatient_lifecycle"
+    },
     {
       "fieldname": "practice",
       "fieldtype": "Link",

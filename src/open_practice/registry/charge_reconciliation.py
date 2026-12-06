@@ -85,6 +85,8 @@ def _retired_into(practice, prior, patient):
 
 def assess_fact(actor, fact, *, tokens, request_id):
     """Evaluate a fact from the owning EHR adapter, without writing billing facts."""
+    from . import lifecycle
+
     closed_fields(fact, {"patient_id", "service_on", "encounter_ref", "fact_ref", "event"}, {"filing_on"})
     practice = actor.practice_id
     patient = patients.get_patient(practice, opaque_id(fact["patient_id"]))
@@ -97,6 +99,8 @@ def assess_fact(actor, fact, *, tokens, request_id):
         raise ApiFault(400, "invalid_request")
     if not patient["active"] and fact["event"] == "retracted":
         return {"status": "pointer_only", "work_ids": []}
+    if fact["event"] != "retracted" and not lifecycle.allows_activity(practice, patient_id, service_on):
+        return {"status": "patient_inactive", "work_ids": []}
 
     now = reviews.work_now()
     protected = charge_parties(practice, patient["party_id"]) - {patient["party_id"]}

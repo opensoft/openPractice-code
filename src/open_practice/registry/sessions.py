@@ -9,7 +9,7 @@ from open_practice import frappe_session_desk as desk
 from open_practice.session_desk import TransitionConflict
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
-from . import audit
+from . import audit, lifecycle
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
 
@@ -67,13 +67,7 @@ def _visit(practice, office, appointment):
 
 
 def _allows_activity(practice, office, patient, day):
-    role = frappe.db.get_value(
-        "Registry Patient Role", {"name": patient, "practice": practice, "office": office},
-        ["active", "deactivated_on"], as_dict=True, for_update=True,
-    )
-    if not role:
-        raise ApiFault(404, "not_found")
-    if not role.active and (not role.deactivated_on or str(day) > str(role.deactivated_on)):
+    if not lifecycle.allows_activity(practice, patient, day, office=office):
         raise ApiFault(409, "patient_inactive")
 
 

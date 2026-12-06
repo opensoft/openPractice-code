@@ -35,7 +35,7 @@ class OpenPracticeBillingCase(Document):
     def before_submit(self):
         try:
             roster = load_site_roster()
-            identity = load_site_registry_identity(self.subscriber_ref)
+            identity = load_site_registry_identity(self.subscriber_ref, service_dates=(self.service_date,))
             case_to_claim(self.as_dict(), today=getdate(), roster=roster, registry_identity=identity)
         except ValueError as error:
             frappe.throw(str(error))

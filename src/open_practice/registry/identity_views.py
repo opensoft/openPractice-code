@@ -71,13 +71,16 @@ class StaffIdentityGroups:
             rows = frappe.db.get_values(
                 "Registry Patient Role",
                 {"practice": self.practice, "party": ["in", sorted(parties)]},
-                ["name", "party", "office", "active", "deactivated_on"], as_dict=True, for_update=True,
+                ["name", "party", "office", "active", "deactivated_on", "reactivated_on"], as_dict=True, for_update=True,
             )
             for row in rows:
                 actor = self.patient_readers.get(None) or self.patient_readers.get(row.office)
                 if actor is not None:
+                    periods = patients.closed_lifecycle_periods(self.practice, row.name) if row.deactivated_on else ()
                     members.append({"role_kind": "patient", "party_id": row.party,
-                                    "patient_id": row.name, "active": patients.role_active_on(row, self.day)})
+                                    "patient_id": row.name, "active": patients.role_active_on(
+                                        row, self.day, closed_periods=periods,
+                                    )})
                     subjects[actor, "linked_patient_identity"].update((row.party, row.name))
         if self.guarantor_readers:
             seen = set()

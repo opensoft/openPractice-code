@@ -103,11 +103,11 @@ def _route(practice, office, proposer_id, subject_party):
     return route_own_review(proposer, roster, proposer_parties=group)
 
 
-def _get(practice, review_id):
+def _get(practice, review_id, *, purpose=None):
     review = frappe.db.get_value(
         REVIEW, {"practice": practice, "name": opaque_id(review_id)}, "*", as_dict=True, for_update=True,
     )
-    if not review:
+    if not review or (review.purpose or None) != purpose:
         raise ApiFault(404, "not_found")
     return review
 
@@ -206,6 +206,7 @@ def list_coverage_reviews(actor, *, after, request_id):
     visible_proposers = {actor.roster_id, *(key for key, route in routes.items() if route.owner == actor.roster_id)}
     filters = {
         "practice": actor.practice_id, "office": actor.office_id, "state": "pending",
+        "purpose": ["is", "not set"],
         "proposer_roster": ["in", sorted(visible_proposers)],
     }
     if after is not None:
@@ -311,15 +312,20 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
         apply_coverage(patient, actor, command, review_id=review.name)
         if route.mode == "one_person":
             create_accountant_notice(review, actor, route, request_id)
+    return finish_review(review, actor, route, revision, decision, request_id)
+
+
+def finish_review(review, actor, route, revision, decision, request_id):
     changes = {
-        "state": state, "route": route.mode, "owner_roster": route.owner, "decider_roster": actor.roster_id,
+        "state": "approved" if decision == "approve" else "rejected",
+        "route": route.mode, "owner_roster": route.owner, "decider_roster": actor.roster_id,
         "decision_revision": revision, "revision": uuid4().hex,
     }
     frappe.db.set_value(REVIEW, review.name, changes)
     review.update(changes)
     audit.record_event(
         actor, action="decide_own_record", request_id=request_id,
-        subjects=[review.name, patient["patient_id"], patient["party_id"]],
+        subjects=[review.name, review.patient, review.subject_party],
         after={"decision": decision, "route": route.mode, "subject_role": "patient",
                "proposer_role": review.proposer_role, "roster": route.roster_evidence},
     )

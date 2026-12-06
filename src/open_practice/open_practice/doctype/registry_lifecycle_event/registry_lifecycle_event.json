@@ -1,0 +1,20 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Lifecycle Event",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": ["practice", "patient", "operation", "effective_on", "prior_cutoff", "reason_code", "intent_digest", "audit_ref"],
+  "fields": [
+    {"fieldname": "practice", "fieldtype": "Link", "label": "Practice", "options": "Registry Practice", "reqd": 1},
+    {"fieldname": "patient", "fieldtype": "Link", "label": "Patient Role", "options": "Registry Patient Role", "reqd": 1, "search_index": 1},
+    {"fieldname": "operation", "fieldtype": "Select", "label": "Operation", "options": "deactivate_patient\nreactivate_patient", "reqd": 1},
+    {"fieldname": "effective_on", "fieldtype": "Date", "label": "Effective On", "reqd": 1},
+    {"fieldname": "prior_cutoff", "fieldtype": "Date", "label": "Prior Cutoff"},
+    {"fieldname": "reason_code", "fieldtype": "Data", "label": "Reason"},
+    {"fieldname": "intent_digest", "fieldtype": "Data", "label": "Intent Digest", "reqd": 1, "length": 64},
+    {"fieldname": "audit_ref", "fieldtype": "Data", "label": "Audit Reference", "reqd": 1}
+  ],
+  "permissions": []
+}

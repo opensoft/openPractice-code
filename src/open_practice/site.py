@@ -28,12 +28,13 @@ def load_site_roster():
     return load_approved_synthetic_roster(path, frappe.conf.get("open_practice_novitas_roster_approval"))
 
 
-def load_site_registry_identity(subscriber_ref):
+def load_site_registry_identity(subscriber_ref, *, service_dates=()):
     """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
     config = frappe.conf.get("open_practice_novitas_registry")
     if config is None:
         return None
 
+    from open_practice.registry import lifecycle
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
     from open_practice.registry.transport import ApiFault, opaque_id
@@ -62,6 +63,8 @@ def load_site_registry_identity(subscriber_ref):
                             capability="patient.read", for_update=True)
     except RegistryAccessDenied:
         frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
+    if any(not lifecycle.allows_activity(practice, patient, day, office=role.office) for day in service_dates):
+        raise ValueError("The registry patient is inactive for the date of service.")
     party = frappe.db.get_value(
         "Registry Party", {"name": role.party, "practice": practice, "kind": "person"},
         ("legal_name_key", "birth_date"), as_dict=True, for_update=True,

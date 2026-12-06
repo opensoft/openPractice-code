@@ -265,7 +265,7 @@ def retire(payload, practice, request_id, *, tokens):
         return _hold(actor, action, "relationship_review_required", tokens=tokens, request_id=request_id)
 
     change = {"active": 0, "deactivated_on": action["effective_on"], "deactivation_reason": "duplicate",
-              "revision_token": uuid4().hex}
+              "reactivated_on": None, "revision_token": uuid4().hex}
     frappe.db.set_value("Registry Patient Role", duplicate["patient_id"], change)
     handoff = gateway_handoff.record_retirement(
         actor, duplicate["patient_id"], staying["patient_id"], review.name, action["effective_on"],

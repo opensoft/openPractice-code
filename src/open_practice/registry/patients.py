@@ -49,6 +49,7 @@ PATIENT_PARTY_JOIN = """
 IDENTITY_PROJECTION = """
     patient.name AS patient_id, party.name AS party_id, patient.office AS office_id,
     patient.revision_token AS revision, patient.active, patient.deactivated_on, patient.deactivation_reason,
+    patient.reactivated_on,
     party.legal_name_json, party.birth_date
 """
 
@@ -158,16 +159,30 @@ def parse_registration(request):
     return {**data, **parse_identity(data["legal_name"], data["birth_date"])}
 
 
-def role_active_on(row, day):
+def closed_lifecycle_periods(practice, patient):
+    import frappe
+
+    return frappe.db.get_values(
+        "Registry Lifecycle Event", {"practice": practice, "patient": patient, "operation": "reactivate_patient"},
+        ["prior_cutoff", "effective_on"], for_update=True,
+    )
+
+
+def role_active_on(row, day, *, closed_periods=()):
+    if any(str(cutoff) <= day < str(restored) for cutoff, restored in closed_periods):
+        return False
+    if row.get("reactivated_on") and day < str(row.reactivated_on):
+        return bool(row.deactivated_on and day < str(row.deactivated_on))
     return bool(row.active) or bool(row.deactivated_on and day < str(row.deactivated_on))
 
 
 def _identity_projection(row, practice_id):
     active = bool(row.active)
-    if not active and row.deactivated_on:
+    if row.deactivated_on or row.reactivated_on:
         from .fact_commands import practice_calendar_day
 
-        active = role_active_on(row, practice_calendar_day(practice_id))
+        periods = closed_lifecycle_periods(practice_id, row.patient_id)
+        active = role_active_on(row, practice_calendar_day(practice_id), closed_periods=periods)
     return {
         "patient_id": row.patient_id,
         "party_id": row.party_id,
@@ -255,13 +270,14 @@ def get_patient(practice_id, patient_id):
     if not rows:
         raise PatientNotFound("Patient role unavailable.")
     row = rows[0]
+    identity = _identity_projection(row, practice_id)
     return {
-        **_identity_projection(row, practice_id),
+        **identity,
         "practice_id": row.practice_id,
         "administrative_sex": row.administrative_sex,
         **{field: row[field] for field in OPTIONAL_FIELDS},
         **({"deactivated_on": str(row.deactivated_on), "deactivation_reason": row.deactivation_reason}
-           if row.deactivated_on else {}),
+           if row.deactivated_on and (not row.reactivated_on or not identity["active"]) else {}),
         "guarantor": {"party_id": row.party_id, "relationship": "self"},
         "coverages": [],
     }

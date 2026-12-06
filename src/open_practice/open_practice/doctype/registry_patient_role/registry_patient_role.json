@@ -12,6 +12,7 @@
     "active",
     "deactivated_on",
     "deactivation_reason",
+    "reactivated_on",
     "revision_token",
     "administrative_sex",
     "preferred_name",
@@ -59,6 +60,11 @@
       "fieldname": "deactivation_reason",
       "fieldtype": "Data",
       "label": "Deactivation Reason"
+    },
+    {
+      "fieldname": "reactivated_on",
+      "fieldtype": "Date",
+      "label": "Reactivated On"
     },
     {
       "fieldname": "revision_token",

@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, charge_reconciliation, contacts, coverage, duplicate_retirement, gateway_handoff, guarantor_registration, guarantors, identity_reviews, identity_views,
-    owner_escalations, patients,
+    lifecycle, lifecycle_reviews, owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     split_reviews, staff_workspace, subscribers,
 )
@@ -227,6 +227,7 @@ def _read(payload, practice, request_id):
     groups = [*contact_view.values(), current_coverage]
     if include_history:
         patient["coverage_history"] = coverage.project(patient, as_of=as_of, include_history=True)
+        patient["lifecycle_history"] = lifecycle.history(patient)
         groups.append(patient["coverage_history"])
         patient["guarantor_history"] = [guarantors.history_view(row) for row in assignments]
         groups.append(patient["guarantor_history"])
@@ -288,6 +289,7 @@ def _read(payload, practice, request_id):
     )
     _record(actor, "read_patient", request_id, list(dict.fromkeys([
         patient["patient_id"], *other_parties, *subscriber_parties, *current_assignment, *versions, *related_roles,
+        *(entry["event_id"] for entry in patient.get("lifecycle_history", [])),
     ])))
     if payload.get("include_identity_group"):
         group = _identity_groups(practice, _handle_key(), request_id, patient_readers=actors).disclose(patient["party_id"])
@@ -627,6 +629,15 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
 
 
 def _open_review(payload, practice, request_id):
+    if payload.get("kind") == lifecycle_reviews.KIND:
+        closed_fields(payload, {"practice_id", "kind", "proposed_action"})
+        command = lifecycle_reviews.read_command(payload["proposed_action"])
+        patient = patients.get_patient(practice, command["patient_id"])
+        actor = _lifecycle_actor(practice, patient["office_id"])
+        return lifecycle_reviews.open_review(
+            patient, actor, command, tokens=_handle_key(), request_id=request_id,
+            key=frappe.request.headers.get("Idempotency-Key"),
+        )
     if payload.get("kind") == duplicate_retirement.KIND:
         return duplicate_retirement.open_review(
             payload, practice, request_id, tokens=_handle_key(), key=frappe.request.headers.get("Idempotency-Key"),
@@ -647,6 +658,10 @@ def _open_review(payload, practice, request_id):
 
 
 def _read_review(payload, practice, request_id):
+    if payload.get("kind") == lifecycle_reviews.KIND:
+        closed_fields(payload, {"practice_id", "kind", "review_id"})
+        review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])
+        return lifecycle_reviews.read_review(review, actor, patient, tokens=_handle_key(), request_id=request_id)
     if payload.get("kind") == duplicate_retirement.KIND:
         return duplicate_retirement.read_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") == split_reviews.KIND:
@@ -660,6 +675,13 @@ def _read_review(payload, practice, request_id):
 
 
 def _decide_review(payload, practice, request_id):
+    if payload.get("kind") == lifecycle_reviews.KIND:
+        closed_fields(payload, {"practice_id", "kind", "review_id", "review_revision", "decision"})
+        review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])
+        return lifecycle_reviews.decide(
+            review, actor, patient, revision=payload["review_revision"], decision=payload["decision"],
+            tokens=_handle_key(), request_id=request_id,
+        )
     if payload.get("kind") == split_reviews.KIND:
         return split_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") in identity_reviews.KINDS:
@@ -690,6 +712,8 @@ def _list_coverage_reviews(payload, practice, request_id):
 
 def _review_capability(payload):
     kind = payload.get("kind")
+    if kind == lifecycle_reviews.KIND:
+        return lifecycle.CAPABILITY
     if kind == split_reviews.KIND:
         return split_reviews.CAPABILITY
     if kind == duplicate_retirement.KIND:
@@ -1045,6 +1069,63 @@ def list_active_identity_links(request=None):
 def _retire_duplicate(payload, practice, request_id):
     opaque_id(frappe.request.headers.get("Idempotency-Key"))
     return duplicate_retirement.retire(payload, practice, request_id, tokens=_handle_key())
+
+
+def _lifecycle_actor(practice, office):
+    actor = _actor_for(_actors(practice, lifecycle.CAPABILITY), office)
+    _actor_for(_actors(practice, "patient.read"), office)
+    return actor
+
+
+def _scoped_lifecycle_review(practice, review_id):
+    return lifecycle_reviews.scoped_review(practice, review_id, lambda office: _lifecycle_actor(practice, office))
+
+
+def _change_lifecycle(payload, practice, request_id, operation):
+    action = {key: value for key, value in payload.items() if key not in {"practice_id", "review_id", "review_revision"}}
+    command = lifecycle.parse_command(action, operation)
+    if {"review_id", "review_revision"} & payload.keys():
+        if not {"review_id", "review_revision"} <= payload.keys():
+            raise ApiFault(400, "invalid_request")
+        review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])
+        return lifecycle_reviews.decide(
+            review, actor, patient, revision=payload["review_revision"], decision="approve",
+            submitted_command=command, tokens=_handle_key(), request_id=request_id,
+        )
+    patient = patients.get_patient(practice, command["patient_id"])
+    actor = _lifecycle_actor(practice, patient["office_id"])
+    return lifecycle.execute(patient, actor, command, tokens=_handle_key(), request_id=request_id,
+                             key=frappe.request.headers.get("Idempotency-Key"))
+
+
+def _deactivate_patient(payload, practice, request_id):
+    return _change_lifecycle(payload, practice, request_id, lifecycle.DEACTIVATE)
+
+
+def _reactivate_patient(payload, practice, request_id):
+    return _change_lifecycle(payload, practice, request_id, lifecycle.REACTIVATE)
+
+
+@frappe.whitelist(methods=["POST"])
+def deactivate_patient(request=None):
+    return _response(_deactivate_patient, lifecycle.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def reactivate_patient(request=None):
+    return _response(_reactivate_patient, lifecycle.CAPABILITY)
+
+
+def _list_death_reviews(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    office = opaque_id(payload["office_id"])
+    actor = _lifecycle_actor(practice, office)
+    return lifecycle.list_role_work(actor, office, after=payload.get("after"), request_id=request_id)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_death_reviews(request=None):
+    return _response(_list_death_reviews, lifecycle.CAPABILITY, office_required=True)
 
 
 def _list_duplicate_work(payload, practice, request_id):

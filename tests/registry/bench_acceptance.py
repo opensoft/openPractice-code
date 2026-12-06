@@ -2755,6 +2755,11 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     api_ok(registrar, "book_session", {**booking, "day": "2025-02-18"})
     api_error(registrar, "book_session", {**booking, "day": "2025-02-17"}, status=409, code="patient_inactive")
     assert assess_fixture_charge(biller, "lifecycle-after-cutoff")["status"] == "patient_inactive"
+    history = api_ok(registrar, "read_patient", {**patient, "include_history": True})["lifecycle_history"]
+    assert [(row["operation"], row["effective_on"], row["reason_code"]) for row in history] == [
+        ("deactivate_patient", "2025-02-16", "deceased"), ("reactivate_patient", "2025-02-18", None),
+    ]
+    assert history[1]["prior_cutoff"] == "2025-02-16"
     child = api_ok(registrar, "read_patient", {**patient, "patient_id": GUARANTOR_CHILD})
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-patient-lifecycle", patient_id=patient_id)

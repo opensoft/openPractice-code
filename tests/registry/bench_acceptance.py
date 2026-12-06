@@ -100,6 +100,8 @@ LINK_RACE_NAME = {"single": "Synthetic Identity Link Race Guarantor"}
 BROWSER_REVIEW_NAME = {"single": "Synthetic Identity Review Jordan"}
 BROWSER_REVIEW_PATIENT = "synthetic-browser-identity-patient"
 BROWSER_REVIEW_GUARANTOR = "synthetic-browser-identity-guarantor"
+DUPLICATE_RECORD = "synthetic-retirement-duplicate"
+STAYING_RECORD = "synthetic-retirement-staying"
 LINK_REVIEW_GRANT = "patient.identity.link"
 LINKED_STAFF_ROSTER = "synthetic-linked-identity-staff"
 LINKED_POLICY = "synthetic-linked-roster-policy"
@@ -1070,6 +1072,24 @@ if __name__ == PROBE_MODULE:
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
+        elif action == "seed-duplicate-retirement":
+            from open_practice.registry.patients import parse_identity
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+            identity = parse_identity({"single": "Synthetic Retired Duplicate"}, SYNTHETIC_DOB)
+            for patient in (DUPLICATE_RECORD, STAYING_RECORD):
+                insert_fixture(frappe, "Registry Party", patient + "-party", practice=practice, kind="person",
+                               legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
+                               birth_date=identity["birth_date"])
+                insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=office,
+                               party=patient + "-party", active=1, administrative_sex="unknown",
+                               revision_token="synthetic-retirement-initial")
+            for roster in ("synthetic-registered-practice-roster", "synthetic-registered-practice-reader",
+                           GUARANTOR_READER_BINDING):
+                insert_fixture(frappe, "Registry Staff Grant", roster + "-retire-duplicate",
+                               roster_binding=roster, capability="patient.identity.retire", role="identity_reviewer",
+                               active=1)
         elif action == "seed-browser-identity-review":
             from open_practice.registry.patients import parse_identity
 
@@ -1614,6 +1634,7 @@ def check_http(base_url, site, sites_path):
     check_candidate_pages(registrar, office_staff, manager)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
+    check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -2190,6 +2211,19 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
     return message
+
+
+def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, manager):
+    run_audit_fixture(manager, "seed-duplicate-retirement")
+    scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    action = {"duplicate_patient_id": DUPLICATE_RECORD, "staying_patient_id": STAYING_RECORD,
+              "expected_duplicate_revision": "synthetic-retirement-initial",
+              "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-01"}
+    draft = {**scope, "kind": "duplicate_retirement", "proposed_action": action}
+    api_error(ungranted, "open_review", draft, status=403, code="permission_denied",
+              key="synthetic-unauthorized-retirement")
+    api_error(registrar, "open_review", draft, status=409, code="different_identity_groups",
+              key="synthetic-different-group-retirement")
 
 
 def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, manager):

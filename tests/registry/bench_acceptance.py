@@ -2527,7 +2527,7 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     check_lone_duplicate_signer(registrar, link_signer, manager, scope)
 
 
-def charge_fixture(session, action):
+def assess_fixture_charge(session, action):
     status, response = session.request(
         "POST", f"/api/method/{PROBE_MODULE}.charge_fixture", {"action": action}, csrf=session.csrf,
     )
@@ -2538,16 +2538,16 @@ def charge_fixture(session, action):
 def check_retired_encounter_charge(manager_view, biller, manager):
     run_audit_fixture(manager, "seed-duplicate-encounter-charge")
     scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
-    correction = charge_fixture(biller, "retired-correction")
-    retraction = charge_fixture(biller, "retired-retraction")
+    correction = assess_fixture_charge(biller, "retired-correction")
+    retraction = assess_fixture_charge(biller, "retired-retraction")
     assert correction["status"] == retraction["status"] == "held"
     assert correction["work_ids"] != retraction["work_ids"]
-    assert charge_fixture(biller, "ended-link-retraction") == {"status": "pointer_only", "work_ids": []}
+    assert assess_fixture_charge(biller, "ended-link-retraction") == {"status": "pointer_only", "work_ids": []}
     escalated = {item["work_id"]: item for item in api_ok(manager_view, "list_charge_reconciliation", scope)["items"]}
     for work in (*correction["work_ids"], *retraction["work_ids"]):
         assert escalated[work]["escalated"] and escalated[work]["status"] == "held"
         run_audit_fixture(manager, "inspect-duplicate-encounter-reconciliation", patient_id=work)
-    assert charge_fixture(biller, "retired-correction") == correction
+    assert assess_fixture_charge(biller, "retired-correction") == correction
     print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
 
 
@@ -2586,10 +2586,10 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     existing, = [item for item in api_ok(link_signer, "list_charge_reconciliation", scope)["items"]
                  if item["kind"] == "same_date"]
     assert existing["status"] == "held" and existing["filing_on"] == "2025-10-01" and not existing["escalated"]
-    incoming = charge_fixture(link_signer, "new-reference")
+    incoming = assess_fixture_charge(link_signer, "new-reference")
     assert incoming["status"] == "held" and incoming["work_ids"] != [existing["work_id"]]
-    assert charge_fixture(link_signer, "new-reference") == incoming
-    assert charge_fixture(link_signer, "different-date") == {"status": "normal_finalization", "work_ids": []}
+    assert assess_fixture_charge(link_signer, "new-reference") == incoming
+    assert assess_fixture_charge(link_signer, "different-date") == {"status": "normal_finalization", "work_ids": []}
     escalated = {item["work_id"]: item for item in api_ok(registrar, "list_charge_reconciliation", scope)["items"]}
     for charge in (existing["work_id"], *incoming["work_ids"]):
         assert escalated[charge]["escalated"] and escalated[charge]["status"] == "held"
@@ -2618,7 +2618,7 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
         "source_ref": "synthetic-boundary-end-evidence",
     }, "synthetic-boundary-end")
     run_audit_fixture(manager, "inspect-boundary-ended", patient_id=linked["edge_id"])
-    assert charge_fixture(link_signer, "new-reference") == incoming
+    assert assess_fixture_charge(link_signer, "new-reference") == incoming
     target = {**scope, "kind": "split_scope", "review_id": ended["split_review_id"]}
     pair, = api_ok(split_signer, "read_review", target)["pairs"]
     target["pair_id"] = pair["pair_id"]
@@ -2639,7 +2639,7 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     }}, status=409, code="incomplete_disposition")
     released = api_ok(split_signer, "decide_review", command)
     assert released["charge_state"] == "released" and api_ok(split_signer, "decide_review", command) == released
-    assert charge_fixture(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
+    assert assess_fixture_charge(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
     run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
     print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
     print("PASS: Same-date charges hold through split and filing escalation until scoped signed disposition")

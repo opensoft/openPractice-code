@@ -882,6 +882,7 @@ def check_http(base_url, site):
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
     check_guarantor_reuse(registrar, office_staff, other_staff, manager)
     check_guarantor_assignment(registrar, office_staff, manager)
+    check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
 
 
@@ -1019,6 +1020,55 @@ def check_guarantor_assignment(registrar, read_only, manager):
     assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
     run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
     print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
+
+
+def check_existing_guarantor_assignment(registrar, verifier, manager):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    old_identity = {"practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Child"},
+                    "birth_date": "2014-02-01"}
+    original, = api_ok(registrar, "search_candidates", old_identity)["items"]
+    old_selection = {"practice_id": scope["practice_id"], "patient_id": original["patient_id"]}
+    old_record = api_ok(registrar, "read_patient", {**old_selection, "include_history": True})
+    previous_assignment = old_record["guarantor_history"][-1]
+    parent, = [row for row in old_record["guarantor_history"] if row["relationship"] == "parent"]
+    parent_party = parent["party_id"]
+
+    identity = {**old_identity, "legal_name": {"single": "Synthetic Existing Guarantor Dependent"}}
+    match = api_ok(registrar, "search_candidates", identity)
+    dependent = api_ok(registrar, "register_patient", {
+        **identity, **scope, "match_check": match["match_check"], "registration_mode": "new_party",
+        "administrative_sex": "unknown",
+    }, key="synthetic-known-guarantor-dependent")
+    selection = {"practice_id": scope["practice_id"], "patient_id": dependent["patient_id"]}
+    review = {**selection, "expected_revision": dependent["revision"], "relationship": "parent",
+              "effective_on": "2025-06-01", "party_id": parent_party,
+              "legal_name": {"single": "Synthetic Assignment Parent"},
+              "source_ref": "synthetic-existing-guarantor-evidence"}
+    verification = api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification")
+    assert api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification") == verification
+    api_error(registrar, "verify_guarantor_assignment", review, status=403, code="permission_denied",
+              key="synthetic-guarantor-verifier-denied")
+
+    values = {"relationship": "parent",
+              "existing_guarantor": {"party_id": parent_party, "evidence_ref": verification["evidence_ref"]}}
+    command = fact_request(selection, dependent["revision"], "guarantor_assignment", "2025-06-01", values=values)
+    command_for_wrong_patient = fact_request(
+        old_selection, old_record["revision"], "guarantor_assignment", "2025-06-01",
+        action="revise", fact_id=previous_assignment["version_id"], values=values,
+    )
+    api_error(registrar, "change_patient_fact", command_for_wrong_patient,
+              status=409, code="action_held", key="synthetic-known-guarantor-other-patient")
+    api_error(registrar, "change_patient_fact", {**command, "effective_on": "2025-06-02"},
+              status=409, code="action_held", key="synthetic-known-guarantor-other-date")
+    saved = api_ok(registrar, "change_patient_fact", command, key="synthetic-known-guarantor-assignment")
+    assert saved["fact"]["party_id"] == parent_party
+    assert "account_ref" not in saved["fact"]
+    assert api_ok(registrar, "read_patient", selection)["guarantor"] == {
+        "party_id": parent_party, "relationship": "parent",
+    }
+    assert api_ok(registrar, "read_patient", old_selection)["guarantor"]["relationship"] == "self"
+    run_audit_fixture(manager, "inspect-existing-guarantor-assignment", patient_id=dependent["patient_id"])
+    print("PASS: Named verification reuses an existing guarantor party and protected account")
 
 
 def check_nonself_coverage(registrar, verifier, foreign, manager):

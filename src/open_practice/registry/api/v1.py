@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, patients, receipts
+from .. import audit, contacts, coverage, patients, receipts, sessions
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -349,6 +349,21 @@ def update_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def change_patient_fact(request=None):
     return _response(_change_fact, fact_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_sessions(request=None):
+    return _response(sessions.list_sessions, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def book_session(request=None):
+    return _response(sessions.book_session, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def advance_session(request=None):
+    return _response(sessions.advance_session, sessions.CAPABILITY, office_required=True)
 
 
 def prevent_cache(request, response):

@@ -27,7 +27,9 @@ def validate_mock_source(source, encounter_ref):
         return
     if not source or not rehearsal_enabled():
         raise ValueError("A mock Desk encounter requires its original PracticeLab appointment on a rehearsal site.")
-    appointment = frappe.db.get_value(DESK_APPOINTMENT, source, APPOINTMENT_FIELDS, as_dict=True)
+    appointment = frappe.db.get_value(DESK_APPOINTMENT,
+        {"name": source, "registry_practice": ["is", "not set"]}, APPOINTMENT_FIELDS, as_dict=True,
+    )
     if not appointment or desk_encounter_reference(appointment) != encounter_ref:
         raise ValueError("The mock encounter does not match this appointment.")
 
@@ -35,7 +37,10 @@ def validate_mock_source(source, encounter_ref):
 def start_mock_billing(reference):
     if not can_start_mock_billing():
         frappe.throw("Mock billing requires a PracticeLab rehearsal biller.", frappe.PermissionError)
-    appointment = frappe.db.get_value(DESK_APPOINTMENT, reference, APPOINTMENT_FIELDS, as_dict=True, for_update=True)
+    appointment = frappe.db.get_value(DESK_APPOINTMENT,
+        {"name": reference, "registry_practice": ["is", "not set"]},
+        APPOINTMENT_FIELDS, as_dict=True, for_update=True,
+    )
     if not appointment:
         raise KeyError("Appointment not found.")
     encounter_ref = desk_encounter_reference(appointment)

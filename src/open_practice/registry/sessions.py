@@ -1,0 +1,139 @@
+"""Practice-scoped scheduling for patients registered in the versioned registry."""
+
+from hashlib import sha256
+import json
+
+import frappe
+
+from open_practice import frappe_session_desk as desk
+from open_practice.session_desk import TransitionConflict
+from open_practice.session_desk_staffing import STANDARD_VISIT
+
+from . import audit
+from .frappe_context import authorize_request
+from .transport import ApiFault, closed_fields, opaque_id
+
+
+CAPABILITY = "session.schedule"
+SCOPE_FIELDS = {"practice_id", "office_id"}
+SESSION_FIELDS = ("name", "registry_patient", "location", "day", "slot", "mode", "events")
+
+
+def _scope(payload, practice):
+    office = opaque_id(payload["office_id"])
+    if not desk.enabled():
+        raise ApiFault(403, "permission_denied")
+    return office, authorize_request(
+        practice_id=practice, office_id=office, capability=CAPABILITY, for_update=True,
+    )
+
+
+def _location_rows(office):
+    return frappe.db.sql(
+        """SELECT DISTINCT site.name AS location_id, site.label, site.kind
+             FROM `tabRegistry Session Location` AS link
+             INNER JOIN `tabOpenPractice Desk Facility` AS site ON site.name = link.facility
+            WHERE link.office = %s AND site.archived = 0 AND site.kind IN ('clinic', 'alf')
+            ORDER BY site.label, site.name""",
+        (office,), as_dict=True,
+    )
+
+
+def _project(row, location_kind=None):
+    events = json.loads(row.events)
+    stage = events[-1]["stage"]
+    return {
+        "appointment_id": row.name,
+        "patient_id": row.registry_patient,
+        "location_id": row.location,
+        "location_kind": location_kind,
+        "day": str(row.day),
+        "time": row.slot,
+        "mode": row.mode,
+        "stage": stage,
+        "ready_for_billing": stage == "wrapped",
+    }
+
+
+def _visit(practice, office, appointment):
+    row = frappe.db.get_value(
+        desk.APPOINTMENT,
+        {"name": appointment, "registry_practice": practice, "registry_office": office},
+        SESSION_FIELDS, as_dict=True, for_update=True,
+    )
+    if not row:
+        raise ApiFault(404, "not_found")
+    return row
+
+
+def list_sessions(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"day"})
+    office, actor = _scope(payload, practice)
+    try:
+        day = desk.session_date(payload["day"])
+    except (TypeError, ValueError):
+        raise ApiFault(400, "invalid_request") from None
+    locations = _location_rows(office)
+    kinds = {row.location_id: row.kind for row in locations}
+    rows = frappe.get_all(
+        desk.APPOINTMENT, filters={"registry_practice": practice, "registry_office": office, "day": day},
+        fields=SESSION_FIELDS, order_by="slot asc, name asc",
+    )
+    audit.record_event(
+        actor, action="list_sessions", request_id=request_id,
+        subjects=list(dict.fromkeys(subject for row in rows for subject in (row.name, row.registry_patient))),
+    )
+    return {"locations": locations, "sessions": [_project(row, kinds.get(row.location)) for row in rows]}
+
+
+def book_session(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"patient_id", "location_id", "day", "time", "mode"})
+    office, actor = _scope(payload, practice)
+    patient = opaque_id(payload["patient_id"])
+    location = opaque_id(payload["location_id"])
+    if not frappe.db.get_value(
+        "Registry Patient Role", {"name": patient, "practice": practice, "office": office, "active": 1},
+        "name", for_update=True,
+    ):
+        raise ApiFault(404, "not_found")
+    site = next((row for row in _location_rows(office) if row.location_id == location), None)
+    if site is None:
+        raise ApiFault(404, "not_found")
+    try:
+        _, mode, day, slot = desk.session_slot({**payload, "location": location})
+    except ValueError:
+        raise ApiFault(400, "invalid_request") from None
+    reference = "visit-" + sha256(json.dumps([practice, office, patient, location, mode, day, slot]).encode()).hexdigest()
+    booking = {
+        "registry_practice": practice, "registry_office": office, "registry_patient": patient,
+        "location": location, "mode": mode, "day": day, "slot": slot,
+        "roster": "[]", "visit_type": STANDARD_VISIT,
+    }
+    try:
+        desk.save_session_booking(reference, booking)
+    except TransitionConflict:
+        raise ApiFault(409, "session_conflict") from None
+    row = _visit(practice, office, reference)
+    result = _project(row, site.kind)
+    audit.record_event(actor, action="book_session", request_id=request_id,
+                       subjects=[patient, reference], after=result)
+    return result
+
+
+def advance_session(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"appointment_id", "stage"}, {"chart_complete"})
+    office, actor = _scope(payload, practice)
+    if "chart_complete" in payload and type(payload["chart_complete"]) is not bool:
+        raise ApiFault(400, "invalid_request")
+    row = _visit(practice, office, opaque_id(payload["appointment_id"]))
+    before = _project(row)
+    try:
+        desk.advance_session_row(row, payload)
+    except TransitionConflict:
+        raise ApiFault(409, "session_conflict") from None
+    except ValueError:
+        raise ApiFault(400, "chart_confirmation_required") from None
+    after = _project(row)
+    audit.record_event(actor, action="advance_session", request_id=request_id,
+                       subjects=[row.registry_patient, row.name], before=before, after=after)
+    return after

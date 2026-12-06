@@ -24,6 +24,7 @@ OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
 SETUP_ONLY = "synthetic.setup@registry.test"
 SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
 SETUP_ROLE = "OpenPractice Practice Administrator"
+DESK_ONLY = "synthetic.desk-only@registry.test"
 PRACTICE_A = "synthetic-qa-practice-a"
 PRACTICE_B = "synthetic-qa-practice-b"
 OFFICE_A = "synthetic-qa-office-a"
@@ -122,6 +123,7 @@ def seed(site, sites_path):
         seed_user(frappe, OFFICE_REGISTRAR, password)
         seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
         seed_user(frappe, SYSTEM_MANAGER, password, role="System Manager")
+        seed_user(frappe, DESK_ONLY, password, role="OpenPractice Scheduler")
         assert SETUP_ROLE in frappe.get_roles(SETUP_ONLY)
         assert "System Manager" in frappe.get_roles(SYSTEM_MANAGER)
 
@@ -325,10 +327,25 @@ def verify_setup_binding(site, sites_path):
             ("patient.search", None),
             ("patient.register", scope.primary_office),
             ("patient.read", scope.primary_office),
+            ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
                 frappe, "Registry Staff Grant", f"synthetic-registered-practice-{capability}",
                 roster_binding=roster.name, role=ROLE, capability=capability, office=office, active=1,
+            )
+        insert_fixture(
+            frappe, "Registry Staff Grant", "synthetic-other-practice-scheduling",
+            roster_binding=BINDING_B, role=ROLE, capability="session.schedule", office=OFFICE_B, active=1,
+        )
+        for location, label in (
+            ("alf-bound-fixture", "Synthetic Registry ALF"),
+            ("alf-not-registered", "Synthetic Out-of-scope ALF"),
+        ):
+            insert_fixture(frappe, "OpenPractice Desk Facility", location, label=label, kind="alf", facility_type="alf")
+        for location in ("clinic", "alf-bound-fixture"):
+            insert_fixture(
+                frappe, "Registry Session Location", f"synthetic-scope-{location}",
+                office=scope.primary_office, facility=location,
             )
         initialize_practice_anchor(scope.name)
         frappe.db.commit()
@@ -721,7 +738,9 @@ def check_http(base_url, site):
     office_staff = HttpSession(base_url, site)
     office_staff.login(OFFICE_REGISTRAR, password)
     check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff)
-    check_bound_patient(registrar, other_staff, setup_only)
+    desk_only = HttpSession(base_url, site)
+    desk_only.login(DESK_ONLY, password)
+    check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
 
 
 
@@ -755,7 +774,7 @@ def api_error(session, operation, request, *, status, code, key=None):
     return message
 
 
-def check_bound_patient(registrar, other_staff, setup_only):
+def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     search = {
         "practice_id": scope["practice_id"],
@@ -777,6 +796,76 @@ def check_bound_patient(registrar, other_staff, setup_only):
     for session in (other_staff, setup_only):
         api_error(session, "read_patient", read, status=403, code="permission_denied")
     print("PASS: A separately granted registrar can register in the migrated practice; both other actors are denied")
+    check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, scope, created["patient_id"])
+
+
+def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, scope, patient_id):
+    day = "2026-12-10"
+    location_request = {**scope, "day": day}
+    operations = {"practice_id": scope["practice_id"], "office_id": scope["office_id"]}
+    for refused in (setup_only, desk_only, other_staff):
+        api_error(refused, "list_sessions", location_request, status=403, code="permission_denied")
+    other_search = {"practice_id": PRACTICE_B, "legal_name": {"single": "Synthetic Foreign Practice Patient"},
+                    "birth_date": SYNTHETIC_DOB}
+    other_match = api_ok(other_staff, "search_candidates", other_search)
+    other_patient = api_ok(
+        other_staff, "register_patient",
+        {**other_search, "office_id": OFFICE_B, "match_check": other_match["match_check"],
+         "administrative_sex": "unknown", "registration_mode": "new_party"},
+        key="synthetic-foreign-practice-registration",
+    )
+    initial = api_ok(registrar, "list_sessions", location_request)
+    locations = {row["kind"]: row["location_id"] for row in initial["locations"]}
+    assert set(locations) == {"clinic", "alf"} and not initial["sessions"]
+    for index, (kind, mode) in enumerate((
+        ("clinic", "in-person"), ("clinic", "telemedicine"),
+        ("alf", "in-person"), ("alf", "telemedicine"),
+    )):
+        request = {**operations, "patient_id": patient_id, "location_id": locations[kind],
+                   "mode": mode, "day": day, "time": f"{9 + index:02d}:10"}
+        visit = api_ok(registrar, "book_session", request)
+        assert visit["patient_id"] == patient_id and visit["stage"] == "scheduled"
+        assert visit["location_kind"] == kind and visit["mode"] == mode
+        assert api_ok(registrar, "book_session", request)["appointment_id"] == visit["appointment_id"]
+        appointment = visit["appointment_id"]
+        transition = {**operations, "appointment_id": appointment, "stage": "scheduled"}
+        if index == 0:
+            api_error(registrar, "book_session", {**request, "location_id": "alf-not-registered"}, status=404, code="not_found")
+            api_error(registrar, "book_session", {**request, "patient_id": other_patient["patient_id"]},
+                      status=404, code="not_found")
+            api_error(other_staff, "advance_session", transition, status=403, code="permission_denied")
+            api_error(other_staff, "advance_session", {**transition, "practice_id": PRACTICE_B, "office_id": OFFICE_B},
+                      status=404, code="not_found")
+            raw = f"/api/resource/{quote('OpenPractice Desk Appointment', safe='')}/{appointment}"
+            check_status("raw scoped visit denied", manager.request("GET", raw)[0], (403, 404))
+            filters = quote(json.dumps([["name", "=", appointment]]))
+            status, body = manager.request("GET", raw.rsplit("/", 1)[0] + "?filters=" + filters)
+            check_status("native appointment list", status, 200)
+            assert body.get("data") == [], "Scoped appointment appeared in the native resource list."
+            legacy = "/api/method/open_practice.frappe_session_desk.request"
+            status, listing = desk_only.request("GET", legacy + "?route=/api/appointments")
+            check_status("legacy desk listing", status, 200)
+            assert appointment not in json.dumps(listing)
+            status, _ = desk_only.request("POST", legacy, {
+                "route": f"/api/appointments/{appointment}/advance", "values": {"stage": "scheduled"},
+            }, csrf=desk_only.csrf)
+            check_status("legacy desk cannot advance a scoped visit", status, 404)
+        for current, expected in zip(
+            ("scheduled", "available", "ready", "started", "ended"),
+            ("available", "ready", "started", "ended", "wrapped"),
+        ):
+            transition["stage"] = current
+            if current == "ended":
+                api_error(registrar, "advance_session", transition, status=400, code="chart_confirmation_required")
+                transition["chart_complete"] = True
+            result = api_ok(registrar, "advance_session", transition)
+            assert result["stage"] == expected and result["patient_id"] == patient_id
+            assert result["ready_for_billing"] == (expected == "wrapped")
+        final = api_ok(registrar, "list_sessions", location_request)
+        saved = next(row for row in final["sessions"] if row["appointment_id"] == appointment)
+        assert saved["stage"] == "wrapped" and saved["patient_id"] == patient_id
+        assert "legal_name" not in saved and "birth_date" not in saved
+    print("PASS: One registered patient completed clinic and remote sessions in both modes with scoped reads and writes")
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):

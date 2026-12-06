@@ -26,6 +26,15 @@ doc_events = {
     "OpenPractice Practice Setup": {"on_update": "open_practice.registry.practice_binding.on_setup_update"},
 }
 
+permission_query_conditions = {
+    "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
+                                      ".openpractice_desk_appointment.legacy_permissions_query",
+}
+has_permission = {
+    "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
+                                      ".openpractice_desk_appointment.legacy_has_permission",
+}
+
 after_request = ["open_practice.registry.api.v1.prevent_cache"]
 
 on_login = [

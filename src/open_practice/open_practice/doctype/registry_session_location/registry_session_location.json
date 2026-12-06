@@ -1,0 +1,29 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Session Location",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "office",
+    "facility"
+  ],
+  "fields": [
+    {
+      "fieldname": "office",
+      "label": "Registry Office",
+      "fieldtype": "Link",
+      "options": "Registry Office",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "facility",
+      "label": "Desk Facility",
+      "fieldtype": "Link",
+      "options": "OpenPractice Desk Facility",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

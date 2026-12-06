@@ -33,6 +33,7 @@ FACILITY_FIELDS = (
     "contract_pharmacy_reference", *SITE_FIELDS,
 )
 APPOINTMENT_FIELDS = ("patient", "location", "mode", "visit_type", "day", "slot", "group_name", "roster", "events")
+LEGACY_APPOINTMENT = {"registry_practice": ["is", "not set"]}
 
 
 def enabled():
@@ -256,15 +257,27 @@ def _appointments(rows):
     return appointments
 
 
-def _book(values):
+def session_date(value):
+    if date.fromisoformat(value).isoformat() != value:
+        raise ValueError("Enter a valid appointment date.")
+    return value
+
+
+def session_slot(values):
     location, mode, day, slot = (values.get(key) for key in ("location", "mode", "day", "time"))
     if not isinstance(location, str) or not location or mode not in ("in-person", "telemedicine"):
         raise ValueError("Choose a location and visit mode.")
     try:
-        if date.fromisoformat(day).isoformat() != day or time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
+        session_date(day)
+        if time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Enter a valid appointment date and time.") from None
+    return location, mode, day, slot
+
+
+def _book(values):
+    location, mode, day, slot = session_slot(values)
     visit = visit_type(values)
     group = values.get("group")
     patient = None
@@ -293,7 +306,17 @@ def _book(values):
         "patient": patient, "location": location, "mode": mode, "day": day, "slot": slot,
         "group_name": group_name, "roster": json.dumps(members), "visit_type": visit,
     }
-    existing = _one(APPOINTMENT, reference, APPOINTMENT_FIELDS)
+    save_session_booking(reference, booking)
+    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS)
+    return _appointments([row])[0]
+
+
+def save_session_booking(reference, booking):
+    scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
+             if "registry_practice" in booking else LEGACY_APPOINTMENT)
+    existing = _one(APPOINTMENT, {"name": reference, **scope}, APPOINTMENT_FIELDS + (
+        "registry_practice", "registry_office", "registry_patient",
+    ))
     if existing:
         existing.visit_type = existing.visit_type or STANDARD_VISIT
         if any((str(existing[key]) if key == "day" else existing[key] or None) != value
@@ -302,13 +325,9 @@ def _book(values):
     else:
         event = {**_event("scheduled"), "recorded_by": frappe.session.user}
         _insert(APPOINTMENT, reference, **booking, events=json.dumps([event]))
-    return _appointments([_one(APPOINTMENT, reference, APPOINTMENT_FIELDS)])[0]
 
 
-def _advance(reference, values):
-    row = _one(APPOINTMENT, reference, APPOINTMENT_FIELDS)
-    if not row:
-        raise KeyError("Appointment not found.")
+def advance_session_row(row, values):
     events = json.loads(row.events)
     stage = events[-1]["stage"]
     if values.get("stage") != stage or stage == "wrapped":
@@ -318,7 +337,14 @@ def _advance(reference, values):
     event = _event(STAGES[STAGES.index(stage) + 1])
     events.append({**event, "recorded_by": frappe.session.user})
     row.events = json.dumps(events)
-    frappe.db.set_value(APPOINTMENT, reference, {"events": row.events, "stage": event["stage"]})
+    frappe.db.set_value(APPOINTMENT, row.name, {"events": row.events, "stage": event["stage"]})
+
+
+def _advance(reference, values):
+    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS)
+    if not row:
+        raise KeyError("Appointment not found.")
+    advance_session_row(row, values)
     return _appointments([row])[0]
 
 
@@ -354,10 +380,12 @@ def _read(route):
     if route == "/api/patients":
         return [_display_patient(row) for row in _all(PATIENT, PATIENT_FIELDS, order_by="last_name asc, first_name asc")]
     if route == "/api/appointments":
-        return _appointments(_all(APPOINTMENT, APPOINTMENT_FIELDS, order_by="day asc, slot asc, creation asc"))
+        return _appointments(_all(APPOINTMENT, APPOINTMENT_FIELDS, filters=LEGACY_APPOINTMENT,
+                                  order_by="day asc, slot asc, creation asc"))
     if match := re.fullmatch(STAFFING_ROUTE, route):
         day = staffing_date(match[1])
         rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type"), filters={
+            **LEGACY_APPOINTMENT,
             "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
         })
         return staffing_report(rows, day, _openhr_staffing)
@@ -367,7 +395,7 @@ def _read(route):
         rows = _all(HOME, ADDRESS, filters={"patient": match[1]}, order_by="street_address asc")
         return [{"reference": row.pop("name"), **row} for row in rows]
     if match := re.fullmatch(rf"/api/appointments/({APPOINTMENT_REFERENCE})/patients", route):
-        row = _one(APPOINTMENT, match[1], ("patient", "roster"))
+        row = _one(APPOINTMENT, {"name": match[1], **LEGACY_APPOINTMENT}, ("patient", "roster"))
         if not row:
             raise KeyError("Appointment not found.")
         members = json.loads(row.roster) if not row.patient else (row.patient,)

@@ -7,6 +7,9 @@
   "allow_rename": 0,
   "track_changes": 0,
   "field_order": [
+    "registry_practice",
+    "registry_office",
+    "registry_patient",
     "patient",
     "location",
     "mode",
@@ -19,6 +22,29 @@
     "stage"
   ],
   "fields": [
+    {
+      "fieldname": "registry_practice",
+      "label": "Registry Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "search_index": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "registry_office",
+      "label": "Registry Office",
+      "fieldtype": "Link",
+      "options": "Registry Office",
+      "search_index": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "registry_patient",
+      "label": "Registry Patient",
+      "fieldtype": "Link",
+      "options": "Registry Patient Role",
+      "read_only": 1
+    },
     {
       "fieldname": "patient",
       "label": "Patient",

@@ -54,6 +54,12 @@ SYNTHETIC_DOB = "1990-01-15"
 SYNTHETIC_CORRECTED_DOB = "1990-01-16"
 SYNTHETIC_PAYER = "synthetic-qa-payer"
 SCOPE_PAYER = "synthetic-bound-practice-payer"
+GUARANTOR = "synthetic-bound-guarantor"
+GUARANTOR_ASSIGNMENT = "synthetic-bound-guarantor-assignment"
+GUARANTOR_ACCOUNT = "synthetic-bound-guarantor-account"
+GUARANTOR_CHILD = "synthetic-bound-guarantor-child"
+GUARANTOR_NAME = {"single": "Synthetic Existing Guarantor"}
+GUARANTOR_VERIFIER = "synthetic-bound-registry-guarantor-verifier"
 
 
 def read_password():
@@ -358,6 +364,30 @@ def verify_setup_binding(site, sites_path):
             frappe, "Registry Party", SCOPE_PAYER, practice=scope.name, kind="organization",
             legal_name_json=json.dumps(payer["legal_name"]), legal_name_key=payer["match_key"],
         )
+        guarantor = parse_identity(GUARANTOR_NAME, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", GUARANTOR, practice=scope.name, kind="person",
+            legal_name_json=json.dumps(guarantor["legal_name"]), legal_name_key=guarantor["match_key"],
+        )
+        child = parse_identity({"single": "Synthetic Guarantor Child"}, "2014-02-01")
+        child_party = insert_fixture(
+            frappe, "Registry Party", "synthetic-bound-child-party", practice=scope.name, kind="person",
+            legal_name_json=json.dumps(child["legal_name"]), legal_name_key=child["match_key"],
+            birth_date=child["birth_date"],
+        )
+        insert_fixture(
+            frappe, "Registry Patient Role", GUARANTOR_CHILD, practice=scope.name, office=scope.primary_office,
+            party=child_party.name, active=1, revision_token="synthetic-child-revision", administrative_sex="unknown",
+        )
+        insert_fixture(
+            frappe, "Registry Guarantor Assignment", GUARANTOR_ASSIGNMENT, practice=scope.name,
+            patient=GUARANTOR_CHILD, guarantor_party=GUARANTOR, relationship="parent",
+            account_ref=GUARANTOR_ACCOUNT, effective_on="2025-01-01",
+        )
+        insert_fixture(
+            frappe, "Registry Staff Grant", GUARANTOR_VERIFIER, roster_binding=reader.name,
+            role=ROLE, capability="patient.identity.verify", office=scope.primary_office, active=1,
+        )
         for location, label in (
             ("alf-bound-fixture", "Synthetic Registry ALF"),
             ("alf-not-registered", "Synthetic Out-of-scope ALF"),
@@ -588,6 +618,27 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
+        elif action == "inspect-guarantor-reuse":
+            scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+            assert frappe.db.get_value("Registry Patient Role", patient_id, "party") == GUARANTOR
+            assert frappe.db.count("Registry Patient Role", {"party": GUARANTOR}) == 1
+            assignment = frappe.get_doc("Registry Guarantor Assignment", GUARANTOR_ASSIGNMENT)
+            assert (assignment.patient, assignment.guarantor_party, assignment.relationship,
+                    assignment.account_ref, str(assignment.effective_on)) == (
+                GUARANTOR_CHILD, GUARANTOR, "parent", GUARANTOR_ACCOUNT, "2025-01-01",
+            )
+            events = [
+                json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                for row in frappe.get_all("Registry Audit Event", filters={"practice": scope["practice_id"]},
+                                          fields=["metadata"])
+            ]
+            verified, = [event for event in events if event["action"] == "verify_guarantor_match"]
+            promoted, = [event for event in events if event["action"] == "reuse_guarantor_party"]
+            assert verified["actor_id"] == "synthetic-registered-practice-reader"
+            assert promoted["actor_id"] == "synthetic-registered-practice-roster"
+            assert set(verified["subjects"]) & set(promoted["subjects"]) >= {GUARANTOR}
+            assert patient_id in promoted["subjects"]
+            assert verified["reason_code"] == "identity_document_and_prior_record"
         else:
             raise frappe.PermissionError("Unknown audit fixture check.")
         return {"passed": True}
@@ -762,6 +813,7 @@ def check_http(base_url, site):
     desk_only = HttpSession(base_url, site)
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
+    check_guarantor_reuse(registrar, office_staff, other_staff, manager)
 
 
 
@@ -793,6 +845,50 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
     return message
+
+
+def check_guarantor_reuse(registrar, verifier, other_staff, manager):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {
+        "practice_id": scope["practice_id"], "legal_name": GUARANTOR_NAME, "birth_date": SYNTHETIC_DOB,
+    }
+    matches = api_ok(registrar, "search_candidates", identity)
+    assert matches["items"] == []
+    candidate, = matches["guarantors"]
+    assert set(candidate) == {"legal_name", "birth_date", "role_kinds", "candidate_token"}
+    assert candidate["legal_name"] == GUARANTOR_NAME
+    assert candidate["birth_date"] is None and candidate["role_kinds"] == ["guarantor"]
+    api_error(other_staff, "search_candidates", identity, status=403, code="permission_denied")
+    verification = {
+        **scope, "candidate_token": candidate["candidate_token"],
+        "method": "identity_document_and_prior_record", "source_ref": "synthetic-verifier-artifact",
+    }
+    api_error(registrar, "verify_guarantor_match", verification,
+              status=403, code="permission_denied", key="synthetic-denied-verification")
+    api_error(verifier, "verify_guarantor_match", verification,
+              status=409, code="refresh_search", key="synthetic-wrong-session-verification")
+    own_candidate, = api_ok(verifier, "search_candidates", identity)["guarantors"]
+    evidence = api_ok(verifier, "verify_guarantor_match",
+                      {**verification, "candidate_token": own_candidate["candidate_token"]},
+                      key="synthetic-verified-guarantor")
+    request = {
+        **identity, **scope, "match_check": matches["match_check"], "registration_mode": "reuse_party",
+        "candidate_token": candidate["candidate_token"], "administrative_sex": "unknown",
+        "evidence_ref": evidence["evidence_ref"],
+    }
+    api_error(registrar, "register_patient", {**request, "evidence_ref": "synthetic-unverified"},
+              status=409, code="action_held", key="synthetic-unverified-promotion")
+    patient = api_ok(registrar, "register_patient", request, key="synthetic-guarantor-promotion")
+    assert patient["party_id"] == GUARANTOR and patient["birth_date"] == SYNTHETIC_DOB
+    retry = api_ok(registrar, "register_patient", request, key="synthetic-guarantor-promotion")
+    assert retry["patient_id"] == patient["patient_id"]
+    api_error(registrar, "register_patient", request, status=409, code="refresh_search",
+              key="synthetic-guarantor-promotion-again")
+    child = api_ok(registrar, "read_patient", {"practice_id": scope["practice_id"],
+                                              "patient_id": GUARANTOR_CHILD})
+    assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
+    run_audit_fixture(manager, "inspect-guarantor-reuse", patient_id=patient["patient_id"])
+    print("PASS: Verified guarantor reuse preserves party, relationship and named verifier audit")
 
 
 def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):

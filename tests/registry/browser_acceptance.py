@@ -575,6 +575,20 @@ def verify_coverage_review_office(browser):
     finally:
         context.close()
 
+    context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        page.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(page, "Legal name", "Synthetic Staff Coverage Patient")
+        field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
+        click_method(page, "Search patients", "search_candidates")
+        button(page, "Synthetic Staff Coverage Patient Select patient").click()
+        applied = click_method(page, "Open patient record", "read_patient")
+        assert applied["patient_id"] == AUTHORITY_PATIENT
+        assert [row["values"]["member_id"] for row in applied["coverages"]] == ["SYNTHETIC-STAFF-REVIEW-1234"]
+        expect(page.get_by_text("Member ID: SYNTHETIC-STAFF-REVIEW-1234", exact=True)).to_be_visible()
+    finally:
+        context.close()
+
     context, page = open_staff(browser, OTHER_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
     try:
         expect(page.get_by_role("heading", name="Find a patient")).to_have_count(0)

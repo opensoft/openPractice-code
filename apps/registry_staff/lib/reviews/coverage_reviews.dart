@@ -179,9 +179,18 @@ class _CoverageReviewsState extends State<CoverageReviews> {
 
   Widget _item(Record item) {
     if (!widget.notices) {
+      final reference = item['review_id'] as String;
+      final shortReference = reference.length > 8
+          ? reference.substring(reference.length - 8)
+          : reference;
       return ListTile(
         title: Text(reviewRoutes[item['route']] ?? 'Coverage review'),
-        subtitle: Text(_dueLabel(item)),
+        subtitle: Text(
+          [
+            'Reference $shortReference',
+            if (_dueLabel(item).isNotEmpty) _dueLabel(item),
+          ].join(' · '),
+        ),
         trailing: TextButton(
           onPressed: busy ? null : () => _view(item),
           child: const Text('View coverage review'),

@@ -113,6 +113,49 @@ void main() {
   );
 
   testWidgets(
+    'the proposer can view the case while the independent decision stays unavailable',
+    (tester) async {
+      await openOffice(tester, {'can_review_coverage': true}, (
+        operation,
+        payload,
+      ) {
+        switch (operation) {
+          case 'list_coverage_reviews':
+            return {
+              'items': [
+                {
+                  'review_id': 'synthetic-own-case',
+                  'route': 'independent',
+                  'can_decide': false,
+                },
+              ],
+            };
+          case 'read_review':
+            return {
+              'review_id': 'synthetic-own-case',
+              'status': 'pending',
+              'route': 'independent',
+              'can_decide': false,
+              'proposed_action': {
+                'action': 'revise',
+                'effective_on': '2026-06-01',
+              },
+            };
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      await tester.tap(find.text('Coverage reviews'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('View coverage review'));
+      await tester.pumpAndSettle();
+      expect(find.text('Independent review'), findsOneWidget);
+      expect(find.text('Approve coverage change'), findsNothing);
+      expect(find.text('Reject coverage change'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'outside accountant can acknowledge a notice without patient search or coverage access',
     (tester) async {
       var acknowledged = false;

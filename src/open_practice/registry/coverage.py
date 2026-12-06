@@ -220,15 +220,31 @@ def _transition(patient, action, start, through, values, previous, actor, tokens
         end = through if through is not None else previous_end
         return True, end, _values(patient, values, previous=existing, actor=actor, tokens=tokens)
 
-    if values is not None or (action == "deactivate" and through is not None):
-        raise ApiFault(400, "invalid_request")
-    if currently_effective != (action == "deactivate"):
-        raise ApiFault(409, "action_held")
-    if action == "reactivate":
-        if existing["subscriber"] != "self":
+    if action == "deactivate":
+        if values is not None or through is not None:
+            raise ApiFault(400, "invalid_request")
+        if not currently_effective:
             raise ApiFault(409, "action_held")
-        _verify_payer(patient, existing["payer_party_id"])
-    return action == "reactivate", through, existing
+        return False, None, existing
+
+    if currently_effective:
+        raise ApiFault(409, "action_held")
+    if existing["subscriber"] == "self":
+        if values is not None:
+            raise ApiFault(400, "invalid_request")
+    else:
+        if values is None:
+            raise ApiFault(409, "action_held")
+        closed_fields(values, {"subscriber"})
+        subscriber = values["subscriber"]
+        if not isinstance(subscriber, dict) or subscriber.get("party_id") != existing["subscriber_party_id"]:
+            raise ApiFault(409, "action_held")
+        snapshot, _ = _subscriber(
+            patient, {"subscriber": subscriber, "relationship": existing["relationship"]}, None, actor, tokens,
+        )
+        existing["subscriber"] = snapshot
+    _verify_payer(patient, existing["payer_party_id"])
+    return True, through, existing
 
 
 def _check_priority(timelines, fact_id, start, through, priority):

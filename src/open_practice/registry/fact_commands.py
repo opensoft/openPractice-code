@@ -57,6 +57,7 @@ def parse_fact_command(payload):
         {"effective_through", "fact_id", "values", "review_id"},
     )
     fact_capability(payload)
+    kind = payload["fact_kind"]
     action = payload["action"]
     if not isinstance(action, str) or action not in ACTIONS:
         raise ApiFault(400, "invalid_request")
@@ -78,7 +79,7 @@ def parse_fact_command(payload):
         fact_id = opaque_id(payload.get("fact_id"))
 
     values = payload.get("values")
-    if action in {"create", "revise"}:
+    if action in {"create", "revise"} or (kind == "coverage" and action == "reactivate" and "values" in payload):
         if not isinstance(values, dict):
             raise ApiFault(400, "invalid_request")
     elif "values" in payload or (action == "deactivate" and "effective_through" in payload):

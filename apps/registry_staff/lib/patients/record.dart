@@ -30,6 +30,7 @@ const subscriberFields = [
     multiline: true,
   ),
   FieldSpec('subscriber_family', 'Subscriber legal family name'),
+  FieldSpec('subscriber_suffix', 'Subscriber legal suffix (optional)'),
   FieldSpec('subscriber_single', 'Subscriber single legal name'),
   FieldSpec('subscriber_birth_date', 'Subscriber birth date (YYYY-MM-DD)'),
   FieldSpec(
@@ -390,7 +391,12 @@ class _PatientRecordState extends State<PatientRecord> {
     return {
       'legal_name': single
           ? {'single': values['subscriber_single']}
-          : {'given': given, 'family': values['subscriber_family']},
+          : {
+              'given': given,
+              'family': values['subscriber_family'],
+              if (values['subscriber_suffix'] != null)
+                'suffix': values['subscriber_suffix'],
+            },
       'birth_date': birth,
       'administrative_sex': values['subscriber_sex'],
       if (values['subscriber_party'] != null)
@@ -436,9 +442,73 @@ class _PatientRecordState extends State<PatientRecord> {
       switch (field.key) {
         'subscriber_single' => input['subscriber_name_format'] == 'single',
         'subscriber_given' ||
-        'subscriber_family' => input['subscriber_name_format'] != 'single',
+        'subscriber_family' ||
+        'subscriber_suffix' => input['subscriber_name_format'] != 'single',
         _ => true,
       };
+
+  void _editSubscriberRestoration(Record row) {
+    final coverage = row['values'] as Record;
+    final subscriber = coverage['subscriber'] as Record;
+    final name = subscriber['legal_name'] as Record;
+    _edit(
+      RecordEditor(
+        fields: const [
+          ...subscriberFields,
+          FieldSpec('subscriber_evidence', 'Subscriber verification reference'),
+          effectiveFrom,
+          effectiveThrough,
+        ],
+        initial: {
+          'subscriber_party': coverage['subscriber_party_id'],
+          'subscriber_name_format': name['single'] == null
+              ? 'structured'
+              : 'single',
+          'subscriber_single': name['single'],
+          'subscriber_given': (name['given'] as List?)?.join('\n'),
+          'subscriber_family': name['family'],
+          'subscriber_suffix': name['suffix'],
+          'subscriber_birth_date': subscriber['birth_date'],
+          'subscriber_sex': subscriber['administrative_sex'],
+          'effective_on': record!['facts_as_of'],
+        },
+        visible: (field, input) =>
+            field.key != 'subscriber_party' &&
+            field.key != 'subscriber_relationship' &&
+            _subscriberFieldVisible(field, input),
+        saveLabel: 'Save coverage',
+        cancel: _cancel,
+        save: (input) {
+          final start = input['effective_on'];
+          final end = input['effective_through'];
+          if (!validRecordDate(start) ||
+              (end != null &&
+                  (!validRecordDate(end) ||
+                      (end as String).compareTo(start as String) < 0))) {
+            return 'Enter a valid effective date range.';
+          }
+          final details = _subscriberDetails(input);
+          if (details == null || input['subscriber_evidence'] == null) {
+            return 'Enter the verified subscriber details and a fresh verification reference.';
+          }
+          _save('change_patient_fact', {
+            'fact_kind': 'coverage',
+            'action': 'reactivate',
+            'effective_on': start,
+            if (end != null) 'effective_through': end,
+            'fact_id': row['fact_id'],
+            'values': {
+              'subscriber': {
+                ...details,
+                'evidence_ref': input['subscriber_evidence'],
+              },
+            },
+          });
+          return null;
+        },
+      ),
+    );
+  }
 
   void _editCoverage(String action, [Record? row]) {
     final hasValues = action == 'create' || action == 'revise';
@@ -976,7 +1046,7 @@ class _PatientRecordState extends State<PatientRecord> {
         ),
       if (subscriberEvidence != null) ...[
         const Text('Subscriber verification reference'),
-        SelectableText(subscriberEvidence!),
+        SelectionArea(child: Text(subscriberEvidence!)),
       ],
       if (coverages.isEmpty) const Text('No coverage on this date.'),
       for (final row in coverages) ...[
@@ -1033,13 +1103,18 @@ class _PatientRecordState extends State<PatientRecord> {
                 onPressed: () => _editCoverage('revise', row),
                 child: const Text('Revise coverage'),
               ),
-            if (row['values']['subscriber'] == 'self' &&
-                (row['effective_on'] as String).compareTo(
-                      patient['facts_as_of'] as String,
-                    ) <=
-                    0)
+            if ((row['effective_on'] as String).compareTo(
+                  patient['facts_as_of'] as String,
+                ) <=
+                0)
               TextButton(
-                onPressed: () => _editCoverage('reactivate', row),
+                onPressed: () {
+                  if (row['values']['subscriber'] == 'self') {
+                    _editCoverage('reactivate', row);
+                  } else {
+                    _editSubscriberRestoration(row);
+                  }
+                },
                 child: const Text('Reactivate coverage'),
               ),
           ],
@@ -1059,6 +1134,12 @@ class _PatientRecordState extends State<PatientRecord> {
       Text('Member ID: ${values['member_id']}'),
       if (subscriber is Record) ...[
         Text('Subscriber: ${patientName(subscriber)}'),
+        if (_can('verify_subscriber') || _can('coverage_update'))
+          SelectionArea(
+            child: Text(
+              'Subscriber party reference ${values['subscriber_party_id']}',
+            ),
+          ),
         Text('Subscriber birth date: ${subscriber['birth_date']}'),
         Text(
           'Subscriber administrative sex: ${subscriber['administrative_sex']}',

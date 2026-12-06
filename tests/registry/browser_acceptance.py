@@ -347,10 +347,44 @@ def verify_nonself_coverage(browser, patient_id):
         assert saved["fact"]["values"]["subscriber"]["administrative_sex"] == "female"
         expect(page.get_by_text("Subscriber: Synthetic Browser Subscriber", exact=True)).to_be_visible()
         expect(page.get_by_text("Patient relationship: child", exact=True)).to_be_visible()
+        subscriber_party = saved["fact"]["values"]["subscriber_party_id"]
+        lineage = saved["fact"]["fact_id"]
+        page.get_by_role("button", name="End coverage", exact=True).nth(1).click()
+        field(page, "Effective from (YYYY-MM-DD)", "2025-05-01")
+        ended = click_method(page, "Save coverage", "change_patient_fact")
+        assert ended["fact"]["fact_id"] == lineage and not ended["fact"]["active"]
         assert_no_browser_storage(page)
     finally:
         context.close()
-    print("Registry staff browser passed verification and registration of non-self subscriber coverage.")
+
+    context, page = open_record(OFFICE_REGISTRAR)
+    try:
+        button(page, "Verify subscriber").click()
+        enter_subscriber(page)
+        field(page, "Existing party reference (optional)", subscriber_party)
+        field(page, "Verified evidence source reference", "synthetic-browser-current-subscriber-evidence")
+        fresh = click_method(page, "Confirm subscriber verification", "verify_coverage_subscriber")
+        assert fresh["evidence_ref"] != verification["evidence_ref"]
+        expect(page.get_by_role("group", name=fresh["evidence_ref"], exact=True)).to_be_visible()
+    finally:
+        context.close()
+
+    context, page = open_record(REGISTRAR)
+    try:
+        click_method(page, "Show version history", "read_patient")
+        button(page, "Reactivate coverage").click()
+        field(page, "Subscriber verification reference", fresh["evidence_ref"])
+        field(page, "Effective from (YYYY-MM-DD)", "2025-06-01")
+        restored = click_method(page, "Save coverage", "change_patient_fact")
+        assert restored["fact"]["fact_id"] == lineage and restored["fact"]["active"]
+        assert restored["fact"]["values"] == saved["fact"]["values"]
+        field(page, "As-of date (YYYY-MM-DD)", "2025-05-15")
+        gap = click_method(page, "View date", "read_patient")
+        assert all(row["fact_id"] != lineage for row in gap["coverages"])
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed verified subscriber coverage and same-party restoration.")
 
 
 def verify_guarantor_registration(browser):

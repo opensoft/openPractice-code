@@ -100,6 +100,14 @@ LINK_RACE_NAME = {"single": "Synthetic Identity Link Race Guarantor"}
 LINK_REVIEW_GRANT = "patient.identity.link"
 LINKED_STAFF_ROSTER = "synthetic-linked-identity-staff"
 LINKED_POLICY = "synthetic-linked-roster-policy"
+SAFE_STAFF_PARTY = "synthetic-safeguards-staff-party"
+SAFE_OFFICE = "synthetic-safeguards-office"
+SAFE_PATIENT_PARTY = "synthetic-safeguards-patient-party"
+SAFE_PATIENT = "synthetic-safeguards-patient"
+SAFE_SUBJECT_USER = "synthetic.linked-subject@registry.test"
+SAFE_SUBJECT_ROSTER = "synthetic-safeguards-patient-roster"
+SAFE_GUARANTOR = "synthetic-safeguards-guarantor"
+SAFE_CHILD = "synthetic-safeguards-child"
 GUARANTOR_READER_BINDING = "synthetic-bound-guarantor-reader"
 OTHER_GUARANTOR_OFFICE = "synthetic-bound-other-guarantor-office"
 
@@ -169,6 +177,7 @@ def seed(site, sites_path):
         assert frappe.db.exists("OpenPractice Desk Facility", "clinic")
         seed_user(frappe, REGISTRAR, password, api_token=True)
         seed_user(frappe, AUTHORITY_STAFF, password)
+        seed_user(frappe, SAFE_SUBJECT_USER, password)
         seed_user(frappe, RACE_REGISTRAR, password)
         seed_user(frappe, OTHER_REGISTRAR, password)
         seed_user(frappe, OFFICE_REGISTRAR, password)
@@ -905,12 +914,42 @@ if __name__ == PROBE_MODULE:
             assert ack["actor_id"] == AUTHORITY_ACCOUNTANT and ack["role"] == "outside_accountant"
             audit.verify_practice(practice)
         elif action == "seed-linked-safeguards-roster":
+            from open_practice.registry.patients import parse_identity
+
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+            insert_fixture(frappe, "Registry Office", SAFE_OFFICE, practice=practice, active=1)
+            for party, name, birth in (
+                (SAFE_STAFF_PARTY, "Synthetic Linked Staff Member", SYNTHETIC_DOB),
+                (SAFE_PATIENT_PARTY, "Synthetic Linked Patient Record", SYNTHETIC_DOB),
+                (SAFE_GUARANTOR, "Synthetic Linked Guarantor Record", SYNTHETIC_DOB),
+                (SAFE_CHILD + "-party", "Synthetic Linked Dependent Record", "2014-07-01"),
+            ):
+                identity = parse_identity({"single": name}, birth)
+                insert_fixture(frappe, "Registry Party", party, practice=practice, kind="person",
+                               legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
+                               birth_date=birth)
+            for patient, party, site_office in ((SAFE_PATIENT, SAFE_PATIENT_PARTY, SAFE_OFFICE),
+                                                (SAFE_CHILD, SAFE_CHILD + "-party", office)):
+                insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=site_office,
+                               party=party, active=1, administrative_sex="unknown", revision_token="synthetic-initial")
+            insert_fixture(frappe, "Registry Guarantor Account", SAFE_GUARANTOR + "-account", practice=practice,
+                           party=SAFE_GUARANTOR, contact_kind="email", contact_value="linked-guarantor@registry.test")
+            insert_fixture(frappe, "Registry Guarantor Assignment", SAFE_GUARANTOR + "-assignment",
+                           practice=practice, patient=SAFE_CHILD, guarantor_party=SAFE_GUARANTOR,
+                           relationship="parent", account_ref=SAFE_GUARANTOR + "-account", effective_on="2025-01-01")
             insert_fixture(frappe, "Registry Roster Binding", LINKED_STAFF_ROSTER, practice=practice,
-                           user=RACE_REGISTRAR, party_id=LINKED_GUARANTOR + "-middle", actor_kind="human", active=1)
-            for capability, scope in (("patient.read", AUTHORITY_OFFICE), ("patient.read", office),
-                                      ("patient.coverage.update", AUTHORITY_OFFICE), ("patient.guarantor.update", office),
+                           user=RACE_REGISTRAR, party_id=SAFE_STAFF_PARTY, actor_kind="human", active=1)
+            insert_fixture(frappe, "Registry Roster Binding", SAFE_SUBJECT_ROSTER, practice=practice,
+                           user=SAFE_SUBJECT_USER, party_id=SAFE_PATIENT_PARTY, actor_kind="human", active=1)
+            insert_fixture(frappe, "Registry Staff Grant", "synthetic-safeguards-patient-coverage",
+                           roster_binding=SAFE_SUBJECT_ROSTER, capability="patient.coverage.update", role="registrar",
+                           office=SAFE_OFFICE, active=1)
+            insert_fixture(frappe, "Registry Staff Grant", "synthetic-safeguards-independent-coverage",
+                           roster_binding="synthetic-registered-practice-reader", capability="patient.coverage.update",
+                           role="coverage_reviewer", office=SAFE_OFFICE, active=1)
+            for capability, scope in (("patient.read", SAFE_OFFICE), ("patient.read", office),
+                                      ("patient.coverage.update", SAFE_OFFICE), ("patient.guarantor.update", office),
                                       (OWNER_WRITE, None)):
                 insert_fixture(frappe, "Registry Staff Grant", f"synthetic-linked-staff-{capability}-{scope}",
                                roster_binding=LINKED_STAFF_ROSTER, capability=capability,
@@ -919,9 +958,7 @@ if __name__ == PROBE_MODULE:
             for capability in ("patient.contact.update", "patient.communication.update", "patient.communication.resolve"):
                 insert_fixture(frappe, "Registry Staff Grant", f"synthetic-linked-delivery-{capability}",
                                roster_binding="synthetic-registered-practice-roster", capability=capability,
-                               role="registrar", office=AUTHORITY_OFFICE, active=1)
-            frappe.db.set_value("Registry Guarantor Account", LINKED_GUARANTOR + "-account",
-                                {"contact_kind": "email", "contact_value": "linked-guarantor@registry.test"})
+                               role="registrar", office=SAFE_OFFICE, active=1)
         elif action == "seed-linked-roster-policy":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             values = {"restrictions": ["no_home_mail", "no_email"], "source_ref": "synthetic-roster-direction",
@@ -930,28 +967,26 @@ if __name__ == PROBE_MODULE:
                           "region": "CO", "postal_code": "80202", "country": "US", "preferred": True,
                       }}}
             insert_fixture(frappe, "Registry Communication Version", LINKED_POLICY, practice=practice,
-                           party=LINKED_GUARANTOR + "-middle", fact_id=LINKED_POLICY, sequence=1,
+                           party=SAFE_STAFF_PARTY, fact_id=LINKED_POLICY, sequence=1,
                            effective_on="2025-01-01", active=1, values_json=json.dumps(values))
         elif action == "inspect-linked-safeguards":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
-            assert frappe.db.get_value("Registry Communication Version", LINKED_POLICY, "party") == (
-                LINKED_GUARANTOR + "-middle"
-            )
+            assert frappe.db.get_value("Registry Communication Version", LINKED_POLICY, "party") == SAFE_STAFF_PARTY
             holds = frappe.get_all("Registry Contact Hold", filters={
-                "practice": practice, "patient": ["in", [AUTHORITY_PATIENT, LINKED_GUARANTOR + "-dependent"]],
+                "practice": practice, "patient": ["in", [SAFE_PATIENT, SAFE_CHILD]],
             }, fields=["name", "patient", "state", "owner_roster"])
-            assert {row.patient: row.state for row in holds} == {
-                AUTHORITY_PATIENT: "Reviewed", LINKED_GUARANTOR + "-dependent": "Open",
-            }
+            assert {row.patient: row.state for row in holds} == {SAFE_PATIENT: "Reviewed", SAFE_CHILD: "Open"}
             assert {row.owner_roster for row in holds} == {"synthetic-registered-practice-roster"}
-            assert frappe.db.get_value("Registry Guarantor Assignment", LINKED_GUARANTOR + "-assignment",
-                                       "guarantor_party") == LINKED_GUARANTOR
+            assert frappe.db.get_value("Registry Guarantor Assignment", SAFE_GUARANTOR + "-assignment",
+                                       "guarantor_party") == SAFE_GUARANTOR
             metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
             events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
             assert all(any({row.name, LINKED_POLICY} <= set(event["subjects"]) for event in events) for row in holds)
             assert any(event["action"] == "open_own_record" and event["actor_id"] == LINKED_STAFF_ROSTER
-                       and AUTHORITY_PATIENT in event["subjects"] for event in events)
+                       and SAFE_PATIENT in event["subjects"] for event in events)
             audit.verify_practice(practice)
+            for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
+                frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
         elif action == "seed-link-race-party":
             from open_practice.registry.patients import parse_identity
 
@@ -1434,7 +1469,7 @@ def check_http(base_url, site, sites_path):
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
-    check_linked_safeguards(registrar, office_staff, own_staff, manager, password)
+    check_linked_safeguards(registrar, office_staff, manager, password)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -2085,13 +2120,27 @@ def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, ma
     print("PASS: Transitive same-person role guard preserves existing records and creates one audited hold")
 
 
-def check_linked_safeguards(registrar, reviewer, linked_subject, manager, password):
+def check_linked_safeguards(registrar, reviewer, manager, password):
     run_audit_fixture(manager, "seed-linked-safeguards-roster")
     staff = HttpSession(registrar.base_url, registrar.site)
     staff.login(RACE_REGISTRAR, password)
+    linked_subject = HttpSession(registrar.base_url, registrar.site)
+    linked_subject.login(SAFE_SUBJECT_USER, password)
     scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
-    patient = {**scope, "patient_id": AUTHORITY_PATIENT}
-    child = {**scope, "patient_id": LINKED_GUARANTOR + "-dependent"}
+    patient = {**scope, "patient_id": SAFE_PATIENT}
+    child = {**scope, "patient_id": SAFE_CHILD}
+    link = {**scope, "kind": "same_person_link"}
+    for other in (SAFE_STAFF_PARTY, SAFE_GUARANTOR):
+        proposal = api_ok(registrar, "open_review", {
+            **link, "proposed_action": {"party_ids": [SAFE_PATIENT_PARTY, other],
+                                        "source_ref": "synthetic-safeguards-evidence-" + other},
+        }, key="synthetic-safeguards-link-" + other)
+        review = {**link, "review_id": proposal["review_id"]}
+        compared = api_ok(reviewer, "read_review", review)
+        assert api_ok(reviewer, "decide_review", {
+            **review, "review_revision": proposal["review_revision"], "decision": "approve",
+            "comparison": compared["comparison"], "confirmed_evidence": True,
+        })["status"] == "approved"
     home = {"use": "home", "lines": ["72 Synthetic Linked Road"], "city": "Denver", "region": "CO",
             "country": "US", "postal_code": "80202", "preferred": True}
     initial = api_ok(registrar, "read_patient", patient)
@@ -2135,7 +2184,7 @@ def check_linked_safeguards(registrar, reviewer, linked_subject, manager, passwo
         "proposed_action": {key: value for key, value in coverage.items() if key != "practice_id"},
     }, key="synthetic-linked-coverage-review")
     assert proposal["route"] == "independent" and proposal["owner_roster"] == "synthetic-registered-practice-reader"
-    queue = api_ok(reviewer, "list_coverage_reviews", {**scope, "office_id": AUTHORITY_OFFICE})["items"]
+    queue = api_ok(reviewer, "list_coverage_reviews", {**scope, "office_id": SAFE_OFFICE})["items"]
     assert any(row["review_id"] == proposal["review_id"] and row["can_decide"] for row in queue)
     decision = {**scope, "review_id": proposal["review_id"], "review_revision": proposal["review_revision"],
                 "decision": "approve"}
@@ -2146,14 +2195,14 @@ def check_linked_safeguards(registrar, reviewer, linked_subject, manager, passwo
                for fact in api_ok(staff, "read_patient", patient)["coverages"])
 
     dependent = api_ok(staff, "read_patient", {**child, "include_staff_actions": True})
-    assert dependent["guarantor"]["party_id"] == LINKED_GUARANTOR and "guarantor_update" not in dependent["staff_actions"]
+    assert dependent["guarantor"]["party_id"] == SAFE_GUARANTOR and "guarantor_update" not in dependent["staff_actions"]
     api_error(staff, "change_patient_fact", fact_request(
         child, dependent["revision"], "guarantor_assignment", "2025-04-01", action="revise",
-        fact_id=LINKED_GUARANTOR + "-assignment", values={"relationship": "self"},
+        fact_id=SAFE_GUARANTOR + "-assignment", values={"relationship": "self"},
     ), status=409, code="action_held", key="synthetic-linked-direct-guarantor")
 
     owner = api_ok(registrar, "change_owner_link", {
-        **scope, "action": "record", "owner_party_id": LINKED_GUARANTOR, "effective_on": "2025-01-01",
+        **scope, "action": "record", "owner_party_id": SAFE_GUARANTOR, "effective_on": "2025-01-01",
         "source_ref": "synthetic-linked-owner-record",
     }, key="synthetic-linked-owner-record")
     owner_change = {**scope, "action": "change", "owner_link_id": owner["owner_link_id"],

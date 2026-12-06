@@ -849,6 +849,7 @@ def check_http(base_url, site):
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
     check_guarantor_reuse(registrar, office_staff, other_staff, manager)
     check_guarantor_assignment(registrar, office_staff, manager)
+    check_nonself_coverage(registrar, office_staff, other_staff, manager)
 
 
 
@@ -985,6 +986,59 @@ def check_guarantor_assignment(registrar, read_only, manager):
     assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
     run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
     print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
+
+
+def check_nonself_coverage(registrar, verifier, foreign, manager):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {"practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Subscriber Dependent"},
+                "birth_date": "2014-02-01"}
+    match = api_ok(registrar, "search_candidates", identity)
+    patient = api_ok(registrar, "register_patient", {
+        **identity, **scope, "match_check": match["match_check"], "registration_mode": "new_party",
+        "administrative_sex": "unknown",
+    }, key="synthetic-subscriber-dependent")
+    selection = {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]}
+    subscriber = {"legal_name": {"single": "Synthetic Subscriber Parent"}, "birth_date": "1984-04-05",
+                  "administrative_sex": "female"}
+    review = {**selection, "expected_revision": patient["revision"], "subscriber": subscriber,
+              "relationship": "child", "source_ref": "synthetic-subscriber-card-and-identity"}
+    verified = api_ok(verifier, "verify_coverage_subscriber", review, key="synthetic-subscriber-verification")
+    assert api_ok(verifier, "verify_coverage_subscriber", review, key="synthetic-subscriber-verification") == verified
+    api_error(registrar, "verify_coverage_subscriber", review, status=403, code="permission_denied",
+              key="synthetic-subscriber-verification-ungranted")
+    evidence = verified["evidence_ref"]
+    values = {"payer_party_id": SCOPE_PAYER, "member_id": "SYNTHETIC-PARENT-ORIGINAL", "priority": "primary",
+              "subscriber": {**subscriber, "evidence_ref": evidence}, "relationship": "child"}
+    proposed = fact_request(selection, patient["revision"], "coverage", "2025-01-01", values=values)
+    for suffix, invalid in (
+        ("forged", {**subscriber, "evidence_ref": "synthetic-unverified-reference"}),
+        ("changed", {**values["subscriber"], "birth_date": "1984-04-06"}),
+    ):
+        api_error(registrar, "change_patient_fact", {**proposed, "values": {**values, "subscriber": invalid}},
+                  status=409, code="action_held", key=f"synthetic-subscriber-{suffix}")
+    released = api_ok(registrar, "change_patient_fact", proposed, key="synthetic-subscriber-coverage")
+    original = released["fact"]
+    assert original["values"]["subscriber"] == subscriber
+    subscriber_party = original["values"]["subscriber_party_id"]
+    assert subscriber_party != patient["party_id"]
+    correction = fact_request(
+        selection, released["revision"], "coverage", "2025-03-01", action="revise", fact_id=original["fact_id"],
+        values={**values, "member_id": "SYNTHETIC-PARENT-CORRECTED", "subscriber": {"retain": True}},
+    )
+    corrected = api_ok(registrar, "change_patient_fact", correction, key="synthetic-subscriber-correction")["fact"]
+    assert corrected["version_id"] != original["version_id"]
+    assert corrected["values"]["subscriber_party_id"] == subscriber_party
+    old, = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-02-28"})["coverages"]
+    current = api_ok(verifier, "read_patient", {**selection, "as_of": "2025-03-01", "include_history": True})
+    assert old["version_id"] == original["version_id"] and old["values"]["member_id"] == "SYNTHETIC-PARENT-ORIGINAL"
+    assert current["coverages"][0]["values"]["subscriber"] == subscriber
+    assert current["coverages"][0]["values"]["member_id"] == "SYNTHETIC-PARENT-CORRECTED"
+    assert {row["version_id"] for row in current["coverage_history"]} == {
+        original["version_id"], corrected["version_id"],
+    }
+    api_error(foreign, "read_patient", selection, status=403, code="permission_denied")
+    run_audit_fixture(manager, "inspect-subscriber-coverage", patient_id=patient["patient_id"])
+    print("PASS: Verified nonpatient subscriber coverage preserves the original version and scoped subscriber facts")
 
 
 def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):

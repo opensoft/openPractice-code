@@ -15,7 +15,8 @@
     "recorded_role",
     "intent_digest",
     "audit_event",
-    "review"
+    "review",
+    "prior_change"
   ],
   "fields": [
     {
@@ -85,6 +86,12 @@
       "fieldtype": "Link",
       "label": "Approved Review",
       "options": "Registry Owner Link Review"
+    },
+    {
+      "fieldname": "prior_change",
+      "fieldtype": "Link",
+      "label": "Owner Link Change at Ending",
+      "options": "Registry Owner Link Change"
     }
   ],
   "permissions": [],

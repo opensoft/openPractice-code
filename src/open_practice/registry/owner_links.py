@@ -12,6 +12,7 @@ CAPABILITY = "practice.owner.update"
 MANAGER_ROLE = "practice_manager"
 OWNER_LINK = "Registry Owner Link"
 ENDING = "Registry Owner Link Ending"
+CHANGE = "Registry Owner Link Change"
 NOTICE = "Registry Owner Link Notice"
 NOTICE_ROLES = (MANAGER_ROLE, "controller_or_office_manager", "outside_accountant")
 PAGE_SIZE = 25
@@ -39,6 +40,16 @@ def parse_end(payload, *, reviewed=False):
     return (
         opaque_id(payload["owner_link_id"]), opaque_id(payload["expected_revision"]),
         parse_read_date({"as_of": payload["effective_on"]}), reason, opaque_id(payload["source_ref"]),
+    )
+
+
+def parse_change(payload):
+    closed_fields(payload, {"practice_id", "action", "owner_link_id", "expected_revision", "effective_on", "source_ref"})
+    if payload["action"] != "change":
+        raise ApiFault(400, "invalid_request")
+    return (
+        opaque_id(payload["owner_link_id"]), opaque_id(payload["expected_revision"]),
+        parse_read_date({"as_of": payload["effective_on"]}), opaque_id(payload["source_ref"]),
     )
 
 
@@ -92,7 +103,17 @@ def notice_reader(practice, *, for_update=False):
     return next(iter(recipients.values()))
 
 
-def _project(row, ending=None):
+def _revision(owner, change, ending):
+    if ending and (not change or change.ending != ending.name):
+        return ending.name
+    return change.name if change else owner.name
+
+
+def _effective_on(owner, change):
+    return str(change.effective_on if change else owner.effective_on)
+
+
+def _project(row, ending=None, change=None):
     result = {
         "owner_link_id": row.name, "revision": row.name, "organization_party_id": row.organization_party,
         "owner_party_id": row.owner_party, "effective_on": str(row.effective_on),
@@ -100,21 +121,28 @@ def _project(row, ending=None):
         "first_record": bool(row.first_record), "audit_event_id": row.audit_event,
         "effective_through": None,
     }
+    if change:
+        result.update(effective_on=str(change.effective_on), source_ref=change.source_ref,
+                      change_audit_event_id=change.audit_event)
     if ending:
         last_day = date.fromisoformat(str(ending.first_inactive_on)) - timedelta(days=1)
-        result.update(revision=ending.name, effective_through=last_day.isoformat(),
-                      end_reason=ending.reason_code, ending_audit_event_id=ending.audit_event)
+        result.update(effective_through=last_day.isoformat(), end_reason=ending.reason_code,
+                      ending_audit_event_id=ending.audit_event)
+    result["revision"] = _revision(row, change, ending)
     return result
 
 
-def _notify(practice, name, event, day, recipients, *, tokens):
+def _notify(practice, name, event, day, recipients, *, tokens, revision=None):
     import frappe
 
     for recipient in recipients:
+        key = [name, recipient, event]
+        if revision:
+            key.append(revision)
         frappe.get_doc({
             "doctype": NOTICE, "practice": practice, "owner_link": name, "recipient_roster": recipient,
             "event_kind": event, "effective_on": day,
-        }).insert(ignore_permissions=True, set_name=tokens.fingerprint("owner-role-notice", [name, recipient, event]))
+        }).insert(ignore_permissions=True, set_name=tokens.fingerprint("owner-role-notice", key))
 
 
 def _ending(practice, owner_link_id):
@@ -122,7 +150,25 @@ def _ending(practice, owner_link_id):
 
     return frappe.db.get_value(
         ENDING, {"practice": practice, "owner_link": owner_link_id},
-        ["name", "first_inactive_on", "reason_code", "audit_event"], as_dict=True, for_update=True,
+        ["name", "first_inactive_on", "reason_code", "audit_event", "prior_change"], as_dict=True, for_update=True,
+    )
+
+
+def _latest_change(practice, owner_link_id):
+    import frappe
+
+    return frappe.db.get_value(
+        CHANGE, {"practice": practice, "owner_link": owner_link_id}, "*",
+        as_dict=True, order_by="sequence desc", for_update=True,
+    )
+
+
+def _party_links(practice, owner_party):
+    import frappe
+
+    return frappe.db.get_values(
+        OWNER_LINK, {"practice": practice, "owner_party": owner_party}, ["name", "effective_on"],
+        as_dict=True, order_by="name asc", for_update=True,
     )
 
 
@@ -152,10 +198,8 @@ def record(actor, payload, *, key, tokens, request_id):
         raise ApiFault(400, "invalid_request")
     if not frappe.db.get_value("Registry Party", {"name": owner, "practice": practice}, "name", for_update=True):
         raise ApiFault(404, "not_found")
-    for (prior,) in frappe.db.get_values(
-        OWNER_LINK, {"practice": practice, "owner_party": owner}, "name", order_by="name asc", for_update=True,
-    ):
-        ending = _ending(practice, prior)
+    for prior in _party_links(practice, owner):
+        ending = _ending(practice, prior.name)
         if not ending or str(ending.first_inactive_on) > day:
             raise ApiFault(409, "owner_link_exists")
     has_history = frappe.db.get_value(OWNER_LINK, {"practice": practice}, "name", for_update=True)
@@ -194,9 +238,11 @@ def end(actor, payload, *, key, tokens, request_id):
     if duplicate:
         if not hmac.compare_digest(duplicate.intent_digest, digest):
             raise ApiFault(409, "idempotency_conflict")
-        return _project(owner, duplicate)
-    check_revision(owner, expected, day)
-    return append_ending(actor, owner, name, day, reason, source_ref, digest, tokens=tokens, request_id=request_id)
+        return _project(owner, duplicate, _change_version(practice, link_id, duplicate.prior_change))
+    latest, _ = check_revision(owner, expected, day)
+    return append_ending(
+        actor, owner, name, day, reason, source_ref, digest, latest=latest, tokens=tokens, request_id=request_id,
+    )
 
 
 def load_link(practice, link_id):
@@ -213,26 +259,111 @@ def load_link(practice, link_id):
 def active_owners(practice, day):
     import frappe
 
-    rows = frappe.db.sql(
-        """SELECT link.owner_party
-             FROM `tabRegistry Owner Link` AS link
-        LEFT JOIN `tabRegistry Owner Link Ending` AS ending
-               ON ending.owner_link = link.name AND ending.practice = link.practice
-            WHERE link.practice = %s AND link.effective_on <= %s
-              AND (ending.name IS NULL OR ending.first_inactive_on > %s) FOR UPDATE""",
-        (practice, day, day),
+    records = frappe.db.get_values(
+        OWNER_LINK, {"practice": practice}, ["name", "owner_party", "effective_on"],
+        as_dict=True, order_by="name asc", for_update=True,
     )
-    return {party for (party,) in rows}
+    result = set()
+    for row in records:
+        change = _latest_change(practice, row.name)
+        ending = _ending(practice, row.name)
+        if _effective_on(row, change) <= day and (not ending or day < str(ending.first_inactive_on)):
+            result.add(row.owner_party)
+    return result
 
 
-def check_revision(owner, expected, day):
-    if expected != owner.name or _ending(owner.practice, owner.name):
+def check_revision(owner, expected, day, *, action="end"):
+    practice, link_id = owner.practice, owner.name
+    latest = _latest_change(practice, link_id)
+    ending = _ending(practice, link_id)
+    if expected != _revision(owner, latest, ending) or (ending and action == "end"):
         raise ApiFault(409, "stale_revision")
-    if day <= str(owner.effective_on):
-        raise ApiFault(400, "invalid_request")
+    current_start = _effective_on(owner, latest)
+    if action == "end":
+        if day <= current_start:
+            raise ApiFault(400, "invalid_request")
+    else:
+        end = str(ending.first_inactive_on) if ending else None
+        if day == current_start or (end and day >= end):
+            raise ApiFault(400, "invalid_request")
+        for prior in _party_links(practice, owner.owner_party):
+            if prior.name == link_id:
+                continue
+            prior_end = _ending(practice, prior.name)
+            prior_start = _effective_on(prior, _latest_change(practice, prior.name))
+            if (not end or prior_start < end) and (not prior_end or day < str(prior_end.first_inactive_on)):
+                raise ApiFault(409, "owner_link_exists")
+    return latest, ending
 
 
-def append_ending(actor, owner, name, day, reason, source_ref, digest, *, tokens, request_id, review=None):
+def _change_version(practice, link_id, version):
+    import frappe
+
+    if not version:
+        return None
+    row = frappe.db.get_value(
+        CHANGE, {"practice": practice, "owner_link": link_id, "name": version}, "*",
+        as_dict=True, for_update=True,
+    )
+    if not row:
+        raise ApiFault(503, "temporarily_unavailable")
+    return row
+
+
+def change(actor, payload, *, key, tokens, request_id):
+    import frappe
+
+    link_id, expected, day, source_ref = parse_change(payload)
+    practice = actor.practice_id
+    name = tokens.fingerprint("owner-change-key", [practice, actor.roster_id, opaque_id(key)])
+    digest = tokens.fingerprint("owner-change-payload", payload)
+    owner = load_link(practice, link_id)
+    if owner.owner_party == actor.party_id:
+        raise ApiFault(409, "action_held")
+    duplicate = frappe.db.get_value(CHANGE, {"name": name, "practice": practice}, "*", as_dict=True, for_update=True)
+    if duplicate:
+        if not hmac.compare_digest(duplicate.intent_digest, digest):
+            raise ApiFault(409, "idempotency_conflict")
+        original_end = _ending(practice, link_id) if duplicate.ending else None
+        if duplicate.ending and (not original_end or original_end.name != duplicate.ending):
+            raise ApiFault(503, "temporarily_unavailable")
+        return _project(owner, original_end, duplicate)
+    latest, ending = check_revision(owner, expected, day, action="change")
+    return append_change(
+        actor, owner, name, day, source_ref, digest, latest=latest, ending=ending,
+        tokens=tokens, request_id=request_id,
+    )
+
+
+def append_change(actor, owner, name, day, source_ref, digest, *, latest, ending, tokens, request_id, review=None):
+    import frappe
+    from . import audit
+
+    practice, link_id = owner.practice, owner.name
+    recipients = _recipients(practice, for_update=True)
+    previous_revision = _revision(owner, latest, ending)
+    subjects = [link_id, name, owner.organization_party, owner.owner_party]
+    after = {"effective_on": day, "source_ref": source_ref, "notice_recipients": list(recipients)}
+    if review:
+        subjects.append(review)
+        after["review_id"] = review
+    audit_id = audit.record_event(
+        actor, action="change_owner_link", request_id=request_id, subjects=subjects,
+        before={"effective_on": _effective_on(owner, latest), "revision": previous_revision,
+                "source_ref": latest.source_ref if latest else owner.source_ref},
+        after=after,
+    )
+    version = frappe.get_doc({
+        "doctype": CHANGE, "practice": practice, "owner_link": link_id, "previous_revision": previous_revision,
+        "sequence": (latest.sequence if latest else 0) + 1, "ending": ending.name if ending else None,
+        "effective_on": day, "source_ref": source_ref, "recorded_actor": actor.roster_id, "recorded_role": actor.role,
+        "intent_digest": digest, "audit_event": audit_id, "review": review,
+    }).insert(ignore_permissions=True, set_name=name)
+    _notify(practice, link_id, "owner_link_changed", day, recipients, tokens=tokens, revision=version.name)
+    return _project(owner, ending, version)
+
+
+def append_ending(actor, owner, name, day, reason, source_ref, digest, *, latest, tokens, request_id, review=None):
     import frappe
     from . import audit
 
@@ -246,16 +377,17 @@ def append_ending(actor, owner, name, day, reason, source_ref, digest, *, tokens
     audit_id = audit.record_event(
         actor, action="end_owner_link", request_id=request_id,
         subjects=subjects, reason_code=reason,
-        before={"effective_on": str(owner.effective_on), "effective_through": None}, after=after,
+        before={"effective_on": _effective_on(owner, latest), "effective_through": None}, after=after,
     )
     version = frappe.get_doc({
         "doctype": ENDING, "practice": practice, "owner_link": link_id,
         "first_inactive_on": day, "reason_code": reason, "source_ref": source_ref,
         "recorded_actor": actor.roster_id, "recorded_role": actor.role,
         "intent_digest": digest, "audit_event": audit_id, "review": review,
+        "prior_change": latest.name if latest else None,
     }).insert(ignore_permissions=True, set_name=name)
     _notify(practice, link_id, "owner_link_ended", day, recipients, tokens=tokens)
-    return _project(owner, version)
+    return _project(owner, version, latest)
 
 
 def page(doctype, filters, *, after, fields):
@@ -275,7 +407,34 @@ def list_links(actor, *, after, request_id):
                                  "source_ref", "first_record", "audit_event"])
     audit.record_event(actor, action="read_owner_links", request_id=request_id,
                        subjects=[row.name for row in rows])
-    return {"items": [_project(row, _ending(actor.practice_id, row.name)) for row in rows], "next_cursor": cursor}
+    return {"items": [_project(row, _ending(actor.practice_id, row.name), _latest_change(actor.practice_id, row.name))
+                      for row in rows], "next_cursor": cursor}
+
+
+def list_changes(actor, link_id, *, after_sequence, request_id):
+    import frappe
+    from . import audit
+
+    if type(after_sequence) is not int or not 0 <= after_sequence <= 2_147_483_647:
+        raise ApiFault(400, "invalid_request")
+    owner = load_link(actor.practice_id, opaque_id(link_id))
+    rows = frappe.get_all(
+        CHANGE, filters={"practice": actor.practice_id, "owner_link": owner.name, "sequence": [">", after_sequence]},
+        fields=["name", "sequence", "previous_revision", "effective_on", "source_ref", "recorded_actor",
+                "recorded_role", "review", "audit_event"],
+        order_by="sequence asc", limit_page_length=PAGE_SIZE + 1,
+    )
+    visible = rows[:PAGE_SIZE]
+    audit.record_event(actor, action="read_owner_link_changes", request_id=request_id,
+                       subjects=[owner.name, owner.owner_party, *(row.name for row in visible)])
+    return {
+        "original": _project(owner),
+        "items": [{"revision": row.name, "sequence": row.sequence, "previous_revision": row.previous_revision,
+                   "effective_on": str(row.effective_on), "source_ref": row.source_ref,
+                   "recorded_actor": row.recorded_actor, "recorded_role": row.recorded_role,
+                   "review_id": row.review or None, "audit_event_id": row.audit_event} for row in visible],
+        "next_cursor": visible[-1].sequence if len(rows) > PAGE_SIZE else None,
+    }
 
 
 def list_notices(actor, *, after, request_id):

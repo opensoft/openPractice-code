@@ -685,9 +685,9 @@ def _list_contact_holds(payload, practice, request_id):
 def _change_owner_link(payload, practice, request_id):
     actor = owner_links.manager(practice, for_update=True)
     action = payload.get("action")
-    if action == "change":
-        raise ApiFault(409, "action_held")
-    apply = owner_links.end if action == "end" else owner_links.record
+    if action not in ("record", "change", "end"):
+        raise ApiFault(400, "invalid_request")
+    apply = {"record": owner_links.record, "change": owner_links.change, "end": owner_links.end}[action]
     return apply(
         actor, payload, key=frappe.request.headers.get("Idempotency-Key"),
         tokens=_handle_key(), request_id=request_id,
@@ -739,6 +739,14 @@ def _list_owner_links(payload, practice, request_id):
     closed_fields(payload, {"practice_id"}, {"after"})
     actor = owner_links.manager(practice, for_update=True)
     return owner_links.list_links(actor, after=payload.get("after"), request_id=request_id)
+
+
+def _list_owner_link_changes(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "owner_link_id"}, {"after_sequence"})
+    actor = owner_links.manager(practice, for_update=True)
+    return owner_links.list_changes(
+        actor, payload["owner_link_id"], after_sequence=payload.get("after_sequence", 0), request_id=request_id,
+    )
 
 
 def _list_owner_link_notices(payload, practice, request_id):
@@ -860,6 +868,11 @@ def change_owner_link(request=None):
 @frappe.whitelist(methods=["POST"])
 def list_owner_links(request=None):
     return _response(_list_owner_links, owner_links.CAPABILITY, preflight=owner_links.manager)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_owner_link_changes(request=None):
+    return _response(_list_owner_link_changes, None, preflight=owner_links.manager)
 
 
 @frappe.whitelist(methods=["POST"])

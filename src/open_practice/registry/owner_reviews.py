@@ -1,4 +1,4 @@
-"""Reviewed practice-owner endings and attributable decisions."""
+"""Reviewed practice-owner changes, endings and attributable decisions."""
 
 import hmac
 from uuid import uuid4
@@ -47,9 +47,18 @@ def _route(practice, proposer_id, subject_party, reason):
 
 
 def open_review(actor, payload, *, key, tokens, request_id):
-    link_id, expected, day, reason, source_ref = owner_links.parse_end(payload, reviewed=True)
-    proposed = {"owner_link_id": link_id, "expected_revision": expected, "effective_on": day,
-                "reason_code": reason, "source_ref": source_ref}
+    action = payload.get("action")
+    if action == "change":
+        link_id, expected, day, source_ref = owner_links.parse_change(payload)
+        reason = None
+    else:
+        link_id, expected, day, reason, source_ref = owner_links.parse_end(payload, reviewed=True)
+    proposed = {"owner_link_id": link_id, "expected_revision": expected, "effective_on": day, "source_ref": source_ref}
+    if action == "change":
+        proposed["action"] = "change"
+    else:
+        # Preserve the digest and readback of existing ending proposals.
+        proposed["reason_code"] = reason
     if reason == "recorded_in_error":
         description = payload["mistake_description"]
         if not isinstance(description, str) or not 1 <= len(description.strip()) <= 500 or not description.isprintable():
@@ -64,11 +73,12 @@ def open_review(actor, payload, *, key, tokens, request_id):
             raise ApiFault(409, "idempotency_conflict")
         return reviews.review_summary(existing)
     owner = owner_links.load_link(practice, link_id)
-    owner_links.check_revision(owner, expected, day)
+    owner_links.check_revision(owner, expected, day, action=action)
     route = _route(practice, actor.roster_id, owner.owner_party, reason)
     event_id = audit.record_event(
         actor, action="open_owner_link_review", request_id=request_id, subjects=[name, link_id, owner.owner_party],
-        reason_code=reason, after={"proposal": proposed, "route": route.mode, "subject_role": "owner"},
+        reason_code=reason or "owner_date_corrected",
+        after={"proposal": proposed, "route": route.mode, "subject_role": "owner"},
     )
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "owner_link": link_id, "proposer_roster": actor.roster_id,
@@ -94,7 +104,7 @@ def _load(actor, review_id, tokens, *, decision=False):
         raise audit.AuditUnavailable("Owner review proposal failed verification.")
     route = None
     if item.state == "pending":
-        route = _route(item.practice, item.proposer_roster, owner.owner_party, proposal["reason_code"])
+        route = _route(item.practice, item.proposer_roster, owner.owner_party, proposal.get("reason_code"))
     visible = {item.proposer_roster, route.owner if route else item.decider_roster}
     if actor.roster_id not in visible:
         raise ApiFault(404, "not_found")
@@ -108,16 +118,19 @@ def read_review(actor, review_id, *, tokens, request_id):
     stale = False
     if route:
         try:
-            owner_links.check_revision(owner, proposal["expected_revision"], proposal["effective_on"])
+            owner_links.check_revision(
+                owner, proposal["expected_revision"], proposal["effective_on"], action=proposal.get("action", "end"),
+            )
         except ApiFault as error:
-            if error.code != "stale_revision":
+            if error.code not in ("stale_revision", "owner_link_exists"):
                 raise
             stale = True
     audit.record_event(actor, action="read_owner_link_review", request_id=request_id,
                        subjects=[item.name, owner.name, owner.owner_party])
-    visible_proposal = {field: proposal[field] for field in ("owner_link_id", "effective_on", "reason_code")}
-    if "mistake_description" in proposal:
-        visible_proposal["mistake_description"] = proposal["mistake_description"]
+    fields = ("owner_link_id", "effective_on", "reason_code", "mistake_description", "action")
+    visible_proposal = {field: proposal[field] for field in fields if field in proposal}
+    if proposal.get("action") == "change":
+        visible_proposal["source_ref"] = proposal["source_ref"]
     return {
         **reviews.review_summary(item, route),
         "can_decide": bool(route and actor.roster_id == route.owner and route.mode in ("independent", "one_person")
@@ -139,16 +152,24 @@ def decide_review(actor, review_id, *, revision, decision, tokens, request_id):
         raise ApiFault(409, "stale_revision")
     if item.revision != revision:
         raise ApiFault(409, "stale_revision")
-    day, reason = proposal["effective_on"], proposal["reason_code"]
-    owner_links.check_revision(owner, proposal["expected_revision"], day)
+    day, reason = proposal["effective_on"], proposal.get("reason_code")
+    action = proposal.get("action", "end")
+    latest, ending = owner_links.check_revision(owner, proposal["expected_revision"], day, action=action)
     if state == "approved":
-        if reason == "recorded_in_error":
-            owner_notices.prepare(actor, owner, item.name, tokens=tokens, request_id=request_id)
-        ending = tokens.fingerprint("reviewed-owner-ending", [item.practice, item.name])
-        owner_links.append_ending(
-            actor, owner, ending, day, reason, proposal["source_ref"], item.intent_digest,
-            tokens=tokens, request_id=request_id, review=item.name,
-        )
+        if action == "change":
+            amendment = tokens.fingerprint("reviewed-owner-change", [item.practice, item.name])
+            owner_links.append_change(
+                actor, owner, amendment, day, proposal["source_ref"], item.intent_digest,
+                latest=latest, ending=ending, tokens=tokens, request_id=request_id, review=item.name,
+            )
+        else:
+            if reason == "recorded_in_error":
+                owner_notices.prepare(actor, owner, item.name, tokens=tokens, request_id=request_id)
+            version = tokens.fingerprint("reviewed-owner-ending", [item.practice, item.name])
+            owner_links.append_ending(
+                actor, owner, version, day, reason, proposal["source_ref"], item.intent_digest,
+                latest=latest, tokens=tokens, request_id=request_id, review=item.name,
+            )
         if route.mode == "one_person":
             reviews.create_accountant_notice(item, actor, route, request_id, subject_role="owner")
     changes = {
@@ -159,7 +180,8 @@ def decide_review(actor, review_id, *, revision, decision, tokens, request_id):
     item.update(changes)
     audit.record_event(
         actor, action="decide_owner_link_review", request_id=request_id, subjects=[item.name, owner.name, owner.owner_party],
-        reason_code=reason, after={"decision": decision, "route": route.mode, "subject_role": "owner",
+        reason_code=reason or "owner_date_corrected",
+        after={"decision": decision, "route": route.mode, "subject_role": "owner",
                                    "proposer_role": item.proposer_role, "roster": route.roster_evidence},
     )
     return reviews.review_summary(item)

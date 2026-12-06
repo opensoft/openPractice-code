@@ -1,0 +1,107 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Link Change",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "owner_link",
+    "sequence",
+    "previous_revision",
+    "ending",
+    "effective_on",
+    "source_ref",
+    "recorded_actor",
+    "recorded_role",
+    "intent_digest",
+    "audit_event",
+    "review"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "owner_link",
+      "fieldtype": "Link",
+      "label": "Owner Link",
+      "options": "Registry Owner Link",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "sequence",
+      "fieldtype": "Int",
+      "label": "Sequence",
+      "reqd": 1
+    },
+    {
+      "fieldname": "previous_revision",
+      "fieldtype": "Data",
+      "label": "Previous Revision",
+      "reqd": 1,
+      "length": 64
+    },
+    {
+      "fieldname": "ending",
+      "fieldtype": "Link",
+      "label": "Ending at Amendment",
+      "options": "Registry Owner Link Ending"
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Corrected First Active Date",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "fieldtype": "Data",
+      "label": "Corrected Ownership Evidence Reference",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_actor",
+      "fieldtype": "Link",
+      "label": "Recorded By",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_role",
+      "fieldtype": "Data",
+      "label": "Recording Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Command Digest",
+      "reqd": 1,
+      "length": 64
+    },
+    {
+      "fieldname": "audit_event",
+      "fieldtype": "Link",
+      "label": "Ending Audit Event",
+      "options": "Registry Audit Event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "review",
+      "fieldtype": "Link",
+      "label": "Approved Review",
+      "options": "Registry Owner Link Review"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

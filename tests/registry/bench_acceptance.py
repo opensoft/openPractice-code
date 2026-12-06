@@ -2197,28 +2197,47 @@ def check_hard_delete_removal(registrar, verifier, manager):
         target = {"practice_id": practice, "patient_id": patient_id}
         if label == "Guarantor":
             child = register("Dependent")
-            run_audit_fixture(manager, "seed-independent-guarantor:" + child["patient_id"], patient_id=patient_id)
         changed = api_ok(registrar, "change_patient_fact", fact_request(
             target, patient["revision"], "email", "2025-02-14",
             values={"address": "synthetic-patient-only@registry.test"},
         ), key="synthetic-removal-patient-contact-" + label)
+        changed = api_ok(registrar, "change_patient_fact", fact_request(
+            target, changed["revision"], "coverage", "2025-02-15", values={
+                "payer_party_id": SCOPE_PAYER, "member_id": "SYNTHETIC-UNUSED-COVERAGE",
+                "priority": "primary", "subscriber": "self", "relationship": "self",
+            },
+        ), key="synthetic-removal-coverage-" + label)
+        changed = api_ok(registrar, "change_patient_fact", fact_request(
+            target, changed["revision"], "guarantor_assignment", "2025-02-15",
+            values={"relationship": "self"},
+        ), key="synthetic-removal-self-guarantor-" + label)
         run_audit_fixture(manager, "seed-clear-lifetime", patient_id=patient_id)
         request = {**target, "expected_revision": changed["revision"], "reason_code": "recorded_in_error"}
         opened = api_ok(registrar, "open_review", {
             "practice_id": practice, "kind": "hard_delete",
             "proposed_action": {key: value for key, value in request.items() if key != "practice_id"},
         }, key="synthetic-removal-review-" + label)
-        comparison = api_ok(verifier, "read_review", {
+        review_scope = {
             "practice_id": practice, "kind": "hard_delete", "review_id": opened["review_id"],
-        })
+        }
+        comparison = api_ok(verifier, "read_review", review_scope)
         assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]
         command = {**request, "review_id": opened["review_id"], "review_revision": opened["review_revision"],
                    "confirmed_scope": True, "comparison": comparison["comparison"]}
         key = "synthetic-removal-command-" + label
+        if label == "Guarantor":
+            run_audit_fixture(manager, "seed-independent-guarantor:" + child["patient_id"], patient_id=patient_id)
+            api_error(verifier, "hard_delete_patient", command, status=409, code="stale_revision", key=key + "-stale")
+            comparison = api_ok(verifier, "read_review", review_scope)
+            assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]["retained"]
+            command["comparison"] = comparison["comparison"]
         receipt = api_ok(verifier, "hard_delete_patient", command, key=key)
         assert receipt["patient_id"] == patient_id and receipt["tombstone_id"]
         assert receipt["backup_copies"] == "age_out_on_backup_schedule"
         assert receipt["removal_scope"] == comparison["removal_scope"]
+        assert {"patient_contacts", "patient_coverage", "patient_guarantor_assignment"} <= set(
+            receipt["removal_scope"]["removed"]
+        )
         assert bool(receipt["removal_scope"]["retained"]) == (label == "Guarantor")
         assert api_ok(verifier, "hard_delete_patient", command, key=key) == receipt
         api_error(verifier, "hard_delete_patient", {**command, "confirmed_scope": False},
@@ -4912,23 +4931,27 @@ def guarded_removal_fixture(frappe, audit, action, patient_id):
         party = frappe.db.get_value("Registry Patient Role", {"practice": practice, "name": patient_id}, "party")
         child = frappe.db.get_value("Registry Patient Role", {"practice": practice, "name": argument}, "name")
         assert party and child and child != patient_id
-        account = insert_fixture(frappe, "Registry Guarantor Account", patient_id + "-independent-account",
-                                 practice=practice, party=party, contact_kind="email",
-                                 contact_value="synthetic-independent@registry.test")
+        account = frappe.db.get_value("Registry Guarantor Account", {"practice": practice, "party": party},
+                                      "name", for_update=True)
+        contact = "synthetic-independent@registry.test"
+        assert account
+        frappe.db.set_value("Registry Guarantor Account", account, {"contact_kind": "email", "contact_value": contact})
         insert_fixture(frappe, "Registry Guarantor Assignment", patient_id + "-independent-assignment",
-                       practice=practice, patient=child, guarantor_party=party, account_ref=account.name,
+                       practice=practice, patient=child, guarantor_party=party, account_ref=account,
                        relationship="parent", effective_on="2025-01-01")
         actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=office,
                                     capability="patient.read", for_update=True)
         audit.record_event(actor, action="synthetic_independent_account", request_id="synthetic-removal-seed",
-                           subjects=[account.name, party], after={"address": account.contact_value},
-                           value_owner=account.name)
+                           subjects=[account, party], after={"address": contact}, value_owner=account)
         audit.commit_and_anchor(practice)
         return
 
     party = argument
     assert not frappe.db.exists("Registry Patient Role", patient_id)
     assert not frappe.db.exists("Registry Contact Version", {"patient": patient_id})
+    assert not frappe.db.exists("Registry Coverage Version", {"patient": patient_id})
+    assert not frappe.db.exists("Registry Coverage Event", {"patient": patient_id})
+    assert not frappe.db.exists("Registry Guarantor Assignment", {"patient": patient_id})
     assert not frappe.db.exists("Registry Retirement Evidence", {"patient": patient_id})
     account = frappe.db.get_value("Registry Guarantor Account", {"practice": practice, "party": party}, "name")
     assert bool(frappe.db.exists("Registry Party", party)) == bool(account)

@@ -1,0 +1,73 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Communication Version",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "party",
+    "fact_id",
+    "sequence",
+    "effective_on",
+    "effective_through",
+    "active",
+    "values_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "party",
+      "fieldtype": "Link",
+      "label": "Party",
+      "reqd": 1,
+      "options": "Registry Party",
+      "search_index": 1
+    },
+    {
+      "fieldname": "fact_id",
+      "fieldtype": "Data",
+      "label": "Communication Instruction",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "sequence",
+      "fieldtype": "Int",
+      "label": "Version Sequence",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Effective On",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_through",
+      "fieldtype": "Date",
+      "label": "Effective Through"
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active"
+    },
+    {
+      "fieldname": "values_json",
+      "fieldtype": "Long Text",
+      "label": "Instruction Values",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

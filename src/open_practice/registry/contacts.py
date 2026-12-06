@@ -1,11 +1,14 @@
 """Dated phone, email and postal address versions for a patient role."""
 
-from datetime import date, timedelta
+from datetime import date
 import json
 import re
 import unicodedata
 from uuid import uuid4
 
+from .dated_versions import (
+    is_current as _current, new_version as _version, previous_version as _previous, windows as _windows,
+)
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -134,37 +137,6 @@ def _append(patient, row):
     }).insert(ignore_permissions=True, set_name=row["version_id"])
 
 
-def _windows(rows):
-    """Derive historical intervals without rewriting any stored version."""
-    groups = {}
-    for row in rows:
-        groups.setdefault(row["fact_id"], []).append(row)
-    result = []
-    for fact_id in sorted(groups):
-        versions = sorted(groups[fact_id], key=lambda row: (row["effective_on"], row["sequence"]))
-        for index, row in enumerate(versions):
-            visible = {key: value for key, value in row.items() if key != "sequence"}
-            if index + 1 < len(versions):
-                next_day = versions[index + 1]["effective_on"]
-                if next_day == row["effective_on"]:
-                    visible["superseded"] = True
-                else:
-                    last_day = (date.fromisoformat(next_day) - timedelta(days=1)).isoformat()
-                    declared_end = visible["effective_through"]
-                    visible["effective_through"] = min(declared_end, last_day) if declared_end else last_day
-            result.append(visible)
-    return result
-
-
-def _current(window, as_of):
-    return (
-        window["active"]
-        and not window.get("superseded")
-        and window["effective_on"] <= as_of
-        and (window["effective_through"] is None or as_of <= window["effective_through"])
-    )
-
-
 def project(patient, *, as_of, include_history=False):
     """Return only this patient role's current contacts and requested history."""
     as_of = _day(as_of)
@@ -176,26 +148,6 @@ def project(patient, *, as_of, include_history=False):
     if include_history:
         result["history"] = windows
     return result
-
-
-def _version(rows, kind, fact_id, start, end, *, active, values):
-    prior_sequences = [row["sequence"] for row in rows if row["fact_id"] == fact_id]
-    return {
-        "fact_id": fact_id, "version_id": uuid4().hex, "fact_kind": kind,
-        "sequence": max(prior_sequences, default=0) + 1,
-        "effective_on": start, "effective_through": end, "active": active, "values": values,
-    }
-
-
-def _previous(windows, kind, fact_id, day):
-    known = [
-        item for item in windows
-        if item["fact_id"] == fact_id and item["fact_kind"] == kind
-        and item["effective_on"] <= day and not item.get("superseded")
-    ]
-    if not known:
-        raise ApiFault(404, "not_found")
-    return known[-1]
 
 
 def _overlaps(left, right):

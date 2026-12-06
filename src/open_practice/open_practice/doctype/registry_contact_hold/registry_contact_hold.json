@@ -1,0 +1,96 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Contact Hold",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "patient",
+    "office",
+    "recipient_party",
+    "owner_roster",
+    "role_kind",
+    "channel_kind",
+    "opened_on",
+    "intent_digest",
+    "state"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient Role",
+      "reqd": 1,
+      "options": "Registry Patient Role",
+      "search_index": 1
+    },
+    {
+      "fieldname": "office",
+      "fieldtype": "Link",
+      "label": "Office",
+      "reqd": 1,
+      "options": "Registry Office"
+    },
+    {
+      "fieldname": "recipient_party",
+      "fieldtype": "Link",
+      "label": "Recipient Party",
+      "reqd": 1,
+      "options": "Registry Party"
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Work Owner",
+      "reqd": 1,
+      "options": "Registry Roster Binding",
+      "search_index": 1
+    },
+    {
+      "fieldname": "role_kind",
+      "fieldtype": "Select",
+      "label": "Delivery Role",
+      "reqd": 1,
+      "options": "patient\nguarantor"
+    },
+    {
+      "fieldname": "channel_kind",
+      "fieldtype": "Select",
+      "label": "Delivery Channel",
+      "reqd": 1,
+      "options": "postal_mail\nvoice_call\nvoicemail\ntext_message\nemail"
+    },
+    {
+      "fieldname": "opened_on",
+      "fieldtype": "Date",
+      "label": "Opened On",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Intent Digest",
+      "reqd": 1
+    },
+    {
+      "fieldname": "state",
+      "fieldtype": "Select",
+      "label": "State",
+      "reqd": 1,
+      "options": "Open",
+      "default": "Open"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

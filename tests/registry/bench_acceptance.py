@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.cookiejar
 import json
@@ -723,11 +724,11 @@ if __name__ == PROBE_MODULE:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             versions = frappe.get_all("Registry Communication Version", filters={"practice": practice, "party": GUARANTOR},
                                       fields=["fact_id", "effective_on", "values_json"])
-            assert len(versions) == 4
+            assert len(versions) == 5
             assert sum("PO Box 100" in row.values_json for row in versions) == 1
             holds = frappe.get_all("Registry Contact Hold", filters={"practice": practice, "patient": GUARANTOR_CHILD},
                                    fields=["owner_roster", "recipient_party", "state"])
-            assert len(holds) == 2
+            assert len(holds) == 3
             assert all(row.owner_roster == "synthetic-registered-practice-roster"
                        and row.recipient_party == GUARANTOR and row.state == "Open" for row in holds)
             records = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
@@ -1033,7 +1034,7 @@ def check_http(base_url, site, sites_path):
     role_reader.login(GUARANTOR_READER, password)
     check_guarantor_role_read(registrar, role_reader, office_staff, other_staff, setup_only, manager,
                               dual_role_patient, expired_assignment)
-    check_confidential_communication(registrar, role_reader, manager, dual_role_patient)
+    check_confidential_communication(registrar, office_staff, manager, dual_role_patient)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1318,7 +1319,7 @@ def check_guarantor_reuse(registrar, verifier, other_staff, manager):
     return patient["patient_id"]
 
 
-def check_confidential_communication(registrar, role_reader, manager, patient_id):
+def check_confidential_communication(registrar, read_only, manager, patient_id):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     patient = {"practice_id": scope["practice_id"], "patient_id": patient_id}
     child = {**patient, "patient_id": GUARANTOR_CHILD}
@@ -1337,16 +1338,21 @@ def check_confidential_communication(registrar, role_reader, manager, patient_id
         values={"restrictions": ["no_home_mail"], "alternate_channels": {"postal_address": alternate},
                 "source_ref": "synthetic-person-instruction"},
     )
-    api_error(role_reader, "change_patient_fact", instruction, status=403, code="permission_denied",
+    api_error(read_only, "change_patient_fact", instruction, status=403, code="permission_denied",
               key="synthetic-unauthorized-instruction")
     created = api_ok(registrar, "change_patient_fact", instruction, key="synthetic-no-home-mail")
-    prior = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-01-31", "include_history": True})
+    prior = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-01-31", "include_history": True, "include_communication": True})
     assert prior["communication_instructions"] == []
     assert prior["communication_instruction_history"][0]["version_id"] == created["fact"]["version_id"]
-    projection = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-02-01"})
+    assert "communication_instructions" not in api_ok(registrar, "read_patient", patient)
+    assert "communication_instructions" not in api_ok(read_only, "read_patient", patient)
+    api_error(read_only, "read_patient", {**patient, "include_communication": True},
+              status=403, code="permission_denied")
+    projection = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-02-01",
+                                                     "include_communication": True})
     assert projection["communication_instructions"] == [created["fact"]]
     request = {**child, "role": "guarantor", "channel": "postal_mail", "contact_ref": "synthetic-child-statement"}
-    api_error(role_reader, "resolve_contact_delivery", request, status=403, code="permission_denied")
+    api_error(read_only, "resolve_contact_delivery", request, status=403, code="permission_denied")
     assert api_ok(registrar, "resolve_contact_delivery", request) == {
         "status": "permitted", "channel": "postal_mail", "destination": alternate,
     }
@@ -1370,6 +1376,7 @@ def check_confidential_communication(registrar, role_reader, manager, patient_id
         patient, added["revision"], "communication_instruction", "2025-02-03",
         action="deactivate", fact_id=added["fact"]["fact_id"],
     ), key="synthetic-end-competing-address")
+    assert api_ok(registrar, "resolve_contact_delivery", held_request) == held
     without_alternate = api_ok(registrar, "change_patient_fact", fact_request(
         patient, ended["revision"], "communication_instruction", "2025-02-04",
         action="revise", fact_id=created["fact"]["fact_id"],
@@ -1380,10 +1387,29 @@ def check_confidential_communication(registrar, role_reader, manager, patient_id
         **request, "contact_ref": "synthetic-child-statement-no-alternate",
     })
     assert no_destination["status"] == "held" and no_destination["work_id"] != held["work_id"]
+    today = datetime.now(timezone.utc).date()
+    start = (today - timedelta(days=1)).isoformat()
+    end = (today + timedelta(days=1)).isoformat()
+    exception = api_ok(registrar, "change_patient_fact", fact_request(
+        patient, without_alternate["revision"], "communication_instruction", start,
+        effective_through=end, action="revise", fact_id=created["fact"]["fact_id"],
+        values={"restrictions": ["no_home_mail"], "except_role": "patient",
+                "source_ref": "synthetic-person-dated-exception"},
+    ), key="synthetic-dated-patient-exception")
+    assert exception["fact"]["effective_through"] == end
+    assert api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "postal_mail", "contact_ref": "synthetic-own-letter",
+    }) == {"status": "permitted", "channel": "postal_mail", "destination": home}
+    still_held = api_ok(registrar, "resolve_contact_delivery", {
+        **request, "contact_ref": "synthetic-child-statement-exception-does-not-cross",
+    })
+    assert still_held["status"] == "held"
     holds = api_ok(registrar, "list_contact_holds", child)["items"]
-    assert {item["work_id"] for item in holds} == {held["work_id"], no_destination["work_id"]}
+    assert {item["work_id"] for item in holds} == {
+        held["work_id"], no_destination["work_id"], still_held["work_id"],
+    }
     assert all(set(item) == {"work_id", "channel", "role", "opened_on"} for item in holds)
-    api_error(role_reader, "list_contact_holds", child, status=403, code="permission_denied")
+    api_error(read_only, "list_contact_holds", child, status=403, code="permission_denied")
     run_audit_fixture(manager, "inspect-confidential-communication", patient_id=patient_id)
     print("PASS: Confidential communication follows the party and creates owned work without a safe destination")
 

@@ -10,7 +10,7 @@ from frappe.utils import get_system_timezone
 
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, patients,
-    receipts, relationship_review, sessions, staff_workspace, subscribers,
+    privacy, receipts, relationship_review, sessions, staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -159,7 +159,7 @@ def _current_match_set(practice, identity):
 
 
 def _read(payload, practice, request_id):
-    flags = {"include_history", "include_staff_actions"}
+    flags = {"include_history", "include_staff_actions", "include_communication"}
     closed_fields(payload, {"practice_id", "patient_id"}, {"as_of", *flags})
     if any(type(payload[flag]) is not bool for flag in flags & payload.keys()):
         raise ApiFault(400, "invalid_request")
@@ -182,6 +182,17 @@ def _read(payload, practice, request_id):
         groups.append(patient["coverage_history"])
         patient["guarantor_history"] = [guarantors.history_view(row) for row in assignments]
         groups.append(patient["guarantor_history"])
+    if payload.get("include_communication"):
+        authorize_request(
+            practice_id=practice, capability=privacy.UPDATE_CAPABILITY,
+            office_id=patient["office_id"], for_update=True,
+        )
+        instructions, history = privacy.project(practice, patient["party_id"], as_of, include_history=include_history)
+        patient["communication_instructions"] = instructions
+        groups.append(instructions)
+        if include_history:
+            patient["communication_instruction_history"] = history
+            groups.append(history)
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
         if "guarantor_read" in patient["staff_actions"] and "as_of" not in payload:
@@ -463,7 +474,7 @@ def _change_fact(payload, practice, request_id):
     actors = _actors(practice, fact_capability(payload))
     patient = patients.get_patient(practice, patient_id)
     actor = _actor_for(actors, patient["office_id"])
-    if kind == "coverage" and actor.party_id == patient["party_id"]:
+    if kind in {"coverage", privacy.KIND} and actor.party_id == patient["party_id"]:
         raise ApiFault(409, "action_held")
 
     tokens = _handle_key()
@@ -481,6 +492,9 @@ def _change_fact(payload, practice, request_id):
     elif kind == "coverage":
         command.pop("fact_kind")
         change = coverage.change(patient, actor=actor, tokens=tokens, **command)
+    elif kind == privacy.KIND:
+        command.pop("fact_kind")
+        change = privacy.change(patient, **command)
     else:
         change = contacts.change(patient, **command)
     revision = uuid4().hex
@@ -488,6 +502,8 @@ def _change_fact(payload, practice, request_id):
     rows = [*change["before"], *change["after"]]
     subjects = [patient_id, *(row["version_id"] for row in rows)]
     after = {"fact_kind": kind, "facts": change["after"]}
+    if kind == privacy.KIND:
+        subjects.append(patient["party_id"])
     if kind == "guarantor_assignment":
         subjects.extend(row["party_id"] for row in rows)
         if existing := (command["values"] or {}).get("existing_guarantor"):
@@ -506,6 +522,29 @@ def _change_fact(payload, practice, request_id):
     )
     receipts.record(saved_name, intent, patient_id)
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
+
+
+def _resolve_contact_delivery(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id", "role", "channel", "contact_ref"})
+    actors = _actors(practice, privacy.RESOLVE_CAPABILITY)
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = _actor_for(actors, patient["office_id"])
+    return privacy.resolve(
+        patient, actor, role=payload["role"], channel=payload["channel"], contact_ref=payload["contact_ref"],
+        day=_practice_day(practice), request_id=request_id, tokens=_handle_key(),
+    )
+
+
+def _list_contact_holds(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id"}, {"after"})
+    actors = _actors(practice, privacy.RESOLVE_CAPABILITY)
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = _actor_for(actors, patient["office_id"])
+    after = opaque_id(payload["after"]) if "after" in payload else None
+    result = privacy.list_holds(patient, actor, after=after)
+    _record(actor, "read_patient", request_id, [patient["patient_id"], *(row["work_id"] for row in result["items"])],
+            reason_code="list_contact_holds")
+    return result
 
 
 def _response(handler, capability, *, office_required=False):
@@ -609,6 +648,16 @@ def verify_guarantor_assignment(request=None):
 @frappe.whitelist(methods=["POST"])
 def change_patient_fact(request=None):
     return _response(_change_fact, fact_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def resolve_contact_delivery(request=None):
+    return _response(_resolve_contact_delivery, privacy.RESOLVE_CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_contact_holds(request=None):
+    return _response(_list_contact_holds, privacy.RESOLVE_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

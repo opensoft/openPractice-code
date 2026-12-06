@@ -50,9 +50,9 @@ def button(page, label):
 def field(page, label, value):
     target = page.get_by_role("textbox", name=label, exact=True)
     target.click()
-    expect(target).to_be_focused()
-    target.press("ControlOrMeta+a")
-    target.press_sequentially(value)
+    # Flutter attaches the editor to a form after the semantics control receives focus.
+    expect(target).to_have_attribute("form", re.compile(".+"))
+    target.fill(value)
     expect(target).to_have_value(value)
 
 

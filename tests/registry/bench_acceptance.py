@@ -39,6 +39,9 @@ OWNER_OTHER_PARTY = "synthetic-other-owner-party"
 OWNER_OTHER_ROSTER = "synthetic-other-owner-roster"
 OWNER_OTHER_GRANT = "synthetic-other-owner-grant"
 OWNER_WRITE = "practice.owner.update"
+OWNER_REVIEW = "practice.owner.review"
+OWNER_ACCOUNTANT = "synthetic-owner-fresh-accountant"
+OWNER_ACCOUNTANT_GRANT = "synthetic-owner-fresh-accountant-review"
 RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
 OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
@@ -515,6 +518,13 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-controller",
                        roster_binding=reader.name, role="controller_or_office_manager",
                        capability="practice.work.read", active=1)
+        insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-controller-review",
+                       roster_binding=reader.name, role="controller_or_office_manager",
+                       capability=OWNER_REVIEW, active=1)
+        insert_fixture(frappe, "Registry Roster Binding", OWNER_ACCOUNTANT, user=OTHER_REGISTRAR,
+                       practice=fresh.name, party_id="synthetic-owner-accountant-party", actor_kind="human", active=1)
+        insert_fixture(frappe, "Registry Staff Grant", OWNER_ACCOUNTANT_GRANT, roster_binding=OWNER_ACCOUNTANT,
+                       role="outside_accountant", capability="registry.review.accountant", active=0)
         owner_peer = parse_identity({"single": "Synthetic Later Owner Steward"}, SYNTHETIC_DOB)
         insert_fixture(frappe, "Registry Party", OWNER_OTHER_PARTY, practice=fresh.name, kind="person",
                        legal_name_json=json.dumps(owner_peer["legal_name"]),
@@ -761,8 +771,12 @@ if __name__ == PROBE_MODULE:
                 for indexes in (range(25), [25])
             ]
             audit.verify_practice(PRACTICE_A)
-        elif action == "enable-other-owner-manager":
-            frappe.db.set_value("Registry Staff Grant", OWNER_OTHER_GRANT, "active", 1)
+        elif action in {"enable-other-owner-manager", "disable-other-owner-manager"}:
+            frappe.db.set_value("Registry Staff Grant", OWNER_OTHER_GRANT, "active",
+                                int(action == "enable-other-owner-manager"))
+            frappe.db.commit()
+        elif action == "enable-owner-accountant":
+            frappe.db.set_value("Registry Staff Grant", OWNER_ACCOUNTANT_GRANT, "active", 1)
             frappe.db.commit()
         elif action in {"disable-authority-peer", "enable-authority-peer"}:
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_PEER_GRANT, "active",
@@ -1163,6 +1177,7 @@ def check_http(base_url, site, sites_path):
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
+    check_owner_ending_review(registrar, office_staff, own_staff, other_staff, manager)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1245,6 +1260,84 @@ def check_registration_race(registrar, password, sites_path):
     finally:
         frappe.destroy()
     print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
+
+
+def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, audit_tester):
+    scopes = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))
+    fresh = {"practice_id": scopes["fresh_practice_id"]}
+
+    def record(party, day, key):
+        return api_ok(manager, "change_owner_link", {
+            **fresh, "action": "record", "owner_party_id": party, "effective_on": day,
+            "source_ref": "synthetic-reviewed-owner-record",
+        }, key=key)
+
+    def ending(scope, row, day, reason="ownership_ended"):
+        return {
+            **scope, "action": "end", "owner_link_id": row["owner_link_id"],
+            "expected_revision": row["revision"], "effective_on": day, "reason_code": reason,
+            "source_ref": "synthetic-reviewed-owner-end",
+        }
+
+    def read_ending(scope, link):
+        return next(row for row in api_ok(manager, "list_owner_links", scope)["items"]
+                    if row["owner_link_id"] == link["owner_link_id"])
+
+    def decision(scope, item, value):
+        return {**scope, "review_id": item["review_id"], "review_revision": item["review_revision"],
+                "decision": value}
+
+    owner = record(OWNER_SOLE_PARTY, "2025-04-01", "synthetic-reviewed-owner-a")
+    proposed = ending(fresh, owner, "2025-05-01")
+    pending = api_ok(manager, "open_owner_link_review", proposed, key="synthetic-open-own-owner-ending")
+    assert pending["status"] == "pending" and pending["route"] == "independent"
+    assert pending["owner_roster"] == OWNER_OTHER_ROSTER
+    assert pending == api_ok(manager, "open_owner_link_review", proposed, key="synthetic-open-own-owner-ending")
+    api_error(manager, "open_owner_link_review", {**proposed, "effective_on": "2025-05-02"},
+              status=409, code="idempotency_conflict", key="synthetic-open-own-owner-ending")
+    command = decision(fresh, pending, "approve")
+    api_error(manager, "decide_owner_link_review", command, status=409, code="action_held")
+    detail = api_ok(reviewer, "read_owner_link_review", {**fresh, "review_id": pending["review_id"]})
+    assert detail["can_decide"] and detail["proposal"]["effective_on"] == "2025-05-01"
+    assert read_ending(fresh, owner)["effective_through"] is None
+    approved = api_ok(reviewer, "decide_owner_link_review", command)
+    assert approved["status"] == "approved" and approved == api_ok(reviewer, "decide_owner_link_review", command)
+    assert read_ending(fresh, owner)["effective_through"] == "2025-04-30"
+
+    second = record(OWNER_SOLE_PARTY, "2025-06-01", "synthetic-reviewed-owner-b")
+    run_audit_fixture(audit_tester, "disable-other-owner-manager")
+    held = api_ok(manager, "open_owner_link_review", ending(fresh, second, "2025-07-01"),
+                  key="synthetic-open-sole-owner-ending")
+    assert held["route"] == "awaiting_accountant"
+    command = decision(fresh, held, "approve")
+    api_error(manager, "decide_owner_link_review", command, status=409, code="action_held")
+    assert read_ending(fresh, second)["effective_through"] is None
+    run_audit_fixture(audit_tester, "enable-owner-accountant")
+    accepted = api_ok(manager, "decide_owner_link_review", command)
+    assert accepted["route"] == "one_person" and accepted["status"] == "approved"
+    assert read_ending(fresh, second)["effective_through"] == "2025-06-30"
+    notice, = api_ok(accountant, "list_own_record_notices", fresh)["items"]
+    assert notice["status"] == "open" and OWNER_OTHER_ROSTER in {row["roster_id"] for row in notice["roster"]}
+    assert api_ok(accountant, "acknowledge_own_record_notice", {
+        **fresh, "notice_id": notice["notice_id"],
+    })["status"] == "acknowledged"
+    assert api_ok(accountant, "list_own_record_notices", fresh)["items"] == []
+
+    scope = {"practice_id": scopes["practice_id"]}
+    coowner = next(row for row in api_ok(manager, "list_owner_links", scope)["items"]
+                   if row["owner_party_id"] == AUTHORITY_PARTY)
+    mistake = {**ending(scope, coowner, "2025-08-01", "recorded_in_error"),
+               "mistake_description": "Synthetic ownership record entered for the wrong party"}
+    pending = api_ok(manager, "open_owner_link_review", mistake, key="synthetic-open-owner-error-ending")
+    assert pending["status"] == "pending" and pending["route"] == "independent"
+    api_error(manager, "decide_owner_link_review", decision(scope, pending, "approve"),
+              status=409, code="action_held")
+    api_error(recorded_owner, "read_owner_link_review", {**scope, "review_id": pending["review_id"]},
+              status=403, code="permission_denied")
+    rejected = api_ok(reviewer, "decide_owner_link_review", decision(scope, pending, "reject"))
+    assert rejected["status"] == "rejected"
+    assert read_ending(scope, coowner)["effective_through"] is None
+    print("PASS: Named owner-ending review, no-accountant hold, accountant acknowledgement, and error rejection")
 
 
 def check_owner_link_recording(manager, controller, recorded_owner, accountant, audit_tester, password, sites_path):

@@ -185,14 +185,14 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   ' _ "$site"
 else
   docker exec -d "$bench" bash -c '
-    exec env/bin/gunicorn --chdir sites --bind 127.0.0.1:8000 --workers 1 frappe.app:application \
+    exec env/bin/gunicorn --chdir sites --bind 127.0.0.1:8000 --workers 2 frappe.app:application \
       >/tmp/registry-http.log 2>&1
   '
 fi
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   -H "X-Frappe-Site-Name: $site" http://127.0.0.1:8000/api/method/ping >/dev/null
 docker exec "$bench" env/bin/python /tmp/registry_bench_acceptance.py http \
-  --base-url http://127.0.0.1:8000 --site "$site"
+  --base-url http://127.0.0.1:8000 --site "$site" --sites-path "$bench_path/sites"
 printf '%s\n' 'Fresh install, migration, scoped database and HTTP acceptance passed.'
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then

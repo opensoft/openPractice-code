@@ -1,11 +1,13 @@
 """Synthetic install, MariaDB and HTTP acceptance on the disposable registry bench."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.cookiejar
 import json
 import os
 from pathlib import Path
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import (
@@ -19,6 +21,7 @@ from urllib.request import (
 
 SITE = "registry.localhost"
 REGISTRAR = "synthetic.registrar@registry.test"
+RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
 OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
 SETUP_ONLY = "synthetic.setup@registry.test"
@@ -31,6 +34,7 @@ OFFICE_A = "synthetic-qa-office-a"
 OFFICE_REVOKED = "synthetic-qa-office-revoked"
 OFFICE_B = "synthetic-qa-office-b"
 BINDING_A = "synthetic-qa-binding-a"
+RACE_BINDING = "synthetic-qa-concurrent-binding"
 BINDING_B = "synthetic-qa-binding-b"
 OFFICE_BINDING = "synthetic-qa-office-binding"
 GRANT_A = "synthetic-qa-grant-a"
@@ -126,6 +130,7 @@ def seed(site, sites_path):
         assert frappe.db.exists("OpenPractice Desk Patient", "demo-01")
         assert frappe.db.exists("OpenPractice Desk Facility", "clinic")
         seed_user(frappe, REGISTRAR, password, api_token=True)
+        seed_user(frappe, RACE_REGISTRAR, password)
         seed_user(frappe, OTHER_REGISTRAR, password)
         seed_user(frappe, OFFICE_REGISTRAR, password)
         seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
@@ -144,6 +149,7 @@ def seed(site, sites_path):
             insert_fixture(frappe, "Registry Office", office, practice=practice, active=1)
         for binding, user, practice, party_id in (
             (BINDING_A, REGISTRAR, PRACTICE_A, "synthetic-qa-party-a"),
+            (RACE_BINDING, RACE_REGISTRAR, PRACTICE_A, "synthetic-qa-concurrent-party"),
             (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, "synthetic-qa-party-b"),
             (OFFICE_BINDING, OFFICE_REGISTRAR, PRACTICE_A, "synthetic-qa-office-party"),
         ):
@@ -191,6 +197,11 @@ def seed(site, sites_path):
                     active=1,
                 )
         for capability in ("patient.search", "patient.register"):
+            insert_fixture(
+                frappe, "Registry Staff Grant", f"{RACE_BINDING}-{capability}",
+                roster_binding=RACE_BINDING, role=ROLE, capability=capability,
+                office=OFFICE_A if capability == "patient.register" else None, active=1,
+            )
             insert_fixture(
                 frappe,
                 "Registry Staff Grant",
@@ -827,7 +838,7 @@ def check_status(label, status, expected):
         raise AssertionError(f"{label}: returned HTTP {status}, expected {allowed}.")
 
 
-def check_http(base_url, site):
+def check_http(base_url, site, sites_path):
     password = read_password()
     target = urlparse(base_url)
     if (
@@ -938,7 +949,83 @@ def check_http(base_url, site):
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
+    check_registration_race(registrar, password, sites_path)
 
+
+
+def _wait_for_registration_locks(frappe):
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        waiting = set()
+        for connection in frappe.db.sql("SHOW FULL PROCESSLIST", as_dict=True):
+            query = (connection.Info or "").lower()
+            if "tabregistry practice" in query and PRACTICE_A in query and "for update" in query:
+                waiting.add(connection.Id)
+        if len(waiting) == 2:
+            return
+        sleep(0.05)
+    raise AssertionError("Two registration requests did not reach the held MariaDB practice lock.")
+
+
+def check_registration_race(registrar, password, sites_path):
+    import frappe
+
+    from open_practice.registry import audit, patients
+
+    second = HttpSession(registrar.base_url, registrar.site)
+    second.login(RACE_REGISTRAR, password)
+    sessions = [registrar, second]
+    subject = {"practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Concurrent Patient"},
+               "birth_date": "1992-06-07"}
+    keys = ["synthetic-concurrent-create-a", "synthetic-concurrent-create-b"]
+    proposals = []
+    for session in sessions:
+        match = api_ok(session, "search_candidates", subject)
+        assert match["items"] == [] and match["match_check"]
+        proposals.append({**subject, "office_id": OFFICE_A, "match_check": match["match_check"],
+                          "registration_mode": "new_party", "administrative_sex": "unknown"})
+    assert proposals[0]["match_check"] != proposals[1]["match_check"]
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        assert frappe.db.get_value("Registry Practice", PRACTICE_A, "name", for_update=True) == PRACTICE_A
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                requests = [
+                    pool.submit(session.request, "POST", f"{REGISTRY_API}.register_patient",
+                                {"request": proposal}, csrf=session.csrf, idempotency_key=key)
+                    for session, proposal, key in zip(sessions, proposals, keys, strict=True)
+                ]
+                _wait_for_registration_locks(frappe)
+            finally:
+                frappe.db.rollback()
+            responses = [request.result() for request in requests]
+
+        assert sorted(status for status, _ in responses) == [200, 409], "Expected one winner and one stale match."
+        winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
+        loser = 1 - winner
+        result = responses[winner][1]["message"]["result"]
+        refused = responses[loser][1]["message"]
+        assert refused["code"] == "refresh_search" and "result" not in refused
+        refreshed = api_ok(sessions[loser], "search_candidates", subject)
+        assert [row["patient_id"] for row in refreshed["items"]] == [result["patient_id"]]
+        replay = api_ok(sessions[winner], "register_patient", proposals[winner], key=keys[winner])
+        assert replay == {"patient_id": result["patient_id"], "revision": result["revision"]}
+
+        identity = patients.parse_identity(subject["legal_name"], subject["birth_date"])
+        assert frappe.db.count("Registry Party", {"practice": PRACTICE_A, "legal_name_key": identity["match_key"],
+                                                  "birth_date": subject["birth_date"]}) == 1
+        assert frappe.db.count("Registry Patient Role", {"practice": PRACTICE_A, "party": result["party_id"]}) == 1
+        _, events = audit_fixture_events(frappe)
+        creation, = [row for row in events if row["action"] == "register_patient"
+                     and result["patient_id"] in row["subjects"]]
+        assert creation["actor_id"] == [BINDING_A, RACE_BINDING][winner]
+        audit.verify_practice(PRACTICE_A)
+    finally:
+        frappe.destroy()
+    print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
 
 
 def api_ok(session, operation, request, *, key=None):
@@ -1753,6 +1840,7 @@ def main():
     setup_parser.add_argument("--sites-path", required=True)
     http_parser = modes.add_parser("http")
     http_parser.add_argument("--base-url", required=True)
+    http_parser.add_argument("--sites-path", required=True)
     for command in (seed_parser, setup_parser, http_parser):
         command.add_argument("--site", choices=(SITE,), required=True)
 
@@ -1762,7 +1850,7 @@ def main():
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)
     else:
-        check_http(args.base_url, args.site)
+        check_http(args.base_url, args.site, args.sites_path)
 
 
 if __name__ == "__main__":

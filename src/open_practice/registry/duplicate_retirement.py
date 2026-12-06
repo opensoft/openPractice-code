@@ -116,7 +116,9 @@ def _route(practice, proposer_id, offices, affected, edges):
     own_record = proposer_id in conflicts
     filtered = []
     for member in roster:
-        if member.kind == "human" and (member.roster_id in excluded or member.roster_id not in readable):
+        if member.kind == "human" and (
+            member.roster_id in excluded or (member.act_role and member.roster_id not in readable)
+        ):
             member = replace(member, act_role=None, accountant=False)
         elif member.kind == "agent" and not own_record:
             # Only a named human can supply the separate duplicate-retirement signature.

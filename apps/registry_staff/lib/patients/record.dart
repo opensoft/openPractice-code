@@ -115,7 +115,7 @@ class _PatientRecordState extends State<PatientRecord> {
   final recordScroll = ScrollController();
   Record? record;
   Record? guarantorDetails;
-  List<Record>? communicationInstructions;
+  List<Record>? guarantorInstructions;
   Record? heldContacts;
   Widget? editor;
   String? asOf;
@@ -126,6 +126,7 @@ class _PatientRecordState extends State<PatientRecord> {
   String? guarantorEvidence;
   String? pendingKey;
   bool includeVersions = false;
+  bool showPatientCommunication = false;
   bool busy = true;
   bool stale = false;
   bool accessLost = false;
@@ -166,7 +167,8 @@ class _PatientRecordState extends State<PatientRecord> {
           guarantorEvidence = null;
           record = null;
           guarantorDetails = null;
-          communicationInstructions = null;
+          guarantorInstructions = null;
+          showPatientCommunication = false;
           heldContacts = null;
           editor = null;
           pendingIntent = null;
@@ -181,18 +183,27 @@ class _PatientRecordState extends State<PatientRecord> {
     }
   }
 
-  Future<void> _load(String? day, bool versions) async {
+  Future<void> _load(
+    String? day,
+    bool versions, {
+    bool? includeCommunication,
+  }) async {
     final result = await widget.api.call('read_patient', {
       ..._subject,
       'include_staff_actions': true,
       if (versions) 'include_history': true,
+      if (includeCommunication ?? showPatientCommunication)
+        'include_communication': true,
       if (day != null) 'as_of': day,
     });
     if (!mounted) return;
     setState(() {
       record = result;
       guarantorDetails = null;
-      communicationInstructions = null;
+      guarantorInstructions = null;
+      showPatientCommunication = result.containsKey(
+        'communication_instructions',
+      );
       heldContacts = null;
       asOf = day;
       includeVersions = versions;
@@ -221,10 +232,10 @@ class _PatientRecordState extends State<PatientRecord> {
     error = null;
   });
 
-  bool _can(String action) =>
-      asOf == null &&
-      !stale &&
-      ((record?['staff_actions'] as List?)?.contains(action) ?? false);
+  bool _hasAction(String action) =>
+      (record?['staff_actions'] as List?)?.contains(action) ?? false;
+
+  bool _can(String action) => asOf == null && !stale && _hasAction(action);
 
   void _save(String method, Record args) {
     if (busy || stale || record == null) return;
@@ -878,23 +889,22 @@ class _PatientRecordState extends State<PatientRecord> {
       });
       if (mounted) {
         setState(() {
-          communicationInstructions = _rows(
-            result,
-            'communication_instructions',
-          );
+          guarantorInstructions = _rows(result, 'communication_instructions');
         });
       }
     });
   }
 
-  void _editGuarantorCommunication(
-    String relationshipId, [
+  void _editCommunication(
+    String? relationshipId, [
     Record? previous,
     bool end = false,
   ]) {
     _edit(
       RecordEditor(
-        key: ValueKey(previous?['version_id'] ?? 'new-guarantor-instruction'),
+        key: ValueKey(
+          previous?['version_id'] ?? 'new-communication-instruction',
+        ),
         fields: end
             ? const [
                 FieldSpec('effective_on', 'First inactive date (YYYY-MM-DD)'),
@@ -915,7 +925,7 @@ class _PatientRecordState extends State<PatientRecord> {
           if (validation != null) return validation;
           _save('change_patient_fact', {
             'fact_kind': 'communication_instruction',
-            'relationship_id': relationshipId,
+            if (relationshipId != null) 'relationship_id': relationshipId,
             'action': end
                 ? 'deactivate'
                 : previous == null
@@ -994,67 +1004,94 @@ class _PatientRecordState extends State<PatientRecord> {
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
   }
 
-  List<Widget> _guarantorCommunication(
-    String relationshipId,
-    bool editable,
-  ) => [
-    if (communicationInstructions == null)
-      TextButton(
-        onPressed: editable
-            ? () => _viewGuarantorCommunication(relationshipId)
-            : null,
-        child: const Text('View guarantor communication instructions'),
-      )
-    else ...[
-      _heading('Guarantor communication instructions'),
-      if (communicationInstructions!.isEmpty)
-        const Text('No current instructions.'),
-      for (final fact in communicationInstructions!) ...[
-        Text(
-          [
-            for (final code
-                in (fact['values'] as Record)['restrictions'] as List)
-              instructionRestrictions[code] ?? code,
-          ].join(', '),
-        ),
-        _period(fact),
-        for (final entry
-            in (((fact['values'] as Record)['alternate_channels'] as Record?) ??
-                    {})
-                .entries)
-          Text(_contactLabel({'fact_kind': entry.key, 'values': entry.value})),
-        if ((fact['values'] as Record)['role_exception']
-            case final Record exception)
-          Text(
-            '${deliveryRoles[exception['role']]} exception from '
-            '${exception['effective_on']} through ${exception['effective_through']}',
-          ),
-        Wrap(
-          children: [
-            TextButton(
-              onPressed: editable
-                  ? () => _editGuarantorCommunication(relationshipId, fact)
-                  : null,
-              child: const Text('Revise instruction'),
-            ),
-            TextButton(
-              onPressed: editable
-                  ? () =>
-                        _editGuarantorCommunication(relationshipId, fact, true)
-                  : null,
-              child: const Text('End instruction'),
-            ),
-          ],
-        ),
-      ],
-      TextButton(
-        onPressed: editable
-            ? () => _editGuarantorCommunication(relationshipId)
-            : null,
-        child: const Text('Record guarantor instruction'),
+  List<Widget> _instructionDetails(Record fact) {
+    final values = fact['values'] as Record;
+    final restrictions = values['restrictions'] as List;
+    final alternates = values['alternate_channels'] as Record? ?? {};
+    return [
+      Text(
+        restrictions
+            .map((code) => instructionRestrictions[code] ?? code)
+            .join(', '),
       ),
-    ],
-  ];
+      _period(fact),
+      for (final entry in alternates.entries)
+        Text(_contactLabel({'fact_kind': entry.key, 'values': entry.value})),
+      if (values['role_exception'] case final Record exception)
+        Text(
+          '${deliveryRoles[exception['role']]} exception from '
+          '${exception['effective_on']} through ${exception['effective_through']}',
+        ),
+    ];
+  }
+
+  List<Widget> _communicationSettings({
+    required List<Record>? instructions,
+    required bool available,
+    required bool editable,
+    String? relationshipId,
+  }) {
+    final role = relationshipId == null ? 'patient' : 'guarantor';
+    if (instructions == null) {
+      return [
+        TextButton(
+          onPressed: !available
+              ? null
+              : relationshipId == null
+              ? () => _operate(
+                  () =>
+                      _load(asOf, includeVersions, includeCommunication: true),
+                )
+              : () => _viewGuarantorCommunication(relationshipId),
+          child: Text('View $role communication instructions'),
+        ),
+      ];
+    }
+    return [
+      _heading(
+        relationshipId == null
+            ? 'Patient communication instructions'
+            : 'Guarantor communication instructions',
+      ),
+      if (instructions.isEmpty)
+        Text(
+          relationshipId == null
+              ? (asOf == null
+                    ? 'No current patient instructions.'
+                    : 'No instructions on this date.')
+              : 'No current instructions.',
+        ),
+      for (final fact in instructions) ...[
+        ..._instructionDetails(fact),
+        if (editable)
+          Wrap(
+            children: [
+              TextButton(
+                onPressed: () => _editCommunication(relationshipId, fact),
+                child: Text(
+                  relationshipId == null
+                      ? 'Revise patient instruction'
+                      : 'Revise instruction',
+                ),
+              ),
+              TextButton(
+                onPressed: () => _editCommunication(relationshipId, fact, true),
+                child: Text(
+                  relationshipId == null
+                      ? 'End patient instruction'
+                      : 'End instruction',
+                ),
+              ),
+            ],
+          ),
+      ],
+      if (editable)
+        TextButton(
+          onPressed: () => _editCommunication(relationshipId),
+          child: Text('Record $role instruction'),
+        ),
+    ];
+  }
 
   List<Widget> _heldContactWork(bool editable) => [
     const Divider(),
@@ -1243,9 +1280,11 @@ class _PatientRecordState extends State<PatientRecord> {
         ],
         if (_can('guarantor_communication') &&
             patient['guarantor_relationship_id'] is String)
-          ..._guarantorCommunication(
-            patient['guarantor_relationship_id'] as String,
-            editable,
+          ..._communicationSettings(
+            instructions: guarantorInstructions,
+            relationshipId: patient['guarantor_relationship_id'] as String,
+            editable: editable,
+            available: editable,
           ),
         if (_can('guarantor_update') && editable)
           TextButton(
@@ -1268,6 +1307,26 @@ class _PatientRecordState extends State<PatientRecord> {
                   : '${row['effective_on']} through ${row['effective_through']}',
             ),
           ],
+        ],
+      ],
+      if (_hasAction('patient_communication_read')) ...[
+        const Divider(),
+        ..._communicationSettings(
+          instructions: showPatientCommunication
+              ? _rows(patient, 'communication_instructions')
+              : null,
+          available: editable,
+          editable: editable && _can('patient_communication_update'),
+        ),
+        if (showPatientCommunication && includeVersions) ...[
+          _heading('Patient communication history'),
+          if (_rows(patient, 'communication_instruction_history').isEmpty)
+            const Text('No recorded instruction versions.'),
+          for (final fact in _rows(
+            patient,
+            'communication_instruction_history',
+          ))
+            ..._instructionDetails(fact),
         ],
       ],
       if (_can('contact_holds')) ..._heldContactWork(editable),

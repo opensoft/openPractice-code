@@ -736,6 +736,10 @@ if __name__ == PROBE_MODULE:
             events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata for row in records]
             assert any(event["action"] == "read_patient" and event.get("reason_code") == "contact_delivery"
                        and {GUARANTOR, GUARANTOR_CHILD, patient_id} <= set(event["subjects"]) for event in events)
+            historical = [event for event in events if event.get("reason_code") == "patient_communication"
+                          and {GUARANTOR, patient_id} <= set(event["subjects"])]
+            assert any(event["actor_id"] == "synthetic-registered-practice-roster"
+                       and len(event["subjects"]) >= 3 for event in historical)
             audit.verify_practice(practice)
         elif action == "inspect-guarantor-contact-review":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
@@ -1368,6 +1372,11 @@ def check_confidential_communication(registrar, read_only, manager, patient_id):
     projection = api_ok(registrar, "read_patient", {**patient, "as_of": "2025-02-01",
                                                      "include_communication": True})
     assert projection["communication_instructions"] == [created["fact"]]
+    stale = fact_request(patient, created["revision"], "communication_instruction", "2025-02-01",
+                         action="revise", fact_id=created["fact"]["fact_id"],
+                         expected_version_id="synthetic-old-patient-instruction", values=instruction["values"])
+    api_error(registrar, "change_patient_fact", stale, status=409, code="stale_revision",
+              key="synthetic-stale-patient-instruction")
     request = {**child, "role": "guarantor", "channel": "postal_mail", "contact_ref": "synthetic-child-statement"}
     api_error(read_only, "resolve_contact_delivery", request, status=403, code="permission_denied")
     assert api_ok(registrar, "resolve_contact_delivery", request) == {

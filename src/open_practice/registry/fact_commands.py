@@ -66,10 +66,11 @@ def parse_fact_command(payload):
         raise ApiFault(409, "action_held")
 
     scope = {"relationship_id", "expected_version_id"} & payload.keys()
-    if scope and (
-        kind != "communication_instruction" or "relationship_id" not in scope
-        or (("expected_version_id" in scope) != (action != "create"))
-    ):
+    if scope and kind != "communication_instruction":
+        raise ApiFault(400, "invalid_request")
+    if "relationship_id" in scope and action != "create" and "expected_version_id" not in scope:
+        raise ApiFault(400, "invalid_request")
+    if action == "create" and "expected_version_id" in scope:
         raise ApiFault(400, "invalid_request")
     start = _date(payload["effective_on"])
     raw_end = payload.get("effective_through")

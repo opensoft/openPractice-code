@@ -183,7 +183,7 @@ def _read(payload, practice, request_id):
         patient["guarantor_history"] = [guarantors.history_view(row) for row in assignments]
         groups.append(patient["guarantor_history"])
     if payload.get("include_communication"):
-        authorize_request(
+        communication_actor = authorize_request(
             practice_id=practice, capability=privacy.UPDATE_CAPABILITY,
             office_id=patient["office_id"], for_update=True,
         )
@@ -193,6 +193,12 @@ def _read(payload, practice, request_id):
         if include_history:
             patient["communication_instruction_history"] = history
             groups.append(history)
+        visible = history if include_history else instructions
+        _record(
+            communication_actor, "read_patient", request_id,
+            [patient["patient_id"], patient["party_id"], *(row["version_id"] for row in visible)],
+            reason_code="patient_communication",
+        )
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
         if {"guarantor_read", "guarantor_communication"}.intersection(patient["staff_actions"]) and "as_of" not in payload:

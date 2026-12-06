@@ -90,7 +90,11 @@ def patient_actions(patient):
     if _allows(practice, RESOLVE_CAPABILITY, office):
         actions.append("contact_holds")
     communication_actor = _actor(practice, UPDATE_CAPABILITY, office)
-    if communication_actor and patient["active"] and communication_actor.party_id != patient["party_id"]:
-        if patient["guarantor"]["relationship"] != "self" and communication_actor.party_id != patient["guarantor"]["party_id"]:
-            actions.append("guarantor_communication")
+    if communication_actor:
+        actions.append("patient_communication_read")
+        if patient["active"] and communication_actor.party_id != patient["party_id"]:
+            actions.append("patient_communication_update")
+            if (patient["guarantor"]["relationship"] != "self"
+                    and communication_actor.party_id != patient["guarantor"]["party_id"]):
+                actions.append("guarantor_communication")
     return actions

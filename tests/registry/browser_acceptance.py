@@ -465,7 +465,7 @@ def verify_patient_communication(browser, patient_id):
             created["version_id"], revised["version_id"],
         }
         field(page, "As-of date (YYYY-MM-DD)", "2025-01-31")
-        earlier = click_method(page, "View as of date", "read_patient")
+        earlier = click_method(page, "View date", "read_patient")
         assert [row["version_id"] for row in earlier["communication_instructions"]] == [created["version_id"]]
         expect(button(page, "Revise patient instruction")).to_have_count(0)
         click_method(page, "View current record", "read_patient")

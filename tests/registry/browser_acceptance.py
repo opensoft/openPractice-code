@@ -736,7 +736,10 @@ def verify_staff_identity_group(browser):
     field(page, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
     found = click_method(page, "Search patients", "search_candidates")
     assert found["items"] == []
-    group = found["guarantors"][0]["identity_group"]
+    matched, = found["guarantors"]
+    group = matched["identity_group"]
+    assert any(member["legal_name"] == LINKED_NAME and member["role_kind"] == "guarantor"
+               for member in group["members"])
     assert {member["role_kind"] for member in group["members"]} == {"patient", "guarantor"}
     expect(page.get_by_role("heading", name="Linked records")).to_have_count(1)
     expect(page.get_by_text("Synthetic Linked Role Staff Record", exact=True)).to_have_count(0)
@@ -744,7 +747,7 @@ def verify_staff_identity_group(browser):
     read = click_method(page, "Open patient record", "read_patient")
     assert read["patient_id"] == AUTHORITY_PATIENT and read["identity_group"] == group
     expect(page.get_by_text(LINKED_NAME["single"], exact=True)).to_be_visible()
-    expect(page.get_by_text("Guarantor record", exact=True)).to_be_visible()
+    expect(page.get_by_text("Guarantor record", exact=True).first).to_be_visible()
     assert_no_browser_storage(page)
     context.close()
     print("Registry staff browser passed linked identity search and labeled record display.")

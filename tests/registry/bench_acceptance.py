@@ -1076,10 +1076,17 @@ if __name__ == PROBE_MODULE:
                            legal_name_json=json.dumps(LINK_RACE_NAME), legal_name_key=identity["match_key"])
             insert_fixture(frappe, "Registry Guarantor Account", LINK_RACE_PARTY + "-account", practice=practice,
                            party=LINK_RACE_PARTY)
-            child = frappe.db.get_value("Registry Guarantor Assignment",
-                                        LINKED_GUARANTOR + "-assignment", "patient")
+            office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+            child_party = LINK_RACE_PARTY + "-child-party"
+            child_name = parse_identity({"single": "Synthetic Identity Link Race Dependent"}, "2014-04-13")
+            insert_fixture(frappe, "Registry Party", child_party, practice=practice, kind="person",
+                           legal_name_json=json.dumps(child_name["legal_name"]),
+                           legal_name_key=child_name["match_key"], birth_date=child_name["birth_date"])
+            child = insert_fixture(frappe, "Registry Patient Role", LINK_RACE_PARTY + "-dependent",
+                                   practice=practice, office=office, party=child_party,
+                                   active=1, revision_token="synthetic-link-race-dependent", administrative_sex="unknown")
             insert_fixture(frappe, "Registry Guarantor Assignment", LINK_RACE_PARTY + "-assignment",
-                           practice=practice, patient=child, guarantor_party=LINK_RACE_PARTY,
+                           practice=practice, patient=child.name, guarantor_party=LINK_RACE_PARTY,
                            relationship="parent", account_ref=LINK_RACE_PARTY + "-account", effective_on="2025-02-01")
         elif action == "seed-linked-role-parties":
             from open_practice.registry.patients import parse_identity

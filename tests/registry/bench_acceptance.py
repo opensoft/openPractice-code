@@ -812,6 +812,8 @@ if __name__ == PROBE_MODULE:
                 else:
                     assert "channel" not in value and "destination" not in value
             audit.verify_practice(practice)
+        elif action == "exercise-owner-notice-delivery":
+            assert_owner_notice_delivery(frappe, patient_id)
         elif action == "inspect-dated-owner-link-changes":
             from open_practice.registry.owner_links import active_owners
 
@@ -1420,6 +1422,11 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [work]
     assert api_ok(manager, "list_owner_notice_work", scope)["items"] == []
     run_audit_fixture(audit_tester, "inspect-owner-error-notice", patient_id=next_review["review_id"])
+    run_audit_fixture(audit_tester, "exercise-owner-notice-delivery", patient_id=next_review["review_id"])
+    follow_up, = api_ok(reviewer, "list_owner_notice_work", scope)["items"]
+    assert follow_up["work_id"] == work["work_id"] and follow_up["status"] == "delivery_indeterminate"
+    assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [follow_up]
+    print("PASS: Owner notice delivery rechecks contact restrictions, keeps receipt evidence and holds ambiguous retries")
     run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
     print("PASS: Named owner-ending review, accountant acknowledgement, and confidential error notice disposition")
 
@@ -2798,6 +2805,79 @@ def check_office_registration_boundary(office_staff):
             code="permission_denied",
             key=f"synthetic-office-registration-{label}",
         )
+
+
+def assert_owner_notice_delivery(frappe, review_id):
+    from open_practice.registry import audit, owner_notice_delivery, privacy
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+    rows = frappe.get_all("Registry Owner Notice Work", filters={"practice": practice, "review": review_id},
+                          fields=["name", "recipient_party", "notice_event"])
+    work = {row.recipient_party: row for row in rows}
+    other = work[AUTHORITY_PARTY]
+    missing = work[OWNER_MANAGER_PARTY]
+    sent = []
+
+    def authorize(user, capability):
+        return lambda: resolve_staff_actor(user, practice_id=practice, capability=capability, for_update=True)
+
+    def dispatch(notice, outcome, *, authorizer=None):
+        def deliver(envelope):
+            sent.append(envelope)
+            return owner_notice_delivery.DeliveryResult(outcome, "synthetic-transport-receipt")
+
+        return owner_notice_delivery.dispatch(
+            practice, notice.name, authenticate=authorizer or authorize(OFFICE_REGISTRAR, OWNER_REVIEW),
+            deliver=deliver, request_id="synthetic-owner-delivery",
+        )
+
+    try:
+        dispatch(other, "delivered", authorizer=authorize(REGISTRAR, OWNER_WRITE))
+    except Exception as error:
+        from open_practice.registry.transport import ApiFault
+        assert isinstance(error, ApiFault) and (error.status, error.code) == (404, "not_found")
+        frappe.db.rollback()
+    else:
+        raise AssertionError("The proposer could access the decider's delivery.")
+    assert sent == []
+
+    original_policy, = privacy.project(practice, AUTHORITY_PARTY, "2025-01-31")[0]
+    values = original_policy["values"]
+    values["alternate_channels"]["postal_address"]["lines"] = ["PO Box 678"]
+    privacy.change({"practice_id": practice, "party_id": AUTHORITY_PARTY}, action="revise",
+                   effective_on="2025-02-01", effective_through=None,
+                   fact_id=original_policy["fact_id"], values=values)
+    frappe.db.commit()
+    assert dispatch(other, "delivered")["status"] == "delivered"
+    assert dispatch(other, "delivered")["status"] == "delivered"
+    parcel, = sent
+    assert parcel.template == "owner_link_corrected" and parcel.channel == "postal_mail"
+    assert parcel.destination["lines"] == ["PO Box 678"]
+    assert parcel.work_id == other.name
+    receipt = frappe.get_doc("Registry Owner Notice Work", other.name)
+    evidence = audit.read_event_after(
+        practice, receipt.dispatch_event, action="finish_owner_notice_delivery",
+        subjects=[other.name, AUTHORITY_PARTY, review_id],
+    )
+    assert evidence["receipt_ref"] == "synthetic-transport-receipt"
+    assert evidence["channel"] == "postal_mail" and evidence["attempt_id"] == parcel.attempt_id
+
+    assert dispatch(missing, "delivered")["status"] == "open"
+    assert sent == [parcel]
+    privacy.change({"practice_id": practice, "party_id": OWNER_MANAGER_PARTY},
+                   action="create", effective_on="2025-02-01", effective_through=None, fact_id=None,
+                   values={"restrictions": ["alternate_channel_only"],
+                           "alternate_channels": {"email": {"address": "synthetic-new-owner-channel@registry.test"}},
+                           "source_ref": "synthetic-recorded-owner-channel"})
+    frappe.db.commit()
+    assert dispatch(missing, "undelivered")["status"] == "open"
+    refused = sent[-1]
+    assert refused.channel == "email" and refused.destination == {"address": "synthetic-new-owner-channel@registry.test"}
+    assert dispatch(missing, "indeterminate")["status"] == "delivery_indeterminate"
+    assert dispatch(missing, "delivered")["status"] == "delivery_indeterminate"
+    assert len(sent) == 3 and sent[-1].attempt_id != refused.attempt_id
+    audit.verify_practice(practice)
 
 
 def run_audit_fixture(manager, action, *, patient_id=None):

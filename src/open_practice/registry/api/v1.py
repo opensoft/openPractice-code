@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import get_system_timezone
 
 from .. import (
-    audit, contacts, coverage, guarantor_registration, guarantors, owner_escalations, patients,
+    audit, contacts, coverage, guarantor_registration, guarantors, identity_reviews, owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     staff_workspace, subscribers,
 )
@@ -571,7 +571,11 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
 
 
-def _open_own_record_review(payload, practice, request_id):
+def _open_review(payload, practice, request_id):
+    if payload.get("kind") == identity_reviews.KIND:
+        return identity_reviews.open_review(
+            payload, practice, request_id, tokens=_handle_key(), key=frappe.request.headers.get("Idempotency-Key"),
+        )
     proposed, command = reviews.parse_proposal(payload)
     actors = _actors(practice, reviews.CAPABILITY)
     patient = patients.get_patient(practice, opaque_id(proposed["patient_id"]))
@@ -582,14 +586,18 @@ def _open_own_record_review(payload, practice, request_id):
     )
 
 
-def _read_own_record_review(payload, practice, request_id):
+def _read_review(payload, practice, request_id):
+    if payload.get("kind") == identity_reviews.KIND:
+        return identity_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id"})
     actors = _actors(practice, reviews.CAPABILITY)
     review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
     return reviews.read_review(review, actor, tokens=_handle_key(), request_id=request_id)
 
 
-def _decide_own_record_review(payload, practice, request_id):
+def _decide_review(payload, practice, request_id):
+    if payload.get("kind") == identity_reviews.KIND:
+        return identity_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
     actors = _actors(practice, reviews.CAPABILITY)
     review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
@@ -612,6 +620,10 @@ def _list_coverage_reviews(payload, practice, request_id):
     )
     after = opaque_id(payload["after"]) if "after" in payload else None
     return reviews.list_coverage_reviews(actor, after=after, request_id=request_id)
+
+
+def _review_capability(payload):
+    return identity_reviews.CAPABILITY if payload.get("kind") == identity_reviews.KIND else reviews.CAPABILITY
 
 
 def _list_own_record_notices(payload, practice, request_id):
@@ -920,17 +932,17 @@ def list_owner_notice_work(request=None):
 
 @frappe.whitelist(methods=["POST"])
 def open_review(request=None):
-    return _response(_open_own_record_review, reviews.CAPABILITY)
+    return _response(_open_review, _review_capability)
 
 
 @frappe.whitelist(methods=["POST"])
 def read_review(request=None):
-    return _response(_read_own_record_review, reviews.CAPABILITY)
+    return _response(_read_review, _review_capability)
 
 
 @frappe.whitelist(methods=["POST"])
 def decide_review(request=None):
-    return _response(_decide_own_record_review, reviews.CAPABILITY)
+    return _response(_decide_review, _review_capability)
 
 
 @frappe.whitelist(methods=["POST"])

@@ -234,11 +234,10 @@ def read_review(review, actor, *, tokens, request_id):
 
 
 def create_accountant_notice(review, actor, route, request_id, *, subject_role="patient"):
-    owner_ending = subject_role == "owner"
+    review_field = {"owner": "owner_review", "same_person_link": "person_link_review"}.get(subject_role, "review")
     notice = frappe.get_doc({
         "doctype": NOTICE, "practice": review.practice,
-        "owner_review" if owner_ending else "review": review.name,
-        "office": None if owner_ending else review.office,
+        review_field: review.name, "office": review.office if review_field == "review" else None,
         "owner_roster": route.accountant, "state": "open", "due_at": review_due(),
         "roster_json": json.dumps(route.roster_evidence, separators=(",", ":")),
     }).insert(ignore_permissions=True, set_name=uuid4().hex)

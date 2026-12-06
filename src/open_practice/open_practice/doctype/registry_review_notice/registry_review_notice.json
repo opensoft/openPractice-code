@@ -9,6 +9,7 @@
     "office",
     "review",
     "owner_review",
+    "person_link_review",
     "owner_roster",
     "state",
     "due_at",
@@ -41,6 +42,12 @@
       "fieldtype": "Link",
       "label": "Owner Link Review",
       "options": "Registry Owner Link Review"
+    },
+    {
+      "fieldname": "person_link_review",
+      "fieldtype": "Link",
+      "label": "Same-Person Link Review",
+      "options": "Registry Person Link Review"
     },
     {
       "fieldname": "owner_roster",

@@ -1,0 +1,121 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Person Link Review",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "party_a",
+    "party_b",
+    "proposer_roster",
+    "owner_roster",
+    "proposal_event",
+    "intent_digest",
+    "revision",
+    "due_at",
+    "state",
+    "route",
+    "decider_roster",
+    "decision_digest",
+    "edge"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_a",
+      "label": "First Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1
+    },
+    {
+      "fieldname": "party_b",
+      "label": "Second Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1
+    },
+    {
+      "fieldname": "proposer_roster",
+      "label": "Proposing Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "label": "Assigned Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "proposal_event",
+      "label": "Protected Proposal Event",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "label": "Proposal Digest",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "revision",
+      "label": "Review Revision",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "due_at",
+      "label": "Review Due Time",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    },
+    {
+      "fieldname": "state",
+      "label": "Review State",
+      "fieldtype": "Select",
+      "options": "pending\napproved\nrejected",
+      "reqd": 1
+    },
+    {
+      "fieldname": "route",
+      "label": "Decision Route",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "decider_roster",
+      "label": "Decision Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "decision_digest",
+      "label": "Decision Digest",
+      "fieldtype": "Data"
+    },
+    {
+      "fieldname": "edge",
+      "label": "Recorded Edge",
+      "fieldtype": "Link",
+      "options": "Registry Same Person Edge"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

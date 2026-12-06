@@ -95,6 +95,8 @@ GUARANTOR_NAME = {"single": "Synthetic Existing Guarantor"}
 GUARANTOR_VERIFIER = "synthetic-bound-registry-guarantor-verifier"
 LINKED_GUARANTOR = "synthetic-linked-role-guarantor"
 LINKED_NAME = {"single": "Synthetic Linked Role Guarantor"}
+LINK_RACE_PARTY = "synthetic-link-race-guarantor"
+LINK_RACE_NAME = {"single": "Synthetic Identity Link Race Guarantor"}
 LINK_REVIEW_GRANT = "patient.identity.link"
 GUARANTOR_READER_BINDING = "synthetic-bound-guarantor-reader"
 OTHER_GUARANTOR_OFFICE = "synthetic-bound-other-guarantor-office"
@@ -900,6 +902,20 @@ if __name__ == PROBE_MODULE:
             ack, = [event for event in events if event["action"] == "acknowledge_review_notice"]
             assert ack["actor_id"] == AUTHORITY_ACCOUNTANT and ack["role"] == "outside_accountant"
             audit.verify_practice(practice)
+        elif action == "seed-link-race-party":
+            from open_practice.registry.patients import parse_identity
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            identity = parse_identity(LINK_RACE_NAME, SYNTHETIC_DOB)
+            insert_fixture(frappe, "Registry Party", LINK_RACE_PARTY, practice=practice, kind="person",
+                           legal_name_json=json.dumps(LINK_RACE_NAME), legal_name_key=identity["match_key"])
+            insert_fixture(frappe, "Registry Guarantor Account", LINK_RACE_PARTY + "-account", practice=practice,
+                           party=LINK_RACE_PARTY)
+            child = frappe.db.get_value("Registry Guarantor Assignment",
+                                        LINKED_GUARANTOR + "-assignment", "patient")
+            insert_fixture(frappe, "Registry Guarantor Assignment", LINK_RACE_PARTY + "-assignment",
+                           practice=practice, patient=child, guarantor_party=LINK_RACE_PARTY,
+                           relationship="parent", account_ref=LINK_RACE_PARTY + "-account", effective_on="2025-02-01")
         elif action == "seed-linked-role-parties":
             from open_practice.registry.patients import parse_identity
 
@@ -1361,6 +1377,7 @@ def check_http(base_url, site, sites_path):
     check_registration_race(registrar, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
     check_linked_role_guard(registrar, office_staff, setup_only, manager)
+    check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
 
@@ -2001,6 +2018,71 @@ def check_linked_role_guard(registrar, verifier, ungranted, manager):
     assert AUTHORITY_PARTY not in json.dumps(first) and AUTHORITY_PATIENT not in json.dumps(first)
     run_audit_fixture(manager, "inspect-linked-role-guard", patient_id=first["work_id"])
     print("PASS: Transitive same-person role guard preserves existing records and creates one audited hold")
+
+
+def check_same_person_registration_race(registrar, verifier, manager, sites_path):
+    import frappe
+
+    from open_practice.registry import audit, same_person
+
+    run_audit_fixture(manager, "seed-link-race-party")
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    practice = scope["practice_id"]
+    identity = {"practice_id": practice, "legal_name": LINK_RACE_NAME, "birth_date": SYNTHETIC_DOB}
+    match = api_ok(registrar, "search_candidates", identity)
+    candidate, = match["guarantors"]
+    own_candidate, = api_ok(verifier, "search_candidates", identity)["guarantors"]
+    evidence = api_ok(verifier, "verify_guarantor_match", {
+        **scope, "candidate_token": own_candidate["candidate_token"],
+        "method": "identity_document_and_prior_record", "source_ref": "synthetic-link-race-role-evidence",
+    }, key="synthetic-link-race-role-evidence")
+    registration = {
+        **scope, **identity, "match_check": match["match_check"], "registration_mode": "reuse_party",
+        "candidate_token": candidate["candidate_token"], "administrative_sex": "unknown",
+        "evidence_ref": evidence["evidence_ref"],
+    }
+    review_scope = {"kind": "same_person_link", "practice_id": practice}
+    proposal = api_ok(registrar, "open_review", {
+        **review_scope, "proposed_action": {"party_ids": [LINK_RACE_PARTY, AUTHORITY_PARTY],
+                                            "source_ref": "synthetic-link-evidence-race"},
+    }, key="synthetic-link-race-proposal")
+    target = {**review_scope, "review_id": proposal["review_id"]}
+    compared = api_ok(verifier, "read_review", target)
+    decision = {**target, "review_revision": proposal["review_revision"], "decision": "approve",
+                "comparison": compared["comparison"], "confirmed_evidence": True}
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                role = pool.submit(registrar.request, "POST", f"{REGISTRY_API}.register_patient",
+                                   {"request": registration}, csrf=registrar.csrf,
+                                   idempotency_key="synthetic-racing-role-registration")
+                link = pool.submit(verifier.request, "POST", f"{REGISTRY_API}.decide_review",
+                                   {"request": decision}, csrf=verifier.csrf)
+                _wait_for_practice_locks(frappe, practice)
+            finally:
+                frappe.db.rollback()
+            role_status, role_body = role.result()
+            link_status, link_body = link.result()
+        assert sorted((role_status, link_status)) == [200, 409]
+        group = same_person.members(practice, LINK_RACE_PARTY)
+        role_id = frappe.db.get_value("Registry Patient Role", {"practice": practice, "party": LINK_RACE_PARTY},
+                                      "name", for_update=True)
+        if link_status == 200:
+            assert role_body["message"]["code"] == "linked_patient_role"
+            assert link_body["message"]["result"]["status"] == "approved"
+            assert not role_id and AUTHORITY_PARTY in group
+        else:
+            assert link_body["message"]["code"] == "stale_revision"
+            assert role_body["message"]["result"]["patient_id"] == role_id and group == {LINK_RACE_PARTY}
+        audit.verify_practice(practice)
+    finally:
+        frappe.destroy()
+    print("PASS: Staff identity-link approval and registration contend on the same practice lock")
 
 
 def check_guarantor_reuse(registrar, verifier, other_staff, manager):

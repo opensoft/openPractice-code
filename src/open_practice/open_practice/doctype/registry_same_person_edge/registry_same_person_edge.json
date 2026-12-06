@@ -12,7 +12,9 @@
     "opened_at",
     "ended_at",
     "signer",
-    "evidence_ref"
+    "evidence_ref",
+    "review",
+    "revision"
   ],
   "fields": [
     {
@@ -62,6 +64,18 @@
       "label": "Verified Evidence Reference",
       "fieldtype": "Data",
       "reqd": 1
+    },
+    {
+      "fieldname": "review",
+      "label": "Signing Review",
+      "fieldtype": "Link",
+      "options": "Registry Person Link Review"
+    },
+    {
+      "fieldname": "revision",
+      "label": "Edge Revision",
+      "fieldtype": "Data",
+      "length": 32
     }
   ],
   "permissions": [],

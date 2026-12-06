@@ -15,6 +15,7 @@ class RetirementEvidence:
     unbilled_charge: bool = False
     claim_in_flight: bool = False
     open_balance: bool = False
+    activity_known: bool = True
     revision: str | None = None
     source_ref: str | None = None
 
@@ -43,6 +44,8 @@ def retirement_blocker(duplicate, staying, *, duplicate_active, staying_active, 
         return "pending_ehr_link_requires_withdrawal"
     if future_appointment or duplicate.future_appointment:
         return "future_appointment"
+    if not duplicate.activity_known:
+        return "dependency_unavailable"
     if duplicate.uncharged_visit:
         return "uncharged_visit"
     if duplicate.unbilled_charge:
@@ -58,11 +61,11 @@ def retirement_evidence(practice, patient, now):
         return None
     row = frappe.db.get_value(EVIDENCE, {"practice": practice, "patient": patient}, "*",
                               as_dict=True, for_update=True)
-    if not row or not row.activity_complete or row.valid_until <= now:
+    if not row or row.valid_until <= now:
         return None
     return RetirementEvidence(
         ehr_state=row.ehr_state, ehr_target=row.ehr_target or None, future_appointment=bool(row.future_appointment),
         uncharged_visit=bool(row.uncharged_visit), unbilled_charge=bool(row.unbilled_charge),
         claim_in_flight=bool(row.claim_in_flight), open_balance=bool(row.open_balance),
-        revision=str(row.modified), source_ref=row.source_ref,
+        activity_known=bool(row.activity_complete), revision=str(row.modified), source_ref=row.source_ref,
     )

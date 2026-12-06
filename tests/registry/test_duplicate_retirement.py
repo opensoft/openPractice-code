@@ -32,6 +32,8 @@ class RetirementEligibilityTest(unittest.TestCase):
                          "dependency_unavailable")
         self.assertEqual(self.blocker(RetirementEvidence(ehr_state="pending"), self.clear),
                          "dependency_unavailable")
+        self.assertEqual(self.blocker(replace(self.clear, activity_known=False), self.linked),
+                         "dependency_unavailable")
 
     def test_active_link_precedence_and_pending_withdrawal(self):
         self.assertIsNone(self.blocker(self.clear, self.linked))
@@ -44,6 +46,8 @@ class RetirementEligibilityTest(unittest.TestCase):
     def test_conflicting_authoritative_targets_are_preserved_for_ehr_review(self):
         different_pending = replace(self.pending, ehr_target="synthetic-other-ehr-patient")
         self.assertEqual(self.blocker(different_pending, self.linked), "ehr_identity_conflict")
+        self.assertEqual(self.blocker(replace(different_pending, activity_known=False), self.linked),
+                         "ehr_identity_conflict")
         self.assertEqual(self.blocker(self.pending, different_pending), "ehr_identity_conflict")
         self.assertEqual(self.blocker(replace(different_pending, ehr_state="active"), self.linked),
                          "ehr_identity_conflict")

@@ -959,6 +959,19 @@ if __name__ == PROBE_MODULE:
                 insert_fixture(frappe, "Registry Staff Grant", f"synthetic-linked-delivery-{capability}",
                                roster_binding="synthetic-registered-practice-roster", capability=capability,
                                role="registrar", office=SAFE_OFFICE, active=1)
+            insert_fixture(frappe, "Registry Staff Grant", "synthetic-group-limited-search",
+                           roster_binding=GUARANTOR_READER_BINDING, capability="patient.search",
+                           role="registrar", office=office, active=1)
+        elif action == "inspect-group-projections":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            views = [event for event in events if event["action"] == "read_identity_group"]
+            assert views and {event["actor_id"] for event in views} == {"synthetic-registered-practice-roster"}
+            assert all(SAFE_STAFF_PARTY not in event["subjects"] for event in views)
+            assert any({SAFE_PATIENT, SAFE_PATIENT_PARTY} <= set(event["subjects"]) for event in views)
+            assert any({SAFE_GUARANTOR, SAFE_GUARANTOR + "-assignment"} <= set(event["subjects"]) for event in views)
+            audit.verify_practice(practice)
         elif action == "seed-linked-roster-policy":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             values = {"restrictions": ["no_home_mail", "no_email"], "source_ref": "synthetic-roster-direction",
@@ -2328,6 +2341,28 @@ def check_safe_link_ending(registrar, staff, reviewer, limited, manager, scope, 
     assert not end_edge(SAFE_STAFF_PARTY)["split_review_id"]
     assert api_ok(registrar, "list_split_reviews", scope)["items"] == []
     patient = {**scope, "patient_id": SAFE_PATIENT}
+    group_request = {**patient, "include_identity_group": True}
+    patient_query = {**scope, "legal_name": {"single": "Synthetic Linked Patient Record"},
+                     "birth_date": SYNTHETIC_DOB, "include_identity_group": True}
+    guarantor_query = {**patient_query, "legal_name": {"single": "Synthetic Linked Guarantor Record"}}
+    grouped = api_ok(registrar, "search_candidates", patient_query)
+    match, = grouped["items"]
+    assert match["patient_id"] == SAFE_PATIENT
+    group = match["identity_group"]
+    assert group == api_ok(registrar, "read_patient", group_request)["identity_group"]
+    guarantor_match, = api_ok(registrar, "search_candidates", guarantor_query)["guarantors"]
+    assert group == guarantor_match["identity_group"]
+    assert group["members"] == [
+        {"role_kind": "guarantor", "party_id": SAFE_GUARANTOR, "legal_name": guarantor_query["legal_name"]},
+        {"role_kind": "patient", "party_id": SAFE_PATIENT_PARTY, "legal_name": patient_query["legal_name"],
+         "patient_id": SAFE_PATIENT, "active": True},
+    ]
+    assert "identity_group" not in api_ok(registrar, "read_patient", patient)
+    assert api_ok(limited, "search_candidates", patient_query)["items"] == []
+    limited_match, = api_ok(limited, "search_candidates", guarantor_query)["guarantors"]
+    assert "identity_group" not in limited_match
+    api_error(limited, "read_patient", group_request, status=404, code="not_found")
+    run_audit_fixture(manager, "inspect-group-projections")
     before = api_ok(registrar, "read_patient", patient)
     email = api_ok(registrar, "change_patient_fact", fact_request(
         patient, before["revision"], "email", "2025-01-01", values={"address": "synthetic-split-patient@registry.test"},
@@ -2337,6 +2372,10 @@ def check_safe_link_ending(registrar, staff, reviewer, limited, manager, scope, 
     })["status"] == "held"
     split = end_edge(SAFE_GUARANTOR)["split_review_id"]
     assert split
+    assert "identity_group" not in api_ok(registrar, "read_patient", group_request)
+    assert "identity_group" not in api_ok(registrar, "search_candidates", patient_query)["items"][0]
+    assert "identity_group" not in api_ok(registrar, "search_candidates", guarantor_query)["guarantors"][0]
+    print("PASS: Staff groups label authorized roles and separate immediately while split safeguards remain")
     held = api_ok(registrar, "resolve_contact_delivery", {
         **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-split-path-email",
     })

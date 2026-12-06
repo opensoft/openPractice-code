@@ -34,6 +34,16 @@ class DatedFactCommandTests(TestCase):
         self.assertEqual(fact_capability({"fact_kind": "communication_instruction"}),
                          "patient.communication.update")
 
+    def test_guarantor_instruction_scope_requires_the_reviewed_version_for_edits(self):
+        scope = {**self.base(), "fact_kind": "communication_instruction", "relationship_id": "synthetic-assignment"}
+        self.assertEqual(parse_fact_command(scope)["relationship_id"], "synthetic-assignment")
+        revision = {**scope, "fact_id": "synthetic-instruction", "action": "revise"}
+        versioned = {**revision, "expected_version_id": "synthetic-instruction-version"}
+        self.assertEqual(parse_fact_command(versioned)["expected_version_id"], "synthetic-instruction-version")
+        for invalid in (revision, {**scope, "fact_kind": "phone"}, {**scope, "expected_version_id": "unused"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ApiFault):
+                parse_fact_command(invalid)
+
     def test_unknown_kinds_do_not_pass(self):
         for kind, code in (("notes", "invalid_request"),
                            (["phone"], "invalid_request")):

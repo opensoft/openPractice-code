@@ -934,6 +934,7 @@ class _PatientRecordState extends State<PatientRecord> {
         },
       ),
     );
+    if (recordScroll.hasClients) recordScroll.jumpTo(0);
   }
 
   Future<void> _loadHeldContacts([String? after]) async {
@@ -990,6 +991,7 @@ class _PatientRecordState extends State<PatientRecord> {
         },
       ),
     );
+    if (recordScroll.hasClients) recordScroll.jumpTo(0);
   }
 
   List<Widget> _guarantorCommunication(

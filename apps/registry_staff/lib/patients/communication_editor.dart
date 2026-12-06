@@ -68,7 +68,6 @@ Record communicationDraft(Record? fact, String day) {
   return {
     'effective_on': day,
     'effective_through': fact?['effective_through'],
-    'source_ref': values['source_ref'],
     for (final restriction in instructionRestrictions.keys)
       restriction: selected.contains(restriction),
     'email': (alternates['email'] as Record?)?['address'],

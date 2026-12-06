@@ -191,7 +191,7 @@ else
 fi
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   -H "X-Frappe-Site-Name: $site" http://127.0.0.1:8000/api/method/ping >/dev/null
-docker exec "$bench" env/bin/python /tmp/registry_bench_acceptance.py http \
+docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py http \
   --base-url http://127.0.0.1:8000 --site "$site" --sites-path "$bench_path/sites"
 printf '%s\n' 'Fresh install, migration, scoped database and HTTP acceptance passed.'
 

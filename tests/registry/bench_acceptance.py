@@ -2846,6 +2846,22 @@ def assert_owner_notice_delivery(frappe, review_id):
         raise AssertionError("The proposer could access the decider's delivery.")
     assert sent == []
 
+    checkpoint = audit._anchor_path(practice)
+    withheld = checkpoint.with_name(checkpoint.name + ".notice-fixture-held")
+    assert checkpoint.is_file() and not withheld.exists()
+    checkpoint.rename(withheld)
+    try:
+        try:
+            dispatch(other, "delivered")
+        except audit.AuditUnavailable:
+            assert sent == []
+            assert frappe.db.get_value("Registry Owner Notice Work", other.name, "status") == "ready_for_delivery"
+            frappe.db.rollback()
+        else:
+            raise AssertionError("Delivery proceeded without an anchored reservation.")
+    finally:
+        withheld.rename(checkpoint)
+
     original_policy, = privacy.project(practice, AUTHORITY_PARTY, "2025-01-31")[0]
     values = original_policy["values"]
     values["alternate_channels"]["postal_address"]["lines"] = ["PO Box 678"]

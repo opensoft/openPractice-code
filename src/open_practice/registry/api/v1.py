@@ -146,6 +146,17 @@ def _read(payload, practice, request_id):
         groups.append(patient["coverage_history"])
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
+        visible_payers = {
+            row["values"]["payer_party_id"]
+            for row in [*current_coverage, *patient.get("coverage_history", [])]
+        }
+        can_choose = "coverage_update" in patient["staff_actions"] and "as_of" not in payload
+        organizations = coverage.payer_organizations(practice, None if can_choose else visible_payers)
+        patient["coverage_payer_names"] = {
+            row["id"]: row["name"] for row in organizations if row["id"] in visible_payers
+        }
+        if can_choose:
+            patient["coverage_payers"] = organizations
     versions = (fact["version_id"] for group in groups for fact in group)
     _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *versions])))
     return patient

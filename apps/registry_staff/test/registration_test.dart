@@ -236,4 +236,131 @@ void main() {
     expect(find.text('Saved by another registrar'), findsOneWidget);
     expect(find.text('Stale draft'), findsNothing);
   });
+
+  testWidgets(
+    'submits scoped coverage and keeps the form on a priority overlap',
+    (tester) async {
+      var conflicts = 0;
+      final api = RegistryApi(
+        MockClient((request) async {
+          final body = (jsonDecode(request.body) as Map)['request'] as Map;
+          expect(body['practice_id'], 'synthetic-practice');
+          expect(body['patient_id'], 'synthetic-patient');
+          if (request.url.path.endsWith('change_patient_fact')) {
+            conflicts++;
+            expect(request.headers['idempotency-key'], isNotEmpty);
+            expect(body['expected_revision'], 'coverage-revision');
+            expect(body['fact_kind'], 'coverage');
+            expect(body['effective_on'], '2026-12-06');
+            expect(body['action'], 'create');
+            expect(body['values'], {
+              'payer_party_id': 'fixture-payer',
+              'priority': 'primary',
+              'member_id': 'SYNTHETIC-NEW',
+              'subscriber': 'self',
+              'relationship': 'self',
+            });
+            return http.Response(
+              '{"message":{"status":"error","code":"coverage_overlap","conflict_fact_id":"fixture-coverage"}}',
+              409,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'message': {
+                'status': 'ok',
+                'result': {
+                  'patient_id': 'synthetic-patient',
+                  'revision': 'coverage-revision',
+                  'legal_name': {'single': 'Synthetic'},
+                  'birth_date': '1990-12-12',
+                  'administrative_sex': 'unknown',
+                  'facts_as_of': '2026-12-06',
+                  'staff_actions': ['coverage_update'],
+                  'coverage_payers': [
+                    {'id': 'fixture-payer', 'name': 'Synthetic Payer'},
+                  ],
+                  'contacts': {
+                    'phones': [],
+                    'emails': [],
+                    'postal_addresses': [],
+                  },
+                  'coverages': [
+                    {
+                      'fact_id': 'fixture-coverage',
+                      'effective_on': '2026-01-01',
+                      'active': true,
+                      'values': {
+                        'payer_party_id': 'fixture-payer',
+                        'priority': 'primary',
+                        'member_id': 'SYNTHETIC-CURRENT',
+                      },
+                    },
+                  ],
+                },
+              },
+            }),
+            200,
+          );
+        }),
+        'synthetic-csrf',
+      );
+      tester.view.physicalSize = const Size(1200, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PatientRecord(
+            api: api,
+            practiceId: 'synthetic-practice',
+            patientId: 'synthetic-patient',
+            onAccessLost: () => fail('Unexpected access loss'),
+            onDemographicsChanged: (_) =>
+                fail('Coverage is not a demographic edit'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final add = find.text('Add coverage');
+      await tester.ensureVisible(add);
+      await tester.tap(add);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(
+          DropdownButtonFormField<String>,
+          'Payer organization',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Synthetic Payer').last);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.decoration?.labelText == 'Member ID',
+        ),
+        'SYNTHETIC-NEW',
+      );
+      await tester.tap(find.text('Save coverage'));
+      await tester.pumpAndSettle();
+
+      expect(conflicts, 1);
+      expect(
+        find.text('Coverage with this priority already overlaps these dates.'),
+        findsOneWidget,
+      );
+      final editor = tester.widget<TextField>(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.decoration?.labelText == 'Member ID',
+        ),
+      );
+      expect(editor.controller?.text, 'SYNTHETIC-NEW');
+      expect(find.text('Member ID: SYNTHETIC-CURRENT'), findsOneWidget);
+    },
+  );
 }

@@ -6,12 +6,15 @@ from .frappe_context import authorize_request
 from .practice_binding import CONNECTED, SETUP
 
 
-def _allows(practice, capability, office=None):
+def _actor(practice, capability, office=None):
     try:
-        authorize_request(practice_id=practice, capability=capability, office_id=office)
+        return authorize_request(practice_id=practice, capability=capability, office_id=office)
     except frappe.PermissionError:
-        return False
-    return True
+        return None
+
+
+def _allows(practice, capability, office=None):
+    return _actor(practice, capability, office) is not None
 
 
 def list_contexts(user):
@@ -57,10 +60,14 @@ def list_contexts(user):
 def patient_actions(patient):
     """Describe editing affordances for a patient the caller has already read."""
     practice, office = patient["practice_id"], patient["office_id"]
-    return [
+    actions = [
         action for action, capability in (
             ("update", "patient.update"),
             ("contact_update", "patient.contact.update"),
         )
         if _allows(practice, capability, office)
     ]
+    coverage_actor = _actor(practice, "patient.coverage.update", office)
+    if coverage_actor is not None and coverage_actor.party_id != patient["party_id"]:
+        actions.append("coverage_update")
+    return actions

@@ -56,13 +56,17 @@ def field(page, label, value):
     expect(target).to_have_value(value)
 
 
-def click_method(page, label, method):
+def click_method(page, label, method, *, conflict=None):
     with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + method) as pending:
         button(page, label).click()
     response = pending.value
-    assert response.ok, f"{method} returned HTTP {response.status}"
     assert "no-store" in response.headers.get("cache-control", "")
-    return response.json()["message"]["result"]
+    message = response.json()["message"]
+    if conflict is not None:
+        assert response.status == 409 and message["code"] == conflict
+        return message
+    assert response.ok, f"{method} returned HTTP {response.status}"
+    return message["result"]
 
 
 def search(page):
@@ -84,7 +88,7 @@ def assert_no_browser_storage(page):
 def verify_record_editing(page, patient_id):
     initial = click_method(page, "Open patient record", "read_patient")
     assert initial["patient_id"] == patient_id
-    assert set(initial["staff_actions"]) == {"update", "contact_update"}
+    assert set(initial["staff_actions"]) == {"update", "contact_update", "coverage_update"}
     button(page, "Edit demographics").click()
     field(page, "Preferred name", "Synthetic Preferred")
     updated = click_method(page, "Save demographics", "update_patient")
@@ -120,6 +124,68 @@ def verify_record_editing(page, patient_id):
         created["version_id"], revised["version_id"],
     }
     expect(page.get_by_role("heading", name="Contact version history")).to_be_visible()
+
+
+def verify_coverage_editing(page, patient_id):
+    current = click_method(page, "View current record", "read_patient")
+    assert current["patient_id"] == patient_id
+    assert "Synthetic Denver Payer" in {row["name"] for row in current["coverage_payers"]}
+    assert "Synthetic Payer" not in {row["name"] for row in current["coverage_payers"]}
+    click_method(page, "Hide version history", "read_patient")
+
+    def add_coverage(member_id, start):
+        button(page, "Add coverage").click()
+        page.get_by_role("button", name=re.compile("^Payer organization")).click()
+        page.get_by_role("menuitem", name="Synthetic Denver Payer", exact=True).click()
+        field(page, "Member ID", member_id)
+        field(page, "Effective from (YYYY-MM-DD)", start)
+
+    add_coverage("SYNTHETIC-ORIGINAL", "2025-01-01")
+    saved = click_method(page, "Save coverage", "change_patient_fact")
+    created = saved["fact"]
+    assert saved["patient_id"] == patient_id
+    expect(page.get_by_text("Member ID: SYNTHETIC-ORIGINAL", exact=True)).to_be_visible()
+
+    button(page, "Revise coverage").click()
+    field(page, "Member ID", "SYNTHETIC-CORRECTED")
+    field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
+    changed = click_method(page, "Save coverage", "change_patient_fact")
+    revised = changed["fact"]
+    assert revised["fact_id"] == created["fact_id"] and revised["version_id"] != created["version_id"]
+    expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_be_visible()
+
+    add_coverage("SYNTHETIC-OVERLAP", "2025-02-01")
+    refused = click_method(page, "Save coverage", "change_patient_fact", conflict="coverage_overlap")
+    assert refused["conflict_fact_id"] == created["fact_id"]
+    expect(page.get_by_text("Coverage with this priority already overlaps these dates.")).to_be_visible()
+    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value("SYNTHETIC-OVERLAP")
+    button(page, "Cancel edit").click()
+    field(page, "As-of date (YYYY-MM-DD)", "2025-02-01")
+    historical = click_method(page, "View date", "read_patient")
+    assert historical["revision"] == changed["revision"]
+    assert "coverage_payers" not in historical
+    original, = historical["coverages"]
+    assert original["version_id"] == created["version_id"]
+    assert original["effective_through"] == "2025-02-28"
+    expect(page.get_by_text("Member ID: SYNTHETIC-ORIGINAL", exact=True)).to_be_visible()
+    expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_have_count(0)
+    expect(button(page, "Revise coverage")).to_have_count(0)
+    history = click_method(page, "Show version history", "read_patient")
+    assert {row["version_id"] for row in history["coverage_history"]} == {
+        created["version_id"], revised["version_id"],
+    }
+
+    click_method(page, "View current record", "read_patient")
+    button(page, "End coverage").click()
+    field(page, "Effective from (YYYY-MM-DD)", "2025-04-01")
+    ended = click_method(page, "Save coverage", "change_patient_fact")["fact"]
+    assert ended["fact_id"] == created["fact_id"] and ended["active"] is False
+    expect(page.get_by_text("No coverage on this date.")).to_be_visible()
+    button(page, "Reactivate coverage").click()
+    field(page, "Effective from (YYYY-MM-DD)", "2025-05-01")
+    restored = click_method(page, "Save coverage", "change_patient_fact")["fact"]
+    assert restored["fact_id"] == created["fact_id"] and restored["active"] is True
+    assert restored["values"]["member_id"] == "SYNTHETIC-CORRECTED"
 
 
 def main():
@@ -162,6 +228,7 @@ def main():
         ] == [appointment["appointment_id"]]
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
         verify_record_editing(page, patient["patient_id"])
+        verify_coverage_editing(page, patient["patient_id"])
         assert_no_browser_storage(page)
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()
@@ -172,7 +239,11 @@ def main():
         button(page, "Synthetic Browser Registry Select patient").click()
         read_only = click_method(page, "Open patient record", "read_patient")
         assert read_only["staff_actions"] == []
+        assert "coverage_payers" not in read_only
+        assert list(read_only["coverage_payer_names"].values()) == ["Synthetic Denver Payer"]
         expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
+        expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_be_visible()
+        expect(button(page, "Revise coverage")).to_have_count(0)
         expect(button(page, "Edit demographics")).to_have_count(0)
         expect(button(page, "Revise email")).to_have_count(0)
         context.close()
@@ -182,7 +253,7 @@ def main():
         expect(button(page, "Search patients")).to_have_count(0)
         assert_no_browser_storage(page)
         context.close()
-        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, patient edits, dated history, and staff access boundaries.")
+        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, contact and coverage edits, overlap refusal, dated history, and staff access boundaries.")
 
 
 if __name__ == "__main__":

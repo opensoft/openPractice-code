@@ -161,9 +161,11 @@ class _PatientRecordState extends State<PatientRecord> {
         record = null;
         pendingIntent = null;
         pendingKey = null;
-        savedMessage = method == 'update_patient'
-            ? 'Demographics saved.'
-            : 'Contact saved.';
+        savedMessage = switch (args['fact_kind']) {
+          'coverage' => 'Coverage saved.',
+          null => 'Demographics saved.',
+          _ => 'Contact saved.',
+        };
       });
       if (method == 'update_patient' && result.containsKey('legal_name')) {
         widget.onDemographicsChanged(result);
@@ -292,6 +294,92 @@ class _PatientRecordState extends State<PatientRecord> {
     );
   }
 
+  Map<String, String> get _payerChoices => {
+    for (final payer in _rows(record!, 'coverage_payers'))
+      payer['id'] as String: payer['name'] as String,
+  };
+
+  void _editCoverage(String action, [Record? row]) {
+    final hasValues = action == 'create' || action == 'revise';
+    final choices = _payerChoices;
+    final old = row?['values'] as Record? ?? {};
+    final day = record!['facts_as_of'] as String;
+    final previousEnd = row?['effective_through'] as String?;
+    final start = row?['effective_on'] as String?;
+    final useExistingStart =
+        action == 'revise' &&
+        start != null &&
+        (day.compareTo(start) < 0 ||
+            (previousEnd != null && day.compareTo(previousEnd) > 0));
+    _edit(
+      RecordEditor(
+        fields: [
+          if (hasValues) ...[
+            FieldSpec('payer_party_id', 'Payer organization', options: choices),
+            const FieldSpec(
+              'priority',
+              'Coverage priority',
+              options: {
+                'primary': 'Primary',
+                'secondary': 'Secondary',
+                'tertiary': 'Tertiary',
+              },
+            ),
+            const FieldSpec('member_id', 'Member ID'),
+            const FieldSpec('group_number', 'Group number (optional)'),
+          ],
+          effectiveFrom,
+          if (action != 'deactivate') effectiveThrough,
+        ],
+        initial: {
+          ...old,
+          'payer_party_id': choices.containsKey(old['payer_party_id'])
+              ? old['payer_party_id']
+              : null,
+          'priority': old['priority'] ?? 'primary',
+          'effective_on': useExistingStart ? start : day,
+          if (action == 'revise') 'effective_through': previousEnd,
+        },
+        saveLabel: 'Save coverage',
+        cancel: _cancel,
+        save: (input) {
+          final effectiveOn = input['effective_on'];
+          final through = input['effective_through'];
+          if (!validRecordDate(effectiveOn) ||
+              (through != null &&
+                  (!validRecordDate(through) ||
+                      (through as String).compareTo(effectiveOn as String) <
+                          0))) {
+            return 'Enter a valid effective date range.';
+          }
+          if (hasValues &&
+              (!choices.containsKey(input['payer_party_id']) ||
+                  input['member_id'] == null)) {
+            return 'Choose a payer organization and enter the member ID.';
+          }
+          _save('change_patient_fact', {
+            'fact_kind': 'coverage',
+            'action': action,
+            'effective_on': effectiveOn,
+            if (through != null) 'effective_through': through,
+            if (row != null) 'fact_id': row['fact_id'],
+            if (hasValues)
+              'values': {
+                'payer_party_id': input['payer_party_id'],
+                'member_id': input['member_id'],
+                if (input['group_number'] != null)
+                  'group_number': input['group_number'],
+                'priority': input['priority'],
+                'subscriber': 'self',
+                'relationship': 'self',
+              },
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
   Widget _heading(String label) => Semantics(
     header: true,
     child: Text(label, style: Theme.of(context).textTheme.titleLarge),
@@ -332,6 +420,14 @@ class _PatientRecordState extends State<PatientRecord> {
     final contacts = patient['contacts'] as Record;
     final editable = !busy && !stale && editor == null;
     final versions = _rows(contacts, 'history');
+    final coverages = _rows(patient, 'coverages');
+    final coverageHistory = _rows(patient, 'coverage_history');
+    final latestCoverage = <Object?, Record>{
+      for (final row in coverageHistory) row['fact_id']: row,
+    };
+    final activeCoverage = coverages.map((row) => row['fact_id']).toSet();
+    final canEditCoverage = _can('coverage_update') && editable;
+    final canSelectPayer = canEditCoverage && _payerChoices.isNotEmpty;
     final latest = <Object?, Record>{
       for (final row in versions) row['fact_id']: row,
     };
@@ -352,7 +448,11 @@ class _PatientRecordState extends State<PatientRecord> {
           child: const Text('Edit demographics'),
         ),
       if (editor != null)
-        IgnorePointer(ignoring: busy || stale, child: editor!),
+        IgnorePointer(
+          key: const ValueKey('patient-record-editor'),
+          ignoring: busy || stale,
+          child: editor!,
+        ),
       const Divider(height: 36),
       _heading('Contact and coverage'),
       Text('As of ${patient['facts_as_of']}'),
@@ -423,9 +523,32 @@ class _PatientRecordState extends State<PatientRecord> {
       ],
       const Divider(),
       _heading('Coverage'),
-      if (_rows(patient, 'coverages').isEmpty)
-        const Text('No coverage on this date.'),
-      for (final row in _rows(patient, 'coverages')) ..._coverage(row),
+      if (coverages.isEmpty) const Text('No coverage on this date.'),
+      for (final row in coverages) ...[
+        ..._coverage(row),
+        if (canEditCoverage)
+          Wrap(
+            spacing: 12,
+            children: [
+              if (canSelectPayer)
+                TextButton(
+                  onPressed: () => _editCoverage('revise', row),
+                  child: const Text('Revise coverage'),
+                ),
+              TextButton(
+                onPressed: () => _editCoverage('deactivate', row),
+                child: const Text('End coverage'),
+              ),
+            ],
+          ),
+      ],
+      if (canSelectPayer)
+        TextButton(
+          onPressed: () => _editCoverage('create'),
+          child: const Text('Add coverage'),
+        ),
+      if (canEditCoverage && !canSelectPayer)
+        const Text('No payer organizations are registered for this practice.'),
       if (includeVersions) ...[
         const Divider(),
         _heading('Contact version history'),
@@ -444,17 +567,38 @@ class _PatientRecordState extends State<PatientRecord> {
             ),
         ],
         _heading('Coverage version history'),
-        if (_rows(patient, 'coverage_history').isEmpty)
-          const Text('No coverage versions.'),
-        for (final row in _rows(patient, 'coverage_history')) ..._coverage(row),
+        if (coverageHistory.isEmpty) const Text('No coverage versions.'),
+        for (final row in coverageHistory) ...[
+          ..._coverage(row),
+          if (canEditCoverage &&
+              identical(latestCoverage[row['fact_id']], row) &&
+              !activeCoverage.contains(row['fact_id'])) ...[
+            if (row['active'] == true && canSelectPayer)
+              TextButton(
+                onPressed: () => _editCoverage('revise', row),
+                child: const Text('Revise coverage'),
+              ),
+            if ((row['effective_on'] as String).compareTo(
+                  patient['facts_as_of'] as String,
+                ) <=
+                0)
+              TextButton(
+                onPressed: () => _editCoverage('reactivate', row),
+                child: const Text('Reactivate coverage'),
+              ),
+          ],
+        ],
       ],
     ];
   }
 
   List<Widget> _coverage(Record row) {
     final values = row['values'] as Record;
+    final names = record?['coverage_payer_names'] as Record?;
+    final payer = names?[values['payer_party_id']];
     return [
       Text('${values['priority']} coverage'),
+      if (payer is String) Text('Payer: $payer'),
       Text('Member ID: ${values['member_id']}'),
       if (values['group_number'] != null)
         Text('Group: ${values['group_number']}'),

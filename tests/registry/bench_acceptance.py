@@ -53,6 +53,7 @@ SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
 SYNTHETIC_DOB = "1990-01-15"
 SYNTHETIC_CORRECTED_DOB = "1990-01-16"
 SYNTHETIC_PAYER = "synthetic-qa-payer"
+SCOPE_PAYER = "synthetic-bound-practice-payer"
 
 
 def read_password():
@@ -271,6 +272,7 @@ def verify_setup_binding(site, sites_path):
     from open_practice.registry.audit import initialize_practice_anchor
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
+    from open_practice.registry.patients import parse_identity
 
     frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
@@ -329,6 +331,7 @@ def verify_setup_binding(site, sites_path):
             ("patient.read", scope.primary_office),
             ("patient.update", scope.primary_office),
             ("patient.contact.update", scope.primary_office),
+            ("patient.coverage.update", scope.primary_office),
             ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
@@ -350,6 +353,11 @@ def verify_setup_binding(site, sites_path):
                 roster_binding=reader.name, role=ROLE, capability=capability,
                 office=scope.primary_office, active=1,
             )
+        payer = parse_identity({"single": "Synthetic Denver Payer"}, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", SCOPE_PAYER, practice=scope.name, kind="organization",
+            legal_name_json=json.dumps(payer["legal_name"]), legal_name_key=payer["match_key"],
+        )
         for location, label in (
             ("alf-bound-fixture", "Synthetic Registry ALF"),
             ("alf-not-registered", "Synthetic Out-of-scope ALF"),

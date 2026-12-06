@@ -100,6 +100,8 @@ class RegistryApi {
       'chart_confirmation_required' =>
         'Confirm chart completion before wrapping up.',
       'stale_revision' => 'The record changed. Reload it before editing again.',
+      'coverage_overlap' =>
+        'Coverage with this priority already overlaps these dates.',
       'action_held' => 'The registry held this action for review.',
       'outcome_indeterminate' =>
         'The result is pending verification. Check the saved result before retrying.',

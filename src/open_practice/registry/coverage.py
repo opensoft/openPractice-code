@@ -42,12 +42,40 @@ def _identifier(value):
     return value.strip()
 
 
+def _organizations(practice):
+    return {"practice": practice, "kind": "organization"}
+
+
+def payer_organizations(practice, payer_ids=None):
+    """Project organization names for scoped registry coverage, without party demographics."""
+    import frappe
+
+    if payer_ids is not None and not payer_ids:
+        return []
+    filters = _organizations(practice)
+    if payer_ids is not None:
+        filters["name"] = ["in", sorted(payer_ids)]
+    rows = frappe.get_all(
+        "Registry Party", filters=filters, fields=["name", "legal_name_json"]
+    )
+    choices = []
+    for row in rows:
+        try:
+            legal_name = json.loads(row.legal_name_json)
+        except (TypeError, ValueError):
+            continue
+        label = legal_name.get("single") if isinstance(legal_name, dict) else None
+        if isinstance(label, str) and label.strip():
+            choices.append({"id": row.name, "name": label})
+    return sorted(choices, key=lambda option: (option["name"].casefold(), option["id"]))
+
+
 def _verify_payer(patient, payer):
     import frappe
 
     actual = frappe.db.get_value(
         "Registry Party",
-        {"name": payer, "practice": patient["practice_id"], "kind": "organization"},
+        {"name": payer, **_organizations(patient["practice_id"])},
         "name",
         for_update=True,
     )

@@ -252,6 +252,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   String? error;
   bool busy = true;
   bool confirmed = false;
+  bool returnChargeWork = false;
   bool accessLost = false;
   final evidence = TextEditingController();
   var retirementKey = newRequestKey();
@@ -292,6 +293,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
       setState(() {
         details = null;
         confirmed = false;
+        returnChargeWork = false;
         evidence.clear();
         accessLost = failure.accessLost;
         error = switch (failure.code) {
@@ -320,6 +322,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
       details = row;
       if (retirement) retirementKey = newRequestKey();
       confirmed = false;
+      returnChargeWork = false;
       evidence.clear();
     });
   });
@@ -333,6 +336,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     setState(() {
       receipt = result;
       confirmed = false;
+      returnChargeWork = false;
       evidence.clear();
     });
   });
@@ -357,6 +361,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   Future<Record> _decideIdentity(Record reviewed, String decision) {
     final work = reviewed['affected_work'] as Record?;
     final release = decision == 'release';
+    final chargeWork = work?['charge_work'] as List? ?? const [];
     return widget.api.call('decide_review', {
       ...target,
       'review_revision': reviewed['review_revision'],
@@ -373,7 +378,10 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           'restriction_policy': release ? 'apply_remaining' : 'retain',
           'contact_policy': 'keep_for_recheck',
           'role_policy': 'recheck_registration',
-          'charge_policy': 'retain',
+          if (chargeWork.isNotEmpty) 'charge_work': chargeWork,
+          'charge_policy': release && returnChargeWork
+              ? 'return_for_finalization'
+              : 'retain',
         },
       },
     });
@@ -420,7 +428,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           : 'Pair protections retained.';
       return value['charge_state'] == 'held'
           ? '$outcome Charge protection remains held.'
-          : outcome;
+          : '$outcome Listed charge work returned to finalization.';
     }
     if (retirement) return 'Retirement approved for ${value['effective_on']}.';
     if (value['status'] == 'rejected') return 'Review declined.';
@@ -436,6 +444,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         row['comparison'] is String &&
         receipt == null;
     final affected = row['affected_work'] as Record?;
+    final chargeWork = affected?['charge_work'] as List? ?? const [];
     return [
       if (row['route'] case final String route)
         Text(reviewRoutes[route] ?? route),
@@ -476,6 +485,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           'Registration holds kept for recheck · ${(affected['role_work'] as List).length}',
         ),
         if (row['charge_state'] == 'held') const Text('Charge protection held'),
+        if (chargeWork.isNotEmpty)
+          Text('Same-date charge reviews · ${chargeWork.length}'),
       ],
       if (canDecide) ...[
         if (split)
@@ -502,6 +513,14 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
                 : 'I verified the matching identity evidence',
           ),
         ),
+        if (split && chargeWork.isNotEmpty)
+          CheckboxListTile(
+            value: returnChargeWork,
+            onChanged: busy
+                ? null
+                : (value) => setState(() => returnChargeWork = value == true),
+            title: const Text('Return the listed charge work to finalization'),
+          ),
         Wrap(
           spacing: 12,
           children: [

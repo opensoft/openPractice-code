@@ -1,0 +1,100 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Charge Reconciliation",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "patient_a",
+    "patient_b",
+    "service_on",
+    "fact_ref",
+    "kind",
+    "owner_roster",
+    "state",
+    "filing_on",
+    "escalated_on",
+    "audit_event"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient_a",
+      "fieldtype": "Link",
+      "label": "Patient role A",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient_b",
+      "fieldtype": "Link",
+      "label": "Patient role B",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "service_on",
+      "fieldtype": "Date",
+      "label": "Service date",
+      "reqd": 1
+    },
+    {
+      "fieldname": "fact_ref",
+      "fieldtype": "Data",
+      "label": "Source fact reference",
+      "search_index": 1
+    },
+    {
+      "fieldname": "kind",
+      "fieldtype": "Select",
+      "label": "Reconciliation type",
+      "options": "same_date\nvoid_rebill\ndependency_unavailable",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Assigned roster member",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "fieldtype": "Select",
+      "label": "Work state",
+      "options": "held\nreturn_for_finalization",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "filing_on",
+      "fieldtype": "Date",
+      "label": "Payer filing threshold",
+      "search_index": 1
+    },
+    {
+      "fieldname": "escalated_on",
+      "fieldtype": "Date",
+      "label": "Escalation date"
+    },
+    {
+      "fieldname": "audit_event",
+      "fieldtype": "Data",
+      "label": "Originating audit event",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

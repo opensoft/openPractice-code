@@ -60,7 +60,7 @@
       "fieldname": "charge_state",
       "label": "Charge Protection",
       "fieldtype": "Select",
-      "options": "held",
+      "options": "held\nreleased",
       "default": "held"
     },
     {

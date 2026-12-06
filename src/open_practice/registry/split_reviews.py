@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from . import audit, effects, owner_links, privacy, reviews, same_person
+from . import audit, charge_reconciliation, effects, owner_links, privacy, reviews, same_person
 from .fact_commands import calendar_date, practice_calendar_day
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
@@ -213,6 +213,7 @@ def _pair_comparison(actor, case, pair, parties, patients, tokens):
                 "birth_date": str(row.birth_date) if row.birth_date else None} for row in rows]
     affected = _affected_registry_work(case.practice, parties)
     _authorize_offices(actor.practice_id, affected["work_offices"])
+    affected["charge_work"] = charge_reconciliation.pair_work(case.practice, [row.name for row in patients])
     basis = tokens.fingerprint("split-pair-basis", {
         "scope": _pair_summary(pair), "review_revision": _case_revision(case, tokens),
         "parties": [[row.name, str(row.modified)] for row in rows],
@@ -260,7 +261,8 @@ def read_review(payload, practice, request_id, *, tokens):
     can_decide = case.state == "pending" and pair.state == "open"
     return {
         **_summary(case, tokens), **_pair_summary(pair), "parties": details,
-        "affected_work": {"contact_work": affected["contact_reviews"], "role_work": affected["role_holds"]},
+        "affected_work": {"contact_work": affected["contact_reviews"], "role_work": affected["role_holds"],
+                          "charge_work": affected["charge_work"]},
         "restriction_codes": affected["restriction_codes"],
         "can_decide": can_decide,
         "comparison": tokens.seal(KIND, _session_scope(actor), {
@@ -272,15 +274,21 @@ def read_review(payload, practice, request_id, *, tokens):
 def _disposition(payload, affected):
     supplied = payload["dispositions"]
     closed_fields(supplied, {"contact_work", "role_work", "restriction_policy",
-                            "contact_policy", "role_policy", "charge_policy"})
-    policy = "apply_remaining" if payload["decision"] == "release" else "retain"
+                            "contact_policy", "role_policy", "charge_policy"}, {"charge_work"})
+    releasing = payload["decision"] == "release"
+    policy = "apply_remaining" if releasing else "retain"
+    charge_policy = supplied["charge_policy"]
     if (supplied["restriction_policy"] != policy or supplied["contact_policy"] != "keep_for_recheck"
-            or supplied["role_policy"] != "recheck_registration" or supplied["charge_policy"] != "retain"):
+            or supplied["role_policy"] != "recheck_registration"
+            or charge_policy not in (("retain", "return_for_finalization") if releasing else ("retain",))
+            or (charge_policy == "return_for_finalization" and not affected["charge_work"])):
         raise ApiFault(400, "invalid_request")
-    for field, ids in (("contact_work", affected["contact_reviews"]), ("role_work", affected["role_holds"])):
-        if not isinstance(supplied[field], list):
+    for field, ids in (("contact_work", affected["contact_reviews"]), ("role_work", affected["role_holds"]),
+                       ("charge_work", affected["charge_work"])):
+        values = supplied.get(field, [])
+        if not isinstance(values, list):
             raise ApiFault(400, "invalid_request")
-        references = sorted(opaque_id(value) for value in supplied[field])
+        references = sorted(opaque_id(value) for value in values)
         if references != ids:
             raise ApiFault(409, "incomplete_disposition")
     return supplied
@@ -326,7 +334,8 @@ def decide_review(payload, practice, request_id, *, tokens):
     })
     receipt = {
         "review_id": case.name, "review_revision": uuid4().hex, "status": "pending" if remaining else "resolved",
-        "pair_id": pair.name, "pair_state": state, "charge_state": pair.charge_state or "held",
+        "pair_id": pair.name, "pair_state": state,
+        "charge_state": "released" if dispositions["charge_policy"] == "return_for_finalization" else pair.charge_state or "held",
     }
     # Registry release changes only this pair. Existing communication and
     # registration work remains with its owner for a fresh authorization check.
@@ -346,6 +355,8 @@ def decide_review(payload, practice, request_id, *, tokens):
         "state": state, "signer": actor.roster_id, "decision_event": event_id, "decision_digest": signature,
         "charge_state": receipt["charge_state"],
     })
+    if receipt["charge_state"] == "released":
+        charge_reconciliation.release_pair_work(actor, pair, affected["charge_work"], event_id, request_id=request_id)
     frappe.db.set_value(REVIEW, case.name, {"state": receipt["status"], "revision": receipt["review_revision"]})
     if before:
         after = effects.snapshot_flags(practice, refresh_parties, day)

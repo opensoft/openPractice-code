@@ -43,3 +43,34 @@ class RegistryDependencyBoundaryTest(unittest.TestCase):
         return {"version_id": ref, "values": {
             "restrictions": [code], "alternate_channels": {"email": {"address": address}}, **values,
         }}
+
+
+class ChargeReconciliationPolicyTest(unittest.TestCase):
+    def test_existing_charge_dates_require_two_record_owners(self):
+        from open_practice.registry.dependencies import ChargeHistory, shared_charge_dates
+
+        left = [ChargeHistory("2026-01-02", "one", "first", "2026-04-01"),
+                ChargeHistory("2026-01-03", "two", "second")]
+        right = [ChargeHistory("2026-01-02", "old", "third", "2026-03-01"),
+                 ChargeHistory("2026-01-03", "other-unbilled", None)]
+        self.assertEqual(shared_charge_dates(left, right), {"2026-01-02": "2026-03-01"})
+        self.assertEqual(shared_charge_dates(left, None), {})
+
+    def test_new_resource_cannot_bypass_same_date_charge(self):
+        from open_practice.registry.dependencies import ChargeHistory, charge_hold
+
+        history = [ChargeHistory("2026-01-02", "previous-resource", "charge-a", "2026-03-01")]
+        self.assertEqual(charge_hold(history, "2026-01-02", "new-resource", filing_on="2026-04-01"),
+                         ("same_date", "2026-03-01"))
+        self.assertIsNone(charge_hold(history, "2026-01-03", "new-resource"))
+        self.assertEqual(charge_hold(None, "2026-01-02", "new-resource"), ("dependency_unavailable", None))
+
+    def test_original_duplicate_encounter_requires_void_and_rebill(self):
+        from open_practice.registry.dependencies import ChargeHistory, charge_hold
+
+        history = [ChargeHistory("2026-01-02", "previous-resource", "charge-a", "2026-03-01")]
+        self.assertEqual(
+            charge_hold(history, "2026-01-03", "previous-resource", retired_into_patient=True),
+            ("void_rebill", "2026-03-01"),
+        )
+        self.assertIsNone(charge_hold(history, "2026-01-03", "previous-resource"))

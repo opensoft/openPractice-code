@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import get_system_timezone
 
 from .. import (
-    audit, contacts, coverage, duplicate_retirement, guarantor_registration, guarantors, identity_reviews, identity_views,
+    audit, charge_reconciliation, contacts, coverage, duplicate_retirement, guarantor_registration, guarantors, identity_reviews, identity_views,
     owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
     split_reviews, staff_workspace, subscribers,
@@ -1051,6 +1051,13 @@ def _list_duplicate_work(payload, practice, request_id):
     return duplicate_retirement.list_work(payload, practice, request_id, tokens=_handle_key())
 
 
+def _list_charge_reconciliation(payload, practice, request_id):
+    actor, access = duplicate_retirement.work_reader(practice, for_update=True)
+    if access == "manager":
+        charge_reconciliation.escalate_due(actor, _practice_day(practice), request_id=request_id)
+    return charge_reconciliation.list_work(actor, access, payload, tokens=_handle_key(), request_id=request_id)
+
+
 def _list_duplicate_reviews(payload, practice, request_id):
     return duplicate_retirement.list_reviews(payload, practice, request_id, tokens=_handle_key())
 
@@ -1068,6 +1075,11 @@ def list_duplicate_reviews(request=None):
 @frappe.whitelist(methods=["POST"])
 def list_duplicate_work(request=None):
     return _response(_list_duplicate_work, None, preflight=duplicate_retirement.work_reader)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_charge_reconciliation(request=None):
+    return _response(_list_charge_reconciliation, None, preflight=duplicate_retirement.work_reader)
 
 
 @frappe.whitelist(methods=["POST"])

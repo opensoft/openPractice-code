@@ -781,6 +781,30 @@ if __name__ == PROBE_MODULE:
 
 
     @frappe.whitelist(methods=["POST"])
+    def charge_fixture(action):
+        from open_practice.registry import audit, charge_reconciliation
+        from open_practice.registry.api.v1 import _handle_key
+        from open_practice.registry.frappe_context import authorize_request
+
+        require_disposable_site(frappe)
+        practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+        actor = authorize_request(practice_id=practice, capability="patient.identity.link", for_update=True)
+        facts = {
+            "new-reference": (BOUNDARY_RIGHT, "2025-06-01", "synthetic-new-encounter", "new"),
+            "different-date": (BOUNDARY_RIGHT, "2025-06-04", "synthetic-unrelated-encounter", "new"),
+            "retired-correction": (STAYING_RECORD, "2025-06-04", "synthetic-original-encounter", "corrected"),
+            "retired-retraction": (STAYING_RECORD, "2025-06-04", "synthetic-original-encounter", "retracted"),
+            "ended-link-retraction": (DUPLICATE_RECORD, "2025-06-01", "synthetic-original-encounter", "retracted"),
+        }
+        patient, day, encounter, event = facts[action]
+        result = charge_reconciliation.assess_fact(actor, {
+            "patient_id": patient, "service_on": day, "encounter_ref": encounter,
+            "fact_ref": "synthetic-charge-fact-" + action, "event": event, "filing_on": "2025-11-01",
+        }, tokens=_handle_key(), request_id="synthetic-charge-" + action)
+        audit.commit_and_anchor(practice)
+        return result
+
+    @frappe.whitelist(methods=["POST"])
     def audit_fixture(action, patient_id=None):
         from open_practice.registry import audit
 
@@ -1153,7 +1177,30 @@ if __name__ == PROBE_MODULE:
             for patient in (BOUNDARY_LEFT, BOUNDARY_RIGHT):
                 insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
                                source_ref="synthetic-boundary-evidence", valid_until=datetime(2099, 1, 1),
-                               ehr_state="active", ehr_target=patient + "-ehr-target", activity_complete=1)
+                               ehr_state="active", ehr_target=patient + "-ehr-target", activity_complete=1,
+                               charge_history_json=json.dumps([{
+                                   "service_on": "2025-06-01", "encounter_ref": patient + "-charge-encounter",
+                                   "charge_ref": patient + "-charge", "filing_on": "2025-10-01",
+                               }]))
+        elif action == "seed-duplicate-encounter-charge":
+            from open_practice.registry.dependencies import EVIDENCE
+
+            frappe.db.set_value(EVIDENCE, DUPLICATE_RECORD + "-evidence", "charge_history_json", json.dumps([{
+                "service_on": "2025-06-01", "encounter_ref": "synthetic-original-encounter",
+                "charge_ref": "synthetic-original-charge", "filing_on": "2025-10-01",
+            }]))
+        elif action == "inspect-duplicate-encounter-reconciliation":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            work = frappe.get_doc("Registry Charge Reconciliation", patient_id)
+            assert work.practice == practice and work.state == "held" and work.kind == "void_rebill"
+            assert work.escalated_on
+            facts = audit.read_event_after(practice, work.audit_event, action="hold_charge_for_reconciliation",
+                                           subjects=[work.name, work.patient_a, work.patient_b])
+            assert facts["target_patient"] == STAYING_RECORD and facts["encounter_ref"] == "synthetic-original-encounter"
+            assert facts["required_actions"] == ["reread_encounter", "void_or_credit_original", "rebill_staying"]
+            assert frappe.db.get_value("Registry Patient Role", DUPLICATE_RECORD, "active") == 0
+            assert frappe.db.get_value("Registry Patient Role", STAYING_RECORD, "active") == 1
+            audit.verify_practice(practice)
         elif action in {"inspect-boundary-linked", "inspect-boundary-ended", "inspect-boundary-released"}:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             edge = frappe.get_doc("Registry Same Person Edge", patient_id)
@@ -1808,6 +1855,7 @@ def check_http(base_url, site, sites_path):
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
+    check_retired_encounter_charge(registrar, role_reader, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -2479,6 +2527,30 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     check_lone_duplicate_signer(registrar, link_signer, manager, scope)
 
 
+def charge_fixture(session, action):
+    status, response = session.request(
+        "POST", f"/api/method/{PROBE_MODULE}.charge_fixture", {"action": action}, csrf=session.csrf,
+    )
+    check_status(f"controlled charge assessment {action}", status, 200)
+    return response["message"]
+
+
+def check_retired_encounter_charge(manager_view, biller, manager):
+    run_audit_fixture(manager, "seed-duplicate-encounter-charge")
+    scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    correction = charge_fixture(biller, "retired-correction")
+    retraction = charge_fixture(biller, "retired-retraction")
+    assert correction["status"] == retraction["status"] == "held"
+    assert correction["work_ids"] != retraction["work_ids"]
+    assert charge_fixture(biller, "ended-link-retraction") == {"status": "pointer_only", "work_ids": []}
+    escalated = {item["work_id"]: item for item in api_ok(manager_view, "list_charge_reconciliation", scope)["items"]}
+    for work in (*correction["work_ids"], *retraction["work_ids"]):
+        assert escalated[work]["escalated"] and escalated[work]["status"] == "held"
+        run_audit_fixture(manager, "inspect-duplicate-encounter-reconciliation", patient_id=work)
+    assert charge_fixture(biller, "retired-correction") == correction
+    print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
+
+
 def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     run_audit_fixture(manager, "seed-boundary-effects")
     run_audit_fixture(manager, "boundary-ehr-evidence")
@@ -2511,6 +2583,16 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
         "source_ref": "synthetic-boundary-link-evidence",
     }, "synthetic-boundary-link")
     assert linked["status"] == "approved"
+    existing, = [item for item in api_ok(link_signer, "list_charge_reconciliation", scope)["items"]
+                 if item["kind"] == "same_date"]
+    assert existing["status"] == "held" and existing["filing_on"] == "2025-10-01" and not existing["escalated"]
+    incoming = charge_fixture(link_signer, "new-reference")
+    assert incoming["status"] == "held" and incoming["work_ids"] != [existing["work_id"]]
+    assert charge_fixture(link_signer, "new-reference") == incoming
+    assert charge_fixture(link_signer, "different-date") == {"status": "normal_finalization", "work_ids": []}
+    escalated = {item["work_id"]: item for item in api_ok(registrar, "list_charge_reconciliation", scope)["items"]}
+    for charge in (existing["work_id"], *incoming["work_ids"]):
+        assert escalated[charge]["escalated"] and escalated[charge]["status"] == "held"
     work, = [item for item in api_ok(link_signer, "list_duplicate_work", scope)["items"]
              if item["work_id"] not in previous and item["kind"] == "ehr_identity_conflict"]
     assert work["owner_roster"] == GUARANTOR_READER_BINDING and not work["past_due"]
@@ -2536,23 +2618,31 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
         "source_ref": "synthetic-boundary-end-evidence",
     }, "synthetic-boundary-end")
     run_audit_fixture(manager, "inspect-boundary-ended", patient_id=linked["edge_id"])
+    assert charge_fixture(link_signer, "new-reference") == incoming
     target = {**scope, "kind": "split_scope", "review_id": ended["split_review_id"]}
     pair, = api_ok(split_signer, "read_review", target)["pairs"]
     target["pair_id"] = pair["pair_id"]
     details = api_ok(split_signer, "read_review", target)
     affected = details["affected_work"]
+    assert set(affected["charge_work"]) == {existing["work_id"], *incoming["work_ids"]}
     command = {
         **target, "review_revision": details["review_revision"], "comparison": details["comparison"],
         "decision": "release", "reason_code": "verified_distinct", "confirmed_distinct": True,
         "evidence_ref": "synthetic-boundary-distinct",
         "dispositions": {"contact_work": affected["contact_work"], "role_work": affected["role_work"],
+                         "charge_work": affected["charge_work"],
                          "restriction_policy": "apply_remaining", "contact_policy": "keep_for_recheck",
-                         "role_policy": "recheck_registration", "charge_policy": "retain"},
+                         "role_policy": "recheck_registration", "charge_policy": "return_for_finalization"},
     }
+    api_error(split_signer, "decide_review", {**command, "dispositions": {
+        **command["dispositions"], "charge_work": [],
+    }}, status=409, code="incomplete_disposition")
     released = api_ok(split_signer, "decide_review", command)
-    assert released["charge_state"] == "held" and api_ok(split_signer, "decide_review", command) == released
+    assert released["charge_state"] == "released" and api_ok(split_signer, "decide_review", command) == released
+    assert charge_fixture(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
     run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
     print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
+    print("PASS: Same-date charges hold through split and filing escalation until scoped signed disposition")
 
 
 def check_lone_duplicate_signer(registrar, link_signer, manager, scope):

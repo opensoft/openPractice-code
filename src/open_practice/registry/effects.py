@@ -4,7 +4,7 @@ from dataclasses import asdict
 
 import frappe
 
-from . import audit, privacy, reviews
+from . import audit, charge_reconciliation, privacy, reviews
 from .dependencies import ehr_targets_conflict, retirement_evidence
 from .fact_commands import practice_calendar_day
 
@@ -88,6 +88,7 @@ def record_link_effects(actor, first, second, source_event, *, tokens, request_i
                         actor, pair, "ehr_identity_conflict", tokens=tokens, request_id=request_id,
                         evidence=[asdict(evidence[patient]) for patient in pair],
                     )
+        charge_reconciliation.record_link_charges(actor, left_roles, right_roles, tokens=tokens, request_id=request_id)
     for patient, flags in _snapshot_flags(practice, roles, evidence, practice_calendar_day(practice)).items():
         _queue_snapshot(actor, patient, flags, source_event, tokens=tokens, request_id=request_id)
 

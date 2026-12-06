@@ -17,7 +17,8 @@
     "uncharged_visit",
     "unbilled_charge",
     "claim_in_flight",
-    "open_balance"
+    "open_balance",
+    "charge_history_json"
   ],
   "fields": [
     {
@@ -90,6 +91,11 @@
       "fieldname": "open_balance",
       "fieldtype": "Check",
       "label": "Open Balance"
+    },
+    {
+      "fieldname": "charge_history_json",
+      "fieldtype": "Long Text",
+      "label": "Controlled charge and encounter history"
     }
   ],
   "permissions": [],

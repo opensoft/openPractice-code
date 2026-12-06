@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../registry_api.dart';
+import 'communication_editor.dart';
 import 'record_editor.dart';
 
 String patientName(Record patient) {
@@ -114,6 +115,8 @@ class _PatientRecordState extends State<PatientRecord> {
   final recordScroll = ScrollController();
   Record? record;
   Record? guarantorDetails;
+  List<Record>? communicationInstructions;
+  Record? heldContacts;
   Widget? editor;
   String? asOf;
   String? error;
@@ -163,6 +166,8 @@ class _PatientRecordState extends State<PatientRecord> {
           guarantorEvidence = null;
           record = null;
           guarantorDetails = null;
+          communicationInstructions = null;
+          heldContacts = null;
           editor = null;
           pendingIntent = null;
           pendingKey = null;
@@ -187,6 +192,8 @@ class _PatientRecordState extends State<PatientRecord> {
     setState(() {
       record = result;
       guarantorDetails = null;
+      communicationInstructions = null;
+      heldContacts = null;
       asOf = day;
       includeVersions = versions;
       stale = false;
@@ -247,6 +254,7 @@ class _PatientRecordState extends State<PatientRecord> {
         savedMessage = switch (args['fact_kind']) {
           'coverage' => 'Coverage saved.',
           'guarantor_assignment' => 'Guarantor saved.',
+          'communication_instruction' => 'Communication instruction saved.',
           null => 'Demographics saved.',
           _ => 'Contact saved.',
         };
@@ -862,6 +870,222 @@ class _PatientRecordState extends State<PatientRecord> {
     });
   }
 
+  void _viewGuarantorCommunication(String relationshipId) {
+    _operate(() async {
+      final result = await widget.api.call('read_guarantor_communication', {
+        ..._subject,
+        'relationship_id': relationshipId,
+      });
+      if (mounted) {
+        setState(() {
+          communicationInstructions = _rows(
+            result,
+            'communication_instructions',
+          );
+        });
+      }
+    });
+  }
+
+  void _editGuarantorCommunication(
+    String relationshipId, [
+    Record? previous,
+    bool end = false,
+  ]) {
+    _edit(
+      RecordEditor(
+        key: ValueKey(previous?['version_id'] ?? 'new-guarantor-instruction'),
+        fields: end
+            ? const [
+                FieldSpec('effective_on', 'First inactive date (YYYY-MM-DD)'),
+              ]
+            : communicationFields,
+        initial: communicationDraft(previous, record!['facts_as_of'] as String),
+        visible: showCommunicationField,
+        saveLabel: end
+            ? 'End communication instruction'
+            : 'Save communication instruction',
+        cancel: _cancel,
+        save: (input) {
+          final validation = end
+              ? (validRecordDate(input['effective_on'])
+                    ? null
+                    : 'Enter a valid inactive date.')
+              : invalidCommunication(input);
+          if (validation != null) return validation;
+          _save('change_patient_fact', {
+            'fact_kind': 'communication_instruction',
+            'relationship_id': relationshipId,
+            'action': end
+                ? 'deactivate'
+                : previous == null
+                ? 'create'
+                : 'revise',
+            'effective_on': input['effective_on'],
+            if (!end && input['effective_through'] != null)
+              'effective_through': input['effective_through'],
+            if (previous != null) ...{
+              'fact_id': previous['fact_id'],
+              'expected_version_id': previous['version_id'],
+            },
+            if (!end) 'values': communicationValues(input),
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  Future<void> _loadHeldContacts([String? after]) async {
+    final result = await widget.api.call('list_contact_holds', {
+      ..._subject,
+      if (after != null) 'after': after,
+    });
+    if (!mounted) return;
+    setState(() {
+      heldContacts = {
+        ...result,
+        'items': [
+          if (after != null) ..._rows(heldContacts ?? {}, 'items'),
+          ..._rows(result, 'items'),
+        ],
+      };
+    });
+  }
+
+  void _reviewHeldContact(Record work) {
+    _edit(
+      RecordEditor(
+        key: ValueKey(work['work_id']),
+        fields: const [
+          FieldSpec(
+            'channel',
+            'Approved contact channel',
+            options: deliveryChannels,
+          ),
+        ],
+        initial: const {},
+        saveLabel: 'Approve contact channel',
+        cancel: _cancel,
+        save: (input) {
+          final channel = input['channel'];
+          if (!deliveryChannels.containsKey(channel)) {
+            return 'Choose the channel the person has authorized.';
+          }
+          _operate(() async {
+            await widget.api.call('review_contact_hold', {
+              ..._subject,
+              'work_id': work['work_id'],
+              'channel': channel,
+            });
+            await _loadHeldContacts();
+            if (mounted) {
+              setState(() {
+                editor = null;
+                savedMessage = 'Contact channel reviewed.';
+              });
+            }
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  List<Widget> _guarantorCommunication(
+    String relationshipId,
+    bool editable,
+  ) => [
+    if (communicationInstructions == null)
+      TextButton(
+        onPressed: editable
+            ? () => _viewGuarantorCommunication(relationshipId)
+            : null,
+        child: const Text('View guarantor communication instructions'),
+      )
+    else ...[
+      _heading('Guarantor communication instructions'),
+      if (communicationInstructions!.isEmpty)
+        const Text('No current instructions.'),
+      for (final fact in communicationInstructions!) ...[
+        Text(
+          [
+            for (final code
+                in (fact['values'] as Record)['restrictions'] as List)
+              instructionRestrictions[code] ?? code,
+          ].join(', '),
+        ),
+        _period(fact),
+        for (final entry
+            in (((fact['values'] as Record)['alternate_channels'] as Record?) ??
+                    {})
+                .entries)
+          Text(_contactLabel({'fact_kind': entry.key, 'values': entry.value})),
+        if ((fact['values'] as Record)['role_exception']
+            case final Record exception)
+          Text(
+            '${deliveryRoles[exception['role']]} exception from '
+            '${exception['effective_on']} through ${exception['effective_through']}',
+          ),
+        Wrap(
+          children: [
+            TextButton(
+              onPressed: editable
+                  ? () => _editGuarantorCommunication(relationshipId, fact)
+                  : null,
+              child: const Text('Revise instruction'),
+            ),
+            TextButton(
+              onPressed: editable
+                  ? () =>
+                        _editGuarantorCommunication(relationshipId, fact, true)
+                  : null,
+              child: const Text('End instruction'),
+            ),
+          ],
+        ),
+      ],
+      TextButton(
+        onPressed: editable
+            ? () => _editGuarantorCommunication(relationshipId)
+            : null,
+        child: const Text('Record guarantor instruction'),
+      ),
+    ],
+  ];
+
+  List<Widget> _heldContactWork(bool editable) => [
+    const Divider(),
+    _heading('Held contacts'),
+    if (heldContacts == null)
+      TextButton(
+        onPressed: editable ? () => _operate(_loadHeldContacts) : null,
+        child: const Text('View held contacts'),
+      )
+    else ...[
+      if (_rows(heldContacts!, 'items').isEmpty)
+        const Text('No open contact holds.'),
+      for (final work in _rows(heldContacts!, 'items'))
+        ListTile(
+          title: Text(
+            '${deliveryChannels[work['channel']]} · ${deliveryRoles[work['role']]}',
+          ),
+          subtitle: Text('Held since ${work['opened_on']}'),
+          trailing: TextButton(
+            onPressed: editable ? () => _reviewHeldContact(work) : null,
+            child: const Text('Review held contact'),
+          ),
+        ),
+      if (heldContacts!['next_cursor'] case final String next)
+        TextButton(
+          onPressed: editable
+              ? () => _operate(() => _loadHeldContacts(next))
+              : null,
+          child: const Text('Load more held contacts'),
+        ),
+    ],
+  ];
+
   String _guarantorLabel(Record row, Record patient) {
     final relationship =
         guarantorRelationships[row['relationship']] ?? 'Guarantor';
@@ -990,6 +1214,7 @@ class _PatientRecordState extends State<PatientRecord> {
         ] else
           Text(_guarantorLabel(selectedGuarantor, patient)),
         if (editable &&
+            _can('guarantor_read') &&
             guarantorDetails == null &&
             patient['guarantor_relationship_id'] is String)
           TextButton(
@@ -1014,6 +1239,12 @@ class _PatientRecordState extends State<PatientRecord> {
           const Text('Guarantor verification reference'),
           SelectionArea(child: Text(guarantorEvidence!)),
         ],
+        if (_can('guarantor_communication') &&
+            patient['guarantor_relationship_id'] is String)
+          ..._guarantorCommunication(
+            patient['guarantor_relationship_id'] as String,
+            editable,
+          ),
         if (_can('guarantor_update') && editable)
           TextButton(
             onPressed: _editGuarantor,
@@ -1037,6 +1268,7 @@ class _PatientRecordState extends State<PatientRecord> {
           ],
         ],
       ],
+      if (_can('contact_holds')) ..._heldContactWork(editable),
       for (final group in contactGroups.entries) ...[
         const Divider(),
         _heading(switch (group.key) {

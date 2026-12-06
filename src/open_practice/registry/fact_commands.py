@@ -54,7 +54,7 @@ def parse_fact_command(payload):
     closed_fields(
         payload,
         {"practice_id", "patient_id", "expected_revision", "fact_kind", "action", "effective_on"},
-        {"effective_through", "fact_id", "values", "review_id"},
+        {"effective_through", "fact_id", "values", "review_id", "relationship_id", "expected_version_id"},
     )
     fact_capability(payload)
     kind = payload["fact_kind"]
@@ -65,6 +65,12 @@ def parse_fact_command(payload):
         opaque_id(payload["review_id"])
         raise ApiFault(409, "action_held")
 
+    scope = {"relationship_id", "expected_version_id"} & payload.keys()
+    if scope and (
+        kind != "communication_instruction" or "relationship_id" not in scope
+        or (("expected_version_id" in scope) != (action != "create"))
+    ):
+        raise ApiFault(400, "invalid_request")
     start = _date(payload["effective_on"])
     raw_end = payload.get("effective_through")
     end = _date(raw_end) if raw_end is not None else None
@@ -92,4 +98,5 @@ def parse_fact_command(payload):
         "effective_through": end,
         "fact_id": fact_id,
         "values": values,
+        **{key: opaque_id(payload[key]) for key in scope},
     }

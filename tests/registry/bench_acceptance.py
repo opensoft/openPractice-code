@@ -1449,7 +1449,7 @@ def check_guarantor_contact_review(registrar, read_only, manager, expired_assign
                            relationship_id=assignment, values=values)
     api_error(read_only, "change_patient_fact", request, status=403, code="permission_denied",
               key="synthetic-unauthorized-role-instruction")
-    for reference in (GUARANTOR_ASSIGNMENT, expired_assignment, assignment + "-missing"):
+    for reference in (GUARANTOR_ASSIGNMENT, expired_assignment[1], assignment + "-missing"):
         api_error(registrar, "change_patient_fact", {**request, "relationship_id": reference},
                   status=404, code="not_found", key="wrong-guarantor-" + reference)
     recorded = api_ok(registrar, "change_patient_fact", request, key="synthetic-guarantor-instruction")

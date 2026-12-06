@@ -14,7 +14,10 @@
     "channel_kind",
     "opened_on",
     "intent_digest",
-    "state"
+    "state",
+    "relationship_ref",
+    "reviewed_channel",
+    "review_digest"
   ],
   "fields": [
     {
@@ -86,8 +89,24 @@
       "fieldtype": "Select",
       "label": "State",
       "reqd": 1,
-      "options": "Open",
+      "options": "Open\nReviewed",
       "default": "Open"
+    },
+    {
+      "fieldname": "relationship_ref",
+      "fieldtype": "Data",
+      "label": "Relationship Reference"
+    },
+    {
+      "fieldname": "reviewed_channel",
+      "fieldtype": "Select",
+      "label": "Reviewed Channel",
+      "options": "\npostal_mail\nvoice_call\nvoicemail\ntext_message\nemail"
+    },
+    {
+      "fieldname": "review_digest",
+      "fieldtype": "Data",
+      "label": "Reviewed Destination Digest"
     }
   ],
   "permissions": [],

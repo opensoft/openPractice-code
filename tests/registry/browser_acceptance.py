@@ -88,7 +88,9 @@ def assert_no_browser_storage(page):
 def verify_record_editing(page, patient_id):
     initial = click_method(page, "Open patient record", "read_patient")
     assert initial["patient_id"] == patient_id
-    assert set(initial["staff_actions"]) == {"update", "contact_update", "coverage_update", "guarantor_update"}
+    assert set(initial["staff_actions"]) == {
+        "update", "contact_update", "coverage_update", "guarantor_update", "contact_holds",
+    }
     button(page, "Edit demographics").click()
     field(page, "Preferred name", "Synthetic Preferred")
     updated = click_method(page, "Save demographics", "update_patient")
@@ -446,7 +448,7 @@ def verify_guarantor_contact_review(browser):
         assert instructions["communication_instructions"][0]["values"]["restrictions"] == ["no_home_mail"]
         expect(page.get_by_text("guarantor-updated@registry.test", exact=True)).to_be_visible()
         button(page, "Record guarantor instruction").click()
-        page.get_by_role("checkbox", name="No voicemail").check()
+        page.get_by_role("checkbox", name="No voicemail").click()
         field(page, "Instruction source reference", "synthetic-browser-guarantor-consent")
         click_method(page, "Save communication instruction", "change_patient_fact")
         expect(page.get_by_text("Communication instruction saved.", exact=True)).to_be_visible()
@@ -454,7 +456,8 @@ def verify_guarantor_contact_review(browser):
         work = click_method(page, "View held contacts", "list_contact_holds")
         assert len(work["items"]) == 1 and work["items"][0]["channel"] == "postal_mail"
         button(page, "Review held contact").click()
-        select_dropdown(page, "Approved contact channel", "Email")
+        page.get_by_role("button", name=re.compile("^Approved contact channel")).click()
+        page.get_by_role("menuitem", name="Email", exact=True).click()
         reviewed = click_method(page, "Approve contact channel", "review_contact_hold")
         assert reviewed["channel"] == "email"
         expect(page.get_by_text("Contact channel reviewed.", exact=True)).to_be_visible()

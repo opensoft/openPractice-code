@@ -6,6 +6,7 @@ from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
 from .guarantors import READ_CAPABILITY as GUARANTOR_READ_CAPABILITY
+from .privacy import RESOLVE_CAPABILITY, UPDATE_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
 
 
@@ -86,4 +87,10 @@ def patient_actions(patient):
         patient["party_id"], patient["guarantor"]["party_id"],
     }:
         actions.append("guarantor_update")
+    if _allows(practice, RESOLVE_CAPABILITY, office):
+        actions.append("contact_holds")
+    communication_actor = _actor(practice, UPDATE_CAPABILITY, office)
+    if communication_actor and patient["active"] and communication_actor.party_id != patient["party_id"]:
+        if patient["guarantor"]["relationship"] != "self" and communication_actor.party_id != patient["guarantor"]["party_id"]:
+            actions.append("guarantor_communication")
     return actions

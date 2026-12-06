@@ -78,7 +78,7 @@ def project(practice, party, as_of, *, include_history=False):
     return (current, history) if include_history else (current, [])
 
 
-def change(patient, *, action, effective_on, effective_through, fact_id, values):
+def change(patient, *, action, effective_on, effective_through, fact_id, values, expected_version_id=None):
     """Store an instruction on its party under the existing registry write lock."""
     import frappe
 
@@ -89,6 +89,8 @@ def change(patient, *, action, effective_on, effective_through, fact_id, values)
         fact_id = uuid4().hex
     else:
         prior = previous_version(windows(records), KIND, fact_id, effective_on)
+        if expected_version_id is not None and prior["version_id"] != expected_version_id:
+            raise ApiFault(409, "stale_revision")
         if is_current(prior, effective_on) == (action == "reactivate"):
             raise ApiFault(409, "action_held")
     values = parse_instruction(values) if action in {"create", "revise"} else prior["values"]
@@ -184,10 +186,32 @@ def _role_contacts(patient, party, assignment, channel, day):
     return [], home, subjects
 
 
+def _evaluate(patient, role, channel, day):
+    from . import guarantors
+
+    practice, patient_id = patient["practice_id"], patient["patient_id"]
+    assignment = guarantors.effective(patient, guarantors.timeline(patient), day) if role == "guarantor" else None
+    party = assignment["party_id"] if assignment else patient["party_id"]
+    relationship = assignment.get("version_id") if assignment else None
+    instructions, _ = project(practice, party, day)
+    ordinary, home, contact_subjects = _role_contacts(patient, party, assignment, channel, day)
+    destination = choose_destination(
+        role, channel, [row["values"] for row in instructions], ordinary, day=day, home_addresses=home,
+    )
+    subjects = [patient_id, party, *(row["version_id"] for row in instructions), *contact_subjects]
+    if relationship:
+        subjects.append(relationship)
+    return party, relationship, destination, subjects
+
+
+def _review_digest(tokens, work_id, party, relationship, channel, destination):
+    return tokens.fingerprint("contact-hold-reviewed", [work_id, party, relationship, channel, destination])
+
+
 def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, tokens):
-    """Resolve a current destination or record a durable hold owned by the named requester."""
+    """Resolve a current destination or keep review work with the named requester."""
     import frappe
-    from . import audit, guarantors
+    from . import audit
 
     if not isinstance(role, str) or role not in ROLES or not isinstance(channel, str) or channel not in CHANNELS:
         raise ApiFault(400, "invalid_request")
@@ -195,45 +219,83 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
     practice, patient_id = patient["practice_id"], patient["patient_id"]
     if not patient["active"]:
         raise ApiFault(409, "action_held")
-    assignment = guarantors.effective(patient, guarantors.timeline(patient), day) if role == "guarantor" else None
-    party = assignment["party_id"] if assignment else patient["party_id"]
     work_id = tokens.fingerprint("contact-hold", [practice, contact_ref])
     intent = tokens.fingerprint("contact-hold-intent", [patient_id, role, channel])
     prior = frappe.db.get_value(
         HOLD, {"name": work_id, "practice": practice},
-        ["intent_digest", "owner_roster", "office"], as_dict=True, for_update=True,
+        ["intent_digest", "owner_roster", "office", "recipient_party", "relationship_ref",
+         "state", "reviewed_channel", "review_digest"], as_dict=True, for_update=True,
     )
     if prior and (prior.owner_roster != actor.roster_id or prior.office != patient["office_id"]):
         raise ApiFault(404, "not_found")
     if prior and prior.intent_digest != intent:
         raise ApiFault(409, "idempotency_conflict")
 
-    instructions, _ = project(practice, party, day)
-    ordinary, home, contact_subjects = _role_contacts(patient, party, assignment, channel, day)
-    destination = choose_destination(
-        role, channel, [row["values"] for row in instructions], ordinary, day=day, home_addresses=home,
-    )
-    # A held intent needs human review even when its instructions later change.
-    held = prior is not None or destination is None
-    subjects = [patient_id, party, *(row["version_id"] for row in instructions), *contact_subjects]
-    if assignment and "version_id" in assignment:
-        subjects.append(assignment["version_id"])
-    if held:
+    use_channel = prior.reviewed_channel if prior and prior.state == "Reviewed" else channel
+    party, relationship, destination, subjects = _evaluate(patient, role, use_channel, day)
+    if prior and prior.state == "Reviewed":
+        current = destination and _review_digest(tokens, work_id, party, relationship, use_channel, destination)
+        if current != prior.review_digest:
+            frappe.db.set_value(HOLD, work_id, {"state": "Open", "reviewed_channel": None, "review_digest": None})
+            prior.state = "Open"
+            audit.record_event(
+                actor, action="reopen_contact_hold", request_id=request_id, subjects=[work_id, patient_id, party],
+                reason_code="delivery_changed",
+            )
+    if (prior and prior.state == "Open") or destination is None:
         if not prior:
             frappe.get_doc({
                 "doctype": HOLD, "practice": practice, "patient": patient_id, "office": patient["office_id"],
-                "recipient_party": party, "owner_roster": actor.roster_id, "role_kind": role, "channel_kind": channel,
+                "recipient_party": party, "relationship_ref": relationship,
+                "owner_roster": actor.roster_id, "role_kind": role, "channel_kind": channel,
                 "opened_on": day, "intent_digest": intent, "state": "Open",
             }).insert(ignore_permissions=True, set_name=work_id)
-        subjects.append(work_id)
         result = {"status": "held", "work_id": work_id}
     else:
-        result = {"status": "permitted", "channel": channel, "destination": destination}
+        result = {"status": "permitted", "channel": use_channel, "destination": destination}
+    if prior or result["status"] == "held":
+        subjects.append(work_id)
     audit.record_event(
         actor, action="read_patient", request_id=request_id, subjects=list(dict.fromkeys(subjects)),
-        reason_code="contact_delivery", after={"role": role, "channel": channel, "status": result["status"]},
+        reason_code="contact_delivery", after={"role": role, "channel": use_channel, "status": result["status"]},
     )
     return result
+
+
+def review_hold(patient, actor, *, work_id, channel, day, request_id, tokens):
+    """Confirm a currently allowed channel for work owned by the named reviewer."""
+    import frappe
+    from . import audit
+
+    if not isinstance(channel, str) or channel not in CHANNELS:
+        raise ApiFault(400, "invalid_request")
+    hold = frappe.db.get_value(HOLD, {
+        "name": work_id, "practice": patient["practice_id"], "patient": patient["patient_id"],
+        "office": patient["office_id"], "owner_roster": actor.roster_id,
+    }, ["recipient_party", "relationship_ref", "role_kind", "state", "reviewed_channel", "review_digest"],
+        as_dict=True, for_update=True)
+    if not hold:
+        raise ApiFault(404, "not_found")
+    if not patient["active"]:
+        raise ApiFault(409, "action_held")
+    party, relationship, destination, subjects = _evaluate(patient, hold.role_kind, channel, day)
+    if destination is None or party != hold.recipient_party or (
+        hold.relationship_ref and relationship != hold.relationship_ref
+    ):
+        raise ApiFault(409, "action_held")
+    proof = _review_digest(tokens, work_id, party, relationship, channel, destination)
+    if hold.state == "Reviewed":
+        if hold.reviewed_channel != channel or hold.review_digest != proof:
+            raise ApiFault(409, "action_held")
+    else:
+        frappe.db.set_value(HOLD, work_id, {
+            "state": "Reviewed", "reviewed_channel": channel, "review_digest": proof, "relationship_ref": relationship,
+        })
+        audit.record_event(
+            actor, action="review_contact_hold", request_id=request_id,
+            subjects=list(dict.fromkeys([work_id, *subjects])), after={"channel": channel},
+        )
+    return {"status": "reviewed", "work_id": work_id, "channel": channel}
 
 
 def list_holds(patient, actor, *, after=None):

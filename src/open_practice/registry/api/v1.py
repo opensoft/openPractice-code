@@ -195,7 +195,7 @@ def _read(payload, practice, request_id):
             groups.append(history)
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
-        if "guarantor_read" in patient["staff_actions"] and "as_of" not in payload:
+        if {"guarantor_read", "guarantor_communication"}.intersection(patient["staff_actions"]) and "as_of" not in payload:
             patient["guarantor_relationship_id"] = selected_guarantor["version_id"]
         if "guarantor_update" in patient["staff_actions"] and "as_of" not in payload:
             patient["guarantor_edit"] = guarantors.history_view(assignments[-1]) if assignments else None
@@ -235,6 +235,13 @@ def _read(payload, practice, request_id):
     return patient
 
 
+def _current_guarantor(patient, relationship_id):
+    assignment = guarantors.effective(patient, guarantors.timeline(patient), _practice_day(patient["practice_id"]))
+    if assignment.get("version_id") != relationship_id or assignment["relationship"] == "self":
+        raise ApiFault(404, "not_found")
+    return assignment
+
+
 def _read_role_party(payload, practice, request_id):
     closed_fields(payload, {"practice_id", "role_kind", "party_id", "relationship_id"})
     if payload["role_kind"] != "guarantor":
@@ -256,9 +263,7 @@ def _read_role_party(payload, practice, request_id):
         raise ApiFault(404, "not_found")
     actor = _actor_for(actors, dependent.office)
     subject = {"practice_id": practice, "patient_id": dependent_id, "party_id": dependent.party}
-    assignment = guarantors.effective(subject, guarantors.timeline(subject), _practice_day(practice))
-    if assignment.get("version_id") != relationship_id or assignment["relationship"] == "self":
-        raise ApiFault(404, "not_found")
+    assignment = _current_guarantor(subject, relationship_id)
     name = frappe.db.get_value(
         "Registry Party", {"name": party_id, "practice": practice, "kind": "person"},
         "legal_name_json", for_update=True,
@@ -477,6 +482,15 @@ def _change_fact(payload, practice, request_id):
     if kind in {"coverage", privacy.KIND} and actor.party_id == patient["party_id"]:
         raise ApiFault(409, "action_held")
 
+    relationship_id = command.pop("relationship_id", None)
+    recipient = patient["party_id"]
+    if relationship_id is not None:
+        if not patient["active"]:
+            raise ApiFault(404, "not_found")
+        recipient = _current_guarantor(patient, relationship_id)["party_id"]
+        if actor.party_id == recipient:
+            raise ApiFault(409, "action_held")
+
     tokens = _handle_key()
     saved_name, intent, stored = receipts.lookup(
         tokens, actor, "change_patient_fact", frappe.request.headers.get("Idempotency-Key"), payload
@@ -494,7 +508,7 @@ def _change_fact(payload, practice, request_id):
         change = coverage.change(patient, actor=actor, tokens=tokens, **command)
     elif kind == privacy.KIND:
         command.pop("fact_kind")
-        change = privacy.change(patient, **command)
+        change = privacy.change({**patient, "party_id": recipient}, **command)
     else:
         change = contacts.change(patient, **command)
     revision = uuid4().hex
@@ -503,7 +517,13 @@ def _change_fact(payload, practice, request_id):
     subjects = [patient_id, *(row["version_id"] for row in rows)]
     after = {"fact_kind": kind, "facts": change["after"]}
     if kind == privacy.KIND:
-        subjects.append(patient["party_id"])
+        subjects.append(recipient)
+        if relationship_id is not None:
+            related_roles = patients.roles_for_parties(practice, {recipient})
+            for role_id in related_roles:
+                frappe.db.set_value("Registry Patient Role", role_id, "revision_token", uuid4().hex)
+            subjects.extend([relationship_id, *related_roles])
+            after["relationship_id"] = relationship_id
     if kind == "guarantor_assignment":
         subjects.extend(row["party_id"] for row in rows)
         if existing := (command["values"] or {}).get("existing_guarantor"):
@@ -522,6 +542,36 @@ def _change_fact(payload, practice, request_id):
     )
     receipts.record(saved_name, intent, patient_id)
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
+
+
+def _read_guarantor_communication(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id", "relationship_id"})
+    actors = _actors(practice, privacy.UPDATE_CAPABILITY)
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = _actor_for(actors, patient["office_id"])
+    if not patient["active"]:
+        raise ApiFault(404, "not_found")
+    assignment = _current_guarantor(patient, opaque_id(payload["relationship_id"]))
+    party = assignment["party_id"]
+    instructions, _ = privacy.project(practice, party, _practice_day(practice))
+    related_roles = patients.roles_for_parties(practice, {party})
+    _record(
+        actor, "read_patient", request_id,
+        [patient["patient_id"], party, assignment["version_id"], *related_roles,
+         *(row["version_id"] for row in instructions)], reason_code="guarantor_communication",
+    )
+    return {"communication_instructions": instructions}
+
+
+def _review_contact_hold(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "patient_id", "work_id", "channel"})
+    actors = _actors(practice, privacy.RESOLVE_CAPABILITY)
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = _actor_for(actors, patient["office_id"])
+    return privacy.review_hold(
+        patient, actor, work_id=opaque_id(payload["work_id"]), channel=payload["channel"],
+        day=_practice_day(practice), request_id=request_id, tokens=_handle_key(),
+    )
 
 
 def _resolve_contact_delivery(payload, practice, request_id):
@@ -648,6 +698,16 @@ def verify_guarantor_assignment(request=None):
 @frappe.whitelist(methods=["POST"])
 def change_patient_fact(request=None):
     return _response(_change_fact, fact_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def read_guarantor_communication(request=None):
+    return _response(_read_guarantor_communication, privacy.UPDATE_CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def review_contact_hold(request=None):
+    return _response(_review_contact_hold, privacy.RESOLVE_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

@@ -28,8 +28,8 @@ class RecoveryUnavailable(RuntimeError):
     http_status_code = 503
 
 
-def require_serving():
-    """Frappe's before-request hook. Recovery does not change this setting."""
+def require_serving(**_):
+    """Keep Frappe requests and worker jobs closed during recovery."""
     if frappe.conf.get(_QUARANTINE, 0) not in (0, "0"):
         frappe.flags.disable_traceback = True
         raise RecoveryUnavailable("The registry site is in recovery quarantine.")

@@ -1,6 +1,6 @@
 # Registry restore in quarantine
 
-Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Enable `registry_recovery_quarantine` in the restored site's configuration before importing the database. The openPractice request hook replies with HTTP 503 on a quarantined site. Keep scheduler, email, and outbound workers offline for the whole rehearsal.
+Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Enable `registry_recovery_quarantine` in the restored site's configuration before importing the database. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs on a quarantined site. Keep scheduler, email, and outbound workers offline for the whole rehearsal.
 
 ## Checkpoint and backup
 
@@ -22,7 +22,7 @@ bench --site "$restore_site" execute open_practice.registry.recovery.replay_pati
   --kwargs '{"practice_id":"practice-reference","expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}'
 ```
 
-The command checks the trusted head and the entire supported audit suffix before making changes. It applies only the signed removal inventories, removes the associated audit values and keys, and restores the original signed event pairs. It verifies the completed audit chain before committing. An identical rerun returns an empty list of newly replayed removals. Quarantine stays active after success.
+The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies only the signed removal inventories, removes the associated audit values and keys, and restores the original signed event pairs. It verifies the completed audit chain before committing. An identical rerun returns an empty list of newly replayed removals. Quarantine stays active after success.
 
-A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. Access-grant revocations, dispatch holds, and failed-migration recovery still require their own replay and acceptance before an operator can reopen a restored registry.
+A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. Access-grant revocations, dispatch holds, still require their own replay and acceptance before an operator can reopen a restored registry.
 

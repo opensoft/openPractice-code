@@ -2365,6 +2365,22 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert response.status_code == 503, f"Expected recovery quarantine, got HTTP {response.status_code}."
 
         assert_quarantine()
+        from frappe.migrate import SiteMigration
+
+        migration = SiteMigration(skip_search_index=True)
+        failure = RuntimeError("Synthetic post-schema migration failure.")
+        with patch.object(migration, "post_schema_updates", side_effect=failure):
+            try:
+                migration.run(restored_site)
+            except RuntimeError as error:
+                if error is not failure:
+                    raise
+            else:
+                raise AssertionError("The synthetic migration was expected to fail.")
+        assert_quarantine()
+        bench(restored_site, "migrate", "--skip-search-index")
+        assert_quarantine()
+
         frappe.init(site=restored_site, sites_path=str(sites_path))
         frappe.connect()
         try:
@@ -2399,11 +2415,24 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 "practice": practice, "party": patient["party_id"],
             }, "contact_value")
             assert account == "synthetic-independent@registry.test"
+
+            from frappe.utils.background_jobs import execute_job
+
+            outbound_attempts = []
+            try:
+                execute_job(restored_site, lambda: outbound_attempts.append("synthetic delivery"),
+                            event=None, job_name="synthetic-recovery-outbound", kwargs={}, is_async=False)
+            except recovery.RecoveryUnavailable:
+                pass
+            else:
+                raise AssertionError("The quarantined site allowed a background job.")
+            assert outbound_attempts == []
         finally:
             frappe.destroy()
         assert_quarantine()
         assert target_anchor.read_bytes() == anchor_bytes
-    print("PASS: Encrypted pre-delete backup restores under HTTP quarantine and replays only the signed removal.")
+    print("PASS: Encrypted pre-delete backup replays the signed removal under HTTP and job quarantine.")
+    print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")
 
 
 def check_registration_race(registrar, password, sites_path):

@@ -27,6 +27,11 @@ def _known(evidence):
     )
 
 
+def ehr_targets_conflict(left, right):
+    return bool(_known(left) and _known(right) and left.ehr_target and right.ehr_target
+                and left.ehr_target != right.ehr_target)
+
+
 def retirement_blocker(duplicate, staying, *, duplicate_active, staying_active, same_group, future_appointment):
     if not same_group:
         return "different_identity_groups"
@@ -36,7 +41,7 @@ def retirement_blocker(duplicate, staying, *, duplicate_active, staying_active, 
         return "duplicate_record_inactive"
     if not _known(duplicate) or not _known(staying):
         return "dependency_unavailable"
-    if duplicate.ehr_target and staying.ehr_target and duplicate.ehr_target != staying.ehr_target:
+    if ehr_targets_conflict(duplicate, staying):
         return "ehr_identity_conflict"
     if duplicate.ehr_state == "active" or (duplicate.ehr_state == "pending" and staying.ehr_state == "none"):
         return "ehr_link_requires_staying_record"

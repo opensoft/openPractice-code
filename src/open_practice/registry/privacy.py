@@ -164,6 +164,12 @@ def _delivery_policies(practice, party, role, day):
     return [row["values"] for row in instructions], flags, subjects
 
 
+def export_restriction_codes(practice, party, role, day):
+    own, codes, _ = _delivery_policies(practice, party, role, day)
+    codes.update(code for item in own if _applies_to_role(item, role, day) for code in item["restrictions"])
+    return sorted(codes)
+
+
 def _role_contacts(patient, party, assignment, channel, day):
     import frappe
     from . import guarantors, patients

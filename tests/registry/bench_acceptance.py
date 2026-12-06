@@ -106,6 +106,8 @@ BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
 BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
 BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
 BROWSER_STAYING_NAME = "Synthetic Browser Staying"
+BOUNDARY_LEFT = "synthetic-boundary-left"
+BOUNDARY_RIGHT = "synthetic-boundary-right"
 SOLO_RETIREMENT_RECORD = "synthetic-retirement-solo-duplicate"
 SOLO_STAYING_RECORD = "synthetic-retirement-solo-staying"
 RETIREMENT_ACCOUNTANT_USER = "synthetic.retirement-accountant@registry.test"
@@ -1081,7 +1083,8 @@ if __name__ == PROBE_MODULE:
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
-        elif action in {"seed-duplicate-retirement", "seed-solo-retirement", "seed-browser-retirement"}:
+        elif action in {"seed-duplicate-retirement", "seed-solo-retirement", "seed-browser-retirement",
+                        "seed-boundary-effects"}:
             from open_practice.registry.patients import parse_identity
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
@@ -1096,6 +1099,9 @@ if __name__ == PROBE_MODULE:
                 ),
                 "seed-browser-retirement": (
                     (BROWSER_DUPLICATE_RECORD, BROWSER_DUPLICATE_NAME), (BROWSER_STAYING_RECORD, BROWSER_STAYING_NAME),
+                ),
+                "seed-boundary-effects": (
+                    (BOUNDARY_LEFT, "Synthetic Boundary Left"), (BOUNDARY_RIGHT, "Synthetic Boundary Right"),
                 ),
             }
             for patient, name in role_fixtures[action]:
@@ -1140,6 +1146,42 @@ if __name__ == PROBE_MODULE:
                     "uncharged_visit": int(action == "retirement-uncharged"),
                     "unbilled_charge": int(action == "retirement-unbilled"),
                 })
+        elif action == "boundary-ehr-evidence":
+            from open_practice.registry.dependencies import EVIDENCE
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            for patient in (BOUNDARY_LEFT, BOUNDARY_RIGHT):
+                insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
+                               source_ref="synthetic-boundary-evidence", valid_until=datetime(2099, 1, 1),
+                               ehr_state="active", ehr_target=patient + "-ehr-target", activity_complete=1)
+        elif action in {"inspect-boundary-linked", "inspect-boundary-ended", "inspect-boundary-released"}:
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            edge = frappe.get_doc("Registry Same Person Edge", patient_id)
+            assert edge.practice == practice
+            assert all(frappe.db.get_value("Registry Patient Role", role, ("active", "party")) == (1, role + "-party")
+                       for role in (BOUNDARY_LEFT, BOUNDARY_RIGHT))
+            for role in (BOUNDARY_LEFT, BOUNDARY_RIGHT):
+                assert frappe.db.get_value("Registry Retirement Evidence", role + "-evidence",
+                                           ("ehr_state", "ehr_target")) == ("active", role + "-ehr-target")
+            intents = frappe.get_all("Registry Boundary Intent", filters={"practice": practice,
+                                     "patient": ["in", [BOUNDARY_LEFT, BOUNDARY_RIGHT]]}, fields=["*"])
+            assert len(intents) == (3 if action == "inspect-boundary-released" else 2)
+            initial = [row for row in intents if row.source_event == edge.evidence_ref]
+            assert {row.patient for row in initial} == {BOUNDARY_LEFT, BOUNDARY_RIGHT}
+            for row in intents:
+                payload = audit.read_event_after(
+                    practice, row.audit_event, action="queue_ehr_snapshot_refresh",
+                    subjects=[row.name, row.patient, row.source_event],
+                )
+                assert payload == {
+                    "contract": "openpractice-registry-effects/1.0", "intent": "ehr_snapshot_refresh",
+                    "restriction_codes": ["no_email"] if row in initial else [],
+                }
+            if action == "inspect-boundary-released":
+                release, = [row for row in intents if row.source_event != edge.evidence_ref]
+                assert release.patient == BOUNDARY_RIGHT
+                assert frappe.db.get_value("Registry Pair Protection", {"decision_event": release.source_event}, "state") == "released"
+            audit.verify_practice(practice)
         elif action == "age-duplicate-conflict":
             frappe.db.set_value("Registry Duplicate Work", patient_id, "due_at", datetime(2024, 1, 1))
         elif action in {"expire-duplicate-evidence", "renew-duplicate-evidence"}:
@@ -1765,6 +1807,7 @@ def check_http(base_url, site, sites_path):
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
+    check_link_boundary_effects(registrar, role_reader, office_staff, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, sites_path)
 
@@ -2434,6 +2477,71 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     run_audit_fixture(manager, "inspect-duplicate-retirement", patient_id=receipt["review_id"])
     print("PASS: Duplicate retirement preserves the linked survivor, historical ownership and anchored signature")
     check_lone_duplicate_signer(registrar, link_signer, manager, scope)
+
+
+def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
+    run_audit_fixture(manager, "seed-boundary-effects")
+    run_audit_fixture(manager, "boundary-ehr-evidence")
+    scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    patient = {**scope, "patient_id": BOUNDARY_LEFT}
+    original = api_ok(registrar, "read_patient", patient)
+    api_ok(registrar, "change_patient_fact", fact_request(
+        patient, original["revision"], "communication_instruction", "2025-01-01",
+        values={"restrictions": ["no_email"], "source_ref": "synthetic-boundary-restriction",
+                "alternate_channels": {"email": {"address": "synthetic-foreign-alternate@registry.test"}}},
+    ), key="synthetic-boundary-instruction")
+
+    def decide_link(kind, action, key):
+        proposal = api_ok(registrar, "open_review", {
+            **scope, "kind": kind, "proposed_action": action,
+        }, key=key)
+        target = {**scope, "kind": kind, "review_id": proposal["review_id"]}
+        review = api_ok(link_signer, "read_review", target)
+        command = {
+            **target, "review_revision": review["review_revision"], "comparison": review["comparison"],
+            "decision": "approve", "confirmed_evidence": True,
+        }
+        result = api_ok(link_signer, "decide_review", command)
+        assert api_ok(link_signer, "decide_review", command) == result
+        return result
+
+    previous = {item["work_id"] for item in api_ok(link_signer, "list_duplicate_work", scope)["items"]}
+    linked = decide_link("same_person_link", {
+        "party_ids": [BOUNDARY_LEFT + "-party", BOUNDARY_RIGHT + "-party"],
+        "source_ref": "synthetic-boundary-link-evidence",
+    }, "synthetic-boundary-link")
+    assert linked["status"] == "approved"
+    work, = [item for item in api_ok(link_signer, "list_duplicate_work", scope)["items"]
+             if item["work_id"] not in previous and item["kind"] == "ehr_identity_conflict"]
+    assert work["owner_roster"] == GUARANTOR_READER_BINDING and not work["past_due"]
+    assert BOUNDARY_LEFT not in json.dumps(work) and BOUNDARY_RIGHT not in json.dumps(work)
+    run_audit_fixture(manager, "age-duplicate-conflict", patient_id=work["work_id"])
+    assert any(item["work_id"] == work["work_id"] and item["past_due"]
+               for item in api_ok(registrar, "list_duplicate_work", scope)["items"])
+    run_audit_fixture(manager, "inspect-boundary-linked", patient_id=linked["edge_id"])
+
+    ended = decide_link("same_person_end", {
+        "edge_id": linked["edge_id"], "expected_revision": linked["edge_revision"], "reason_code": "mistaken",
+        "source_ref": "synthetic-boundary-end-evidence",
+    }, "synthetic-boundary-end")
+    run_audit_fixture(manager, "inspect-boundary-ended", patient_id=linked["edge_id"])
+    target = {**scope, "kind": "split_scope", "review_id": ended["split_review_id"]}
+    pair, = api_ok(split_signer, "read_review", target)["pairs"]
+    target["pair_id"] = pair["pair_id"]
+    details = api_ok(split_signer, "read_review", target)
+    affected = details["affected_work"]
+    command = {
+        **target, "review_revision": details["review_revision"], "comparison": details["comparison"],
+        "decision": "release", "reason_code": "verified_distinct", "confirmed_distinct": True,
+        "evidence_ref": "synthetic-boundary-distinct",
+        "dispositions": {"contact_work": affected["contact_work"], "role_work": affected["role_work"],
+                         "restriction_policy": "apply_remaining", "contact_policy": "keep_for_recheck",
+                         "role_policy": "recheck_registration", "charge_policy": "retain"},
+    }
+    released = api_ok(split_signer, "decide_review", command)
+    assert released["charge_state"] == "held" and api_ok(split_signer, "decide_review", command) == released
+    run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
+    print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
 
 
 def check_lone_duplicate_signer(registrar, link_signer, manager, scope):

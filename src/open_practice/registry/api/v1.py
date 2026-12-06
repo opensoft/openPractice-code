@@ -183,6 +183,8 @@ def _read(payload, practice, request_id):
         groups.append(patient["guarantor_history"])
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
+        if "guarantor_read" in patient["staff_actions"] and "as_of" not in payload:
+            patient["guarantor_relationship_id"] = selected_guarantor["version_id"]
         if "guarantor_update" in patient["staff_actions"] and "as_of" not in payload:
             patient["guarantor_edit"] = guarantors.history_view(assignments[-1]) if assignments else None
         visible_payers = {
@@ -212,10 +214,53 @@ def _read(payload, practice, request_id):
             other_parties.append(editable_assignment["party_id"])
     if payload.get("include_staff_actions"):
         patient["guarantor_names"] = guarantors.names(practice, other_parties)
+    related_roles = patients.roles_for_parties(
+        practice, {*subscriber_parties, *patient.get("guarantor_names", {})},
+    )
     _record(actor, "read_patient", request_id, list(dict.fromkeys([
-        patient["patient_id"], *other_parties, *subscriber_parties, *current_assignment, *versions,
+        patient["patient_id"], *other_parties, *subscriber_parties, *current_assignment, *versions, *related_roles,
     ])))
     return patient
+
+
+def _read_role_party(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "role_kind", "party_id", "relationship_id"})
+    if payload["role_kind"] != "guarantor":
+        raise ApiFault(400, "invalid_request")
+    party_id = opaque_id(payload["party_id"])
+    relationship_id = opaque_id(payload["relationship_id"])
+    actors = _actors(practice, guarantors.READ_CAPABILITY)
+    dependent_id = frappe.db.get_value(
+        guarantors.ASSIGNMENT, {"name": relationship_id, "practice": practice, "guarantor_party": party_id},
+        "patient", for_update=True,
+    )
+    if not dependent_id:
+        raise ApiFault(404, "not_found")
+    dependent = frappe.db.get_value(
+        "Registry Patient Role", {"name": dependent_id, "practice": practice},
+        ["office", "party"], as_dict=True, for_update=True,
+    )
+    if not dependent:
+        raise ApiFault(404, "not_found")
+    actor = _actor_for(actors, dependent.office)
+    subject = {"practice_id": practice, "patient_id": dependent_id, "party_id": dependent.party}
+    assignment = guarantors.effective(subject, guarantors.timeline(subject), _practice_day(practice))
+    if assignment.get("version_id") != relationship_id or assignment["relationship"] == "self":
+        raise ApiFault(404, "not_found")
+    name = frappe.db.get_value(
+        "Registry Party", {"name": party_id, "practice": practice, "kind": "person"},
+        "legal_name_json", for_update=True,
+    )
+    if not name:
+        raise ApiFault(404, "not_found")
+    patient_roles = patients.roles_for_parties(practice, {party_id})
+    _record(
+        actor, "read_patient" if patient_roles else "read_role_party", request_id,
+        [party_id, relationship_id, *patient_roles], reason_code="guarantor_role",
+    )
+    return {"role_kind": "guarantor", "party_id": party_id, "relationship_id": relationship_id,
+            "legal_name": json.loads(name), "relationship": assignment["relationship"],
+            "effective_on": assignment["effective_on"]}
 
 
 def _replay(actor, practice, stored_patient, operation, request_id):
@@ -538,6 +583,11 @@ def verify_guarantor_match(request=None):
 @frappe.whitelist(methods=["POST"])
 def read_patient(request=None):
     return _response(_read, "patient.read")
+
+
+@frappe.whitelist(methods=["POST"])
+def read_role_party(request=None):
+    return _response(_read_role_party, guarantors.READ_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

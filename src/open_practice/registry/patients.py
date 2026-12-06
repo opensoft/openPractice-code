@@ -196,6 +196,19 @@ def find_candidates(practice_id, office_ids, identity, *, after=None, limit=25):
     return [_identity_projection(row) for row in rows]
 
 
+def roles_for_parties(practice_id, party_ids):
+    """Find patient roles for identities already authorized in the caller's projection."""
+    if not party_ids:
+        return []
+    import frappe
+
+    rows = frappe.db.get_values(
+        "Registry Patient Role", {"practice": practice_id, "party": ["in", sorted(party_ids)]},
+        "name", order_by="name asc", for_update=True,
+    )
+    return [row[0] for row in rows]
+
+
 def has_unreviewed_party_match(practice_id, identity):
     """Check for exact nonpatient matches while the caller holds the practice lock."""
     import frappe

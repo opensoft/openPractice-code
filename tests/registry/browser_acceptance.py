@@ -207,6 +207,11 @@ def verify_guarantor_assignment(page, patient_id):
     assigned = click_method(page, "Save guarantor", "change_patient_fact")
     assert assigned["patient_id"] == patient_id and assigned["fact"]["relationship"] == "parent"
     expect(page.get_by_text("Synthetic Browser Parent (Parent)", exact=True)).to_be_visible()
+    scoped = click_method(page, "View guarantor details", "read_role_party")
+    assert scoped == {"party_id": assigned["fact"]["party_id"], "role_kind": "guarantor",
+                      "relationship_id": assigned["fact"]["version_id"], "relationship": "parent",
+                      "legal_name": {"single": "Synthetic Browser Parent"}, "effective_on": "2025-01-01"}
+    expect(page.get_by_text("Guarantor effective from 2025-01-01", exact=True)).to_be_visible()
 
     button(page, "Change guarantor").click()
     field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")

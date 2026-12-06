@@ -14,6 +14,7 @@ ASSIGNMENT = "Registry Guarantor Assignment"
 ACCOUNT = "Registry Guarantor Account"
 EVIDENCE = "Registry Guarantor Verification"
 CAPABILITY = "patient.guarantor.update"
+READ_CAPABILITY = "patient.guarantor.read"
 RELATIONSHIPS = {"self", "parent", "guardian", "spouse", "partner", "adult_child", "other"}
 
 

@@ -113,6 +113,7 @@ class _PatientRecordState extends State<PatientRecord> {
   final date = TextEditingController();
   final recordScroll = ScrollController();
   Record? record;
+  Record? guarantorDetails;
   Widget? editor;
   String? asOf;
   String? error;
@@ -161,6 +162,7 @@ class _PatientRecordState extends State<PatientRecord> {
           subscriberEvidence = null;
           guarantorEvidence = null;
           record = null;
+          guarantorDetails = null;
           editor = null;
           pendingIntent = null;
           pendingKey = null;
@@ -184,6 +186,7 @@ class _PatientRecordState extends State<PatientRecord> {
     if (!mounted) return;
     setState(() {
       record = result;
+      guarantorDetails = null;
       asOf = day;
       includeVersions = versions;
       stale = false;
@@ -847,6 +850,18 @@ class _PatientRecordState extends State<PatientRecord> {
     );
   }
 
+  void _viewGuarantor(String partyId, String relationshipId) {
+    _operate(() async {
+      final result = await widget.api.call('read_role_party', {
+        'practice_id': widget.practiceId,
+        'role_kind': 'guarantor',
+        'party_id': partyId,
+        'relationship_id': relationshipId,
+      });
+      if (mounted) setState(() => guarantorDetails = result);
+    });
+  }
+
   String _guarantorLabel(Record row, Record patient) {
     final relationship =
         guarantorRelationships[row['relationship']] ?? 'Guarantor';
@@ -967,7 +982,23 @@ class _PatientRecordState extends State<PatientRecord> {
       if (patient['guarantor'] case final Record selectedGuarantor) ...[
         const Divider(),
         _heading('Guarantor'),
-        Text(_guarantorLabel(selectedGuarantor, patient)),
+        if (guarantorDetails case final Record details) ...[
+          Text(
+            "${patientName(details)} (${guarantorRelationships[details['relationship']] ?? 'Guarantor'})",
+          ),
+          Text("Guarantor effective from ${details['effective_on']}"),
+        ] else
+          Text(_guarantorLabel(selectedGuarantor, patient)),
+        if (editable &&
+            guarantorDetails == null &&
+            patient['guarantor_relationship_id'] is String)
+          TextButton(
+            onPressed: () => _viewGuarantor(
+              selectedGuarantor['party_id'] as String,
+              patient['guarantor_relationship_id'] as String,
+            ),
+            child: const Text('View guarantor details'),
+          ),
         if (_can('verify_guarantor_assignment') || _can('guarantor_update'))
           SelectionArea(
             child: Text(

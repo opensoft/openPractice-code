@@ -5,6 +5,7 @@ import frappe
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
+from .guarantors import READ_CAPABILITY as GUARANTOR_READ_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
 
 
@@ -78,6 +79,8 @@ def patient_actions(patient):
         actions.append("verify_subscriber")
         if verifier.party_id != patient["guarantor"]["party_id"]:
             actions.append("verify_guarantor_assignment")
+    if patient["guarantor"]["relationship"] != "self" and _allows(practice, GUARANTOR_READ_CAPABILITY, office):
+        actions.append("guarantor_read")
     guarantor_actor = _actor(practice, GUARANTOR_CAPABILITY, office)
     if guarantor_actor is not None and guarantor_actor.party_id not in {
         patient["party_id"], patient["guarantor"]["party_id"],

@@ -35,6 +35,9 @@ AUTHORITY_STAFF_GRANT = "synthetic-conflicting-accountant-role"
 OWNER_MANAGER_PARTY = "synthetic-registered-practice-actor"
 OWNER_SOLE_PARTY = "synthetic-sole-owner-party"
 OWNER_SOLE_ROSTER = "synthetic-sole-owner-roster"
+OWNER_OTHER_PARTY = "synthetic-other-owner-party"
+OWNER_OTHER_ROSTER = "synthetic-other-owner-roster"
+OWNER_OTHER_GRANT = "synthetic-other-owner-grant"
 OWNER_WRITE = "practice.owner.update"
 RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
 OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
@@ -511,6 +514,14 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-controller",
                        roster_binding=reader.name, role="controller_or_office_manager",
                        capability="practice.work.read", active=1)
+        owner_peer = parse_identity({"single": "Synthetic Later Owner Steward"}, SYNTHETIC_DOB)
+        insert_fixture(frappe, "Registry Party", OWNER_OTHER_PARTY, practice=fresh.name, kind="person",
+                       legal_name_json=json.dumps(owner_peer["legal_name"]),
+                       legal_name_key=owner_peer["match_key"], birth_date=owner_peer["birth_date"])
+        insert_fixture(frappe, "Registry Roster Binding", OWNER_OTHER_ROSTER, user=OFFICE_REGISTRAR,
+                       practice=fresh.name, party_id=OWNER_OTHER_PARTY, actor_kind="human", active=1)
+        insert_fixture(frappe, "Registry Staff Grant", OWNER_OTHER_GRANT, roster_binding=OWNER_OTHER_ROSTER,
+                       role="practice_manager", capability=OWNER_WRITE, active=0)
         initialize_practice_anchor(fresh.name)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name
@@ -746,6 +757,9 @@ if __name__ == PROBE_MODULE:
                 for indexes in (range(25), [25])
             ]
             audit.verify_practice(PRACTICE_A)
+        elif action == "enable-other-owner-manager":
+            frappe.db.set_value("Registry Staff Grant", OWNER_OTHER_GRANT, "active", 1)
+            frappe.db.commit()
         elif action in {"disable-authority-peer", "enable-authority-peer"}:
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_PEER_GRANT, "active",
                                 int(action == "enable-authority-peer"))
@@ -1144,7 +1158,7 @@ def check_http(base_url, site, sites_path):
     own_staff = HttpSession(base_url, site)
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
-    check_owner_link_recording(registrar, office_staff, own_staff, other_staff, password, sites_path)
+    check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1229,7 +1243,7 @@ def check_registration_race(registrar, password, sites_path):
     print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
 
 
-def check_owner_link_recording(manager, controller, recorded_owner, accountant, password, sites_path):
+def check_owner_link_recording(manager, controller, recorded_owner, accountant, audit_tester, password, sites_path):
     import frappe
     from open_practice.registry import audit
 
@@ -1268,6 +1282,32 @@ def check_owner_link_recording(manager, controller, recorded_owner, accountant, 
               key="synthetic-duplicate-sole-owner")
     alone, = api_ok(manager, "list_owner_link_notices", {"practice_id": fresh})["items"]
     assert alone["owner_link_id"] == first["owner_link_id"] and alone["event"] == "owner_link_recorded"
+
+    ending = {
+        "practice_id": fresh, "action": "end", "owner_link_id": first["owner_link_id"],
+        "expected_revision": first["revision"], "effective_on": "2025-02-01",
+        "reason_code": "ownership_ended", "source_ref": "synthetic-business-transfer",
+    }
+    api_error(manager, "change_owner_link", ending, status=409, code="action_held", key="synthetic-unreviewed-own-end")
+    run_audit_fixture(audit_tester, "enable-other-owner-manager")
+    api_error(controller, "change_owner_link", {**ending, "reason_code": "recorded_in_error"},
+              status=409, code="action_held", key="synthetic-unreviewed-error-ending")
+    ended = api_ok(controller, "change_owner_link", ending, key="synthetic-ordinary-owner-end")
+    assert ended["owner_link_id"] == first["owner_link_id"]
+    assert ended["revision"] != first["revision"] and ended["effective_through"] == "2025-01-31"
+    assert ended["end_reason"] == "ownership_ended" and ended["first_record"] is True
+    assert ended == api_ok(controller, "change_owner_link", ending, key="synthetic-ordinary-owner-end")
+    successor = api_ok(manager, "change_owner_link", {
+        **command, "owner_party_id": OWNER_OTHER_PARTY, "effective_on": "2025-02-01",
+        "source_ref": "synthetic-later-ownership-record",
+    }, key="synthetic-subsequent-owner")
+    assert successor["first_record"] is False
+    prior_record, = [row for row in api_ok(manager, "list_owner_links", {"practice_id": fresh})["items"]
+                     if row["owner_link_id"] == first["owner_link_id"]]
+    assert prior_record["first_record"] is True and prior_record["effective_through"] == "2025-01-31"
+    ending_notices = api_ok(controller, "list_owner_link_notices", {"practice_id": fresh})["items"]
+    assert any(row["event"] == "owner_link_ended" and row["owner_link_id"] == first["owner_link_id"]
+               for row in ending_notices)
 
     second = HttpSession(manager.base_url, manager.site)
     second.login(REGISTRAR, password)
@@ -1310,6 +1350,7 @@ def check_owner_link_recording(manager, controller, recorded_owner, accountant, 
         evidence = audit._decrypt_value(practice, bootstrap_event["values"]["after"])
         assert evidence["source_ref"].startswith("synthetic-ownership-record-")
         audit.verify_practice(practice)
+        assert frappe.db.get_value("Registry Practice", fresh, "first_owner_link") == first["owner_link_id"]
         audit.verify_practice(fresh)
         frappe.db.commit()
     finally:
@@ -1329,7 +1370,7 @@ def check_owner_link_recording(manager, controller, recorded_owner, accountant, 
               key="synthetic-owner-link-does-not-grant-access")
     api_error(manager, "change_owner_link", {**proposals[0], "owner_party_id": OWNER_SOLE_PARTY},
               status=404, code="not_found", key="synthetic-foreign-owner")
-    print("PASS: Sole owner recorded without a second approver, concurrent records used one latch, and ownership granted no access")
+    print("PASS: Sole owner recorded without a second approver, concurrent records and an ending preserved one latch, and ownership granted no access")
 
 
 def check_candidate_pages(registrar, office_staff, manager):

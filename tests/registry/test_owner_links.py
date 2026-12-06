@@ -2,7 +2,7 @@
 
 from unittest import TestCase
 
-from open_practice.registry.owner_links import parse_record
+from open_practice.registry.owner_links import parse_end, parse_record
 from open_practice.registry.transport import ApiFault
 
 
@@ -28,3 +28,19 @@ class OwnerLinkCommands(TestCase):
         for changed in ({"source_ref": ""}, {"effective_on": "2025-02-30"}, {"owner_party_id": ["synthetic"]}):
             with self.subTest(changed=changed), self.assertRaises(ApiFault):
                 parse_record({**RECORD, **changed})
+
+
+    def test_ordinary_end_requires_lineage_revision_and_an_allowed_reason(self):
+        payload = {
+            "practice_id": "synthetic-practice", "action": "end", "owner_link_id": "synthetic-link",
+            "expected_revision": "synthetic-revision", "effective_on": "2025-03-01",
+            "reason_code": "ownership_ended", "source_ref": "synthetic-ownership-change",
+        }
+        parsed = parse_end(payload)
+        self.assertEqual(parsed[:3], ("synthetic-link", "synthetic-revision", "2025-03-01"))
+        for invalid in ({**payload, "reason_code": "other"}, {**payload, "expected_revision": ""}):
+            with self.subTest(invalid=invalid), self.assertRaises(ApiFault):
+                parse_end(invalid)
+        with self.assertRaises(ApiFault) as held:
+            parse_end({**payload, "reason_code": "recorded_in_error"})
+        self.assertEqual(held.exception.code, "action_held")

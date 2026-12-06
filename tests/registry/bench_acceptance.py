@@ -4795,10 +4795,10 @@ def seed_hard_delete_evidence(frappe, audit, action, patient_id):
     from open_practice.registry import hard_delete_policy
     from open_practice.registry.frappe_context import resolve_staff_actor
 
-    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
-    practice = scope["practice_id"]
-    office = scope["office_id"]
-    assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+    bound = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP},
+                                ["name", "primary_office"], as_dict=True, for_update=True)
+    assert bound
+    practice, office = bound.name, bound.primary_office
     proposer, confirmer = "synthetic-registered-practice-roster", "synthetic-registered-practice-reader"
     if action == "seed-hard-delete-grants":
         for roster in (proposer, confirmer):

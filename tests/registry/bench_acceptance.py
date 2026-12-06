@@ -774,7 +774,8 @@ if __name__ == PROBE_MODULE:
         elif action == "seed-owner-notice-contact":
             from open_practice.registry import contacts, privacy
 
-            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert practice
             identity = {"practice_id": practice, "patient_id": AUTHORITY_PATIENT, "party_id": AUTHORITY_PARTY}
             contacts.change(identity, fact_kind="email", action="create", effective_on="2025-01-01",
                             values={"address": "synthetic-owner-home@registry.test"})
@@ -791,7 +792,8 @@ if __name__ == PROBE_MODULE:
                                                 "source_ref": "synthetic-owner-contact-policy"})
             frappe.db.commit()
         elif action == "inspect-owner-error-notice":
-            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert practice
             records = frappe.get_all("Registry Owner Notice Work", filters={"practice": practice, "review": patient_id},
                                     fields=["name", "recipient_party", "owner_roster", "status", "notice_event"])
             rows = {row.recipient_party: row for row in records}
@@ -811,7 +813,8 @@ if __name__ == PROBE_MODULE:
                     assert "channel" not in value and "destination" not in value
             audit.verify_practice(practice)
         elif action == "inspect-reviewed-owner-endings":
-            practice = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))["fresh_practice_id"]
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": FUTURE_SETUP}, "name")
+            assert practice
             confirmations = frappe.get_all("Registry Owner Link Ending", filters={
                 "practice": practice, "review": ["is", "set"],
             }, fields=["review", "recorded_actor", "recorded_role", "audit_event"], order_by="first_inactive_on asc")

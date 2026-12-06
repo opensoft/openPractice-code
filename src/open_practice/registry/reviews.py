@@ -200,12 +200,16 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
     state = "approved" if decision == "approve" else "rejected"
     patient = _subject(review)
     if review.state != "pending":
+        if actor.roster_id not in {review.proposer_roster, review.decider_roster}:
+            raise ApiFault(404, "not_found")
         if review.decider_roster == actor.roster_id and review.decision_revision == revision and review.state == state:
             return _summary(review)
         raise ApiFault(409, "stale_revision")
     if review.revision != revision:
         raise ApiFault(409, "stale_revision")
     route = _route(review.practice, review.office, review.proposer_roster, review.subject_party)
+    if actor.roster_id not in {review.proposer_roster, route.owner}:
+        raise ApiFault(404, "not_found")
     if actor.roster_id != route.owner or route.mode not in {"independent", "one_person"}:
         raise ApiFault(409, "action_held")
     proposed = _proposal(review, tokens)

@@ -474,7 +474,7 @@ def verify_setup_binding(site, sites_path):
                        birth_date=identity["birth_date"])
         insert_fixture(frappe, "Registry Patient Role", AUTHORITY_PATIENT, practice=scope.name,
                        office=AUTHORITY_OFFICE, party=AUTHORITY_PARTY, active=1,
-                       revision_token="synthetic-authority-initial-revision", administrative_sex="unknown")
+                       revision_token="synthetic-authority-initial", administrative_sex="unknown")
         insert_fixture(frappe, "Registry Roster Binding", AUTHORITY_ROSTER, user=AUTHORITY_STAFF,
                        practice=scope.name, party_id=AUTHORITY_PARTY, actor_kind="human", active=1)
         for capability in ("patient.read", "patient.coverage.update"):

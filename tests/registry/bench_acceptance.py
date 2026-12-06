@@ -852,6 +852,7 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
         elif action in {"seed-hard-delete-grants", "seed-clear-lifetime", "seed-refreshed-lifetime", "seed-historical-ehr",
+                        "seed-conflicting-ledger",
                         "seed-expired-lifetime", "seed-unknown-lifetime", "seed-historical-edge",
                         "seed-open-identity-review", "close-fixture-identity-review"}:
             seed_hard_delete_evidence(frappe, audit, action, patient_id)
@@ -2092,7 +2093,8 @@ def check_hard_delete_eligibility(registrar, verifier, ungranted, manager, sites
         **proposal["proposed_action"], "reason_code": "other",
     }}, status=400, code="invalid_request", key="synthetic-delete-wrong-reason")
     for case, expected in (("missing", "dependency_unavailable"), ("expired-lifetime", "dependency_unavailable"),
-                           ("unknown-lifetime", "dependency_unavailable"), ("historical-ehr", "linked_activity")):
+                           ("unknown-lifetime", "dependency_unavailable"), ("historical-ehr", "linked_activity"),
+                           ("conflicting-ledger", "linked_activity")):
         if case != "missing":
             run_audit_fixture(manager, "seed-" + case, patient_id=patient_id)
         api_error(registrar, "open_review", proposal, status=409, code=expected, key="synthetic-delete-" + case)
@@ -4833,7 +4835,7 @@ def seed_hard_delete_evidence(frappe, audit, action, patient_id):
             report["audit_hold"] = "unknown"
         fields = {"source_ref": action, "valid_until": datetime(
             2000 if action == "seed-expired-lifetime" else 2099, 1, 1
-        ), "lifetime_activity_json": json.dumps(report)}
+        ), "lifetime_activity_json": json.dumps(report), "claim_in_flight": int(action == "seed-conflicting-ledger")}
         name = patient_id + "-delete-evidence"
         if frappe.db.exists("Registry Retirement Evidence", name):
             frappe.db.set_value("Registry Retirement Evidence", name, fields)

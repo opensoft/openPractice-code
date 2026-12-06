@@ -18,6 +18,10 @@ from .transport import ApiFault, closed_fields, opaque_id
 KIND = "hard_delete"
 CAPABILITY = "patient.identity.delete"
 REASON = "recorded_in_error"
+POSITIVE_EVIDENCE = {
+    "future_appointment": "appointment", "uncharged_visit": "thread", "unbilled_charge": "charge",
+    "claim_in_flight": "claim", "open_balance": "balance",
+}
 
 
 @dataclass(frozen=True)
@@ -59,9 +63,10 @@ def _assess(patient):
     if frappe.conf.get("registry_bench_acceptance") in (1, "1"):
         evidence = frappe.db.get_value(
             EVIDENCE, {"practice": patient["practice_id"], "patient": patient["patient_id"]},
-            ["lifetime_activity_json", "ehr_state", "source_ref", "valid_until", "modified"],
+            ["lifetime_activity_json", "ehr_state", "source_ref", "valid_until", "modified", *POSITIVE_EVIDENCE],
             as_dict=True, for_update=True,
         ) or {}
+        known.update(kind for field, kind in POSITIVE_EVIDENCE.items() if evidence.get(field))
         if evidence.get("ehr_state") in {"active", "pending"}:
             known.add("ehr_active_link")
     return hard_delete_policy.assess(

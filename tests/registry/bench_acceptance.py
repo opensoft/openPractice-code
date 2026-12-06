@@ -310,9 +310,12 @@ def seed(site, sites_path):
             insert_fixture(
                 frappe, "Registry Patient Role", PAGED_PATIENT + suffix, practice=PRACTICE_A,
                 office=OFFICE_A if index < 26 else OFFICE_REVOKED, party=PAGED_PARTY + suffix,
-                active=int(index != 25), revision_token=f"synthetic-page-revision-{suffix}",
+                active=1, revision_token=f"synthetic-page-revision-{suffix}",
                 administrative_sex="unknown",
             )
+            if index == 25:
+                # Load a pre-command dormant row without exercising the protected write path.
+                frappe.db.set_value("Registry Patient Role", PAGED_PATIENT + suffix, "active", 0)
         frappe.db.commit()
 
         assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
@@ -1603,6 +1606,14 @@ if __name__ == PROBE_MODULE:
                 }
                 assert all(row.owner_roster == "synthetic-registered-practice-roster"
                            and row.state == "open" and row.due_at for row in work)
+                role = frappe.get_doc("Registry Patient Role", patient_id)
+                role.update(active=0, deactivation_reason="duplicate")
+                try:
+                    role.save(ignore_permissions=True)
+                except frappe.ValidationError as error:
+                    assert "require a registry command" in str(error)
+                else:
+                    raise AssertionError("A direct document save bypassed duplicate retirement.")
                 events = [
                     json.loads(raw) if isinstance(raw, str) else raw
                     for (raw,) in frappe.db.get_values("Registry Audit Event", {"practice": practice}, "metadata")

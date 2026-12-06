@@ -161,7 +161,7 @@ def history(patient):
     )
     return [
         {"event_id": row.name, "operation": row.operation,
-         "effective_on": str(row.effective_on), "reason_code": row.reason_code,
+         "effective_on": str(row.effective_on), "reason_code": row.reason_code or None,
          **({"prior_cutoff": str(row.prior_cutoff)} if row.prior_cutoff else {})}
         for row in rows
     ]

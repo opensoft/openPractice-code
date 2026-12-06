@@ -683,9 +683,11 @@ def _list_contact_holds(payload, practice, request_id):
 
 def _change_owner_link(payload, practice, request_id):
     actor = owner_links.manager(practice, for_update=True)
-    if payload.get("action") in ("change", "end"):
+    action = payload.get("action")
+    if action == "change":
         raise ApiFault(409, "action_held")
-    return owner_links.record(
+    apply = owner_links.end if action == "end" else owner_links.record
+    return apply(
         actor, payload, key=frappe.request.headers.get("Idempotency-Key"),
         tokens=_handle_key(), request_id=request_id,
     )

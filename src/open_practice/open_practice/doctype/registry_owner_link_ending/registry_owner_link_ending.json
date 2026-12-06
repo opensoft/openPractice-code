@@ -1,0 +1,86 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Link Ending",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "owner_link",
+    "first_inactive_on",
+    "reason_code",
+    "source_ref",
+    "recorded_actor",
+    "recorded_role",
+    "intent_digest",
+    "audit_event"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "owner_link",
+      "fieldtype": "Link",
+      "label": "Owner Link",
+      "options": "Registry Owner Link",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "first_inactive_on",
+      "fieldtype": "Date",
+      "label": "First Inactive Date",
+      "reqd": 1
+    },
+    {
+      "fieldname": "reason_code",
+      "fieldtype": "Select",
+      "label": "Reason",
+      "options": "ownership_ended\ndeceased",
+      "reqd": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "fieldtype": "Data",
+      "label": "Ending Evidence Reference",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_actor",
+      "fieldtype": "Link",
+      "label": "Recorded By",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "recorded_role",
+      "fieldtype": "Data",
+      "label": "Recording Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Command Digest",
+      "reqd": 1,
+      "length": 64
+    },
+    {
+      "fieldname": "audit_event",
+      "fieldtype": "Link",
+      "label": "Ending Audit Event",
+      "options": "Registry Audit Event",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

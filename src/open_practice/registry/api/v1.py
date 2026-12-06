@@ -407,12 +407,18 @@ def _register(payload, practice, request_id):
         hold = same_person.hold_role_creation(actor, candidate["party"], group, tokens=tokens, request_id=request_id)
         if hold is not None:
             return hold
-        patient = patients.reuse_patient_party(practice, office, candidate["party"], data)
+        party = candidate["party"]
+        prior_dob = frappe.db.get_value("Registry Party", party, "birth_date", for_update=True)
+        patient = patients.reuse_patient_party(practice, office, party, data)
+        if prior_dob is None:
+            _record(actor, "record_verified_party_birth_date", request_id, [party, evidence_ref],
+                    before={"birth_date": None}, after={"birth_date": patient["birth_date"]}, value_owner=party)
         _record(
             actor, "reuse_guarantor_party", request_id,
             [patient["patient_id"], patient["party_id"], evidence_ref],
             after={"patient": patient, "verified_by": evidence.verifier,
                    "verifier_role": evidence.verifier_role, "source_ref": evidence.source_ref},
+            value_owner=patient["patient_id"],
         )
     else:
         if count and reason is None:
@@ -420,8 +426,11 @@ def _register(payload, practice, request_id):
         if patients.has_unreviewed_party_match(practice, data):
             raise ApiFault(409, "action_held")
         patient = patients.create_patient(practice, office, data)
+        _record(actor, "register_party_identity", request_id, [patient["party_id"]],
+                after={field: patient[field] for field in ("legal_name", "birth_date")},
+                value_owner=patient["party_id"])
         _record(actor, "register_patient", request_id, [patient["patient_id"]], after=patient,
-                reason_code=reason)
+                reason_code=reason, value_owner=patient["patient_id"])
     receipts.record(receipt, intent, patient["patient_id"])
     return patient
 
@@ -457,7 +466,7 @@ def _verify_guarantor(payload, practice, request_id):
         raise ApiFault(409, "action_held")
     verified = guarantor_registration.attest(actor, candidate, source, tokens, evidence_id, intent)
     _record(actor, "verify_guarantor_match", request_id, [candidate["party"], verified.name],
-            after={"source_ref": source}, reason_code=verified.method)
+            after={"source_ref": source}, reason_code=verified.method, value_owner=candidate["party"])
     return {"evidence_ref": verified.name}
 
 
@@ -485,7 +494,14 @@ def _update(payload, practice, request_id):
     # Demographic changes do not disclose a dated coverage projection.
     current.pop("coverages", None)
     updated.pop("coverages", None)
-    _record(actor, "update_patient", request_id, [patient_id], before=current, after=updated, reason_code=reason)
+    identity_fields = set(patients.IDENTITY_FIELDS) & changes.keys()
+    if identity_fields:
+        party = current["party_id"]
+        _record(actor, "update_party_from_patient", request_id, [party],
+                before={field: current[field] for field in identity_fields},
+                after={field: updated[field] for field in identity_fields}, reason_code=reason, value_owner=party)
+    _record(actor, "update_patient", request_id, [patient_id], before=current, after=updated,
+            reason_code=reason, value_owner=patient_id)
     receipts.record(receipt, intent, patient_id)
     return updated
 
@@ -537,7 +553,7 @@ def _verify_relationship(payload, practice, request_id, purpose, doctype):
     relationship_review.attest(doctype, purpose, patient, actor, tokens, evidence_id, intent, checked, source)
     if checked["party_id"]:
         subjects.append(checked["party_id"])
-    _record(actor, action, request_id, subjects, after=after)
+    _record(actor, action, request_id, subjects, after=after, value_owner=patient["patient_id"])
     return {"evidence_ref": evidence_id}
 
 
@@ -624,6 +640,7 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
     _record(
         actor, "change_patient_fact", request_id, list(dict.fromkeys(subjects)),
         before={"fact_kind": kind, "facts": change["before"]}, after=after,
+        value_owner=recipient if kind == privacy.KIND else patient_id,
     )
     return {"patient_id": patient_id, "revision": revision, "fact": change["result"]}
 
@@ -1105,6 +1122,28 @@ def _scoped_hard_delete_review(practice, review_id):
     review = reviews._get(practice, review_id, purpose=hard_delete.KIND)
     actor = _hard_delete_actor(practice, review.office)
     return review, actor, reviews._subject(review)
+
+
+def _remove_patient(payload, practice, request_id):
+    tokens = _handle_key()
+    actor = next(iter(_actors(practice, hard_delete.CAPABILITY).values()))
+    name, intent, stored = receipts.lookup(
+        tokens, actor, "hard_delete_patient", frappe.request.headers.get("Idempotency-Key"), payload,
+    )
+    if stored:
+        result_ref = frappe.db.get_value(receipts.TYPE, name, "result_ref", for_update=True)
+        office, result = audit.removal_receipt(practice, stored, result_ref, roster_id=actor.roster_id)
+        actor = _hard_delete_actor(practice, office)
+        _record(actor, "replay_hard_delete_patient", request_id, [stored, result_ref])
+        return result
+    review, actor, patient = _scoped_hard_delete_review(practice, payload.get("review_id"))
+    return hard_delete.remove(review, actor, patient, payload, tokens=tokens, request_id=request_id,
+                              receipt_name=name, receipt_intent=intent)
+
+
+@frappe.whitelist(methods=["POST"])
+def hard_delete_patient(request=None):
+    return _response(_remove_patient, hard_delete.CAPABILITY)
 
 
 def _scoped_lifecycle_review(practice, review_id):

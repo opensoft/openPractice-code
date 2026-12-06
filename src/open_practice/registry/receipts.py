@@ -20,7 +20,8 @@ def lookup(tokens, actor, operation: str, key, intent: dict):
     return name, digest, saved["patient_id"] if saved else None
 
 
-def record(name: str, digest: str, patient_id: str) -> None:
+def record(name: str, digest: str, patient_id: str, *, result_ref=None) -> None:
     frappe.get_doc(
-        {"doctype": TYPE, "intent_digest": digest, "patient_id": patient_id}
+        {"doctype": TYPE, "intent_digest": digest, "patient_id": patient_id,
+         **({"result_ref": result_ref} if result_ref is not None else {})}
     ).insert(set_name=name, ignore_permissions=True)

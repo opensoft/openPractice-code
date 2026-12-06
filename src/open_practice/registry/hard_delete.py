@@ -8,7 +8,7 @@ import frappe
 from open_practice import frappe_session_desk as desk
 from open_practice.site import registry_binding_fingerprint
 
-from . import audit, effects, hard_delete_policy, identity_reviews, lifecycle, reviews, same_person
+from . import audit, effects, hard_delete_policy, identity_reviews, lifecycle, receipts, removal_scope, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
 from .dependencies import EVIDENCE
 from .fact_commands import practice_calendar_day
@@ -27,6 +27,12 @@ POSITIVE_EVIDENCE = {
 @dataclass(frozen=True)
 class EligibilityHold:
     code: str
+
+
+@dataclass(frozen=True)
+class ConfirmedRemoval:
+    route: OwnReviewRoute
+    plan: dict
 
 
 def _exists(doctype, **filters):
@@ -154,11 +160,19 @@ def _comparison(review, actor, patient, tokens):
         blocker = "stale_revision"
     scope = [actor.practice_id, actor.roster_id, frappe.session.sid]
     proof = {"review_id": review.name, "revision": review.revision, "basis": proposal["evidence_basis"]}
-    return proposal["command"], route, blocker, scope, proof
+    plan = None
+    if not blocker and reviews._can_decide(route, actor):
+        try:
+            plan = removal_scope.prepare(patient, review, route)
+        except audit.AuditUnavailable:
+            blocker = "scope_unavailable"
+        else:
+            proof["removal_scope"] = tokens.fingerprint("hard-delete-removal-plan", plan)
+    return proposal["command"], route, blocker, scope, proof, plan
 
 
 def read_review(review, actor, patient, *, tokens, request_id):
-    command, route, blocker, scope, proof = _comparison(review, actor, patient, tokens)
+    command, route, blocker, scope, proof, plan = _comparison(review, actor, patient, tokens)
     can_confirm = not blocker and reviews._can_decide(route, actor)
     audit.record_event(actor, action="read_hard_delete_eligibility", request_id=request_id,
                        subjects=[review.name, patient["patient_id"], patient["party_id"]])
@@ -166,6 +180,7 @@ def read_review(review, actor, patient, *, tokens, request_id):
         **reviews.review_summary(review, route), "patient_id": command["patient_id"],
         "patient_revision": command["expected_revision"], "reason_code": command["reason_code"],
         "eligible": blocker is None, "blocker": blocker, "can_confirm_eligibility": can_confirm,
+        "removal_scope": plan["removal_scope"] if can_confirm else None,
         "comparison": tokens.seal(KIND, scope, proof) if can_confirm else None,
     }
 
@@ -176,7 +191,7 @@ def recheck(review, actor, patient, payload, *, tokens, request_id):
                             "reason_code", "confirmed_scope", "comparison"})
     if payload["confirmed_scope"] is not True:
         raise ApiFault(400, "invalid_request")
-    command, route, blocker, scope, proof = _comparison(review, actor, patient, tokens)
+    command, route, blocker, scope, proof, plan = _comparison(review, actor, patient, tokens)
     if not reviews._can_decide(route, actor):
         return _hold(actor, patient["patient_id"], "action_held", request_id, review_id=review.name)
     if not blocker and (payload["review_revision"] != review.revision
@@ -185,4 +200,29 @@ def recheck(review, actor, patient, payload, *, tokens, request_id):
         blocker = "stale_revision"
     if blocker:
         return _hold(actor, patient["patient_id"], blocker, request_id, review_id=review.name)
-    return route
+    return ConfirmedRemoval(route, plan)
+
+
+def remove(review, actor, patient, payload, *, tokens, request_id, receipt_name, receipt_intent):
+    result = recheck(review, actor, patient, payload, tokens=tokens, request_id=request_id)
+    if isinstance(result, EligibilityHold):
+        return result
+    if result.route.mode == "one_person":
+        reviews.create_accountant_notice(review, actor, result.route, request_id)
+        frappe.db.set_value(reviews.REVIEW, review.name, {
+            "state": "approved", "route": result.route.mode, "decider_roster": actor.roster_id,
+            "decision_revision": review.revision, "revision": uuid4().hex,
+        })
+    plan = result.plan
+    patient_id = patient["patient_id"]
+    removal_scope.apply(plan)
+    evidence = audit.redact_removed_patient(
+        actor, patient_id, expected_values=plan["audit_values"], request_id=request_id,
+        removed_party=plan["removed_party"], removed_rows=plan["removed_rows"],
+        removal_scope=plan["removal_scope"], receipt_office=patient["office_id"],
+    )
+    receipts.record(receipt_name, receipt_intent, patient_id, result_ref=evidence["tombstone_id"])
+    return {
+        "patient_id": patient_id, "tombstone_id": evidence["tombstone_id"],
+        "backup_copies": evidence["backup_copies"], "removal_scope": plan["removal_scope"],
+    }

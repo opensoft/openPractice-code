@@ -221,7 +221,8 @@ def execute(patient, actor, command, *, tokens, key, request_id, review_id=None)
         receipt.update(deactivated_on=day, deactivation_reason=reason)
     before = {field: str(value) if field.endswith("_on") and value else value for field, value in prior.items()}
     event = audit.record_event(actor, action=operation, request_id=request_id, subjects=subjects, before=before,
-                               after={"changes": changes, "receipt": receipt}, reason_code=reason)
+                               after={"changes": changes, "receipt": receipt}, reason_code=reason,
+                               value_owner=patient_id)
     frappe.get_doc({
         "doctype": EVENT, "practice": practice, "patient": patient_id, "operation": operation,
         "effective_on": day, "prior_cutoff": prior_cutoff, "reason_code": reason,

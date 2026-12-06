@@ -6,7 +6,8 @@
   "engine": "InnoDB",
   "field_order": [
     "intent_digest",
-    "patient_id"
+    "patient_id",
+    "result_ref"
   ],
   "fields": [
     {
@@ -20,6 +21,11 @@
       "fieldtype": "Data",
       "label": "Patient ID",
       "reqd": 1
+    },
+    {
+      "fieldname": "result_ref",
+      "fieldtype": "Data",
+      "label": "Protected Result Reference"
     }
   ],
   "permissions": [],

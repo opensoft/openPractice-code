@@ -180,3 +180,27 @@ class RegistryRedactionTests(TestCase):
         with self.assertRaises(audit.AuditUnavailable):
             audit.commit_and_anchor(self.practice)
         self.assertEqual(self.store.commits, 1)
+
+    def test_restore_record_survives_an_older_snapshot_and_needs_durable_publication(self):
+        _, ref = self.record(PATIENT, "synthetic patient-only data")
+        earlier = deepcopy(self.store.records)
+        rows = [["Registry Contact Version", f"synthetic-removed-contact-{index}"] for index in range(100)]
+        receipt = audit.redact_removed_patient(
+            self.actor, PATIENT, expected_values=[ref["value_id"]], request_id="synthetic-removal-request",
+            removed_rows=rows, removal_scope={"removed": ["patient_role"], "retained": []},
+            receipt_office=self.actor.office_id,
+        )
+        with patch.object(audit, "_append_checkpoint", side_effect=OSError):
+            with self.assertRaises(audit.AuditOutcomeIndeterminate):
+                audit.commit_and_anchor(self.practice)
+        with self.assertRaises(audit.AuditUnavailable):
+            audit.removal_record(self.practice, receipt["tombstone_id"])
+        audit.commit_and_anchor(self.practice)
+        self.assertEqual(audit.verify_practice(self.practice), 3)
+        record = audit.removal_record(self.practice, receipt["tombstone_id"])
+        self.assertEqual(record["tombstone"]["removed_rows"], rows)
+        self.assertNotIn("synthetic patient-only data", json.dumps(record))
+        self.store.records = earlier
+        self.assertEqual(audit.removal_record(self.practice, receipt["tombstone_id"]), record)
+        with self.assertRaises(audit.AuditUnavailable):
+            audit.verify_practice(self.practice)

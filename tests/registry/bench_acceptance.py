@@ -824,7 +824,7 @@ if __name__ == PROBE_MODULE:
                                         request_id=request_id)
             if isinstance(result, hard_delete.EligibilityHold):
                 return result
-            return {"eligible": True, "route": result.mode, "patient_id": patient["patient_id"]}
+            return {"eligible": True, "route": result.route.mode, "patient_id": patient["patient_id"]}
 
         return v1._response(confirm, hard_delete.CAPABILITY)
 

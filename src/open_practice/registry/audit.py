@@ -152,22 +152,26 @@ def _append_event(actor, action, request_id, subjects, reason_code, values, *, p
     return event_id
 
 
-def redact_removed_patient(actor, patient_id, *, expected_values, request_id):
+def patient_removal_values(practice, patient_id, *, removed_party=None):
+    """Resolve current ownership under the practice lock before destructive writes."""
+    _, events = _read_chain(practice, _GENESIS)
+    grounded = _verify_contents(practice, events)
+    scopes = {patient_id} | ({removed_party} if removed_party else set())
+    if any(event["action"] == _TOMBSTONE and patient_id in event["subjects"] for event in events) or any(
+        not scopes.isdisjoint(target["subjects"]) and not target["ref"].get("owner") for target in grounded.values()
+    ):
+        raise AuditUnavailable("Patient audit ownership could not be established.")
+    return {key: target for key, target in grounded.items() if target["ref"].get("owner") in scopes}
+
+
+def redact_removed_patient(actor, patient_id, *, expected_values, request_id, removed_party=None,
+                           removed_rows=None, removal_scope=None, receipt_office=None):
     """Erase explicitly scoped audit values after a guarded removal in the same transaction."""
     practice = actor.practice_id
     _lock_practice(practice)
     _require_patient_absent(patient_id)
-    _, events = _read_chain(practice, _GENESIS)
-    grounded = _verify_contents(practice, events)
-    if any(
-        patient_id in event["subjects"] and (
-            event["action"] == _TOMBSTONE or any(not ref.get("owner") for ref in event["values"].values())
-        )
-        for event in events
-    ):
-        raise AuditUnavailable("Patient audit ownership could not be established.")
-
-    current = {key: target for key, target in grounded.items() if target["ref"].get("owner") == patient_id}
+    _require_party_absent(removed_party)
+    current = patient_removal_values(practice, patient_id, removed_party=removed_party)
     if sorted(expected_values) != sorted(current):
         raise AuditUnavailable("The approved patient audit scope differs from the current scope.")
     redactions = []
@@ -180,13 +184,31 @@ def redact_removed_patient(actor, patient_id, *, expected_values, request_id):
             frappe.db.delete(doctype, {"practice": practice, "name": value_id})
     redaction_id = _append_event(
         actor, _REDACTION, request_id, [patient_id], _REMOVAL_REASON, {},
-        proof={"redactions": redactions},
+        proof={"redactions": redactions, **({"removed_party": removed_party} if removed_party else {})},
     )
     tombstone_id = _append_event(
         actor, _TOMBSTONE, request_id, [patient_id], _REMOVAL_REASON, {},
-        proof={"redaction_id": redaction_id, "backup_copies": _BACKUP_BOUNDARY},
+        proof={
+            "redaction_id": redaction_id, "backup_copies": _BACKUP_BOUNDARY,
+            **({"removed_rows": removed_rows, "removal_scope": removal_scope, "receipt_office": receipt_office}
+               if removal_scope is not None else {}),
+        },
     )
     return {"redaction_id": redaction_id, "tombstone_id": tombstone_id, "backup_copies": _BACKUP_BOUNDARY}
+
+
+def removal_receipt(practice, patient_id, tombstone_id, *, roster_id):
+    row = frappe.db.get_value(_EVENT, {"name": tombstone_id, "practice": practice},
+                              _FIELDS, as_dict=True, for_update=True)
+    if not row:
+        raise AuditUnavailable("Registry patient removal receipt is unavailable.")
+    event = _verify_event(practice, row, int(row["sequence"]))
+    if event["action"] != _TOMBSTONE or event["subjects"] != [patient_id] or event["actor_id"] != roster_id:
+        raise AuditUnavailable("Registry patient removal receipt scope is invalid.")
+    return event["receipt_office"], {
+        "patient_id": patient_id, "tombstone_id": tombstone_id,
+        "backup_copies": event["backup_copies"], "removal_scope": event["removal_scope"],
+    }
 
 
 def _anchor_path(practice_id):
@@ -225,9 +247,11 @@ def _open_anchor(path, *, create=False):
         yield stream
 
 
-def _append_checkpoint(stream, practice_id, checkpoint):
+def _append_checkpoint(stream, practice_id, checkpoint, *, removals=None):
     sequence, digest = checkpoint
     coordinate = {"sequence": sequence, "digest": digest}
+    if removals:
+        coordinate["removals"] = removals
     signature = _digest(_master_key(), "audit-anchor", [practice_id, coordinate])
     stream.seek(0, os.SEEK_END)
     stream.write((_json(coordinate | {"signature": signature}) + "\n").encode())
@@ -235,18 +259,34 @@ def _append_checkpoint(stream, practice_id, checkpoint):
     os.fsync(stream.fileno())
 
 
+def _verified_checkpoint(line, practice_id):
+    fields = json.loads(line)
+    signature = fields.pop("signature")
+    expected = _digest(_master_key(), "audit-anchor", [practice_id, fields])
+    if not hmac.compare_digest(expected, signature):
+        raise ValueError
+    return fields
+
+
 def _read_checkpoint(stream, practice_id):
     try:
         end = stream.seek(0, os.SEEK_END)
-        stream.seek(max(0, end - 4096))
-        tail = stream.read()
-        if not tail.endswith(b"\n"):
+        if end < 1:
             raise ValueError
-        fields = json.loads(tail[:-1].rsplit(b"\n", 1)[-1])
-        signature = fields.pop("signature")
-        expected = _digest(_master_key(), "audit-anchor", [practice_id, fields])
-        if not hmac.compare_digest(expected, signature):
+        stream.seek(end - 1)
+        if stream.read(1) != b"\n":
             raise ValueError
+        chunks = []
+        position = end - 1
+        while position:
+            start = max(0, position - 4096)
+            stream.seek(start)
+            _, separator, chunk = stream.read(position - start).rpartition(b"\n")
+            chunks.append(chunk)
+            if separator:
+                break
+            position = start
+        fields = _verified_checkpoint(b"".join(reversed(chunks)), practice_id)
         return fields["sequence"], fields["digest"]
     except (KeyError, TypeError, ValueError):
         raise AuditUnavailable("Registry audit anchor failed verification.") from None
@@ -328,6 +368,11 @@ def _require_patient_absent(patient_id):
         raise AuditUnavailable("The patient role still exists.")
 
 
+def _require_party_absent(party_id):
+    if party_id and frappe.db.get_value("Registry Party", party_id, "name", for_update=True):
+        raise AuditUnavailable("The removed party still exists.")
+
+
 def _removal_scope(event):
     subjects = event["subjects"]
     if (event["values"] or len(subjects) != 1 or not subjects[0]
@@ -337,17 +382,20 @@ def _removal_scope(event):
 
 
 def _verify_redaction(event, patient, values):
+    scopes = {patient}
+    if event.get("removed_party"):
+        scopes.add(event["removed_party"])
     targets = []
     for redacted in event["redactions"]:
         value_id = redacted["value_id"]
         original = values.pop(value_id, None)
-        if not original or original["ref"].get("owner") != patient or redacted != {
+        if not original or original["ref"].get("owner") not in scopes or redacted != {
             "event_id": original["event_id"], "label": original["label"], "value_id": value_id,
             "commitment": original["ref"]["commitment"],
         }:
             raise AuditUnavailable("Registry audit redaction does not match its original value commitment.")
         targets.append(value_id)
-    if any(target["ref"].get("owner") == patient for target in values.values()):
+    if any(target["ref"].get("owner") in scopes for target in values.values()):
         raise AuditUnavailable("Registry audit redaction leaves patient-owned values.")
     for value_id in targets:
         if any(frappe.db.get_value(doctype, value_id, "name", for_update=True) for doctype in (_VALUE, _KEY)):
@@ -371,11 +419,18 @@ def _verify_contents(practice, events):
                         or event["backup_copies"] != _BACKUP_BOUNDARY):
                     raise AuditUnavailable("Registry audit redaction is missing its matching tombstone.")
                 _require_patient_absent(patient)
+                _require_party_absent(pending.get("removed_party"))
+                if any(frappe.db.get_value(doctype, name, "name", for_update=True)
+                       for doctype, name in event.get("removed_rows", ())):
+                    raise AuditUnavailable("A removed registry record has reappeared.")
                 tombstoned.add(patient)
+                if pending.get("removed_party"):
+                    tombstoned.add(pending["removed_party"])
                 pending = None
             elif action == _REDACTION:
                 patient = _removal_scope(event)
-                if patient in unclassified_subjects or patient in tombstoned:
+                scopes = {patient} | ({event["removed_party"]} if event.get("removed_party") else set())
+                if not scopes.isdisjoint(unclassified_subjects | tombstoned):
                     raise AuditUnavailable("Registry audit redaction has ambiguous or repeated ownership.")
                 _verify_redaction(event, patient, values)
                 pending = event
@@ -384,6 +439,10 @@ def _verify_contents(practice, events):
                     value_id = ref["value_id"]
                     owner = ref.get("owner")
                     subjects = set(event["subjects"])
+                    if not owner and action == "register_patient" and len(subjects) == 1:
+                        # The original single-subject registration stored only its role response.
+                        owner = event["subjects"][0]
+                        ref = {**ref, "owner": owner}
                     if value_id in seen_values or owner in tombstoned or (owner and owner not in subjects):
                         raise AuditUnavailable("Registry audit value ownership is inconsistent.")
                     if not owner:
@@ -391,7 +450,8 @@ def _verify_contents(practice, events):
                             raise AuditUnavailable("An unscoped value was added to a removed patient role.")
                         unclassified_subjects.update(subjects)
                     seen_values.add(value_id)
-                    values[value_id] = {"event_id": event["event_id"], "label": label, "ref": ref}
+                    values[value_id] = {"event_id": event["event_id"], "label": label,
+                                        "ref": ref, "subjects": subjects}
     except (AttributeError, KeyError, TypeError, ValueError):
         raise AuditUnavailable("Registry audit removal evidence is invalid.") from None
     if pending is not None:
@@ -407,7 +467,41 @@ def _verify_tail(practice_id, checkpoint):
         # A new removal can refer to values whose original commitments are already anchored.
         _, events = _read_chain(practice_id, _GENESIS)
     _verify_contents(practice_id, events)
-    return latest
+    return latest, events
+
+
+def _removal_frames(events, *, after=0):
+    frames = {}
+    for index, event in enumerate(events):
+        if event["action"] == _TOMBSTONE and event["sequence"] > after and "removed_rows" in event:
+            frames[event["event_id"]] = {"tombstone": event, "events": [events[index - 1], event]}
+    return frames
+
+
+def _independent_removals(stream, practice):
+    stream.seek(0)
+    result = {}
+    try:
+        for line in stream:
+            frames = _verified_checkpoint(line, practice).get("removals", {})
+            if not result.keys().isdisjoint(frames):
+                raise ValueError
+            result.update(frames)
+        return result
+    except (KeyError, TypeError, ValueError):
+        raise AuditUnavailable("Registry restore evidence failed verification.") from None
+
+
+def removal_record(practice, tombstone_id):
+    """Read the independently published, PHI-free restore record."""
+    try:
+        with _open_anchor(_anchor_path(practice)) as stream:
+            records = _independent_removals(stream, practice)
+            if tombstone_id not in records:
+                raise AuditUnavailable("Registry restore record is unavailable.")
+            return records[tombstone_id]
+    except OSError:
+        raise AuditUnavailable("Registry restore record is unavailable.") from None
 
 
 def commit_and_anchor(practice_id):
@@ -422,14 +516,15 @@ def commit_and_anchor(practice_id):
     try:
         with _open_anchor(_anchor_path(practice_id)) as stream:
             checkpoint = _read_checkpoint(stream, practice_id)
-            latest = _verify_tail(practice_id, checkpoint)
+            latest, events = _verify_tail(practice_id, checkpoint)
+            removals = _removal_frames(events, after=checkpoint[0])
             try:
                 frappe.db.commit()
             except Exception:
                 raise AuditOutcomeIndeterminate("Registry audit confirmation is pending.") from None
             committed = True
             if latest != checkpoint:
-                _append_checkpoint(stream, practice_id, latest)
+                _append_checkpoint(stream, practice_id, latest, removals=removals)
     except OSError:
         if committed:
             raise AuditOutcomeIndeterminate("Registry audit confirmation is pending.") from None
@@ -442,9 +537,12 @@ def verify_practice(practice_id):
     try:
         with _open_anchor(_anchor_path(practice_id)) as stream:
             checkpoint = _read_checkpoint(stream, practice_id)
-            latest = _verify_tail(practice_id, _GENESIS)
+            latest, events = _verify_tail(practice_id, _GENESIS)
             if latest != checkpoint:
                 raise AuditUnavailable("Registry audit trail differs from the independent anchor.")
+            removals = _removal_frames(events)
+            if removals and _independent_removals(stream, practice_id) != removals:
+                raise AuditUnavailable("Registry restore evidence does not match the audit trail.")
             return latest[0]
     except OSError:
         raise AuditUnavailable("Registry audit anchor is unavailable.") from None

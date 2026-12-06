@@ -162,6 +162,7 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id):
         actor, action="open_own_record", request_id=request_id, subjects=[name, patient_id, patient["party_id"]],
         reason_code="request_coverage_change",
         after={"proposed_action": proposed, "route": route.mode, "subject_role": "patient"},
+        value_owner=patient_id,
     )
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "patient": patient_id, "office": office,
@@ -328,6 +329,7 @@ def finish_review(review, actor, route, revision, decision, request_id):
         subjects=[review.name, review.patient, review.subject_party],
         after={"decision": decision, "route": route.mode, "subject_role": "patient",
                "proposer_role": review.proposer_role, "roster": route.roster_evidence},
+        value_owner=review.patient,
     )
     return review_summary(review)
 

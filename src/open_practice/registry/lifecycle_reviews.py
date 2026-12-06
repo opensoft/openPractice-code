@@ -59,6 +59,7 @@ def open_review(patient, actor, command, *, tokens, key, request_id):
     event = audit.record_event(
         actor, action="open_own_record", request_id=request_id, subjects=[name, patient_id, party],
         reason_code=KIND, after={"proposed_action": command, "route": route.mode, "subject_role": "patient"},
+        value_owner=patient_id,
     )
     item = frappe.get_doc({
         "doctype": reviews.REVIEW, "purpose": KIND, "practice": practice, "patient": patient_id,

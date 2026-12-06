@@ -112,16 +112,19 @@ def _route(practice, proposer_id, offices, affected, edges):
             same_person.protected_members(practice, member.party_id)
         ):
             signers.add(member.roster_id)
-    filtered = [
-        replace(member, act_role=None, accountant=False)
-        if member.kind == "human" and (
-            member.roster_id in signers | conflicts or (member.act_role and member.roster_id not in readable)
-        ) else member
-        for member in roster
-    ]
+    excluded = signers | conflicts
+    own_record = proposer_id in conflicts
+    filtered = []
+    for member in roster:
+        if member.kind == "human" and (member.roster_id in excluded or member.roster_id not in readable):
+            member = replace(member, act_role=None, accountant=False)
+        elif member.kind == "agent" and not own_record:
+            # Only a named human can supply the separate duplicate-retirement signature.
+            member = replace(member, act_role=None)
+        filtered.append(member)
     proposer_parties = same_person.protected_members(practice, proposer.party_id)
     route = route_own_review(proposer, filtered, proposer_parties=proposer_parties, excluded_parties=affected)
-    if route.mode == "one_person" and proposer_id in conflicts and set(holders) - {proposer_id}:
+    if route.mode == "one_person" and own_record and set(holders) - {proposer_id}:
         return OwnReviewRoute("awaiting_independent_reviewer", proposer_id, None, route.roster_evidence)
     return route
 

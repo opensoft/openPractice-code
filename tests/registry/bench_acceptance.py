@@ -1018,6 +1018,25 @@ if __name__ == PROBE_MODULE:
             assert work["affected_registry_work"]["contact_reviews"]
             audit.verify_practice(practice)
             frappe.db.set_value("Registry Split Review", split.name, "due_at", datetime(2024, 1, 1))
+        elif action == "inspect-split-disposition":
+            from open_practice.registry.same_person import protected_members
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            assert protected_members(practice, SAFE_PATIENT_PARTY) == {SAFE_PATIENT_PARTY}
+            assert frappe.db.get_value("Registry Split Review", patient_id, "state") == "resolved"
+            pairs = frappe.get_all("Registry Pair Protection", filters={"practice": practice, "split_review": patient_id},
+                                   fields=["name", "party_a", "party_b", "state", "charge_state", "signer", "decision_event"])
+            assert len(pairs) == 2
+            for pair in pairs:
+                assert (pair.state, pair.charge_state, pair.signer) == (
+                    "released", "held", "synthetic-registered-practice-roster",
+                )
+                evidence = audit.read_event_after(practice, pair.decision_event, action="decide_split_pair",
+                                                  subjects=[patient_id, pair.name, pair.party_a, pair.party_b])
+                assert evidence["evidence_ref"].startswith("synthetic-distinct-")
+                assert evidence["receipt"]["charge_state"] == "held"
+                assert evidence["dispositions"]["contact_policy"] == "keep_for_recheck"
+            audit.verify_practice(practice)
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
@@ -2331,6 +2350,66 @@ def check_safe_link_ending(registrar, staff, reviewer, limited, manager, scope, 
     assert item["review_id"] == split and item["past_due"] and item["status"] == "pending" and item["pair_count"] == 2
     assert SAFE_PATIENT_PARTY not in json.dumps(item) and SAFE_GUARANTOR not in json.dumps(item)
     print("PASS: Signed link ending preserves alternate paths and holds separated pairs for independent review")
+    check_split_disposition(registrar, staff, reviewer, limited, manager, scope, patient, split, held["work_id"])
+
+
+def check_split_disposition(registrar, staff, ending_signer, limited, manager, scope, patient, split, held_contact):
+    case = {**scope, "kind": "split_scope", "review_id": split}
+    work = api_ok(registrar, "read_review", case)
+    pairs = {frozenset(row["party_ids"]): row["pair_id"] for row in work["pairs"]}
+    first = pairs[frozenset((SAFE_PATIENT_PARTY, SAFE_STAFF_PARTY))]
+    second = pairs[frozenset((SAFE_PATIENT_PARTY, SAFE_GUARANTOR))]
+    first_pair = {**case, "pair_id": first}
+    second_pair = {**case, "pair_id": second}
+    first_comparison = api_ok(registrar, "read_review", first_pair)
+    stale_comparison = api_ok(registrar, "read_review", second_pair)
+    assert held_contact in first_comparison["affected_work"]["contact_work"]
+    api_error(limited, "read_review", first_pair, status=404, code="not_found")
+
+    def release_request(target, compared, evidence):
+        return {**target, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+                "decision": "release", "reason_code": "verified_distinct", "evidence_ref": evidence,
+                "confirmed_distinct": True, "dispositions": {
+                    **compared["affected_work"], "restriction_policy": "apply_remaining",
+                    "contact_policy": "keep_for_recheck", "role_policy": "recheck_registration",
+                    "charge_policy": "retain",
+                }}
+
+    first_release = release_request(first_pair, first_comparison, "synthetic-distinct-staff-and-patient")
+    api_error(ending_signer, "decide_review", first_release, status=409, code="action_held")
+    api_error(staff, "decide_review", first_release, status=409, code="action_held")
+    api_error(registrar, "decide_review", {**first_release, "confirmed_distinct": False},
+              status=400, code="invalid_request")
+    api_error(registrar, "decide_review", {**first_release, "reason_code": "mistaken"},
+              status=400, code="invalid_request")
+    incomplete = {**first_release, "dispositions": {**first_release["dispositions"], "contact_work": []}}
+    api_error(registrar, "decide_review", incomplete, status=409, code="incomplete_disposition")
+    first_receipt = api_ok(registrar, "decide_review", first_release)
+    assert first_receipt["status"] == "pending" and first_receipt["pair_state"] == "released"
+    assert first_receipt["charge_state"] == "held"
+    assert api_ok(registrar, "decide_review", first_release) == first_receipt
+    assert api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-one-split-pair-remains",
+    })["status"] == "held"
+
+    second_release = release_request(second_pair, stale_comparison, "synthetic-distinct-guarantor-and-patient")
+    api_error(registrar, "decide_review", second_release, status=409, code="stale_revision")
+    current = api_ok(registrar, "read_review", second_pair)
+    second_receipt = api_ok(registrar, "decide_review", release_request(
+        second_pair, current, "synthetic-distinct-guarantor-and-patient",
+    ))
+    assert second_receipt["status"] == "resolved" and second_receipt["charge_state"] == "held"
+    assert api_ok(registrar, "decide_review", first_release) == first_receipt
+    assert api_ok(registrar, "list_split_reviews", scope)["items"] == []
+    assert api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-split-path-email",
+    }) == {"status": "held", "work_id": held_contact}
+    fresh = api_ok(registrar, "resolve_contact_delivery", {
+        **patient, "role": "patient", "channel": "email", "contact_ref": "synthetic-split-released-email",
+    })
+    assert fresh["status"] == "permitted" and fresh["destination"]["address"] == "synthetic-split-patient@registry.test"
+    run_audit_fixture(manager, "inspect-split-disposition", patient_id=split)
+    print("PASS: Independent pair disposition releases only matched registry protections and preserves held work")
 
 
 def check_same_person_registration_race(registrar, verifier, manager, sites_path):

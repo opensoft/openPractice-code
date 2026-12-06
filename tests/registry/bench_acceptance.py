@@ -832,6 +832,8 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
+        elif action == "inspect-sanctioned-redaction":
+            assert_sanctioned_redaction(frappe, audit)
         elif action == "inspect-candidate-pages":
             _, events = audit_fixture_events(frappe)
             pages = [
@@ -2012,6 +2014,8 @@ def check_http(base_url, site, sites_path):
     check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
     check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
     check_payer_identity_projection(registrar, sites_path)
+    run_audit_fixture(manager, "inspect-sanctioned-redaction")
+    print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
 
 
 
@@ -4645,6 +4649,76 @@ def assert_owner_notice_reconciliation(frappe, review_id):
     assert evidence["attempt_id"] == receipt.attempt_id and evidence["receipt_source"] == "reconciliation"
     assert evidence["receipt_ref"] == "synthetic-reconciled-receipt"
     audit.verify_practice(practice)
+
+
+def assert_sanctioned_redaction(frappe, audit):
+    from open_practice.registry import patients
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    practice = PRACTICE_A
+    actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=OFFICE_A,
+                                capability="patient.read", for_update=True)
+    patient = patients.create_patient(practice, OFFICE_A, patients.parse_registration({
+        "legal_name": {"single": "Synthetic Audit Redaction Patient"},
+        "birth_date": SYNTHETIC_DOB, "administrative_sex": "unknown",
+    }))
+    patient_id, party = patient["patient_id"], patient["party_id"]
+    contact = "synthetic-surviving-guarantor@registry.test"
+    account = insert_fixture(frappe, "Registry Guarantor Account", "synthetic-redaction-guarantor-account",
+                             practice=practice, party=party, contact_kind="email", contact_value=contact)
+    patient_event = audit.record_event(actor, action="synthetic_patient_evidence", request_id="synthetic-redaction-seed",
+                                       subjects=[patient_id, party], after={"patient_value": "synthetic to erase"},
+                                       value_owner=patient_id)
+    role_event = audit.record_event(actor, action="synthetic_guarantor_evidence", request_id="synthetic-redaction-seed",
+                                    subjects=[account.name, party], after={"address": contact}, value_owner=account.name)
+    audit.commit_and_anchor(practice)
+    original_head = audit.verify_practice(practice)
+    original_event = frappe.db.get_value("Registry Audit Event", patient_event, "metadata")
+    patient_ref = json.loads(original_event)["values"]["after"]
+    role_ref = json.loads(frappe.db.get_value("Registry Audit Event", role_event, "metadata"))["values"]["after"]
+    payload_id = patient_ref["value_id"]
+    original_cipher = frappe.db.get_value("Registry Audit Value", payload_id, "ciphertext")
+
+    def remove_fixture():
+        frappe.db.delete("Registry Patient Role", {"practice": practice, "name": patient_id})
+        return audit.redact_removed_patient(
+            actor, patient_id, expected_values=[payload_id], request_id="synthetic-audited-removal",
+        )
+
+    frappe.db.savepoint("redaction_rollback")
+    remove_fixture()
+    assert not frappe.db.exists("Registry Patient Role", patient_id)
+    assert not frappe.db.exists("Registry Audit Value", payload_id)
+    assert not frappe.db.exists("Registry Audit Key", payload_id)
+    frappe.db.rollback(save_point="redaction_rollback")
+    assert frappe.db.exists("Registry Patient Role", patient_id)
+    assert audit._decrypt_value(practice, patient_ref) == {"patient_value": "synthetic to erase"}
+    assert audit.verify_practice(practice) == original_head
+
+    receipt = remove_fixture()
+    audit.commit_and_anchor(practice)
+    assert audit.verify_practice(practice) == original_head + 2
+    assert frappe.db.get_value("Registry Audit Event", patient_event, "metadata") == original_event
+    assert frappe.db.get_value("Registry Guarantor Account", account.name, "party") == party
+    assert audit._decrypt_value(practice, role_ref) == {"address": contact}
+    tombstone = json.loads(frappe.db.get_value("Registry Audit Event", receipt["tombstone_id"], "metadata"))
+    assert (tombstone["subjects"], tombstone["actor_id"], tombstone["reason_code"]) == (
+        [patient_id], actor.roster_id, "recorded_in_error",
+    )
+    assert tombstone["values"] == {} and tombstone["backup_copies"] == "age_out_on_backup_schedule"
+    assert contact not in json.dumps(tombstone)
+
+    frappe.db.savepoint("redaction_restore")
+    insert_fixture(frappe, "Registry Audit Value", payload_id, practice=practice, ciphertext=original_cipher)
+    try:
+        audit.verify_practice(practice)
+    except audit.AuditUnavailable:
+        pass
+    else:
+        raise AssertionError("The audit verifier accepted a restored patient ciphertext.")
+    finally:
+        frappe.db.rollback(save_point="redaction_restore")
+    assert audit.verify_practice(practice) == original_head + 2
 
 
 def run_audit_fixture(manager, action, *, patient_id=None):

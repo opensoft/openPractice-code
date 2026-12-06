@@ -97,6 +97,9 @@ LINKED_GUARANTOR = "synthetic-linked-role-guarantor"
 LINKED_NAME = {"single": "Synthetic Linked Role Guarantor"}
 LINK_RACE_PARTY = "synthetic-link-race-guarantor"
 LINK_RACE_NAME = {"single": "Synthetic Identity Link Race Guarantor"}
+BROWSER_REVIEW_NAME = {"single": "Synthetic Identity Review Jordan"}
+BROWSER_REVIEW_PATIENT = "synthetic-browser-identity-patient"
+BROWSER_REVIEW_GUARANTOR = "synthetic-browser-identity-guarantor"
 LINK_REVIEW_GRANT = "patient.identity.link"
 LINKED_STAFF_ROSTER = "synthetic-linked-identity-staff"
 LINKED_POLICY = "synthetic-linked-roster-policy"
@@ -1067,6 +1070,54 @@ if __name__ == PROBE_MODULE:
         elif action == "finish-linked-safeguards":
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
+        elif action == "seed-browser-identity-review":
+            from open_practice.registry.patients import parse_identity
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+            dependent = BROWSER_REVIEW_GUARANTOR + "-dependent"
+            for party, name, birth in (
+                (BROWSER_REVIEW_PATIENT + "-party", BROWSER_REVIEW_NAME, SYNTHETIC_DOB),
+                (BROWSER_REVIEW_GUARANTOR, BROWSER_REVIEW_NAME, SYNTHETIC_DOB),
+                (dependent + "-party", {"single": "Synthetic Identity Review Dependent"}, "2014-04-13"),
+            ):
+                parsed = parse_identity(name, birth)
+                insert_fixture(frappe, "Registry Party", party, practice=practice, kind="person",
+                               legal_name_json=json.dumps(parsed["legal_name"]), legal_name_key=parsed["match_key"],
+                               birth_date=parsed["birth_date"])
+            for patient in (BROWSER_REVIEW_PATIENT, dependent):
+                insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=office,
+                               party=patient + "-party", active=1, administrative_sex="unknown",
+                               revision_token="synthetic-browser-review-initial")
+            insert_fixture(frappe, "Registry Guarantor Account", BROWSER_REVIEW_GUARANTOR + "-account",
+                           practice=practice, party=BROWSER_REVIEW_GUARANTOR)
+            insert_fixture(frappe, "Registry Guarantor Assignment", BROWSER_REVIEW_GUARANTOR + "-assignment",
+                           practice=practice, patient=dependent, guarantor_party=BROWSER_REVIEW_GUARANTOR,
+                           account_ref=BROWSER_REVIEW_GUARANTOR + "-account", relationship="parent",
+                           effective_on="2025-01-01")
+        elif action == "inspect-browser-identity-review":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            edge = frappe.get_doc("Registry Same Person Edge", patient_id)
+            assert edge.practice == practice and edge.ended_at and edge.end_reason == "mistaken"
+            assert edge.signer == edge.end_signer == GUARANTOR_READER_BINDING
+            link_decision = frappe.get_doc("Registry Person Link Review", edge.review)
+            assert link_decision.proposer_roster == "synthetic-registered-practice-roster"
+            assert link_decision.decider_roster == GUARANTOR_READER_BINDING and link_decision.state == "approved"
+            case = frappe.db.get_value("Registry Split Review", {"edge": edge.name, "practice": practice},
+                                       ["name", "state", "owner_roster"], as_dict=True)
+            assert case.state == "resolved" and case.owner_roster == "synthetic-registered-practice-reader"
+            pair, = frappe.get_all("Registry Pair Protection", filters={"split_review": case.name},
+                                   fields=["name", "party_a", "party_b", "state", "charge_state", "signer", "decision_event"])
+            assert pair.signer == case.owner_roster and (pair.state, pair.charge_state) == ("released", "held")
+            decision = audit.read_event_after(practice, pair.decision_event, action="decide_split_pair",
+                                              subjects=[case.name, pair.name, pair.party_a, pair.party_b])
+            assert decision["evidence_ref"] == "synthetic-browser-distinct-evidence"
+            assert frappe.db.get_value("Registry Patient Role", BROWSER_REVIEW_PATIENT, "party") == (
+                BROWSER_REVIEW_PATIENT + "-party"
+            )
+            assert frappe.db.get_value("Registry Guarantor Assignment", BROWSER_REVIEW_GUARANTOR + "-assignment",
+                                       "guarantor_party") == BROWSER_REVIEW_GUARANTOR
+            audit.verify_practice(practice)
         elif action == "seed-link-race-party":
             from open_practice.registry.patients import parse_identity
 
@@ -2141,6 +2192,17 @@ def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, ma
     identity = {"practice_id": scope["practice_id"], "legal_name": LINKED_NAME, "birth_date": SYNTHETIC_DOB}
     candidates = api_ok(registrar, "search_candidates", identity)
     candidate, = candidates["guarantors"]
+    selection_payload = {**identity, "include_identity_selection": True}
+    selected, = api_ok(registrar, "search_candidates", selection_payload)["guarantors"]
+    assert selected["identity_selection"] and selected["identity_selection_key"]
+    assert "party_id" not in selected
+    restricted, = api_ok(verifier, "search_candidates", selection_payload)["guarantors"]
+    assert "identity_selection" not in restricted
+    api_error(verifier, "open_review", {
+        "practice_id": scope["practice_id"], "kind": "same_person_link", "proposed_action": {
+            "selections": [selected["identity_selection"]] * 2, "source_ref": "synthetic-other-session",
+        },
+    }, status=409, code="refresh_search", key="synthetic-copied-selection")
     for_verifier, = api_ok(verifier, "search_candidates", identity)["guarantors"]
     evidence = api_ok(verifier, "verify_guarantor_match", {
         **scope, "candidate_token": for_verifier["candidate_token"],

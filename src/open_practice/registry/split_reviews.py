@@ -18,11 +18,16 @@ REVIEW = "Registry Split Review"
 KIND = "split_scope"
 
 
-def _review_owner(actor, parties):
+def _review_owner(actor, parties, work_offices):
     roster = reviews.authority_roster(actor.practice_id, None, may_act=lambda grant: grant.capability == CAPABILITY)
+    patient_offices = frappe.get_all("Registry Patient Role", filters={
+        "practice": actor.practice_id, "party": ["in", sorted(parties)],
+    }, pluck="office")
+    readable = reviews.readable_roster(actor.practice_id, set(patient_offices) | set(work_offices))
     conflicts = parties | same_person.protected_members(actor.practice_id, actor.party_id)
     for candidate in roster:
-        if candidate.kind != "human" or not candidate.act_role or not candidate.party_id:
+        if (candidate.kind != "human" or not candidate.act_role or not candidate.party_id
+                or candidate.roster_id not in readable):
             continue
         if conflicts.isdisjoint(same_person.protected_members(actor.practice_id, candidate.party_id)):
             return candidate.roster_id
@@ -71,10 +76,11 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
     pairs = same_person.separated_pairs(first, second)
     if not pairs:
         return revision, None
+    affected = _affected_registry_work(practice, first | second)
 
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "edge": edge.name, "ending_review": review_id,
-        "owner_roster": _review_owner(actor, first | second), "due_at": reviews.review_due(),
+        "owner_roster": _review_owner(actor, first | second, affected["work_offices"]), "due_at": reviews.review_due(),
         "state": "pending", "pair_count": len(pairs), "revision": uuid4().hex,
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
     for party_a, party_b in pairs:
@@ -88,7 +94,7 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
         actor, action="open_split_scope_review", request_id=request_id,
         subjects=[item.name, edge.name, review_id],
         after={"pairs": pairs, "due_at": reviews.format_due_at(item.due_at), "owner_roster": item.owner_roster,
-               "affected_registry_work": _affected_registry_work(practice, first | second)},
+               "affected_registry_work": affected},
     )
     return revision, item.name
 

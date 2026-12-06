@@ -114,10 +114,13 @@ def _search(payload, practice, request_id):
         count = position["count"]
         phase = position["phase"]
         include_identity_group = position.get("include_identity_group", False)
+        include_identity_selection = position.get("include_identity_selection", False)
     else:
-        closed_fields(payload, {"practice_id", "legal_name", "birth_date"}, {"include_identity_group"})
+        options = {"include_identity_group", "include_identity_selection"}
+        closed_fields(payload, {"practice_id", "legal_name", "birth_date"}, options)
         include_identity_group = payload.get("include_identity_group", False)
-        if type(include_identity_group) is not bool:
+        include_identity_selection = payload.get("include_identity_selection", False)
+        if any(type(payload[field]) is not bool for field in options & payload.keys()):
             raise ApiFault(400, "invalid_request")
         identity = patients.parse_identity(payload["legal_name"], payload["birth_date"])
         after, digest, count, phase = None, "", 0, "patient"
@@ -131,12 +134,20 @@ def _search(payload, practice, request_id):
     subjects = {}
     result = {"items": []}
     group_seeds = []
+    linker = _actors(practice, identity_reviews.CAPABILITY, required=False).get(None) if include_identity_selection else None
+    patient_readers = _actors(practice, "patient.read", required=False) if linker else {}
+    guarantor_readers = _actors(practice, guarantors.READ_CAPABILITY, required=False) if linker else {}
     for row in page:
         actor = _actor_for(actors, row["office_id"])
         subjects.setdefault(actor, []).extend([row["patient_id"], row["party_id"]])
         candidate = {
             field: row[field] for field in ("patient_id", "legal_name", "birth_date", "active")
         }
+        if linker and (None in patient_readers or row["office_id"] in patient_readers):
+            candidate.update(identity_reviews.seal_selection(
+                linker, tokens, "patient", patient_id=row["patient_id"], party=row["party_id"],
+                office=row["office_id"], revision=row["revision"],
+            ))
         result["items"].append(candidate)
         group_seeds.append((candidate, row["party_id"]))
     if len(rows) > PAGE_SIZE:
@@ -155,6 +166,11 @@ def _search(payload, practice, request_id):
             for candidate, row in zip(result["guarantors"], visible, strict=True):
                 subjects.setdefault(_actor_for(actors, row.office_id), []).append(row.party_id)
                 group_seeds.append((candidate, row.party_id))
+                if linker and (None in guarantor_readers or row.office_id in guarantor_readers):
+                    candidate.update(identity_reviews.seal_selection(
+                        linker, tokens, "guarantor", party=row.party_id,
+                        office=row.office_id, revision=str(row.modified), identity=identity,
+                    ))
         cursor = None
         if len(matches) > available:
             cursor = {**handle, "after": visible[-1].party_id if visible else None, "phase": "guarantor"}
@@ -171,6 +187,8 @@ def _search(payload, practice, request_id):
     if cursor is not None:
         if include_identity_group:
             cursor["include_identity_group"] = True
+        if include_identity_selection:
+            cursor["include_identity_selection"] = True
         result["next_cursor"] = tokens.seal("cursor", scope, cursor)
     else:
         result["match_check"] = tokens.seal("match", scope, handle)
@@ -609,6 +627,7 @@ def _open_review(payload, practice, request_id):
     if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.open_review(
             payload, practice, request_id, tokens=_handle_key(), key=frappe.request.headers.get("Idempotency-Key"),
+            day=_practice_day(practice),
         )
     proposed, command = reviews.parse_proposal(payload)
     actors = _actors(practice, reviews.CAPABILITY)
@@ -989,6 +1008,24 @@ def decide_review(request=None):
 @frappe.whitelist(methods=["POST"])
 def list_split_reviews(request=None):
     return _response(split_reviews.list_reviews, None, preflight=split_reviews.reader)
+
+
+def _list_identity_reviews(payload, practice, request_id):
+    return identity_reviews.list_reviews(payload, practice, request_id, tokens=_handle_key())
+
+
+def _list_active_identity_links(payload, practice, request_id):
+    return identity_reviews.list_active_links(payload, practice, request_id, tokens=_handle_key())
+
+
+@frappe.whitelist(methods=["POST"])
+def list_identity_reviews(request=None):
+    return _response(_list_identity_reviews, identity_reviews.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_active_identity_links(request=None):
+    return _response(_list_active_identity_links, identity_reviews.CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

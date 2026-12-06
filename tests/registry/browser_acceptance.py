@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from bench_acceptance import (
-    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, FUTURE_SCOPE_ENTITY, LINKED_NAME, OFFICE_REGISTRAR,
+    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT,
+    FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
     SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, run_audit_fixture,
 )
@@ -68,9 +69,9 @@ def field(page, label, value):
     expect(target).to_have_value(value)
 
 
-def click_method(page, label, method, *, conflict=None):
+def click_method(page, label, method, *, conflict=None, within=None):
     with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + method) as pending:
-        button(page, label).click()
+        button(within or page, label).click()
     response = pending.value
     assert "no-store" in response.headers.get("cache-control", "")
     message = response.json()["message"]
@@ -753,6 +754,86 @@ def verify_staff_identity_group(browser):
     print("Registry staff browser passed linked identity search and labeled record display.")
 
 
+def verify_identity_review_workflow(browser):
+    manager = HttpSession(BASE, SITE)
+    manager.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+    run_audit_fixture(manager, "seed-browser-identity-review")
+    proposer_context, proposer = open_staff(browser, REGISTRAR)
+    reviewer_context, reviewer = open_staff(browser, GUARANTOR_READER)
+    independent_context, independent = open_staff(browser, OFFICE_REGISTRAR)
+
+    def comparison(page, review_id):
+        queued = click_method(page, "Identity reviews", "list_identity_reviews")
+        assert any(item["review_id"] == review_id for item in queued["items"])
+        row = page.get_by_role("group", name=f"Review {review_id[:8]}", exact=True)
+        return click_method(page, "Compare records", "read_review", within=row)
+
+    try:
+        proposer.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(proposer, "Legal name", BROWSER_REVIEW_NAME["single"])
+        field(proposer, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
+        found = click_method(proposer, "Search patients", "search_candidates")
+        assert [item["patient_id"] for item in found["items"]] == [BROWSER_REVIEW_PATIENT]
+        assert found["items"][0]["identity_selection"] and found["guarantors"][0]["identity_selection"]
+        button(proposer, "Select patient for review").click()
+        button(proposer, "Select guarantor for review").click()
+        button(proposer, "Propose same-person link").click()
+        field(proposer, "Evidence reference", "synthetic-browser-matching-evidence")
+        proposal = click_method(proposer, "Submit identity review", "open_review")
+        assert proposal["status"] == "pending"
+        assert not comparison(proposer, proposal["review_id"])["can_decide"]
+        expect(button(proposer, "Approve link")).to_have_count(0)
+        proposer.get_by_role("button", name=re.compile("^Back")).click()
+        proposer.get_by_role("button", name=re.compile("^Back")).click()
+
+        shown = comparison(reviewer, proposal["review_id"])
+        assert shown["can_decide"] and shown["source_ref"] == "synthetic-browser-matching-evidence"
+        assert {tuple(party["role_kinds"]) for party in shown["parties"]} == {("patient",), ("guarantor",)}
+        expect(button(reviewer, "Approve link")).to_be_disabled()
+        reviewer.get_by_role("checkbox", name="I verified the matching identity evidence").click()
+        approved = click_method(reviewer, "Approve link", "decide_review")
+        assert approved["status"] == "approved" and approved["edge_id"]
+        reviewer.get_by_role("button", name=re.compile("^Back")).click()
+        reviewer.get_by_role("button", name=re.compile("^Back")).click()
+
+        button(proposer, f"{BROWSER_REVIEW_NAME['single']} Select patient").click()
+        edges = click_method(proposer, "Active identity links", "list_active_identity_links")
+        assert [row["edge_id"] for row in edges["items"]] == [approved["edge_id"]]
+        button(proposer, "Propose ending").click()
+        proposer.get_by_role("button", name=re.compile("^Ending reason")).click()
+        proposer.get_by_role("menuitem", name="Link was mistaken", exact=True).click()
+        field(proposer, "Evidence reference", "synthetic-browser-ending-evidence")
+        ending = click_method(proposer, "Submit identity review", "open_review")
+        assert ending["status"] == "pending"
+        comparison(reviewer, ending["review_id"])
+        reviewer.get_by_role("checkbox", name="I verified the evidence for ending this link").click()
+        ended = click_method(reviewer, "Approve ending", "decide_review")
+        assert ended["edge_id"] == approved["edge_id"] and ended["split_review_id"]
+
+        queue = click_method(independent, "Separated-record reviews", "list_split_reviews")
+        case_id = ended["split_review_id"]
+        assert any(item["review_id"] == case_id for item in queue["items"])
+        row = independent.get_by_role("group", name=f"Review {case_id[:8]}", exact=True)
+        case = click_method(independent, "View separated pairs", "read_review", within=row)
+        pairs = case["pairs"]
+        assert len(pairs) == 1 and pairs[0]["state"] == "open"
+        details = click_method(independent, "Compare pair", "read_review")
+        assert details["pair_id"] == pairs[0]["pair_id"] and details["can_decide"]
+        assert details["charge_state"] == "held"
+        field(independent, "Distinct identity evidence reference", "synthetic-browser-distinct-evidence")
+        independent.get_by_role("checkbox", name="I verified that these are different people").click()
+        released = click_method(independent, "Release pair protections", "decide_review")
+        assert released["status"] == "resolved" and released["pair_state"] == "released"
+        assert released["charge_state"] == "held"
+        assert_no_browser_storage(independent)
+        run_audit_fixture(manager, "inspect-browser-identity-review", patient_id=approved["edge_id"])
+    finally:
+        proposer_context.close()
+        reviewer_context.close()
+        independent_context.close()
+    print("Registry staff browser passed named link, ending, and independent split comparison decisions.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -825,6 +906,7 @@ def main():
         verify_guarantor_contact_review(browser)
         verify_guarantor_registration(browser)
         verify_staff_identity_group(browser)
+        verify_identity_review_workflow(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

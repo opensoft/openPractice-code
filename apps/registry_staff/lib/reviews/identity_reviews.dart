@@ -1,0 +1,711 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../patients/record.dart' show patientName;
+import '../registry_api.dart';
+import 'coverage_reviews.dart' show reviewRoutes;
+
+const _link = 'same_person_link';
+const _end = 'same_person_end';
+const _split = 'split_scope';
+const _endReasons = {
+  'mistaken': 'Link was mistaken',
+  'evidence_retracted': 'Evidence was retracted',
+};
+final _reference = RegExp(r'^[A-Za-z0-9_.:-]{1,140}$');
+
+List<Record> _rows(Record? value, String key) =>
+    (value?[key] as List? ?? const []).cast<Record>();
+
+String _shortRef(String value) =>
+    value.length > 8 ? value.substring(0, 8) : value;
+
+String identityReviewReceipt(Record value) =>
+    'Review ${_shortRef(value['review_id'] as String)} submitted.';
+
+enum IdentityPage {
+  reviews('Identity reviews', 'list_identity_reviews'),
+  separated('Separated-record reviews', 'list_split_reviews'),
+  links('Active identity links', 'list_active_identity_links');
+
+  const IdentityPage(this.title, this.operation);
+  final String title;
+  final String operation;
+}
+
+class IdentityReviews extends StatefulWidget {
+  const IdentityReviews({
+    required this.api,
+    required this.practiceId,
+    required this.page,
+    required this.onAccessLost,
+    this.patientId,
+    this.canComparePairs = true,
+    super.key,
+  });
+
+  final RegistryApi api;
+  final String practiceId;
+  final IdentityPage page;
+  final VoidCallback onAccessLost;
+  final String? patientId;
+  final bool canComparePairs;
+
+  @override
+  State<IdentityReviews> createState() => _IdentityReviewsState();
+}
+
+class _IdentityReviewsState extends State<IdentityReviews> {
+  List<Record> items = [];
+  String? next;
+  String? error;
+  String? notice;
+  bool busy = true;
+  bool accessLost = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  void _clear() {
+    if (!mounted) return;
+    setState(() {
+      accessLost = true;
+      items = [];
+      next = null;
+    });
+    widget.onAccessLost();
+  }
+
+  Future<void> _load({String? after}) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final result = await widget.api.call(widget.page.operation, {
+        'practice_id': widget.practiceId,
+        if (widget.patientId != null) 'patient_id': widget.patientId,
+        if (after != null) 'after': after,
+      });
+      if (!mounted) return;
+      setState(() {
+        items = [if (after != null) ...items, ..._rows(result, 'items')];
+        next = result['next_cursor'] as String?;
+      });
+    } on RegistryFailure catch (failure) {
+      if (!mounted) return;
+      setState(() => error = failure.message);
+      if (failure.accessLost) _clear();
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _open(Record item) async {
+    if (widget.page == IdentityPage.links) {
+      final saved = await openIdentityProposal(
+        context,
+        api: widget.api,
+        practiceId: widget.practiceId,
+        picks: _rows(item, 'parties'),
+        edge: item,
+        onAccessLost: _clear,
+      );
+      if (mounted && saved != null)
+        setState(() => notice = identityReviewReceipt(saved));
+    } else {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => _IdentityComparison(
+            api: widget.api,
+            practiceId: widget.practiceId,
+            kind: widget.page == IdentityPage.separated
+                ? _split
+                : item['kind'] as String,
+            reviewId: item['review_id'] as String,
+            onAccessLost: _clear,
+          ),
+        ),
+      );
+    }
+    if (mounted && !accessLost) await _load();
+  }
+
+  String _title(Record item) => switch (widget.page) {
+    IdentityPage.reviews =>
+      item['kind'] == _end
+          ? 'End a same-person link'
+          : 'Link records for one person',
+    IdentityPage.links => _rows(item, 'parties').map(patientName).join(' · '),
+    IdentityPage.separated => 'Separated pairs: ${item['pair_count']}',
+  };
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(widget.page.title)),
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 860),
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            if (busy) const LinearProgressIndicator(),
+            if (error != null) Text(error!, semanticsLabel: 'Error: $error'),
+            if (notice != null) Text(notice!),
+            if (!busy && !accessLost && error == null && items.isEmpty)
+              Text(
+                widget.page == IdentityPage.links
+                    ? 'No active links in scope.'
+                    : 'No pending reviews in scope.',
+              ),
+            for (final item in items)
+              Semantics(
+                container: true,
+                explicitChildNodes: true,
+                label: item['review_id'] is String
+                    ? 'Review ${_shortRef(item['review_id'] as String)}'
+                    : null,
+                child: Card(
+                  semanticContainer: false,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _title(item),
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        if (item['review_id'] case final String review)
+                          Text('Review ${_shortRef(review)}'),
+                        if (item['route'] case final String route)
+                          Text(reviewRoutes[route] ?? route),
+                        if (item['due_at'] case final String due)
+                          Text(
+                            item['past_due'] == true
+                                ? 'Overdue · $due'
+                                : 'Due · $due',
+                          ),
+                        if (widget.page != IdentityPage.separated ||
+                            widget.canComparePairs)
+                          TextButton(
+                            onPressed: busy ? null : () => _open(item),
+                            child: Text(switch (widget.page) {
+                              IdentityPage.reviews => 'Compare records',
+                              IdentityPage.separated => 'View separated pairs',
+                              IdentityPage.links => 'Propose ending',
+                            }),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (!accessLost && error != null)
+              TextButton(
+                onPressed: busy ? null : _load,
+                child: const Text('Reload reviews'),
+              ),
+            if (next != null)
+              TextButton(
+                onPressed: busy ? null : () => _load(after: next),
+                child: const Text('Load more'),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _IdentityComparison extends StatefulWidget {
+  const _IdentityComparison({
+    required this.api,
+    required this.practiceId,
+    required this.kind,
+    required this.reviewId,
+    required this.onAccessLost,
+    this.pairId,
+  });
+
+  final RegistryApi api;
+  final String practiceId;
+  final String kind;
+  final String reviewId;
+  final String? pairId;
+  final VoidCallback onAccessLost;
+
+  @override
+  State<_IdentityComparison> createState() => _IdentityComparisonState();
+}
+
+class _IdentityComparisonState extends State<_IdentityComparison> {
+  Record? details;
+  Record? receipt;
+  String? error;
+  bool busy = true;
+  bool confirmed = false;
+  bool accessLost = false;
+  final evidence = TextEditingController();
+
+  bool get split => widget.kind == _split;
+  bool get ending => widget.kind == _end;
+  bool get pairList => split && widget.pairId == null;
+
+  Record get target => {
+    'practice_id': widget.practiceId,
+    'kind': widget.kind,
+    'review_id': widget.reviewId,
+    if (widget.pairId != null) 'pair_id': widget.pairId,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    evidence.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await action();
+    } on RegistryFailure catch (failure) {
+      if (!mounted) return;
+      setState(() {
+        details = null;
+        confirmed = false;
+        evidence.clear();
+        accessLost = failure.accessLost;
+        error = switch (failure.code) {
+          'stale_revision' || 'refresh_search' || 'incomplete_disposition' =>
+            'The review changed. Reload the comparison before deciding.',
+          _ => failure.message,
+        };
+      });
+      if (failure.accessLost) widget.onAccessLost();
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _load() => _run(() async {
+    final row = await widget.api.call('read_review', target);
+    if (!mounted) return;
+    setState(() {
+      details = row;
+      confirmed = false;
+      evidence.clear();
+    });
+  });
+
+  Future<void> _decide(String decision) => _run(() async {
+    final reviewed = details!;
+    final work = reviewed['affected_work'] as Record?;
+    final release = decision == 'release';
+    final result = await widget.api.call('decide_review', {
+      ...target,
+      'review_revision': reviewed['review_revision'],
+      'comparison': reviewed['comparison'],
+      'decision': decision,
+      if (!split && decision == 'approve') 'confirmed_evidence': true,
+      if (split) ...{
+        'reason_code': release ? 'verified_distinct' : 'retain_protection',
+        if (release) 'evidence_ref': evidence.text.trim(),
+        if (release) 'confirmed_distinct': true,
+        'dispositions': {
+          'contact_work': work!['contact_work'],
+          'role_work': work['role_work'],
+          'restriction_policy': release ? 'apply_remaining' : 'retain',
+          'contact_policy': 'keep_for_recheck',
+          'role_policy': 'recheck_registration',
+          'charge_policy': 'retain',
+        },
+      },
+    });
+    if (!mounted) return;
+    setState(() {
+      receipt = result;
+      confirmed = false;
+      evidence.clear();
+    });
+  });
+
+  Future<void> _openPair(Record pair) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => _IdentityComparison(
+          api: widget.api,
+          practiceId: widget.practiceId,
+          kind: _split,
+          reviewId: widget.reviewId,
+          pairId: pair['pair_id'] as String,
+          onAccessLost: () {
+            if (mounted)
+              setState(() {
+                details = null;
+                accessLost = true;
+              });
+            widget.onAccessLost();
+          },
+        ),
+      ),
+    );
+    if (mounted && !accessLost) await _load();
+  }
+
+  List<Widget> _pairItems(Record row) => [
+    for (final (index, pair) in _rows(row, 'pairs').indexed)
+      ListTile(
+        title: Text('Pair ${index + 1} · ${pair['state']}'),
+        trailing: TextButton(
+          onPressed: busy ? null : () => _openPair(pair),
+          child: const Text('Compare pair'),
+        ),
+      ),
+  ];
+
+  String _receiptMessage(Record value) {
+    if (split) {
+      final outcome = value['pair_state'] == 'released'
+          ? 'Pair released.'
+          : 'Pair protections retained.';
+      return value['charge_state'] == 'held'
+          ? '$outcome Charge protection remains held.'
+          : outcome;
+    }
+    if (value['status'] == 'rejected') return 'Review declined.';
+    if (!ending) return 'Same-person link approved.';
+    return value['split_review_id'] != null
+        ? 'Link ended. Separated-record review opened.'
+        : 'Link ended. An active path still connects these records.';
+  }
+
+  List<Widget> _comparison(Record row) {
+    final canDecide =
+        row['can_decide'] == true &&
+        row['comparison'] is String &&
+        receipt == null;
+    final affected = row['affected_work'] as Record?;
+    return [
+      if (row['route'] case final String route)
+        Text(reviewRoutes[route] ?? route),
+      if (row['source_ref'] case final String source)
+        Text('Evidence reference $source'),
+      if (row['reason_code'] case final String reason)
+        Text(_endReasons[reason] ?? reason),
+      _IdentitySides(
+        parties: _rows(row, 'parties'),
+        restrictions: row['restriction_codes'] as Record?,
+      ),
+      if (row['stale_proposal'] == true)
+        const Text(
+          'Identity details changed. Submit a new review from current records.',
+        ),
+      if (split && affected != null) ...[
+        Text(
+          'Contact work kept for recheck · ${(affected['contact_work'] as List).length}',
+        ),
+        Text(
+          'Registration holds kept for recheck · ${(affected['role_work'] as List).length}',
+        ),
+        if (row['charge_state'] == 'held') const Text('Charge protection held'),
+      ],
+      if (canDecide) ...[
+        if (split)
+          TextField(
+            controller: evidence,
+            enabled: !busy,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: 'Distinct identity evidence reference',
+            ),
+          ),
+        CheckboxListTile(
+          value: confirmed,
+          onChanged: busy
+              ? null
+              : (value) => setState(() => confirmed = value == true),
+          title: Text(
+            split
+                ? 'I verified that these are different people'
+                : ending
+                ? 'I verified the evidence for ending this link'
+                : 'I verified the matching identity evidence',
+          ),
+        ),
+        Wrap(
+          spacing: 12,
+          children: [
+            FilledButton(
+              onPressed:
+                  busy ||
+                      !confirmed ||
+                      (split && !_reference.hasMatch(evidence.text.trim()))
+                  ? null
+                  : () => _decide(split ? 'release' : 'approve'),
+              child: Text(
+                split
+                    ? 'Release pair protections'
+                    : ending
+                    ? 'Approve ending'
+                    : 'Approve link',
+              ),
+            ),
+            OutlinedButton(
+              onPressed: busy
+                  ? null
+                  : () => _decide(split ? 'retain' : 'reject'),
+              child: Text(split ? 'Keep pair protections' : 'Decline review'),
+            ),
+          ],
+        ),
+      ],
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: Text(pairList ? 'Separated pairs' : 'Compare identities'),
+    ),
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 860),
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            if (busy) const LinearProgressIndicator(),
+            if (error != null) Text(error!, semanticsLabel: 'Error: $error'),
+            if (error != null && !accessLost)
+              TextButton(
+                onPressed: busy ? null : _load,
+                child: const Text('Reload comparison'),
+              ),
+            if (details case final row?)
+              ...(pairList ? _pairItems(row) : _comparison(row)),
+            if (receipt case final saved?)
+              Text(
+                _receiptMessage(saved),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _IdentitySides extends StatelessWidget {
+  const _IdentitySides({required this.parties, this.restrictions});
+
+  final List<Record> parties;
+  final Record? restrictions;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, size) {
+      final stacked = size.maxWidth < 560;
+      final width = stacked ? size.maxWidth : (size.maxWidth - 12) / 2;
+      return Wrap(
+        spacing: 12,
+        runSpacing: 12,
+        children: [
+          for (final party in parties)
+            SizedBox(
+              width: width,
+              child: Card(
+                semanticContainer: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        patientName(party),
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        'Birth date ${party['birth_date'] ?? 'unavailable'}',
+                      ),
+                      if (party['role_kinds'] case final List roles
+                          when roles.isNotEmpty)
+                        Text(roles.join(' · ')),
+                      if (restrictions?[party['party_id']] case final List codes
+                          when codes.isNotEmpty)
+                        Text('Restrictions ${codes.join(', ')}'),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    },
+  );
+}
+
+Future<Record?> openIdentityProposal(
+  BuildContext context, {
+  required RegistryApi api,
+  required String practiceId,
+  required List<Record> picks,
+  required VoidCallback onAccessLost,
+  Record? edge,
+}) => showDialog<Record>(
+  context: context,
+  barrierDismissible: false,
+  builder: (_) => _IdentityProposal(
+    api: api,
+    practiceId: practiceId,
+    picks: picks,
+    edge: edge,
+    onAccessLost: onAccessLost,
+  ),
+);
+
+class _IdentityProposal extends StatefulWidget {
+  const _IdentityProposal({
+    required this.api,
+    required this.practiceId,
+    required this.picks,
+    required this.edge,
+    required this.onAccessLost,
+  });
+
+  final RegistryApi api;
+  final String practiceId;
+  final List<Record> picks;
+  final Record? edge;
+  final VoidCallback onAccessLost;
+
+  @override
+  State<_IdentityProposal> createState() => _IdentityProposalState();
+}
+
+class _IdentityProposalState extends State<_IdentityProposal> {
+  final evidence = TextEditingController();
+  String? reason;
+  String? error;
+  var requestKey = newRequestKey();
+  bool busy = false;
+
+  @override
+  void dispose() {
+    evidence.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final edge = widget.edge;
+      final result = await widget.api.call('open_review', {
+        'practice_id': widget.practiceId,
+        'kind': edge == null ? _link : _end,
+        'proposed_action': {
+          if (edge == null)
+            'selections': widget.picks
+                .map((row) => row['identity_selection'])
+                .toList()
+          else ...{
+            'edge_id': edge['edge_id'],
+            'expected_revision': edge['edge_revision'],
+            'reason_code': reason,
+          },
+          'source_ref': evidence.text.trim(),
+        },
+      }, idempotencyKey: requestKey);
+      if (mounted) Navigator.of(context).pop(result);
+    } on RegistryFailure catch (failure) {
+      if (!mounted) return;
+      if (failure.accessLost) {
+        widget.onAccessLost();
+        Navigator.of(context).pop();
+        return;
+      }
+      setState(() {
+        busy = false;
+        error = switch (failure.code) {
+          'refresh_search' =>
+            'The selection changed or expired. Search again and select both records.',
+          'link_already_active' => 'These records already have an active link.',
+          _ => failure.message,
+        };
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(
+      widget.edge == null
+          ? 'Propose a same-person link'
+          : 'Propose ending the link',
+    ),
+    content: SizedBox(
+      width: 640,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _IdentitySides(parties: widget.picks),
+            if (widget.edge != null)
+              DropdownButtonFormField<String>(
+                initialValue: reason,
+                decoration: const InputDecoration(labelText: 'Ending reason'),
+                items: [
+                  for (final item in _endReasons.entries)
+                    DropdownMenuItem(value: item.key, child: Text(item.value)),
+                ],
+                onChanged: busy
+                    ? null
+                    : (value) => setState(() {
+                        reason = value;
+                        requestKey = newRequestKey();
+                      }),
+              ),
+            TextField(
+              controller: evidence,
+              enabled: !busy,
+              onChanged: (_) => setState(() => requestKey = newRequestKey()),
+              decoration: const InputDecoration(
+                labelText: 'Evidence reference',
+              ),
+            ),
+            if (error != null) Text(error!, semanticsLabel: 'Error: $error'),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: busy ? null : () => Navigator.of(context).pop(),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed:
+            busy ||
+                !_reference.hasMatch(evidence.text.trim()) ||
+                (widget.edge != null && reason == null)
+            ? null
+            : _submit,
+        child: const Text('Submit identity review'),
+      ),
+    ],
+  );
+}

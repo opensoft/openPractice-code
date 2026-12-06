@@ -7,6 +7,7 @@ from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
 from .guarantors import READ_CAPABILITY as GUARANTOR_READ_CAPABILITY
+from .identity_reviews import CAPABILITY as IDENTITY_REVIEW_CAPABILITY
 from .reviews import ACCOUNTANT_CAPABILITY, ACCOUNTANT_ROLE, CAPABILITY as COVERAGE_CAPABILITY
 from .privacy import RESOLVE_CAPABILITY, UPDATE_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
@@ -71,6 +72,7 @@ def list_contexts(user):
             pluck="name", order_by="name asc",
         )
         wide_search = _allows(practice, "patient.search")
+        identity_review = _allows(practice, IDENTITY_REVIEW_CAPABILITY)
         setup = frappe.db.get_value(
             SETUP, {"name": bound.setup_source, "connection_status": CONNECTED},
             ("legal_entity_name", "office_name"), as_dict=True,
@@ -85,7 +87,8 @@ def list_contexts(user):
             accountant = _actor(practice, ACCOUNTANT_CAPABILITY, office)
             acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
             actions = owner_actions if office == owner_office else {}
-            if not (search or coverage_review or acknowledge or any(actions.values())):
+            if not (search or coverage_review or acknowledge or any(actions.values())
+                    or (identity_review and office == owner_office)):
                 continue
             contexts.append({
                 "practice_id": practice, "office_id": office,
@@ -97,6 +100,8 @@ def list_contexts(user):
                 "can_register": wide_search and _allows(practice, "patient.register", office),
                 "can_read": _allows(practice, "patient.read", office),
                 "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
+                "can_review_identity": identity_review,
+                "can_read_split_reviews": identity_review or owner_actions["can_manage_owners"],
                 "can_schedule": _allows(practice, "session.schedule", office),
                 **actions,
             })

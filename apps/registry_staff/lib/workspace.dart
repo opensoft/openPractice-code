@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'patients/record.dart';
 import 'registry_api.dart';
 import 'reviews/coverage_reviews.dart';
+import 'reviews/identity_reviews.dart';
 import 'reviews/owner_workspace.dart';
 
 List<Record> rows(Record response, String field) =>
@@ -38,6 +39,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   List<Record> contexts = [];
   List<Record> matches = [];
   List<Record> guarantors = [];
+  List<Record> identityPicks = [];
+  String? identityNotice;
   List<Record> locations = [];
   List<Record> sessions = [];
   Record? scope;
@@ -104,6 +107,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   void _changeScope(Record? value) {
     setState(() {
       scope = value;
+      identityPicks = [];
+      identityNotice = null;
       _resetPatient();
       given.clear();
       family.clear();
@@ -140,6 +145,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     accessLost = true;
     _resetPatient();
     contexts = [];
+    identityPicks = [];
+    identityNotice = null;
     scope = null;
     given.clear();
     family.clear();
@@ -169,6 +176,60 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ),
       ),
     );
+  }
+
+  void _openIdentityPage(IdentityPage page, {String? patientId}) {
+    final office = scope!;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => IdentityReviews(
+          api: widget.api,
+          practiceId: office['practice_id'] as String,
+          page: page,
+          patientId: patientId,
+          canComparePairs: office['can_review_identity'] == true,
+          onAccessLost: () {
+            if (mounted) setState(_clearSession);
+          },
+        ),
+      ),
+    );
+  }
+
+  void _pickIdentity(Record candidate, String role) {
+    final key = candidate['identity_selection_key'];
+    if (busy ||
+        key is! String ||
+        identityPicks.length >= 2 ||
+        identityPicks.any((row) => row['identity_selection_key'] == key))
+      return;
+    setState(() {
+      identityNotice = null;
+      identityPicks = [
+        ...identityPicks,
+        {
+          ...candidate,
+          'role_kinds': [role],
+        },
+      ];
+    });
+  }
+
+  Future<void> _proposeIdentity() async {
+    final saved = await openIdentityProposal(
+      context,
+      api: widget.api,
+      practiceId: scope!['practice_id'] as String,
+      picks: identityPicks,
+      onAccessLost: () {
+        if (mounted) setState(_clearSession);
+      },
+    );
+    if (!mounted || saved == null) return;
+    setState(() {
+      identityPicks = [];
+      identityNotice = identityReviewReceipt(saved);
+    });
   }
 
   void _openOwnerAccountantNotices() {
@@ -248,6 +309,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       final result = await widget.api.call('search_candidates', {
         ...request,
         'include_identity_group': true,
+        if (scope?['can_review_identity'] == true)
+          'include_identity_selection': true,
       });
       if (!mounted) return;
       setState(() {
@@ -678,6 +741,20 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                         onPressed: busy ? null : _openOwnerAccountantNotices,
                         child: const Text('Owner accountant notices'),
                       ),
+                    if (scope?['can_review_identity'] == true)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => _openIdentityPage(IdentityPage.reviews),
+                        child: const Text('Identity reviews'),
+                      ),
+                    if (scope?['can_read_split_reviews'] == true)
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => _openIdentityPage(IdentityPage.separated),
+                        child: const Text('Separated-record reviews'),
+                      ),
                   ],
                 ),
                 if (scope?['can_search'] != false)
@@ -704,7 +781,23 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           : 'Select patient',
     ),
     onTap: busy ? null : () => _operate(() => _select(patient)),
+    trailing: patient['identity_selection'] is String
+        ? _identityPickButton(patient, 'patient')
+        : null,
   );
+
+  Widget _identityPickButton(Record candidate, String role) {
+    final selected = identityPicks.any(
+      (row) =>
+          row['identity_selection_key'] == candidate['identity_selection_key'],
+    );
+    return TextButton(
+      onPressed: busy || selected || identityPicks.length >= 2
+          ? null
+          : () => _pickIdentity(candidate, role),
+      child: Text(selected ? 'Selected for review' : 'Select $role for review'),
+    );
+  }
 
   Widget _guarantorMatch(Record candidate, {bool linked = false}) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -720,6 +813,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       Wrap(
         spacing: 12,
         children: [
+          if (candidate['identity_selection'] is String)
+            _identityPickButton(candidate, 'guarantor'),
           if (scope!['can_verify_identity'] == true)
             TextButton(
               onPressed: busy ? null : () => _verifyGuarantor(candidate),
@@ -742,6 +837,9 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
 
   Iterable<Widget> _searchResults() sync* {
     final rendered = <Object?>{};
+    final patientMatches = {
+      for (final patient in matches) patient['patient_id']: patient,
+    };
     final guarantorMatches = {
       for (final candidate in guarantors) candidate['party_id']: candidate,
     };
@@ -759,7 +857,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
               _heading('Linked records'),
               for (final member in rows(group, 'members'))
                 if (member['role_kind'] == 'patient')
-                  _patientMatch(member, linked: true)
+                  _patientMatch({
+                    ...member,
+                    ...?patientMatches[member['patient_id']],
+                    'role_kind': 'patient',
+                  }, linked: true)
                 else if (guarantorMatches[member['party_id']] case final match?)
                   _guarantorMatch(match, linked: true)
                 else
@@ -816,6 +918,25 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         nextCursor == null)
       const Text('No exact match.'),
     ..._searchResults(),
+    if (identityNotice != null) Text(identityNotice!),
+    if (identityPicks.isNotEmpty) ...[
+      _heading('Selected identities'),
+      for (final pick in identityPicks)
+        ListTile(
+          title: Text(patientName(pick)),
+          subtitle: Text((pick['role_kinds'] as List).single as String),
+          trailing: TextButton(
+            onPressed: busy
+                ? null
+                : () => setState(() => identityPicks.remove(pick)),
+            child: const Text('Remove selection'),
+          ),
+        ),
+      TextButton(
+        onPressed: busy || identityPicks.length != 2 ? null : _proposeIdentity,
+        child: const Text('Propose same-person link'),
+      ),
+    ],
     if (issuedEvidence != null) ...[
       const Text('Verification reference'),
       SelectableText(issuedEvidence!),
@@ -856,6 +977,19 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           child: TextButton(
             onPressed: busy ? null : _openPatientRecord,
             child: const Text('Open patient record'),
+          ),
+        ),
+      if (scope?['can_read'] == true && scope?['can_review_identity'] == true)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: busy
+                ? null
+                : () => _openIdentityPage(
+                    IdentityPage.links,
+                    patientId: selected!['patient_id'] as String,
+                  ),
+            child: const Text('Active identity links'),
           ),
         ),
       if (_canSchedule && active) ..._scheduleFields(),

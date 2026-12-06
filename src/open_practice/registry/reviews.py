@@ -74,6 +74,26 @@ def authority_roster(practice, office, *, may_act=None):
     return roster
 
 
+def readable_roster(practice, offices):
+    active_offices = {row[0] for row in frappe.db.get_values(
+        "Registry Office", {"practice": practice, "active": 1}, "name", for_update=True,
+    )}
+    bindings = frappe.db.get_values(
+        "Registry Roster Binding", {"practice": practice, "active": 1}, "name", for_update=True,
+    )
+    scopes = defaultdict(set)
+    if bindings:
+        rows = frappe.db.get_values(
+            "Registry Staff Grant",
+            {"roster_binding": ["in", [row[0] for row in bindings]], "capability": "patient.read", "active": 1},
+            ["roster_binding", "office"], for_update=True,
+        )
+        for roster_id, office in rows:
+            scopes[roster_id].add(office or None)
+    return {roster_id for (roster_id,) in bindings
+            if None in scopes[roster_id] or offices <= (scopes[roster_id] & active_offices)}
+
+
 def _route(practice, office, proposer_id, subject_party):
     roster = authority_roster(practice, office)
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)

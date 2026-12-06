@@ -1,6 +1,5 @@
 """Scoped evidence, comparison and named decisions for same-person links."""
 
-from collections import defaultdict
 from dataclasses import replace
 import hmac
 import json
@@ -8,7 +7,7 @@ from uuid import uuid4
 
 import frappe
 
-from . import audit, reviews, same_person, split_reviews
+from . import audit, guarantor_registration, guarantors, owner_links, patients, reviews, same_person, split_reviews
 from .authority import OwnReviewRoute, route_own_review
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
@@ -49,26 +48,6 @@ def _subject_rows(practice, pair):
     )
     display_offices = {row.office for row in patients if row.party in pair}
     return components, parties, patients, display_offices
-
-
-def _readable_roster(practice, offices):
-    active_offices = {row[0] for row in frappe.db.get_values(
-        "Registry Office", {"practice": practice, "active": 1}, "name", for_update=True,
-    )}
-    bindings = frappe.db.get_values(
-        "Registry Roster Binding", {"practice": practice, "active": 1}, "name", for_update=True,
-    )
-    scopes = defaultdict(set)
-    if bindings:
-        rows = frappe.db.get_values(
-            "Registry Staff Grant",
-            {"roster_binding": ["in", [row[0] for row in bindings]], "capability": "patient.read", "active": 1},
-            ["roster_binding", "office"], for_update=True,
-        )
-        for roster_id, office in rows:
-            scopes[roster_id].add(office or None)
-    return {roster_id for (roster_id,) in bindings
-            if None in scopes[roster_id] or offices <= (scopes[roster_id] & active_offices)}
 
 
 def _route(practice, proposer_id, group, readable):
@@ -119,21 +98,54 @@ def _ending_edge(practice, edge_id):
     return edge
 
 
-def _proposal(practice, kind, action):
+def seal_selection(actor, tokens, kind, **record):
+    scope = _comparison_scope(actor)
+    return {
+        "identity_selection": tokens.seal("identity-selection", scope, {"kind": kind, **record}),
+        "identity_selection_key": tokens.fingerprint("identity-selection-key", [*scope, record["party"]]),
+    }
+
+
+def _selected_party(actor, tokens, day, selection):
+    chosen = tokens.open(selection, "identity-selection", _comparison_scope(actor))
+    practice, office = actor.practice_id, chosen["office"]
+    authorize_request(practice_id=practice, capability="patient.search", office_id=office, for_update=True)
+    if chosen["kind"] == "patient":
+        authorize_request(practice_id=practice, capability="patient.read", office_id=office, for_update=True)
+        patient = patients.get_patient(practice, chosen["patient_id"])
+        current = [patient["party_id"], patient["office_id"], patient["revision"]]
+        if current != [chosen["party"], office, chosen["revision"]]:
+            raise ApiFault(409, "refresh_search")
+    else:
+        authorize_request(practice_id=practice, capability=guarantors.READ_CAPABILITY, office_id=office, for_update=True)
+        matches = guarantor_registration.candidates(
+            practice, [office], chosen["identity"], day, party_id=chosen["party"], limit=1,
+        )
+        if not matches or str(matches[0].modified) != chosen["revision"]:
+            raise ApiFault(409, "refresh_search")
+    return chosen["party"]
+
+
+def _proposal(actor, kind, action, tokens, day):
     if kind == END_KIND:
         closed_fields(action, {"edge_id", "expected_revision", "reason_code", "source_ref"})
         reason = opaque_id(action["reason_code"])
         if reason not in END_REASONS:
             raise ApiFault(400, "invalid_request")
-        edge = _ending_edge(practice, action["edge_id"])
+        edge = _ending_edge(actor.practice_id, action["edge_id"])
         return {
             "party_ids": [edge.party_a, edge.party_b], "edge_id": edge.name, "reason_code": reason,
             "expected_revision": opaque_id(action["expected_revision"]), "source_ref": opaque_id(action["source_ref"]),
         }, edge
-    closed_fields(action, {"party_ids", "source_ref"})
-    if not isinstance(action["party_ids"], list) or len(action["party_ids"]) != 2:
+    field = "selections" if isinstance(action, dict) and "selections" in action else "party_ids"
+    closed_fields(action, {field, "source_ref"})
+    values = action[field]
+    if not isinstance(values, list) or len(values) != 2:
         raise ApiFault(400, "invalid_request")
-    pair = sorted(opaque_id(party) for party in action["party_ids"])
+    pair = sorted(
+        _selected_party(actor, tokens, day, value) if field == "selections" else opaque_id(value)
+        for value in values
+    )
     if pair[0] == pair[1]:
         raise ApiFault(400, "invalid_request")
     return {"party_ids": pair, "source_ref": opaque_id(action["source_ref"])}, None
@@ -143,11 +155,11 @@ def _authority_group(practice, pair):
     return same_person.protected_members(practice, pair[0]) | same_person.protected_members(practice, pair[1])
 
 
-def open_review(payload, practice, request_id, *, tokens, key):
+def open_review(payload, practice, request_id, *, tokens, key, day):
     closed_fields(payload, {"practice_id", "kind", "proposed_action"})
     actor = _actor(practice)
     kind = payload["kind"]
-    proposal, edge = _proposal(practice, kind, payload["proposed_action"])
+    proposal, edge = _proposal(actor, kind, payload["proposed_action"], tokens, day)
     pair = proposal["party_ids"]
     purpose = "same-person-end-review" if edge else "same-person-review"
     name = tokens.fingerprint(purpose, [practice, actor.roster_id, opaque_id(key)])
@@ -159,7 +171,7 @@ def open_review(payload, practice, request_id, *, tokens, key):
         _comparison(existing, actor, tokens)
         return reviews.review_summary(existing)
     components, parties, patients, offices = _subject_rows(practice, pair)
-    readable = _readable_roster(practice, offices)
+    readable = reviews.readable_roster(practice, offices)
     if actor.roster_id not in readable:
         raise ApiFault(404, "not_found")
     if edge and (edge.ended_at or edge.revision != proposal["expected_revision"]):
@@ -180,11 +192,9 @@ def open_review(payload, practice, request_id, *, tokens, key):
     return reviews.review_summary(item)
 
 
-def _comparison(review, actor, tokens):
+def _visible_route(review, actor, offices):
     pair = (review.party_a, review.party_b)
-    kind = review.kind or KIND
-    components, parties, patients, offices = _subject_rows(review.practice, pair)
-    readable = _readable_roster(review.practice, offices)
+    readable = reviews.readable_roster(review.practice, offices)
     if actor.roster_id not in readable:
         raise ApiFault(404, "not_found")
     route = None
@@ -192,6 +202,14 @@ def _comparison(review, actor, tokens):
         route = _route(review.practice, review.proposer_roster, _authority_group(review.practice, pair), readable)
     if actor.roster_id not in {review.proposer_roster, route.owner if route else review.decider_roster}:
         raise ApiFault(404, "not_found")
+    return route
+
+
+def _comparison(review, actor, tokens):
+    pair = (review.party_a, review.party_b)
+    kind = review.kind or KIND
+    components, parties, patients, offices = _subject_rows(review.practice, pair)
+    route = _visible_route(review, actor, offices)
     saved = audit.read_event_after(
         review.practice, review.proposal_event, action="open_" + kind, subjects=[review.name, *pair],
     )
@@ -218,6 +236,66 @@ def _party_side(practice, row, patients):
         role_kinds.append("staff")
     return {"party_id": row.name, "legal_name": json.loads(row.legal_name_json),
             "birth_date": str(row.birth_date) if row.birth_date else None, "role_kinds": role_kinds}
+
+
+def _visible_page(payload, actor, tokens, purpose, doctype, filters, project, *, anchor=None):
+    scope = [*_comparison_scope(actor), anchor]
+    after = tokens.open(payload["after"], purpose, scope)["after"] if "after" in payload else None
+    items = []
+    while True:
+        rows, after = owner_links.page(doctype, filters.copy(), after=after, fields=["*"])
+        for row in rows:
+            try:
+                item = project(row)
+            except ApiFault as fault:
+                if fault.code not in {"not_found", "action_held"}:
+                    raise
+                continue
+            if len(items) == owner_links.PAGE_SIZE:
+                return [item for _, item in items], tokens.seal(purpose, scope, {"after": items[-1][0]})
+            items.append((row.name, item))
+        if not after:
+            return [item for _, item in items], None
+
+
+def list_reviews(payload, practice, request_id, *, tokens):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = _actor(practice)
+
+    def project(row):
+        _, _, _, offices = _subject_rows(practice, (row.party_a, row.party_b))
+        return {**reviews.review_summary(row, _visible_route(row, actor, offices)), "kind": row.kind or KIND}
+
+    items, cursor = _visible_page(payload, actor, tokens, "identity-review-cursor", REVIEW,
+                                  {"practice": practice, "state": "pending"}, project)
+    audit.record_event(actor, action="list_identity_reviews", request_id=request_id,
+                       subjects=[item["review_id"] for item in items])
+    return {"items": items, "next_cursor": cursor}
+
+
+def list_active_links(payload, practice, request_id, *, tokens):
+    closed_fields(payload, {"practice_id", "patient_id"}, {"after"})
+    actor = _actor(practice)
+    patient_id = opaque_id(payload["patient_id"])
+    patient = patients.get_patient(practice, patient_id)
+    authorize_request(practice_id=practice, capability="patient.read", office_id=patient["office_id"], for_update=True)
+    group = same_person.members(practice, patient["party_id"])
+
+    def project(edge):
+        _, parties, roles, offices = _subject_rows(practice, (edge.party_a, edge.party_b))
+        if actor.roster_id not in reviews.readable_roster(practice, offices):
+            raise ApiFault(404, "not_found")
+        return {"edge_id": edge.name, "edge_revision": edge.revision,
+                "parties": [_party_side(practice, row, roles) for row in parties]}
+
+    items, cursor = _visible_page(payload, actor, tokens, "active-identity-link-cursor", EDGE, {
+        "practice": practice, "party_a": ["in", sorted(group)], "ended_at": ["is", "not set"],
+    }, project, anchor=patient_id)
+    audit.record_event(actor, action="list_active_identity_links", request_id=request_id, subjects=[
+        patient_id, *(item["edge_id"] for item in items),
+        *(party["party_id"] for item in items for party in item["parties"]),
+    ])
+    return {"items": items, "next_cursor": cursor}
 
 
 def read_review(payload, practice, request_id, *, tokens):

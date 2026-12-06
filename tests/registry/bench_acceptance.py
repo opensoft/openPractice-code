@@ -851,6 +851,8 @@ if __name__ == PROBE_MODULE:
             assert_dated_audit_evidence(frappe, audit, patient_id)
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
+        elif action.startswith(("seed-independent-guarantor:", "inspect-guarded-removal:")):
+            guarded_removal_fixture(frappe, audit, action, patient_id)
         elif action in {"seed-hard-delete-grants", "seed-clear-lifetime", "seed-refreshed-lifetime", "seed-historical-ehr",
                         "seed-conflicting-ledger",
                         "seed-expired-lifetime", "seed-unknown-lifetime", "seed-historical-edge",
@@ -2036,6 +2038,7 @@ def check_http(base_url, site, sites_path):
     check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
     check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
     check_hard_delete_eligibility(registrar, office_staff, other_staff, manager, sites_path)
+    check_hard_delete_removal(registrar, office_staff, manager)
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
@@ -2173,6 +2176,60 @@ def check_hard_delete_eligibility(registrar, verifier, ungranted, manager, sites
     finally:
         frappe.destroy()
     print("PASS: Named hard-delete eligibility refuses lifetime activity, missing evidence, and a concurrent hold")
+
+
+def check_hard_delete_removal(registrar, verifier, manager):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    practice = scope["practice_id"]
+
+    def register(label):
+        identity = {"practice_id": practice, "legal_name": {"single": f"Synthetic Removal {label}"},
+                    "birth_date": SYNTHETIC_DOB}
+        match = api_ok(registrar, "search_candidates", identity)
+        return api_ok(registrar, "register_patient", {
+            **identity, **scope, "administrative_sex": "unknown", "registration_mode": "new_party",
+            "match_check": match["match_check"],
+        }, key="synthetic-removal-register-" + label)
+
+    for label in ("Standalone", "Guarantor"):
+        patient = register(label)
+        patient_id = patient["patient_id"]
+        target = {"practice_id": practice, "patient_id": patient_id}
+        if label == "Guarantor":
+            child = register("Dependent")
+            run_audit_fixture(manager, "seed-independent-guarantor:" + child["patient_id"], patient_id=patient_id)
+        changed = api_ok(registrar, "change_patient_fact", fact_request(
+            target, patient["revision"], "email", "2025-02-14",
+            values={"address": "synthetic-patient-only@registry.test"},
+        ), key="synthetic-removal-patient-contact-" + label)
+        run_audit_fixture(manager, "seed-clear-lifetime", patient_id=patient_id)
+        request = {**target, "expected_revision": changed["revision"], "reason_code": "recorded_in_error"}
+        opened = api_ok(registrar, "open_review", {
+            "practice_id": practice, "kind": "hard_delete",
+            "proposed_action": {key: value for key, value in request.items() if key != "practice_id"},
+        }, key="synthetic-removal-review-" + label)
+        comparison = api_ok(verifier, "read_review", {
+            "practice_id": practice, "kind": "hard_delete", "review_id": opened["review_id"],
+        })
+        assert comparison["can_confirm_eligibility"] and comparison["removal_scope"]
+        command = {**request, "review_id": opened["review_id"], "review_revision": opened["review_revision"],
+                   "confirmed_scope": True, "comparison": comparison["comparison"]}
+        key = "synthetic-removal-command-" + label
+        receipt = api_ok(verifier, "hard_delete_patient", command, key=key)
+        assert receipt["patient_id"] == patient_id and receipt["tombstone_id"]
+        assert receipt["backup_copies"] == "age_out_on_backup_schedule"
+        assert receipt["removal_scope"] == comparison["removal_scope"]
+        assert bool(receipt["removal_scope"]["retained"]) == (label == "Guarantor")
+        assert api_ok(verifier, "hard_delete_patient", command, key=key) == receipt
+        api_error(verifier, "hard_delete_patient", {**command, "confirmed_scope": False},
+                  status=409, code="idempotency_conflict", key=key)
+        api_error(registrar, "read_patient", target, status=404, code="not_found")
+        assert "synthetic-patient-only@registry.test" not in json.dumps(receipt)
+        if label == "Guarantor":
+            remaining = api_ok(registrar, "read_patient", {"practice_id": practice, "patient_id": child["patient_id"]})
+            assert remaining["guarantor"] == {"party_id": patient["party_id"], "relationship": "parent"}
+        run_audit_fixture(manager, "inspect-guarded-removal:" + patient["party_id"], patient_id=patient_id)
+    print("PASS: Guarded hard deletion removes an eligible role and preserves an independent guarantor")
 
 
 def check_registration_race(registrar, password, sites_path):
@@ -4842,6 +4899,59 @@ def seed_hard_delete_evidence(frappe, audit, action, patient_id):
         else:
             insert_fixture(frappe, "Registry Retirement Evidence", name,
                            practice=practice, patient=patient_id, ehr_state="none", **fields)
+
+
+def guarded_removal_fixture(frappe, audit, action, patient_id):
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    bound = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP},
+                               ["name", "primary_office"], as_dict=True, for_update=True)
+    practice, office = bound.name, bound.primary_office
+    kind, argument = action.split(":", 1)
+    if kind == "seed-independent-guarantor":
+        party = frappe.db.get_value("Registry Patient Role", {"practice": practice, "name": patient_id}, "party")
+        child = frappe.db.get_value("Registry Patient Role", {"practice": practice, "name": argument}, "name")
+        assert party and child and child != patient_id
+        account = insert_fixture(frappe, "Registry Guarantor Account", patient_id + "-independent-account",
+                                 practice=practice, party=party, contact_kind="email",
+                                 contact_value="synthetic-independent@registry.test")
+        insert_fixture(frappe, "Registry Guarantor Assignment", patient_id + "-independent-assignment",
+                       practice=practice, patient=child, guarantor_party=party, account_ref=account.name,
+                       relationship="parent", effective_on="2025-01-01")
+        actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=office,
+                                    capability="patient.read", for_update=True)
+        audit.record_event(actor, action="synthetic_independent_account", request_id="synthetic-removal-seed",
+                           subjects=[account.name, party], after={"address": account.contact_value},
+                           value_owner=account.name)
+        audit.commit_and_anchor(practice)
+        return
+
+    party = argument
+    assert not frappe.db.exists("Registry Patient Role", patient_id)
+    assert not frappe.db.exists("Registry Contact Version", {"patient": patient_id})
+    assert not frappe.db.exists("Registry Retirement Evidence", {"patient": patient_id})
+    account = frappe.db.get_value("Registry Guarantor Account", {"practice": practice, "party": party}, "name")
+    assert bool(frappe.db.exists("Registry Party", party)) == bool(account)
+    events = [json.loads(row.metadata) for row in frappe.get_all(
+        "Registry Audit Event", filters={"practice": practice}, fields=["metadata"],
+    )]
+    tombstone, = [event for event in events if event["action"] == "tombstone_patient" and patient_id in event["subjects"]]
+    redaction, = [event for event in events if event["event_id"] == tombstone["redaction_id"]]
+    assert redaction["redactions"]
+    for ref in redaction["redactions"]:
+        assert not frappe.db.exists("Registry Audit Value", ref["value_id"])
+        assert not frappe.db.exists("Registry Audit Key", ref["value_id"])
+    if account:
+        retained, = [event for event in events if account in event["subjects"]
+                     and event["action"] == "synthetic_independent_account"]
+        assert audit._decrypt_value(practice, retained["values"]["after"]) == {
+            "address": "synthetic-independent@registry.test",
+        }
+    restored = audit.removal_record(practice, tombstone["event_id"])
+    assert restored["tombstone"]["event_id"] == tombstone["event_id"]
+    assert [row["event_id"] for row in restored["events"]] == [redaction["event_id"], tombstone["event_id"]]
+    assert "synthetic-patient-only@registry.test" not in json.dumps(restored)
+    audit.verify_practice(practice)
 
 
 def assert_sanctioned_redaction(frappe, audit):

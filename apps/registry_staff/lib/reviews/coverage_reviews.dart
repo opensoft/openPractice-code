@@ -15,12 +15,14 @@ class CoverageReviews extends StatefulWidget {
     required this.api,
     required this.office,
     this.notices = false,
+    this.practiceNotices = false,
     super.key,
   });
 
   final RegistryApi api;
   final Record office;
   final bool notices;
+  final bool practiceNotices;
 
   @override
   State<CoverageReviews> createState() => _CoverageReviewsState();
@@ -37,7 +39,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
 
   Record get scope => {
     'practice_id': widget.office['practice_id'],
-    'office_id': widget.office['office_id'],
+    if (!widget.practiceNotices) 'office_id': widget.office['office_id'],
   };
 
   @override
@@ -189,7 +191,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
           [
             'Reference $shortReference',
             if (_dueLabel(item).isNotEmpty) _dueLabel(item),
-          ].join(' · '),
+          ].join(' Â· '),
         ),
         trailing: TextButton(
           onPressed: busy ? null : () => _view(item),
@@ -205,13 +207,15 @@ class _CoverageReviewsState extends State<CoverageReviews> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'One-person coverage review',
+              widget.practiceNotices
+                  ? 'One-person owner review'
+                  : 'One-person coverage review',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             Text(_dueLabel(item)),
             for (final member in roster)
               Text(
-                '${member['roster_id']} · ${(member['roles'] as List).join(', ')}',
+                '${member['roster_id']} Â· ${(member['roles'] as List).join(', ')}',
               ),
             TextButton(
               onPressed: busy ? null : () => _acknowledge(item),
@@ -226,7 +230,13 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: Text(widget.notices ? 'Accountant notices' : 'Coverage reviews'),
+      title: Text(
+        widget.practiceNotices
+            ? 'Owner accountant notices'
+            : widget.notices
+            ? 'Accountant notices'
+            : 'Coverage reviews',
+      ),
     ),
     body: Center(
       child: ConstrainedBox(

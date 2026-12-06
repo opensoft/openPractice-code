@@ -407,8 +407,14 @@ def list_links(actor, *, after, request_id):
                                  "source_ref", "first_record", "audit_event"])
     audit.record_event(actor, action="read_owner_links", request_id=request_id,
                        subjects=[row.name for row in rows])
-    return {"items": [_project(row, _ending(actor.practice_id, row.name), _latest_change(actor.practice_id, row.name))
-                      for row in rows], "next_cursor": cursor}
+    return {
+        "items": [
+            {**_project(row, _ending(actor.practice_id, row.name), _latest_change(actor.practice_id, row.name)),
+             "requires_own_review": row.owner_party == actor.party_id}
+            for row in rows
+        ],
+        "next_cursor": cursor,
+    }
 
 
 def list_changes(actor, link_id, *, after_sequence, request_id):

@@ -717,21 +717,15 @@ def _decide_owner_link_review(payload, practice, request_id):
     )
 
 
-def _owner_notice_reader(practice, *, for_update=False):
-    try:
-        return owner_reviews.reviewer(practice, for_update=for_update)
-    except ApiFault as error:
-        if error.code != "permission_denied":
-            raise
-    actor = owner_links.notice_reader(practice, for_update=for_update)
-    if actor.role != reviews.ACCOUNTANT_ROLE:
-        raise ApiFault(403, "permission_denied")
-    return actor
+def _list_owner_link_reviews(payload, practice, request_id):
+    closed_fields(payload, {"practice_id"}, {"after"})
+    actor = owner_reviews.reviewer(practice, for_update=True)
+    return owner_reviews.list_reviews(actor, after=payload.get("after"), tokens=_handle_key(), request_id=request_id)
 
 
 def _list_owner_notice_work(payload, practice, request_id):
     closed_fields(payload, {"practice_id"}, {"after"})
-    actor = _owner_notice_reader(practice, for_update=True)
+    actor = owner_reviews.notice_work_reader(practice, for_update=True)
     return owner_notices.list_work(actor, after=payload.get("after"), request_id=request_id)
 
 
@@ -886,6 +880,11 @@ def open_owner_link_review(request=None):
 
 
 @frappe.whitelist(methods=["POST"])
+def list_owner_link_reviews(request=None):
+    return _response(_list_owner_link_reviews, None, preflight=owner_reviews.reviewer)
+
+
+@frappe.whitelist(methods=["POST"])
 def read_owner_link_review(request=None):
     return _response(_read_owner_link_review, None, preflight=owner_reviews.reviewer)
 
@@ -897,7 +896,7 @@ def decide_owner_link_review(request=None):
 
 @frappe.whitelist(methods=["POST"])
 def list_owner_notice_work(request=None):
-    return _response(_list_owner_notice_work, None, preflight=_owner_notice_reader)
+    return _response(_list_owner_notice_work, None, preflight=owner_reviews.notice_work_reader)
 
 
 @frappe.whitelist(methods=["POST"])

@@ -29,6 +29,18 @@ def reviewer(practice, *, for_update=False):
     raise ApiFault(403, "permission_denied")
 
 
+def notice_work_reader(practice, *, for_update=False):
+    try:
+        return reviewer(practice, for_update=for_update)
+    except ApiFault as error:
+        if error.code != "permission_denied":
+            raise
+    actor = owner_links.notice_reader(practice, for_update=for_update)
+    if actor.role != reviews.ACCOUNTANT_ROLE:
+        raise ApiFault(403, "permission_denied")
+    return actor
+
+
 def _route(practice, proposer_id, subject_party, reason):
     error = reason == "recorded_in_error"
 
@@ -111,6 +123,27 @@ def _load(actor, review_id, tokens, *, decision=False):
     if decision and route and (actor.roster_id != route.owner or route.mode not in ("independent", "one_person")):
         raise ApiFault(409, "action_held")
     return item, owner, route, proposal
+
+
+def list_reviews(actor, *, after, tokens, request_id):
+    """List a bounded page of pending proposals visible under the current route."""
+    scope = [actor.practice_id, actor.roster_id]
+    cursor = tokens.open(after, "owner-review-cursor", scope)["after"] if after is not None else None
+    rows, more = owner_links.page(
+        REVIEW, {"practice": actor.practice_id, "state": "pending"}, after=cursor, fields=["name"],
+    )
+    items = []
+    for row in rows:
+        try:
+            item, _, route, _ = _load(actor, row.name, tokens)
+        except ApiFault as error:
+            if error.code not in ("not_found", "action_held"):
+                raise
+            continue
+        items.append(reviews.review_summary(item, route))
+    audit.record_event(actor, action="list_owner_link_reviews", request_id=request_id,
+                       subjects=[item["review_id"] for item in items])
+    return {"items": items, "next_cursor": tokens.seal("owner-review-cursor", scope, {"after": more}) if more else None}
 
 
 def read_review(actor, review_id, *, tokens, request_id):

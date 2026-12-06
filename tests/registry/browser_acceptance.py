@@ -7,8 +7,8 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from bench_acceptance import (
-    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, OFFICE_REGISTRAR, OTHER_REGISTRAR,
-    REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
+    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, FUTURE_SCOPE_ENTITY, OFFICE_REGISTRAR,
+    OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
 )
 
 
@@ -23,7 +23,7 @@ STAGES = (
 )
 
 
-def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE):
+def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY):
     context = browser.new_context(
         base_url=BASE, extra_http_headers={"X-Frappe-Site-Name": SITE},
         viewport={"width": 1440, "height": 1500},
@@ -44,13 +44,13 @@ def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE):
     assert response.ok and "no-store" in response.headers.get("cache-control", "")
     expect(page).to_have_url(re.compile("/registry-staff$"))
     if user != SETUP_ONLY:
-        select_office(page, office)
+        select_office(page, office, practice=practice)
     return context, page
 
 
-def select_office(page, office=SCOPE_OFFICE):
+def select_office(page, office=SCOPE_OFFICE, *, practice=SCOPE_ENTITY):
     page.get_by_role("button", name=re.compile("^Practice and office")).click()
-    primary = re.compile(rf"^{re.escape(SCOPE_ENTITY)}.*{re.escape(office)}$")
+    primary = re.compile(rf"^{re.escape(practice)}.*{re.escape(office)}$")
     page.get_by_role("menuitem", name=primary).click()
 
 
@@ -605,6 +605,94 @@ def verify_coverage_review_office(browser):
     print("Registry staff browser passed own coverage submission, masked approval and accountant acknowledgement.")
 
 
+def verify_owner_workspace(browser):
+    def open_as(user):
+        return open_staff(browser, user, practice=FUTURE_SCOPE_ENTITY)
+
+    def record(page, party, day):
+        button(page, "Record owner").click()
+        field(page, "Owner party reference", party)
+        field(page, "First active date (YYYY-MM-DD)", day)
+        field(page, "Evidence reference", "synthetic-browser-owner-source")
+        return click_method(page, "Save owner record", "change_owner_link")
+
+    def owner_card(page, link):
+        reference = link["owner_link_id"][-8:]
+        return page.get_by_role("group", name=re.compile(f"^Ownership record {reference}"))
+
+    def review(page, ticket, *, can_decide):
+        queue = click_method(page, "Owner reviews", "list_owner_link_reviews")
+        selected, = queue["items"]
+        assert selected["review_id"] == ticket["review_id"] and "proposal" not in selected
+        detail = click_method(page, "View owner review", "read_owner_link_review")
+        assert detail["can_decide"] is can_decide
+
+    context, page = open_as(REGISTRAR)
+    try:
+        click_method(page, "Practice owners", "list_owner_links")
+        own = record(page, OWNER_SOLE_PARTY, "2025-11-01")
+        owner_card(page, own).get_by_role("button", name="Correct start date").click()
+        field(page, "First active date (YYYY-MM-DD)", "2025-11-02")
+        field(page, "Evidence reference", "synthetic-browser-owner-date")
+        proposed = click_method(page, "Submit for review", "open_owner_link_review")
+        assert proposed["status"] == "pending" and proposed["route"] == "independent"
+        page.reload()
+        select_office(page, practice=FUTURE_SCOPE_ENTITY)
+        review(page, proposed, can_decide=False)
+        expect(button(page, "Approve owner review")).to_have_count(0)
+        expect(button(page, "Reject owner review")).to_have_count(0)
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_as(OFFICE_REGISTRAR)
+    try:
+        review(page, proposed, can_decide=True)
+        result = click_method(page, "Reject owner review", "decide_owner_link_review")
+        assert result["status"] == "rejected"
+    finally:
+        context.close()
+
+    context, page = open_as(REGISTRAR)
+    try:
+        links = click_method(page, "Practice owners", "list_owner_links")
+        saved, = [item for item in links["items"] if item["owner_link_id"] == own["owner_link_id"]]
+        assert saved["effective_on"] == "2025-11-01" and saved["requires_own_review"]
+        added = record(page, OWNER_BROWSER_PARTY, "2025-11-01")
+        owner_card(page, added).get_by_role("button", name="End ownership").click()
+        field(page, "First inactive date (YYYY-MM-DD)", "2025-12-01")
+        field(page, "Evidence reference", "synthetic-browser-owner-error-evidence")
+        page.get_by_role("button", name=re.compile("^Ending reason")).click()
+        page.get_by_role("menuitem", name="Recorded in error", exact=True).click()
+        field(page, "Describe the ownership error", "Synthetic owner registration correction")
+        error_review = click_method(page, "Submit for review", "open_owner_link_review")
+        assert error_review["status"] == "pending"
+    finally:
+        context.close()
+
+    context, page = open_as(OFFICE_REGISTRAR)
+    try:
+        review(page, error_review, can_decide=True)
+        result = click_method(page, "Approve owner review", "decide_owner_link_review")
+        assert result["status"] == "approved"
+    finally:
+        context.close()
+
+    context, page = open_as(OTHER_REGISTRAR)
+    try:
+        expect(button(page, "Practice owners")).to_have_count(0)
+        expect(button(page, "Owner reviews")).to_have_count(0)
+        expect(button(page, "Search patients")).to_have_count(0)
+        work = click_method(page, "Owner notice work", "list_owner_notice_work")
+        assert work["items"] and {item["review_id"] for item in work["items"]} == {error_review["review_id"]}
+        assert all(set(item) == {"work_id", "review_id", "owner_roster", "status"} for item in work["items"])
+        expect(page.get_by_text("Notice undelivered", exact=True).first).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed owner recording, independent rejection and approval, and accountant oversight.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -670,6 +758,7 @@ def main():
 
         verify_patient_communication(browser, patient["patient_id"])
         verify_coverage_review_office(browser)
+        verify_owner_workspace(browser)
         verify_existing_guarantor_assignment(browser, patient["patient_id"], parent_party)
         verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])

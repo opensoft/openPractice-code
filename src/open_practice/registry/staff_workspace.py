@@ -2,6 +2,7 @@
 
 import frappe
 
+from . import owner_links, owner_reviews
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
@@ -9,6 +10,7 @@ from .guarantors import READ_CAPABILITY as GUARANTOR_READ_CAPABILITY
 from .reviews import ACCOUNTANT_CAPABILITY, ACCOUNTANT_ROLE, CAPABILITY as COVERAGE_CAPABILITY
 from .privacy import RESOLVE_CAPABILITY, UPDATE_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
+from .transport import ApiFault
 
 
 def _actor(practice, capability, office=None):
@@ -20,6 +22,33 @@ def _actor(practice, capability, office=None):
 
 def _allows(practice, capability, office=None):
     return _actor(practice, capability, office) is not None
+
+
+def _owner_access(practice, authorize):
+    try:
+        return authorize(practice)
+    except frappe.PermissionError:
+        return None
+    except ApiFault as error:
+        if error.code != "permission_denied":
+            raise
+        return None
+
+
+def _owner_actions(practice):
+    manager = _owner_access(practice, owner_links.manager)
+    reviewer = _owner_access(practice, owner_reviews.reviewer)
+    notice_actor = _owner_access(practice, owner_links.notice_reader)
+    accountant = _actor(practice, ACCOUNTANT_CAPABILITY)
+    return {
+        "can_manage_owners": manager is not None,
+        "can_review_owners": reviewer is not None,
+        "can_read_owner_notices": notice_actor is not None,
+        "can_read_owner_notice_work": reviewer is not None or (
+            notice_actor is not None and notice_actor.role == ACCOUNTANT_ROLE
+        ),
+        "can_acknowledge_owner_review": accountant is not None and accountant.role == ACCOUNTANT_ROLE,
+    }
 
 
 def list_contexts(user):
@@ -45,14 +74,17 @@ def list_contexts(user):
             SETUP, {"name": bound.setup_source, "connection_status": CONNECTED},
             ("legal_entity_name", "office_name"), as_dict=True,
         )
-        if not setup:
+        if not setup or not offices:
             continue
+        owner_office = bound.primary_office if bound.primary_office in offices else offices[0]
+        owner_actions = _owner_actions(practice)
         for office in offices:
             search = wide_search or _allows(practice, "patient.search", office)
             coverage_review = _allows(practice, COVERAGE_CAPABILITY, office)
             accountant = _actor(practice, ACCOUNTANT_CAPABILITY, office)
             acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
-            if not (search or coverage_review or acknowledge):
+            actions = owner_actions if office == owner_office else {}
+            if not (search or coverage_review or acknowledge or any(actions.values())):
                 continue
             contexts.append({
                 "practice_id": practice, "office_id": office,
@@ -65,6 +97,7 @@ def list_contexts(user):
                 "can_read": _allows(practice, "patient.read", office),
                 "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
                 "can_schedule": _allows(practice, "session.schedule", office),
+                **actions,
             })
     return contexts
 

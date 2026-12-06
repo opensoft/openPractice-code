@@ -32,6 +32,7 @@ AUTHORITY_PEER_GRANT = "synthetic-own-coverage-peer-grant"
 AUTHORITY_ACCOUNTANT = "synthetic-outside-accountant"
 AUTHORITY_NOTICE_GRANT = "synthetic-own-coverage-accountant-grant"
 AUTHORITY_STAFF_GRANT = "synthetic-conflicting-accountant-role"
+OWNER_BROWSER_PARTY = "synthetic-browser-owner-party"
 OWNER_MANAGER_PARTY = "synthetic-registered-practice-actor"
 OWNER_SOLE_PARTY = "synthetic-sole-owner-party"
 OWNER_SOLE_ROSTER = "synthetic-sole-owner-roster"
@@ -70,6 +71,7 @@ FUTURE_SETUP = "synthetic-future-practice-setup"
 SCOPE_OFFICE = "Synthetic primary office"
 SCOPE_ADDRESS = "1 Synthetic Way"
 SCOPE_ENTITY = "Synthetic Binding Practice LLC"
+FUTURE_SCOPE_ENTITY = "Synthetic Owner Review Practice LLC"
 SCOPE_SITE = "synthetic-openhr"
 SCOPE_COMPANY = "Synthetic linked Company"
 BOUND_SCOPE_FILE = Path(__file__).with_name("registry-bound-scope.json")
@@ -313,7 +315,8 @@ def seed(site, sites_path):
             insert_fixture(
                 frappe, "OpenPractice Practice Setup", name,
                 practice_admin=owner, office_name=SCOPE_OFFICE, office_address=SCOPE_ADDRESS,
-                legal_entity_name=SCOPE_ENTITY, practice_type="Group", request_id=f"{name}-company-request",
+                legal_entity_name=SCOPE_ENTITY if name == LEGACY_SETUP else FUTURE_SCOPE_ENTITY,
+                practice_type="Group", request_id=f"{name}-company-request",
             )
         # Model a connected setup already persisted by the older application before the registry existed.
         frappe.db.set_value(
@@ -533,6 +536,10 @@ def verify_setup_binding(site, sites_path):
                        practice=fresh.name, party_id=OWNER_OTHER_PARTY, actor_kind="human", active=1)
         insert_fixture(frappe, "Registry Staff Grant", OWNER_OTHER_GRANT, roster_binding=OWNER_OTHER_ROSTER,
                        role="practice_manager", capability=OWNER_WRITE, active=0)
+        browser_owner = parse_identity({"single": "Synthetic Browser Owner"}, SYNTHETIC_DOB)
+        insert_fixture(frappe, "Registry Party", OWNER_BROWSER_PARTY, practice=fresh.name, kind="person",
+                       legal_name_json=json.dumps(browser_owner["legal_name"]), legal_name_key=browser_owner["match_key"],
+                       birth_date=browser_owner["birth_date"])
         initialize_practice_anchor(fresh.name)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name

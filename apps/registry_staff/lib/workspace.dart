@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'patients/record.dart';
 import 'registry_api.dart';
 import 'reviews/coverage_reviews.dart';
+import 'reviews/owner_workspace.dart';
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
@@ -150,6 +151,36 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       MaterialPageRoute<void>(
         builder: (_) =>
             CoverageReviews(api: widget.api, office: scope!, notices: notices),
+      ),
+    );
+  }
+
+  void _openOwnerPage(OwnerPage page) {
+    final office = scope!;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => OwnerWorkspace(
+          api: widget.api,
+          office: office,
+          page: page,
+          onAccessLost: () {
+            if (mounted) setState(_clearSession);
+          },
+        ),
+      ),
+    );
+  }
+
+  void _openOwnerAccountantNotices() {
+    final office = scope!;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CoverageReviews(
+          api: widget.api,
+          office: office,
+          notices: true,
+          practiceNotices: true,
+        ),
       ),
     );
   }
@@ -622,6 +653,29 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                         ),
                     ],
                   ),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    for (final item in const [
+                      ('can_manage_owners', OwnerPage.links),
+                      ('can_review_owners', OwnerPage.reviews),
+                      ('can_read_owner_notices', OwnerPage.notices),
+                      ('can_read_owner_notice_work', OwnerPage.work),
+                    ])
+                      if (scope?[item.$1] == true)
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => _openOwnerPage(item.$2),
+                          child: Text(item.$2.title),
+                        ),
+                    if (scope?['can_acknowledge_owner_review'] == true)
+                      TextButton(
+                        onPressed: busy ? null : _openOwnerAccountantNotices,
+                        child: const Text('Owner accountant notices'),
+                      ),
+                  ],
+                ),
                 if (scope?['can_search'] != false)
                   ..._searchAndSchedule(active),
               ] else if (!busy && error == null)

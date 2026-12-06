@@ -9,6 +9,7 @@ from playwright.sync_api import expect, sync_playwright
 from bench_acceptance import (
     AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, FUTURE_SCOPE_ENTITY, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
+    SYSTEM_MANAGER, HttpSession, run_audit_fixture,
 )
 
 
@@ -707,7 +708,25 @@ def verify_owner_workspace(browser):
         assert_no_browser_storage(page)
     finally:
         context.close()
+    sample = work["items"][0]
+    fixture = HttpSession(BASE, SITE)
+    fixture.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+    run_audit_fixture(fixture, "age-owner-delivery", patient_id=sample["work_id"])
+    context, page = open_as(REGISTRAR)
+    try:
+        overdue = click_method(page, "Overdue owner work", "list_owner_escalations")
+        item, = overdue["items"]
+        assert item["work_id"] == sample["work_id"] and item["kind"] == "owner_delivery"
+        reference = item["work_id"][-8:]
+        row = page.get_by_role("group", name=re.compile(f"^Overdue work {reference}"))
+        expect(row).to_be_visible()
+        assert "Notice undelivered" in row.aria_snapshot()
+        expect(button(page, "Approve owner review")).to_have_count(0)
+        expect(button(page, "Reject owner review")).to_have_count(0)
+    finally:
+        context.close()
     print("Registry staff browser passed owner recording, independent rejection and approval, and accountant oversight.")
+    print("Registry staff browser passed scoped overdue ownership work with no decision controls.")
 
 
 def main():

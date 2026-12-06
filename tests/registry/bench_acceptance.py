@@ -432,6 +432,9 @@ def verify_setup_binding(site, sites_path):
             frappe, "Registry Staff Grant", "synthetic-guarantor-relationship-read", roster_binding=GUARANTOR_READER_BINDING,
             role="guarantor_reader", capability="patient.guarantor.read", office=scope.primary_office, active=1,
         )
+        insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-oversight-only",
+                       roster_binding=GUARANTOR_READER_BINDING, role="controller_or_office_manager",
+                       capability="practice.work.read", active=1)
         insert_fixture(frappe, "Registry Office", OTHER_GUARANTOR_OFFICE, practice=scope.name, active=1)
         payer = parse_identity({"single": "Synthetic Denver Payer"}, SYNTHETIC_DOB)
         insert_fixture(
@@ -823,6 +826,15 @@ if __name__ == PROBE_MODULE:
             assert_owner_notice_delivery(frappe, patient_id)
         elif action == "reconcile-owner-notice-delivery":
             assert_owner_notice_reconciliation(frappe, patient_id)
+        elif action in {"age-owner-review", "age-owner-acknowledgement", "age-owner-delivery"}:
+            doctype = {
+                "age-owner-review": "Registry Owner Link Review",
+                "age-owner-acknowledgement": "Registry Review Notice",
+                "age-owner-delivery": "Registry Owner Notice Work",
+            }[action]
+            assert frappe.db.exists(doctype, patient_id)
+            frappe.db.set_value(doctype, patient_id, "due_at", "2025-01-01 12:00:00")
+            frappe.db.commit()
         elif action == "inspect-dated-owner-link-changes":
             from open_practice.registry.owner_links import active_owners
 
@@ -1258,7 +1270,7 @@ def check_http(base_url, site, sites_path):
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
-    check_owner_ending_review(registrar, office_staff, own_staff, other_staff, manager)
+    check_owner_ending_review(registrar, office_staff, own_staff, other_staff, role_reader, manager)
     check_owner_link_changes(registrar, office_staff, own_staff, other_staff, manager)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
@@ -1344,7 +1356,7 @@ def check_registration_race(registrar, password, sites_path):
     print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
 
 
-def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, audit_tester):
+def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, oversight, audit_tester):
     scopes = json.loads(OWNER_SCOPE_FILE.read_text(encoding="utf-8"))
     fresh = {"practice_id": scopes["fresh_practice_id"]}
 
@@ -1368,6 +1380,15 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     def decision(scope, item, value):
         return {**scope, "review_id": item["review_id"], "review_revision": item["review_revision"],
                 "decision": value}
+
+    def escalations(session, scope):
+        return api_ok(session, "list_owner_escalations", scope)["items"]
+
+    def verify_escalation(item, *, kind, work_id, owner_roster, status):
+        assert item == {
+            "kind": kind, "work_id": work_id, "owner_roster": owner_roster,
+            "status": status, "due_at": "2025-01-01T12:00:00Z",
+        }
 
     owner = record(OWNER_SOLE_PARTY, "2025-04-01", "synthetic-reviewed-owner-a")
     proposed = ending(fresh, owner, "2025-05-01")
@@ -1400,10 +1421,16 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     assert read_ending(fresh, second)["effective_through"] == "2025-06-30"
     notice, = api_ok(accountant, "list_review_notices", fresh)["items"]
     assert notice["status"] == "open" and OWNER_OTHER_ROSTER in {row["roster_id"] for row in notice["roster"]}
+    assert escalations(manager, fresh) == []
+    run_audit_fixture(audit_tester, "age-owner-acknowledgement", patient_id=notice["notice_id"])
+    overdue_ack, = escalations(manager, fresh)
+    verify_escalation(overdue_ack, kind="owner_acknowledgement", work_id=notice["notice_id"],
+                      owner_roster=OWNER_ACCOUNTANT, status="open")
     assert api_ok(accountant, "acknowledge_review_notice", {
         **fresh, "notice_id": notice["notice_id"],
     })["status"] == "acknowledged"
     assert api_ok(accountant, "list_review_notices", fresh)["items"] == []
+    assert escalations(manager, fresh) == []
 
     scope = {"practice_id": scopes["practice_id"]}
     coowner = next(row for row in api_ok(manager, "list_owner_links", scope)["items"]
@@ -1412,6 +1439,18 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
                "mistake_description": "Synthetic ownership record entered for the wrong party"}
     pending = api_ok(manager, "open_owner_link_review", mistake, key="synthetic-open-owner-error-ending")
     assert pending["status"] == "pending" and pending["route"] == "independent"
+    assert escalations(manager, scope) == []
+    run_audit_fixture(audit_tester, "age-owner-review", patient_id=pending["review_id"])
+    overdue_review, = escalations(manager, scope)
+    verify_escalation(overdue_review, kind="owner_review", work_id=pending["review_id"],
+                      owner_roster=pending["owner_roster"], status="pending")
+    assert escalations(oversight, scope) == [overdue_review]
+    assert escalations(manager, fresh) == []
+    api_error(accountant, "list_owner_escalations", scope, status=403, code="permission_denied")
+    api_error(oversight, "list_owner_escalations", fresh, status=403, code="permission_denied")
+    api_error(oversight, "decide_owner_link_review", decision(scope, pending, "approve"),
+              status=403, code="permission_denied")
+    assert read_ending(scope, coowner)["effective_through"] is None
     api_error(manager, "decide_owner_link_review", decision(scope, pending, "approve"),
               status=409, code="action_held")
     api_error(recorded_owner, "read_owner_link_review", {**scope, "review_id": pending["review_id"]},
@@ -1419,6 +1458,7 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     rejected = api_ok(reviewer, "decide_owner_link_review", decision(scope, pending, "reject"))
     assert rejected["status"] == "rejected"
     assert read_ending(scope, coowner)["effective_through"] is None
+    assert escalations(manager, scope) == []
     run_audit_fixture(audit_tester, "seed-owner-notice-contact")
     next_review = api_ok(manager, "open_owner_link_review", mistake, key="synthetic-reopened-owner-error-ending")
     decision_command = decision(scope, next_review, "approve")
@@ -1430,6 +1470,13 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     assert "party_id" not in work and "destination" not in work and "mistake_description" not in work
     assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [work]
     assert api_ok(manager, "list_owner_notice_work", scope)["items"] == []
+    assert escalations(manager, scope) == []
+    run_audit_fixture(audit_tester, "age-owner-delivery", patient_id=work["work_id"])
+    overdue_delivery, = escalations(manager, scope)
+    verify_escalation(overdue_delivery, kind="owner_delivery", work_id=work["work_id"],
+                      owner_roster=work["owner_roster"], status="open")
+    assert escalations(oversight, scope) == [overdue_delivery]
+    assert api_ok(manager, "list_owner_notice_work", scope)["items"] == []
     run_audit_fixture(audit_tester, "inspect-owner-error-notice", patient_id=next_review["review_id"])
     run_audit_fixture(audit_tester, "exercise-owner-notice-delivery", patient_id=next_review["review_id"])
     follow_up, = api_ok(reviewer, "list_owner_notice_work", scope)["items"]
@@ -1437,6 +1484,8 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [follow_up]
     run_audit_fixture(audit_tester, "reconcile-owner-notice-delivery", patient_id=next_review["review_id"])
     assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == []
+    assert escalations(manager, scope) == []
+    print("PASS: Scoped owner escalations preserve signer authority, omit confidential values, and clear on disposition")
     print("PASS: Owner notice delivery rechecks contact restrictions, anchors receipts and reconciles without retransmission")
     run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
     print("PASS: Named owner-ending review, accountant acknowledgement, and confidential error notice disposition")

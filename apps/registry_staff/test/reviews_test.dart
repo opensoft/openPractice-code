@@ -337,4 +337,47 @@ void main() {
       );
     },
   );
+
+  testWidgets('overdue owner work is read-only and hides contact values', (
+    tester,
+  ) async {
+    await openOffice(tester, {'can_read_owner_escalations': true}, (
+      operation,
+      payload,
+    ) {
+      expect(operation, 'list_owner_escalations');
+      expect(payload, {'practice_id': 'synthetic-practice'});
+      return {
+        'items': [
+          {
+            'kind': 'owner_review',
+            'work_id': 'synthetic-review',
+            'owner_roster': 'synthetic-assigned-reviewer',
+            'status': 'pending',
+            'due_at': '2025-01-01T12:00:00Z',
+          },
+          {
+            'kind': 'owner_delivery',
+            'work_id': 'synthetic-owner-work',
+            'owner_roster': 'synthetic-decider',
+            'status': 'delivery_indeterminate',
+            'due_at': '2025-01-02T12:00:00Z',
+            'destination': 'synthetic-restricted-details',
+          },
+        ],
+      };
+    });
+    expect(find.text('Owner reviews'), findsNothing);
+    await tester.tap(find.text('Overdue owner work'));
+    await tester.pumpAndSettle();
+    expect(find.text('Owner review'), findsOneWidget);
+    expect(find.text('Delivery needs confirmation'), findsOneWidget);
+    expect(
+      find.textContaining('Assigned to synthetic-assigned-reviewer'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('synthetic-restricted-details'), findsNothing);
+    expect(find.text('Approve owner review'), findsNothing);
+    expect(find.text('Reject owner review'), findsNothing);
+  });
 }

@@ -655,6 +655,24 @@ if __name__ == PROBE_MODULE:
             assert detail["verified_by"] == proof.verifier
             assert detail["source_ref"] == proof.source_ref
             audit.verify_practice(practice)
+        elif action == "inspect-guarantor-assignment":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            rows = frappe.get_all(
+                "Registry Guarantor Assignment", filters={"practice": practice, "patient": patient_id},
+                fields=["name", "guarantor_party", "relationship", "effective_through", "account_ref"],
+                order_by="effective_on asc",
+            )
+            parent, self_signed = rows
+            assert parent.relationship == "parent" and self_signed.relationship == "self"
+            assert parent.effective_through is None
+            account = frappe.get_doc("Registry Guarantor Account", parent.account_ref)
+            assert (account.party, account.contact_kind, account.contact_value) == (
+                parent.guarantor_party, "email", "parent@registry.test",
+            )
+            assert frappe.db.get_value("Registry Guarantor Account", self_signed.account_ref, "party") == (
+                self_signed.guarantor_party
+            )
+            audit.verify_practice(practice)
         else:
             raise frappe.PermissionError("Unknown audit fixture check.")
         return {"passed": True}
@@ -830,7 +848,7 @@ def check_http(base_url, site):
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
     check_guarantor_reuse(registrar, office_staff, other_staff, manager)
-    check_guarantor_assignment(registrar, office_staff)
+    check_guarantor_assignment(registrar, office_staff, manager)
 
 
 
@@ -912,7 +930,7 @@ def check_guarantor_reuse(registrar, verifier, other_staff, manager):
     print("PASS: Verified guarantor reuse preserves party, relationship and named verifier audit")
 
 
-def check_guarantor_assignment(registrar, read_only):
+def check_guarantor_assignment(registrar, read_only, manager):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {
         "practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Child"},
@@ -945,7 +963,8 @@ def check_guarantor_assignment(registrar, read_only):
     guarantor, = api_ok(registrar, "search_candidates", parent_match)["guarantors"]
     assert guarantor["birth_date"] is None and "contact" not in guarantor
     api_error(registrar, "change_patient_fact",
-              {**proposed, "expected_revision": created["revision"], "effective_on": "2025-02-01"},
+              {**proposed, "expected_revision": created["revision"], "effective_on": "2025-02-01",
+               "action": "revise", "fact_id": parent["version_id"]},
               status=409, code="action_held", key="synthetic-assign-existing-name")
     replaced = api_ok(registrar, "change_patient_fact", fact_request(
         selection, created["revision"], "guarantor_assignment", "2025-03-01",
@@ -964,6 +983,7 @@ def check_guarantor_assignment(registrar, read_only):
     assert old["version_id"] == parent["version_id"] and old["effective_through"] == "2025-02-28"
     assert current["effective_on"] == "2025-03-01" and current["effective_through"] is None
     assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
+    run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
     print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
 
 

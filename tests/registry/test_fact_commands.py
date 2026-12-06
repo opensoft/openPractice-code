@@ -24,13 +24,14 @@ class DatedFactCommandTests(TestCase):
             "values": {"use": "home", "number": "+15550100100", "preferred": True},
         }
 
-    def test_separate_contact_and_coverage_grants(self):
+    def test_separate_contact_coverage_and_guarantor_grants(self):
         for kind in ("phone", "email", "postal_address"):
             self.assertEqual(fact_capability({"fact_kind": kind}), "patient.contact.update")
         self.assertEqual(fact_capability({"fact_kind": "coverage"}), "patient.coverage.update")
+        self.assertEqual(fact_capability({"fact_kind": "guarantor_assignment"}), "patient.guarantor.update")
 
     def test_deferred_kinds_hold_and_unknown_kinds_do_not_pass(self):
-        for kind, code in (("guarantor_assignment", "action_held"), ("notes", "invalid_request"),
+        for kind, code in (("communication_instruction", "action_held"), ("notes", "invalid_request"),
                            (["phone"], "invalid_request")):
             with self.subTest(kind=kind), self.assertRaises(ApiFault) as stopped:
                 fact_capability({"fact_kind": kind})

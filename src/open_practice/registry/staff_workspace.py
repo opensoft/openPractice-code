@@ -4,6 +4,7 @@ import frappe
 
 from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
+from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
 
 
@@ -72,4 +73,9 @@ def patient_actions(patient):
     coverage_actor = _actor(practice, "patient.coverage.update", office)
     if coverage_actor is not None and coverage_actor.party_id != patient["party_id"]:
         actions.append("coverage_update")
+    guarantor_actor = _actor(practice, GUARANTOR_CAPABILITY, office)
+    if guarantor_actor is not None and guarantor_actor.party_id not in {
+        patient["party_id"], patient["guarantor"]["party_id"],
+    }:
+        actions.append("guarantor_update")
     return actions

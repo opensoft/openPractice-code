@@ -18,7 +18,9 @@ def fact_capability(payload):
             return "patient.contact.update"
         if kind == "coverage":
             return "patient.coverage.update"
-        if kind in {"communication_instruction", "guarantor_assignment"}:
+        if kind == "guarantor_assignment":
+            return "patient.guarantor.update"
+        if kind == "communication_instruction":
             raise ApiFault(409, "action_held")
     raise ApiFault(400, "invalid_request")
 

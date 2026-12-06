@@ -88,7 +88,7 @@ def assert_no_browser_storage(page):
 def verify_record_editing(page, patient_id):
     initial = click_method(page, "Open patient record", "read_patient")
     assert initial["patient_id"] == patient_id
-    assert set(initial["staff_actions"]) == {"update", "contact_update", "coverage_update"}
+    assert set(initial["staff_actions"]) == {"update", "contact_update", "coverage_update", "guarantor_update"}
     button(page, "Edit demographics").click()
     field(page, "Preferred name", "Synthetic Preferred")
     updated = click_method(page, "Save demographics", "update_patient")
@@ -189,6 +189,42 @@ def verify_coverage_editing(page, patient_id):
     restored = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert restored["fact_id"] == created["fact_id"] and restored["active"] is True
     assert restored["values"]["member_id"] == "SYNTHETIC-CORRECTED"
+
+
+def verify_guarantor_assignment(page, patient_id):
+    click_method(page, "Hide version history", "read_patient")
+
+    def choose(label, option):
+        page.get_by_role("button", name=re.compile("^" + label)).click()
+        page.get_by_role("menuitem", name=option, exact=True).click()
+
+    button(page, "Change guarantor").click()
+    choose("Guarantor relationship", "Parent")
+    choose("Guarantor name format", "Single legal name")
+    field(page, "Guarantor single legal name", "Synthetic Browser Parent")
+    field(page, "Guarantor email or phone", "synthetic-parent@registry.test")
+    field(page, "Effective from (YYYY-MM-DD)", "2025-01-01")
+    assigned = click_method(page, "Save guarantor", "change_patient_fact")
+    assert assigned["patient_id"] == patient_id and assigned["fact"]["relationship"] == "parent"
+    expect(page.get_by_text("Synthetic Browser Parent (Parent)", exact=True)).to_be_visible()
+
+    button(page, "Change guarantor").click()
+    field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
+    replaced = click_method(page, "Save guarantor", "change_patient_fact")
+    assert replaced["fact"]["relationship"] == "self"
+    expect(page.get_by_text("Patient (self)", exact=True)).to_be_visible()
+
+    field(page, "As-of date (YYYY-MM-DD)", "2025-02-28")
+    historical = click_method(page, "View date", "read_patient")
+    assert historical["guarantor"]["party_id"] == assigned["fact"]["party_id"]
+    expect(page.get_by_text("Synthetic Browser Parent (Parent)", exact=True)).to_be_visible()
+    expect(button(page, "Change guarantor")).to_have_count(0)
+    history = click_method(page, "Show version history", "read_patient")
+    assert [row["version_id"] for row in history["guarantor_history"]] == [
+        assigned["fact"]["version_id"], replaced["fact"]["version_id"],
+    ]
+    expect(page.get_by_role("heading", name="Guarantor history")).to_be_visible()
+    print("Registry staff browser passed parent guarantor assignment, replacement and dated readback.")
 
 
 def verify_distinct_registration(browser, original_id):
@@ -299,6 +335,7 @@ def main():
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
         verify_record_editing(page, patient["patient_id"])
         verify_coverage_editing(page, patient["patient_id"])
+        verify_guarantor_assignment(page, patient["patient_id"])
         assert_no_browser_storage(page)
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()

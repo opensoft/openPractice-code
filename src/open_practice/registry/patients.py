@@ -98,7 +98,7 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
-def parse_identity(legal_name, birth_date):
+def parse_party_name(legal_name):
     """Preserve display spelling and compare the permitted exact-match parts."""
     name = _legal_name(legal_name)
     if "single" in name:
@@ -107,9 +107,12 @@ def parse_identity(legal_name, birth_date):
         comparison = ["structured", _match_part(name["family"]), _match_part(name["given"][0])]
     return {
         "legal_name": name,
-        "birth_date": _birth_date(birth_date),
         "match_key": sha256(_json(comparison).encode()).hexdigest(),
     }
+
+
+def parse_identity(legal_name, birth_date):
+    return {**parse_party_name(legal_name), "birth_date": _birth_date(birth_date)}
 
 
 def _language(value):
@@ -247,16 +250,21 @@ def _party_identity(data):
     }
 
 
-def create_patient(practice_id, office_id, data):
-    """Create a new party and one patient role in the caller's transaction."""
+def create_person(practice_id, data):
+    """Insert a person within the caller's authorized locked transaction."""
     import frappe
 
-    party = frappe.get_doc({
+    return frappe.get_doc({
         "doctype": "Registry Party",
         "practice": practice_id,
         "kind": "person",
         **_party_identity(data),
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
+
+
+def create_patient(practice_id, office_id, data):
+    """Create a new party and one patient role in the caller's transaction."""
+    party = create_person(practice_id, data)
     return _create_patient_role(practice_id, office_id, party.name, data)
 
 

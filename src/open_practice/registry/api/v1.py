@@ -7,7 +7,7 @@ from uuid import uuid4
 import frappe
 from frappe.utils import get_system_timezone
 
-from .. import audit, contacts, coverage, guarantor_registration, patients, receipts, sessions, staff_workspace
+from .. import audit, contacts, coverage, guarantor_registration, guarantors, patients, receipts, sessions, staff_workspace
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
 from ..tokens import RegistryTokens, canonical_json
@@ -165,7 +165,9 @@ def _read(payload, practice, request_id):
     as_of = parse_read_date(payload)
     if as_of is None:
         as_of = _practice_day(practice)
-    patient["guarantor"] = guarantor_registration.assignment(patient, as_of)
+    assignments = guarantors.timeline(patient)
+    selected_guarantor = guarantors.effective(patient, assignments, as_of)
+    patient["guarantor"] = {key: selected_guarantor[key] for key in ("party_id", "relationship")}
     include_history = payload.get("include_history", False)
     contact_view = contacts.project(patient, as_of=as_of, include_history=include_history)
     current_coverage = coverage.project(patient, as_of=as_of)
@@ -174,8 +176,12 @@ def _read(payload, practice, request_id):
     if include_history:
         patient["coverage_history"] = coverage.project(patient, as_of=as_of, include_history=True)
         groups.append(patient["coverage_history"])
+        patient["guarantor_history"] = [guarantors.history_view(row) for row in assignments]
+        groups.append(patient["guarantor_history"])
     if payload.get("include_staff_actions"):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
+        if "guarantor_update" in patient["staff_actions"] and "as_of" not in payload:
+            patient["guarantor_edit"] = guarantors.history_view(assignments[-1]) if assignments else None
         visible_payers = {
             row["values"]["payer_party_id"]
             for row in [*current_coverage, *patient.get("coverage_history", [])]
@@ -188,8 +194,19 @@ def _read(payload, practice, request_id):
         if can_choose:
             patient["coverage_payers"] = organizations
     versions = (fact["version_id"] for group in groups for fact in group)
-    other_party = [patient["guarantor"]["party_id"]] if patient["guarantor"]["relationship"] != "self" else []
-    _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *other_party, *versions])))
+    disclosed_guarantors = assignments if include_history else [selected_guarantor]
+    other_parties = [row["party_id"] for row in disclosed_guarantors if row["relationship"] != "self"]
+    current_assignment = [selected_guarantor["version_id"]] if "version_id" in selected_guarantor else []
+    editable_assignment = patient.get("guarantor_edit")
+    if editable_assignment is not None:
+        current_assignment.append(editable_assignment["version_id"])
+        if editable_assignment["relationship"] != "self":
+            other_parties.append(editable_assignment["party_id"])
+    if payload.get("include_staff_actions"):
+        patient["guarantor_names"] = guarantors.names(practice, other_parties)
+    _record(actor, "read_patient", request_id, list(dict.fromkeys([
+        patient["patient_id"], *other_parties, *current_assignment, *versions,
+    ])))
     return patient
 
 
@@ -352,7 +369,10 @@ def _change_fact(payload, practice, request_id):
     if not hmac.compare_digest(expected, patient["revision"]):
         raise ApiFault(409, "stale_revision")
 
-    if kind == "coverage":
+    if kind == "guarantor_assignment":
+        command.pop("fact_kind")
+        change = guarantors.change(patient, actor, _practice_day(practice), **command)
+    elif kind == "coverage":
         command.pop("fact_kind")
         change = coverage.change(patient, **command)
     else:

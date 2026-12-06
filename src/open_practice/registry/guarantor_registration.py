@@ -20,9 +20,14 @@ def candidates(practice, offices, identity, day, *, after=None, limit=26, party_
         "(party.birth_date = %s OR party.birth_date IS NULL)",
         "assignment.effective_on <= %s",
         "(assignment.effective_through IS NULL OR assignment.effective_through >= %s)",
+        """NOT EXISTS (
+            SELECT 1 FROM `tabRegistry Guarantor Assignment` AS newer
+             WHERE newer.practice = assignment.practice AND newer.patient = assignment.patient
+               AND newer.effective_on > assignment.effective_on AND newer.effective_on <= %s
+        )""",
         "existing.name IS NULL",
     ]
-    args = [practice, identity["match_key"], identity["birth_date"], day, day]
+    args = [practice, identity["match_key"], identity["birth_date"], day, day, day]
     if offices is not None:
         scopes = sorted(offices)
         if not scopes:
@@ -100,19 +105,3 @@ def require_verified(actor, candidate, evidence_ref, tokens):
     if not evidence or not hmac.compare_digest(evidence.identity_fingerprint, expected):
         raise ApiFault(409, "action_held")
     return evidence
-
-
-def assignment(patient, day):
-    """Project a patient's own dated guarantor relationship, without unrelated facts."""
-    found = frappe.db.sql(
-        """SELECT guarantor_party AS party_id, relationship
-             FROM `tabRegistry Guarantor Assignment`
-            WHERE practice = %s AND patient = %s AND effective_on <= %s
-              AND (effective_through IS NULL OR effective_through >= %s)
-            LIMIT 2""",
-        (patient["practice_id"], patient["patient_id"], day, day),
-        as_dict=True,
-    )
-    if len(found) > 1:
-        raise ApiFault(503, "temporarily_unavailable")
-    return found[0] if found else patient["guarantor"]

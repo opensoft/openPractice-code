@@ -1,0 +1,46 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Guarantor Account",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "permissions": [],
+  "field_order": [
+    "practice",
+    "party",
+    "contact_kind",
+    "contact_value"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party",
+      "label": "Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "contact_kind",
+      "label": "Contact kind",
+      "fieldtype": "Select",
+      "options": "email\nphone"
+    },
+    {
+      "fieldname": "contact_value",
+      "label": "Contact value",
+      "fieldtype": "Data"
+    }
+  ],
+  "sort_field": "creation",
+  "sort_order": "DESC"
+}

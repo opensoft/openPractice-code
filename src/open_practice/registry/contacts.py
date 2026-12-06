@@ -50,7 +50,7 @@ def _use(value, permitted):
     return value
 
 
-def _parse_values(kind, values):
+def parse_values(kind, values):
     if kind == "phone":
         closed_fields(values, {"use", "number", "preferred"})
         number = _text(values["number"], limit=32)
@@ -256,7 +256,7 @@ def change(patient, *, fact_kind, action, effective_on, effective_through=None, 
         before.append(previous)
 
     if action in ("create", "revise"):
-        typed_values = _parse_values(fact_kind, values)
+        typed_values = parse_values(fact_kind, values)
     else:
         if values is not None:
             raise ApiFault(400, "invalid_request")

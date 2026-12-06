@@ -15,6 +15,16 @@ String patientName(Record patient) {
       ].join(' ');
 }
 
+const guarantorRelationships = {
+  'self': 'Patient (self)',
+  'parent': 'Parent',
+  'guardian': 'Guardian',
+  'spouse': 'Spouse',
+  'partner': 'Partner',
+  'adult_child': 'Adult child',
+  'other': 'Other',
+};
+
 class PatientRecord extends StatefulWidget {
   const PatientRecord({
     required this.api,
@@ -163,6 +173,7 @@ class _PatientRecordState extends State<PatientRecord> {
         pendingKey = null;
         savedMessage = switch (args['fact_kind']) {
           'coverage' => 'Coverage saved.',
+          'guarantor_assignment' => 'Guarantor saved.',
           null => 'Demographics saved.',
           _ => 'Contact saved.',
         };
@@ -380,6 +391,125 @@ class _PatientRecordState extends State<PatientRecord> {
     );
   }
 
+  void _editGuarantor() {
+    final previous = record!['guarantor_edit'] as Record?;
+    final today = record!['facts_as_of'] as String;
+    final lastDay = previous?['effective_on'] as String?;
+    final nextDay = lastDay != null && today.compareTo(lastDay) <= 0
+        ? DateTime.parse(
+            lastDay,
+          ).add(const Duration(days: 1)).toIso8601String().split('T').first
+        : today;
+    _edit(
+      RecordEditor(
+        fields: const [
+          FieldSpec(
+            'relationship',
+            'Guarantor relationship',
+            options: guarantorRelationships,
+          ),
+          FieldSpec(
+            'name_format',
+            'Guarantor name format',
+            options: {
+              'structured': 'Given and family names',
+              'single': 'Single legal name',
+            },
+          ),
+          FieldSpec(
+            'given',
+            'Guarantor legal given names (one per line)',
+            multiline: true,
+          ),
+          FieldSpec('family', 'Guarantor legal family name'),
+          FieldSpec('single', 'Guarantor single legal name'),
+          FieldSpec('birth_date', 'Guarantor birth date (optional YYYY-MM-DD)'),
+          FieldSpec(
+            'contact_kind',
+            'Guarantor contact method',
+            options: {'email': 'Email', 'phone': 'Phone'},
+          ),
+          FieldSpec('contact', 'Guarantor email or phone'),
+          effectiveFrom,
+        ],
+        initial: {
+          'relationship': 'self',
+          'name_format': 'structured',
+          'contact_kind': 'email',
+          'effective_on': nextDay,
+        },
+        visible: (field, input) {
+          if (field.key == 'relationship' || field.key == 'effective_on')
+            return true;
+          if (input['relationship'] == 'self') return false;
+          final single = input['name_format'] == 'single';
+          return switch (field.key) {
+            'single' => single,
+            'given' || 'family' => !single,
+            _ => true,
+          };
+        },
+        saveLabel: 'Save guarantor',
+        cancel: _cancel,
+        save: (input) {
+          final start = input['effective_on'];
+          if (!validRecordDate(start) ||
+              (lastDay != null && (start as String).compareTo(lastDay) <= 0)) {
+            return lastDay == null
+                ? 'Enter an effective date in YYYY-MM-DD format.'
+                : 'Choose an effective date after $lastDay.';
+          }
+          final relationship = input['relationship'];
+          final values = <String, dynamic>{'relationship': relationship};
+          if (relationship != 'self') {
+            final single = input['name_format'] == 'single';
+            final given = lines(input['given']);
+            if (single
+                ? input['single'] == null
+                : given.isEmpty || input['family'] == null) {
+              return 'Enter the guarantor’s full legal name.';
+            }
+            final birth = input['birth_date'];
+            if (birth != null && !validRecordDate(birth))
+              return 'Enter a valid birth date or leave it empty.';
+            final contact = input['contact'];
+            if (contact == null)
+              return 'Enter an email address or a phone number.';
+            final kind = input['contact_kind'];
+            values['new_guarantor'] = {
+              'legal_name': single
+                  ? {'single': input['single']}
+                  : {'given': given, 'family': input['family']},
+              if (birth != null) 'birth_date': birth,
+              'contact': {
+                'kind': kind,
+                if (kind == 'email') 'address': contact else 'number': contact,
+              },
+            };
+          }
+          _save('change_patient_fact', {
+            'fact_kind': 'guarantor_assignment',
+            'action': previous == null ? 'create' : 'revise',
+            'effective_on': start,
+            if (previous != null) 'fact_id': previous['version_id'],
+            'values': values,
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  String _guarantorLabel(Record row, Record patient) {
+    final relationship =
+        guarantorRelationships[row['relationship']] ?? 'Guarantor';
+    final identity =
+        (patient['guarantor_names'] as Record?)?[row['party_id']] as Record?;
+    return identity == null
+        ? relationship
+        : '${patientName({'legal_name': identity})} ($relationship)';
+  }
+
   Widget _heading(String label) => Semantics(
     header: true,
     child: Text(label, style: Theme.of(context).textTheme.titleLarge),
@@ -487,6 +617,29 @@ class _PatientRecordState extends State<PatientRecord> {
           ),
         ],
       ),
+      if (patient['guarantor'] case final Record selectedGuarantor) ...[
+        const Divider(),
+        _heading('Guarantor'),
+        Text(_guarantorLabel(selectedGuarantor, patient)),
+        if (_can('guarantor_update') && editable)
+          TextButton(
+            onPressed: _editGuarantor,
+            child: const Text('Change guarantor'),
+          ),
+        if (includeVersions) ...[
+          _heading('Guarantor history'),
+          if (_rows(patient, 'guarantor_history').isEmpty)
+            const Text('No recorded guarantor changes.'),
+          for (final row in _rows(patient, 'guarantor_history')) ...[
+            Text(_guarantorLabel(row, patient)),
+            Text(
+              row['effective_through'] == null
+                  ? 'From ${row['effective_on']}'
+                  : '${row['effective_on']} through ${row['effective_through']}',
+            ),
+          ],
+        ],
+      ],
       for (final group in contactGroups.entries) ...[
         const Divider(),
         _heading(switch (group.key) {

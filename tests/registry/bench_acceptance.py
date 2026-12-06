@@ -814,6 +814,8 @@ if __name__ == PROBE_MODULE:
             audit.verify_practice(practice)
         elif action == "exercise-owner-notice-delivery":
             assert_owner_notice_delivery(frappe, patient_id)
+        elif action == "reconcile-owner-notice-delivery":
+            assert_owner_notice_reconciliation(frappe, patient_id)
         elif action == "inspect-dated-owner-link-changes":
             from open_practice.registry.owner_links import active_owners
 
@@ -1426,7 +1428,9 @@ def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, aud
     follow_up, = api_ok(reviewer, "list_owner_notice_work", scope)["items"]
     assert follow_up["work_id"] == work["work_id"] and follow_up["status"] == "delivery_indeterminate"
     assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == [follow_up]
-    print("PASS: Owner notice delivery rechecks contact restrictions, keeps receipt evidence and holds ambiguous retries")
+    run_audit_fixture(audit_tester, "reconcile-owner-notice-delivery", patient_id=next_review["review_id"])
+    assert api_ok(accountant, "list_owner_notice_work", scope)["items"] == []
+    print("PASS: Owner notice delivery rechecks contact restrictions, anchors receipts and reconciles without retransmission")
     run_audit_fixture(audit_tester, "inspect-reviewed-owner-endings")
     print("PASS: Named owner-ending review, accountant acknowledgement, and confidential error notice disposition")
 
@@ -2849,11 +2853,27 @@ def assert_owner_notice_delivery(frappe, review_id):
                    effective_on="2025-02-01", effective_through=None,
                    fact_id=original_policy["fact_id"], values=values)
     frappe.db.commit()
+    authorizer = authorize(OFFICE_REGISTRAR, OWNER_REVIEW)
+    reads = 0
+
+    def change_destination_between_reservation_and_handoff():
+        nonlocal reads
+        actor = authorizer()
+        reads += 1
+        if reads == 2:
+            values["alternate_channels"]["postal_address"]["lines"] = ["PO Box 789"]
+            privacy.change({"practice_id": practice, "party_id": AUTHORITY_PARTY}, action="revise",
+                           effective_on="2025-03-01", effective_through=None,
+                           fact_id=original_policy["fact_id"], values=values)
+        return actor
+
+    assert dispatch(other, "delivered", authorizer=change_destination_between_reservation_and_handoff)["status"] == "open"
+    assert sent == []
     assert dispatch(other, "delivered")["status"] == "delivered"
     assert dispatch(other, "delivered")["status"] == "delivered"
     parcel, = sent
     assert parcel.template == "owner_link_corrected" and parcel.channel == "postal_mail"
-    assert parcel.destination["lines"] == ["PO Box 678"]
+    assert parcel.destination["lines"] == ["PO Box 789"]
     assert parcel.work_id == other.name
     receipt = frappe.get_doc("Registry Owner Notice Work", other.name)
     evidence = audit.read_event_after(
@@ -2877,6 +2897,46 @@ def assert_owner_notice_delivery(frappe, review_id):
     assert dispatch(missing, "indeterminate")["status"] == "delivery_indeterminate"
     assert dispatch(missing, "delivered")["status"] == "delivery_indeterminate"
     assert len(sent) == 3 and sent[-1].attempt_id != refused.attempt_id
+    audit.verify_practice(practice)
+
+
+def assert_owner_notice_reconciliation(frappe, review_id):
+    from open_practice.registry import audit, owner_notice_delivery
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+    work_id = frappe.db.get_value(
+        "Registry Owner Notice Work",
+        {"practice": practice, "review": review_id, "recipient_party": OWNER_MANAGER_PARTY}, "name",
+    )
+    frappe.db.rollback()
+    lookups = []
+
+    def authenticate():
+        return resolve_staff_actor(OFFICE_REGISTRAR, practice_id=practice, capability=OWNER_REVIEW, for_update=True)
+
+    def lookup(attempt):
+        lookups.append(attempt)
+        if len(lookups) == 1:
+            return None
+        return owner_notice_delivery.DeliveryResult("delivered", "synthetic-reconciled-receipt")
+
+    def reconcile():
+        return owner_notice_delivery.reconcile(
+            practice, work_id, authenticate=authenticate, lookup=lookup, request_id="synthetic-notice-reconciliation",
+        )
+
+    assert reconcile()["status"] == "delivery_indeterminate"
+    assert reconcile()["status"] == "delivered"
+    assert reconcile()["status"] == "delivered"
+    receipt = frappe.get_doc("Registry Owner Notice Work", work_id)
+    assert lookups == [receipt.attempt_id, receipt.attempt_id]
+    evidence = audit.read_event_after(
+        practice, receipt.dispatch_event, action="finish_owner_notice_delivery",
+        subjects=[receipt.name, OWNER_MANAGER_PARTY, review_id],
+    )
+    assert evidence["attempt_id"] == receipt.attempt_id and evidence["receipt_source"] == "reconciliation"
+    assert evidence["receipt_ref"] == "synthetic-reconciled-receipt"
     audit.verify_practice(practice)
 
 

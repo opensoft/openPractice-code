@@ -57,9 +57,9 @@ def _subjects(work):
     return [work.name, work.recipient_party, work.review]
 
 
-def _result(deliver, envelope):
+def _result(provider, value):
     try:
-        response = deliver(envelope)
+        response = provider(value)
         if isinstance(response, DeliveryResult) and response.outcome in ("delivered", "undelivered", "indeterminate"):
             if response.receipt_ref:
                 return DeliveryResult(response.outcome, opaque_id(response.receipt_ref))
@@ -72,7 +72,7 @@ def _result(deliver, envelope):
 def _finish(actor, work, status, outcome, details, request_id):
     event = audit.record_event(
         actor, action="finish_owner_notice_delivery", request_id=request_id, subjects=_subjects(work),
-        reason_code=outcome, before={"status": _PENDING},
+        reason_code=outcome, before={"status": work.status},
         after={"attempt_id": work.attempt_id, "status": status, **details},
     )
     frappe.db.set_value(owner_notices.WORK, work.name, {"status": status, "dispatch_event": event})
@@ -100,10 +100,16 @@ def dispatch(practice, work_id, *, authenticate, deliver, request_id):
         )
         if prepared.get("template") != TEMPLATE:
             raise audit.AuditUnavailable("Owner notice does not match its delivery contract.")
+        channel, destination = privacy.owner_notice_destination(
+            practice, work.recipient_party, owner_notices.practice_day(practice),
+        )
+        if not destination:
+            return _finish(actor, work, "open", "no_permitted_destination", {}, request_id)
         attempt_id = uuid4().hex
         event = audit.record_event(
             actor, action="reserve_owner_notice_delivery", request_id=request_id, subjects=_subjects(work),
-            before={"status": work.status}, after={"attempt_id": attempt_id, "status": _PENDING},
+            before={"status": work.status},
+            after={"attempt_id": attempt_id, "status": _PENDING, "channel": channel, "destination": destination},
         )
         frappe.db.set_value(owner_notices.WORK, work.name, {
             "attempt_id": attempt_id, "status": _PENDING, "dispatch_event": event,
@@ -115,14 +121,42 @@ def dispatch(practice, work_id, *, authenticate, deliver, request_id):
         actor, work = _load(practice, work.name, authenticate)
         if work.status != _PENDING or work.attempt_id != attempt_id:
             raise ApiFault(409, "stale_revision")
-        day = owner_notices.practice_day(practice)
-        channel, destination = privacy.owner_notice_destination(practice, work.recipient_party, day)
-        if not destination:
+        current_channel, current_destination = privacy.owner_notice_destination(
+            practice, work.recipient_party, owner_notices.practice_day(practice),
+        )
+        if not current_destination:
             return _finish(actor, work, "open", "no_permitted_destination", {}, request_id)
+        if (channel, destination) != (current_channel, current_destination):
+            return _finish(actor, work, "open", "destination_changed", {}, request_id)
         delivery = NoticeDelivery(work.name, attempt_id, TEMPLATE, channel, deepcopy(destination))
         result = _result(deliver, delivery)
         return _finish(actor, work, _RESULT_STATUS[result.outcome], result.outcome,
-                       {"channel": channel, "destination": destination, "receipt_ref": result.receipt_ref}, request_id)
+                       {"channel": channel, "receipt_ref": result.receipt_ref}, request_id)
+    except Exception:
+        frappe.db.rollback()
+        raise
+
+
+def reconcile(practice, work_id, *, authenticate, lookup, request_id):
+    """Resolve an uncertain attempt only through an authoritative receipt lookup."""
+    try:
+        actor, work = _load(opaque_id(practice), opaque_id(work_id), authenticate)
+        if work.status not in (_PENDING, "delivery_indeterminate"):
+            audit.commit_and_anchor(practice)
+            return owner_notices.summary(work)
+        evidence = audit.read_event_after(
+            practice, work.dispatch_event,
+            action="reserve_owner_notice_delivery" if work.status == _PENDING else "finish_owner_notice_delivery",
+            subjects=_subjects(work),
+        )
+        if evidence.get("attempt_id") != work.attempt_id:
+            raise audit.AuditUnavailable("Owner notice does not match its reserved attempt.")
+        result = _result(lookup, work.attempt_id)
+        if result.outcome == "indeterminate":
+            audit.commit_and_anchor(practice)
+            return owner_notices.summary(work)
+        return _finish(actor, work, _RESULT_STATUS[result.outcome], result.outcome,
+                       {"receipt_ref": result.receipt_ref, "receipt_source": "reconciliation"}, request_id)
     except Exception:
         frappe.db.rollback()
         raise

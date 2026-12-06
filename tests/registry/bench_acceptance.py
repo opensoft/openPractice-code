@@ -1117,6 +1117,12 @@ if __name__ == PROBE_MODULE:
             )
             assert frappe.db.get_value("Registry Guarantor Assignment", BROWSER_REVIEW_GUARANTOR + "-assignment",
                                        "guarantor_party") == BROWSER_REVIEW_GUARANTOR
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            assert any(event["action"] == "list_active_identity_links"
+                       and event["actor_id"] == link_decision.proposer_roster
+                       and {edge.name, BROWSER_REVIEW_PATIENT, BROWSER_REVIEW_GUARANTOR} <= set(event["subjects"])
+                       for event in events)
             audit.verify_practice(practice)
         elif action == "seed-link-race-party":
             from open_practice.registry.patients import parse_identity

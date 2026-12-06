@@ -291,10 +291,11 @@ def list_active_links(payload, practice, request_id, *, tokens):
     items, cursor = _visible_page(payload, actor, tokens, "active-identity-link-cursor", EDGE, {
         "practice": practice, "party_a": ["in", sorted(group)], "ended_at": ["is", "not set"],
     }, project, anchor=patient_id)
-    audit.record_event(actor, action="list_active_identity_links", request_id=request_id, subjects=[
-        patient_id, *(item["edge_id"] for item in items),
-        *(party["party_id"] for item in items for party in item["parties"]),
-    ])
+    parties = {party["party_id"] for item in items for party in item["parties"]}
+    disclosed_patients = patients.roles_for_parties(practice, parties) if parties else []
+    subjects = [patient_id, *(item["edge_id"] for item in items), *sorted(parties), *disclosed_patients]
+    audit.record_event(actor, action="list_active_identity_links", request_id=request_id,
+                       subjects=list(dict.fromkeys(subjects)))
     return {"items": items, "next_cursor": cursor}
 
 

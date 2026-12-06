@@ -972,25 +972,25 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       _heading('Selected patient'),
       Text(patientName(selected!)),
       if (scope?['can_read'] == true)
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: busy ? null : _openPatientRecord,
-            child: const Text('Open patient record'),
-          ),
-        ),
-      if (scope?['can_read'] == true && scope?['can_review_identity'] == true)
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: busy
-                ? null
-                : () => _openIdentityPage(
-                    IdentityPage.links,
-                    patientId: selected!['patient_id'] as String,
-                  ),
-            child: const Text('Active identity links'),
-          ),
+        Wrap(
+          spacing: 16,
+          runSpacing: 12,
+          children: [
+            TextButton(
+              onPressed: busy ? null : _openPatientRecord,
+              child: const Text('Open patient record'),
+            ),
+            if (scope?['can_review_identity'] == true)
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => _openIdentityPage(
+                        IdentityPage.links,
+                        patientId: selected!['patient_id'] as String,
+                      ),
+                child: const Text('Active identity links'),
+              ),
+          ],
         ),
       if (_canSchedule && active) ..._scheduleFields(),
     ],

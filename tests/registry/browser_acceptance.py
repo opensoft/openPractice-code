@@ -746,8 +746,8 @@ def verify_staff_identity_group(browser):
     button(page, "Synthetic Staff Coverage Patient Patient record").click()
     read = click_method(page, "Open patient record", "read_patient")
     assert read["patient_id"] == AUTHORITY_PATIENT and read["identity_group"] == group
-    expect(page.get_by_text(LINKED_NAME["single"], exact=True)).to_be_visible()
-    expect(page.get_by_text("Guarantor record", exact=True).first).to_be_visible()
+    label = f"{LINKED_NAME['single']} Guarantor record"
+    expect(page.get_by_text(label, exact=True)).to_be_visible()
     assert_no_browser_storage(page)
     context.close()
     print("Registry staff browser passed linked identity search and labeled record display.")

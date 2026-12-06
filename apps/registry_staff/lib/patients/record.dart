@@ -1238,10 +1238,13 @@ class _PatientRecordState extends State<PatientRecord> {
         const Divider(height: 36),
         _heading('Linked records'),
         for (final member in _rows(identityGroup, 'members'))
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: Text(patientName(member)),
-            subtitle: Text(identityRoleLabel(member)),
+          Semantics(
+            container: true,
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(patientName(member)),
+              subtitle: Text(identityRoleLabel(member)),
+            ),
           ),
       ],
       const Divider(height: 36),

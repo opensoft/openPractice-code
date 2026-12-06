@@ -735,7 +735,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     ],
   );
 
-  Widget _matchCard(Widget child) => Card(
+  Widget _matchCard(Widget child, {bool semanticContainer = true}) => Card(
+    semanticContainer: semanticContainer,
     child: Padding(padding: const EdgeInsets.all(12), child: child),
   );
 
@@ -769,6 +770,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   ),
             ],
           ),
+          semanticContainer: false,
         );
       }
     }

@@ -11,7 +11,7 @@ from frappe.utils import get_system_timezone
 from .. import (
     audit, contacts, coverage, guarantor_registration, guarantors, identity_reviews, owner_escalations, patients,
     owner_links, owner_notices, owner_reviews, privacy, receipts, relationship_review, reviews, same_person, sessions,
-    staff_workspace, subscribers,
+    split_reviews, staff_workspace, subscribers,
 )
 from ..fact_commands import calendar_date, fact_capability, parse_fact_command, parse_read_date
 from ..frappe_context import authorize_request, require_staff_session
@@ -343,7 +343,7 @@ def _register(payload, practice, request_id):
         )
         if candidate["identity"] != {field: data[field] for field in ("match_key", "birth_date")}:
             raise ApiFault(409, "refresh_search")
-        group = same_person.members(practice, candidate["party"])
+        group = same_person.protected_members(practice, candidate["party"])
         if actor.party_id in group:
             raise ApiFault(409, "action_held")
         evidence_ref = payload["evidence_ref"]
@@ -397,7 +397,7 @@ def _verify_guarantor(payload, practice, request_id):
         practice, None if None in search_actors else search_actors,
         _practice_day(practice), tokens, _search_scope(practice, search_actors), payload["candidate_token"],
     )
-    if actor.party_id in same_person.members(practice, candidate["party"]):
+    if actor.party_id in same_person.protected_members(practice, candidate["party"]):
         raise ApiFault(409, "action_held")
     verified = guarantor_registration.attest(actor, candidate, source, tokens, evidence_id, intent)
     _record(actor, "verify_guarantor_match", request_id, [candidate["party"], verified.name],
@@ -494,7 +494,7 @@ def _change_fact(payload, practice, request_id):
     patient = patients.get_patient(practice, patient_id)
     actor = _actor_for(actors, patient["office_id"])
     if (kind in {"coverage", privacy.KIND}
-            and patient["party_id"] in same_person.members(practice, actor.party_id)):
+            and patient["party_id"] in same_person.protected_members(practice, actor.party_id)):
         raise ApiFault(409, "action_held")
 
     relationship_id = command.pop("relationship_id", None)
@@ -503,7 +503,7 @@ def _change_fact(payload, practice, request_id):
         if not patient["active"]:
             raise ApiFault(404, "not_found")
         recipient = _current_guarantor(patient, relationship_id)["party_id"]
-        if recipient in same_person.members(practice, actor.party_id):
+        if recipient in same_person.protected_members(practice, actor.party_id):
             raise ApiFault(409, "action_held")
 
     tokens = _handle_key()
@@ -573,7 +573,7 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
 
 
 def _open_review(payload, practice, request_id):
-    if payload.get("kind") == identity_reviews.KIND:
+    if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.open_review(
             payload, practice, request_id, tokens=_handle_key(), key=frappe.request.headers.get("Idempotency-Key"),
         )
@@ -588,7 +588,7 @@ def _open_review(payload, practice, request_id):
 
 
 def _read_review(payload, practice, request_id):
-    if payload.get("kind") == identity_reviews.KIND:
+    if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id"})
     actors = _actors(practice, reviews.CAPABILITY)
@@ -597,7 +597,7 @@ def _read_review(payload, practice, request_id):
 
 
 def _decide_review(payload, practice, request_id):
-    if payload.get("kind") == identity_reviews.KIND:
+    if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
     actors = _actors(practice, reviews.CAPABILITY)
@@ -624,7 +624,7 @@ def _list_coverage_reviews(payload, practice, request_id):
 
 
 def _review_capability(payload):
-    return identity_reviews.CAPABILITY if payload.get("kind") == identity_reviews.KIND else reviews.CAPABILITY
+    return identity_reviews.CAPABILITY if payload.get("kind") in identity_reviews.KINDS else reviews.CAPABILITY
 
 
 def _list_own_record_notices(payload, practice, request_id):
@@ -944,6 +944,11 @@ def read_review(request=None):
 @frappe.whitelist(methods=["POST"])
 def decide_review(request=None):
     return _response(_decide_review, _review_capability)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_split_reviews(request=None):
+    return _response(split_reviews.list_reviews, None, preflight=split_reviews.reader)
 
 
 @frappe.whitelist(methods=["POST"])

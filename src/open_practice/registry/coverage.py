@@ -211,7 +211,7 @@ def _transition(patient, action, start, through, values, previous, actor, tokens
     if reviewed_self and existing["subscriber"] != "self":
         raise ApiFault(409, "action_held")
     if (not reviewed_self and actor is not None
-            and existing["subscriber_party_id"] in same_person.members(patient["practice_id"], actor.party_id)):
+            and existing["subscriber_party_id"] in same_person.protected_members(patient["practice_id"], actor.party_id)):
         raise ApiFault(409, "action_held")
     previous_start, previous_end = previous["effective_on"], previous["effective_through"]
     if start < previous_start:

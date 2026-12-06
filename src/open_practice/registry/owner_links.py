@@ -233,7 +233,7 @@ def end(actor, payload, *, key, tokens, request_id):
     name = tokens.fingerprint("owner-ending-key", [practice, actor.roster_id, opaque_id(key)])
     digest = tokens.fingerprint("owner-ending-payload", payload)
     owner = load_link(practice, link_id)
-    if owner.owner_party in same_person.members(practice, actor.party_id):
+    if owner.owner_party in same_person.protected_members(practice, actor.party_id):
         raise ApiFault(409, "action_held")
     duplicate = frappe.db.get_value(ENDING, {"name": name, "practice": practice}, "*", as_dict=True, for_update=True)
     if duplicate:
@@ -319,7 +319,7 @@ def change(actor, payload, *, key, tokens, request_id):
     name = tokens.fingerprint("owner-change-key", [practice, actor.roster_id, opaque_id(key)])
     digest = tokens.fingerprint("owner-change-payload", payload)
     owner = load_link(practice, link_id)
-    if owner.owner_party in same_person.members(practice, actor.party_id):
+    if owner.owner_party in same_person.protected_members(practice, actor.party_id):
         raise ApiFault(409, "action_held")
     duplicate = frappe.db.get_value(CHANGE, {"name": name, "practice": practice}, "*", as_dict=True, for_update=True)
     if duplicate:
@@ -408,7 +408,7 @@ def list_links(actor, *, after, request_id):
                                  "source_ref", "first_record", "audit_event"])
     audit.record_event(actor, action="read_owner_links", request_id=request_id,
                        subjects=[row.name for row in rows])
-    actor_parties = same_person.members(actor.practice_id, actor.party_id)
+    actor_parties = same_person.protected_members(actor.practice_id, actor.party_id)
     return {
         "items": [
             {**_project(row, _ending(actor.practice_id, row.name), _latest_change(actor.practice_id, row.name)),

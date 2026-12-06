@@ -996,7 +996,8 @@ if __name__ == PROBE_MODULE:
             assert members(practice, SAFE_PATIENT_PARTY) == {SAFE_PATIENT_PARTY}
             assert members(practice, SAFE_GUARANTOR) == {SAFE_GUARANTOR, SAFE_STAFF_PARTY}
             assert protected_members(practice, SAFE_PATIENT_PARTY) == {SAFE_PATIENT_PARTY, SAFE_STAFF_PARTY, SAFE_GUARANTOR}
-            split, = frappe.get_all("Registry Split Review", filters={"practice": practice}, fields=["name", "edge"])
+            split, = frappe.get_all("Registry Split Review", filters={"practice": practice},
+                                    fields=["name", "edge", "ending_review"])
             assert split.name == patient_id
             pairs = frappe.get_all("Registry Pair Protection", filters={"practice": practice, "split_review": split.name},
                                    fields=["party_a", "party_b", "state"])
@@ -1008,6 +1009,13 @@ if __name__ == PROBE_MODULE:
             assert edge.signer == edge.end_signer == "synthetic-registered-practice-reader"
             assert edge.evidence_ref != edge.end_event
             assert not frappe.db.exists("Registry Patient Role", {"practice": practice, "party": SAFE_GUARANTOR})
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            opened, = [event for event in events if event["action"] == "open_split_scope_review"]
+            assert opened["subjects"] == [split.name, edge.name, split.ending_review]
+            work = audit._decrypt_value(practice, opened["values"]["after"])
+            assert work["affected_registry_work"]["instruction_versions"][SAFE_STAFF_PARTY] == [LINKED_POLICY]
+            assert work["affected_registry_work"]["contact_reviews"]
             audit.verify_practice(practice)
             frappe.db.set_value("Registry Split Review", split.name, "due_at", datetime(2024, 1, 1))
         elif action == "finish-linked-safeguards":

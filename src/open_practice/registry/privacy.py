@@ -155,7 +155,7 @@ def _delivery_policies(practice, party, role, day):
     instructions, _ = project(practice, party, day)
     flags = set()
     subjects = [row["version_id"] for row in instructions]
-    for linked in sorted(same_person.members(practice, party) - {party}):
+    for linked in sorted(same_person.protected_members(practice, party) - {party}):
         linked_instructions, _ = project(practice, linked, day)
         for row in linked_instructions:
             if _applies_to_role(row["values"], role, day):

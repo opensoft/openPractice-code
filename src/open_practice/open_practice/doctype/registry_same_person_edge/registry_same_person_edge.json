@@ -11,6 +11,9 @@
     "party_b",
     "opened_at",
     "ended_at",
+    "end_reason",
+    "end_signer",
+    "end_event",
     "signer",
     "evidence_ref",
     "review",
@@ -51,6 +54,23 @@
       "fieldname": "ended_at",
       "label": "Ended At",
       "fieldtype": "Datetime"
+    },
+    {
+      "fieldname": "end_reason",
+      "label": "Ending Reason",
+      "fieldtype": "Data"
+    },
+    {
+      "fieldname": "end_signer",
+      "label": "Ending Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "end_event",
+      "label": "Signed Ending Event",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
     },
     {
       "fieldname": "signer",

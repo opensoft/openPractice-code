@@ -53,11 +53,11 @@ def _route(practice, proposer_id, subject_party, reason):
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)
     if not proposer or proposer.kind != "human" or not proposer.act_role:
         raise ApiFault(409, "action_held")
-    proposer_parties = same_person.members(practice, proposer.party_id)
+    proposer_parties = same_person.protected_members(practice, proposer.party_id)
     if not error and subject_party not in proposer_parties:
         raise ApiFault(409, "action_held")
     return route_own_review(proposer, roster, proposer_parties=proposer_parties,
-                            excluded_parties=same_person.members(practice, subject_party))
+                            excluded_parties=same_person.protected_members(practice, subject_party))
 
 
 def open_review(actor, payload, *, key, tokens, request_id):

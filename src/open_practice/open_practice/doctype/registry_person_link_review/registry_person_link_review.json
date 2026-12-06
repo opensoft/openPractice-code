@@ -7,6 +7,7 @@
   "allow_rename": 0,
   "field_order": [
     "practice",
+    "kind",
     "party_a",
     "party_b",
     "proposer_roster",
@@ -19,7 +20,9 @@
     "route",
     "decider_roster",
     "decision_digest",
-    "edge"
+    "edge",
+    "edge_revision",
+    "split_review"
   ],
   "fields": [
     {
@@ -29,6 +32,13 @@
       "options": "Registry Practice",
       "reqd": 1,
       "search_index": 1
+    },
+    {
+      "fieldname": "kind",
+      "label": "Kind",
+      "fieldtype": "Select",
+      "options": "same_person_link\nsame_person_end",
+      "default": "same_person_link"
     },
     {
       "fieldname": "party_a",
@@ -113,6 +123,18 @@
       "label": "Recorded Edge",
       "fieldtype": "Link",
       "options": "Registry Same Person Edge"
+    },
+    {
+      "fieldname": "edge_revision",
+      "label": "Decided Edge Revision",
+      "fieldtype": "Data",
+      "length": 32
+    },
+    {
+      "fieldname": "split_review",
+      "label": "Pending Split Review",
+      "fieldtype": "Link",
+      "options": "Registry Split Review"
     }
   ],
   "permissions": [],

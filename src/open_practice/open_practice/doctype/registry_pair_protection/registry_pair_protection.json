@@ -1,0 +1,59 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Pair Protection",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "split_review",
+    "party_a",
+    "party_b",
+    "state"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "split_review",
+      "label": "Split Review",
+      "fieldtype": "Link",
+      "options": "Registry Split Review",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_a",
+      "label": "First Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_b",
+      "label": "Second Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "label": "State",
+      "fieldtype": "Select",
+      "options": "open\nreleased",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

@@ -1,0 +1,72 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Split Review",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "edge",
+    "ending_review",
+    "owner_roster",
+    "due_at",
+    "state",
+    "pair_count"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "edge",
+      "label": "Ended Edge",
+      "fieldtype": "Link",
+      "options": "Registry Same Person Edge",
+      "reqd": 1
+    },
+    {
+      "fieldname": "ending_review",
+      "label": "Signed Ending Review",
+      "fieldtype": "Link",
+      "options": "Registry Person Link Review",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "label": "Assigned Reviewer",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "due_at",
+      "label": "Review Deadline",
+      "fieldtype": "Datetime",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "label": "State",
+      "fieldtype": "Select",
+      "options": "pending\nresolved",
+      "reqd": 1
+    },
+    {
+      "fieldname": "pair_count",
+      "label": "Affected Pairs",
+      "fieldtype": "Int",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

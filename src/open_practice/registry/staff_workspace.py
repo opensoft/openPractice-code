@@ -110,7 +110,7 @@ def patient_actions(patient):
 
     def acts_on_own_record(actor, *parties):
         if actor.party_id not in groups:
-            groups[actor.party_id] = same_person.members(practice, actor.party_id)
+            groups[actor.party_id] = same_person.protected_members(practice, actor.party_id)
         return not groups[actor.party_id].isdisjoint(parties)
 
     actions = [

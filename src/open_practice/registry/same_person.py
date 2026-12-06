@@ -3,6 +3,10 @@
 from dataclasses import dataclass
 
 
+EDGE = "Registry Same Person Edge"
+PAIR_PROTECTION = "Registry Pair Protection"
+
+
 def active_component(party, load_neighbors):
     """Follow each active path once, including the origin with no recorded links."""
     found = {party}
@@ -30,6 +34,34 @@ def members(practice, party):
         return (endpoint for edge in edges for endpoint in edge)
 
     return active_component(party, load_neighbors)
+
+
+def separated_pairs(left, right):
+    """Enumerate crossing pairs only when the edge actually split a component."""
+    if left & right:
+        return []
+    return sorted(tuple(sorted((first, second))) for first in left for second in right)
+
+
+def protected_members(practice, party):
+    """Honor active components and one unresolved crossing pair at a time."""
+    import frappe
+
+    group = members(practice, party)
+    names = tuple(sorted(group))
+    slots = ", ".join("%s" for _ in names)
+    crossing = frappe.db.sql(
+        f"""SELECT party_a, party_b FROM `tabRegistry Pair Protection`
+             WHERE practice = %s AND state = 'open'
+               AND (party_a IN ({slots}) OR party_b IN ({slots}))
+             FOR UPDATE""",
+        (practice, *names, *names),
+    )
+    protected = group.copy()
+    for endpoint in sorted({endpoint for pair in crossing for endpoint in pair} - group):
+        if endpoint not in protected:
+            protected.update(members(practice, endpoint))
+    return protected
 
 
 @dataclass(frozen=True, slots=True)

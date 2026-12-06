@@ -124,8 +124,8 @@ def _party_proposal(patient, actor, history, today, effective_on, relationship, 
         raise ApiFault(400, "invalid_request")
     party_id = opaque_id(request["party_id"])
     practice = patient["practice_id"]
-    actor_parties = same_person.members(practice, actor.party_id)
-    if party_id in same_person.members(practice, patient["party_id"]) or not actor_parties.isdisjoint({
+    actor_parties = same_person.protected_members(practice, actor.party_id)
+    if party_id in same_person.protected_members(practice, patient["party_id"]) or not actor_parties.isdisjoint({
         party_id, patient["party_id"], effective(patient, history, today)["party_id"],
         effective(patient, history, effective_on)["party_id"],
     }):
@@ -167,7 +167,7 @@ def change(patient, actor, today, *, tokens, action, effective_on, effective_thr
     history = timeline(patient)
     previous = history[-1] if history else None
     practice = patient["practice_id"]
-    if not same_person.members(practice, actor.party_id).isdisjoint({
+    if not same_person.protected_members(practice, actor.party_id).isdisjoint({
         patient["party_id"], effective(patient, history, today)["party_id"],
         effective(patient, history, effective_on)["party_id"],
     }):

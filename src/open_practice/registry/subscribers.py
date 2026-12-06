@@ -26,9 +26,10 @@ def proposal(patient, actor, relationship, subscriber):
     data, projection = _identity(subscriber)
     practice = patient["practice_id"]
     party_id = opaque_id(subscriber["party_id"]) if "party_id" in subscriber else None
-    patient_parties = same_person.members(practice, patient["party_id"])
+    patient_parties = same_person.protected_members(practice, patient["party_id"])
     if actor.party_id in patient_parties or (
-        party_id is not None and (party_id in patient_parties or party_id in same_person.members(practice, actor.party_id))
+        party_id is not None
+        and (party_id in patient_parties or party_id in same_person.protected_members(practice, actor.party_id))
     ):
         raise ApiFault(409, "action_held")
     revision = None

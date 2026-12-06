@@ -476,7 +476,7 @@ def verify_setup_binding(site, sites_path):
                        revision_token="synthetic-authority-initial", administrative_sex="unknown")
         insert_fixture(frappe, "Registry Roster Binding", AUTHORITY_ROSTER, user=AUTHORITY_STAFF,
                        practice=scope.name, party_id=AUTHORITY_PARTY, actor_kind="human", active=1)
-        for capability in ("patient.read", "patient.coverage.update"):
+        for capability in ("patient.search", "patient.read", "patient.coverage.update"):
             insert_fixture(frappe, "Registry Staff Grant", f"synthetic-own-coverage-{capability}",
                            roster_binding=AUTHORITY_ROSTER, role="coverage_staff", capability=capability,
                            office=AUTHORITY_OFFICE, active=1)
@@ -724,8 +724,9 @@ if __name__ == PROBE_MODULE:
                 for indexes in (range(25), [25])
             ]
             audit.verify_practice(PRACTICE_A)
-        elif action == "disable-authority-peer":
-            frappe.db.set_value("Registry Staff Grant", AUTHORITY_PEER_GRANT, "active", 0)
+        elif action in {"disable-authority-peer", "enable-authority-peer"}:
+            frappe.db.set_value("Registry Staff Grant", AUTHORITY_PEER_GRANT, "active",
+                                int(action == "enable-authority-peer"))
             frappe.db.commit()
         elif action == "enable-authority-accountant":
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_NOTICE_GRANT, "active", 1)
@@ -1582,8 +1583,16 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
     assert opened["status"] == "pending" and opened["route"] == "independent" and opened["due_at"]
     assert opened == api_ok(own_staff, "open_review", review_body, key="synthetic-own-create")
     case = {"practice_id": scope["practice_id"], "review_id": opened["review_id"]}
+    queue = {"practice_id": case["practice_id"], "office_id": AUTHORITY_OFFICE}
+    assigned, = api_ok(peer, "list_coverage_reviews", queue)["items"]
+    assert assigned["review_id"] == opened["review_id"] and assigned["can_decide"]
+    submitted, = api_ok(own_staff, "list_coverage_reviews", queue)["items"]
+    assert submitted["review_id"] == opened["review_id"] and not submitted["can_decide"]
+    api_error(accountant, "list_coverage_reviews", queue, status=403, code="permission_denied")
     review = api_ok(peer, "read_review", case)
-    assert review["proposed_action"] == review_body["proposed_action"]
+    assert review["can_decide"] and review["proposed_action"]["values"]["member_id_suffix"] == "INAL"
+    assert set(review["proposed_action"]["values"]) == {"priority", "payer_name", "member_id_suffix"}
+    assert "member_id" not in json.dumps(review).replace("member_id_suffix", "")
     decision = {**case, "review_revision": opened["review_revision"], "decision": "approve"}
     api_error(own_staff, "decide_review", decision, status=409, code="action_held")
     api_error(peer, "decide_review", {**decision, "values": {"member_id": "substituted"}},
@@ -1632,6 +1641,22 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
     assert api_ok(accountant, "list_review_notices", notice_scope)["items"] == []
     run_audit_fixture(manager, "inspect-own-coverage-review")
     print("PASS: Own coverage waits for independent review or an accountant, with attributable open notice and acknowledgement")
+
+    # Leave a fresh notice for the separate accountant browser session, then
+    # restore the second reviewer for the independent browser scenario.
+    current = api_ok(own_staff, "read_patient", scope)
+    proposal = fact_request(
+        scope, current["revision"], "coverage", "2025-02-15",
+        action="revise", fact_id=original["fact_id"], values={**values, "member_id": "SYNTHETIC-OWN-FOR-BROWSER"},
+    )
+    notice_seed = api_ok(own_staff, "open_review", {
+        **review_body, "proposed_action": {key: value for key, value in proposal.items() if key != "practice_id"},
+    }, key="synthetic-accountant-browser-notice")
+    api_ok(own_staff, "decide_review", {
+        **case, "review_id": notice_seed["review_id"], "review_revision": notice_seed["review_revision"],
+        "decision": "approve",
+    })
+    run_audit_fixture(manager, "enable-authority-peer")
 
 
 def check_guarantor_assignment(registrar, read_only, manager):

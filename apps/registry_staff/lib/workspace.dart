@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'patients/record.dart';
 import 'registry_api.dart';
+import 'reviews/coverage_reviews.dart';
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
@@ -142,6 +143,15 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     given.clear();
     family.clear();
     birth.clear();
+  }
+
+  void _openReviews({required bool notices}) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            CoverageReviews(api: widget.api, office: scope!, notices: notices),
+      ),
+    );
   }
 
   void _openPatientRecord() {
@@ -591,141 +601,29 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                       .toList(),
                   onChanged: busy ? null : _changeScope,
                 ),
-                const SizedBox(height: 24),
-                _heading('Find a patient'),
-                CheckboxListTile(
-                  title: const Text('Patient uses one legal name'),
-                  value: singleName,
-                  contentPadding: EdgeInsets.zero,
-                  onChanged: busy
-                      ? null
-                      : (value) => setState(() {
-                          singleName = value == true;
-                          _resetPatient();
-                        }),
-                  controlAffinity: ListTileControlAffinity.leading,
-                ),
-                _field(
-                  singleName ? 'Legal name' : 'Legal first name',
-                  given,
-                  changed: _identityChanged,
-                ),
-                if (!singleName) ...[
-                  const SizedBox(height: 12),
-                  _field('Legal last name', family, changed: _identityChanged),
-                ],
-                const SizedBox(height: 12),
-                _field(
-                  'Birth date (YYYY-MM-DD)',
-                  birth,
-                  changed: _identityChanged,
-                ),
-                const SizedBox(height: 12),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton(
-                    onPressed: busy ? null : _search,
-                    child: const Text('Search patients'),
+                if (scope?['can_review_coverage'] == true ||
+                    scope?['can_acknowledge_review'] == true)
+                  Wrap(
+                    spacing: 12,
+                    children: [
+                      if (scope?['can_review_coverage'] == true)
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => _openReviews(notices: false),
+                          child: const Text('Coverage reviews'),
+                        ),
+                      if (scope?['can_acknowledge_review'] == true)
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => _openReviews(notices: true),
+                          child: const Text('Accountant notices'),
+                        ),
+                    ],
                   ),
-                ),
-                if (query != null &&
-                    matches.isEmpty &&
-                    guarantors.isEmpty &&
-                    nextCursor == null)
-                  const Text('No exact match.'),
-                ...matches.map(
-                  (patient) => ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(patientName(patient)),
-                    subtitle: Text(
-                      patient['active'] == false
-                          ? 'Inactive'
-                          : 'Select patient',
-                    ),
-                    onTap: busy ? null : () => _operate(() => _select(patient)),
-                  ),
-                ),
-                for (final candidate in guarantors)
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(patientName(candidate)),
-                          Text(
-                            candidate['birth_date'] == null
-                                ? 'Guarantor · Birth date on file unavailable'
-                                : 'Guarantor · Birth date ${candidate['birth_date']}',
-                          ),
-                          Wrap(
-                            spacing: 12,
-                            children: [
-                              if (scope!['can_verify_identity'] == true)
-                                TextButton(
-                                  onPressed: busy
-                                      ? null
-                                      : () => _verifyGuarantor(candidate),
-                                  child: const Text('Verify identity'),
-                                ),
-                              if (registerKey != null &&
-                                  scope!['can_register'] == true)
-                                TextButton(
-                                  onPressed: busy
-                                      ? null
-                                      : () => _reuseGuarantor(candidate),
-                                  child: const Text('Register this guarantor'),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (issuedEvidence != null) ...[
-                  const Text('Verification reference'),
-                  SelectableText(issuedEvidence!),
-                ],
-                if (nextCursor != null)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton(
-                      onPressed: busy ? null : _loadMoreMatches,
-                      child: const Text('Load more matches'),
-                    ),
-                  ),
-                if (registerKey != null &&
-                    guarantors.isEmpty &&
-                    scope!['can_register'] == true)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: OutlinedButton(
-                      onPressed: busy
-                          ? null
-                          : matches.isEmpty
-                          ? () => _register()
-                          : _registerDistinct,
-                      child: Text(
-                        matches.isEmpty
-                            ? 'Register patient'
-                            : 'Register a different patient',
-                      ),
-                    ),
-                  ),
-                if (selected != null) ...[
-                  const Divider(height: 38),
-                  _heading('Selected patient'),
-                  Text(patientName(selected!)),
-                  if (scope?['can_read'] == true)
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton(
-                        onPressed: busy ? null : _openPatientRecord,
-                        child: const Text('Open patient record'),
-                      ),
-                    ),
-                  if (_canSchedule && active) ..._scheduleFields(),
-                ],
+                if (scope?['can_search'] != false)
+                  ..._searchAndSchedule(active),
               ] else if (!busy && error == null)
                 const Text(
                   'No patient registry access is assigned to this account.',
@@ -736,6 +634,135 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       ),
     );
   }
+
+  List<Widget> _searchAndSchedule(bool active) => [
+    const SizedBox(height: 24),
+    _heading('Find a patient'),
+    CheckboxListTile(
+      title: const Text('Patient uses one legal name'),
+      value: singleName,
+      contentPadding: EdgeInsets.zero,
+      onChanged: busy
+          ? null
+          : (value) => setState(() {
+              singleName = value == true;
+              _resetPatient();
+            }),
+      controlAffinity: ListTileControlAffinity.leading,
+    ),
+    _field(
+      singleName ? 'Legal name' : 'Legal first name',
+      given,
+      changed: _identityChanged,
+    ),
+    if (!singleName) ...[
+      const SizedBox(height: 12),
+      _field('Legal last name', family, changed: _identityChanged),
+    ],
+    const SizedBox(height: 12),
+    _field('Birth date (YYYY-MM-DD)', birth, changed: _identityChanged),
+    const SizedBox(height: 12),
+    Align(
+      alignment: Alignment.centerLeft,
+      child: FilledButton(
+        onPressed: busy ? null : _search,
+        child: const Text('Search patients'),
+      ),
+    ),
+    if (query != null &&
+        matches.isEmpty &&
+        guarantors.isEmpty &&
+        nextCursor == null)
+      const Text('No exact match.'),
+    ...matches.map(
+      (patient) => ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(patientName(patient)),
+        subtitle: Text(
+          patient['active'] == false ? 'Inactive' : 'Select patient',
+        ),
+        onTap: busy ? null : () => _operate(() => _select(patient)),
+      ),
+    ),
+    for (final candidate in guarantors)
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(patientName(candidate)),
+              Text(
+                candidate['birth_date'] == null
+                    ? 'Guarantor · Birth date on file unavailable'
+                    : 'Guarantor · Birth date ${candidate['birth_date']}',
+              ),
+              Wrap(
+                spacing: 12,
+                children: [
+                  if (scope!['can_verify_identity'] == true)
+                    TextButton(
+                      onPressed: busy
+                          ? null
+                          : () => _verifyGuarantor(candidate),
+                      child: const Text('Verify identity'),
+                    ),
+                  if (registerKey != null && scope!['can_register'] == true)
+                    TextButton(
+                      onPressed: busy ? null : () => _reuseGuarantor(candidate),
+                      child: const Text('Register this guarantor'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    if (issuedEvidence != null) ...[
+      const Text('Verification reference'),
+      SelectableText(issuedEvidence!),
+    ],
+    if (nextCursor != null)
+      Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+          onPressed: busy ? null : _loadMoreMatches,
+          child: const Text('Load more matches'),
+        ),
+      ),
+    if (registerKey != null &&
+        guarantors.isEmpty &&
+        scope!['can_register'] == true)
+      Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton(
+          onPressed: busy
+              ? null
+              : matches.isEmpty
+              ? () => _register()
+              : _registerDistinct,
+          child: Text(
+            matches.isEmpty
+                ? 'Register patient'
+                : 'Register a different patient',
+          ),
+        ),
+      ),
+    if (selected != null) ...[
+      const Divider(height: 38),
+      _heading('Selected patient'),
+      Text(patientName(selected!)),
+      if (scope?['can_read'] == true)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: busy ? null : _openPatientRecord,
+            child: const Text('Open patient record'),
+          ),
+        ),
+      if (_canSchedule && active) ..._scheduleFields(),
+    ],
+  ];
 
   List<Widget> _scheduleFields() => [
     const SizedBox(height: 18),

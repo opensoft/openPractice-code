@@ -209,7 +209,10 @@ def _read(payload, practice, request_id):
             row["values"]["payer_party_id"]
             for row in [*current_coverage, *patient.get("coverage_history", [])]
         }
-        can_choose = "coverage_update" in patient["staff_actions"] and "as_of" not in payload
+        can_choose = (
+            bool({"coverage_update", "coverage_review_request"}.intersection(patient["staff_actions"]))
+            and "as_of" not in payload
+        )
         organizations = coverage.payer_organizations(practice, None if can_choose else visible_payers)
         patient["coverage_payer_names"] = {
             row["id"]: row["name"] for row in organizations if row["id"] in visible_payers
@@ -597,6 +600,15 @@ def _decide_own_record_review(payload, practice, request_id):
     )
 
 
+def _list_coverage_reviews(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    actor = authorize_request(
+        practice_id=practice, capability=reviews.CAPABILITY, office_id=opaque_id(payload["office_id"]), for_update=True,
+    )
+    after = opaque_id(payload["after"]) if "after" in payload else None
+    return reviews.list_coverage_reviews(actor, after=after, request_id=request_id)
+
+
 def _list_own_record_notices(payload, practice, request_id):
     closed_fields(payload, {"practice_id", "office_id"}, {"after"})
     actor = authorize_request(
@@ -785,6 +797,11 @@ def read_review(request=None):
 @frappe.whitelist(methods=["POST"])
 def decide_review(request=None):
     return _response(_decide_own_record_review, reviews.CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_coverage_reviews(request=None):
+    return _response(_list_coverage_reviews, reviews.CAPABILITY, office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])

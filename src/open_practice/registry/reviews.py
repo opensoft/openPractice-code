@@ -165,6 +165,53 @@ def _proposal(review, tokens):
     return proposed
 
 
+def _can_decide(route, actor):
+    return route is not None and route.owner == actor.roster_id and route.mode in {"independent", "one_person"}
+
+
+def list_coverage_reviews(actor, *, after, request_id):
+    """Find pending work for this proposer or the current eligible owner."""
+    roster = _roster(actor.practice_id, actor.office_id)
+    routes = {member.roster_id: route_own_review(member, roster)
+              for member in roster if member.kind == "human" and member.act_role and member.party_id}
+    visible_proposers = {actor.roster_id, *(key for key, route in routes.items() if route.owner == actor.roster_id)}
+    filters = {
+        "practice": actor.practice_id, "office": actor.office_id, "state": "pending",
+        "proposer_roster": ["in", sorted(visible_proposers)],
+    }
+    if after is not None:
+        filters["name"] = [">", opaque_id(after)]
+    records = frappe.get_all(
+        REVIEW, filters=filters, fields=["name", "state", "due_at", "proposer_roster", "subject_party"],
+        order_by="name asc", limit_page_length=26,
+    )
+    items = []
+    for row in records[:25]:
+        route = routes.get(row.proposer_roster)
+        items.append({
+            "review_id": row.name, "route": route.mode if route else "awaiting_independent_reviewer",
+            "can_decide": _can_decide(route, actor), "status": row.state,
+            "due_at": _instant(row.due_at), "past_due": _now() > row.due_at,
+        })
+    audit.record_event(
+        actor, action="list_coverage_reviews", request_id=request_id, subjects=[row["review_id"] for row in items],
+    )
+    return {"items": items, "next_cursor": records[24].name if len(records) > 25 else None}
+
+
+def _masked_proposal(practice, proposed):
+    result = {key: proposed[key] for key in ("action", "effective_on", "effective_through") if key in proposed}
+    values = proposed.get("values")
+    if values:
+        payer = coverage.payer_organizations(practice, {values["payer_party_id"]})
+        result["values"] = {
+            "payer_name": payer[0]["name"] if payer else None,
+            "priority": values["priority"], "member_id_suffix": values["member_id"][-4:]
+            if len(values["member_id"]) > 4 else None,
+        }
+    return result
+
+
 def read_review(review, actor, *, tokens, request_id):
     patient = _subject(review)
     route = _route(review.practice, review.office, review.proposer_roster, review.subject_party) \
@@ -177,7 +224,12 @@ def read_review(review, actor, *, tokens, request_id):
         actor, action="read_patient", request_id=request_id,
         subjects=[review.name, patient["patient_id"], patient["party_id"]], reason_code="own_record_review",
     )
-    return {**_summary(review, route), "proposed_action": proposed}
+    stale = proposed["expected_revision"] != patient["revision"] or not patient["active"]
+    return {
+        **_summary(review, route), "can_decide": _can_decide(route, actor) and not stale,
+        "stale_proposal": review.state == "pending" and stale,
+        "patient_legal_name": patient["legal_name"], "proposed_action": _masked_proposal(review.practice, proposed),
+    }
 
 
 def _create_notice(review, actor, route, request_id):

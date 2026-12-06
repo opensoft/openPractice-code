@@ -6,7 +6,10 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from bench_acceptance import OFFICE_REGISTRAR, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY
+from bench_acceptance import (
+    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, OFFICE_REGISTRAR, OTHER_REGISTRAR,
+    REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
+)
 
 
 BASE = os.environ["REGISTRY_BROWSER_ORIGIN"]
@@ -20,7 +23,7 @@ STAGES = (
 )
 
 
-def open_staff(browser, user, *, from_home=False):
+def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE):
     context = browser.new_context(
         base_url=BASE, extra_http_headers={"X-Frappe-Site-Name": SITE},
         viewport={"width": 1440, "height": 1500},
@@ -41,13 +44,13 @@ def open_staff(browser, user, *, from_home=False):
     assert response.ok and "no-store" in response.headers.get("cache-control", "")
     expect(page).to_have_url(re.compile("/registry-staff$"))
     if user != SETUP_ONLY:
-        select_primary_office(page)
+        select_office(page, office)
     return context, page
 
 
-def select_primary_office(page):
+def select_office(page, office=SCOPE_OFFICE):
     page.get_by_role("button", name=re.compile("^Practice and office")).click()
-    primary = re.compile(rf"^{re.escape(SCOPE_ENTITY)}.*{re.escape(SCOPE_OFFICE)}$")
+    primary = re.compile(rf"^{re.escape(SCOPE_ENTITY)}.*{re.escape(office)}$")
     page.get_by_role("menuitem", name=primary).click()
 
 
@@ -534,6 +537,60 @@ def verify_guarantor_contact_review(browser):
     print("Registry staff browser passed guarantor instructions and review of a held contact.")
 
 
+def verify_coverage_review_office(browser):
+    context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        page.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(page, "Legal name", "Synthetic Staff Coverage Patient")
+        field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
+        search_result = click_method(page, "Search patients", "search_candidates")
+        assert [item["patient_id"] for item in search_result["items"]] == [AUTHORITY_PATIENT]
+        button(page, "Synthetic Staff Coverage Patient Select patient").click()
+        current = click_method(page, "Open patient record", "read_patient")
+        assert current["patient_id"] == AUTHORITY_PATIENT and "coverage_review_request" in current["staff_actions"]
+        button(page, "Request coverage correction").click()
+        field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
+        field(page, "Member ID", "SYNTHETIC-STAFF-REVIEW-1234")
+        submitted = click_method(page, "Submit coverage for review", "open_review")
+        assert submitted["status"] == "pending" and submitted["route"] == "independent"
+        expect(page.get_by_text("Member ID: SYNTHETIC-STAFF-REVIEW-1234", exact=True)).to_have_count(0)
+        expect(page.get_by_text("Member ID: SYNTHETIC-OWN-FOR-BROWSER", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        expect(page.get_by_role("heading", name="Find a patient")).to_have_count(0)
+        queue = click_method(page, "Coverage reviews", "list_coverage_reviews")
+        assert [item["review_id"] for item in queue["items"]] == [submitted["review_id"]]
+        masked = click_method(page, "View coverage review", "read_review")
+        assert masked["proposed_action"]["values"]["member_id_suffix"] == "1234"
+        expect(page.get_by_text("Member ID ending in 1234", exact=True)).to_be_visible()
+        expect(page.get_by_text("SYNTHETIC-STAFF-REVIEW-1234", exact=True)).to_have_count(0)
+        result = click_method(page, "Approve coverage change", "decide_review")
+        assert result["status"] == "approved"
+        expect(page.get_by_text("No open coverage reviews.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, OTHER_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        expect(page.get_by_role("heading", name="Find a patient")).to_have_count(0)
+        expect(button(page, "Coverage reviews")).to_have_count(0)
+        notices = click_method(page, "Accountant notices", "list_review_notices")
+        notice, = notices["items"]
+        assert not any(key in notice for key in ("patient_id", "proposed_action", "member_id"))
+        result = click_method(page, "Acknowledge notice", "acknowledge_review_notice")
+        assert result == {"notice_id": notice["notice_id"], "status": "acknowledged"}
+        expect(page.get_by_text("No open accountant notices.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed own coverage submission, masked approval and accountant acknowledgement.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -563,7 +620,7 @@ def main():
         assert_no_browser_storage(page)
 
         page.reload()
-        select_primary_office(page)
+        select_office(page)
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         sessions = click_method(
@@ -598,6 +655,7 @@ def main():
         context.close()
 
         verify_patient_communication(browser, patient["patient_id"])
+        verify_coverage_review_office(browser)
         verify_existing_guarantor_assignment(browser, patient["patient_id"], parent_party)
         verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])

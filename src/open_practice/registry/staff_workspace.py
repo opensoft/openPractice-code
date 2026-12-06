@@ -6,6 +6,7 @@ from .frappe_context import authorize_request
 from .guarantor_registration import VERIFY_CAPABILITY
 from .guarantors import CAPABILITY as GUARANTOR_CAPABILITY
 from .guarantors import READ_CAPABILITY as GUARANTOR_READ_CAPABILITY
+from .reviews import ACCOUNTANT_CAPABILITY, ACCOUNTANT_ROLE, CAPABILITY as COVERAGE_CAPABILITY
 from .privacy import RESOLVE_CAPABILITY, UPDATE_CAPABILITY
 from .practice_binding import CONNECTED, SETUP
 
@@ -40,20 +41,26 @@ def list_contexts(user):
             pluck="name", order_by="name asc",
         )
         wide_search = _allows(practice, "patient.search")
-        allowed = [office for office in offices if wide_search or _allows(practice, "patient.search", office)]
-        if not allowed:
-            continue
         setup = frappe.db.get_value(
             SETUP, {"name": bound.setup_source, "connection_status": CONNECTED},
             ("legal_entity_name", "office_name"), as_dict=True,
         )
         if not setup:
             continue
-        for office in allowed:
+        for office in offices:
+            search = wide_search or _allows(practice, "patient.search", office)
+            coverage_review = _allows(practice, COVERAGE_CAPABILITY, office)
+            accountant = _actor(practice, ACCOUNTANT_CAPABILITY, office)
+            acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
+            if not (search or coverage_review or acknowledge):
+                continue
             contexts.append({
                 "practice_id": practice, "office_id": office,
                 "practice_label": setup.legal_entity_name,
                 "office_label": setup.office_name if office == bound.primary_office else office,
+                "can_search": search,
+                "can_review_coverage": coverage_review,
+                "can_acknowledge_review": acknowledge,
                 "can_register": wide_search and _allows(practice, "patient.register", office),
                 "can_read": _allows(practice, "patient.read", office),
                 "can_verify_identity": _allows(practice, VERIFY_CAPABILITY, office),
@@ -72,9 +79,12 @@ def patient_actions(patient):
         )
         if _allows(practice, capability, office)
     ]
-    coverage_actor = _actor(practice, "patient.coverage.update", office)
-    if coverage_actor is not None and coverage_actor.party_id != patient["party_id"]:
-        actions.append("coverage_update")
+    coverage_actor = _actor(practice, COVERAGE_CAPABILITY, office)
+    if coverage_actor is not None:
+        if coverage_actor.party_id != patient["party_id"]:
+            actions.append("coverage_update")
+        elif patient["active"]:
+            actions.append("coverage_review_request")
     verifier = _actor(practice, VERIFY_CAPABILITY, office)
     if verifier is not None and verifier.party_id != patient["party_id"]:
         actions.append("verify_subscriber")

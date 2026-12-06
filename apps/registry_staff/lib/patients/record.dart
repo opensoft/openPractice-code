@@ -244,7 +244,19 @@ class _PatientRecordState extends State<PatientRecord> {
       'expected_revision': record!['revision'],
       ...args,
     };
-    final intent = jsonEncode(payload);
+    final review =
+        method == 'change_patient_fact' &&
+        args['fact_kind'] == 'coverage' &&
+        _can('coverage_review_request');
+    final request = review
+        ? <String, dynamic>{
+            'practice_id': widget.practiceId,
+            'kind': 'own_record',
+            'reason_code': 'request_coverage_change',
+            'proposed_action': {...payload}..remove('practice_id'),
+          }
+        : payload;
+    final intent = jsonEncode(request);
     if (intent != pendingIntent) {
       pendingIntent = intent;
       pendingKey = newRequestKey();
@@ -252,8 +264,8 @@ class _PatientRecordState extends State<PatientRecord> {
     final key = pendingKey;
     _operate(() async {
       final result = await widget.api.call(
-        method,
-        payload,
+        review ? 'open_review' : method,
+        request,
         idempotencyKey: key,
       );
       if (!mounted) return;
@@ -263,7 +275,8 @@ class _PatientRecordState extends State<PatientRecord> {
         pendingIntent = null;
         pendingKey = null;
         savedMessage = switch (args['fact_kind']) {
-          'coverage' => 'Coverage saved.',
+          'coverage' =>
+            review ? 'Coverage change sent for review.' : 'Coverage saved.',
           'guarantor_assignment' => 'Guarantor saved.',
           'communication_instruction' => 'Communication instruction saved.',
           null => 'Demographics saved.',
@@ -536,6 +549,7 @@ class _PatientRecordState extends State<PatientRecord> {
   }
 
   void _editCoverage(String action, [Record? row]) {
+    final reviewed = _can('coverage_review_request');
     final hasValues = action == 'create' || action == 'revise';
     final choices = _payerChoices;
     final old = row?['values'] as Record? ?? {};
@@ -565,20 +579,22 @@ class _PatientRecordState extends State<PatientRecord> {
             ),
             const FieldSpec('member_id', 'Member ID'),
             const FieldSpec('group_number', 'Group number (optional)'),
-            FieldSpec(
-              'subscriber_mode',
-              'Coverage subscriber',
-              options: {
-                'self': 'Patient (self)',
-                if (canRetainSubscriber) 'retain': 'Keep verified subscriber',
-                'verified': 'Use a new verification',
-              },
-            ),
-            ...subscriberFields,
-            const FieldSpec(
-              'subscriber_evidence',
-              'Subscriber verification reference',
-            ),
+            if (!reviewed) ...[
+              FieldSpec(
+                'subscriber_mode',
+                'Coverage subscriber',
+                options: {
+                  'self': 'Patient (self)',
+                  if (canRetainSubscriber) 'retain': 'Keep verified subscriber',
+                  'verified': 'Use a new verification',
+                },
+              ),
+              ...subscriberFields,
+              const FieldSpec(
+                'subscriber_evidence',
+                'Subscriber verification reference',
+              ),
+            ],
           ],
           effectiveFrom,
           if (action != 'deactivate') effectiveThrough,
@@ -603,7 +619,7 @@ class _PatientRecordState extends State<PatientRecord> {
           return input['subscriber_mode'] == 'verified' &&
               _subscriberFieldVisible(field, input);
         },
-        saveLabel: 'Save coverage',
+        saveLabel: reviewed ? 'Submit coverage for review' : 'Save coverage',
         cancel: _cancel,
         save: (input) {
           final effectiveOn = input['effective_on'];
@@ -1181,7 +1197,9 @@ class _PatientRecordState extends State<PatientRecord> {
       for (final row in coverageHistory) row['fact_id']: row,
     };
     final activeCoverage = coverages.map((row) => row['fact_id']).toSet();
-    final canEditCoverage = _can('coverage_update') && editable;
+    final ownCoverage = _can('coverage_review_request');
+    final canEditCoverage =
+        (_can('coverage_update') || ownCoverage) && editable;
     final canSelectPayer = canEditCoverage && _payerChoices.isNotEmpty;
     final latest = <Object?, Record>{
       for (final row in versions) row['fact_id']: row,
@@ -1378,18 +1396,25 @@ class _PatientRecordState extends State<PatientRecord> {
       if (coverages.isEmpty) const Text('No coverage on this date.'),
       for (final row in coverages) ...[
         ..._coverage(row),
-        if (canEditCoverage)
+        if (canEditCoverage &&
+            (!ownCoverage || row['values']['subscriber'] == 'self'))
           Wrap(
             spacing: 12,
             children: [
               if (canSelectPayer)
                 TextButton(
                   onPressed: () => _editCoverage('revise', row),
-                  child: const Text('Revise coverage'),
+                  child: Text(
+                    ownCoverage
+                        ? 'Request coverage correction'
+                        : 'Revise coverage',
+                  ),
                 ),
               TextButton(
                 onPressed: () => _editCoverage('deactivate', row),
-                child: const Text('End coverage'),
+                child: Text(
+                  ownCoverage ? 'Request coverage end' : 'End coverage',
+                ),
               ),
             ],
           ),
@@ -1397,7 +1422,7 @@ class _PatientRecordState extends State<PatientRecord> {
       if (canSelectPayer)
         TextButton(
           onPressed: () => _editCoverage('create'),
-          child: const Text('Add coverage'),
+          child: Text(ownCoverage ? 'Request new coverage' : 'Add coverage'),
         ),
       if (canEditCoverage && !canSelectPayer)
         const Text('No payer organizations are registered for this practice.'),
@@ -1423,12 +1448,17 @@ class _PatientRecordState extends State<PatientRecord> {
         for (final row in coverageHistory) ...[
           ..._coverage(row),
           if (canEditCoverage &&
+              (!ownCoverage || row['values']['subscriber'] == 'self') &&
               identical(latestCoverage[row['fact_id']], row) &&
               !activeCoverage.contains(row['fact_id'])) ...[
             if (row['active'] == true && canSelectPayer)
               TextButton(
                 onPressed: () => _editCoverage('revise', row),
-                child: const Text('Revise coverage'),
+                child: Text(
+                  ownCoverage
+                      ? 'Request coverage correction'
+                      : 'Revise coverage',
+                ),
               ),
             if ((row['effective_on'] as String).compareTo(
                   patient['facts_as_of'] as String,
@@ -1442,7 +1472,11 @@ class _PatientRecordState extends State<PatientRecord> {
                     _editSubscriberRestoration(row);
                   }
                 },
-                child: const Text('Reactivate coverage'),
+                child: Text(
+                  ownCoverage
+                      ? 'Request coverage reactivation'
+                      : 'Reactivate coverage',
+                ),
               ),
           ],
         ],

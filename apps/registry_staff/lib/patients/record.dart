@@ -1,0 +1,501 @@
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../registry_api.dart';
+import 'record_editor.dart';
+
+String patientName(Record patient) {
+  final name = patient['legal_name'] as Record;
+  return name['single'] as String? ??
+      [
+        ...(name['given'] as List),
+        name['family'],
+        if (name['suffix'] != null) name['suffix'],
+      ].join(' ');
+}
+
+class PatientRecord extends StatefulWidget {
+  const PatientRecord({
+    required this.api,
+    required this.practiceId,
+    required this.patientId,
+    required this.onAccessLost,
+    required this.onDemographicsChanged,
+    super.key,
+  });
+
+  final RegistryApi api;
+  final String practiceId;
+  final String patientId;
+  final VoidCallback onAccessLost;
+  final ValueChanged<Record> onDemographicsChanged;
+
+  @override
+  State<PatientRecord> createState() => _PatientRecordState();
+}
+
+class _PatientRecordState extends State<PatientRecord> {
+  final date = TextEditingController();
+  Record? record;
+  Widget? editor;
+  String? asOf;
+  String? error;
+  String? savedMessage;
+  String? pendingIntent;
+  String? pendingKey;
+  bool includeVersions = false;
+  bool busy = true;
+  bool stale = false;
+  bool accessLost = false;
+
+  Record get _subject => {
+    'practice_id': widget.practiceId,
+    'patient_id': widget.patientId,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    _operate(() => _load(null, false));
+  }
+
+  @override
+  void dispose() {
+    date.dispose();
+    super.dispose();
+  }
+
+  Future<void> _operate(Future<void> Function() action) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      await action();
+    } on RegistryFailure catch (failure) {
+      if (!mounted) return;
+      setState(() {
+        error = failure.message;
+        stale = failure.code == 'stale_revision' || stale;
+        if (failure.accessLost) {
+          accessLost = true;
+          record = null;
+          editor = null;
+          pendingIntent = null;
+          pendingKey = null;
+          savedMessage = null;
+          date.clear();
+        }
+      });
+      if (failure.accessLost) widget.onAccessLost();
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _load(String? day, bool versions) async {
+    final result = await widget.api.call('read_patient', {
+      ..._subject,
+      'include_staff_actions': true,
+      if (versions) 'include_history': true,
+      if (day != null) 'as_of': day,
+    });
+    if (!mounted) return;
+    setState(() {
+      record = result;
+      asOf = day;
+      includeVersions = versions;
+      stale = false;
+      editor = null;
+      date.text = day ?? result['facts_as_of'] as String;
+    });
+  }
+
+  void _view(String? day, bool versions) {
+    if (day != null && !validRecordDate(day)) {
+      setState(() => error = 'Enter an as-of date in YYYY-MM-DD format.');
+      return;
+    }
+    _operate(() => _load(day, versions));
+  }
+
+  void _edit(Widget form) => setState(() {
+    editor = form;
+    error = null;
+    savedMessage = null;
+  });
+
+  void _cancel() => setState(() {
+    editor = null;
+    error = null;
+  });
+
+  bool _can(String action) =>
+      asOf == null &&
+      !stale &&
+      ((record?['staff_actions'] as List?)?.contains(action) ?? false);
+
+  void _save(String method, Record args) {
+    if (busy || stale || record == null) return;
+    final payload = {
+      ..._subject,
+      'expected_revision': record!['revision'],
+      ...args,
+    };
+    final intent = jsonEncode(payload);
+    if (intent != pendingIntent) {
+      pendingIntent = intent;
+      pendingKey = newRequestKey();
+    }
+    final key = pendingKey;
+    _operate(() async {
+      final result = await widget.api.call(
+        method,
+        payload,
+        idempotencyKey: key,
+      );
+      if (!mounted) return;
+      setState(() {
+        editor = null;
+        record = null;
+        pendingIntent = null;
+        pendingKey = null;
+        savedMessage = method == 'update_patient'
+            ? 'Demographics saved.'
+            : 'Contact saved.';
+      });
+      if (method == 'update_patient' && result.containsKey('legal_name')) {
+        widget.onDemographicsChanged(result);
+      }
+      await _load(null, includeVersions);
+      if (mounted &&
+          method == 'update_patient' &&
+          !result.containsKey('legal_name')) {
+        widget.onDemographicsChanged(record!);
+      }
+    });
+  }
+
+  void _editDemographics() {
+    final before = record!;
+    _edit(
+      RecordEditor(
+        fields: demographicFields,
+        initial: demographicValues(before),
+        visible: demographicFieldVisible,
+        saveLabel: 'Save demographics',
+        cancel: _cancel,
+        save: (values) {
+          final single = values['name_format'] == 'single';
+          final givenParts = lines(values['given']);
+          if (single
+              ? values['single'] == null
+              : givenParts.isEmpty || values['family'] == null) {
+            return 'Enter the complete legal name.';
+          }
+          if (!validRecordDate(values['birth_date'])) {
+            return 'Enter the date of birth in YYYY-MM-DD format.';
+          }
+          final name = single
+              ? {'single': values['single']}
+              : {
+                  'given': givenParts,
+                  'family': values['family'],
+                  if (values['suffix'] != null) 'suffix': values['suffix'],
+                };
+          final changes = {
+            for (final key in [
+              'birth_date',
+              'administrative_sex',
+              ...demographicLabels.keys,
+            ])
+              if (values[key] != before[key]) key: values[key],
+            if (name.entries.any(
+                  (entry) =>
+                      jsonEncode(entry.value) !=
+                      jsonEncode((before['legal_name'] as Record)[entry.key]),
+                ) ||
+                name.length != (before['legal_name'] as Record).length)
+              'legal_name': name,
+          };
+          if (changes.isEmpty)
+            return 'There are no demographic changes to save.';
+          if (changes.containsKey('birth_date') &&
+              values['reason_code'] == null) {
+            return 'Choose a reason for the date of birth correction.';
+          }
+          _save('update_patient', {
+            'changes': changes,
+            if (changes.containsKey('birth_date'))
+              'reason_code': values['reason_code'],
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  void _editContact(String kind, String action, [Record? fact]) {
+    final hasValues = action == 'create' || action == 'revise';
+    final fields = contactFields[kind]!;
+    final previous = fact?['values'] as Record? ?? {};
+    _edit(
+      RecordEditor(
+        fields: [
+          if (hasValues) ...fields,
+          effectiveFrom,
+          if (action != 'deactivate') effectiveThrough,
+        ],
+        initial: {
+          'use': kind == 'phone' ? 'mobile' : 'home',
+          ...previous,
+          if (previous['lines'] is List)
+            'lines': (previous['lines'] as List).join('\n'),
+          'effective_on': record!['facts_as_of'],
+          if (action == 'revise')
+            'effective_through': fact?['effective_through'],
+        },
+        saveLabel: 'Save contact',
+        cancel: _cancel,
+        save: (input) {
+          final start = input['effective_on'];
+          final end = input['effective_through'];
+          if (!validRecordDate(start) ||
+              (end != null &&
+                  (!validRecordDate(end) ||
+                      (end as String).compareTo(start as String) < 0))) {
+            return 'Enter a valid effective date range.';
+          }
+          final values = {
+            for (final field in fields)
+              if (field.toggle || input[field.key] != null)
+                field.key: field.toggle
+                    ? input[field.key] == true
+                    : input[field.key],
+          };
+          if (hasValues && kind == 'postal_address') {
+            values['lines'] = lines(input['lines']);
+            values['country'] = (input['country'] as String?)?.toUpperCase();
+          }
+          _save('change_patient_fact', {
+            'fact_kind': kind,
+            'action': action,
+            'effective_on': start,
+            if (end != null) 'effective_through': end,
+            if (fact != null) 'fact_id': fact['fact_id'],
+            if (hasValues) 'values': values,
+          });
+          return null;
+        },
+      ),
+    );
+  }
+
+  Widget _heading(String label) => Semantics(
+    header: true,
+    child: Text(label, style: Theme.of(context).textTheme.titleLarge),
+  );
+
+  String _contactLabel(Record row) {
+    final values = row['values'] as Record;
+    return switch (row['fact_kind']) {
+      'email' => values['address'] as String,
+      'phone' => values['number'] as String,
+      _ => [
+        ...(values['lines'] as List),
+        values['city'],
+        values['region'],
+        values['postal_code'],
+        values['country'],
+      ].whereType<String>().join(', '),
+    };
+  }
+
+  Widget _period(Record row) {
+    final start = row['effective_on'];
+    final end = row['effective_through'];
+    final state = row['superseded'] == true
+        ? 'Superseded'
+        : row['active'] == false
+        ? 'Inactive'
+        : 'Active';
+    return Text(
+      end == null ? '$start · $state' : '$start through $end · $state',
+    );
+  }
+
+  List<Record> _rows(Record values, String key) =>
+      ((values[key] as List?) ?? const []).cast<Record>();
+
+  List<Widget> _recordContents(Record patient) {
+    final contacts = patient['contacts'] as Record;
+    final editable = !busy && !stale && editor == null;
+    final versions = _rows(contacts, 'history');
+    final latest = <Object?, Record>{
+      for (final row in versions) row['fact_id']: row,
+    };
+    return [
+      _heading(patientName(patient)),
+      Text('Date of birth: ${patient['birth_date']}'),
+      Text('Administrative sex: ${patient['administrative_sex']}'),
+      if (patient['active'] == false) const Text('Inactive patient'),
+      for (final key in demographicLabels.keys)
+        if (patient[key] != null)
+          Text(
+            patient[key] as String,
+            semanticsLabel: '${demographicLabels[key]}: ${patient[key]}',
+          ),
+      if (_can('update') && editable)
+        TextButton(
+          onPressed: _editDemographics,
+          child: const Text('Edit demographics'),
+        ),
+      if (editor != null)
+        IgnorePointer(ignoring: busy || stale, child: editor!),
+      const Divider(height: 36),
+      _heading('Contact and coverage'),
+      Text('As of ${patient['facts_as_of']}'),
+      const SizedBox(height: 10),
+      TextField(
+        controller: date,
+        enabled: editable,
+        decoration: const InputDecoration(
+          labelText: 'As-of date (YYYY-MM-DD)',
+          border: OutlineInputBorder(),
+        ),
+      ),
+      Wrap(
+        spacing: 12,
+        children: [
+          TextButton(
+            onPressed: editable
+                ? () => _view(date.text.trim(), includeVersions)
+                : null,
+            child: const Text('View date'),
+          ),
+          if (asOf != null)
+            TextButton(
+              onPressed: editable ? () => _view(null, includeVersions) : null,
+              child: const Text('View current record'),
+            ),
+          TextButton(
+            onPressed: editable ? () => _view(asOf, !includeVersions) : null,
+            child: Text(
+              includeVersions ? 'Hide version history' : 'Show version history',
+            ),
+          ),
+        ],
+      ),
+      for (final group in contactGroups.entries) ...[
+        const Divider(),
+        _heading(switch (group.key) {
+          'phone' => 'Phone numbers',
+          'email' => 'Email addresses',
+          _ => 'Postal addresses',
+        }),
+        for (final row in _rows(contacts, group.value)) ...[
+          Text(_contactLabel(row)),
+          _period(row),
+          if (row['values']['use'] != null)
+            Text(row['values']['use'] as String),
+          if (row['values']['preferred'] == true) const Text('Preferred'),
+          if (_can('contact_update') && editable)
+            Wrap(
+              spacing: 12,
+              children: [
+                TextButton(
+                  onPressed: () => _editContact(group.key, 'revise', row),
+                  child: Text('Revise ${contactLabels[group.key]}'),
+                ),
+                TextButton(
+                  onPressed: () => _editContact(group.key, 'deactivate', row),
+                  child: Text('End ${contactLabels[group.key]}'),
+                ),
+              ],
+            ),
+        ],
+        if (_can('contact_update') && editable)
+          TextButton(
+            onPressed: () => _editContact(group.key, 'create'),
+            child: Text('Add ${contactLabels[group.key]}'),
+          ),
+      ],
+      const Divider(),
+      _heading('Coverage'),
+      if (_rows(patient, 'coverages').isEmpty)
+        const Text('No coverage on this date.'),
+      for (final row in _rows(patient, 'coverages')) ..._coverage(row),
+      if (includeVersions) ...[
+        const Divider(),
+        _heading('Contact version history'),
+        if (versions.isEmpty) const Text('No contact versions.'),
+        for (final row in versions) ...[
+          Text(_contactLabel(row)),
+          _period(row),
+          if (_can('contact_update') &&
+              editable &&
+              row['active'] == false &&
+              identical(latest[row['fact_id']], row))
+            TextButton(
+              onPressed: () =>
+                  _editContact(row['fact_kind'] as String, 'reactivate', row),
+              child: Text('Reactivate ${contactLabels[row['fact_kind']]}'),
+            ),
+        ],
+        _heading('Coverage version history'),
+        if (_rows(patient, 'coverage_history').isEmpty)
+          const Text('No coverage versions.'),
+        for (final row in _rows(patient, 'coverage_history')) ..._coverage(row),
+      ],
+    ];
+  }
+
+  List<Widget> _coverage(Record row) {
+    final values = row['values'] as Record;
+    return [
+      Text('${values['priority']} coverage'),
+      Text('Member ID: ${values['member_id']}'),
+      if (values['group_number'] != null)
+        Text('Group: ${values['group_number']}'),
+      if (row.containsKey('recorded_effective_through') &&
+          row['recorded_effective_through'] != row['effective_through'])
+        Text(
+          'Recorded through: ${row['recorded_effective_through'] ?? 'Open-ended'}',
+        ),
+      _period(row),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Patient record')),
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 800),
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            if (busy) const LinearProgressIndicator(semanticsLabel: 'Working'),
+            if (savedMessage != null)
+              Semantics(liveRegion: true, child: Text(savedMessage!)),
+            if (error != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            if (!accessLost && !busy && (record == null || stale))
+              TextButton(
+                onPressed: () => _view(asOf, includeVersions),
+                child: const Text('Reload patient record'),
+              ),
+            if (record != null) ..._recordContents(record!),
+          ],
+        ),
+      ),
+    ),
+  );
+}

@@ -48,6 +48,19 @@ def list_contexts(user):
                 "practice_label": setup.legal_entity_name,
                 "office_label": setup.office_name if office == bound.primary_office else office,
                 "can_register": wide_search and _allows(practice, "patient.register", office),
+                "can_read": _allows(practice, "patient.read", office),
                 "can_schedule": _allows(practice, "session.schedule", office),
             })
     return contexts
+
+
+def patient_actions(patient):
+    """Describe editing affordances for a patient the caller has already read."""
+    practice, office = patient["practice_id"], patient["office_id"]
+    return [
+        action for action, capability in (
+            ("update", "patient.update"),
+            ("contact_update", "patient.contact.update"),
+        )
+        if _allows(practice, capability, office)
+    ]

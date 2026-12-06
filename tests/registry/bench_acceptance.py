@@ -327,6 +327,8 @@ def verify_setup_binding(site, sites_path):
             ("patient.search", None),
             ("patient.register", scope.primary_office),
             ("patient.read", scope.primary_office),
+            ("patient.update", scope.primary_office),
+            ("patient.contact.update", scope.primary_office),
             ("session.schedule", scope.primary_office),
         ):
             insert_fixture(
@@ -337,6 +339,17 @@ def verify_setup_binding(site, sites_path):
             frappe, "Registry Staff Grant", "synthetic-other-practice-scheduling",
             roster_binding=BINDING_B, role=ROLE, capability="session.schedule", office=OFFICE_B, active=1,
         )
+        reader = insert_fixture(
+            frappe, "Registry Roster Binding", "synthetic-registered-practice-reader",
+            user=OFFICE_REGISTRAR, practice=scope.name, party_id="synthetic-reader-actor",
+            actor_kind="human", active=1,
+        )
+        for capability in ("patient.search", "patient.read"):
+            insert_fixture(
+                frappe, "Registry Staff Grant", f"synthetic-registered-reader-{capability}",
+                roster_binding=reader.name, role=ROLE, capability=capability,
+                office=scope.primary_office, active=1,
+            )
         for location, label in (
             ("alf-bound-fixture", "Synthetic Registry ALF"),
             ("alf-not-registered", "Synthetic Out-of-scope ALF"),

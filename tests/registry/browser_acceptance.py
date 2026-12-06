@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from bench_acceptance import REGISTRAR, SETUP_ONLY
+from bench_acceptance import OFFICE_REGISTRAR, REGISTRAR, SETUP_ONLY
 
 
 BASE = os.environ["REGISTRY_BROWSER_ORIGIN"]
@@ -81,6 +81,47 @@ def assert_no_browser_storage(page):
     assert stored["workers"] == 0, "Staff registry unexpectedly registered a service worker"
 
 
+def verify_record_editing(page, patient_id):
+    initial = click_method(page, "Open patient record", "read_patient")
+    assert initial["patient_id"] == patient_id
+    assert set(initial["staff_actions"]) == {"update", "contact_update"}
+    button(page, "Edit demographics").click()
+    field(page, "Preferred name", "Synthetic Preferred")
+    updated = click_method(page, "Save demographics", "update_patient")
+    assert updated["preferred_name"] == "Synthetic Preferred"
+    assert updated["revision"] != initial["revision"]
+
+    button(page, "Add email").click()
+    field(page, "Email address", "old@registry.test")
+    field(page, "Effective from (YYYY-MM-DD)", "2025-01-01")
+    created = click_method(page, "Save contact", "change_patient_fact")["fact"]
+    expect(page.get_by_text("old@registry.test", exact=True)).to_be_visible()
+
+    button(page, "Revise email").click()
+    field(page, "Email address", "new@registry.test")
+    field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
+    revised = click_method(page, "Save contact", "change_patient_fact")["fact"]
+    assert revised["fact_id"] == created["fact_id"]
+    assert revised["version_id"] != created["version_id"]
+    expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
+
+    field(page, "As-of date (YYYY-MM-DD)", "2025-02-01")
+    historic = click_method(page, "View date", "read_patient")
+    assert historic["facts_as_of"] == "2025-02-01"
+    earlier, = historic["contacts"]["emails"]
+    assert earlier["version_id"] == created["version_id"]
+    assert earlier["effective_through"] == "2025-02-28"
+    expect(page.get_by_text("old@registry.test", exact=True)).to_be_visible()
+    expect(page.get_by_text("new@registry.test", exact=True)).to_have_count(0)
+    expect(button(page, "Revise email")).to_have_count(0)
+
+    histories = click_method(page, "Show version history", "read_patient")
+    assert {row["version_id"] for row in histories["contacts"]["history"]} == {
+        created["version_id"], revised["version_id"],
+    }
+    expect(page.get_by_role("heading", name="Contact version history")).to_be_visible()
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -120,8 +161,20 @@ def main():
             and row["patient_id"] == patient["patient_id"]
         ] == [appointment["appointment_id"]]
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
+        verify_record_editing(page, patient["patient_id"])
         assert_no_browser_storage(page)
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
+        context.close()
+
+        context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
+        matches = search(page)
+        assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
+        button(page, "Synthetic Browser Registry Select patient").click()
+        read_only = click_method(page, "Open patient record", "read_patient")
+        assert read_only["staff_actions"] == []
+        expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
+        expect(button(page, "Edit demographics")).to_have_count(0)
+        expect(button(page, "Revise email")).to_have_count(0)
         context.close()
 
         context, page = open_staff(browser, SETUP_ONLY)
@@ -129,7 +182,7 @@ def main():
         expect(button(page, "Search patients")).to_have_count(0)
         assert_no_browser_storage(page)
         context.close()
-        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, and setup-only denial.")
+        print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, patient edits, dated history, and staff access boundaries.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,239 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:registry_staff/patients/record.dart';
+import 'package:registry_staff/registry_api.dart';
+
+void main() {
+  testWidgets('revises a patient and shows the earlier dated email', (
+    tester,
+  ) async {
+    String revision = 'initial-revision';
+    String? preferredName;
+    final commands = <Map<String, dynamic>>[];
+    final keys = <String?>[];
+    final api = RegistryApi(
+      MockClient((request) async {
+        final operation = request.url.path.split('.').last;
+        final body =
+            (jsonDecode(request.body) as Map)['request']
+                as Map<String, dynamic>;
+        expect(body['patient_id'], 'synthetic-patient');
+        expect(body['practice_id'], 'synthetic-practice');
+        Map<String, dynamic> result;
+        switch (operation) {
+          case 'read_patient':
+            final asOf = body['as_of'] as String? ?? '2026-12-06';
+            result = {
+              'patient_id': 'synthetic-patient',
+              'revision': revision,
+              'legal_name': {
+                'given': ['Synthetic'],
+                'family': 'Patient',
+              },
+              'birth_date': '1990-12-12',
+              'administrative_sex': 'unknown',
+              'preferred_name': preferredName,
+              'active': true,
+              'facts_as_of': asOf,
+              'staff_actions': ['update', 'contact_update'],
+              'guarantor': {'relationship': 'self'},
+              'contacts': {
+                'phones': [],
+                'emails': [
+                  {
+                    'fact_id': 'synthetic-email',
+                    'fact_kind': 'email',
+                    'active': true,
+                    'effective_on': '2026-01-01',
+                    'values': {
+                      'address':
+                          revision == 'contact-revision' && asOf != '2026-02-01'
+                          ? 'new@registry.test'
+                          : 'old@registry.test',
+                    },
+                  },
+                ],
+                if (body['include_history'] == true) 'history': [],
+              },
+              'coverages': [],
+            };
+          case 'update_patient':
+            commands.add(body);
+            keys.add(request.headers['idempotency-key']);
+            expect(body['expected_revision'], 'initial-revision');
+            final changes = body['changes'] as Map;
+            expect(changes, {'preferred_name': 'Synthetic Preferred'});
+            preferredName = changes['preferred_name'] as String;
+            revision = 'demographic-revision';
+            result = {'revision': revision};
+          case 'change_patient_fact':
+            commands.add(body);
+            keys.add(request.headers['idempotency-key']);
+            expect(body['expected_revision'], 'demographic-revision');
+            expect(body['fact_id'], 'synthetic-email');
+            expect(body['action'], 'revise');
+            expect(body['effective_on'], '2026-03-01');
+            expect(body['values'], {'address': 'new@registry.test'});
+            revision = 'contact-revision';
+            result = {'revision': revision};
+          default:
+            throw StateError('Unexpected operation $operation');
+        }
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+
+    tester.view.physicalSize = const Size(1200, 1900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PatientRecord(
+          api: api,
+          practiceId: 'synthetic-practice',
+          patientId: 'synthetic-patient',
+          onAccessLost: () => fail('Unexpected access loss'),
+          onDemographicsChanged: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> tap(String label) async {
+      final target = find.text(label).last;
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> enter(String label, String value) async {
+      final target = find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.decoration?.labelText == label,
+      );
+      await tester.ensureVisible(target);
+      await tester.enterText(target, value);
+    }
+
+    await tap('Edit demographics');
+    await enter('Preferred name', 'Synthetic Preferred');
+    await tap('Save demographics');
+    expect(find.text('Synthetic Preferred'), findsOneWidget);
+
+    await tap('Revise email');
+    await enter('Email address', 'new@registry.test');
+    await enter('Effective from (YYYY-MM-DD)', '2026-03-01');
+    await tap('Save contact');
+    expect(find.text('new@registry.test'), findsOneWidget);
+
+    await enter('As-of date (YYYY-MM-DD)', '2026-02-01');
+    await tap('View date');
+    expect(find.text('old@registry.test'), findsOneWidget);
+    expect(find.text('new@registry.test'), findsNothing);
+    expect(find.text('Revise email'), findsNothing);
+    expect(commands.length, 2);
+    expect(keys.every((key) => key != null && key.isNotEmpty), isTrue);
+    expect(keys.toSet(), hasLength(2));
+  });
+
+  testWidgets('reloads the saved revision after a stale edit is refused', (
+    tester,
+  ) async {
+    var reads = 0;
+    var writes = 0;
+    final api = RegistryApi(
+      MockClient((request) async {
+        final body = (jsonDecode(request.body) as Map)['request'] as Map;
+        if (request.url.path.endsWith('update_patient')) {
+          writes++;
+          expect(body['expected_revision'], 'original');
+          return http.Response(
+            '{"message":{"status":"error","code":"stale_revision"}}',
+            409,
+          );
+        }
+        reads++;
+        final result = {
+          'patient_id': 'synthetic-patient',
+          'revision': reads == 1 ? 'original' : 'current',
+          'legal_name': {'single': 'Synthetic'},
+          'birth_date': '1990-12-12',
+          'administrative_sex': 'unknown',
+          'preferred_name': reads == 1 ? null : 'Saved by another registrar',
+          'facts_as_of': '2026-12-06',
+          'staff_actions': ['update'],
+          'contacts': {'phones': [], 'emails': [], 'postal_addresses': []},
+          'coverages': [],
+        };
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+
+    tester.view.physicalSize = const Size(1200, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PatientRecord(
+          api: api,
+          practiceId: 'synthetic-practice',
+          patientId: 'synthetic-patient',
+          onAccessLost: () => fail('Unexpected access loss'),
+          onDemographicsChanged: (_) =>
+              fail('Rejected changes must not replace the selection'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Edit demographics'));
+    await tester.pumpAndSettle();
+    final preferred = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField &&
+          widget.decoration?.labelText == 'Preferred name',
+    );
+    await tester.ensureVisible(preferred);
+    await tester.enterText(preferred, 'Stale draft');
+    final save = find.text('Save demographics');
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('The record changed. Reload it before editing again.'),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(save);
+    await tester.tap(save, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+
+    final reload = find.text('Reload patient record');
+    await tester.ensureVisible(reload);
+    await tester.tap(reload);
+    await tester.pumpAndSettle();
+    expect(reads, 2);
+    expect(find.text('Saved by another registrar'), findsOneWidget);
+    expect(find.text('Stale draft'), findsNothing);
+  });
+}

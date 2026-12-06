@@ -125,8 +125,9 @@ def _current_match_set(practice, identity):
 
 
 def _read(payload, practice, request_id):
-    closed_fields(payload, {"practice_id", "patient_id"}, {"as_of", "include_history"})
-    if "include_history" in payload and type(payload["include_history"]) is not bool:
+    flags = {"include_history", "include_staff_actions"}
+    closed_fields(payload, {"practice_id", "patient_id"}, {"as_of", *flags})
+    if any(type(payload[flag]) is not bool for flag in flags & payload.keys()):
         raise ApiFault(400, "invalid_request")
     actors = _actors(practice, "patient.read")
     patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
@@ -143,6 +144,8 @@ def _read(payload, practice, request_id):
     if include_history:
         patient["coverage_history"] = coverage.project(patient, as_of=as_of, include_history=True)
         groups.append(patient["coverage_history"])
+    if payload.get("include_staff_actions"):
+        patient["staff_actions"] = staff_workspace.patient_actions(patient)
     versions = (fact["version_id"] for group in groups for fact in group)
     _record(actor, "read_patient", request_id, list(dict.fromkeys([patient["patient_id"], *versions])))
     return patient

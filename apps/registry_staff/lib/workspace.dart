@@ -1,23 +1,10 @@
-import 'dart:math';
-
 import 'package:material_ui/material_ui.dart';
 
+import 'patients/record.dart';
 import 'registry_api.dart';
-
-typedef Record = Map<String, dynamic>;
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
-
-String patientName(Record patient) {
-  final name = patient['legal_name'] as Record;
-  return name['single'] as String? ??
-      [
-        ...(name['given'] as List),
-        name['family'],
-        if (name['suffix'] != null) name['suffix'],
-      ].join(' ');
-}
 
 const stages = <String, (String, String)>{
   'scheduled': ('Scheduled', 'Mark available'),
@@ -124,15 +111,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       if (!mounted) return;
       setState(() {
         error = failure.message;
-        if (failure.accessLost) {
-          accessLost = true;
-          _resetPatient();
-          contexts = [];
-          scope = null;
-          given.clear();
-          family.clear();
-          birth.clear();
-        }
+        if (failure.accessLost) _clearSession();
       });
     } on FormatException {
       if (mounted)
@@ -143,6 +122,44 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     } finally {
       if (mounted) setState(() => busy = false);
     }
+  }
+
+  void _clearSession() {
+    accessLost = true;
+    _resetPatient();
+    contexts = [];
+    scope = null;
+    given.clear();
+    family.clear();
+    birth.clear();
+  }
+
+  void _openPatientRecord() {
+    final practiceId = scope!['practice_id'] as String;
+    final patientId = selected!['patient_id'] as String;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PatientRecord(
+          api: widget.api,
+          practiceId: practiceId,
+          patientId: patientId,
+          onAccessLost: () => setState(_clearSession),
+          onDemographicsChanged: (record) {
+            if (!mounted || selected?['patient_id'] != patientId) return;
+            setState(() {
+              selected = {
+                ...selected!,
+                'legal_name': record['legal_name'],
+                'birth_date': record['birth_date'],
+              };
+              query = null;
+              matches = [];
+              nextCursor = null;
+            });
+          },
+        ),
+      ),
+    );
   }
 
   Record get _scopeArgs => {
@@ -185,11 +202,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         nextCursor = result['next_cursor'] as String?;
         matchCheck = result['match_check'] as String?;
         if (matches.isEmpty && matchCheck != null) {
-          final random = Random.secure();
-          registerKey = List.generate(
-            24,
-            (_) => random.nextInt(16).toRadixString(16),
-          ).join();
+          registerKey = newRequestKey();
         }
       });
     });
@@ -484,6 +497,14 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   const Divider(height: 38),
                   _heading('Selected patient'),
                   Text(patientName(selected!)),
+                  if (scope?['can_read'] == true)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: busy ? null : _openPatientRecord,
+                        child: const Text('Open patient record'),
+                      ),
+                    ),
                   if (_canSchedule && active) ..._scheduleFields(),
                 ],
               ] else if (!busy && error == null)

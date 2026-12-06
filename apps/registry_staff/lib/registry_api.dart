@@ -1,13 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
+
+typedef Record = Map<String, dynamic>;
+
+String newRequestKey() {
+  final random = Random.secure();
+  return List.generate(24, (_) => random.nextInt(16).toRadixString(16)).join();
+}
 
 class RegistryFailure implements Exception {
   final String message;
   final bool accessLost;
+  final String? code;
 
-  const RegistryFailure(this.message, {this.accessLost = false});
+  const RegistryFailure(this.message, {this.accessLost = false, this.code});
 }
 
 /// Same-origin registry access. Session credentials and results are held in memory.
@@ -79,7 +88,8 @@ class RegistryApi {
         result is Map<String, dynamic>) {
       return result;
     }
-    final code = message is Map ? message['code'] : null;
+    final rawCode = message is Map ? message['code'] : null;
+    final code = rawCode is String ? rawCode : null;
     throw RegistryFailure(switch (code) {
       'invalid_request' => 'Check the required fields and try again.',
       'refresh_search' =>
@@ -89,10 +99,11 @@ class RegistryApi {
         'This session has moved on. Load sessions to see its current status.',
       'chart_confirmation_required' =>
         'Confirm chart completion before wrapping up.',
+      'stale_revision' => 'The record changed. Reload it before editing again.',
       'action_held' => 'The registry held this action for review.',
       'outcome_indeterminate' =>
         'The result is pending verification. Check the saved result before retrying.',
       _ => 'The registry could not complete this request. Try again.',
-    });
+    }, code: code);
   }
 }

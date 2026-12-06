@@ -4,7 +4,7 @@ from collections import defaultdict
 
 import frappe
 
-from . import audit, guarantors, same_person
+from . import audit, guarantors, patients, same_person
 
 
 def within_search_scope(readers, searchers):
@@ -71,13 +71,13 @@ class StaffIdentityGroups:
             rows = frappe.db.get_values(
                 "Registry Patient Role",
                 {"practice": self.practice, "party": ["in", sorted(parties)]},
-                ["name", "party", "office", "active"], as_dict=True, for_update=True,
+                ["name", "party", "office", "active", "deactivated_on"], as_dict=True, for_update=True,
             )
             for row in rows:
                 actor = self.patient_readers.get(None) or self.patient_readers.get(row.office)
                 if actor is not None:
                     members.append({"role_kind": "patient", "party_id": row.party,
-                                    "patient_id": row.name, "active": bool(row.active)})
+                                    "patient_id": row.name, "active": patients.role_active_on(row, self.day)})
                     subjects[actor, "linked_patient_identity"].update((row.party, row.name))
         if self.guarantor_readers:
             seen = set()

@@ -266,6 +266,7 @@ def read_review(review, actor, *, tokens, request_id):
 def create_accountant_notice(review, actor, route, request_id, *, subject_role="patient"):
     review_field = {
         "owner": "owner_review", "same_person_link": "person_link_review", "same_person_end": "person_link_review",
+        "duplicate_retirement": "person_link_review",
     }.get(subject_role, "review")
     notice = frappe.get_doc({
         "doctype": NOTICE, "practice": review.practice,

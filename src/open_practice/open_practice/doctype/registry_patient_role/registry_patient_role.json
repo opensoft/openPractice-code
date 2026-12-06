@@ -10,6 +10,8 @@
     "office",
     "party",
     "active",
+    "deactivated_on",
+    "deactivation_reason",
     "revision_token",
     "administrative_sex",
     "preferred_name",
@@ -47,6 +49,16 @@
       "fieldtype": "Check",
       "label": "Active",
       "default": "1"
+    },
+    {
+      "fieldname": "deactivated_on",
+      "fieldtype": "Date",
+      "label": "Deactivated On"
+    },
+    {
+      "fieldname": "deactivation_reason",
+      "fieldtype": "Data",
+      "label": "Deactivation Reason"
     },
     {
       "fieldname": "revision_token",

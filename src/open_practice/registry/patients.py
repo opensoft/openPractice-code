@@ -48,7 +48,8 @@ PATIENT_PARTY_JOIN = """
 """
 IDENTITY_PROJECTION = """
     patient.name AS patient_id, party.name AS party_id, patient.office AS office_id,
-    patient.revision_token AS revision, patient.active, party.legal_name_json, party.birth_date
+    patient.revision_token AS revision, patient.active, patient.deactivated_on, patient.deactivation_reason,
+    party.legal_name_json, party.birth_date
 """
 
 
@@ -157,12 +158,21 @@ def parse_registration(request):
     return {**data, **parse_identity(data["legal_name"], data["birth_date"])}
 
 
-def _identity_projection(row):
+def role_active_on(row, day):
+    return bool(row.active) or bool(row.deactivated_on and day < str(row.deactivated_on))
+
+
+def _identity_projection(row, practice_id):
+    active = bool(row.active)
+    if not active and row.deactivated_on:
+        from .fact_commands import practice_calendar_day
+
+        active = role_active_on(row, practice_calendar_day(practice_id))
     return {
         "patient_id": row.patient_id,
         "party_id": row.party_id,
         "office_id": row.office_id,
-        "active": bool(row.active),
+        "active": active,
         "revision": row.revision,
         "legal_name": json.loads(row.legal_name_json),
         "birth_date": str(row.birth_date),
@@ -193,7 +203,7 @@ def find_candidates(practice_id, office_ids, identity, *, after=None, limit=25):
         params,
         as_dict=True,
     )
-    return [_identity_projection(row) for row in rows]
+    return [_identity_projection(row, practice_id) for row in rows]
 
 
 def roles_for_parties(practice_id, party_ids):
@@ -246,10 +256,12 @@ def get_patient(practice_id, patient_id):
         raise PatientNotFound("Patient role unavailable.")
     row = rows[0]
     return {
-        **_identity_projection(row),
+        **_identity_projection(row, practice_id),
         "practice_id": row.practice_id,
         "administrative_sex": row.administrative_sex,
         **{field: row[field] for field in OPTIONAL_FIELDS},
+        **({"deactivated_on": str(row.deactivated_on), "deactivation_reason": row.deactivation_reason}
+           if row.deactivated_on else {}),
         "guarantor": {"party_id": row.party_id, "relationship": "self"},
         "coverages": [],
     }

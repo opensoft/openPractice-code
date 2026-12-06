@@ -263,6 +263,8 @@ def list_reviews(payload, practice, request_id, *, tokens):
     actor = _actor(practice)
 
     def project(row):
+        if (row.kind or KIND) not in KINDS:
+            raise ApiFault(404, "not_found")
         _, _, _, offices = _subject_rows(practice, (row.party_a, row.party_b))
         return {**reviews.review_summary(row, _visible_route(row, actor, offices)), "kind": row.kind or KIND}
 

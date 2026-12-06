@@ -50,6 +50,14 @@ def calendar_date(zone_name, *, now=None):
     return instant.astimezone(zone).date().isoformat()
 
 
+def practice_calendar_day(practice):
+    import frappe
+    from frappe.utils import get_system_timezone
+
+    zone = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
+    return calendar_date(zone or get_system_timezone())
+
+
 def parse_fact_command(payload):
     closed_fields(
         payload,

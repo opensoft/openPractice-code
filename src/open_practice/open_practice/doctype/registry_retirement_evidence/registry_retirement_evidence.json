@@ -1,0 +1,98 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Retirement Evidence",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "patient",
+    "source_ref",
+    "valid_until",
+    "ehr_state",
+    "ehr_target",
+    "activity_complete",
+    "future_appointment",
+    "uncharged_visit",
+    "unbilled_charge",
+    "claim_in_flight",
+    "open_balance"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient Role",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "source_ref",
+      "fieldtype": "Data",
+      "label": "Source Reference",
+      "reqd": 1
+    },
+    {
+      "fieldname": "valid_until",
+      "fieldtype": "Datetime",
+      "label": "Valid Until",
+      "reqd": 1
+    },
+    {
+      "fieldname": "ehr_state",
+      "fieldtype": "Select",
+      "label": "EHR Identity Status",
+      "options": "unknown\nnone\nactive\npending",
+      "reqd": 1
+    },
+    {
+      "fieldname": "ehr_target",
+      "fieldtype": "Data",
+      "label": "EHR Target"
+    },
+    {
+      "fieldname": "activity_complete",
+      "fieldtype": "Check",
+      "label": "Complete Activity Evidence"
+    },
+    {
+      "fieldname": "future_appointment",
+      "fieldtype": "Check",
+      "label": "Future Appointment"
+    },
+    {
+      "fieldname": "uncharged_visit",
+      "fieldtype": "Check",
+      "label": "Uncharged Visit"
+    },
+    {
+      "fieldname": "unbilled_charge",
+      "fieldtype": "Check",
+      "label": "Unbilled Charge"
+    },
+    {
+      "fieldname": "claim_in_flight",
+      "fieldtype": "Check",
+      "label": "Claim in Flight"
+    },
+    {
+      "fieldname": "open_balance",
+      "fieldtype": "Check",
+      "label": "Open Balance"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

@@ -1,0 +1,81 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Duplicate Work",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "duplicate_patient",
+    "staying_patient",
+    "kind",
+    "reason_code",
+    "owner_roster",
+    "state",
+    "due_at"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "duplicate_patient",
+      "fieldtype": "Link",
+      "label": "Retiring Patient Role",
+      "options": "Registry Patient Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "staying_patient",
+      "fieldtype": "Link",
+      "label": "Staying Patient Role",
+      "options": "Registry Patient Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "kind",
+      "fieldtype": "Select",
+      "label": "Work Type",
+      "options": "relationship_review\nehr_identity_conflict\nretirement_hold",
+      "reqd": 1
+    },
+    {
+      "fieldname": "reason_code",
+      "fieldtype": "Data",
+      "label": "Reason Code",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Assigned Roster Member",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "fieldtype": "Select",
+      "label": "Status",
+      "options": "open\nresolved",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "due_at",
+      "fieldtype": "Datetime",
+      "label": "Due Time",
+      "reqd": 1,
+      "search_index": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

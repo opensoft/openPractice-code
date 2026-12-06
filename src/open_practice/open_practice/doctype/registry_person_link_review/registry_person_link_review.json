@@ -20,6 +20,7 @@
     "route",
     "decider_roster",
     "decision_digest",
+    "decision_event",
     "edge",
     "edge_revision",
     "split_review"
@@ -37,7 +38,7 @@
       "fieldname": "kind",
       "label": "Kind",
       "fieldtype": "Select",
-      "options": "same_person_link\nsame_person_end",
+      "options": "same_person_link\nsame_person_end\nduplicate_retirement",
       "default": "same_person_link"
     },
     {
@@ -117,6 +118,12 @@
       "fieldname": "decision_digest",
       "label": "Decision Digest",
       "fieldtype": "Data"
+    },
+    {
+      "fieldname": "decision_event",
+      "label": "Protected Decision Event",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
     },
     {
       "fieldname": "edge",

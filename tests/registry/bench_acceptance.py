@@ -1090,6 +1090,72 @@ if __name__ == PROBE_MODULE:
                 insert_fixture(frappe, "Registry Staff Grant", roster + "-retire-duplicate",
                                roster_binding=roster, capability="patient.identity.retire", role="identity_reviewer",
                                active=1)
+        elif action in {"retirement-evidence", "retirement-pending", "retirement-conflict",
+                        "retirement-uncharged", "retirement-unbilled", "retirement-clear"}:
+            from open_practice.registry.dependencies import EVIDENCE
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            if action == "retirement-evidence":
+                for patient in (DUPLICATE_RECORD, STAYING_RECORD):
+                    remaining = patient == STAYING_RECORD
+                    insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
+                                   source_ref="synthetic-controlled-retirement", valid_until=datetime(2099, 1, 1),
+                                   ehr_state="active" if remaining else "none",
+                                   ehr_target="synthetic-ehr-staying" if remaining else None, activity_complete=1,
+                                   claim_in_flight=int(not remaining), open_balance=int(not remaining))
+            else:
+                linked = action in {"retirement-pending", "retirement-conflict"}
+                frappe.db.set_value(EVIDENCE, DUPLICATE_RECORD + "-evidence", {
+                    "ehr_state": "pending" if linked else "none",
+                    "ehr_target": ("synthetic-ehr-other" if action == "retirement-conflict"
+                                   else "synthetic-ehr-staying") if linked else None,
+                    "uncharged_visit": int(action == "retirement-uncharged"),
+                    "unbilled_charge": int(action == "retirement-unbilled"),
+                })
+        elif action == "age-duplicate-conflict":
+            frappe.db.set_value("Registry Duplicate Work", patient_id, "due_at", datetime(2024, 1, 1))
+        elif action == "age-duplicate-booking":
+            from open_practice.frappe_session_desk import APPOINTMENT
+
+            assert frappe.db.get_value(APPOINTMENT, patient_id, "registry_patient") == DUPLICATE_RECORD
+            frappe.db.set_value(APPOINTMENT, patient_id, "day", "2025-05-30")
+        elif action in {"revoke-duplicate-signer", "restore-duplicate-signer"}:
+            frappe.db.set_value("Registry Staff Grant", "synthetic-registered-practice-reader-retire-duplicate",
+                                "active", int(action == "restore-duplicate-signer"))
+        elif action == "inspect-duplicate-retirement":
+            from open_practice.frappe_session_desk import APPOINTMENT
+            from open_practice.registry.dependencies import EVIDENCE
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            retired = frappe.db.get_value("Registry Patient Role", DUPLICATE_RECORD,
+                                          ["active", "deactivated_on", "deactivation_reason", "party"])
+            assert (retired[0], str(retired[1]), *retired[2:]) == (0, "2025-06-01", "duplicate", DUPLICATE_RECORD + "-party")
+            assert frappe.db.get_value("Registry Patient Role", STAYING_RECORD, ["active", "revision_token"]) == (
+                1, "synthetic-retirement-initial",
+            )
+            source = frappe.db.get_value(EVIDENCE, DUPLICATE_RECORD + "-evidence",
+                                         ["claim_in_flight", "open_balance", "ehr_state"])
+            assert source == (1, 1, "none")
+            assert frappe.db.exists(APPOINTMENT, {"registry_patient": DUPLICATE_RECORD, "day": "2025-05-30"})
+            edge = frappe.db.get_value("Registry Same Person Edge", {
+                "practice": practice, "party_a": DUPLICATE_RECORD + "-party", "party_b": STAYING_RECORD + "-party",
+            }, ["signer", "ended_at"])
+            assert edge == (GUARANTOR_READER_BINDING, None)
+            review = frappe.get_doc("Registry Person Link Review", patient_id)
+            assert review.state == "approved" and review.decider_roster == "synthetic-registered-practice-reader"
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(raw) if isinstance(raw, str) else raw for raw in metadata]
+            signed, = [event for event in events if event["action"] == "retire_duplicate"]
+            assert signed["actor_id"] == review.decider_roster and signed["role"] == "identity_reviewer"
+            data = audit._decrypt_value(practice, signed["values"]["after"])
+            work = data["receipt"]["relationship_work_id"]
+            assert review.name in signed["subjects"] and work in signed["subjects"]
+            assert frappe.db.get_value("Registry Duplicate Work", work, ["kind", "owner_roster", "state"]) == (
+                "relationship_review", "synthetic-registered-practice-roster", "open",
+            )
+            assert any(row["reason_code"] == "future_appointment" and row["action"] == "record_duplicate_work"
+                       for row in events)
+            audit.verify_practice(practice)
         elif action == "seed-browser-identity-review":
             from open_practice.registry.patients import parse_identity
 
@@ -2215,7 +2281,8 @@ def api_error(session, operation, request, *, status, code, key=None):
 
 def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, manager):
     run_audit_fixture(manager, "seed-duplicate-retirement")
-    scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    office = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    scope = {"practice_id": office["practice_id"]}
     action = {"duplicate_patient_id": DUPLICATE_RECORD, "staying_patient_id": STAYING_RECORD,
               "expected_duplicate_revision": "synthetic-retirement-initial",
               "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-01"}
@@ -2224,6 +2291,80 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
               key="synthetic-unauthorized-retirement")
     api_error(registrar, "open_review", draft, status=409, code="different_identity_groups",
               key="synthetic-different-group-retirement")
+    link = {**scope, "kind": "same_person_link"}
+    proposed = api_ok(registrar, "open_review", {**link, "proposed_action": {
+        "party_ids": [DUPLICATE_RECORD + "-party", STAYING_RECORD + "-party"],
+        "source_ref": "synthetic-retirement-same-person-evidence",
+    }}, key="synthetic-link-retirement-roles")
+    linked_review = {**link, "review_id": proposed["review_id"]}
+    compared = api_ok(link_signer, "read_review", linked_review)
+    assert compared["can_decide"]
+    api_ok(link_signer, "decide_review", {
+        **linked_review, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+        "decision": "approve", "confirmed_evidence": True,
+    })
+    api_error(registrar, "open_review", draft, status=409, code="dependency_unavailable",
+              key="synthetic-missing-retirement-source")
+    run_audit_fixture(manager, "retirement-evidence")
+    reverse = {**action, "duplicate_patient_id": STAYING_RECORD, "staying_patient_id": DUPLICATE_RECORD}
+    api_error(registrar, "open_review", {**draft, "proposed_action": reverse}, status=409,
+              code="ehr_link_requires_staying_record", key="synthetic-reverse-retirement")
+    for fixture, code in (
+        ("retirement-pending", "pending_ehr_link_requires_withdrawal"),
+        ("retirement-conflict", "ehr_identity_conflict"),
+        ("retirement-uncharged", "uncharged_visit"),
+        ("retirement-unbilled", "unbilled_charge"),
+    ):
+        run_audit_fixture(manager, fixture)
+        refused = api_error(registrar, "open_review", draft, status=409, code=code, key="synthetic-" + fixture)
+        if code == "ehr_identity_conflict":
+            work = refused["work_id"]
+            run_audit_fixture(manager, "age-duplicate-conflict", patient_id=work)
+            overdue = api_ok(registrar, "list_duplicate_work", scope)["items"]
+            assert any(row["work_id"] == work and row["past_due"] for row in overdue)
+            assert not any(row["work_id"] == work for row in api_ok(link_signer, "list_duplicate_work", scope)["items"])
+    run_audit_fixture(manager, "retirement-clear")
+    opened = api_ok(registrar, "open_review", draft, key="synthetic-duplicate-retirement-approved")
+    target = {**scope, "kind": "duplicate_retirement", "review_id": opened["review_id"]}
+    assert api_ok(registrar, "open_review", draft, key="synthetic-duplicate-retirement-approved")["review_id"] == (
+        opened["review_id"]
+    )
+    assert not api_ok(registrar, "read_review", target)["can_decide"]
+    api_error(link_signer, "read_review", target, status=404, code="not_found")
+    assert any(row["review_id"] == opened["review_id"] for row in api_ok(verifier, "list_duplicate_reviews", scope)["items"])
+    compare = api_ok(verifier, "read_review", target)
+    assert compare["can_decide"] and compare["duplicate"]["patient_id"] == DUPLICATE_RECORD
+    assert compare["staying"]["patient_id"] == STAYING_RECORD and compare["relationship_work_id"] == (
+        opened["relationship_work_id"]
+    )
+    command = {**scope, **action, "review_id": opened["review_id"], "review_revision": compare["review_revision"],
+               "comparison": compare["comparison"], "confirmed_comparison": True}
+    api_error(registrar, "retire_duplicate", command, status=409, code="action_held",
+              key="synthetic-duplicate-proposer-cannot-retire")
+    run_audit_fixture(manager, "revoke-duplicate-signer")
+    api_error(verifier, "retire_duplicate", command, status=403, code="permission_denied",
+              key="synthetic-duplicate-revoked-grant")
+    run_audit_fixture(manager, "restore-duplicate-signer")
+    availability = api_ok(registrar, "list_sessions", {**office, "day": "2099-02-01"})
+    booking = {**office, "patient_id": DUPLICATE_RECORD, "location_id": availability["locations"][0]["location_id"],
+               "day": "2099-02-01", "time": "17:00", "mode": "in-person"}
+    appointment = api_ok(registrar, "book_session", booking, key="synthetic-competing-duplicate-booking")
+    api_error(verifier, "retire_duplicate", command, status=409, code="future_appointment",
+              key="synthetic-duplicate-busy-at-commit")
+    assert api_ok(registrar, "read_patient", {**scope, "patient_id": DUPLICATE_RECORD})["active"]
+    run_audit_fixture(manager, "age-duplicate-booking", patient_id=appointment["appointment_id"])
+    fresh = api_ok(verifier, "read_review", target)
+    signed = {**command, "comparison": fresh["comparison"]}
+    receipt = api_ok(verifier, "retire_duplicate", signed, key="synthetic-duplicate-retired")
+    assert receipt["reason_code"] == "duplicate" and not receipt["duplicate_active"]
+    assert api_ok(verifier, "retire_duplicate", signed, key="synthetic-duplicate-retired") == receipt
+    retired = api_ok(registrar, "read_patient", {**scope, "patient_id": DUPLICATE_RECORD})
+    assert not retired["active"] and retired["deactivation_reason"] == "duplicate"
+    assert api_ok(registrar, "read_patient", {**scope, "patient_id": STAYING_RECORD})["active"]
+    api_error(registrar, "book_session", booking, status=409, code="patient_inactive",
+              key="synthetic-duplicate-new-booking-refused")
+    run_audit_fixture(manager, "inspect-duplicate-retirement", patient_id=receipt["review_id"])
+    print("PASS: Duplicate retirement preserves the linked survivor, historical ownership and anchored signature")
 
 
 def check_linked_role_guard(registrar, verifier, ungranted, limited, subject, manager):

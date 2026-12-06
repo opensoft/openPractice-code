@@ -66,6 +66,17 @@ def _visit(practice, office, appointment):
     return row
 
 
+def _allows_activity(practice, office, patient, day):
+    role = frappe.db.get_value(
+        "Registry Patient Role", {"name": patient, "practice": practice, "office": office},
+        ["active", "deactivated_on"], as_dict=True, for_update=True,
+    )
+    if not role:
+        raise ApiFault(404, "not_found")
+    if not role.active and (not role.deactivated_on or str(day) > str(role.deactivated_on)):
+        raise ApiFault(409, "patient_inactive")
+
+
 def list_sessions(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"day"})
     office, actor = _scope(payload, practice)
@@ -91,11 +102,6 @@ def book_session(payload, practice, request_id):
     office, actor = _scope(payload, practice)
     patient = opaque_id(payload["patient_id"])
     location = opaque_id(payload["location_id"])
-    if not frappe.db.get_value(
-        "Registry Patient Role", {"name": patient, "practice": practice, "office": office, "active": 1},
-        "name", for_update=True,
-    ):
-        raise ApiFault(404, "not_found")
     site = next((row for row in _location_rows(office) if row.location_id == location), None)
     if site is None:
         raise ApiFault(404, "not_found")
@@ -103,6 +109,7 @@ def book_session(payload, practice, request_id):
         _, mode, day, slot = desk.session_slot({**payload, "location": location})
     except ValueError:
         raise ApiFault(400, "invalid_request") from None
+    _allows_activity(practice, office, patient, day)
     reference = "visit-" + sha256(json.dumps([practice, office, patient, location, mode, day, slot]).encode()).hexdigest()
     booking = {
         "registry_practice": practice, "registry_office": office, "registry_patient": patient,
@@ -126,6 +133,7 @@ def advance_session(payload, practice, request_id):
     if "chart_complete" in payload and type(payload["chart_complete"]) is not bool:
         raise ApiFault(400, "invalid_request")
     row = _visit(practice, office, opaque_id(payload["appointment_id"]))
+    _allows_activity(practice, office, row.registry_patient, row.day)
     before = _project(row)
     try:
         desk.advance_session_row(row, payload)

@@ -424,7 +424,8 @@ def verify_setup_binding(site, sites_path):
                 frappe, "Registry Party", GUARANTOR + suffix, practice=scope.name, kind="person",
                 legal_name_json=json.dumps(guarantor["legal_name"]), legal_name_key=guarantor["match_key"],
             )
-            child = parse_identity({"single": "Synthetic Guarantor Child"}, "2014-02-01")
+            child_name = "Synthetic Browser Guarantor Child" if suffix == "-browser" else "Synthetic Guarantor Child"
+            child = parse_identity({"single": child_name}, "2014-02-01")
             child_party = insert_fixture(
                 frappe, "Registry Party", "synthetic-bound-child-party" + suffix, practice=scope.name,
                 kind="person", legal_name_json=json.dumps(child["legal_name"]),
@@ -736,6 +737,21 @@ if __name__ == PROBE_MODULE:
             assert any(event["action"] == "read_patient" and event.get("reason_code") == "contact_delivery"
                        and {GUARANTOR, GUARANTOR_CHILD, patient_id} <= set(event["subjects"]) for event in events)
             audit.verify_practice(practice)
+        elif action == "inspect-guarantor-contact-review":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            party = GUARANTOR + "-browser"
+            assert not frappe.db.exists("Registry Patient Role", {"practice": practice, "party": party})
+            assert frappe.db.count("Registry Communication Version", {"practice": practice, "party": party}) == 2
+            hold = frappe.get_doc("Registry Contact Hold", {"practice": practice, "patient": patient_id})
+            assert hold.recipient_party == party and hold.state == "Open"
+            records = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata for row in records]
+            decisions = [event for event in events if event["action"] == "review_contact_hold"]
+            reviewed, = decisions
+            assert reviewed["actor_id"] == "synthetic-registered-practice-roster"
+            assert {hold.name, patient_id, party, GUARANTOR_ASSIGNMENT + "-browser"} <= set(reviewed["subjects"])
+            assert audit._decrypt_value(practice, reviewed["values"]["after"]) == {"channel": "email"}
+            audit.verify_practice(practice)
         elif action == "inspect-guarantor-role-read":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             events = [
@@ -1035,6 +1051,7 @@ def check_http(base_url, site, sites_path):
     check_guarantor_role_read(registrar, role_reader, office_staff, other_staff, setup_only, manager,
                               dual_role_patient, expired_assignment)
     check_confidential_communication(registrar, office_staff, manager, dual_role_patient)
+    check_guarantor_contact_review(registrar, office_staff, manager, expired_assignment)
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
@@ -1416,6 +1433,63 @@ def check_confidential_communication(registrar, read_only, manager, patient_id):
     api_error(read_only, "list_contact_holds", child, status=403, code="permission_denied")
     run_audit_fixture(manager, "inspect-confidential-communication", patient_id=patient_id)
     print("PASS: Confidential communication follows the party and creates owned work without a safe destination")
+
+
+def check_guarantor_contact_review(registrar, read_only, manager, expired_assignment):
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    subject = {"practice_id": scope["practice_id"], "patient_id": GUARANTOR_CHILD + "-browser"}
+    assignment = GUARANTOR_ASSIGNMENT + "-browser"
+    selection = {**subject, "relationship_id": assignment}
+    current = api_ok(registrar, "read_patient", subject)
+    values = {
+        "restrictions": ["no_home_mail"], "source_ref": "synthetic-guarantor-consent",
+        "alternate_channels": {"email": {"address": "guarantor-approved@registry.test"}},
+    }
+    request = fact_request(subject, current["revision"], "communication_instruction", "2025-01-01",
+                           relationship_id=assignment, values=values)
+    api_error(read_only, "change_patient_fact", request, status=403, code="permission_denied",
+              key="synthetic-unauthorized-role-instruction")
+    for reference in (GUARANTOR_ASSIGNMENT, expired_assignment, assignment + "-missing"):
+        api_error(registrar, "change_patient_fact", {**request, "relationship_id": reference},
+                  status=404, code="not_found", key="wrong-guarantor-" + reference)
+    recorded = api_ok(registrar, "change_patient_fact", request, key="synthetic-guarantor-instruction")
+    assert api_ok(registrar, "change_patient_fact", request, key="synthetic-guarantor-instruction")["revision"] == (
+        recorded["revision"]
+    )
+    api_error(read_only, "read_guarantor_communication", selection, status=403, code="permission_denied")
+    projection = api_ok(registrar, "read_guarantor_communication", selection)
+    assert projection == {"communication_instructions": [recorded["fact"]]}
+    assert api_ok(registrar, "read_patient", {**subject, "include_communication": True})[
+        "communication_instructions"
+    ] == []
+    changed_values = {**values, "alternate_channels": {"email": {"address": "guarantor-updated@registry.test"}}}
+    revision = fact_request(subject, recorded["revision"], "communication_instruction", "2025-01-02",
+                            action="revise", fact_id=recorded["fact"]["fact_id"], relationship_id=assignment,
+                            expected_version_id=recorded["fact"]["version_id"], values=changed_values)
+    api_error(registrar, "change_patient_fact", {**revision, "expected_version_id": "synthetic-stale-instruction"},
+              status=409, code="stale_revision", key="synthetic-stale-guarantor-instruction")
+
+    delivery = {**subject, "role": "guarantor", "channel": "postal_mail", "contact_ref": "synthetic-guarantor-held"}
+    held = api_ok(registrar, "resolve_contact_delivery", delivery)
+    review = {**subject, "work_id": held["work_id"], "channel": "email"}
+    api_error(read_only, "review_contact_hold", review, status=403, code="permission_denied")
+    api_error(registrar, "review_contact_hold", {**review, "channel": "postal_mail"},
+              status=409, code="action_held")
+    api_error(registrar, "review_contact_hold", {**review, "destination": "synthetic-not-approved@registry.test"},
+              status=400, code="invalid_request")
+    approved = api_ok(registrar, "review_contact_hold", review)
+    assert approved == {"status": "reviewed", "work_id": held["work_id"], "channel": "email"}
+    assert api_ok(registrar, "review_contact_hold", review) == approved
+    assert api_ok(registrar, "list_contact_holds", subject)["items"] == []
+    assert api_ok(registrar, "resolve_contact_delivery", delivery) == {
+        "status": "permitted", "channel": "email", "destination": values["alternate_channels"]["email"],
+    }
+
+    api_ok(registrar, "change_patient_fact", revision, key="synthetic-revise-guarantor-instruction")
+    assert api_ok(registrar, "resolve_contact_delivery", delivery) == held
+    assert [item["work_id"] for item in api_ok(registrar, "list_contact_holds", subject)["items"]] == [held["work_id"]]
+    run_audit_fixture(manager, "inspect-guarantor-contact-review", patient_id=subject["patient_id"])
+    print("PASS: Guarantor instructions stay with the role holder and reviewed holds reopen if the destination changes")
 
 
 def check_guarantor_assignment(registrar, read_only, manager):

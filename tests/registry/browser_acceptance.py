@@ -433,6 +433,38 @@ def verify_guarantor_registration(browser):
     print("Registry staff browser passed named guarantor verification and patient-role promotion.")
 
 
+def verify_guarantor_contact_review(browser):
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        page.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(page, "Legal name", "Synthetic Browser Guarantor Child")
+        field(page, "Birth date (YYYY-MM-DD)", "2014-02-01")
+        click_method(page, "Search patients", "search_candidates")
+        button(page, "Synthetic Browser Guarantor Child Select patient").click()
+        click_method(page, "Open patient record", "read_patient")
+        instructions = click_method(page, "View guarantor communication instructions", "read_guarantor_communication")
+        assert instructions["communication_instructions"][0]["values"]["restrictions"] == ["no_home_mail"]
+        expect(page.get_by_text("guarantor-updated@registry.test", exact=True)).to_be_visible()
+        button(page, "Record guarantor instruction").click()
+        page.get_by_role("checkbox", name="No voicemail").check()
+        field(page, "Instruction source reference", "synthetic-browser-guarantor-consent")
+        click_method(page, "Save communication instruction", "change_patient_fact")
+        expect(page.get_by_text("Communication instruction saved.", exact=True)).to_be_visible()
+
+        work = click_method(page, "View held contacts", "list_contact_holds")
+        assert len(work["items"]) == 1 and work["items"][0]["channel"] == "postal_mail"
+        button(page, "Review held contact").click()
+        select_dropdown(page, "Approved contact channel", "Email")
+        reviewed = click_method(page, "Approve contact channel", "review_contact_hold")
+        assert reviewed["channel"] == "email"
+        expect(page.get_by_text("Contact channel reviewed.", exact=True)).to_be_visible()
+        expect(page.get_by_text("No open contact holds.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+    print("Registry staff browser passed guarantor instructions and review of a held contact.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -498,6 +530,7 @@ def main():
         verify_existing_guarantor_assignment(browser, patient["patient_id"], parent_party)
         verify_nonself_coverage(browser, patient["patient_id"])
         verify_distinct_registration(browser, patient["patient_id"])
+        verify_guarantor_contact_review(browser)
         verify_guarantor_registration(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)

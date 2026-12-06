@@ -150,8 +150,14 @@ def _workflow(actor, work, duplicate, staying, binding):
     if verification and tuple(verification["account"]) != expected[1]:
         verification = None
     group = same_person.members(practice, duplicate["party_id"])
-    retired = (not duplicate["active"] and str(work.effective_on) == duplicate.get("deactivated_on")
-               and duplicate.get("deactivation_reason") == "duplicate")
+    retired = (
+        not duplicate["active"] and str(work.effective_on) == duplicate.get("deactivated_on")
+        and duplicate.get("deactivation_reason") == "duplicate"
+        and frappe.db.exists("Registry Person Link Review", {
+            "name": binding["retirement_review"], "practice": practice, "kind": "duplicate_retirement",
+            "state": "approved", "party_a": duplicate["party_id"], "party_b": staying["party_id"],
+        })
+    )
     action = "held"
     access = None
     if old and old.state == "revoked":

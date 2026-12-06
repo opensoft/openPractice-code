@@ -1203,6 +1203,15 @@ if __name__ == PROBE_MODULE:
                     insert_fixture(frappe, "Registry Staff Grant", "synthetic-registered-gateway-reviewer",
                                    roster_binding="synthetic-registered-practice-reader",
                                    capability="patient.gateway.handoff", role="gateway_reviewer", active=1)
+                    from open_practice.registry import privacy
+
+                    privacy.change({"practice_id": practice, "patient_id": staying, "party_id": staying + "-party"},
+                                   action="create", effective_on="2025-01-01", effective_through=None, fact_id=None,
+                                   values={"restrictions": ["alternate_channel_only"],
+                                           "source_ref": "synthetic-gateway-grace-channel",
+                                           "alternate_channels": {
+                                               "email": {"address": "synthetic-gateway-alternate@registry.test"},
+                                           }})
             elif action == "gateway-verified":
                 save(staying, {**current(staying), "verification": {
                     "method": "identity_document_and_prior_record", "evidence_ref": "synthetic-gateway-evidence",
@@ -2735,7 +2744,8 @@ def check_gateway_handoff(reviewer, ungranted, manager, scope, handoff_id):
     assert not view["can_decide"] and view["action"] == "awaiting_verification"
     assert set(view["prior_access"]["granted"]) == safety | clinical
     assert view["prior_access"]["withheld"] == {"scheduling_new_nonurgent": "registry_inactive"}
-    assert "synthetic-account" not in json.dumps(view)
+    assert view["restriction_codes"] == ["alternate_channel_only"]
+    assert "synthetic-account" not in json.dumps(view) and "synthetic-gateway-alternate" not in json.dumps(view)
     run_audit_fixture(manager, "gateway-notice-failed")
     assert set(read()["prior_access"]["granted"]) == safety | clinical
     run_audit_fixture(manager, "gateway-notice-delivered")

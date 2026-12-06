@@ -24,5 +24,5 @@ bench --site "$restore_site" execute open_practice.registry.recovery.replay_pati
 
 The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies only the signed removal inventories, removes the associated audit values and keys, and restores the original signed event pairs. It verifies the completed audit chain before committing. An identical rerun returns an empty list of newly replayed removals. Quarantine stays active after success.
 
-A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. Access-grant revocations, dispatch holds, still require their own replay and acceptance before an operator can reopen a restored registry.
+A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. Access-grant revocations and dispatch holds still require their own replay and acceptance before an operator can reopen a restored registry.
 

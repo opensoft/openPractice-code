@@ -2256,7 +2256,6 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     """Restore and verify a real encrypted, pre-removal snapshot on a second site."""
     from subprocess import check_output, run
     from tempfile import TemporaryDirectory
-    from unittest.mock import patch
 
     import frappe
     from werkzeug.test import Client
@@ -2320,6 +2319,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(backup),
               "--ignore-backup-conf")
         assert "AES" in check_output(["file", "-b", str(backup)], text=True), "Backup encryption was not verified."
+        with backup.open("rb") as source:
+            sealed_digest = hashlib.file_digest(source, "sha256").hexdigest()
 
         receipt = api_ok(reviewer, "hard_delete_patient", {
             **proposal, "review_id": review["review_id"], "review_revision": review["review_revision"],
@@ -2353,7 +2354,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         config_path.write_text(json.dumps({**target_config, **recovery_configuration}), encoding="utf-8")
         config_path.chmod(0o600)
         bench(restored_site, "restore", str(backup), "--db-root-password", password)
-        assert "AES" in check_output(["file", "-b", str(backup)], text=True), "Restore left the backup unsealed."
+        with backup.open("rb") as sealed:
+            assert hashlib.file_digest(sealed, "sha256").hexdigest() == sealed_digest, "Encrypted backup changed after import."
 
         def assert_quarantine():
             from frappe import app
@@ -2362,7 +2364,10 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 response = Client(app.application, Response).get(
                     "/api/method/ping", headers={"X-Frappe-Site-Name": restored_site},
                 )
-            assert response.status_code == 503, f"Expected recovery quarantine, got HTTP {response.status_code}."
+                try:
+                    assert response.status_code == 503, f"Expected recovery quarantine, got HTTP {response.status_code}."
+                finally:
+                    response.close()
 
         assert_quarantine()
         from frappe.migrate import SiteMigration
@@ -2385,6 +2390,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         frappe.connect()
         try:
             assert frappe.local.site == restored_site
+            assert getattr(frappe.local, "request", None) is None
             assert frappe.db.exists("Registry Patient Role", patient["patient_id"])
             removal_evidence = audit.removal_record(practice, receipt["tombstone_id"])
             refs = removal_evidence["events"][0]["redactions"]

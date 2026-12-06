@@ -1,0 +1,51 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Staff Grant",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "roster_binding",
+    "role",
+    "capability",
+    "office",
+    "active"
+  ],
+  "fields": [
+    {
+      "fieldname": "roster_binding",
+      "fieldtype": "Link",
+      "label": "Roster Binding",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "role",
+      "fieldtype": "Data",
+      "label": "Acting Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "capability",
+      "fieldtype": "Data",
+      "label": "Capability",
+      "reqd": 1
+    },
+    {
+      "fieldname": "office",
+      "fieldtype": "Link",
+      "label": "Office",
+      "options": "Registry Office",
+      "reqd": 0
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

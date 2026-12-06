@@ -1,0 +1,27 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Practice",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "active",
+    "time_zone"
+  ],
+  "fields": [
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    },
+    {
+      "fieldname": "time_zone",
+      "fieldtype": "Data",
+      "label": "Time Zone"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

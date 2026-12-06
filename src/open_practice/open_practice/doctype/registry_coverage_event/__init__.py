@@ -1,0 +1,1 @@
+"""Registry Coverage Event DocType."""

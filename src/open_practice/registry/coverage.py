@@ -1,0 +1,269 @@
+"""Immutable dated coverage and its local transactional change events."""
+
+from collections import defaultdict
+from datetime import date, timedelta
+import json
+import unicodedata
+from uuid import uuid4
+
+from .transport import ApiFault, closed_fields, opaque_id
+
+
+VERSION = "Registry Coverage Version"
+EVENT = "Registry Coverage Event"
+PRIORITIES = ("primary", "secondary", "tertiary")
+ACTIONS = {"create", "revise", "deactivate", "reactivate"}
+REQUIRED = {"payer_party_id", "member_id", "priority", "subscriber", "relationship"}
+VERSION_FIELDS = (
+    "name", "fact_id", "ordinal", "effective_on", "effective_through", "active", "values_json",
+)
+
+
+def _date(value):
+    if not isinstance(value, str):
+        raise ApiFault(400, "invalid_request")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise ApiFault(400, "invalid_request") from None
+    if parsed.isoformat() != value or parsed.year < 1000:
+        raise ApiFault(400, "invalid_request")
+    return value
+
+
+def _identifier(value):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 140
+        or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)
+    ):
+        raise ApiFault(400, "invalid_request")
+    return value.strip()
+
+
+def _verify_payer(patient, payer):
+    import frappe
+
+    actual = frappe.db.get_value(
+        "Registry Party",
+        {"name": payer, "practice": patient["practice_id"], "kind": "organization"},
+        "name",
+        for_update=True,
+    )
+    if actual != payer:
+        raise ApiFault(404, "not_found")
+
+
+def _values(patient, values):
+    closed_fields(values, REQUIRED, {"group_number"})
+    subscriber = values["subscriber"]
+    if isinstance(subscriber, dict):
+        closed_fields(subscriber, {"party_id"})
+        opaque_id(subscriber["party_id"])
+        if values["relationship"] in ("spouse", "child", "other"):
+            raise ApiFault(409, "action_held")
+        raise ApiFault(400, "invalid_request")
+    if subscriber != "self" or values["relationship"] != "self" or values["priority"] not in PRIORITIES:
+        raise ApiFault(400, "invalid_request")
+
+    payer = opaque_id(values["payer_party_id"])
+    member = _identifier(values["member_id"])
+    group = values.get("group_number")
+    if group is not None:
+        group = _identifier(group)
+    _verify_payer(patient, payer)
+    return {
+        "payer_party_id": payer, "member_id": member, "group_number": group,
+        "priority": values["priority"], "subscriber": "self",
+        "subscriber_party_id": patient["party_id"], "relationship": "self",
+    }
+
+
+def _timelines(patient):
+    import frappe
+
+    rows = frappe.db.get_values(
+        VERSION,
+        {"practice": patient["practice_id"], "patient": patient["patient_id"]},
+        list(VERSION_FIELDS),
+        for_update=True,
+        order_by="fact_id asc, ordinal asc",
+        as_dict=True,
+    )
+    timelines = defaultdict(list)
+    for raw in rows:
+        row = {
+            **raw,
+            "effective_on": str(raw["effective_on"]),
+            "effective_through": str(raw["effective_through"]) if raw["effective_through"] else None,
+        }
+        timelines[row["fact_id"]].append(row)
+    return timelines
+
+
+def _view(row, successor=None, *, history=False):
+    start, recorded_end = row["effective_on"], row["effective_through"]
+    end = recorded_end
+    superseded = False
+    if successor is not None:
+        successor_start = successor["effective_on"]
+        superseded = successor_start == start
+        if not superseded:
+            last_day = (date.fromisoformat(successor_start) - timedelta(days=1)).isoformat()
+            if end is None or last_day < end:
+                end = last_day
+
+    result = {
+        "fact_id": row["fact_id"],
+        "version_id": row["name"],
+        "effective_on": start,
+        "effective_through": end,
+        "active": bool(row["active"]),
+        "values": json.loads(row["values_json"]),
+    }
+    if history:
+        result["superseded"] = superseded
+        result["recorded_effective_through"] = recorded_end
+    return result
+
+
+def _versions(timelines):
+    for lineage in timelines.values():
+        for index, row in enumerate(lineage):
+            successor = lineage[index + 1] if index + 1 < len(lineage) else None
+            yield _view(row, successor, history=True)
+
+
+def _contains(day, start, through):
+    return start <= day and (through is None or day <= through)
+
+
+def project(patient, *, as_of, include_history=False):
+    """Return dated active coverage or the authorized immutable version history."""
+    day = _date(as_of)
+    versions = _versions(_timelines(patient))
+    if include_history:
+        return sorted(versions, key=lambda version: version["effective_on"])
+    current = []
+    for version in versions:
+        if (
+            not version["superseded"]
+            and version["active"]
+            and _contains(day, version["effective_on"], version["effective_through"])
+        ):
+            current.append({
+                key: value for key, value in version.items()
+                if key not in {"superseded", "recorded_effective_through"}
+            })
+    return sorted(current, key=lambda version: PRIORITIES.index(version["values"]["priority"]))
+
+
+def _transition(patient, action, start, through, values, previous):
+    if action == "create":
+        return True, through, _values(patient, values)
+
+    previous_start, previous_end = previous["effective_on"], previous["effective_through"]
+    if start < previous_start:
+        raise ApiFault(409, "action_held")
+    currently_effective = bool(previous["active"]) and _contains(start, previous_start, previous_end)
+    if action == "revise":
+        if not currently_effective:
+            raise ApiFault(409, "action_held")
+        # Omitting the end of a correction preserves the last scheduled end.
+        return True, through if through is not None else previous_end, _values(patient, values)
+
+    if values is not None or (action == "deactivate" and through is not None):
+        raise ApiFault(400, "invalid_request")
+    if currently_effective != (action == "deactivate"):
+        raise ApiFault(409, "action_held")
+    existing = json.loads(previous["values_json"])
+    if action == "reactivate":
+        _verify_payer(patient, existing["payer_party_id"])
+    return action == "reactivate", through, existing
+
+
+def _check_priority(timelines, fact_id, start, through, priority):
+    for candidate in _versions(timelines):
+        candidate_end = candidate["effective_through"]
+        if (
+            candidate["fact_id"] != fact_id
+            and candidate["active"]
+            and not candidate["superseded"]
+            and candidate["values"]["priority"] == priority
+            and (candidate_end is None or start <= candidate_end)
+            and (through is None or candidate["effective_on"] <= through)
+        ):
+            raise ApiFault(409, "coverage_overlap", conflict_fact_id=candidate["fact_id"])
+
+
+def _scope(patient):
+    return {"practice": patient["practice_id"], "patient": patient["patient_id"]}
+
+
+def _write_event(patient, row, predecessor):
+    import frappe
+
+    start = row["effective_on"]
+    through = row["effective_through"]
+    if predecessor and predecessor["active"] and _contains(
+        start, predecessor["effective_on"], predecessor["effective_through"]
+    ):
+        old_end = predecessor["effective_through"]
+        if row["active"]:
+            through = None if old_end is None or through is None else max(old_end, through)
+        else:
+            through = old_end
+    frappe.get_doc({
+        "doctype": EVENT, **_scope(patient), "kind": "coverage_changed",
+        "coverage_fact_id": row["fact_id"], "version_id": row["name"],
+        "affected_from": start, "affected_through": through,
+    }).insert(ignore_permissions=True, set_name=uuid4().hex)
+
+
+def change(patient, *, action, effective_on, effective_through=None, fact_id=None, values=None):
+    """Append a coverage version and local event under the caller's practice lock."""
+    import frappe
+
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise ApiFault(400, "invalid_request")
+    start = _date(effective_on)
+    through = _date(effective_through) if effective_through is not None else None
+    if through is not None and start > through:
+        raise ApiFault(400, "invalid_request")
+
+    timelines = _timelines(patient)
+    if action == "create":
+        if fact_id is not None:
+            raise ApiFault(400, "invalid_request")
+        fact_id, previous = uuid4().hex, None
+    else:
+        fact_id = opaque_id(fact_id)
+        lineage = timelines.get(fact_id)
+        if not lineage:
+            raise ApiFault(404, "not_found")
+        previous = lineage[-1]
+
+    active, through, data = _transition(patient, action, start, through, values, previous)
+    if active:
+        _check_priority(timelines, fact_id, start, through, data["priority"])
+
+    record = {
+        "fact_id": fact_id, "ordinal": previous["ordinal"] + 1 if previous else 1,
+        "effective_on": start, "effective_through": through, "active": int(active),
+        "values_json": json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+    }
+    new_version = uuid4().hex
+    frappe.get_doc({"doctype": VERSION, **_scope(patient), **record}).insert(
+        ignore_permissions=True, set_name=new_version
+    )
+    row = {**record, "name": new_version}
+    _write_event(patient, row, previous)
+
+    affected = [_view(previous, row, history=True)] if previous else []
+    affected.append(_view(row, history=True))
+    return {
+        "before": [_view(previous, history=True)] if previous else [],
+        "after": affected,
+        "result": _view(row),
+    }

@@ -1,0 +1,45 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Audit Event",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "sequence",
+    "event_mac",
+    "metadata"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "sequence",
+      "fieldtype": "Int",
+      "label": "Sequence",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "event_mac",
+      "fieldtype": "Data",
+      "label": "Event MAC",
+      "reqd": 1
+    },
+    {
+      "fieldname": "metadata",
+      "fieldtype": "Long Text",
+      "label": "Metadata",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

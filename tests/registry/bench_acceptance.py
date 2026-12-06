@@ -1,0 +1,1076 @@
+"""Synthetic install, MariaDB and HTTP acceptance on the disposable registry bench."""
+
+import argparse
+import hashlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, urlparse
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
+
+
+SITE = "registry.localhost"
+REGISTRAR = "synthetic.registrar@registry.test"
+OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
+OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
+SETUP_ONLY = "synthetic.setup@registry.test"
+SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
+SETUP_ROLE = "OpenPractice Practice Administrator"
+PRACTICE_A = "synthetic-qa-practice-a"
+PRACTICE_B = "synthetic-qa-practice-b"
+OFFICE_A = "synthetic-qa-office-a"
+OFFICE_REVOKED = "synthetic-qa-office-revoked"
+OFFICE_B = "synthetic-qa-office-b"
+BINDING_A = "synthetic-qa-binding-a"
+BINDING_B = "synthetic-qa-binding-b"
+OFFICE_BINDING = "synthetic-qa-office-binding"
+GRANT_A = "synthetic-qa-grant-a"
+GRANT_REVOKED = "synthetic-qa-grant-revoked"
+GRANT_B = "synthetic-qa-grant-b"
+CAPABILITY = "patient.read"
+ROLE = "registrar"
+APP_NAME = "open_practice"
+PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
+REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
+SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
+SYNTHETIC_DOB = "1990-01-15"
+SYNTHETIC_CORRECTED_DOB = "1990-01-16"
+SYNTHETIC_PAYER = "synthetic-qa-payer"
+
+
+def read_password():
+    password = os.environ.get("REGISTRY_TEST_PASSWORD")
+    if not password:
+        raise RuntimeError("Disposable fixture password was not provided.")
+    return password
+
+
+def credentials(password):
+    return tuple(
+        hashlib.sha256(f"registry-fixture:{purpose}:{password}".encode()).hexdigest()[:15]
+        for purpose in ("key", "secret")
+    )
+
+
+def insert_fixture(frappe, doctype, name, **fields):
+    return frappe.get_doc({"doctype": doctype, **fields}).insert(
+        ignore_permissions=True, set_name=name
+    )
+
+
+def seed_user(frappe, email, password, *, role=None, api_token=False):
+    from frappe.utils.password import update_password
+
+    fields = {
+        "email": email,
+        "first_name": "Synthetic",
+        "last_name": "Registry",
+        "enabled": 1,
+        "send_welcome_email": 0,
+    }
+    if role:
+        fields["roles"] = [{"role": role}]
+    if api_token:
+        fields["api_key"], fields["api_secret"] = credentials(password)
+    user = frappe.get_doc({"doctype": "User", **fields}).insert(ignore_permissions=True)
+    update_password(user.name, password)
+
+
+def require_disposable_site(frappe):
+    if frappe.local.site != SITE or frappe.conf.get("registry_bench_acceptance") != 1:
+        raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
+
+
+def seed(site, sites_path):
+    """Use real Frappe document validation and the running site database."""
+    import frappe
+
+    from open_practice.registry.audit import initialize_practice_anchor
+    from open_practice.registry.patients import parse_identity
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
+
+    password = read_password()
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    frappe.set_user("Administrator")
+    try:
+        require_disposable_site(frappe)
+        assert set(frappe.get_installed_apps()) == {"frappe", APP_NAME}
+        assert not frappe.conf.get("ignore_csrf")
+        assert frappe.db.exists("Role", SETUP_ROLE)
+        assert frappe.db.exists("OpenPractice Desk Patient", "demo-01")
+        assert frappe.db.exists("OpenPractice Desk Facility", "clinic")
+        seed_user(frappe, REGISTRAR, password, api_token=True)
+        seed_user(frappe, OTHER_REGISTRAR, password)
+        seed_user(frappe, OFFICE_REGISTRAR, password)
+        seed_user(frappe, SETUP_ONLY, password, role=SETUP_ROLE)
+        seed_user(frappe, SYSTEM_MANAGER, password, role="System Manager")
+        assert SETUP_ROLE in frappe.get_roles(SETUP_ONLY)
+        assert "System Manager" in frappe.get_roles(SYSTEM_MANAGER)
+
+        for practice in (PRACTICE_A, PRACTICE_B):
+            insert_fixture(frappe, "Registry Practice", practice, active=1)
+        for office, practice in (
+            (OFFICE_A, PRACTICE_A),
+            (OFFICE_REVOKED, PRACTICE_A),
+            (OFFICE_B, PRACTICE_B),
+        ):
+            insert_fixture(frappe, "Registry Office", office, practice=practice, active=1)
+        for binding, user, practice, party_id in (
+            (BINDING_A, REGISTRAR, PRACTICE_A, "synthetic-qa-party-a"),
+            (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, "synthetic-qa-party-b"),
+            (OFFICE_BINDING, OFFICE_REGISTRAR, PRACTICE_A, "synthetic-qa-office-party"),
+        ):
+            insert_fixture(
+                frappe,
+                "Registry Roster Binding",
+                binding,
+                user=user,
+                practice=practice,
+                party_id=party_id,
+                actor_kind="human",
+                active=1,
+            )
+        for grant, binding, office in (
+            (GRANT_A, BINDING_A, OFFICE_A),
+            (GRANT_REVOKED, BINDING_A, OFFICE_REVOKED),
+            (GRANT_B, BINDING_B, OFFICE_B),
+        ):
+            insert_fixture(
+                frappe,
+                "Registry Staff Grant",
+                grant,
+                roster_binding=binding,
+                role=ROLE,
+                capability=CAPABILITY,
+                office=office,
+                active=1,
+            )
+        for grant, binding, office in (
+            (GRANT_A, BINDING_A, OFFICE_A),
+            (GRANT_B, BINDING_B, OFFICE_B),
+        ):
+            for capability in (
+                "patient.search", "patient.register", "patient.update",
+                "patient.contact.update", "patient.coverage.update",
+            ):
+                insert_fixture(
+                    frappe,
+                    "Registry Staff Grant",
+                    f"{grant}-{capability}",
+                    roster_binding=binding,
+                    role=ROLE,
+                    capability=capability,
+                    office=office if capability != "patient.search" else None,
+                    active=1,
+                )
+        for capability in ("patient.search", "patient.register"):
+            insert_fixture(
+                frappe,
+                "Registry Staff Grant",
+                f"{OFFICE_BINDING}-{capability}",
+                roster_binding=OFFICE_BINDING,
+                role=ROLE,
+                capability=capability,
+                office=OFFICE_A,
+                active=1,
+            )
+        frappe.db.commit()
+
+        for practice in (PRACTICE_A, PRACTICE_B):
+            initialize_practice_anchor(practice)
+        frappe.db.commit()
+
+        payer_identity = parse_identity({"single": "Synthetic Payer"}, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", SYNTHETIC_PAYER,
+            practice=PRACTICE_A, kind="organization",
+            legal_name_json=json.dumps(payer_identity["legal_name"]),
+            legal_name_key=payer_identity["match_key"],
+        )
+        other_role_identity = parse_identity({"single": "Synthetic Nonpatient Role"}, SYNTHETIC_DOB)
+        insert_fixture(
+            frappe, "Registry Party", "synthetic-nonpatient-party",
+            practice=PRACTICE_A, kind="person",
+            legal_name_json=json.dumps(other_role_identity["legal_name"]),
+            legal_name_key=other_role_identity["match_key"],
+        )
+        frappe.db.commit()
+
+        assert frappe.db.get_value("Registry Office", OFFICE_A, "practice") == PRACTICE_A
+        assert frappe.db.get_value("Registry Roster Binding", BINDING_A, "user") == REGISTRAR
+        assert frappe.db.get_value("Registry Staff Grant", GRANT_A, "active") == 1
+
+        def resolve(user=REGISTRAR, practice=PRACTICE_A, office=OFFICE_A):
+            return resolve_staff_actor(
+                user, practice_id=practice, capability=CAPABILITY, office_id=office
+            )
+
+        def must_deny(label, **selection):
+            try:
+                resolve(**selection)
+            except RegistryAccessDenied:
+                return
+            raise AssertionError(f"Database authorization did not refuse {label}.")
+
+        assert resolve().role == ROLE
+        assert resolve(user=OTHER_REGISTRAR, practice=PRACTICE_B, office=OFFICE_B).role == ROLE
+        must_deny("a different practice", practice=PRACTICE_B, office=OFFICE_B)
+        must_deny("an office outside the selected practice", office=OFFICE_B)
+        must_deny("a practice-level request without a practice-wide grant", office=None)
+        must_deny("a setup-only role", user=SETUP_ONLY)
+        must_deny("an unscoped System Manager", user=SYSTEM_MANAGER)
+        assert resolve(office=OFFICE_REVOKED).office_id == OFFICE_REVOKED
+        frappe.db.set_value("Registry Staff Grant", GRANT_REVOKED, "active", 0)
+        frappe.db.commit()
+        assert frappe.db.get_value("Registry Staff Grant", GRANT_REVOKED, "active") == 0
+        must_deny("a grant revoked in the database", office=OFFICE_REVOKED)
+        print("PASS: Installed registry tables, persisted grants, and fail-closed database authorization")
+    finally:
+        frappe.destroy()
+
+
+
+def assert_audit_evidence(frappe, audit, patient_id):
+    rows, events = audit_fixture_events(frappe)
+    audit.verify_practice(PRACTICE_A)
+    scoped = [
+        row for row in events
+        if patient_id in row["subjects"] and row["actor_id"] == BINDING_A and row["role"] == ROLE
+    ]
+    for action in ("search_candidates", "read_patient"):
+        assert any(row["action"] == action for row in scoped), f"No attributable {action} event."
+
+    registrations = [
+        row for row in scoped
+        if row["action"] == "register_patient" and "after" in row["values"]
+    ]
+    updates = [
+        row for row in scoped
+        if row["action"] == "update_patient" and "before" in row["values"]
+    ]
+    assert len(registrations) == 1, "Retransmission posted another registration."
+    assert len(updates) == 1, "Unexpected patient update evidence count."
+    register = registrations[0]
+    change = updates[0]
+    assert register["source"] == change["source"] == "staff_api"
+    assert change["reason_code"] == "verified_correction"
+    assert register["request_id"] and change["request_id"] and change["occurred_at"]
+    assert audit._decrypt_value(PRACTICE_A, register["values"]["after"])["birth_date"] == SYNTHETIC_DOB
+    assert audit._decrypt_value(PRACTICE_A, change["values"]["before"])["birth_date"] == SYNTHETIC_DOB
+    assert (
+        audit._decrypt_value(PRACTICE_A, change["values"]["after"])["birth_date"]
+        == SYNTHETIC_CORRECTED_DOB
+    )
+    for event in events:
+        metadata = json.dumps(event, ensure_ascii=False)
+        assert "Évidence" not in metadata and SYNTHETIC_DOB not in metadata
+        assert SYNTHETIC_CORRECTED_DOB not in metadata
+    before_value_id = change["values"]["before"]["value_id"]
+    ciphertext = frappe.db.get_value("Registry Audit Value", before_value_id, "ciphertext")
+    assert ciphertext and SYNTHETIC_DOB not in ciphertext
+    assert frappe.db.get_value("Registry Audit Key", before_value_id, "wrapped_key")
+
+    def require_detected(label, damage):
+        try:
+            damage()
+            try:
+                audit.verify_practice(PRACTICE_A)
+            except audit.AuditUnavailable:
+                return
+            raise AssertionError(f"Verifier accepted {label}.")
+        finally:
+            frappe.db.rollback()
+
+    def alter_metadata():
+        altered = {**events[-1], "actor_id": "synthetic-forged-roster"}
+        frappe.db.set_value("Registry Audit Event", rows[-1]["name"], "metadata", json.dumps(altered))
+
+    require_detected("modified event metadata", alter_metadata)
+    require_detected(
+        "missing encrypted value",
+        lambda: frappe.db.delete("Registry Audit Value", {"name": before_value_id}),
+    )
+    require_detected(
+        "audit chain truncation",
+        lambda: frappe.db.delete("Registry Audit Event", {"name": rows[-1]["name"]}),
+    )
+    audit.verify_practice(PRACTICE_A)
+
+
+def assert_dated_audit_evidence(frappe, audit, patient_id):
+    _, events = audit_fixture_events(frappe)
+    audit.verify_practice(PRACTICE_A)
+    selected = [
+        event for event in events
+        if patient_id in event["subjects"] and event["actor_id"] == BINDING_A
+    ]
+    changes = [event for event in selected if event["action"] == "change_patient_fact"]
+    assert len(changes) == 10, "A failed or replayed operation posted a dated fact change."
+    assert sum(event["action"] == "replay_change_patient_fact" for event in selected) == 2
+    assert all(event["role"] == ROLE and event["source"] == "staff_api" for event in changes)
+
+    entries = []
+    for event in changes:
+        facts = {
+            side: audit._decrypt_value(PRACTICE_A, reference)
+            for side, reference in event["values"].items()
+        }
+        assert facts["after"]["facts"], "Missing dated fact after-values."
+        entries.append(facts)
+    preference_change = next(
+        entry for entry in entries
+        if entry["after"]["fact_kind"] == "phone"
+        and any(fact["values"]["number"] == "+15550100002" for fact in entry["after"]["facts"])
+    )
+    assert {
+        fact["values"]["number"]: fact["values"]["preferred"]
+        for fact in preference_change["before"]["facts"]
+    } == {"+15550100001": True}
+    assert {
+        fact["values"]["number"]: fact["values"]["preferred"]
+        for fact in preference_change["after"]["facts"]
+    } == {"+15550100001": False, "+15550100002": True}
+    correction_event, correction = next(
+        (event, entry) for event, entry in zip(changes, entries)
+        if entry["after"]["fact_kind"] == "coverage"
+        and any(fact["values"]["member_id"] == "synthetic-member-v2" for fact in entry["after"]["facts"])
+    )
+    old = next(
+        fact for fact in correction["before"]["facts"]
+        if fact["values"]["member_id"] == "synthetic-member-v1"
+    )
+    new = next(
+        fact for fact in correction["after"]["facts"]
+        if fact["values"]["member_id"] == "synthetic-member-v2"
+    )
+    assert old["fact_id"] == new["fact_id"] and old["version_id"] != new["version_id"]
+    assert old["effective_through"] == "2025-06-30"
+    coverage_versions = {old["version_id"], new["version_id"]}
+    assert any(
+        event["action"] == "read_patient" and coverage_versions <= set(event["subjects"])
+        for event in selected
+    ), "The dated history read did not identify both disclosed coverage versions in audit."
+    value_id = correction_event["values"]["before"]["value_id"]
+    ciphertext = frappe.db.get_value("Registry Audit Value", value_id, "ciphertext")
+    assert ciphertext and "synthetic-member-v1" not in ciphertext
+    assert frappe.db.get_value("Registry Audit Key", value_id, "wrapped_key")
+    metadata = json.dumps(changes, ensure_ascii=False)
+    assert all(
+        value not in metadata for value in (
+            "+15550100001", "+15550100002", "1 Synthetic Old Road",
+            "synthetic-member-v1", "synthetic-member-v2",
+        )
+    ), "Dated fact plaintext appeared in signed audit metadata."
+
+    outbox = frappe.get_all(
+        "Registry Coverage Event",
+        filters={"practice": PRACTICE_A, "patient": patient_id},
+        fields=["version_id", "coverage_fact_id", "kind", "affected_from", "affected_through"],
+    )
+    assert len(outbox) == 3, "Failed or retried coverage command posted an outbox event."
+    assert {row["kind"] for row in outbox} == {"coverage_changed"}
+    by_version = {row["version_id"]: row for row in outbox}
+    assert old["version_id"] in by_version, "Correction removed the original version's event."
+    corrected_event = by_version[new["version_id"]]
+    assert corrected_event["coverage_fact_id"] == new["fact_id"]
+    assert str(corrected_event["affected_from"]) == "2025-04-01"
+    assert str(corrected_event["affected_through"]) == "2025-06-30"
+
+
+def audit_fixture_events(frappe):
+    rows = frappe.get_all(
+        "Registry Audit Event",
+        filters={"practice": PRACTICE_A},
+        fields=["name", "metadata"],
+        order_by="sequence asc",
+    )
+    return rows, [
+        json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+        for row in rows
+    ]
+
+# The bench copies this fixture into the installed package only on its disposable site.
+# The source is outside setuptools package discovery and has no production route.
+if __name__ == PROBE_MODULE:
+    import frappe
+
+    @frappe.whitelist(methods=["GET"])
+    def csrf_token():
+        require_disposable_site(frappe)
+        token = frappe.sessions.get_csrf_token()
+        frappe.db.commit()
+        return token
+
+    @frappe.whitelist(methods=["POST"])
+    def authorization_probe(practice_id, office_id=None):
+        from open_practice.registry.frappe_context import authorize_request
+
+        require_disposable_site(frappe)
+        actor = authorize_request(
+            practice_id=practice_id, capability=CAPABILITY, office_id=office_id
+        )
+        return {
+            "role": actor.role,
+            "practice_id": actor.practice_id,
+            "office_id": actor.office_id,
+        }
+
+
+    @frappe.whitelist(methods=["POST"])
+    def audit_fixture(action, patient_id=None):
+        from open_practice.registry import audit
+
+        require_disposable_site(frappe)
+        if frappe.session.user != SYSTEM_MANAGER:
+            raise frappe.PermissionError("Only the disposable manager can run this fixture.")
+        path = audit._anchor_path(PRACTICE_A)
+        held = path.with_name(path.name + ".fixture-held")
+        if action == "pause":
+            assert path.is_file() and not held.exists()
+            path.rename(held)
+        elif action == "restore":
+            assert held.is_file() and not path.exists()
+            held.rename(path)
+        elif action == "inspect":
+            assert isinstance(patient_id, str) and patient_id
+            assert_audit_evidence(frappe, audit, patient_id)
+        elif action == "inspect-dated":
+            assert isinstance(patient_id, str) and patient_id
+            assert_dated_audit_evidence(frappe, audit, patient_id)
+        else:
+            raise frappe.PermissionError("Unknown audit fixture check.")
+        return {"passed": True}
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class HttpSession:
+    """A real cookie-jar session that reports statuses without logging bodies."""
+
+    def __init__(self, base_url, site):
+        self.base_url = base_url.rstrip("/")
+        self.site = site
+        self.opener = build_opener(
+            ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        self.csrf = None
+
+    def request(
+        self, method, path, payload=None, *, csrf=None, authorization=None, idempotency_key=None
+    ):
+        headers = {
+            "Accept": "application/json",
+            "Host": self.site,
+            "X-Frappe-Site-Name": self.site,
+        }
+        if csrf is not None:
+            headers["X-Frappe-CSRF-Token"] = csrf
+        if authorization is not None:
+            headers["Authorization"] = authorization
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode()
+        request = Request(self.base_url + path, data=body, headers=headers, method=method)
+        try:
+            response = self.opener.open(request, timeout=15)
+        except HTTPError as error:
+            response = error
+        with response:
+            self.last_headers = response.headers
+            status = response.status
+            try:
+                response_body = json.load(response)
+            except (ValueError, UnicodeError):
+                response_body = {}
+        return status, response_body
+
+    def login(self, user, password):
+        status, _ = self.request("POST", "/api/method/login", {"usr": user, "pwd": password})
+        check_status("synthetic named login", status, 200)
+        status, response = self.request("GET", f"/api/method/{PROBE_MODULE}.csrf_token")
+        check_status("session CSRF bootstrap", status, 200)
+        self.csrf = response.get("message")
+        assert isinstance(self.csrf, str) and self.csrf, "No authenticated CSRF token returned."
+
+
+def check_status(label, status, expected):
+    allowed = (expected,) if isinstance(expected, int) else expected
+    if status not in allowed:
+        raise AssertionError(f"{label}: returned HTTP {status}, expected {allowed}.")
+
+
+def check_http(base_url, site):
+    password = read_password()
+    target = urlparse(base_url)
+    if (
+        target.scheme != "http"
+        or target.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or target.username is not None
+        or target.password is not None
+        or target.path not in {"", "/"}
+        or target.query
+        or target.fragment
+    ):
+        raise ValueError("Registry acceptance tests require an uncredentialed loopback URL.")
+
+    probe = f"/api/method/{PROBE_MODULE}.authorization_probe"
+    own = {"practice_id": PRACTICE_A, "office_id": OFFICE_A}
+    other = {"practice_id": PRACTICE_B, "office_id": OFFICE_B}
+    guest = HttpSession(base_url, site)
+    check_status("guest denied", guest.request("POST", probe, own)[0], (401, 403))
+    check_status(
+        "guest cannot bootstrap CSRF", guest.request("GET", f"/api/method/{PROBE_MODULE}.csrf_token")[0],
+        (401, 403),
+    )
+
+    registrar = HttpSession(base_url, site)
+    registrar.login(REGISTRAR, password)
+    check_status("GET probe denied", registrar.request("GET", probe)[0], (403, 405))
+    for label, csrf in (("missing CSRF", None), ("invalid CSRF", "invalid-synthetic-token")):
+        status, response = registrar.request("POST", probe, own, csrf=csrf)
+        check_status(label, status, 400)
+        assert response.get("exc_type") == "CSRFTokenError", f"{label} did not invoke Frappe CSRF check."
+
+    status, response = registrar.request("POST", probe, own, csrf=registrar.csrf)
+    check_status("active named registrar", status, 200)
+    assert response.get("message") == {"role": ROLE, **own}, "Unexpected authorized scope."
+    for label, selection in (
+        ("different practice", other),
+        ("office from another practice", {"practice_id": PRACTICE_A, "office_id": OFFICE_B}),
+        ("revoked grant", {"practice_id": PRACTICE_A, "office_id": OFFICE_REVOKED}),
+        ("practice-level use of an office grant", {"practice_id": PRACTICE_A}),
+    ):
+        check_status(label, registrar.request("POST", probe, selection, csrf=registrar.csrf)[0], 403)
+
+    other_staff = HttpSession(base_url, site)
+    other_staff.login(OTHER_REGISTRAR, password)
+    check_status(
+        "different registrar uses own practice",
+        other_staff.request("POST", probe, other, csrf=other_staff.csrf)[0],
+        200,
+    )
+    check_status(
+        "different registrar cannot use this practice",
+        other_staff.request("POST", probe, own, csrf=other_staff.csrf)[0],
+        403,
+    )
+
+    manager = setup_only = None
+    for user, label in ((SETUP_ONLY, "setup role alone"), (SYSTEM_MANAGER, "System Manager alone")):
+        session = HttpSession(base_url, site)
+        session.login(user, password)
+        check_status(label, session.request("POST", probe, own, csrf=session.csrf)[0], 403)
+        if user == SYSTEM_MANAGER:
+            manager = session
+        else:
+            setup_only = session
+
+    api_key, api_secret = credentials(password)
+    api_token = f"token {api_key}:{api_secret}"
+    api = HttpSession(base_url, site)
+    query_session = "/api/method/frappe.auth.get_logged_user"
+    status, response = api.request("GET", query_session, authorization=api_token)
+    check_status("fixture API key works in Frappe", status, 200)
+    assert response.get("message") == REGISTRAR, "Fixture API credential did not identify its user."
+    check_status(
+        "API key cannot use the browser-session registry transport",
+        api.request("POST", probe, own, authorization=api_token)[0],
+        403,
+    )
+
+    resources = (
+        ("Registry Practice", PRACTICE_A),
+        ("Registry Office", OFFICE_A),
+        ("Registry Roster Binding", BINDING_A),
+        ("Registry Staff Grant", GRANT_A),
+    )
+    for session in (registrar, manager):
+        for doctype, name in resources:
+            path = f"/api/resource/{quote(doctype, safe='')}/{quote(name, safe='')}"
+            check_status("raw resource read", session.request("GET", path)[0], (403, 404))
+            check_status(
+                "raw resource update",
+                session.request("PUT", path, {"active": 0}, csrf=session.csrf)[0],
+                (403, 404),
+            )
+    check_status(
+        "registry grant remains active after denied raw writes",
+        registrar.request("POST", probe, own, csrf=registrar.csrf)[0],
+        200,
+    )
+    print("PASS: Real Frappe sessions, CSRF, explicit scope, API-key denial, and raw resource denial")
+    office_staff = HttpSession(base_url, site)
+    office_staff.login(OFFICE_REGISTRAR, password)
+    check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff)
+
+
+
+def api_ok(session, operation, request, *, key=None):
+    status, response = session.request(
+        "POST", f"{REGISTRY_API}.{operation}", {"request": request},
+        csrf=session.csrf, idempotency_key=key,
+    )
+    check_status(f"registry {operation}", status, 200)
+    assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+    message = response.get("message", {})
+    assert message.get("status") == "ok" and message.get("request_id"), "Missing success envelope."
+    assert isinstance(message.get("result"), dict), "Missing registry result."
+    return message["result"]
+
+
+def api_error(session, operation, request, *, status, code, key=None):
+    actual_status, response = session.request(
+        "POST", f"{REGISTRY_API}.{operation}", {"request": request},
+        csrf=session.csrf, idempotency_key=key,
+    )
+    check_status(f"registry {operation} {code}", actual_status, status)
+    assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+    message = response.get("message", {})
+    assert message.get("code") == code and message.get("request_id"), "Unexpected error envelope."
+    assert "result" not in message, "A failed request disclosed a registry result."
+    assert not {"exception", "exc", "_server_messages"} & response.keys(), "Error leaked details."
+    rendered = json.dumps(response, ensure_ascii=False)
+    assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
+    assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
+    return message
+
+
+def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):
+    search = {
+        "practice_id": PRACTICE_A,
+        "legal_name": SYNTHETIC_NAME,
+        "birth_date": SYNTHETIC_DOB,
+    }
+    first = api_ok(registrar, "search_candidates", search)
+    assert first.get("items") == [], "Synthetic record already exists on a fresh bench."
+    assert isinstance(first.get("match_check"), str) and first["match_check"], "No match check."
+
+    create = {
+        **search,
+        "match_check": first["match_check"],
+        "office_id": OFFICE_A,
+        "administrative_sex": "unknown",
+        "registration_mode": "new_party",
+        "gender_identity": "synthetic-reported-identity",
+        "pronouns": "synthetic-reported-pronouns",
+    }
+    nonpatient_search = {**search, "legal_name": {"single": "Synthetic Nonpatient Role"}}
+    nonpatient_result = api_ok(registrar, "search_candidates", nonpatient_search)
+    assert nonpatient_result["items"] == [], "Unreviewed party details were exposed."
+    api_error(
+        registrar, "register_patient",
+        {**create, **nonpatient_search, "match_check": nonpatient_result["match_check"]},
+        status=409, code="action_held", key="synthetic-nonpatient-hold",
+    )
+
+    key = "synthetic-registry-register-001"
+    patient = api_ok(registrar, "register_patient", create, key=key)
+    patient_id, revision = patient.get("patient_id"), patient.get("revision")
+    assert isinstance(patient_id, str) and patient_id and revision, "Missing patient or revision."
+    assert patient["legal_name"] == SYNTHETIC_NAME
+    assert patient["birth_date"] == SYNTHETIC_DOB
+    assert patient["administrative_sex"] == "unknown"
+    assert patient["gender_identity"] != patient["pronouns"]
+    replayed = api_ok(registrar, "register_patient", create, key=key)
+    assert replayed == {"patient_id": patient_id, "revision": revision}, (
+        "A registration retry exposed data beyond the opaque receipt."
+    )
+    api_error(
+        registrar, "register_patient", {**create, "administrative_sex": "other"},
+        status=409, code="idempotency_conflict", key=key,
+    )
+    api_error(
+        registrar, "register_patient", create,
+        status=409, code="refresh_search", key="synthetic-registry-register-002",
+    )
+    exact = api_ok(registrar, "search_candidates", {
+        **search, "legal_name": {"single": "synthetic   ada E\u0301vidence"},
+    })
+    assert len(exact["items"]) == 1, "Canonical name and exact DOB did not match one record."
+    near = api_ok(registrar, "search_candidates", {
+        **search, "legal_name": {"single": "Synthetic Ada Evidence"},
+    })
+    assert near["items"] == [], "An accent-insensitive near match was disclosed."
+    other_search = api_ok(other_staff, "search_candidates", {**search, "practice_id": PRACTICE_B})
+    assert other_search["items"] == [], "Search leaked a patient across practices."
+
+    selection = {"practice_id": PRACTICE_A, "patient_id": patient_id}
+    result = api_ok(registrar, "read_patient", selection)
+    assert result["revision"] == revision and result["legal_name"] == SYNTHETIC_NAME
+    api_error(
+        other_staff, "read_patient", {**selection, "practice_id": PRACTICE_B},
+        status=404, code="not_found",
+    )
+    api_error(
+        registrar, "read_patient", {**selection, "patient_id": "synthetic-nonexistent-id"},
+        status=404, code="not_found",
+    )
+    api_error(setup_only, "search_candidates", search, status=403, code="permission_denied")
+    guest_status, guest_response = guest.request(
+        "POST", f"{REGISTRY_API}.search_candidates", {"request": search}
+    )
+    check_status("guest denied by real registry API", guest_status, (401, 403))
+    assert "Évidence" not in json.dumps(guest_response, ensure_ascii=False)
+
+    change = {
+        **selection,
+        "expected_revision": revision,
+        "changes": {"birth_date": SYNTHETIC_CORRECTED_DOB},
+        "reason_code": "verified_correction",
+    }
+    api_error(
+        registrar, "update_patient", {**change, "changes": {"diagnosis": "synthetic-not-allowed"}},
+        status=400, code="invalid_request", key="synthetic-registry-invalid-001",
+    )
+    updated = api_ok(registrar, "update_patient", change, key="synthetic-registry-update-001")
+    assert updated["revision"] != revision and updated["birth_date"] == SYNTHETIC_CORRECTED_DOB
+    api_error(
+        registrar, "update_patient", change,
+        status=409, code="stale_revision", key="synthetic-registry-update-002",
+    )
+    after = api_ok(registrar, "read_patient", selection)
+    assert after["birth_date"] == SYNTHETIC_CORRECTED_DOB
+    assert after["revision"] == updated["revision"]
+
+    resource = f"/api/resource/{quote('Registry Patient Role', safe='')}/{quote(patient_id, safe='')}"
+    for session in (manager, registrar):
+        status, _ = session.request("GET", resource)
+        check_status("raw patient resource denied", status, (403, 404))
+        status, _ = session.request("PUT", resource, {"birth_date": SYNTHETIC_DOB}, csrf=session.csrf)
+        check_status("raw patient mutation denied", status, (403, 404))
+    updated_search = api_ok(registrar, "search_candidates", {
+        **search, "birth_date": SYNTHETIC_CORRECTED_DOB,
+    })
+    assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
+    check_office_registration_boundary(office_staff)
+    check_audit_boundary(registrar, manager, selection, updated)
+    check_dated_facts(registrar, other_staff, manager, setup_only, selection, updated["revision"])
+    print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
+
+
+def check_dated_facts(registrar, other_staff, manager, setup_only, selection, revision):
+    revision = check_contact_history(registrar, other_staff, setup_only, selection, revision)
+    check_coverage_history(registrar, manager, selection, revision)
+    run_audit_fixture(manager, "inspect-dated", patient_id=selection["patient_id"])
+    print("PASS: Dated contact and coverage API, scoped reads, version history, and anchored audit")
+
+
+def fact_request(selection, revision, kind, effective_on, *, action="create", **details):
+    return {
+        **selection,
+        "expected_revision": revision,
+        "fact_kind": kind,
+        "action": action,
+        "effective_on": effective_on,
+        **details,
+    }
+
+
+def check_contact_history(registrar, other_staff, setup_only, selection, revision):
+    first_phone = fact_request(
+        selection, revision, "phone", "2025-01-01",
+        values={"use": "mobile", "number": "+15550100001", "preferred": True},
+    )
+    for session, foreign_selection, status, code in (
+        (setup_only, selection, 403, "permission_denied"),
+        (other_staff, {**selection, "practice_id": PRACTICE_B}, 404, "not_found"),
+    ):
+        api_error(
+            session, "change_patient_fact", {**first_phone, **foreign_selection},
+            status=status, code=code, key="synthetic-dated-unauthorized",
+        )
+    api_error(
+        registrar, "change_patient_fact",
+        {**first_phone, "values": {**first_phone["values"], "diagnosis": "synthetic-refused"}},
+        status=400, code="invalid_request", key="synthetic-dated-invalid",
+    )
+    first = api_ok(
+        registrar, "change_patient_fact", first_phone, key="synthetic-dated-phone-001"
+    )
+    assert first["revision"] != revision
+    assert first["fact"]["values"] == first_phone["values"]
+    api_error(
+        registrar, "change_patient_fact", first_phone,
+        status=409, code="stale_revision", key="synthetic-dated-stale",
+    )
+    second_phone = fact_request(
+        selection, first["revision"], "phone", "2025-01-10",
+        values={"use": "mobile", "number": "+15550100002", "preferred": True},
+    )
+    second = api_ok(
+        registrar, "change_patient_fact", second_phone, key="synthetic-dated-phone-002"
+    )
+    replay = api_ok(
+        registrar, "change_patient_fact", second_phone, key="synthetic-dated-phone-002"
+    )
+    assert replay == {"patient_id": selection["patient_id"], "revision": second["revision"]}
+    api_error(
+        registrar, "change_patient_fact",
+        {**second_phone, "values": {**second_phone["values"], "number": "+15550100003"}},
+        status=409, code="idempotency_conflict", key="synthetic-dated-phone-002",
+    )
+
+    home = {
+        "use": "home", "lines": ["1 Synthetic Old Road"], "city": "Synthetic",
+        "region": "PR", "postal_code": "00000", "country": "US", "preferred": True,
+    }
+    old = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(selection, second["revision"], "postal_address", "2025-02-01", values=home),
+        key="synthetic-dated-address-001",
+    )
+    moved = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, old["revision"], "postal_address", "2025-03-01",
+            action="revise", fact_id=old["fact"]["fact_id"],
+            values={**home, "lines": ["2 Synthetic New Road"]},
+        ),
+        key="synthetic-dated-address-002",
+    )
+    assert moved["fact"]["fact_id"] == old["fact"]["fact_id"]
+    assert moved["fact"]["version_id"] != old["fact"]["version_id"]
+
+    email = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, moved["revision"], "email", "2025-01-01",
+            values={"address": "synthetic.dated@example.invalid"},
+        ),
+        key="synthetic-dated-email-001",
+    )
+    email_id = email["fact"]["fact_id"]
+    disabled = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, email["revision"], "email", "2025-04-01",
+            action="deactivate", fact_id=email_id,
+        ),
+        key="synthetic-dated-email-002",
+    )
+    reenabled = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, disabled["revision"], "email", "2025-05-01",
+            action="reactivate", fact_id=email_id,
+        ),
+        key="synthetic-dated-email-003",
+    )
+    assert disabled["fact"]["active"] is False and reenabled["fact"]["active"] is True
+
+    before_preference = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-01-09"})
+    prior_phones = before_preference["contacts"]["phones"]
+    assert len(prior_phones) == 1 and prior_phones[0]["values"]["preferred"] is True
+    assert prior_phones[0]["version_id"] == first["fact"]["version_id"]
+    before_move = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-02-28"})
+    assert [item["values"]["lines"] for item in before_move["contacts"]["postal_addresses"]] == [
+        ["1 Synthetic Old Road"]
+    ]
+    stopped = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-04-01"})
+    assert stopped["contacts"]["emails"] == [], "Deactivated email remained effective."
+    after = api_ok(
+        registrar, "read_patient", {**selection, "as_of": "2025-05-01", "include_history": True}
+    )
+    assert after["facts_as_of"] == "2025-05-01"
+    assert {
+        item["values"]["number"]: item["values"]["preferred"]
+        for item in after["contacts"]["phones"]
+    } == {"+15550100001": False, "+15550100002": True}
+    assert [item["values"]["lines"] for item in after["contacts"]["postal_addresses"]] == [
+        ["2 Synthetic New Road"]
+    ]
+    assert after["contacts"]["emails"][0]["values"]["address"] == "synthetic.dated@example.invalid"
+    history = {item["version_id"]: item for item in after["contacts"]["history"]}
+    assert history[first["fact"]["version_id"]]["effective_through"] == "2025-01-09"
+    assert history[old["fact"]["version_id"]]["effective_through"] == "2025-02-28"
+    return after["revision"]
+
+
+def check_coverage_history(registrar, manager, selection, revision):
+    values = {
+        "payer_party_id": SYNTHETIC_PAYER, "member_id": "synthetic-member-v1",
+        "group_number": "synthetic-group", "subscriber": "self", "relationship": "self",
+        "priority": "primary",
+    }
+    original = fact_request(
+        selection, revision, "coverage", "2025-03-01",
+        effective_through="2025-06-30", values=values,
+    )
+    run_audit_fixture(manager, "pause")
+    try:
+        api_error(
+            registrar, "change_patient_fact", original,
+            status=503, code="temporarily_unavailable", key="synthetic-coverage-outage",
+        )
+        api_error(
+            registrar, "read_patient", {**selection, "as_of": "2025-03-01", "include_history": True},
+            status=503, code="temporarily_unavailable",
+        )
+    finally:
+        run_audit_fixture(manager, "restore")
+    after_rollback = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-03-01"})
+    assert after_rollback["revision"] == revision and after_rollback["coverages"] == []
+    primary = api_ok(
+        registrar, "change_patient_fact", original, key="synthetic-coverage-primary"
+    )
+    overlap = api_error(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, primary["revision"], "coverage", "2025-06-30",
+            values={**values, "member_id": "synthetic-overlap"},
+        ),
+        status=409, code="coverage_overlap", key="synthetic-coverage-overlap",
+    )
+    assert overlap["conflict_fact_id"] == primary["fact"]["fact_id"]
+    secondary = api_ok(
+        registrar, "change_patient_fact",
+        fact_request(
+            selection, primary["revision"], "coverage", "2025-03-01",
+            values={**values, "priority": "secondary", "member_id": "synthetic-secondary"},
+        ),
+        key="synthetic-coverage-secondary",
+    )
+    changed_values = {**values, "member_id": "synthetic-member-v2"}
+    correction = fact_request(
+        selection, secondary["revision"], "coverage", "2025-04-01",
+        action="revise", fact_id=primary["fact"]["fact_id"],
+        effective_through="2025-06-30", values=changed_values,
+    )
+    revised = api_ok(
+        registrar, "change_patient_fact", correction, key="synthetic-coverage-revise"
+    )
+    retry = api_ok(
+        registrar, "change_patient_fact", correction, key="synthetic-coverage-revise"
+    )
+    assert retry == {"patient_id": selection["patient_id"], "revision": revised["revision"]}
+    assert revised["fact"]["fact_id"] == primary["fact"]["fact_id"]
+    assert revised["fact"]["version_id"] != primary["fact"]["version_id"]
+
+    prior = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-03-31"})
+    assert {
+        item["values"]["priority"]: item["values"]["member_id"] for item in prior["coverages"]
+    } == {"primary": "synthetic-member-v1", "secondary": "synthetic-secondary"}
+    current = api_ok(
+        registrar, "read_patient", {**selection, "as_of": "2025-04-01", "include_history": True}
+    )
+    assert {
+        item["values"]["priority"]: item["values"]["member_id"] for item in current["coverages"]
+    } == {"primary": "synthetic-member-v2", "secondary": "synthetic-secondary"}
+    history = {item["version_id"]: item for item in current["coverage_history"]}
+    prior_version = history[primary["fact"]["version_id"]]
+    assert prior_version["values"]["member_id"] == "synthetic-member-v1"
+    assert prior_version["effective_through"] == "2025-03-31"
+    assert prior_version["recorded_effective_through"] == "2025-06-30"
+    next_day = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-07-01"})
+    assert [item["values"]["priority"] for item in next_day["coverages"]] == ["secondary"]
+
+def check_office_registration_boundary(office_staff):
+    for label, name, count in (
+        ("visible", SYNTHETIC_NAME, 1),
+        ("empty", {"single": "Synthetic Office Scope"}, 0),
+    ):
+        identity = {
+            "practice_id": PRACTICE_A,
+            "legal_name": name,
+            "birth_date": SYNTHETIC_CORRECTED_DOB,
+        }
+        search = api_ok(office_staff, "search_candidates", identity)
+        assert len(search["items"]) == count, "An office-scoped search did not return its permitted set."
+        api_error(
+            office_staff,
+            "register_patient",
+            {
+                **identity,
+                "office_id": OFFICE_A,
+                "match_check": search["match_check"],
+                "administrative_sex": "unknown",
+                "registration_mode": "new_party",
+                "distinct_reason_code": "identity_unconfirmed",
+            },
+            status=403,
+            code="permission_denied",
+            key=f"synthetic-office-registration-{label}",
+        )
+
+
+def run_audit_fixture(manager, action, *, patient_id=None):
+    fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
+    status, body = manager.request(
+        "POST", fixture_path, {"action": action, "patient_id": patient_id}, csrf=manager.csrf,
+    )
+    check_status(f"disposable audit fixture {action}", status, 200)
+    assert body.get("message", {}).get("passed") is True
+
+
+def check_audit_boundary(registrar, manager, selection, updated):
+    fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
+
+    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    status, _ = registrar.request(
+        "POST", fixture_path, {"action": "inspect", "patient_id": selection["patient_id"]},
+        csrf=registrar.csrf,
+    )
+    check_status("registrar cannot invoke audit inspector", status, 403)
+
+    run_audit_fixture(manager, "pause")
+    try:
+        api_error(
+            registrar, "read_patient", selection, status=503, code="temporarily_unavailable",
+        )
+        api_error(
+            registrar,
+            "update_patient",
+            {
+                **selection,
+                "expected_revision": updated["revision"],
+                "changes": {"birth_date": "1990-01-17"},
+                "reason_code": "verified_correction",
+            },
+            status=503,
+            code="temporarily_unavailable",
+            key="synthetic-registry-audit-outage",
+        )
+    finally:
+        run_audit_fixture(manager, "restore")
+
+    after = api_ok(registrar, "read_patient", selection)
+    assert after["revision"] == updated["revision"], "Audit outage committed a revision."
+    assert after["birth_date"] == updated["birth_date"], "Audit outage committed a value."
+    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    print("PASS: Attributable encrypted audit evidence, tamper detection and fail-closed API")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    seed_parser = modes.add_parser("seed")
+    seed_parser.add_argument("--sites-path", required=True)
+    http_parser = modes.add_parser("http")
+    http_parser.add_argument("--base-url", required=True)
+    for command in (seed_parser, http_parser):
+        command.add_argument("--site", choices=(SITE,), required=True)
+
+    args = parser.parse_args()
+    if args.mode == "seed":
+        seed(args.site, args.sites_path)
+    else:
+        check_http(args.base_url, args.site)
+
+
+if __name__ == "__main__":
+    main()

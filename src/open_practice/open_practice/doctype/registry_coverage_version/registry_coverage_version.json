@@ -1,0 +1,75 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Coverage Version",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "patient",
+    "fact_id",
+    "ordinal",
+    "effective_on",
+    "effective_through",
+    "active",
+    "values_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "fact_id",
+      "fieldtype": "Data",
+      "label": "Coverage Fact ID",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "ordinal",
+      "fieldtype": "Int",
+      "label": "Revision Ordinal",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Effective On",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_through",
+      "fieldtype": "Date",
+      "label": "Effective Through"
+    },
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    },
+    {
+      "fieldname": "values_json",
+      "fieldtype": "Long Text",
+      "label": "Coverage Values",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

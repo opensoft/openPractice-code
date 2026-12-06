@@ -1,0 +1,70 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Coverage Event",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "patient",
+    "coverage_fact_id",
+    "version_id",
+    "kind",
+    "affected_from",
+    "affected_through"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient",
+      "options": "Registry Patient Role",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "coverage_fact_id",
+      "fieldtype": "Data",
+      "label": "Coverage Fact ID",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "version_id",
+      "fieldtype": "Link",
+      "label": "Coverage Version",
+      "options": "Registry Coverage Version",
+      "reqd": 1
+    },
+    {
+      "fieldname": "kind",
+      "fieldtype": "Select",
+      "label": "Event Kind",
+      "options": "coverage_changed",
+      "reqd": 1
+    },
+    {
+      "fieldname": "affected_from",
+      "fieldtype": "Date",
+      "label": "Affected From",
+      "reqd": 1
+    },
+    {
+      "fieldname": "affected_through",
+      "fieldtype": "Date",
+      "label": "Affected Through"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

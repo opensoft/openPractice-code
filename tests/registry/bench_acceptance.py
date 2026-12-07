@@ -2818,6 +2818,12 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
 
     restored_site = RECOVERY_SITE
+    acceptance = [sys.executable, str(Path(__file__).resolve())]
+
+    def restore_backup(path):
+        run([*acceptance, "restore-site", "--site", restored_site, "--backup", str(path)],
+            check=True, cwd=sites_path)
+
     with TemporaryDirectory(prefix="openpractice-recovery-") as temporary:
         work = Path(temporary)
         backup = work / "database-enc.sql.gz"
@@ -2893,14 +2899,12 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         finally:
             frappe.destroy()
 
-        acceptance = [sys.executable, str(Path(__file__).resolve())]
         run([*acceptance, "create-site", "--site", restored_site], check=True, cwd=sites_path)
         config_path = sites_path / restored_site / "site_config.json"
         target_config = json.loads(config_path.read_text(encoding="utf-8"))
         config_path.write_text(json.dumps({**target_config, **recovery_configuration}), encoding="utf-8")
         config_path.chmod(0o600)
-        run([*acceptance, "restore-site", "--site", restored_site, "--backup", str(backup)],
-            check=True, cwd=sites_path)
+        restore_backup(backup)
         with backup.open("rb") as sealed:
             assert hashlib.file_digest(sealed, "sha256").hexdigest() == sealed_digest, "Encrypted backup changed after import."
 
@@ -3071,7 +3075,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(current_backup),
               "--ignore-backup-conf")
         assert_encrypted_backup(current_backup)
-        bench(restored_site, "restore", str(current_backup), "--db-root-password", password)
+        restore_backup(current_backup)
         assert_quarantine()
         frappe.init(site=restored_site, sites_path=str(sites_path))
         frappe.connect()

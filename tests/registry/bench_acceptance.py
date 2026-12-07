@@ -2504,7 +2504,7 @@ def check_hard_delete_removal(registrar, verifier, manager):
 
 def check_backup_replay(registrar, reviewer, manager, sites_path):
     """Restore a real encrypted snapshot and reapply later protective decisions."""
-    from subprocess import check_output, run
+    from subprocess import DEVNULL, PIPE, run
     from tempfile import TemporaryDirectory
     from unittest import TestCase
 
@@ -2524,6 +2524,24 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     checks = TestCase()
     sites_path = Path(sites_path).resolve()
     bench_dir = sites_path.parent
+
+    def assert_encrypted_backup(path):
+        config = json.loads((sites_path / registrar.site / "site_config.json").read_text(encoding="utf-8"))
+        key = config.get("backup_encryption_key")
+        assert key, "The disposable source did not configure a backup encryption key."
+        proof = run(
+            ["gpg", "--batch", "--no-tty", "--pinentry-mode", "loopback", "--no-symkey-cache",
+             "--passphrase-fd", "0", "--status-fd", "2", "--decrypt", str(path)],
+            input=f"{key}\n", text=True, stdout=DEVNULL, stderr=PIPE, timeout=30,
+        )
+        assert proof.returncode == 0 and "[GNUPG:] DECRYPTION_OKAY" in proof.stderr, (
+            "GnuPG could not authenticate and decrypt the backup with the disposable key."
+        )
+        cipher_ids = {
+            line.split()[3] for line in proof.stderr.splitlines()
+            if line.startswith("[GNUPG:] DECRYPTION_INFO ")
+        }
+        assert cipher_ids & {"7", "8", "9"}, "The backup did not use an OpenPGP AES cipher."
 
     def register(label):
         identity = {"practice_id": practice, "legal_name": {"single": "Synthetic Recovery " + label},
@@ -2626,7 +2644,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(backup),
               "--ignore-backup-conf")
-        assert "AES" in check_output(["file", "-b", str(backup)], text=True), "Backup encryption was not verified."
+        assert_encrypted_backup(backup)
         with backup.open("rb") as source:
             sealed_digest = hashlib.file_digest(source, "sha256").hexdigest()
 
@@ -2839,7 +2857,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         current_backup = work / "current-enc.sql.gz"
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(current_backup),
               "--ignore-backup-conf")
-        assert "AES" in check_output(["file", "-b", str(current_backup)], text=True)
+        assert_encrypted_backup(current_backup)
         bench(restored_site, "restore", str(current_backup), "--db-root-password", password)
         assert_quarantine()
         frappe.init(site=restored_site, sites_path=str(sites_path))

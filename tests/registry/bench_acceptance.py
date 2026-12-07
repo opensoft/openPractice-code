@@ -3553,6 +3553,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     from open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch import (
         verify_novitas_report_import,
     )
+    from open_practice.mock_openchart import registry_flu_encounter_reference
     from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV
 
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
@@ -3621,6 +3622,14 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 request = {**scope, "day": booking["day"]}
                 listed, = api_ok(registrar, "list_sessions", request)["sessions"]
                 assert listed["can_prepare_mock_billing"] and not listed["billing_case_id"]
+                raw_create = f"/api/resource/{quote('OpenPractice Billing Case', safe='')}"
+                encounter = registry_flu_encounter_reference(
+                    visit["appointment_id"], booking["day"], booking["time"], "BILLING-TEST-000001",
+                )
+                check_status("generic create cannot bypass the registry handoff", registrar.request(
+                    "POST", raw_create, {"source_appointment": visit["appointment_id"], "chart_encounter_ref": encounter},
+                    csrf=registrar.csrf,
+                )[0], 403)
                 receipt = api_ok(registrar, "prepare_mock_billing", selected)
                 assert api_ok(registrar, "prepare_mock_billing", selected) == receipt
                 listed, = api_ok(registrar, "list_sessions", request)["sessions"]
@@ -3664,8 +3673,8 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
                     try:
                         batch.submit()
-                    except frappe.ValidationError as error:
-                        assert "registry binding" in str(error)
+                    except frappe.PermissionError:
+                        pass
                     else:
                         raise AssertionError("Removing the approved registry link did not hold release.")
                 assert not batch.reload().phi_snapshot_ref

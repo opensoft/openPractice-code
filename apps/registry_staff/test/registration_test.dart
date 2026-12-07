@@ -9,6 +9,137 @@ import 'package:registry_staff/registry_api.dart';
 import 'package:registry_staff/workspace.dart';
 
 void main() {
+  testWidgets('a wrapped synthetic session opens its saved flu billing case', (
+    tester,
+  ) async {
+    const patientId = 'synthetic-flu-patient';
+    const visitId = 'synthetic-flu-visit';
+    const caseId = 'OPC-000000001';
+    String? savedCase;
+    String? openedCase;
+    final api = RegistryApi(
+      MockClient((request) async {
+        final operation = request.url.path.split('.').last;
+        Map<String, dynamic> result;
+        switch (operation) {
+          case 'staff_contexts':
+            result = {
+              'contexts': [
+                {
+                  'practice_id': 'synthetic-practice',
+                  'office_id': 'synthetic-office',
+                  'office_label': 'Synthetic Office',
+                  'practice_label': 'Synthetic Practice',
+                  'can_schedule': true,
+                },
+              ],
+            };
+          case 'search_candidates':
+            result = {
+              'items': [
+                {
+                  'patient_id': patientId,
+                  'legal_name': {'single': 'Synthetic Flu Patient'},
+                  'active': true,
+                },
+              ],
+              'guarantors': [],
+            };
+          case 'list_sessions':
+            result = {
+              'locations': [
+                {'location_id': 'synthetic-alf', 'label': 'Synthetic ALF'},
+              ],
+              'sessions': [
+                {
+                  'appointment_id': visitId,
+                  'patient_id': patientId,
+                  'location_id': 'synthetic-alf',
+                  'stage': 'wrapped',
+                  'mode': 'in-person',
+                  'day': '2026-11-21',
+                  'time': '09:10',
+                  'can_prepare_mock_billing': true,
+                  'billing_case_id': savedCase,
+                },
+                {
+                  'appointment_id': 'synthetic-wrapped-telemedicine',
+                  'patient_id': patientId,
+                  'location_id': 'synthetic-alf',
+                  'stage': 'wrapped',
+                  'mode': 'telemedicine',
+                  'day': '2026-11-21',
+                  'time': '10:10',
+                },
+              ],
+            };
+          case 'prepare_mock_billing':
+            expect(jsonDecode(request.body), {
+              'request': {
+                'practice_id': 'synthetic-practice',
+                'office_id': 'synthetic-office',
+                'appointment_id': visitId,
+              },
+            });
+            savedCase = caseId;
+            result = {'billing_case_id': caseId};
+          default:
+            throw StateError('Unexpected registry request.');
+        }
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+    tester.view.physicalSize = const Size(1200, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(
+          api: api,
+          goHome: () {},
+          openBillingCase: (value) => openedCase = value,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final (label, value) in [
+      ('Legal first name', 'Synthetic'),
+      ('Legal last name', 'Patient'),
+      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+    ]) {
+      await tester.enterText(
+        find.byWidgetPredicate(
+          (widget) => widget is TextField && widget.decoration?.labelText == label,
+        ),
+        value,
+      );
+    }
+    await tester.tap(find.text('Search patients'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Synthetic Flu Patient'));
+    await tester.pumpAndSettle();
+
+    final prepare = find.text('Prepare flu test claim');
+    expect(prepare, findsOneWidget);
+    await tester.ensureVisible(prepare);
+    await tester.tap(prepare);
+    await tester.pumpAndSettle();
+
+    final review = find.text('Review billing case');
+    expect(review, findsOneWidget);
+    expect(prepare, findsNothing);
+    await tester.ensureVisible(review);
+    await tester.tap(review);
+    expect(openedCase, caseId);
+  });
+
   testWidgets('shows a linked identity once and keeps each role labeled', (
     tester,
   ) async {

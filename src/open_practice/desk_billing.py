@@ -12,6 +12,7 @@ from open_practice.site import load_site_roster
 
 
 BILLING_CASE = "OpenPractice Billing Case"
+REGISTRY_HANDOFF_CREATION = object()
 DESK_APPOINTMENT = "OpenPractice Desk Appointment"
 APPOINTMENT_FIELDS = ("patient", "location", "mode", "day", "slot", "stage")
 
@@ -51,6 +52,8 @@ def _can_read_billing_office(user, practice, office):
 def registry_case_has_permission(doc, user=None, permission_type=None):
     if not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         return None
+    if not doc.source_appointment:
+        return False
     user = user or frappe.session.user
     visit = frappe.db.get_value(
         DESK_APPOINTMENT, doc.source_appointment, ("registry_practice", "registry_office"), as_dict=True,
@@ -118,7 +121,9 @@ def prepare_registry_mock_billing(source):
     case = frappe.get_doc(
         doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
         charges=[{"procedure_code": "G0008", "charge": "25.00", "units": 1, "diagnosis_pointers": "1"}],
-    ).insert()
+    )
+    case.flags.registry_handoff = REGISTRY_HANDOFF_CREATION
+    case.insert()
     return case.name, True
 
 

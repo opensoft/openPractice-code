@@ -148,6 +148,12 @@ bench --site test.localhost install-app open_practice
 
 [Novitas JH 837P companion guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00198701) · [Novitasphere upload instructions](https://www.novitas-solutions.com/webcenter/portal/MedicareJL/pagebyid?contentId=00027493)
 
+For a registry-linked PracticeLab flu test, book and wrap an in-person session for a patient
+with an explicit synthetic subscriber link. Select **Prepare flu test claim** in the registry
+session desk. The saved draft can be reopened from the same session. A biller reviews the
+mock diagnosis and service line, verifies coverage, and selects the approved place of service
+before submitting the case.
+
 The charting system owns the visit, clinical intake and signed diagnosis.
 openChart is the preferred integration and the example in this test slice.
 Other charting systems can supply billing facts through an adapter. The

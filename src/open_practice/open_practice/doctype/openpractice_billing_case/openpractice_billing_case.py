@@ -3,14 +3,17 @@ from frappe.model.document import Document
 from frappe.utils import getdate
 
 from open_practice.billing import case_to_claim
-from open_practice.desk_billing import validate_mock_source
-from open_practice.mock_openchart import read_mock_billing_facts
+from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_mock_source
+from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, read_mock_billing_facts
 from open_practice.site import load_site_registry_identity, load_site_roster, require_test_site
 
 
 class OpenPracticeBillingCase(Document):
     def validate(self):
         require_test_site()
+        if (self.is_new() and (self.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX)
+                and self.flags.get("registry_handoff") is not REGISTRY_HANDOFF_CREATION):
+            frappe.throw("Prepare this case from its wrapped registry session.", frappe.PermissionError)
         previous = self.get_doc_before_save()
         try:
             if previous and previous.source_appointment != self.source_appointment:

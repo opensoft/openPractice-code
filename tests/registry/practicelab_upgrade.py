@@ -72,6 +72,7 @@ def seed_source():
 def verify_target(replay):
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
+    from open_practice.registry.sessions import _location_rows
 
     receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
     before = receipt["setup"]
@@ -85,6 +86,10 @@ def verify_target(replay):
     assert scope["setup_source_revision"] == before["modified"]
     assert frappe.db.get_value("Registry Office", scope["primary_office"], "practice") == scope["name"]
     assert frappe.db.get_value("Registry Party", scope["organization_party"], "practice") == scope["name"]
+    clinic, = _location_rows(scope["primary_office"])
+    assert clinic.kind == "clinic" and clinic.label == before["office_name"]
+    assert clinic.location_id and clinic.location_id != "clinic"
+    scope["primary_clinic"] = clinic.location_id
     assert frappe.db.count("Registry Roster Binding", {"practice": scope["name"]}) == 0
     try:
         resolve_staff_actor(
@@ -98,11 +103,12 @@ def verify_target(replay):
     assert staffing.latest_completed("T-13", COMPANY) == receipt["run"]
     if replay:
         assert receipt["scope"] == scope
-        print("PASS: Second migration kept the same registry identifiers and the original T-13 record")
+        print("PASS: Second migration kept the registry identifiers, primary clinic and original T-13 record")
     else:
         receipt["scope"] = scope
         RECEIPT.write_text(json.dumps(receipt), encoding="utf-8")
-        print("PASS: Registry migration kept the original setup, Company and T-13 record and granted no patient access")
+        print("PASS: Registry migration kept the setup, Company and T-13 record and registered the primary clinic")
+        print("PASS: The migrated setup did not grant patient access")
 
 
 def main():

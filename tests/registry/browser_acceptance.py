@@ -12,11 +12,12 @@ from bench_acceptance import (
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, fact_request, run_audit_fixture,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, fact_request, require_tls_origin, run_audit_fixture,
 )
 
 
 BASE = os.environ["REGISTRY_BROWSER_ORIGIN"]
+require_tls_origin(BASE)
 SITE = os.environ["REGISTRY_BROWSER_SITE"]
 PREFIX = "/api/method/open_practice.registry.api.v1."
 STAGES = (
@@ -36,6 +37,8 @@ def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=
         "usr": user, "pwd": os.environ["REGISTRY_TEST_PASSWORD"],
     })
     assert login.ok, "Could not establish the named synthetic Frappe session"
+    session, = [cookie for cookie in context.cookies(BASE) if cookie["name"] == "sid"]
+    assert session["secure"] and session["httpOnly"], "Unsafe browser registry session cookie."
     page = context.new_page()
     page.set_default_timeout(20_000)
     if from_home:

@@ -2,11 +2,21 @@
 
 import unittest
 
+from bench_acceptance import require_tls_origin
+
 from open_practice.registry.transport import ApiFault, closed_fields, request_payload
 from open_practice.registry.tokens import RegistryTokens
 
 
 class RequestContractTests(unittest.TestCase):
+    def test_registry_bench_uses_an_uncredentialed_loopback_https_origin(self):
+        self.assertEqual(require_tls_origin("https://127.0.0.1:8443").port, 8443)
+        self.assertEqual(require_tls_origin("https://[::1]:8443/").hostname, "::1")
+        for origin in ("http://127.0.0.1:8000", "https://qa.example.test", "https://user@localhost",
+                       "https://localhost/start", "https://localhost?extra=1", "https://localhost#fragment"):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                require_tls_origin(origin)
+
     def test_accepts_one_json_request_object(self):
         payload = {"practice_id": "synthetic-practice"}
         self.assertIs(request_payload({"request": payload}, "application/json"), payload)

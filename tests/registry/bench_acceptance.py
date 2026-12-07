@@ -8,13 +8,17 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import socket
+import ssl
 from time import monotonic, sleep
 from unittest.mock import patch
+import warnings
 from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPRedirectHandler,
+    HTTPSHandler,
     ProxyHandler,
     Request,
     build_opener,
@@ -1939,6 +1943,61 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def require_tls_origin(base_url):
+    target = urlparse(base_url)
+    if (
+        target.scheme != "https"
+        or target.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or target.username is not None
+        or target.password is not None
+        or target.path not in {"", "/"}
+        or target.params
+        or target.query
+        or target.fragment
+    ):
+        raise ValueError("Registry acceptance tests require an uncredentialed loopback HTTPS origin.")
+    return target
+
+
+def registry_tls_context():
+    return ssl.create_default_context(cafile=os.environ["REGISTRY_TLS_CA"])
+
+
+def check_registry_tls(target):
+    def handshake(context, *, server_name=target.hostname):
+        address = (target.hostname, target.port or 443)
+        with socket.create_connection(address, timeout=8) as connection:
+            with context.wrap_socket(connection, server_hostname=server_name) as secured:
+                return secured.version()
+
+    for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+        context = registry_tls_context()
+        context.minimum_version = context.maximum_version = version
+        assert handshake(context) == ("TLSv1.2" if version == ssl.TLSVersion.TLSv1_2 else "TLSv1.3")
+
+    for context, server_name in ((ssl.create_default_context(), target.hostname),
+                                 (registry_tls_context(), "wrong-registry-host.invalid")):
+        try:
+            handshake(context, server_name=server_name)
+        except ssl.SSLCertVerificationError:
+            continue
+        raise AssertionError("The registry transport accepted an untrusted CA or incorrect server name.")
+
+    legacy = registry_tls_context()
+    # Allow the probe to offer TLS 1.1 so the rejection must come from the server.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        legacy.minimum_version = legacy.maximum_version = ssl.TLSVersion.TLSv1_1
+    legacy.set_ciphers("DEFAULT:@SECLEVEL=0")
+    try:
+        handshake(legacy)
+    except ssl.SSLError as error:
+        assert error.reason == "TLSV1_ALERT_PROTOCOL_VERSION", "The server did not reject TLS 1.1 by protocol."
+    else:
+        raise AssertionError("The registry transport accepted TLS 1.1.")
+    print("PASS: Trusted registry TLS 1.2 and 1.3 work and TLS 1.1, wrong names and untrusted roots are refused")
+
+
 class HttpSession:
     """A real cookie-jar session that reports statuses without logging bodies."""
 
@@ -1946,9 +2005,12 @@ class HttpSession:
         self.base_url = base_url.rstrip("/")
         self.site = site
         self.wsgi_client = wsgi_client
-        self.opener = build_opener(
-            ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(http.cookiejar.CookieJar())
-        )
+        self.cookies = http.cookiejar.CookieJar()
+        handlers = [ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(self.cookies)]
+        if wsgi_client is None:
+            require_tls_origin(self.base_url)
+            handlers.append(HTTPSHandler(context=registry_tls_context()))
+        self.opener = build_opener(*handlers)
         self.csrf = None
 
     def request(
@@ -1993,6 +2055,9 @@ class HttpSession:
     def login(self, user, password):
         status, _ = self.request("POST", "/api/method/login", {"usr": user, "pwd": password})
         check_status("synthetic named login", status, 200)
+        if self.wsgi_client is None:
+            session, = [cookie for cookie in self.cookies if cookie.name == "sid"]
+            assert session.secure and session.has_nonstandard_attr("HttpOnly"), "Unsafe registry session cookie."
         status, response = self.request("GET", f"/api/method/{PROBE_MODULE}.csrf_token")
         check_status("session CSRF bootstrap", status, 200)
         self.csrf = response.get("message")
@@ -2007,17 +2072,7 @@ def check_status(label, status, expected):
 
 def check_http(base_url, site, sites_path, idle_expiry):
     password = read_password()
-    target = urlparse(base_url)
-    if (
-        target.scheme != "http"
-        or target.hostname not in {"127.0.0.1", "localhost", "::1"}
-        or target.username is not None
-        or target.password is not None
-        or target.path not in {"", "/"}
-        or target.query
-        or target.fragment
-    ):
-        raise ValueError("Registry acceptance tests require an uncredentialed loopback URL.")
+    check_registry_tls(require_tls_origin(base_url))
 
     probe = f"/api/method/{PROBE_MODULE}.authorization_probe"
     own = {"practice_id": PRACTICE_A, "office_id": OFFICE_A}

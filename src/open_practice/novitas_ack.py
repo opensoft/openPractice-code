@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import takewhile
 
 
 MAX_REPORT_BYTES = 1024 * 1024
@@ -128,6 +129,26 @@ def _action(segments, component, *, claim=False):
     return "Accepted"
 
 
+def _billing_provider_matches(outbound, reported_provider):
+    source = _one([row for row in outbound.body if row[:2] == ["NM1", "85"]], "NM1", 10)
+    reported = _one([row for row in reported_provider if row[:2] == ["NM1", "85"]], "NM1", 10)
+    kind, identifier = reported[8:10]
+    if not identifier:
+        return False
+    if kind == "XX":
+        return source[8:10] == [kind, identifier]
+    if kind != "FI":
+        return False
+    # The acknowledgment can return the federal tax ID rather than the NPI.
+    # Use only references in the outbound billing-provider name loop.
+    after_name = outbound.body[outbound.body.index(source) + 1:]
+    tax_refs = [
+        row[2] for row in takewhile(lambda row: row[0] not in {"HL", "NM1"}, after_name)
+        if len(row) >= 3 and row[0] == "REF" and row[1] in {"EI", "SY"}
+    ]
+    return tax_refs == [identifier]
+
+
 def _claim_status(outbound, report):
     batch_ref = _one(outbound.body, "BHT", 4)[3]
     expected = [row[1] for row in outbound.body if row[0] == "CLM" and len(row) > 1]
@@ -143,21 +164,22 @@ def _claim_status(outbound, report):
     receiver = receivers[0]
     if _one(receiver, "TRN", 3)[1:3] != ["2", batch_ref]:
         raise ValueError("The 277CA batch trace does not match the frozen submission.")
-    if _action(receiver, report.component) == "Rejected":
-        if providers or patients:
-            raise ValueError("The 277CA receiver rejection conflicts with lower-level results.")
+    receiver_rejected = _action(receiver, report.component) == "Rejected"
+    if receiver_rejected and not providers and not patients:
         return "Rejected", "transaction"
 
     if len(providers) != 1:
         raise ValueError("The 277CA billing provider loop is missing or ambiguous.")
-    if _action(providers[0], report.component) == "Rejected":
-        outbound_provider = [row for row in outbound.body if row[:2] == ["NM1", "85"]]
-        rejected_provider = [row for row in providers[0] if row[:2] == ["NM1", "85"]]
-        if (patients or len(outbound_provider) != 1 or len(rejected_provider) != 1
-                or len(outbound_provider[0]) < 10 or outbound_provider[0][8] != "XX"
-                or rejected_provider[0][8:10] != outbound_provider[0][8:10]):
-            raise ValueError("The 277CA provider rejection does not match the frozen submission.")
-        return "Rejected", "provider"
+    provider = providers[0]
+    if not _billing_provider_matches(outbound, provider):
+        raise ValueError("The 277CA billing provider does not match the frozen submission.")
+    provider_rejected = (
+        any(row[0] == "STC" for row in provider) and _action(provider, report.component) == "Rejected"
+    )
+    if receiver_rejected or provider_rejected:
+        if patients or not provider_rejected:
+            raise ValueError("The 277CA rejection conflicts with lower-level results.")
+        return "Rejected", "transaction" if receiver_rejected else "provider"
     claims = {}
     for patient in patients:
         trace = None

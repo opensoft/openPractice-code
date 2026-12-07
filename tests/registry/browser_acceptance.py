@@ -1159,7 +1159,7 @@ def verify_frozen_claim_desk(page, case_id):
 
     for kind, report, result in (
         ("999", response_999(payload), "Awaiting acknowledgments"),
-        ("277CA", response_277(payload), "Accepted"),
+        ("277CA", response_277(payload, provider_status=False), "Accepted"),
     ):
         with page.expect_response(
             lambda reply: urlsplit(reply.url).path.endswith(".record_novitas_acknowledgment"),

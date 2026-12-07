@@ -30,26 +30,28 @@ def response_999(outbound, *, code="A", transaction=False):
 
 
 def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_rejection=False,
-                 delimiter="*", component=":", terminator="~"):
+                 provider_status=True, provider_tax_id=None, delimiter="*", component=":", terminator="~"):
     _, _, _, bht, *rows = parse(outbound.decode("ascii"))
     claims = [row[1] for row in rows if row[0] == "CLM"]
     body = [
         ("ST", "277", "0002", "005010X214"), ("BHT", "0085", "08", "ACK-TEST-1", "20261126", "1031", "TH"),
         ("HL", "1", "", "20", "1"), ("NM1", "AY", "2", "SYNTHETIC PAYER"),
         ("TRN", "1", "SYNTHETIC-PAYER-TRACE"),
-        ("HL", "2", "1", "21", "0" if receiver_rejection else "1"),
+        ("HL", "2", "1", "21", "1" if not receiver_rejection or provider_rejection else "0"),
         ("NM1", "41", "2", "SYNTHETIC SUBMITTER"),
         ("TRN", "2", bht[3]),
         ("STC", component.join(("A7", "21") if receiver_rejection else ("A2", "20")),
          "20261126", "U" if receiver_rejection else "WQ"),
     ]
-    if not receiver_rejection:
+    if not receiver_rejection or provider_rejection:
         provider, = [row for row in rows if row[:2] == ["NM1", "85"]]
+        identifier = ("XX", provider[9]) if provider_tax_id is None else ("FI", provider_tax_id)
         body += [("HL", "3", "2", "19", "0" if provider_rejection else "1"),
-                 ("NM1", "85", "2", "SYNTHETIC PROVIDER", "", "", "", "", "XX", provider[9]),
-                 ("TRN", "1", "SYNTHETIC-PROVIDER-TRACE"),
-                 ("STC", component.join(("A7", "21") if provider_rejection else ("A2", "20")),
-                  "20261126", "U" if provider_rejection else "WQ")]
+                 ("NM1", "85", "2", "SYNTHETIC PROVIDER", "", "", "", "", *identifier),
+                 ("TRN", "1", "SYNTHETIC-PROVIDER-TRACE")]
+        if provider_status:
+            body.append(("STC", component.join(("A7", "21") if provider_rejection else ("A2", "20")),
+                         "20261126", "U" if provider_rejection else "WQ"))
         for index, claim in enumerate([] if provider_rejection else claims, start=4):
             body += [("HL", str(index), "3", "PT"), ("NM1", "IL", "1", "SYNTHETIC PATIENT"),
                      ("TRN", "2", claim),
@@ -104,6 +106,39 @@ class NovitasAcknowledgmentTest(TestCase):
             with self.subTest(scope=scope):
                 result = correlate_acknowledgment(self.outbound, report)
                 self.assertEqual((result.status, result.scope), ("Rejected", scope))
+
+    def test_277ca_matches_receiver_and_provider_rejections_in_one_report(self):
+        report = response_277(self.outbound, receiver_rejection=True, provider_rejection=True,
+                              provider_tax_id=FLU_SETTINGS["tax_id"])
+        result = correlate_acknowledgment(self.outbound, report)
+        self.assertEqual((result.status, result.scope, result.report_sha256),
+                         ("Rejected", "transaction", sha256(report).hexdigest()))
+        for unrelated in (self.next_outbound, build_test_batch(
+            {**FLU_SETTINGS, "tax_id": "111111111"}, [sample_flu_case("60")], control_number=121, now=NOW,
+        )):
+            with self.assertRaises(ValueError) as failure:
+                correlate_acknowledgment(unrelated, report)
+            self.assertNotIn(FLU_SETTINGS["tax_id"], str(failure.exception))
+
+    def test_277ca_matches_provider_tax_id_and_requires_consistent_nested_results(self):
+        report = response_277(self.outbound, provider_rejection=True, provider_tax_id=FLU_SETTINGS["tax_id"])
+        result = correlate_acknowledgment(self.outbound, report)
+        self.assertEqual((result.status, result.scope), ("Rejected", "provider"))
+        conflicting = response_277(self.outbound).replace(
+            b"STC*A2:20*20261126*WQ", b"STC*A7:21*20261126*U", 1,
+        )
+        with self.assertRaises(ValueError):
+            correlate_acknowledgment(self.outbound, conflicting)
+
+    def test_277ca_matches_complete_claims_without_a_provider_status_segment(self):
+        for rejected in ((), {self.claim_id}):
+            report = response_277(self.outbound, rejected=rejected, provider_status=False)
+            result = correlate_acknowledgment(self.outbound, report)
+            self.assertEqual((result.status, result.scope), ("Rejected" if rejected else "Accepted", "claim"))
+        with self.assertRaises(ValueError):
+            correlate_acknowledgment(
+                self.outbound, report.replace(b"XX*1234567893", b"XX*1111111111"),
+            )
 
     def test_277ca_refuses_wrong_batch_or_claim_and_unconfirmed_status(self):
         report = response_277(self.outbound)

@@ -1,0 +1,42 @@
+{
+  "doctype": "DocType",
+  "name": "OpenPractice Staffing QA Result",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "field_order": [
+    "operator",
+    "company",
+    "provider",
+    "result_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "operator",
+      "label": "Operator",
+      "fieldtype": "Link",
+      "options": "User",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "company",
+      "label": "Synthetic company",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "provider",
+      "label": "Provider",
+      "fieldtype": "Select",
+      "options": "T-26\nT-13",
+      "reqd": 1
+    },
+    {
+      "fieldname": "result_json",
+      "label": "Public result",
+      "fieldtype": "Long Text",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

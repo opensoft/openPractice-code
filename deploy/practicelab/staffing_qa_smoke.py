@@ -34,6 +34,7 @@ def verify(page):
             return
         method = url.path.rsplit(".", 1)[-1]
         if method == "overview":
+            assert route.request.method == "POST"
             result = {"company": company, "today": TODAY, "runs": runs}
         elif method == "booking_options":
             result = options if parse_qs(url.query)["day"] == [DAY] else []

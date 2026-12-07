@@ -595,7 +595,8 @@ def verify_coverage_review_office(browser):
         field(page, "Effective from (YYYY-MM-DD)", "2025-03-02")
         guarantor_review = click_method(page, "Submit guarantor change for review", "open_review")
         assert guarantor_review["status"] == "pending" and guarantor_review["route"] == "independent"
-        expect(page.get_by_text("Guarantor change sent for review.", exact=True)).to_be_visible()
+        confirmation = page.locator("flt-semantics").get_by_text("Guarantor change sent for review.", exact=True)
+        expect(confirmation).to_be_visible()
         click_method(page, "Guarantor reviews", "list_guarantor_reviews")
         proposal = click_method(page, "View guarantor review", "read_review")
         assert not proposal["can_decide"] and proposal["proposed_action"]["values"]["relationship"] == "self"

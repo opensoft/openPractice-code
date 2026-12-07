@@ -30,10 +30,16 @@ from urllib.request import (
 FIXTURE_MANIFEST_PATH = Path(os.environ.get(
     "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
 ))
-BROWSER_PATIENT_NAME = "Synthetic Browser Registry"
+BROWSER_PATIENT_GIVEN = "Synthetic Juniper"
+BROWSER_PATIENT_FAMILY = "Fieldmark"
+BROWSER_PATIENT_NAME = f"{BROWSER_PATIENT_GIVEN} {BROWSER_PATIENT_FAMILY}"
+BROWSER_PATIENT_PREFERRED = "Synthetic Preferred"
 BROWSER_PATIENT_BIRTH_DATE = "1990-12-12"
 BROWSER_PATIENT_EMAIL = "old@registry.test"
+BROWSER_PATIENT_REVISED_EMAIL = "new@registry.test"
+BROWSER_PATIENT_ORIGINAL_MEMBER_ID = "SYNTHETIC-ORIGINAL"
 BROWSER_PATIENT_MEMBER_ID = "SYNTHETIC-CORRECTED"
+BROWSER_PATIENT_CONFLICT_MEMBER_ID = "SYNTHETIC-OVERLAP"
 
 
 def load_fixture_manifest(path):
@@ -6459,10 +6465,15 @@ def check_audit_publication_retry(registrar, password, sites_path):
 
 def check_diagnostic_text(surface, content, patient_id):
     markers = {
-        "patient name": BROWSER_PATIENT_NAME,
+        "given name": BROWSER_PATIENT_GIVEN,
+        "family name": BROWSER_PATIENT_FAMILY,
+        "preferred name": BROWSER_PATIENT_PREFERRED,
         "birth date": BROWSER_PATIENT_BIRTH_DATE,
         "email address": BROWSER_PATIENT_EMAIL,
+        "revised email address": BROWSER_PATIENT_REVISED_EMAIL,
+        "original member ID": BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
         "member ID": BROWSER_PATIENT_MEMBER_ID,
+        "overlapping member ID": BROWSER_PATIENT_CONFLICT_MEMBER_ID,
         "patient ID": patient_id,
         "test password": os.environ.get("REGISTRY_TEST_PASSWORD"),
     }

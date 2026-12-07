@@ -9,7 +9,10 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote_plus
 
-from bench_acceptance import BROWSER_PATIENT_EMAIL, FIXTURE_MANIFEST_PATH, check_diagnostic_text, load_fixture_manifest
+from bench_acceptance import (
+    BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY, BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_PREFERRED,
+    BROWSER_PATIENT_REVISED_EMAIL, FIXTURE_MANIFEST_PATH, check_diagnostic_text, load_fixture_manifest,
+)
 
 
 class SyntheticFixtureTests(unittest.TestCase):
@@ -70,3 +73,14 @@ class DiagnosticFixtureTests(unittest.TestCase):
                         with self.assertRaises(AssertionError) as error:
                             check_diagnostic_text("proxy", f"received {logged}", patient_id)
                         self.assertEqual(str(error.exception), f"proxy exposed a synthetic {category}")
+
+    def test_rejects_split_name_fields_and_revised_contact_values(self):
+        for field, value, category in (
+            ("given", [BROWSER_PATIENT_GIVEN], "given name"),
+            ("family", BROWSER_PATIENT_FAMILY, "family name"),
+            ("preferred_name", BROWSER_PATIENT_PREFERRED, "preferred name"),
+            ("address", BROWSER_PATIENT_REVISED_EMAIL, "revised email address"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(AssertionError, f"console exposed a synthetic {category}$"):
+                    check_diagnostic_text("console", json.dumps({field: value}), "synthetic-patient-id")

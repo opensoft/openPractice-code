@@ -3542,11 +3542,16 @@ def check_candidate_pages(registrar, office_staff, manager):
 
 
 def check_payer_identity_projection(registrar, sites_path):
+    from unittest import TestCase
+
     import frappe
     from frappe.utils import getdate
 
     from claimlab.x837p import parse
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+    from open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch import (
+        verify_novitas_report_import,
+    )
     from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV, sample_flu_case
 
     identity = {"practice_id": PRACTICE_A, "legal_name": {"given": ["EXAMPLE"], "family": "ROSTERTEST"},
@@ -3652,6 +3657,8 @@ def check_payer_identity_projection(registrar, sites_path):
                 with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
                     download_837p(batch.name)
                 assert frappe.local.response["filecontent"] == payload
+                verify_novitas_report_import(TestCase(), batch, payload, REGISTRAR, OTHER_REGISTRAR)
+                print("PASS: Matching raw 999 and 277CA were retained against the frozen Colorado 837P")
         finally:
             roster_path.unlink()
     finally:

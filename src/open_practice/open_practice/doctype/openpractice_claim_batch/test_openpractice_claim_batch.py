@@ -116,54 +116,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         with self.assertRaises(frappe.ValidationError):
             duplicate.submit()
 
-        def record(raw):
-            return record_novitas_acknowledgment(batch.name, b64encode(raw).decode("ascii"))
-
-        ack_999 = response_999(payload)
-        ack_277 = response_277(payload)
-        with self.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
-            record(ack_999)
-        batch.portal_reference = "TEST-TRANSMISSION-01"
-        batch.file_ack = batch.claim_ack = "Accepted"
-        batch.save()
-        self.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
-        self.assertEqual(batch.upload_file_sha256, digest)
-        self.assertEqual(batch.portal_result, "Awaiting acknowledgments")
-        frappe.db.set_value(batch.doctype, batch.name, {
-            "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
-        })
-        archive_manual_acks()
-        archive_manual_acks()
-        batch.reload()
-        self.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
-        self.assertEqual(json.loads(batch.legacy_ack_status), {
-            "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
-        })
-        with self.assertRaisesRegex(frappe.ValidationError, "Record the matching accepted 999"):
-            record(ack_277)
-        with self.assertRaisesRegex(frappe.ValidationError, "999 group does not match"):
-            record(ack_999.replace(f"AK1*HC*{int(batch.interchange_control)}".encode(), b"AK1*HC*1"))
-        frappe.set_user(reviewer.name)
-        with self.assertRaises(frappe.PermissionError):
-            record(ack_999)
-        frappe.set_user(biller.name)
-        received = record(ack_999)
-        self.assertEqual(received["portal_result"], "Awaiting acknowledgments")
-        self.assertEqual(record(ack_999), received)
-        with self.assertRaisesRegex(frappe.ValidationError, "already has different evidence"):
-            record(response_999(payload, transaction=True))
-        self.assertEqual(record(ack_277)["portal_result"], "Accepted")
-        batch.reload()
-        self.assertEqual((batch.file_ack, batch.claim_ack), ("Accepted", "Accepted"))
-        filters = {"submission": batch.name, "portal_reference": batch.portal_reference, "outbound_sha256": digest}
-        evidence = frappe.get_all("OpenPractice Claim Acknowledgment", filters=filters,
-                                  fields=["name", "report_type", "report_sha256", "recorded_by"])
-        self.assertEqual({item.report_type: item.report_sha256 for item in evidence},
-                         {"999": sha256(ack_999).hexdigest(), "277CA": sha256(ack_277).hexdigest()})
-        for item in evidence:
-            self.assertEqual(item.recorded_by, biller.name)
-            with self.assertRaises(frappe.PermissionError):
-                frappe.get_doc("OpenPractice Claim Acknowledgment", item.name).check_permission("read")
+        verify_novitas_report_import(self, batch, payload, biller.name, reviewer.name)
 
         roster_path.write_text(revised_roster_csv, encoding="utf-8")
         new_roster = load_site_roster()
@@ -209,3 +162,58 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         )
         self.assertEqual(len(events), 3)
         self.assertTrue(all(event.performed_by == biller.name and event.file_sha256 == digest for event in events))
+
+
+def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
+    digest = sha256(payload).hexdigest()
+    def record(raw):
+        return record_novitas_acknowledgment(batch.name, b64encode(raw).decode("ascii"))
+
+    ack_999 = response_999(payload)
+    ack_277 = response_277(payload)
+    with checks.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
+        record(ack_999)
+    batch.portal_reference = "TEST-TRANSMISSION-01"
+    batch.file_ack = batch.claim_ack = "Accepted"
+    batch.save()
+    checks.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
+    checks.assertEqual(batch.upload_file_sha256, digest)
+    checks.assertEqual(batch.portal_result, "Awaiting acknowledgments")
+    frappe.db.set_value(batch.doctype, batch.name, {
+        "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
+    })
+    archive_manual_acks()
+    archive_manual_acks()
+    batch.reload()
+    checks.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
+    checks.assertEqual(json.loads(batch.legacy_ack_status), {
+        "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
+    })
+    with checks.assertRaisesRegex(frappe.ValidationError, "Record the matching accepted 999"):
+        record(ack_277)
+    with checks.assertRaisesRegex(frappe.ValidationError, "999 group does not match"):
+        record(ack_999.replace(f"AK1*HC*{int(batch.interchange_control)}".encode(), b"AK1*HC*1"))
+    frappe.set_user(reviewer)
+    with checks.assertRaises(frappe.PermissionError):
+        record(ack_999)
+    frappe.set_user(biller)
+    received = record(ack_999)
+    checks.assertEqual(received["portal_result"], "Awaiting acknowledgments")
+    checks.assertEqual(record(ack_999), received)
+    with checks.assertRaisesRegex(frappe.ValidationError, "already has different evidence"):
+        record(response_999(payload, transaction=True))
+    checks.assertEqual(record(ack_277)["portal_result"], "Accepted")
+    batch.reload()
+    checks.assertEqual((batch.file_ack, batch.claim_ack), ("Accepted", "Accepted"))
+    filters = {"submission": batch.name, "portal_reference": batch.portal_reference, "outbound_sha256": digest}
+    evidence = frappe.get_all("OpenPractice Claim Acknowledgment", filters=filters,
+                              fields=["name", "report_type", "report_sha256", "recorded_by"])
+    checks.assertEqual({item.report_type: item.report_sha256 for item in evidence},
+                     {"999": sha256(ack_999).hexdigest(), "277CA": sha256(ack_277).hexdigest()})
+    for item in evidence:
+        checks.assertEqual(item.recorded_by, biller)
+        stored = frappe.db.get_value("OpenPractice Claim Acknowledgment", item.name, "report_base64")
+        expected = ack_999 if item.report_type == "999" else ack_277
+        checks.assertEqual(stored, b64encode(expected).decode("ascii"))
+        with checks.assertRaises(frappe.PermissionError):
+            frappe.get_doc("OpenPractice Claim Acknowledgment", item.name).check_permission("read")

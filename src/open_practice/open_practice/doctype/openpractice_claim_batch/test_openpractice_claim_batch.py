@@ -1,3 +1,4 @@
+from base64 import b64encode
 import json
 from hashlib import sha256
 from pathlib import Path
@@ -10,10 +11,13 @@ from frappe.utils import now_datetime
 from claimlab import x837p
 from open_practice.billing import build_test_batch
 from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import (
-    download_837p,
+    download_837p, record_novitas_acknowledgment,
 )
+from open_practice.patches.archive_manual_novitas_acknowledgments import execute as archive_manual_acks
 from open_practice.site import load_site_roster
 from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
+
+from open_practice.tests.test_novitas_ack import response_277, response_999
 
 
 class TestOpenPracticeClaimBatch(FrappeTestCase):
@@ -112,14 +116,54 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         with self.assertRaises(frappe.ValidationError):
             duplicate.submit()
 
+        def record(raw):
+            return record_novitas_acknowledgment(batch.name, b64encode(raw).decode("ascii"))
+
+        ack_999 = response_999(payload)
+        ack_277 = response_277(payload)
+        with self.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
+            record(ack_999)
         batch.portal_reference = "TEST-TRANSMISSION-01"
-        batch.file_ack = "Accepted"
+        batch.file_ack = batch.claim_ack = "Accepted"
         batch.save()
+        self.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
         self.assertEqual(batch.upload_file_sha256, digest)
         self.assertEqual(batch.portal_result, "Awaiting acknowledgments")
-        batch.claim_ack = "Accepted"
-        batch.save()
-        self.assertEqual(batch.reload().portal_result, "Accepted")
+        frappe.db.set_value(batch.doctype, batch.name, {
+            "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
+        })
+        archive_manual_acks()
+        archive_manual_acks()
+        batch.reload()
+        self.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
+        self.assertEqual(json.loads(batch.legacy_ack_status), {
+            "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
+        })
+        with self.assertRaisesRegex(frappe.ValidationError, "Record the matching accepted 999"):
+            record(ack_277)
+        with self.assertRaisesRegex(frappe.ValidationError, "999 group does not match"):
+            record(ack_999.replace(f"AK1*HC*{int(batch.interchange_control)}".encode(), b"AK1*HC*1"))
+        frappe.set_user(reviewer.name)
+        with self.assertRaises(frappe.PermissionError):
+            record(ack_999)
+        frappe.set_user(biller.name)
+        received = record(ack_999)
+        self.assertEqual(received["portal_result"], "Awaiting acknowledgments")
+        self.assertEqual(record(ack_999), received)
+        with self.assertRaisesRegex(frappe.ValidationError, "already has different evidence"):
+            record(response_999(payload, transaction=True))
+        self.assertEqual(record(ack_277)["portal_result"], "Accepted")
+        batch.reload()
+        self.assertEqual((batch.file_ack, batch.claim_ack), ("Accepted", "Accepted"))
+        filters = {"submission": batch.name, "portal_reference": batch.portal_reference, "outbound_sha256": digest}
+        evidence = frappe.get_all("OpenPractice Claim Acknowledgment", filters=filters,
+                                  fields=["name", "report_type", "report_sha256", "recorded_by"])
+        self.assertEqual({item.report_type: item.report_sha256 for item in evidence},
+                         {"999": sha256(ack_999).hexdigest(), "277CA": sha256(ack_277).hexdigest()})
+        for item in evidence:
+            self.assertEqual(item.recorded_by, biller.name)
+            with self.assertRaises(frappe.PermissionError):
+                frappe.get_doc("OpenPractice Claim Acknowledgment", item.name).check_permission("read")
 
         roster_path.write_text(revised_roster_csv, encoding="utf-8")
         new_roster = load_site_roster()

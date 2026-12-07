@@ -136,10 +136,15 @@ bench --site test.localhost install-app open_practice
    Colorado Part B receiver and payer ID `04112` and test flag `T`. Follow the
    enrollment instructions for the size and composition of the test batch.
 4. Use the enrolled test account to upload the file in **Novitasphere →
-   Claim Submission/ERA**. Record the transmission reference and results of the
-   matching **999** and **277CA** on the released batch. The transmission
-   reference is kept with that submission's release digest. `Accepted`
-   requires acceptance at both levels.
+   Claim Submission/ERA**. Save the portal transmission reference on the
+   released batch. A biller with **OpenPractice Billing Evidence** uses
+   **Import Novitas acknowledgment** to import the original **999** first
+   and then the original **277CA**. The import checks each report against the
+   frozen export, retains its original bytes in restricted evidence, and
+   records both digests with the transmission reference. A 999 can advance
+   to the 277CA stage when its file result is accepted. The batch shows
+   `Accepted` once every submitted claim has a matching acceptance in the
+   277CA. This is a front-end claim acknowledgment.
 
 [Novitas JH 837P companion guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00198701) · [Novitasphere upload instructions](https://www.novitas-solutions.com/webcenter/portal/MedicareJL/pagebyid?contentId=00027493)
 

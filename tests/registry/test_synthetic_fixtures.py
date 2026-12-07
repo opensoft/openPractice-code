@@ -65,13 +65,23 @@ class DiagnosticFixtureTests(unittest.TestCase):
     def test_rejects_raw_and_encoded_values_without_printing_them(self):
         patient_id = "synthetic-patient-id"
         password = "synthetic+test!password"
-        with patch.dict(os.environ, {"REGISTRY_TEST_PASSWORD": password}):
-            for category, value in (("email address", BROWSER_PATIENT_EMAIL), ("patient ID", patient_id),
-                                    ("test password", password)):
+        root_password = "synthetic+root!password"
+        audit_key = "synthetic-audit-key"
+        examples = (
+            ("email address", BROWSER_PATIENT_EMAIL),
+            ("patient ID", patient_id),
+            ("test password", password),
+            ("database root password", root_password),
+            ("audit key", audit_key),
+        )
+        with patch.dict(os.environ, {
+            "REGISTRY_TEST_PASSWORD": password, "REGISTRY_DB_ROOT_PASSWORD": root_password,
+        }):
+            for category, value in examples:
                 for logged in (value.upper(), quote_plus(value)):
                     with self.subTest(category=category):
                         with self.assertRaises(AssertionError) as error:
-                            check_diagnostic_text("proxy", f"received {logged}", patient_id)
+                            check_diagnostic_text("proxy", f"received {logged}", patient_id, audit_key=audit_key)
                         self.assertEqual(str(error.exception), f"proxy exposed a synthetic {category}")
 
     def test_rejects_split_name_fields_and_revised_contact_values(self):

@@ -226,8 +226,7 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
     bench set-config -g redis_queue redis://redis:6379/1
     bench set-config -g redis_socketio redis://redis:6379/2
     printf "%s\n" frappe open_practice > sites/apps.txt
-    bench new-site "$site" --mariadb-user-host-login-scope=% \
-      --db-root-password "$REGISTRY_DB_ROOT_PASSWORD" --admin-password "$REGISTRY_TEST_PASSWORD"
+    (cd sites; ../env/bin/python /tmp/registry_bench_acceptance.py create-site --site "$site")
     bench --site "$site" set-config -p open_practice_practicelab 1
     bench --site "$site" set-config -p registry_bench_acceptance 1
     bench --site "$site" install-app open_practice
@@ -252,14 +251,15 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
     bench --site "$site" migrate --skip-search-index
     run_upgrade_fixture replay
     mkdir -m 700 /home/frappe/registry-upgrade-anchor
-    audit_key=$(env/bin/python -c "import secrets; print(secrets.token_hex(32))")
-    bench --site "$site" set-config registry_audit_key "$audit_key"
-    bench --site "$site" set-config registry_audit_anchor_dir /home/frappe/registry-upgrade-anchor
+    (cd sites; ../env/bin/python /tmp/registry_bench_acceptance.py configure-audit \
+      --site "$site" --anchor-dir /home/frappe/registry-upgrade-anchor)
     run_upgrade_fixture handoff
   ' _ "$upgrade_site"
 fi
 
 printf '%s\n' 'Create fresh synthetic site, install open_practice, and migrate.'
+docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
+docker cp "$fixture_manifest" "$bench:$bench_fixture_manifest"
 docker exec "$bench" bash -euc '
   site=$1
   bench set-config -g db_host db
@@ -267,15 +267,13 @@ docker exec "$bench" bash -euc '
   bench set-config -g redis_queue redis://redis:6379/1
   bench set-config -g redis_socketio redis://redis:6379/2
   printf "%s\n" frappe open_practice > sites/apps.txt
-  bench new-site "$site" --mariadb-user-host-login-scope=% \
-    --db-root-password "$REGISTRY_DB_ROOT_PASSWORD" --admin-password "$REGISTRY_TEST_PASSWORD"
+  (cd sites; ../env/bin/python /tmp/registry_bench_acceptance.py create-site --site "$site")
   bench --site "$site" set-config -p open_practice_practicelab 1
   bench --site "$site" install-app open_practice
   bench --site "$site" set-config -p registry_bench_acceptance 1
   mkdir -m 700 /home/frappe/registry-audit-anchor
-  python_audit_key=$(env/bin/python -c "import secrets; print(secrets.token_hex(32))")
-  bench --site "$site" set-config registry_audit_key "$python_audit_key"
-  bench --site "$site" set-config registry_audit_anchor_dir /home/frappe/registry-audit-anchor
+  (cd sites; ../env/bin/python /tmp/registry_bench_acceptance.py configure-audit \
+    --site "$site" --anchor-dir /home/frappe/registry-audit-anchor)
   bench use "$site"
 ' _ "$site"
 
@@ -297,8 +295,6 @@ docker exec "$bench" bench --site "$site" run-tests --app open_practice \
   --module open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch \
   --skip-test-records
 
-docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
-docker cp "$fixture_manifest" "$bench:$bench_fixture_manifest"
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \

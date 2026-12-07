@@ -1080,16 +1080,30 @@ def main():
         registry_requests = []
         page.on("request", lambda request: registry_requests.append(request) if PREFIX in request.url else None)
         expect(page.get_by_role("heading", name="Find a patient")).to_be_visible(timeout=30_000)
+        manage = "Manage assisted living facilities"
+        facility_label = "Synthetic Browser ALF"
+        click_method(page, manage, "list_alf_locations")
+        field(page, "Facility name", facility_label)
+        field(page, "Facility address", "1 Synthetic Browser Avenue")
+        facility = click_method(page, "Register ALF", "register_alf_location")
+        assert facility["contract_status"] == "unknown"
+        button(page, "Edit agreement for " + facility_label).click()
+        page.get_by_role("button", name=re.compile("Practice agreement")).click()
+        page.get_by_role("menuitem", name="Agreement in place", exact=True).click()
+        revised = click_method(page, "Save agreement", "set_alf_agreement")
+        assert revised["location_id"] == facility["location_id"] and revised["contract_status"] == "contracted"
+        button(page, "Back").click()
         assert search(page)["items"] == []
         expect(page.get_by_text("No exact match.")).to_be_visible()
         patient = click_method(page, "Register patient", "register_patient")
         expect(page.get_by_role("heading", name="Selected patient")).to_be_visible()
         page.get_by_role("button", name=re.compile("Location")).click()
-        page.get_by_role("menuitem", name="Synthetic Registry ALF", exact=True).click()
+        page.get_by_role("menuitem", name=facility_label, exact=True).click()
         page.get_by_role("button", name=re.compile("Visit mode")).click()
         page.get_by_role("menuitem", name="Telemedicine", exact=True).click()
         appointment = click_method(page, "Book session", "book_session")
         assert appointment["patient_id"] == patient["patient_id"]
+        assert appointment["location_id"] == facility["location_id"]
         assert appointment["location_kind"] == "alf" and appointment["mode"] == "telemedicine"
         for label, stage in STAGES:
             result = click_method(page, label, "advance_session")
@@ -1103,6 +1117,10 @@ def main():
 
         page.reload()
         select_office(page)
+        facilities = click_method(page, manage, "list_alf_locations")["locations"]
+        assert revised in facilities
+        expect(page.get_by_text("1 Synthetic Browser Avenue · Agreement in place", exact=True)).to_be_visible()
+        button(page, "Back").click()
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         sessions = click_method(
@@ -1113,6 +1131,7 @@ def main():
             and row["patient_id"] == patient["patient_id"]
         ] == [appointment["appointment_id"]]
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
+        print("Registry staff browser registered an ALF, retained its agreement after reload, and booked it.")
         page.get_by_role("button", name=re.compile("Location")).click()
         page.get_by_role("menuitem", name="Synthetic primary office", exact=True).click()
         page.get_by_role("button", name=re.compile("Visit mode")).click()

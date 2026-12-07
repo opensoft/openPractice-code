@@ -1368,6 +1368,21 @@ def list_contact_holds(request=None):
 
 
 @frappe.whitelist(methods=["POST"])
+def list_alf_locations(request=None):
+    return _response(sessions.list_alf_locations, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def register_alf_location(request=None):
+    return _response(sessions.register_alf_location, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def set_alf_agreement(request=None):
+    return _response(sessions.set_alf_agreement, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
 def list_sessions(request=None):
     return _response(sessions.list_sessions, sessions.CAPABILITY, office_required=True)
 

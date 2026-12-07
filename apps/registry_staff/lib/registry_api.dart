@@ -103,6 +103,8 @@ class RegistryApi {
         'refresh_search' =>
           'Patient matches changed. Search again before registering.',
         'not_found' => 'The selected record is unavailable in this office.',
+        'location_exists' =>
+          'This facility is already registered. Edit its agreement below.',
         'session_conflict' =>
           'This session has moved on. Load sessions to see its current status.',
         'chart_confirmation_required' =>

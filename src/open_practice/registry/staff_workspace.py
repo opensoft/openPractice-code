@@ -101,8 +101,9 @@ def list_contexts(user):
             actions = owner_actions if office == owner_office else {}
             can_read = _allows(practice, "patient.read", office)
             lifecycle_review = can_read and bool(patient_review_actors(practice, office))
+            can_schedule = _allows(practice, "session.schedule", office)
             if not (search or coverage_review or guarantor_review or acknowledge or lifecycle_review or any(actions.values())
-                    or ((identity_review or retire_duplicates) and office == owner_office)):
+                    or can_schedule or ((identity_review or retire_duplicates) and office == owner_office)):
                 continue
             contexts.append({
                 "practice_id": practice, "office_id": office,
@@ -119,7 +120,7 @@ def list_contexts(user):
                 "can_review_identity": identity_review,
                 "can_retire_duplicates": retire_duplicates,
                 "can_read_split_reviews": identity_review or owner_actions["can_manage_owners"],
-                "can_schedule": _allows(practice, "session.schedule", office),
+                "can_schedule": can_schedule,
                 **actions,
             })
     return contexts

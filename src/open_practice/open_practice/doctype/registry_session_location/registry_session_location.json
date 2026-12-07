@@ -7,7 +7,12 @@
   "field_order": [
     "office",
     "facility",
-    "setup_source"
+    "setup_source",
+    "alf_key",
+    "alf_label",
+    "alf_address",
+    "alf_contract_status",
+    "alf_revision"
   ],
   "fields": [
     {
@@ -29,6 +34,34 @@
       "label": "Practice Setup",
       "fieldtype": "Link",
       "options": "OpenPractice Practice Setup"
+    },
+    {
+      "fieldname": "alf_key",
+      "label": "ALF Identity Key",
+      "fieldtype": "Data",
+      "length": 64,
+      "search_index": 1
+    },
+    {
+      "fieldname": "alf_label",
+      "label": "ALF Name",
+      "fieldtype": "Data"
+    },
+    {
+      "fieldname": "alf_address",
+      "label": "ALF Address",
+      "fieldtype": "Data"
+    },
+    {
+      "fieldname": "alf_contract_status",
+      "label": "Practice Agreement",
+      "fieldtype": "Select",
+      "options": "unknown\nno_contract\ncontracted"
+    },
+    {
+      "fieldname": "alf_revision",
+      "label": "ALF Revision",
+      "fieldtype": "Int"
     }
   ],
   "permissions": []

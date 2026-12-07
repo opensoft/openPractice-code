@@ -6,6 +6,14 @@ Run a restore rehearsal on an isolated site with ingress blocked, no queue worke
 
 Record the trusted sequence and digest for each practice from a healthy source. Keep the record and the independent audit journal outside the database backup. Store the original registry audit key and the database backup key separately in the site's approved secret store. A checkpoint taken from a restored copy cannot establish the current head.
 
+For a mounted audit key, set `registry_audit_key_file` to the absolute path supplied by the site's approved secret store. Mount the original 32-byte key as one line of 64 hexadecimal characters. On Unix, use a private read mode such as `0400` or `0440` with an approved reader group. The configured file takes precedence over an existing inline `registry_audit_key`, and a missing or invalid file stops audit and token operations.
+
+Check the runtime key source and private journal access from the site operator's Bench session. The command returns status only. Verify the journal's independent persistence through the approved storage configuration and recovery rehearsal.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.audit.verify_audit_configuration
+```
+
 ```sh
 bench --site "$source_site" execute open_practice.registry.audit.verified_checkpoint \
   --kwargs '{"practice_id":"practice-reference"}'

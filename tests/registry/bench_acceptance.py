@@ -3708,7 +3708,28 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
 
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "female")
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "deactivated_on", case.service_date)
+
+                # Reserve through the first draft's control number. A second
+                # draft for the same still-unreleased case is above the range.
+                last_control = settings.first_interchange_control + int(batch.name.removeprefix("OPB-")) - 1
+                frappe.set_user("Administrator")
+                settings.last_interchange_control = last_control
+                settings.save()
+                frappe.set_user(REGISTRAR)
+                overflow = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=rows).insert()
+                try:
+                    overflow.submit()
+                except frappe.ValidationError as error:
+                    assert "control number range is exhausted" in str(error)
+                else:
+                    raise AssertionError("A batch above the configured range released an 837P.")
+                assert overflow.reload().docstatus == 0 and not overflow.phi_snapshot_ref and not overflow.file_sha256
+                assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": overflow.name})
+                assert not case.reload().claim_batch
+
                 batch.submit()
+                assert batch.interchange_control == f"{last_control:09d}"
+                print("PASS: The exact range limit released once and an exhausted range produced no frozen evidence")
                 frappe.local.response = frappe._dict()
                 download_837p(batch.name)
                 payload = frappe.local.response["filecontent"]

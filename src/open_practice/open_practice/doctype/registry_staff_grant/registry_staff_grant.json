@@ -17,7 +17,8 @@
       "fieldtype": "Link",
       "label": "Roster Binding",
       "options": "Registry Roster Binding",
-      "reqd": 1
+      "reqd": 1,
+      "search_index": 1
     },
     {
       "fieldname": "role",

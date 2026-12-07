@@ -18,14 +18,16 @@
       "fieldtype": "Link",
       "label": "User",
       "options": "User",
-      "reqd": 1
+      "reqd": 1,
+      "search_index": 1
     },
     {
       "fieldname": "practice",
       "fieldtype": "Link",
       "label": "Practice",
       "options": "Registry Practice",
-      "reqd": 1
+      "reqd": 1,
+      "search_index": 1
     },
     {
       "fieldname": "party_id",

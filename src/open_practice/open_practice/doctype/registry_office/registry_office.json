@@ -14,7 +14,8 @@
       "fieldtype": "Link",
       "label": "Practice",
       "options": "Registry Practice",
-      "reqd": 1
+      "reqd": 1,
+      "search_index": 1
     },
     {
       "fieldname": "active",

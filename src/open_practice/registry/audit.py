@@ -212,7 +212,7 @@ def validate_held_work(event):
 def verify_held_work(practice, record):
     actual = _held_work_digest(practice, record["doctype"], record["record"])
     if not hmac.compare_digest(actual, record["digest"]):
-        raise AuditUnavailable("Held work differs from its independent checkpoint.")
+        raise AuditUnavailable(f"{record['doctype']} work differs from its independent checkpoint.")
 
 
 def _append_event(actor, action, request_id, subjects, reason_code, values, *, proof=None, source="staff_api"):

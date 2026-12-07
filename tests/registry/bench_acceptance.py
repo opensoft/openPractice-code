@@ -1350,7 +1350,16 @@ if __name__ == PROBE_MODULE:
                 assert frappe.db.get_value("Registry Pair Protection", {"decision_event": release.source_event}, "state") == "released"
             audit.verify_practice(practice)
         elif action == "age-duplicate-conflict":
-            frappe.db.set_value("Registry Duplicate Work", patient_id, "due_at", datetime(2024, 1, 1))
+            from open_practice.registry.context import RegistryActor
+
+            doctype = "Registry Duplicate Work"
+            practice = frappe.db.get_value(doctype, patient_id, "practice")
+            audit._lock_practice(practice)
+            frappe.db.set_value(doctype, patient_id, "due_at", datetime(2024, 1, 1))
+            fixture_actor = RegistryActor("synthetic-bench-operator", "synthetic-bench-party",
+                                          "synthetic_fixture", practice, None)
+            audit.record_held_work(fixture_actor, [(doctype, patient_id)], request_id="synthetic-age-duplicate-work")
+            audit.commit_and_anchor(practice)
         elif action in {"expire-duplicate-evidence", "renew-duplicate-evidence"}:
             from open_practice.registry.dependencies import EVIDENCE
 

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 from html import unescape
 import json
 import os
@@ -57,7 +58,9 @@ def configure_source():
 
 
 def session():
-    return HttpSession(ORIGIN, SITE, wsgi_client=Client(app.application, Response))
+    client = Client(app.application, Response)
+    client.open = partial(client.open, buffered=True)
+    return HttpSession(ORIGIN, SITE, wsgi_client=client)
 
 
 def post(browser, method, **payload):
@@ -185,6 +188,7 @@ def verify_target(replay):
 
 def provision_target(password):
     from open_practice.registry import audit
+    from open_practice.registry.patients import parse_party_name
     from open_practice.registry.registrar_provisioning import provision_registrar
 
     receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
@@ -199,8 +203,10 @@ def provision_target(password):
         ("approver", APPROVER, practice), ("registrar", REGISTRAR, practice), ("foreign", FOREIGN, other),
     ):
         seed_user(frappe, user, password)
+        name = parse_party_name({"single": f"Synthetic {role}"})
         party = insert_fixture(frappe, "Registry Party", f"synthetic-upgrade-{role}-party",
-                               practice=owner, kind="person", legal_name_json=json.dumps({"single": f"Synthetic {role}"}))
+                               practice=owner, kind="person", legal_name_json=json.dumps(name["legal_name"]),
+                               legal_name_key=name["match_key"])
         insert_fixture(frappe, "Registry Roster Binding", f"synthetic-upgrade-{role}-roster",
                        user=user, practice=owner, party_id=party.name, actor_kind="human", active=1)
     insert_fixture(frappe, "Registry Staff Grant", "synthetic-upgrade-foreign-search",

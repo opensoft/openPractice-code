@@ -13,6 +13,17 @@ bench --site "$source_site" execute open_practice.registry.audit.verified_checkp
 
 Take a full Frappe database backup with backup encryption enabled. Confirm that the result is encrypted before transferring it. The pinned Bench rehearsal verifies the encrypted dump, imports it into a fresh synthetic site, and verifies that Frappe reseals the file after import. Keep the database backup and the configuration backup in their approved storage. Configuration material can contain credentials.
 
+## Provision a registrar for a bound practice
+
+Use offline Bench on the serving source after the practice approves the named registrar and primary office. Confirm the practice's approval through its operating procedure. Supply the opaque approval reference and the two distinct active human roster references in the bound practice. The site operator runs this command through the existing privileged shell. A practice setup login does not authorize provisioning.
+
+For a practice without audit history, run `bench --site "$source_site" execute open_practice.registry.audit.initialize_practice_anchor --kwargs '{"practice_id":"practice-reference"}'` on the source before granting access. The provisioning command grants practice-wide patient search for duplicate checks and limits patient registration, reading, updates, deactivation and reactivation to the primary office. It commits the grant rows with one anchored operator event. The event binds the approval reference by keyed digest and records the approver, registrar and issued grant IDs. Retry with the same approval to recover the same receipt. A replay refuses a changed or revoked grant.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.registrar_provisioning.provision_registrar \
+  --kwargs '{"practice_id":"practice-reference","registrar_roster":"registrar-roster-reference","operator_roster":"approver-roster-reference","approval_ref":"approval-reference"}'
+```
+
 ## Record a staff-grant revocation
 
 An authorized site operator may deactivate an existing grant from offline Bench. Use the opaque grant reference and the named approver's active human roster reference in the same practice. Verify the approval through the practice's operating procedure before invoking the command. The journal stores the grant and roster references and a keyed scope commitment. A retry reconciles the existing event with the independent journal.

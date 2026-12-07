@@ -761,6 +761,15 @@ def verify_registrar_provisioning(frappe, scope, registrar, operator):
     checkpoint = audit.verified_checkpoint(scope.name)
     receipt = provision_registrar(scope.name, registrar, operator_roster=operator, approval_ref=approval)
     assert provision_registrar(scope.name, registrar, operator_roster=operator, approval_ref=approval) == receipt
+    for target, approver, reference in (
+        (operator, registrar, approval),
+        (registrar, operator, "synthetic-overlapping-registrar-approval"),
+    ):
+        try:
+            provision_registrar(scope.name, target, operator_roster=approver, approval_ref=reference)
+        except RegistryAccessDenied:
+            continue
+        raise AssertionError("Registrar provisioning duplicated or reassigned an approval.")
     event_head, events = audit._read_chain(scope.name, checkpoint)
     event, = events
     assert audit.verified_checkpoint(scope.name) == event_head

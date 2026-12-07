@@ -7,7 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import stat
+from subprocess import DEVNULL, PIPE, run
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
@@ -36,6 +38,52 @@ class RecoveryUnavailable(RuntimeError):
     """The restored site must remain closed until the recovery evidence is complete."""
 
     http_status_code = 503
+
+
+def _database_backup_key():
+    if (getattr(frappe.local, "request", None) is not None
+            or getattr(frappe.local, "job", None) is not None):
+        raise RecoveryUnavailable("Database backup checks require an offline site operator.")
+    key = frappe.conf.get("backup_encryption_key")
+    if not isinstance(key, str) or not key or any(character in key for character in "\r\n\x00"):
+        raise RecoveryUnavailable("Configure the database backup encryption key.")
+    return key
+
+
+def check_database_backup_settings():
+    """Check the selected site's inputs before invoking native Frappe backup."""
+    key = _database_backup_key()
+    if frappe.get_system_settings("encrypt_backup") not in (1, "1"):
+        raise RecoveryUnavailable("Enable database backup encryption on this site.")
+    # Frappe v15 passes the configured value unquoted as a GnuPG option argument.
+    if key.startswith("-") or quote(key) != key:
+        raise RecoveryUnavailable("The backup key is incompatible with native Frappe backup.")
+    return {"encryption": "configured"}
+
+
+def verify_database_backup_encryption(path):
+    """Authenticate the encrypted bytes without writing the decrypted backup."""
+    key = _database_backup_key()
+    try:
+        archive = Path(path)
+        if not archive.is_absolute() or not archive.is_file():
+            raise ValueError
+        result = run(
+            ["gpg", "--no-options", "--batch", "--no-tty", "--pinentry-mode", "loopback",
+             "--no-symkey-cache", "--passphrase-fd", "0", "--status-fd", "2", "--decrypt", "--", str(archive)],
+            input=(key + "\n").encode(), stdout=DEVNULL, stderr=PIPE,
+        )
+    except (OSError, TypeError, ValueError):
+        raise RecoveryUnavailable("Encrypted database backup verification could not run.") from None
+    statuses = result.stderr.splitlines()
+    encryption = next((line.split() for line in statuses if line.startswith(b"[GNUPG:] DECRYPTION_INFO ")), [])
+    authenticated = b"[GNUPG:] GOODMDC" in statuses or (
+        len(encryption) == 5 and encryption[4] in {b"1", b"2", b"3"}
+    )
+    if (result.returncode or b"[GNUPG:] DECRYPTION_OKAY" not in statuses
+            or len(encryption) < 4 or encryption[3] not in {b"7", b"8", b"9"} or not authenticated):
+        raise RecoveryUnavailable("The database backup did not authenticate as AES-encrypted OpenPGP.")
+    return {"encryption": "verified"}
 
 
 def _valid_release(state):

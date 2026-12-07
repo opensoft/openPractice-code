@@ -212,11 +212,19 @@ docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" 
 
 printf '%s\n' 'Verify MariaDB encryption for the migrated registry schema.'
 encryption_counts=$(docker exec -i "$bench" bash -euc '
+  site=$1
   db_name=$(env/bin/python -c "import json, sys; print(json.load(open(sys.argv[1]))[\"db_name\"])" \
-    "sites/$1/site_config.json")
-  mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NB "$db_name"
-' _ "$site" <<'SQL'
-SELECT COUNT(*) FROM information_schema.TABLES
+    "sites/$site/site_config.json")
+  db_client=(mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NB "$db_name")
+  legacy_tables=$("${db_client[@]}" -e "$2")
+  if [[ $legacy_tables != NULL ]]; then
+    printf "Convert legacy Frappe tables to InnoDB: %s\n" "$legacy_tables" >&2
+    bench --site "$site" transform-database --table "$legacy_tables" --engine InnoDB --failfast </dev/null >&2
+  fi
+  "${db_client[@]}"
+' _ "$site" "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME) FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ENGINE <> 'InnoDB'" <<'SQL'
+SELECT COUNT(*), COALESCE(SUM(ENGINE = 'InnoDB'), 0) FROM information_schema.TABLES
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE';
 SELECT COUNT(*), COALESCE(SUM(e.ENCRYPTION_SCHEME > 0 AND e.CURRENT_KEY_VERSION > 0), 0)
 FROM information_schema.INNODB_SYS_TABLES AS t
@@ -228,17 +236,19 @@ SELECT @@GLOBAL.innodb_encrypt_tables, @@GLOBAL.innodb_encrypt_log,
        @@GLOBAL.encrypt_tmp_disk_tables, @@GLOBAL.encrypt_tmp_files, @@GLOBAL.encrypt_binlog;
 SQL
 )
-read -r schema_tables innodb_tables encrypted_tables active_plugin table_policy redo_policy \
+read -r schema_tables innodb_tables dictionary_entries encrypted_entries active_plugin table_policy redo_policy \
   temp_table_policy temp_file_policy binlog_policy <<<"${encryption_counts//$'\n'/ }"
-if [[ $schema_tables -eq 0 || $schema_tables -ne $innodb_tables || $innodb_tables -ne $encrypted_tables ||
+if [[ $schema_tables -eq 0 || $schema_tables -ne $innodb_tables ||
+      $dictionary_entries -lt $innodb_tables || $dictionary_entries -ne $encrypted_entries ||
       $active_plugin != 1 || $table_policy != FORCE || $redo_policy != 1 ||
       $temp_table_policy != 1 || $temp_file_policy != 1 || $binlog_policy != 1 ]]; then
-  printf 'Registry storage encryption mismatch. Tables total/InnoDB/encrypted: %s/%s/%s. Plugin: %s. Policies: %s/%s/%s/%s/%s.\n' \
-    "$schema_tables" "$innodb_tables" "$encrypted_tables" "$active_plugin" "$table_policy" \
+  printf 'Registry storage encryption mismatch. Tables total/InnoDB: %s/%s. Dictionary total/encrypted: %s/%s. Plugin: %s. Policies: %s/%s/%s/%s/%s.\n' \
+    "$schema_tables" "$innodb_tables" "$dictionary_entries" "$encrypted_entries" "$active_plugin" "$table_policy" \
     "$redo_policy" "$temp_table_policy" "$temp_file_policy" "$binlog_policy" >&2
   exit 1
 fi
-printf 'PASS: All %s migrated registry-site tables are encrypted in InnoDB. Redo, temporary data and binlog encryption are enabled.\n' "$encrypted_tables"
+printf 'PASS: All %s migrated registry-site tables are encrypted in InnoDB (%s encrypted dictionary entries). Redo, temporary data and binlog encryption policies are enabled.\n' \
+  "$schema_tables" "$encrypted_entries"
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   docker exec "$bench" ln -sfn "$bench_path/apps/open_practice/src/open_practice/public" sites/assets/open_practice

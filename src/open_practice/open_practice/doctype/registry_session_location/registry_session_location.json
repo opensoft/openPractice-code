@@ -6,7 +6,8 @@
   "engine": "InnoDB",
   "field_order": [
     "office",
-    "facility"
+    "facility",
+    "setup_source"
   ],
   "fields": [
     {
@@ -21,8 +22,13 @@
       "fieldname": "facility",
       "label": "Desk Facility",
       "fieldtype": "Link",
-      "options": "OpenPractice Desk Facility",
-      "reqd": 1
+      "options": "OpenPractice Desk Facility"
+    },
+    {
+      "fieldname": "setup_source",
+      "label": "Practice Setup",
+      "fieldtype": "Link",
+      "options": "OpenPractice Practice Setup"
     }
   ],
   "permissions": []

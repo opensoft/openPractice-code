@@ -1113,6 +1113,15 @@ def main():
             and row["patient_id"] == patient["patient_id"]
         ] == [appointment["appointment_id"]]
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
+        page.get_by_role("button", name=re.compile("Location")).click()
+        page.get_by_role("menuitem", name="Synthetic primary office", exact=True).click()
+        page.get_by_role("button", name=re.compile("Visit mode")).click()
+        page.get_by_role("menuitem", name="In person", exact=True).click()
+        clinic = click_method(page, "Book session", "book_session")
+        assert clinic["patient_id"] == patient["patient_id"] and clinic["stage"] == "scheduled"
+        assert clinic["location_kind"] == "clinic" and clinic["mode"] == "in-person"
+        assert clinic["location_id"] != appointment["location_id"]
+        print("Registry staff browser booked the completed setup's primary clinic.")
         verify_record_editing(page, patient["patient_id"])
         verify_coverage_editing(page, patient["patient_id"])
         parent_party = verify_guarantor_assignment(page, patient["patient_id"])

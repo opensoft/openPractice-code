@@ -8,6 +8,11 @@ from hashlib import sha256
 
 CONTRACT = "openpractice-ehr-clinical-facts"
 ICD_10_CM = "http://hl7.org/fhir/sid/icd-10-cm"
+SIGNATURE_TIMESTAMP = re.compile(
+    r"(?P<calendar_time>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]+)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -18,6 +23,23 @@ class BillingFacts:
     revision: str
 
 
+def _has_final_signature(documentation):
+    if not isinstance(documentation, dict) or documentation.get("final") is not True:
+        return False
+    signer = documentation.get("signer_ref")
+    signed_at = documentation.get("signed_at")
+    if not isinstance(signer, str) or not signer.strip() or len(signer) > 128 or not isinstance(signed_at, str):
+        return False
+    timestamp = SIGNATURE_TIMESTAMP.fullmatch(signed_at)
+    if timestamp is None:
+        return False
+    try:
+        datetime.fromisoformat(timestamp["calendar_time"].upper())
+    except ValueError:
+        return False
+    return True
+
+
 def read_billing_facts(encounter_ref, response):
     if (response.get("contract"), response.get("contract_version"), response.get("message_type")) != (
         CONTRACT, "1.0", "facts.result"
@@ -25,14 +47,11 @@ def read_billing_facts(encounter_ref, response):
         raise ValueError("The charting adapter did not return an admitted billing facts response.")
     payload = response.get("payload") or {}
     encounter = payload.get("encounter") or {}
-    final = payload.get("documentation_final") or {}
     if (
         payload.get("result") != "facts"
         or encounter.get("id") != encounter_ref
         or encounter.get("status") != "finished"
-        or final.get("final") is not True
-        or not final.get("signer_ref")
-        or not final.get("signed_at")
+        or not _has_final_signature(payload.get("documentation_final"))
     ):
         raise ValueError("The charting system must supply finalized, signed billing facts.")
     if set(payload) - {"result", "encounter", "conditions", "documentation_final"}:

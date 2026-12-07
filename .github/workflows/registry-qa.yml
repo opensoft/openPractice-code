@@ -40,6 +40,7 @@ jobs:
       - name: Load the deployed PracticeLab source for the upgrade rehearsal
         if: >-
           github.ref_name == 'draft/registry-qa-source-rehearsal' ||
+          github.ref_name == 'draft/registry-signup-handoff' ||
           github.ref_name == 'draft/registry-mvp-candidate'
         run: |
           source=606466c36947509fe1b96d357788ad969f83a2f3

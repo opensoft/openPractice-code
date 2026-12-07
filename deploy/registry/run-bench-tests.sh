@@ -189,6 +189,8 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
   git archive "$REGISTRY_UPGRADE_FROM" src |
     docker exec -i --workdir "$bench_path/apps/open_practice" "$bench" tar -x --no-same-owner
   docker cp tests/registry/practicelab_upgrade.py "$bench:/tmp/practicelab_upgrade.py"
+  docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
+  docker cp "$fixture_manifest" "$bench:$bench_fixture_manifest"
 
   docker exec "$bench" bash -euc '
     site=$1
@@ -213,6 +215,11 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
     run_upgrade_fixture migrated
     bench --site "$site" migrate --skip-search-index
     run_upgrade_fixture replay
+    mkdir -m 700 /home/frappe/registry-upgrade-anchor
+    audit_key=$(env/bin/python -c "import secrets; print(secrets.token_hex(32))")
+    bench --site "$site" set-config registry_audit_key "$audit_key"
+    bench --site "$site" set-config registry_audit_anchor_dir /home/frappe/registry-upgrade-anchor
+    run_upgrade_fixture handoff
   ' _ "$upgrade_site"
 fi
 

@@ -2386,7 +2386,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     registrar = check_audit_publication_retry(registrar, password, sites_path)
     desk_only = HttpSession(base_url, site)
     desk_only.login(DESK_ONLY, password)
-    check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
+    check_bound_patient(registrar, other_staff, setup_only, manager, desk_only, office_staff, sites_path)
     dual_role_patient = check_guarantor_reuse(registrar, office_staff, other_staff, manager)
     expired_assignment = check_guarantor_assignment(registrar, office_staff, manager)
     role_reader = HttpSession(base_url, site)
@@ -5633,7 +5633,7 @@ def check_subscriber_reactivation(registrar, verifier, manager):
     print("PASS: Existing subscriber coverage restored with fresh verification and preserved dated history")
 
 
-def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):
+def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only, office_staff, sites_path):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     search = {
         "practice_id": scope["practice_id"],
@@ -5659,12 +5659,15 @@ def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):
     assert api_ok(registrar, "read_patient", read)["guarantor"] == {
         "party_id": "synthetic-registered-practice-actor", "relationship": "parent",
     }
-    check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, scope, created["patient_id"])
+    check_bound_sessions(
+        registrar, other_staff, setup_only, manager, desk_only, office_staff,
+        scope, created["patient_id"], sites_path,
+    )
     check_alf_registration(registrar, other_staff, setup_only, manager, desk_only, scope, created["patient_id"])
     print("PASS: A staff parent books a routine session under the ordinary scheduling grant")
 
 
-def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, scope, patient_id):
+def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, office_staff, scope, patient_id, sites_path):
     day = "2026-12-10"
     location_request = {**scope, "day": day}
     operations = {"practice_id": scope["practice_id"], "office_id": scope["office_id"]}
@@ -5732,7 +5735,10 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
             if current == "ended":
                 api_error(registrar, "advance_session", transition, status=400, code="chart_confirmation_required")
                 transition["chart_complete"] = True
-            result = api_ok(registrar, "advance_session", transition)
+            if index == 0 and current == "ended":
+                result = check_concurrent_session_wrap(registrar, office_staff, transition, sites_path)
+            else:
+                result = api_ok(registrar, "advance_session", transition)
             assert result["stage"] == expected and result["patient_id"] == patient_id
             assert result["ready_for_billing"] == (expected == "wrapped")
         final = api_ok(registrar, "list_sessions", location_request)
@@ -5741,6 +5747,75 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
+
+
+def check_concurrent_session_wrap(registrar, office_staff, transition, sites_path):
+    import frappe
+
+    from open_practice.registry import audit
+
+    practice = transition["practice_id"]
+    appointment = transition["appointment_id"]
+    office_roster = "synthetic-registered-practice-reader"
+    grant = "synthetic-concurrent-session-wrap"
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        insert_fixture(frappe, "Registry Staff Grant", grant, roster_binding=office_roster, role=ROLE,
+                       capability="session.schedule", office=transition["office_id"], active=1)
+        frappe.db.commit()
+        try:
+            # Hold both HTTP requests before either can read or change the appointment.
+            assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+            actors = (
+                (registrar, REGISTRAR, "synthetic-registered-practice-roster"),
+                (office_staff, OFFICE_REGISTRAR, office_roster),
+            )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    pending = [
+                        pool.submit(session.request, "POST", f"{REGISTRY_API}.advance_session",
+                                    {"request": transition}, csrf=session.csrf)
+                        for session, _, _ in actors
+                    ]
+                    _wait_for_practice_locks(frappe, practice)
+                finally:
+                    frappe.db.rollback()
+                responses = [request.result() for request in pending]
+            assert sorted(status for status, _ in responses) == [200, 409]
+            winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
+            _, user, roster = actors[winner]
+            approved = responses[winner][1]["message"]
+            refused = responses[1 - winner][1]["message"]
+            assert refused["code"] == "session_conflict"
+            # A repeat also refuses without changing the recorded wrap-up.
+            api_error(registrar, "advance_session", transition, status=409, code="session_conflict")
+            persisted = json.loads(frappe.db.get_value("OpenPractice Desk Appointment", appointment, "events"))
+            assert [event["stage"] for event in persisted] == [
+                "scheduled", "available", "ready", "started", "ended", "wrapped",
+            ]
+            assert persisted[-1]["recorded_by"] == user and persisted[-1]["at"]
+            events = [
+                json.loads(event.metadata) if isinstance(event.metadata, str) else event.metadata
+                for event in frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            ]
+            changes = [event for event in events if event["action"] == "advance_session" and appointment in event["subjects"]]
+            assert len(changes) == 5
+            wrap, = [event for event in changes if event["request_id"] == approved["request_id"]]
+            result = approved["result"]
+            assert wrap["actor_id"] == roster
+            assert audit._decrypt_value(practice, wrap["values"]["before"])["ready_for_billing"] is False
+            assert audit._decrypt_value(practice, wrap["values"]["after"]) == result
+            audit.verify_practice(practice)
+        finally:
+            frappe.db.rollback()
+            frappe.db.delete("Registry Staff Grant", {"name": grant})
+            frappe.db.commit()
+    finally:
+        frappe.destroy()
+    print("PASS: Both schedulers reached wrap-up together; one billing-ready event and its actor survived retries")
+    return result
 
 
 def check_alf_registration(registrar, other_staff, setup_only, manager, desk_only, scope, patient_id):

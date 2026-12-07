@@ -13,6 +13,7 @@ const linkFields = document.querySelector("#link-fields");
 const mode = connection.elements.mode;
 const csrf = document.querySelector('meta[name="practicelab-csrf"]').content;
 const npi = setup.elements.npi;
+const syntheticNpis = npi.hasAttribute("data-synthetic-npis");
 const registrySearch = document.querySelector("#practice-npi-search");
 const findNpi = document.querySelector("#find-npi");
 const registryStatus = document.querySelector("#practice-npi-status");
@@ -60,6 +61,7 @@ function resetRegistryLookup() {
   registryResults.replaceChildren();
   registryResults.hidden = true;
   registryDetails = null;
+  useRegistryDetails.textContent = "Use registry details";
   useRegistryDetails.hidden = true;
   registryMessage("");
 }
@@ -92,16 +94,20 @@ async function lookupNpi(value, signal) {
   try {
     const result = await api("lookup_npi", {npi: value}, signal);
     if (signal.aborted) return;
-    if (result.match === "organization") {
+    if (result.match === "organization" || result.match === "synthetic") {
       registryDetails = result.fields;
+      const name = registryDetails.legal_entity_name || registryDetails.office_name;
+      const source = result.match === "synthetic" ? "QA fixture" : "CMS";
+      if (result.match === "synthetic") useRegistryDetails.textContent = "Use synthetic details";
       applyRegistryDetails();
-      registryMessage("Organization found. Review the practice details before saving.");
+      registryMessage(`${source} found ${name}. Review the practice details before saving.`);
       return;
     }
     registryMessage({
       individual: "This NPI belongs to an individual. Use an organization NPI or leave it blank.",
       inactive: "The registry lists this NPI as inactive. Check the NPI before saving.",
       not_found: "No organization found. You can enter the practice details manually.",
+      synthetic_not_found: "No synthetic practice found for this identifier.",
       unavailable: "The NPI Registry is unavailable. You can enter the practice details manually.",
     }[result.match]);
   } catch (error) {
@@ -113,10 +119,11 @@ npi.addEventListener("input", () => {
   resetRegistryLookup();
   clearRegistryAutofill();
   const value = npi.value.trim();
-  if (!/^[0-9]{10}$/.test(value)) return;
+  const synthetic = syntheticNpis && /^S[0-9]{10}$/.test(value);
+  if (!synthetic && !/^[0-9]{10}$/.test(value)) return;
   registryRequest = new AbortController();
   const {signal} = registryRequest;
-  registryMessage("Searching the NPI Registry…");
+  registryMessage(synthetic ? "Looking up the synthetic practice…" : "Searching the NPI Registry…");
   registryTimer = setTimeout(() => lookupNpi(value, signal), 300);
 });
 

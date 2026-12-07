@@ -41,7 +41,7 @@
       "fieldname": "npi",
       "label": "Organization NPI",
       "fieldtype": "Data",
-      "length": 10
+      "length": 11
     },
     {
       "fieldname": "office_name",

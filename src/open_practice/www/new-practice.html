@@ -28,8 +28,11 @@
       <form id="setup">
         <h2 id="details-heading" tabindex="-1">Practice details</h2>
         <label>Organization NPI (optional)
-          <input name="npi" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" aria-describedby="practice-npi-status">
+          <input name="npi"
+            {% if synthetic_npis %}data-synthetic-npis pattern="S?[0-9]{10}" maxlength="11" aria-describedby="practice-npi-help practice-npi-status"
+            {% else %}inputmode="numeric" pattern="[0-9]{10}" maxlength="10" aria-describedby="practice-npi-status"{% endif %}>
         </label>
+        {% if synthetic_npis %}<small id="practice-npi-help">For a synthetic practice, enter S followed by 10 digits.</small>{% endif %}
         <details id="practice-npi-search">
           <summary>Find NPI by name and location</summary>
           <div class="registry-fields">

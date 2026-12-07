@@ -177,7 +177,7 @@ def require_disposable_site(frappe, *, allow_recovery=False):
         raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
 
 
-def seed(site, sites_path):
+def seed(site, sites_path, idle_expiry):
     """Use real Frappe document validation and the running site database."""
     import frappe
 
@@ -194,6 +194,7 @@ def seed(site, sites_path):
         require_disposable_site(frappe)
         assert set(frappe.get_installed_apps()) == {"frappe", APP_NAME}
         assert not frappe.conf.get("ignore_csrf")
+        set_disposable_idle_expiry(frappe, idle_expiry)
         assert frappe.db.exists("Role", SETUP_ROLE)
         assert frappe.db.exists("OpenPractice Desk Patient", "demo-01")
         assert frappe.db.exists("OpenPractice Desk Facility", "clinic")
@@ -2150,15 +2151,18 @@ def check_http(base_url, site, sites_path, idle_expiry):
 
 
 def set_disposable_idle_expiry(frappe, expiry):
+    from frappe.sessions import get_expiry_period
+
     settings = frappe.get_single("System Settings")
     settings.session_expiry = expiry
     settings.save()
     frappe.db.commit()
-    assert frappe.sessions.get_expiry_period() == expiry
+    assert get_expiry_period() == expiry
 
 
 def check_idle_expiry(registrar, password, sites_path, expected_expiry):
     import frappe
+    from frappe.sessions import get_expiry_period
 
     from open_practice.registry.audit import verify_practice
 
@@ -2167,7 +2171,7 @@ def check_idle_expiry(registrar, password, sites_path, expected_expiry):
     frappe.set_user("Administrator")
     try:
         require_disposable_site(frappe)
-        actual_expiry = frappe.sessions.get_expiry_period()
+        actual_expiry = get_expiry_period()
         assert actual_expiry == expected_expiry, (
             f"Expected the pinned registry idle policy {expected_expiry}, found {actual_expiry}."
         )
@@ -5795,6 +5799,7 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     seed_parser = modes.add_parser("seed")
     seed_parser.add_argument("--sites-path", required=True)
+    seed_parser.add_argument("--idle-expiry", required=True)
     setup_parser = modes.add_parser("setup-binding")
     setup_parser.add_argument("--sites-path", required=True)
     http_parser = modes.add_parser("http")
@@ -5806,7 +5811,7 @@ def main():
 
     args = parser.parse_args()
     if args.mode == "seed":
-        seed(args.site, args.sites_path)
+        seed(args.site, args.sites_path, args.idle_expiry)
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)
     else:

@@ -171,7 +171,7 @@ docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \
-  --site "$site" --sites-path "$bench_path/sites"
+  --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
 
 # Fresh installs may mark historical patches as run. Invoke the upgrade patch on the legacy fixture.
 docker exec "$bench" bench --site "$site" execute open_practice.patches.bind_registry_practices.execute

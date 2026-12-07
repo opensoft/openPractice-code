@@ -17,6 +17,8 @@ The test-first increment covers Frappe package metadata and the internal named s
 
 The disposable Linux bench uses [runtime-lock.yml](runtime-lock.yml) and installs Frappe and openPractice. Run `bash deploy/registry/run-bench-tests.sh` for the standalone install, migration and API checks.
 
+The disposable site's native Frappe System Settings use the 15-minute idle window pinned in `runtime-lock.yml`. The acceptance test temporarily shortens that window, opens named staff sessions and lets two idle naturally. A session with recent activity stays authorized. Both expired sessions are denied at the registry API, and the verified audit sequence and patient revision stay unchanged. The runner restores the pinned window before staff browser tests. Hosted sites set their idle policy through their own Frappe System Settings. [Frappe System Settings](https://docs.frappe.io/erpnext/system-settings#sessions-login-methods-and-brute-force-protection)
+
 To include the staff workspace, check out the Flutter version and commit from the lock, then run `bash deploy/registry/build-staff-web.sh /path/to/flutter`. This builds the application into the app's public assets. Follow the registry CI workflow to install the pinned Playwright dependencies and set `REGISTRY_BROWSER_PYTHON` before running the bench. The browser enters through PracticeLab Home and uses the existing named Frappe session and CSRF token. Registry requests use same-origin POST bodies and `Cache-Control: no-store`. The workspace holds patient data in memory and starts without a selected patient after reload.
 
 Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setup and a separately granted synthetic registrar.

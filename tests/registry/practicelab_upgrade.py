@@ -134,7 +134,7 @@ def roster_path():
 
 
 def freeze_source_claim(password):
-    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV, sample_flu_case
+    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
 
     roster_path().touch(mode=0o600, exist_ok=False)
     roster_path().write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
@@ -146,7 +146,7 @@ def freeze_source_claim(password):
     frappe.get_doc("User", BILLER).add_roles("OpenPractice Billing Evidence")
     seed_user(frappe, BILLING_REVIEWER, password, role="OpenPractice Test Biller")
     frappe.set_user(BILLER)
-    values = sample_flu_case("11")
+    values = {**sample_flu_case("60"), **SYNTHETIC_ALF}
     for field in ("name", "subscriber_ref", "chart_revision"):
         values.pop(field)
     case = frappe.get_doc(doctype="OpenPractice Billing Case", **values).insert().submit()

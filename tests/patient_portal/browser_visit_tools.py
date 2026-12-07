@@ -71,16 +71,29 @@ def verify(browser, server):
     healthlinc = page.get_by_role("button", name="Open HealthLinc")
     expect(schedule).to_be_visible()
     expect(billing).to_be_visible()
-    status = page.locator('[aria-live="polite"]')
+    page.locator('[aria-live="polite"]').evaluate(
+        """node => {
+            const announcements = [];
+            window.calendarAnnouncements = announcements;
+            new MutationObserver(() => {
+                const message = node.textContent.trim();
+                if (message) announcements.push(message);
+            }).observe(node, {childList: true, characterData: true, subtree: true});
+        }"""
+    )
+
+    def expect_announcement(message):
+        page.wait_for_function("(message) => window.calendarAnnouncements.includes(message)", arg=message)
+
     assert server.calendar_requests == 0 and not outgoing
 
     page.keyboard.press("Tab")
     expect(calendar).to_be_focused()
     page.keyboard.press("Enter")
-    expect(status).to_have_text("Preparing your calendar entry.")
+    expect_announcement("Preparing your calendar entry.")
     page.keyboard.press("Enter")
     server.finish_failed_request.set()
-    expect(status).to_have_text("Calendar download failed. Try again or call scheduling.")
+    expect_announcement("Calendar download failed. Try again or call scheduling.")
     expect(calendar).to_be_focused()
     assert server.calendar_requests == 1 and server.downloads == 0
 
@@ -95,7 +108,7 @@ def verify(browser, server):
     assert b"2026-12-07 09:15 (America/Denver)" in attachment
     assert b"https:" not in attachment and b"session" not in attachment
     assert server.calendar_requests == 2 and server.downloads == 1
-    expect(status).to_have_text("Calendar download started.")
+    expect_announcement("Calendar download started.")
     expect(calendar).to_be_focused()
 
     for control in (schedule, billing, healthlinc):

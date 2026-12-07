@@ -30,9 +30,12 @@ def response_999(outbound, *, code="A", transaction=False):
 
 
 def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_rejection=False,
-                 provider_status=True, provider_tax_id=None, delimiter="*", component=":", terminator="~"):
+                 provider_status=True, provider_tax_id=None, summary_counts=False,
+                 delimiter="*", component=":", terminator="~"):
     _, _, _, bht, *rows = parse(outbound.decode("ascii"))
     claims = [row[1] for row in rows if row[0] == "CLM"]
+    rejected_count = len(claims) if receiver_rejection or provider_rejection else len(rejected)
+    accepted_count = len(claims) - rejected_count
     body = [
         ("ST", "277", "0002", "005010X214"), ("BHT", "0085", "08", "ACK-TEST-1", "20261126", "1031", "TH"),
         ("HL", "1", "", "20", "1"), ("NM1", "AY", "2", "SYNTHETIC PAYER"),
@@ -43,6 +46,8 @@ def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_re
         ("STC", component.join(("A7", "21") if receiver_rejection else ("A2", "20")),
          "20261126", "U" if receiver_rejection else "WQ"),
     ]
+    if summary_counts:
+        body += [("QTY", "90", str(accepted_count)), ("QTY", "AA", str(rejected_count))]
     if not receiver_rejection or provider_rejection:
         provider, = [row for row in rows if row[:2] == ["NM1", "85"]]
         identifier = ("XX", provider[9]) if provider_tax_id is None else ("FI", provider_tax_id)
@@ -52,6 +57,8 @@ def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_re
         if provider_status:
             body.append(("STC", component.join(("A7", "21") if provider_rejection else ("A2", "20")),
                          "20261126", "U" if provider_rejection else "WQ"))
+        if summary_counts:
+            body += [("QTY", "QA", str(accepted_count)), ("QTY", "QC", str(rejected_count))]
         for index, claim in enumerate([] if provider_rejection else claims, start=4):
             body += [("HL", str(index), "3", "PT"), ("NM1", "IL", "1", "SYNTHETIC PATIENT"),
                      ("TRN", "2", claim),
@@ -92,7 +99,7 @@ class NovitasAcknowledgmentTest(TestCase):
                 correlate_acknowledgment(self.outbound, altered)
 
     def test_277ca_matches_transaction_and_every_claim_with_its_own_delimiters(self):
-        report = response_277(self.outbound, delimiter="|", component=">", terminator="!")
+        report = response_277(self.outbound, summary_counts=True, delimiter="|", component=">", terminator="!")
         result = correlate_acknowledgment(self.outbound, report)
         self.assertEqual((result.kind, result.status, result.scope, result.report_sha256),
                          ("277CA", "Accepted", "claim", sha256(report).hexdigest()))
@@ -163,6 +170,35 @@ class NovitasAcknowledgmentTest(TestCase):
                          "Rejected")
         with self.assertRaises(ValueError):
             correlate_acknowledgment(mixed, response_277(self.outbound))
+
+    def test_277ca_requires_claim_counts_to_agree_at_receiver_and_provider_levels(self):
+        report = response_277(self.outbound, summary_counts=True)
+        self.assertEqual(correlate_acknowledgment(self.outbound, report).status, "Accepted")
+        self.assertEqual(correlate_acknowledgment(self.outbound, report.replace(b"QTY*90*1~", b"QTY*90*1.0~")).status,
+                         "Accepted")
+        for original, replacement in (
+            (b"QTY*90*1~", b"QTY*90*0~"),
+            (b"QTY*AA*0~", b"QTY*AA*1~"),
+            (b"QTY*QA*1~", b"QTY*QA*0~"),
+            (b"QTY*QC*0~", b"QTY*QC*1~"),
+            (b"QTY*AA*0~", b"QTY*90*1~"),
+            (b"QTY*QA*1~", b"QTY*QA*1.5~"),
+        ):
+            with self.subTest(qualifier=original), self.assertRaisesRegex(ValueError, "277CA claim quantities"):
+                correlate_acknowledgment(self.outbound, report.replace(original, replacement))
+
+    def test_277ca_reconciles_aggregate_rejection_against_all_frozen_claims(self):
+        for flags, qualifier, scope in (
+            ({"receiver_rejection": True}, b"AA", "transaction"),
+            ({"provider_rejection": True}, b"QC", "provider"),
+        ):
+            with self.subTest(scope=scope):
+                report = response_277(self.outbound, summary_counts=True, **flags)
+                result = correlate_acknowledgment(self.outbound, report)
+                self.assertEqual((result.status, result.scope), ("Rejected", scope))
+                prefix = b"QTY*" + qualifier + b"*"
+                with self.assertRaisesRegex(ValueError, "277CA claim quantities"):
+                    correlate_acknowledgment(self.outbound, report.replace(prefix + b"1~", prefix + b"0~"))
 
     def test_refuses_unwrapped_simulator_output_truncation_or_invalid_envelopes(self):
         report = response_999(self.outbound)

@@ -2154,6 +2154,9 @@ def set_disposable_idle_expiry(frappe, expiry):
     from frappe.sessions import get_expiry_period
 
     settings = frappe.get_single("System Settings")
+    # The standalone bench does not run the setup wizard that fills these fields.
+    settings.language = settings.language or "en"
+    settings.time_zone = settings.time_zone or "UTC"
     settings.session_expiry = expiry
     settings.save()
     frappe.db.commit()

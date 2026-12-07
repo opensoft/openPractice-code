@@ -597,6 +597,7 @@ def verify_coverage_review_office(browser):
         assert guarantor_review["status"] == "pending" and guarantor_review["route"] == "independent"
         confirmation = page.locator("flt-semantics").get_by_text("Guarantor change sent for review.", exact=True)
         expect(confirmation).to_be_visible()
+        page.get_by_role("button", name=re.compile("^Back")).click()
         click_method(page, "Guarantor reviews", "list_guarantor_reviews")
         proposal = click_method(page, "View guarantor review", "read_review")
         assert not proposal["can_decide"] and proposal["proposed_action"]["values"]["relationship"] == "self"

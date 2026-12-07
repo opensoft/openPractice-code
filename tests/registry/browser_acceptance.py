@@ -1086,7 +1086,11 @@ def main():
         for label, value in (("Facility name", facility_label), ("Facility address", "1 Synthetic Browser Avenue")):
             editor = page.get_by_role("textbox", name=label, exact=True)
             editor.click()
-            editor.press_sequentially(value)
+            expect(editor).to_be_focused()
+            # Flutter can replace the editable node while attaching keyboard input.
+            editor.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+            editor.press("Home")
+            editor.press_sequentially(value, delay=25)
             expect(editor).to_have_value(value)
             editor.press("Tab")
         facility = click_method(page, "Register ALF", "register_alf_location")

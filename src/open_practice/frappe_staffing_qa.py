@@ -17,7 +17,14 @@ from open_practice.frappe_practice_onboarding import DOCTYPE, require_admin
 from open_practice.frappe_session_desk import APPOINTMENT, APPOINTMENT_REFERENCE, FACILITY
 from open_practice.frappe_session_desk import enabled as practicelab_enabled
 from open_practice.qa_staffing_bookings import procedure_demand
-from open_practice.qa_staffing_results import EVENT_FIELDS, latest_completed, save_completed
+from open_practice.qa_staffing_results import (
+    EVENT_FIELDS,
+    TIMED_OUT_DETAIL,
+    completed_snapshot,
+    latest_completed,
+    public_failure_detail,
+    save_completed,
+)
 from open_practice.session_desk_staffing import PROCEDURE_VISIT, SCHEDULE_ZONE, staffing_date
 
 
@@ -74,20 +81,27 @@ def _put(key, result, status=None, **values):
     frappe.cache.set_value(key, result, expires_in_sec=RESULT_TTL)
 
 
-def _current_run(provider, company):
+def _current_run(provider, company, *, retry_save=False):
     key, _ = _keys(provider)
     live = _get(key)
     completed = latest_completed(provider, company)
     if (live and live["company"] == company
             and (not completed or (live["id"] != completed["id"]
                                    and live["updated"] > completed["updated"]))):
+        if retry_save and live["status"] not in ACTIVE:
+            save_completed(provider, live)
         return live
     return completed
 
 
 def _finish(provider, result, status, **values):
+    if status == "Failed":
+        values["detail"] = public_failure_detail(values.get("detail"))
+    key, _ = _keys(provider)
     result.update(status=status, updated=time(), authorization=None, **values)
-    save_completed(provider, result)
+    snapshot = completed_snapshot(result)
+    _put(key, snapshot)
+    save_completed(provider, snapshot)
 
 
 def _expired(run):
@@ -101,20 +115,35 @@ def _enqueue(provider, key, result):
         frappe.enqueue("open_practice.frappe_staffing_qa.run_job", queue="long", timeout=JOB_TIMEOUT,
                        provider=provider, run_id=result["id"])
     except Exception:
-        _finish(provider, result, "Failed", detail="The PracticeLab worker could not queue this run.")
         frappe.cache.delete_value(key + ":authorization")
+        _finish(provider, result, "Failed", detail="The PracticeLab worker could not queue this run.")
 
 
-@frappe.whitelist(methods=["GET"])
+def _expire_current(provider, company, run):
+    if frappe.request.method == "GET":
+        return dict(run, status="Failed", authorization=None, detail=TIMED_OUT_DETAIL)
+    key, _ = _keys(provider)
+    try:
+        with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
+            current = _current_run(provider, company)
+            if current and current["status"] in ACTIVE and _expired(current):
+                frappe.cache.delete_value(key + ":authorization")
+                _finish(provider, current, "Failed", detail=TIMED_OUT_DETAIL)
+            return current
+    except LockError:
+        return _current_run(provider, company)
+
+
+@frappe.whitelist(methods=["GET", "POST"])
 def overview():
     _require()
     company = _company()
     runs = {}
     for provider in PROVIDERS:
-        run = _current_run(provider, company) if company else None
+        run = _current_run(provider, company, retry_save=frappe.request.method == "POST") if company else None
+        if run and run["status"] in ACTIVE and _expired(run):
+            run = _expire_current(provider, company, run)
         if run:
-            if run["status"] in ACTIVE and _expired(run):
-                run = dict(run, status="Failed", authorization=None, detail="The QA run timed out. Start it again.")
             runs[provider] = run
     return {"company": company, "runs": runs, "today": datetime.now(SCHEDULE_ZONE).date().isoformat()}
 
@@ -164,9 +193,12 @@ def start(provider, booking_ids=None):
         frappe.throw(str(error))
     try:
         with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
-            current = _current_run(provider, company)
-            if current and current["status"] in ACTIVE and not _expired(current):
-                return current
+            current = _current_run(provider, company, retry_save=True)
+            if current and current["status"] in ACTIVE:
+                if not _expired(current):
+                    return current
+                frappe.cache.delete_value(key + ":authorization")
+                _finish(provider, current, "Failed", detail=TIMED_OUT_DETAIL)
             result = {"id": uuid4().hex, "company": company, "bookings": bookings, "events": []}
             if provider == "T-26":
                 _enqueue(provider, key, result)
@@ -248,6 +280,17 @@ def run_job(provider, run_id):
     result = _get(key)
     if not result or result["id"] != run_id or result["status"] != "Queued":
         return
+    try:
+        with frappe.cache.lock(f"{key}:run:{run_id}", timeout=JOB_TIMEOUT + 30, blocking_timeout=2):
+            result = _get(key)
+            if result and result["id"] == run_id and result["status"] == "Queued":
+                _run_queued(config, provider, key, lock, result)
+    except LockError:
+        # A second delivery must leave the first worker's run and sign-in state intact.
+        return
+
+
+def _run_queued(config, provider, key, lock, result):
     secret_key = key + ":authorization"
 
     def progress(**event):
@@ -257,7 +300,11 @@ def run_job(provider, run_id):
 
     try:
         with frappe.cache.lock(lock, timeout=JOB_TIMEOUT + 30, blocking_timeout=2):
-            _put(key, result, "Running")
+            with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
+                current = _get(key)
+                if not current or current["id"] != result["id"] or current["status"] != "Queued":
+                    return
+                _put(key, result, "Running")
             company = _company()
             if not company or company != result["company"]:
                 raise RuntimeError("The synthetic Company connection changed before the run.")
@@ -281,11 +328,14 @@ def run_job(provider, run_id):
                 final = qa_teams.run(config["teams"], tokens, contracts_dir=contracts,
                                      progress=progress, interval=procedure_demand(bookings))
     except LockError:
-        _finish(provider, result, "Failed", detail="This live provider already has a QA run in progress. Try again shortly.")
+        status = "Failed"
+        values = {"detail": "This live provider already has a QA run in progress. Try again shortly."}
     except Exception as error:
-        detail = str(error) if type(error) in (RuntimeError, qa_teams_auth.DeviceSignInError) else type(error).__name__
-        _finish(provider, result, "Failed", detail=detail[:240])
+        status, values = "Failed", {"detail": str(error)}
     else:
-        _finish(provider, result, "Passed", outcome=final)
-    finally:
-        frappe.cache.delete_value(secret_key)
+        status, values = "Passed", {"outcome": final}
+    with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
+        current = _get(key)
+        if current and current["id"] == result["id"] and current["status"] in ACTIVE:
+            frappe.cache.delete_value(secret_key)
+            _finish(provider, result, status, **values)

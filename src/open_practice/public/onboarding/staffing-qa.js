@@ -156,7 +156,7 @@
   }
 
   async function refresh(advanceTeams) {
-    const data = await request("overview");
+    const data = await request("overview", {});
     const teams = data.runs["T-13"];
     if (advanceTeams && teams && teams.status === "Sign in to Teams") {
       data.runs["T-13"] = await request("poll_teams", { run_id: teams.id });

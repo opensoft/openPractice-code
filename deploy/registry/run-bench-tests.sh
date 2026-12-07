@@ -195,13 +195,17 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
     bench --site "$site" set-config -p open_practice_practicelab 1
     bench --site "$site" set-config -p registry_bench_acceptance 1
     bench --site "$site" install-app open_practice
-    env/bin/python /tmp/practicelab_upgrade.py seed --sites-path "$PWD/sites"
+    run_upgrade_fixture() (
+      cd sites
+      ../env/bin/python /tmp/practicelab_upgrade.py "$1" --sites-path "$PWD"
+    )
+    run_upgrade_fixture seed
     mv apps/open_practice/src /tmp/practicelab-baseline-src
     mv /tmp/registry-target-src apps/open_practice/src
     bench --site "$site" migrate --skip-search-index
-    env/bin/python /tmp/practicelab_upgrade.py migrated --sites-path "$PWD/sites"
+    run_upgrade_fixture migrated
     bench --site "$site" migrate --skip-search-index
-    env/bin/python /tmp/practicelab_upgrade.py replay --sites-path "$PWD/sites"
+    run_upgrade_fixture replay
   ' _ "$upgrade_site"
 fi
 

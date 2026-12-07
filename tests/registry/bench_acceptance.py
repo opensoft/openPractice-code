@@ -1860,9 +1860,10 @@ class NoRedirects(HTTPRedirectHandler):
 class HttpSession:
     """A real cookie-jar session that reports statuses without logging bodies."""
 
-    def __init__(self, base_url, site):
+    def __init__(self, base_url, site, *, wsgi_client=None):
         self.base_url = base_url.rstrip("/")
         self.site = site
+        self.wsgi_client = wsgi_client
         self.opener = build_opener(
             ProxyHandler({}), NoRedirects(), HTTPCookieProcessor(http.cookiejar.CookieJar())
         )
@@ -1886,6 +1887,13 @@ class HttpSession:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode()
+        if self.wsgi_client is not None:
+            response = self.wsgi_client.open(path, method=method, headers=headers, data=body)
+            try:
+                self.last_headers = response.headers
+                return response.status_code, response.get_json(silent=True) or {}
+            finally:
+                response.close()
         request = Request(self.base_url + path, data=body, headers=headers, method=method)
         try:
             response = self.opener.open(request, timeout=15)
@@ -2270,6 +2278,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     from unittest import TestCase
 
     import frappe
+    from frappe import app
     from frappe.utils.background_jobs import execute_job
     from werkzeug.test import Client
     from werkzeug.wrappers import Response
@@ -2434,8 +2443,6 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert hashlib.file_digest(sealed, "sha256").hexdigest() == sealed_digest, "Encrypted backup changed after import."
 
         def assert_quarantine():
-            from frappe import app
-
             with patch.object(app, "_sites_path", str(sites_path)):
                 response = Client(app.application, Response).get(
                     "/api/method/ping", headers={"X-Frappe-Site-Name": restored_site},
@@ -2635,18 +2642,24 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         assert target_anchor.read_bytes() == latest_anchor
 
-        restored_registrar = HttpSession(registrar.base_url, restored_site)
-        restored_registrar.login(REGISTRAR, read_password())
-        restored_reader = HttpSession(registrar.base_url, restored_site)
-        restored_reader.login(revoked_user, read_password())
-        dependent_subject = {"practice_id": practice, "patient_id": dependent["patient_id"]}
-        projected = api_ok(restored_registrar, "read_patient", dependent_subject)
-        assert projected["patient_id"] == dependent["patient_id"]
-        assert projected["guarantor"] == {"party_id": patient["party_id"], "relationship": "parent"}
-        api_error(restored_registrar, "read_patient", subject, status=404, code="not_found")
-        api_error(restored_reader, "read_patient", {"practice_id": practice, "patient_id": GUARANTOR_CHILD + "-other-office"},
-                  status=403, code="permission_denied")
-        assert api_ok(restored_registrar, "resolve_contact_delivery", delivery) == held
+        # Bench serve is pinned to the source site. Use the multi-site Frappe
+        # WSGI app directly so cookie-based requests resolve the restored site.
+        with patch.object(app, "_sites_path", str(sites_path)), patch.object(app, "_site", None):
+            restored_registrar = HttpSession(registrar.base_url, restored_site,
+                                             wsgi_client=Client(app.application, Response))
+            restored_registrar.login(REGISTRAR, read_password())
+            restored_reader = HttpSession(registrar.base_url, restored_site,
+                                          wsgi_client=Client(app.application, Response))
+            restored_reader.login(revoked_user, read_password())
+            dependent_subject = {"practice_id": practice, "patient_id": dependent["patient_id"]}
+            projected = api_ok(restored_registrar, "read_patient", dependent_subject)
+            assert projected["patient_id"] == dependent["patient_id"]
+            assert projected["guarantor"] == {"party_id": patient["party_id"], "relationship": "parent"}
+            api_error(restored_registrar, "read_patient", subject, status=404, code="not_found")
+            api_error(restored_reader, "read_patient",
+                      {"practice_id": practice, "patient_id": GUARANTOR_CHILD + "-other-office"},
+                      status=403, code="permission_denied")
+            assert api_ok(restored_registrar, "resolve_contact_delivery", delivery) == held
 
         worker_runs = []
         frappe.init(site=restored_site, sites_path=str(sites_path))

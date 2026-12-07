@@ -1,13 +1,14 @@
 """Owner-local audit chain and independent durability checkpoint."""
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
 import base64
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from uuid import uuid4
 
@@ -24,6 +25,29 @@ _TOMBSTONE = "tombstone_patient"
 _REMOVAL_ACTIONS = {_REDACTION, _TOMBSTONE}
 _REMOVAL_REASON = "recorded_in_error"
 _BACKUP_BOUNDARY = "age_out_on_backup_schedule"
+_HELD_WORK = "checkpoint_held_work"
+_HELD_WORK_FIELDS = {
+    "Registry Same Person Edge": (
+        "party_a", "party_b", "opened_at", "ended_at", "end_reason", "end_signer", "end_signer_party", "end_event",
+        "signer", "evidence_ref", "review", "revision",
+    ),
+    "Registry Split Review": ("edge", "ending_review", "owner_roster", "due_at", "state", "pair_count", "revision"),
+    "Registry Pair Protection": (
+        "split_review", "party_a", "party_b", "state", "charge_state", "signer", "decision_event", "decision_digest",
+    ),
+    "Registry Charge Reconciliation": (
+        "patient_a", "patient_b", "service_on", "fact_ref", "kind", "owner_roster", "state", "filing_on",
+        "escalated_on", "audit_event",
+    ),
+    "Registry Owner Notice Work": (
+        "review", "recipient_party", "owner_roster", "status", "notice_event", "due_at", "attempt_id", "dispatch_event",
+    ),
+    "Registry Boundary Intent": ("patient", "kind", "source_event", "audit_event"),
+    "Registry Gateway Handoff": (
+        "duplicate_patient", "staying_patient", "effective_on", "owner_roster", "binding_event",
+        "request_intent", "request_digest", "revocation_intent", "revocation_digest",
+    ),
+}
 
 
 class AuditUnavailable(RuntimeError):
@@ -117,7 +141,7 @@ def record_event(actor, *, action, request_id, subjects, before=None, after=None
     practice_id = actor.practice_id
     _lock_practice(practice_id)
     subjects = list(subjects)
-    if action in _REMOVAL_ACTIONS or (value_owner is not None and value_owner not in subjects):
+    if action in _REMOVAL_ACTIONS or action == _HELD_WORK or (value_owner is not None and value_owner not in subjects):
         raise AuditUnavailable("Registry audit scope is unavailable.")
     values = {
         label: _seal_value(practice_id, value)
@@ -128,6 +152,45 @@ def record_event(actor, *, action, request_id, subjects, before=None, after=None
         for ref in values.values():
             ref["owner"] = value_owner
     return _append_event(actor, action, request_id, subjects, reason_code, values)
+
+
+def _held_work_digest(practice, doctype, record):
+    fields = _HELD_WORK_FIELDS[doctype]
+    row = frappe.db.get_value(doctype, {"practice": practice, "name": record}, list(fields),
+                             as_dict=True, for_update=True)
+    if not row:
+        raise AuditUnavailable("The held work record is missing from the practice.")
+    values = [str(row[field]) if isinstance(row[field], date) else row[field] for field in fields]
+    return _digest(_master_key(), "registry-held-work", [practice, doctype, record, values])
+
+
+def record_held_work(actor, records, *, request_id):
+    """Anchor exact work state while keeping operational values in the protected database."""
+    _lock_practice(actor.practice_id)
+    work = [{
+        "doctype": doctype, "record": record, "digest": _held_work_digest(actor.practice_id, doctype, record),
+    } for doctype, record in sorted(set(records))]
+    return _append_event(actor, _HELD_WORK, request_id, [row["record"] for row in work], None, {},
+                         proof={"protection": {"kind": "held_work", "records": work}})
+
+
+def validate_held_work(event):
+    proof = event["protection"]
+    records = proof["records"]
+    if (set(proof) != {"kind", "records"} or event["action"] != _HELD_WORK or event["source"] != "staff_api"
+            or event["reason_code"] is not None or not isinstance(records, list) or not records
+            or any(set(row) != {"doctype", "record", "digest"} or row["doctype"] not in _HELD_WORK_FIELDS
+                   or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", row["record"])
+                   or not re.fullmatch(r"[a-f0-9]{64}", row["digest"]) for row in records)
+            or event["subjects"] != [row["record"] for row in records]
+            or len({(row["doctype"], row["record"]) for row in records}) != len(records)):
+        raise AuditUnavailable("Held work evidence is invalid.")
+
+
+def verify_held_work(practice, record):
+    actual = _held_work_digest(practice, record["doctype"], record["record"])
+    if not hmac.compare_digest(actual, record["digest"]):
+        raise AuditUnavailable("Held work differs from its independent checkpoint.")
 
 
 def _append_event(actor, action, request_id, subjects, reason_code, values, *, proof=None, source="staff_api"):

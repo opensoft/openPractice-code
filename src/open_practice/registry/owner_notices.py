@@ -20,6 +20,7 @@ def prepare(actor, owner, review_id, *, tokens, request_id):
     practice = actor.practice_id
     today = practice_day(practice)
     recipients = owner_links.active_owners(practice, today) | {owner.owner_party}
+    work = []
     for party in sorted(recipients):
         name = tokens.fingerprint("owner-correction-notice", [review_id, party])
         channel, destination = privacy.owner_notice_destination(practice, party, today)
@@ -35,6 +36,8 @@ def prepare(actor, owner, review_id, *, tokens, request_id):
             "doctype": WORK, "practice": practice, "review": review_id, "recipient_party": party,
             "owner_roster": actor.roster_id, "status": status, "notice_event": event, "due_at": reviews.review_due(),
         }).insert(ignore_permissions=True, set_name=name)
+        work.append((WORK, name))
+    audit.record_held_work(actor, work, request_id=request_id)
 
 
 def summary(work):

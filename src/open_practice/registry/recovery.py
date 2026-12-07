@@ -90,9 +90,13 @@ def _replay_pair(practice, redaction, tombstone):
 
 def _verify_current_protections(practice, events):
     current = {}
+    held_work = {}
     for event in events:
         proof = event.get("protection")
-        if proof:
+        if proof and proof["kind"] == "held_work":
+            for record in proof["records"]:
+                held_work[record["doctype"], record["record"]] = record
+        elif proof:
             current[proof["kind"], proof["record"]] = proof
         elif event["action"] == "review_contact_hold":
             for subject in event["subjects"]:
@@ -103,6 +107,58 @@ def _verify_current_protections(practice, events):
                     current.pop(("delivery", name), None)
     for proof in current.values():
         protective_effects.apply(practice, proof, verify=True)
+    for record in held_work.values():
+        audit.verify_held_work(practice, record)
+
+
+def _require_offline_quarantine():
+    if (frappe.conf.get(_QUARANTINE) not in (1, "1")
+            or getattr(frappe.local, "request", None) is not None
+            or getattr(frappe.local, "job", None) is not None):
+        raise RecoveryUnavailable("Registry recovery requires an offline quarantined site.")
+
+
+def _trusted_checkpoint(practice_id, *, expected_sequence, expected_digest):
+    if (not isinstance(practice_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", practice_id)
+            or type(expected_sequence) is not int or expected_sequence < 0
+            or not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest)):
+        raise RecoveryUnavailable("Supply the trusted practice checkpoint.")
+    return expected_sequence, expected_digest
+
+
+def _verified_frames(stream, practice_id, expected):
+    if audit._read_checkpoint(stream, practice_id) != expected:
+        raise RecoveryUnavailable("The independent anchor does not match the trusted checkpoint.")
+    return audit._independent_frames(stream, practice_id)
+
+
+def _verify_restored_head(practice_id, expected, frames):
+    latest, events = audit._verify_tail(practice_id, audit._GENESIS)
+    actual = {"removals": audit._removal_frames(events), "protections": audit._protection_frames(events)}
+    if latest != expected or actual != frames:
+        raise RecoveryUnavailable("The restored registry differs from the independently verified trail.")
+    _verify_current_protections(practice_id, events)
+
+
+def verify_recovery_ready(checkpoints):
+    """Read back every practice against separately established trusted heads."""
+    _require_offline_quarantine()
+    if not isinstance(checkpoints, dict) or not checkpoints:
+        raise RecoveryUnavailable("Supply the trusted checkpoints for all registry practices.")
+    try:
+        practices = frappe.get_all("Registry Practice", filters={}, fields=["name"], order_by="name asc")
+        if set(checkpoints) != {row["name"] for row in practices}:
+            raise RecoveryUnavailable("Trusted checkpoints do not cover every restored practice.")
+        for practice_id in sorted(checkpoints):
+            expected = _trusted_checkpoint(practice_id, **checkpoints[practice_id])
+            audit._lock_practice(practice_id)
+            with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
+                _verify_restored_head(practice_id, expected, _verified_frames(stream, practice_id, expected))
+    except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
+        raise RecoveryUnavailable("Registry recovery evidence failed verification.") from error
+    finally:
+        frappe.db.rollback()
+    return {"verified_practices": len(practices)}
 
 
 def replay_registry(practice_id, *, expected_sequence, expected_digest):
@@ -112,22 +168,13 @@ def replay_registry(practice_id, *, expected_sequence, expected_digest):
     owns the SQL transaction and never clears quarantine or publishes a new
     checkpoint. Unsupported audit gaps keep the site held.
     """
-    if (frappe.conf.get(_QUARANTINE) not in (1, "1")
-            or getattr(frappe.local, "request", None) is not None
-            or getattr(frappe.local, "job", None) is not None):
-        raise RecoveryUnavailable("Replay requires an offline quarantined registry site.")
-    if (not isinstance(practice_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", practice_id)
-            or type(expected_sequence) is not int or expected_sequence < 0
-            or not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest)):
-        raise RecoveryUnavailable("Supply the trusted practice checkpoint.")
-    expected = expected_sequence, expected_digest
+    _require_offline_quarantine()
+    expected = _trusted_checkpoint(practice_id, expected_sequence=expected_sequence, expected_digest=expected_digest)
     replayed = {"replayed_tombstones": [], "replayed_protections": []}
     try:
         audit._lock_practice(practice_id)
         with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
-            if audit._read_checkpoint(stream, practice_id) != expected:
-                raise RecoveryUnavailable("The independent anchor does not match the trusted checkpoint.")
-            frames = audit._independent_frames(stream, practice_id)
+            frames = _verified_frames(stream, practice_id, expected)
             snapshot, _ = audit._read_chain(practice_id, audit._GENESIS)
             tail = _authenticated_tail(practice_id, snapshot, expected, frames)
             for operation in tail:
@@ -137,16 +184,17 @@ def replay_registry(practice_id, *, expected_sequence, expected_digest):
                 else:
                     event, = operation
                     protective_effects.validate_event(event)
-                    protective_effects.apply(practice_id, event["protection"])
+                    protection = event["protection"]
+                    if protection["kind"] == "held_work":
+                        for record in protection["records"]:
+                            audit.verify_held_work(practice_id, record)
+                    else:
+                        protective_effects.apply(practice_id, protection)
                     replayed["replayed_protections"].append(event["event_id"])
                 for event in operation:
                     audit._insert(audit._EVENT, event["event_id"], practice=practice_id, sequence=event["sequence"],
                                   metadata=audit._json(event), event_mac=audit._digest(audit._master_key(), "audit-event", event))
-            latest, events = audit._verify_tail(practice_id, audit._GENESIS)
-            actual = {"removals": audit._removal_frames(events), "protections": audit._protection_frames(events)}
-            if latest != expected or actual != frames:
-                raise RecoveryUnavailable("The restored registry differs from the independently verified trail.")
-            _verify_current_protections(practice_id, events)
+            _verify_restored_head(practice_id, expected, frames)
             frappe.db.commit()
     except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
         frappe.db.rollback()

@@ -120,6 +120,7 @@ def record_retirement(actor, duplicate, staying, review_id, effective_on, *, tok
         "doctype": WORK, "practice": practice, "duplicate_patient": duplicate, "staying_patient": staying,
         "effective_on": effective_on, "owner_roster": actor.roster_id, "binding_event": event,
     }).insert(ignore_permissions=True, set_name=handoff)
+    audit.record_held_work(actor, [(WORK, handoff)], request_id=request_id)
     return handoff
 
 
@@ -243,4 +244,5 @@ def decide(payload, practice, request_id, *, tokens):
     }).insert(ignore_permissions=True, set_name=intent)
     frappe.db.set_value(WORK, work.name, {"request_intent": intent, "request_digest": signature}
                         if request else {"revocation_intent": intent, "revocation_digest": signature})
+    audit.record_held_work(actor, [(WORK, work.name), (effects.INTENT, intent)], request_id=request_id)
     return {"handoff_id": work.name, "intent_id": intent, "status": "queued"}

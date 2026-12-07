@@ -35,5 +35,14 @@ bench --site "$restore_site" execute open_practice.registry.recovery.replay_regi
 
 The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies signed removal inventories, deactivates signed grants, and restores open delivery work with any stale channel approval cleared. It preserves the original event sequence and verifies the audit chain and protective state before committing. An identical rerun reports empty lists of newly applied events. Quarantine stays active after success.
 
-A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record leaves the site held. The operator verifies current access and delivery restrictions in the isolated environment. Other integration controls require their own recovery evidence before their workers resume.
+## Verify all restored practices
+
+Split decisions, charge reconciliation, owner notice delivery attempts, and recorded EHR and gateway intents publish signed work commitments. The journal contains opaque work references and keyed digests. Service dates, destinations, receipts, and other protected details stay in the encrypted database. If the earlier dump predates those database writes, use a newer trusted encrypted recovery point or the site's approved MariaDB point-in-time recovery procedure. Re-run verification against the independent source heads after the import. Repairing a held row from journal metadata alone cannot restore its protected evidence.
+
+```sh
+bench --site "$restore_site" execute open_practice.registry.recovery.verify_recovery_ready \
+  --kwargs '{"checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
+```
+
+Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, rejects missing practice checkpoints and makes no changes. A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record keeps the site in quarantine. Keep ingress and workers closed while operators verify current authorization and delivery restrictions. The command does not enable access or dispatch. Other integration controls require their own recovery evidence before their workers resume.
 

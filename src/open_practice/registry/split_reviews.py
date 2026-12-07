@@ -74,7 +74,9 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
     first = same_person.members(practice, edge.party_a)
     second = same_person.members(practice, edge.party_b)
     pairs = same_person.separated_pairs(first, second)
+    work = [(same_person.EDGE, edge.name)]
     if not pairs:
+        audit.record_held_work(actor, work, request_id=request_id)
         return revision, None
     affected = _affected_registry_work(practice, first | second)
 
@@ -83,11 +85,14 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
         "owner_roster": _review_owner(actor, first | second, affected["work_offices"]), "due_at": reviews.review_due(),
         "state": "pending", "pair_count": len(pairs), "revision": uuid4().hex,
     }).insert(ignore_permissions=True, set_name=uuid4().hex)
+    work.append((REVIEW, item.name))
     for party_a, party_b in pairs:
+        pair_id = uuid4().hex
         frappe.get_doc({
             "doctype": same_person.PAIR_PROTECTION, "practice": practice, "split_review": item.name,
             "party_a": party_a, "party_b": party_b, "state": "open", "charge_state": "held",
-        }).insert(ignore_permissions=True, set_name=uuid4().hex)
+        }).insert(ignore_permissions=True, set_name=pair_id)
+        work.append((same_person.PAIR_PROTECTION, pair_id))
     # Keep the split's affected scopes in the protected record. A reviewer
     # resolves each current effect, including holds added after the ending.
     audit.record_event(
@@ -96,6 +101,7 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
         after={"pairs": pairs, "due_at": reviews.format_due_at(item.due_at), "owner_roster": item.owner_roster,
                "affected_registry_work": affected},
     )
+    audit.record_held_work(actor, work, request_id=request_id)
     return revision, item.name
 
 
@@ -358,6 +364,7 @@ def decide_review(payload, practice, request_id, *, tokens):
     if receipt["charge_state"] == "released":
         charge_reconciliation.release_pair_work(actor, pair, affected["charge_work"], event_id, request_id=request_id)
     frappe.db.set_value(REVIEW, case.name, {"state": receipt["status"], "revision": receipt["review_revision"]})
+    audit.record_held_work(actor, [(REVIEW, case.name), (same_person.PAIR_PROTECTION, pair.name)], request_id=request_id)
     if before:
         after = effects.snapshot_flags(practice, refresh_parties, day)
         effects.record_split_refreshes(actor, before, after, event_id, tokens=tokens, request_id=request_id)

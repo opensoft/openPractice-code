@@ -196,6 +196,77 @@ class RegistryRecoveryTests(TestCase):
         self.assertEqual(self.store.records, before)
         self.assertEqual(self.store.pending, {})
 
+    def test_signed_work_checkpoint_rejects_stale_split_charge_and_dispatch_rows(self):
+        records = {
+            ("Registry Pair Protection", "synthetic-split-pair"): {
+                "state": "open", "charge_state": "held", "party_a": "party-first", "party_b": "party-second",
+                "split_review": "synthetic-split-review", "signer": None, "decision_event": None, "decision_digest": None,
+            },
+            ("Registry Charge Reconciliation", "synthetic-charge-work"): {
+                "patient_a": PATIENT, "patient_b": GUARANTOR, "service_on": "2025-04-17",
+                "fact_ref": "synthetic-secret-source-ref", "kind": "same_date", "owner_roster": self.actor.roster_id,
+                "state": "held", "filing_on": "2026-04-17", "escalated_on": None, "audit_event": "synthetic-charge-origin",
+            },
+            ("Registry Owner Notice Work", "synthetic-notice-work"): {
+                "review": "synthetic-owner-review", "recipient_party": GUARANTOR, "owner_roster": self.actor.roster_id,
+                "status": "delivery_indeterminate", "notice_event": "synthetic-notice-origin", "due_at": "2026-04-17 09:22:34",
+                "attempt_id": "synthetic-notice-attempt", "dispatch_event": "synthetic-dispatch-event",
+            },
+        }
+        self.store.records.update({
+            key: {**data, "practice": self.practice, "name": key[1]} for key, data in records.items()
+        })
+        audit.record_held_work(self.actor, records, request_id="synthetic-recovery-checkpoint")
+        audit.commit_and_anchor(self.practice)
+        sequence, digest = audit.verified_checkpoint(self.practice)
+        point = {"expected_sequence": sequence, "expected_digest": digest}
+        self.store.records["Registry Practice", self.practice] = {"name": self.practice}
+        expected = {self.practice: point}
+        journal = audit._anchor_path(self.practice).read_bytes()
+        for value in (b"2025-04-17", b"synthetic-secret-source-ref", b"synthetic-notice-attempt"):
+            self.assertNotIn(value, journal)
+        for key, field, stale in [
+            (("Registry Pair Protection", "synthetic-split-pair"), "charge_state", "released"),
+            (("Registry Charge Reconciliation", "synthetic-charge-work"), "state", "return_for_finalization"),
+            (("Registry Owner Notice Work", "synthetic-notice-work"), "status", "ready_for_delivery"),
+        ]:
+            with self.subTest(doctype=key[0]):
+                row = self.store.records[key]
+                current = row[field]
+                row[field] = stale
+                with self.assertRaises(recovery.RecoveryUnavailable):
+                    recovery.verify_recovery_ready(expected)
+                self.assertEqual(row[field], stale)
+                row[field] = current
+        self.assertEqual(recovery.replay_registry(self.practice, **point)["replayed_protections"], [])
+        self.assertEqual(recovery.verify_recovery_ready(expected), {"verified_practices": 1})
+        self.store.records["Registry Practice", "synthetic-second-practice"] = {"name": "synthetic-second-practice"}
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.verify_recovery_ready(expected)
+        self.assertEqual(self.store.conf["registry_recovery_quarantine"], 1)
+
+    def test_pre_charge_snapshot_needs_the_protected_database_advance(self):
+        previous = deepcopy(self.store.records)
+        key = ("Registry Charge Reconciliation", "synthetic-charge-work")
+        source = self.audited_value(PATIENT, "synthetic protected charge date")
+        self.store.records[key] = {
+            "practice": self.practice, "name": key[1], "patient_a": PATIENT, "patient_b": GUARANTOR,
+            "service_on": "2025-04-17", "fact_ref": None, "kind": "same_date", "owner_roster": self.actor.roster_id,
+            "state": "held", "filing_on": "2026-04-17", "escalated_on": None, "audit_event": source["value_id"],
+        }
+        audit.record_held_work(self.actor, [key], request_id="synthetic-charge-checkpoint")
+        audit.commit_and_anchor(self.practice)
+        source_database = deepcopy(self.store.records)
+        sequence, digest = audit.verified_checkpoint(self.practice)
+        point = {"expected_sequence": sequence, "expected_digest": digest}
+        self.store.records = previous
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover the restored audit sequence"):
+            recovery.replay_registry(self.practice, **point)
+        self.assertEqual(self.store.records, previous)
+        self.store.records = source_database
+        self.assertEqual(recovery.replay_registry(self.practice, **point)["replayed_protections"], [])
+        self.assertEqual(self.store.records[key]["state"], "held")
+
     def test_replays_exact_removal_with_original_events_and_keeps_quarantine(self):
         expected, receipt, patient_ref, guarantor_ref, _ = self.prepare_older_snapshot()
         anchored = audit._anchor_path(self.practice).read_bytes()

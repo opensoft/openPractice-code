@@ -2256,18 +2256,20 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     """Restore a real encrypted snapshot and reapply later protective decisions."""
     from subprocess import check_output, run
     from tempfile import TemporaryDirectory
+    from unittest import TestCase
 
     import frappe
     from werkzeug.test import Client
     from werkzeug.wrappers import Response
 
-    from open_practice.registry import audit, patients, privacy, protective_effects, recovery
+    from open_practice.registry import audit, charge_reconciliation, patients, privacy, protective_effects, recovery
     from open_practice.registry.api.v1 import _handle_key, _practice_day
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
 
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     practice = scope["practice_id"]
+    checks = TestCase()
     sites_path = Path(sites_path).resolve()
     bench_dir = sites_path.parent
 
@@ -2314,6 +2316,18 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         except RegistryAccessDenied:
             return
         raise AssertionError("The revoked grant still authorizes its original scope.")
+
+    def capture_source_checkpoints(anchor_dir):
+        checkpoints = {}
+        for scope_row in frappe.get_all("Registry Practice", fields=["name"], order_by="name asc"):
+            ref = scope_row.name
+            sequence, digest = audit.verified_checkpoint(ref)
+            checkpoints[ref] = {"expected_sequence": sequence, "expected_digest": digest}
+            source_anchor = audit._anchor_path(ref)
+            target_anchor = anchor_dir / source_anchor.name
+            target_anchor.write_bytes(source_anchor.read_bytes())
+            target_anchor.chmod(0o600)
+        return checkpoints
 
     def bench(site_name, *args):
         run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
@@ -2363,14 +2377,13 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 practice, revoked_grant, operator_roster="synthetic-registered-practice-reader",
             )
             assert_access_revoked()
-            expected_sequence, expected_digest = audit.verified_checkpoint(practice)
+            checkpoints = capture_source_checkpoints(anchor_dir)
+            request = checkpoints[practice]
             source_anchor = audit._anchor_path(practice)
             anchor_bytes = source_anchor.read_bytes()
             assert b"synthetic-recovery-undeliverable" not in anchor_bytes
             assert revoked_user.encode() not in anchor_bytes
             target_anchor = anchor_dir / source_anchor.name
-            target_anchor.write_bytes(anchor_bytes)
-            target_anchor.chmod(0o600)
             recovery_configuration = {
                 "registry_audit_key": frappe.conf.registry_audit_key,
                 "backup_encryption_key": frappe.conf.backup_encryption_key,
@@ -2439,7 +2452,6 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             else:
                 raise AssertionError("The old backup matched the newer independent audit checkpoint.")
 
-            request = {"expected_sequence": expected_sequence, "expected_digest": expected_digest}
             replayed = recovery.replay_registry(practice, **request)
             assert replayed["replayed_tombstones"] == [receipt["tombstone_id"]]
             assert len(replayed["replayed_protections"]) == 2
@@ -2449,9 +2461,12 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert event["actor_id"] == "synthetic-registered-practice-reader"
             assert resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=scope["office_id"],
                                        capability="patient.read")
-            assert audit.verified_checkpoint(practice) == (expected_sequence, expected_digest)
+            assert audit.verified_checkpoint(practice) == (request["expected_sequence"], request["expected_digest"])
             repeated = recovery.replay_registry(practice, **request)
             assert repeated["replayed_tombstones"] == repeated["replayed_protections"] == []
+            assert recovery.verify_recovery_ready(checkpoints) == {"verified_practices": len(checkpoints)}
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover every restored practice"):
+                recovery.verify_recovery_ready({key: head for key, head in checkpoints.items() if key != practice})
             assert not frappe.db.exists("Registry Patient Role", patient["patient_id"])
             assert not frappe.db.exists("Registry Contact Version", {"patient": patient["patient_id"]})
             for ref in refs:
@@ -2492,9 +2507,62 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         assert_quarantine()
         assert target_anchor.read_bytes() == anchor_bytes
+
+        # Additional post-snapshot work contains protected source data. Apply its
+        # newer encrypted recovery point before interpreting the signed work state.
+        frappe.init(site=registrar.site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            audit._lock_practice(practice)
+            target = patients.get_patient(practice, dependent["patient_id"])
+            actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=target["office_id"],
+                                        capability=privacy.RESOLVE_CAPABILITY, for_update=True)
+            work_id = charge_reconciliation._record(
+                actor, (dependent["patient_id"], GUARANTOR_CHILD), "2024-03-19", "same_date", "2027-03-18",
+                tokens=_handle_key(), request_id="synthetic-post-snapshot-charge",
+                fact_ref="synthetic-private-charge-fact",
+            )
+            audit.commit_and_anchor(practice)
+            latest_checkpoints = capture_source_checkpoints(anchor_dir)
+            latest_anchor = target_anchor.read_bytes()
+            assert b"2024-03-19" not in latest_anchor and b"synthetic-private-charge-fact" not in latest_anchor
+        finally:
+            frappe.destroy()
+
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            with checks.assertRaises(recovery.RecoveryUnavailable):
+                recovery.verify_recovery_ready(latest_checkpoints)
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover the restored audit sequence"):
+                recovery.replay_registry(practice, **latest_checkpoints[practice])
+            assert not frappe.db.exists(charge_reconciliation.WORK, work_id)
+        finally:
+            frappe.destroy()
+        assert_quarantine()
+        current_backup = work / "current-enc.sql.gz"
+        bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(current_backup),
+              "--ignore-backup-conf")
+        assert "AES" in check_output(["file", "-b", str(current_backup)], text=True)
+        bench(restored_site, "restore", str(current_backup), "--db-root-password", password)
+        assert_quarantine()
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            assert recovery.verify_recovery_ready(latest_checkpoints) == {"verified_practices": len(latest_checkpoints)}
+            assert frappe.db.get_value(charge_reconciliation.WORK, work_id, "state") == "held"
+            frappe.db.set_value(charge_reconciliation.WORK, work_id, "state", "return_for_finalization")
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "evidence failed verification"):
+                recovery.verify_recovery_ready(latest_checkpoints)
+            assert frappe.db.get_value(charge_reconciliation.WORK, work_id, "state") == "held"
+        finally:
+            frappe.destroy()
+        assert target_anchor.read_bytes() == latest_anchor
     print("PASS: Encrypted pre-delete backup replays the signed removal under HTTP and job quarantine.")
     print("PASS: Encrypted pre-revocation backup denies the revoked scope and preserves the held delivery.")
     print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")
+    print("PASS: Recovery verifies all practice heads and refuses stale or altered post-snapshot charge work.")
 
 
 def check_registration_race(registrar, password, sites_path):

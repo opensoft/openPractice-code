@@ -24,10 +24,12 @@ def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=N
                                              "owner_roster": actor.roster_id})
             audit.record_event(actor, action="reopen_charge_reconciliation", request_id=request_id, subjects=[work],
                                reason_code=kind, after={"work_state": "held", "filing_on": deadline})
+            audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
         elif previous != deadline:
             frappe.db.set_value(WORK, work, "filing_on", deadline)
             audit.record_event(actor, action="advance_charge_filing_threshold", request_id=request_id, subjects=[work],
                                before={"filing_on": previous}, after={"filing_on": deadline})
+            audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
         return work
 
     details = {"service_on": day, "fact_ref": fact_ref, "encounter_ref": encounter_ref,
@@ -44,6 +46,7 @@ def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=N
         "state": "held", "filing_on": filing_on, "service_on": day, "fact_ref": fact_ref,
         "owner_roster": actor.roster_id, "audit_event": event,
     }).insert(ignore_permissions=True, set_name=work)
+    audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
     return work
 
 
@@ -139,6 +142,8 @@ def release_pair_work(actor, pair, references, source_event, *, request_id):
         audit.record_event(actor, action="release_pair_charge_reconciliation", request_id=request_id,
                            subjects=[ref, pair.name, source_event], reason_code="verified_distinct",
                            after={"work_state": "return_for_finalization"})
+    if references:
+        audit.record_held_work(actor, [(WORK, ref) for ref in references], request_id=request_id)
 
 
 def escalate_due(actor, day, *, request_id):
@@ -152,6 +157,8 @@ def escalate_due(actor, day, *, request_id):
         frappe.db.set_value(WORK, ref, "escalated_on", day)
         audit.record_event(actor, action="escalate_charge_at_filing", request_id=request_id, subjects=[ref],
                            after={"escalated_on": day, "work_state": "held"})
+    if due:
+        audit.record_held_work(actor, [(WORK, ref) for ref in due], request_id=request_id)
     return due
 
 

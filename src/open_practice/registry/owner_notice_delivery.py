@@ -76,6 +76,7 @@ def _finish(actor, work, status, outcome, details, request_id):
         after={"attempt_id": work.attempt_id, "status": status, **details},
     )
     frappe.db.set_value(owner_notices.WORK, work.name, {"status": status, "dispatch_event": event})
+    audit.record_held_work(actor, [(owner_notices.WORK, work.name)], request_id=request_id)
     work.status = status
     audit.commit_and_anchor(work.practice)
     return owner_notices.summary(work)
@@ -114,6 +115,7 @@ def dispatch(practice, work_id, *, authenticate, deliver, request_id):
         frappe.db.set_value(owner_notices.WORK, work.name, {
             "attempt_id": attempt_id, "status": _PENDING, "dispatch_event": event,
         })
+        audit.record_held_work(actor, [(owner_notices.WORK, work.name)], request_id=request_id)
         audit.commit_and_anchor(practice)
 
         # The reservation released the lock. Recheck the assignment and the

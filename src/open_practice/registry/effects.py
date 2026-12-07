@@ -71,6 +71,7 @@ def _queue_snapshot(actor, patient, flags, source_event, *, tokens, request_id):
         "doctype": INTENT, "practice": practice, "patient": patient, "kind": SNAPSHOT_REFRESH,
         "source_event": source_event, "audit_event": event,
     }).insert(ignore_permissions=True, set_name=intent)
+    audit.record_held_work(actor, [(INTENT, intent)], request_id=request_id)
 
 
 def record_link_effects(actor, first, second, source_event, *, tokens, request_id):

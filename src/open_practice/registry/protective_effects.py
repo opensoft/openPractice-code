@@ -30,7 +30,10 @@ def _digest_string(value):
 def validate_event(event):
     proof = event["protection"]
     kind = proof.get("kind")
-    if kind == "grant":
+    if kind == "held_work":
+        audit.validate_held_work(event)
+        valid = True
+    elif kind == "grant":
         valid = (set(proof) == {"kind", "record", "binding", "scope_digest"}
                  and _reference(proof["record"]) and _reference(proof["binding"])
                  and _digest_string(proof["scope_digest"]) and event["action"] == REVOKE

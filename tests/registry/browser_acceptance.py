@@ -1083,8 +1083,12 @@ def main():
         manage = "Manage assisted living facilities"
         facility_label = "Synthetic Browser ALF"
         click_method(page, manage, "list_alf_locations")
-        field(page, "Facility name", facility_label)
-        field(page, "Facility address", "1 Synthetic Browser Avenue")
+        for label, value in (("Facility name", facility_label), ("Facility address", "1 Synthetic Browser Avenue")):
+            editor = page.get_by_role("textbox", name=label, exact=True)
+            editor.click()
+            editor.press_sequentially(value)
+            expect(editor).to_have_value(value)
+            editor.press("Tab")
         facility = click_method(page, "Register ALF", "register_alf_location")
         assert facility["contract_status"] == "unknown"
         button(page, "Edit agreement for " + facility_label).click()
@@ -1119,7 +1123,9 @@ def main():
         select_office(page)
         facilities = click_method(page, manage, "list_alf_locations")["locations"]
         assert revised in facilities
-        expect(page.get_by_text("1 Synthetic Browser Avenue · Agreement in place", exact=True)).to_be_visible()
+        expect(page.get_by_role(
+            "group", name=f"{facility_label} 1 Synthetic Browser Avenue · Agreement in place", exact=True,
+        )).to_be_visible()
         button(page, "Back").click()
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]

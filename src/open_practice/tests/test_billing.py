@@ -1,8 +1,11 @@
+import json
+import os
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from claimlab.x837p import parse, validate
@@ -323,3 +326,53 @@ class BillingTest(TestCase):
         response["payload"]["intake"] = {}
         with self.assertRaisesRegex(ValueError, "only the diagnosis billing subset"):
             read_billing_facts(ref, response)
+
+    def test_handoff_rejects_invalid_clinician_signatures(self):
+        ref = "OC-MOCK-FLU-000001"
+        invalid_fields = (
+            {"signer_ref": True},
+            {"signer_ref": " "},
+            {"signer_ref": "x" * 129},
+            {"signed_at": True},
+            {"signed_at": "not-a-date-time"},
+            {"signed_at": "2026-02-30T15:00:00Z"},
+            {"signed_at": "2026-11-20T15:00:00"},
+            {"signed_at": "2026-11-20T15:00:00-07:60"},
+        )
+        for fields in invalid_fields:
+            with self.subTest(fields=fields):
+                response = read_mock_response(ref)
+                response["payload"]["documentation_final"].update(fields)
+                with self.assertRaisesRegex(ValueError, "finalized, signed billing facts"):
+                    read_billing_facts(ref, response)
+
+    def test_handoff_accepts_valid_zoned_clinician_signatures(self):
+        ref = "OC-MOCK-FLU-000001"
+        for timestamp in ("2026-11-20T18:00:00Z", "2026-11-20t11:00:00.00001-07:00"):
+            with self.subTest(timestamp=timestamp):
+                response = read_mock_response(ref)
+                response["payload"]["documentation_final"]["signed_at"] = timestamp
+                self.assertEqual(read_billing_facts(ref, response).diagnoses, ("Z23",))
+
+    @skipUnless(os.environ.get("CLINICAL_FACTS_SCHEMA"), "requires the pinned clinical-facts schema")
+    def test_mock_handoffs_conform_to_the_pinned_clinical_facts_schema(self):
+        from jsonschema import Draft202012Validator
+
+        source = Path(os.environ["CLINICAL_FACTS_SCHEMA"]).read_bytes()
+        self.assertEqual(
+            sha256(source).hexdigest(), "6b2071fe61693d144aa91f4fc68e51d0cd7563d66b5cd2086f281a959f7e69ec",
+        )
+        schema = json.loads(source)
+        Draft202012Validator.check_schema(schema)
+        checker = Draft202012Validator.FORMAT_CHECKER
+        self.assertIn("date-time", checker.checkers)
+        validator = Draft202012Validator(schema, format_checker=checker)
+        registry_ref = registry_flu_encounter_reference(
+            "visit-" + "a" * 64, "2026-11-21", "10:45", "BILLING-TEST-000001",
+        )
+        encounters = (
+            "OC-MOCK-000001", "OC-MOCK-FLU-000025", "OC-MOCK-DESK-000001-20261121T1045", registry_ref,
+        )
+        for encounter in encounters:
+            with self.subTest(encounter=encounter):
+                validator.validate(read_mock_response(encounter))

@@ -77,6 +77,8 @@ def load_site_registry_identity(subscriber_ref, *, service_dates=()):
         raise ValueError("The registry binding has no eligible patient identity.")
     return {
         "binding_sha256": registry_binding_fingerprint(practice, patient),
+        "practice_id": practice,
+        "office_id": role.office,
         "legal_name_key": party.legal_name_key,
         "birth_date": str(party.birth_date),
         "administrative_sex": role.administrative_sex,

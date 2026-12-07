@@ -3629,6 +3629,65 @@ def configure_novitas_fixture(frappe, practice_id, patient_id):
     return config, config_path, original, roster_path
 
 
+def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case):
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+
+    frozen = json.loads(batch.frozen_billing)
+    assert frozen.pop("registry_scope") == [[scope["practice_id"], scope["office_id"]]]
+    with patch.dict(frappe.flags, in_test=False):
+        frappe.set_user(OTHER_REGISTRAR)
+        try:
+            assert "OpenPractice Billing Evidence" in frappe.get_roles()
+            frappe.local.response = frappe._dict()
+            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+                download_837p(batch.name)
+            assert "filecontent" not in frappe.local.response
+            outside = frappe.get_doc(batch.doctype, batch.name)
+            outside.portal_reference = "SYNTHETIC-OUTSIDE-SCOPE"
+            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+                outside.save()
+            assert not frappe.db.get_value(batch.doctype, batch.name, "portal_reference")
+            assert not frappe.db.exists(
+                "OpenPractice Reconstruction Event", {"submission": batch.name, "performed_by": OTHER_REGISTRAR},
+            )
+        finally:
+            frappe.set_user(REGISTRAR)
+
+        active_grants = frappe.get_all("Registry Staff Grant", filters={
+            "roster_binding": "synthetic-registered-practice-roster", "capability": "patient.read", "active": 1,
+        }, pluck="name")
+        assert active_grants
+        for grant in active_grants:
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+        try:
+            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+                download_837p(batch.name)
+        finally:
+            for grant in active_grants:
+                frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+
+        # Exercise records released before the frozen record stored explicit office scope.
+        frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", json.dumps(frozen))
+        try:
+            with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
+                download_837p(batch.name)
+                assert frappe.local.response["filecontent"] == payload
+                # A legacy manual case can retain an approved registry binding without a booking.
+                frappe.db.set_value(case.doctype, case.name, "source_appointment", None)
+                try:
+                    download_837p(batch.name)
+                    assert frappe.local.response["filecontent"] == payload
+                finally:
+                    frappe.db.set_value(case.doctype, case.name, "source_appointment", case.source_appointment)
+                frappe.set_user(OTHER_REGISTRAR)
+                with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+                    download_837p(batch.name)
+        finally:
+            frappe.set_user(REGISTRAR)
+            frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", batch.frozen_billing)
+    print("PASS: Frozen registry claims preserve office scope for reconstruction and upload evidence")
+
+
 def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path, password):
     from unittest import TestCase
 
@@ -3667,7 +3726,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
             with patch.dict(frappe.conf, config):
                 frappe.set_user("Administrator")
                 frappe.get_doc("User", REGISTRAR).add_roles("OpenPractice Test Biller", "OpenPractice Billing Evidence")
-                frappe.get_doc("User", OTHER_REGISTRAR).add_roles("OpenPractice Test Biller")
+                frappe.get_doc("User", OTHER_REGISTRAR).add_roles("OpenPractice Test Biller", "OpenPractice Billing Evidence")
                 settings = frappe.get_single("OpenPractice EDI Settings")
                 settings.update({**FLU_SETTINGS, "first_interchange_control": 710_001})
                 settings.save()
@@ -3821,7 +3880,9 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
                     download_837p(batch.name)
                 assert frappe.local.response["filecontent"] == payload
-                verify_novitas_report_import(TestCase(), batch, payload, REGISTRAR, OTHER_REGISTRAR)
+                checks = TestCase()
+                check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
+                verify_novitas_report_import(checks, batch, payload, REGISTRAR, OTHER_REGISTRAR)
                 print("PASS: Matching raw 999 and 277CA were retained against the frozen Colorado 837P")
         finally:
             write_bench_site_config(config_path, original_config)

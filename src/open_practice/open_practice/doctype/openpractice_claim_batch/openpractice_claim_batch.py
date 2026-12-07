@@ -10,9 +10,13 @@ from frappe.model.document import Document
 from frappe.utils import now_datetime
 
 from open_practice.billing import prepare_test_batch, validate_test_batch
+from open_practice.desk_billing import DESK_APPOINTMENT
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
 from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment
-from open_practice.site import load_site_registry_identity, load_site_roster, require_test_site
+from open_practice.registry.context import RegistryAccessDenied
+from open_practice.registry.frappe_context import resolve_staff_actor
+from open_practice.site import load_site_registry_identity, load_site_roster, registry_binding_fingerprint, require_test_site
 
 
 class OpenPracticeClaimBatch(Document):
@@ -76,6 +80,10 @@ class OpenPracticeClaimBatch(Document):
 
         if roster:
             billing["synthetic_roster"] = {"approval_reference": roster.approval_reference, "sha256": roster.sha256}
+        billing["registry_scope"] = sorted({
+            (identity["practice_id"], identity["office_id"])
+            for identity in registry_identities.values() if identity is not None
+        })
         self.frozen_billing = json.dumps(billing, separators=(",", ":"))
         snapshot = frappe.get_doc(
             doctype="OpenPractice Claim PHI Snapshot",
@@ -104,6 +112,7 @@ class OpenPracticeClaimBatch(Document):
     def before_update_after_submit(self):
         require_test_site()
         previous = self.get_doc_before_save()
+        _require_frozen_registry_access(previous)
         if previous.portal_reference and self.portal_reference != previous.portal_reference:
             frappe.throw("The recorded portal transmission reference is fixed for this submission.")
         if not self.portal_reference:
@@ -125,6 +134,55 @@ class OpenPracticeClaimBatch(Document):
             self.portal_result = "Accepted"
         else:
             self.portal_result = "Awaiting acknowledgments"
+
+
+def _legacy_registry_scope(batch):
+    # Older submissions have the released case links, but no scope in the frozen record.
+    cases = frappe.get_all(
+        "OpenPractice Billing Case", filters={"claim_batch": batch.name},
+        fields=["source_appointment", "registry_binding_sha256", "chart_encounter_ref"],
+    )
+    if not cases or len(cases) != batch.claim_count:
+        raise RegistryAccessDenied()
+    scopes = set()
+    unresolved = set()
+    for case in cases:
+        booking = frappe.db.get_value(
+            DESK_APPOINTMENT, case.source_appointment, ["registry_practice", "registry_office"],
+        ) if case.source_appointment else None
+        if booking and all(booking):
+            scopes.add(tuple(booking))
+        elif case.registry_binding_sha256:
+            unresolved.add(case.registry_binding_sha256)
+        elif (case.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
+            raise RegistryAccessDenied()
+    if unresolved:
+        # Legacy manual cases may have a verified registry binding and no booking.
+        for row in frappe.get_all("Registry Patient Role", fields=["name", "practice", "office"]):
+            fingerprint = registry_binding_fingerprint(row.practice, row.name)
+            if fingerprint in unresolved:
+                scopes.add((row.practice, row.office))
+                unresolved.remove(fingerprint)
+        if unresolved:
+            raise RegistryAccessDenied()
+    return sorted(scopes)
+
+
+def _require_frozen_registry_access(batch):
+    try:
+        scope = json.loads(batch.frozen_billing).get("registry_scope")
+        if scope is None:
+            scope = _legacy_registry_scope(batch)
+        for practice, office in scope:
+            if not practice or not office:
+                raise RegistryAccessDenied()
+            resolve_staff_actor(
+                frappe.session.user, practice_id=practice, office_id=office,
+                capability="patient.read", for_update=True,
+            )
+    except (AttributeError, RegistryAccessDenied, TypeError, ValueError):
+        frappe.flags.disable_traceback = True
+        frappe.throw("The frozen submission is unavailable in your registry scope.", frappe.PermissionError)
 
 
 def _read_frozen_pair(batch):
@@ -166,6 +224,7 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
     if (batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing
             or not batch.portal_reference or not batch.file_sha256 or batch.upload_file_sha256 != batch.file_sha256):
         frappe.throw("Record the Novitasphere transmission for this released submission first.")
+    _require_frozen_registry_access(batch)
     if not report_base64 or len(report_base64) > 4 * ((MAX_REPORT_BYTES + 2) // 3):
         frappe.throw("The X12 report is empty or too large.")
     try:
@@ -217,6 +276,7 @@ def download_837p(name: str):
     frappe.only_for("OpenPractice Billing Evidence")
     if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
         frappe.throw("Release the claim batch before downloading its 837P.")
+    _require_frozen_registry_access(batch)
     payload = _read_frozen_pair(batch)
     if sha256(payload).hexdigest() != batch.file_sha256:
         frappe.throw("The stored claim export does not match its release digest.")

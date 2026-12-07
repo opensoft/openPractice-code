@@ -4,14 +4,14 @@ import 'package:patient_portal/healthlinc.dart';
 import 'package:patient_portal/visit_help.dart';
 
 void main() {
-  testWidgets('practice help remains available without a visit', (
+  testWidgets('formatted practice contacts can be called without a visit', (
     tester,
   ) async {
     final calls = <Uri>[];
     await tester.pumpWidget(
       MaterialApp(
         home: VisitHelp(
-          schedulingPhone: '+13035550120',
+          schedulingPhone: '+1 (303) 555-0120',
           billingPhone: '+13035550121',
           callPractice: calls.add,
         ),
@@ -85,6 +85,9 @@ void main() {
     for (final destination in [
       null,
       'http://healthlinc.example.test/app',
+      'https://healthlinc.example.test/app with spaces',
+      'https://healthlinc.example.test/app\n',
+      r'https://healthlinc.example.test\app',
       'https://person:secret@healthlinc.example.test/app',
       'https://healthlinc.example.test/app?patient=synthetic',
       'https://healthlinc.example.test/app#session',

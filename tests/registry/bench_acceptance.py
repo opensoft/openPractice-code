@@ -2004,7 +2004,7 @@ def check_status(label, status, expected):
         raise AssertionError(f"{label}: returned HTTP {status}, expected {allowed}.")
 
 
-def check_http(base_url, site, sites_path):
+def check_http(base_url, site, sites_path, idle_expiry):
     password = read_password()
     target = urlparse(base_url)
     if (
@@ -2146,6 +2146,78 @@ def check_http(base_url, site, sites_path):
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
+    check_idle_expiry(registrar, password, sites_path, idle_expiry)
+
+
+def set_disposable_idle_expiry(frappe, expiry):
+    settings = frappe.get_single("System Settings")
+    settings.session_expiry = expiry
+    settings.save()
+    frappe.db.commit()
+    assert frappe.sessions.get_expiry_period() == expiry
+
+
+def check_idle_expiry(registrar, password, sites_path, expected_expiry):
+    import frappe
+
+    from open_practice.registry.audit import verify_practice
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    frappe.set_user("Administrator")
+    try:
+        require_disposable_site(frappe)
+        actual_expiry = frappe.sessions.get_expiry_period()
+        assert actual_expiry == expected_expiry, (
+            f"Expected the pinned registry idle policy {expected_expiry}, found {actual_expiry}."
+        )
+        identity = {"practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Idle Session Case"},
+                    "birth_date": SYNTHETIC_DOB}
+        match = api_ok(registrar, "search_candidates", identity)
+        patient = api_ok(registrar, "register_patient", {
+            **identity, "office_id": OFFICE_A, "registration_mode": "new_party", "match_check": match["match_check"],
+            "administrative_sex": "unknown",
+        }, key="synthetic-idle-expiry-registration")
+        subject = {"practice_id": PRACTICE_A, "patient_id": patient["patient_id"]}
+        change = {**subject, "expected_revision": patient["revision"], "changes": {"preferred_language": "es"}}
+
+        # Use a short real interval only on the disposable site. Keep the active
+        # control above the engine's half-window refresh threshold.
+        short_expiry = 16
+        set_disposable_idle_expiry(frappe, f"00:00:{short_expiry}")
+        try:
+            idle_read, idle_write, active = (HttpSession(registrar.base_url, registrar.site) for _ in range(3))
+            for session in (idle_read, idle_write, active):
+                session.login(REGISTRAR, password)
+                assert api_ok(session, "read_patient", subject)["revision"] == patient["revision"]
+            idle_at = monotonic()
+            sleep(short_expiry * 0.65)
+            assert api_ok(active, "read_patient", subject)["revision"] == patient["revision"]
+            before = verify_practice(PRACTICE_A)
+            frappe.db.commit()
+            sleep(max(0, idle_at + short_expiry + 1 - monotonic()))
+
+            for session, operation, request in ((idle_read, "read_patient", subject),
+                                                (idle_write, "update_patient", change)):
+                status, response = session.request(
+                    "POST", f"{REGISTRY_API}.{operation}", {"request": request}, csrf=session.csrf,
+                    idempotency_key="synthetic-idle-denied-write" if operation == "update_patient" else None,
+                )
+                check_status(f"idle named session cannot {operation}", status, (401, 403))
+                assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+                body = json.dumps(response)
+                assert patient["patient_id"] not in body and "Synthetic Idle Session Case" not in body
+                assert SYNTHETIC_DOB not in body and '"result"' not in body
+            assert verify_practice(PRACTICE_A) == before, "An expired request changed the anchored registry trail."
+            frappe.db.commit()
+            control = api_ok(active, "read_patient", subject)
+            assert control["revision"] == patient["revision"]
+            assert control["preferred_language"] == patient["preferred_language"]
+        finally:
+            set_disposable_idle_expiry(frappe, expected_expiry)
+        print("PASS: Idle Frappe sessions cannot read or write the registry while recent activity keeps a session valid")
+    finally:
+        frappe.destroy()
 
 
 
@@ -5727,6 +5799,7 @@ def main():
     setup_parser.add_argument("--sites-path", required=True)
     http_parser = modes.add_parser("http")
     http_parser.add_argument("--base-url", required=True)
+    http_parser.add_argument("--idle-expiry", required=True)
     http_parser.add_argument("--sites-path", required=True)
     for command in (seed_parser, setup_parser, http_parser):
         command.add_argument("--site", choices=(SITE,), required=True)
@@ -5737,7 +5810,7 @@ def main():
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)
     else:
-        check_http(args.base_url, args.site, args.sites_path)
+        check_http(args.base_url, args.site, args.sites_path, args.idle_expiry)
 
 
 if __name__ == "__main__":

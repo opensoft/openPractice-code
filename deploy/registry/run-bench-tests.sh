@@ -32,6 +32,7 @@ redis_image=$(lock_value redis)
 expected_frappe=$(lock_value frappe_version)
 expected_python=$(lock_value python_version)
 expected_bench=$(lock_value bench_version)
+idle_expiry=$(lock_value idle_expiry)
 expected_apps=$(awk '
   /^  site_apps:[[:space:]]*$/ { listing=1; next }
   listing && /^    - / { sub(/\r$/, "", $2); print $2; next }
@@ -192,7 +193,7 @@ fi
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   -H "X-Frappe-Site-Name: $site" http://127.0.0.1:8000/api/method/ping >/dev/null
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py http \
-  --base-url http://127.0.0.1:8000 --site "$site" --sites-path "$bench_path/sites"
+  --base-url http://127.0.0.1:8000 --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
 printf '%s\n' 'Fresh install, migration, scoped database and HTTP acceptance passed.'
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then

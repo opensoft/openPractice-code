@@ -19,7 +19,18 @@ bench --site "$source_site" execute open_practice.registry.audit.verified_checkp
   --kwargs '{"practice_id":"practice-reference"}'
 ```
 
-Take a full Frappe database backup with backup encryption enabled. Confirm that the result is encrypted before transferring it. The pinned Bench rehearsal verifies the encrypted dump, imports it into a fresh synthetic site, and verifies that Frappe reseals the file after import. Keep the database backup and the configuration backup in their approved storage. Configuration material can contain credentials.
+Before taking a full native Frappe backup, check the source site's backup encryption setting and key. For new native backups, use a randomly generated 32-byte key encoded as 64 hexadecimal characters. Frappe v15 passes the key as a GnuPG command argument. The preflight rejects values the native command can misinterpret, including a leading dash. Keep the original key for any prior protected backups.
+
+~~~sh
+bench --site "$source_site" execute open_practice.registry.recovery.check_database_backup_settings
+~~~
+
+Run native backup in private staging storage. Before transferring the database dump, authenticate its output with the configured key. The Bench command returns verification status and discards decrypted bytes. Use only verified output for transfer or recovery. Keep the configuration backup in separately approved storage because it can contain credentials. The pinned rehearsal imports the encrypted database backup into a synthetic site and verifies that Frappe reseals it after import.
+
+~~~sh
+bench --site "$source_site" execute open_practice.registry.recovery.verify_database_backup_encryption \
+  --kwargs '{"path":"/approved/private-staging/database-enc.sql.gz"}'
+~~~
 
 ## Provision a registrar for a bound practice
 

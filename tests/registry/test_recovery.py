@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
+from subprocess import DEVNULL, PIPE
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -21,6 +22,57 @@ with patch.dict("sys.modules", {"frappe": Mock()}):
 GRANT = "synthetic-revoked-grant"
 BINDING = "synthetic-revoked-roster"
 WORK = "b" * 64
+
+
+class DatabaseBackupVerificationTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.archive = Path(folder.name).resolve() / "synthetic-enc.sql.gz"
+        self.archive.write_bytes(b"synthetic backup fixture")
+        self.secret = "a" * 64
+        self.site = SimpleNamespace(
+            conf={"backup_encryption_key": self.secret},
+            local=SimpleNamespace(request=None, job=None),
+            get_system_settings=Mock(return_value=1),
+        )
+        self.enterContext(patch.object(recovery, "frappe", self.site))
+
+    def test_preflight_requires_native_encryption_and_compatible_key(self):
+        self.assertEqual(recovery.check_database_backup_settings(), {"encryption": "configured"})
+        self.site.get_system_settings.return_value = 0
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.check_database_backup_settings()
+        self.site.get_system_settings.return_value = 1
+        for value in (None, "", "-" + self.secret, self.secret + " space", self.secret + "\n"):
+            self.site.conf["backup_encryption_key"] = value
+            with self.subTest(value_type=type(value).__name__), self.assertRaises(recovery.RecoveryUnavailable):
+                recovery.check_database_backup_settings()
+
+    def test_verification_requires_authenticated_aes_and_emits_only_status(self):
+        good = b"[GNUPG:] DECRYPTION_INFO 2 9 0\n[GNUPG:] DECRYPTION_OKAY\n[GNUPG:] GOODMDC\n"
+        with patch.object(recovery, "run", return_value=SimpleNamespace(returncode=0, stderr=good)) as gpg:
+            self.assertEqual(recovery.verify_database_backup_encryption(str(self.archive)),
+                             {"encryption": "verified"})
+            args = gpg.call_args.args[0]
+            self.assertIn("--passphrase-fd", args)
+            self.assertNotIn(self.secret, args)
+            self.assertEqual(gpg.call_args.kwargs["input"], (self.secret + "\n").encode())
+            self.assertEqual(gpg.call_args.kwargs["stdout"], DEVNULL)
+            self.assertEqual(gpg.call_args.kwargs["stderr"], PIPE)
+            for returncode, status in ((1, good), (0, good.replace(b"GOODMDC", b"NOMDC")),
+                                       (0, good.replace(b"2 9 0", b"2 3 0")), (0, b"")):
+                gpg.return_value = SimpleNamespace(returncode=returncode, stderr=status)
+                with self.subTest(returncode=returncode, status=status), self.assertRaises(recovery.RecoveryUnavailable):
+                    recovery.verify_database_backup_encryption(str(self.archive))
+
+    def test_offline_commands_reject_http_and_jobs(self):
+        for attr in ("request", "job"):
+            with patch.object(self.site.local, attr, object()):
+                with self.assertRaises(recovery.RecoveryUnavailable):
+                    recovery.check_database_backup_settings()
+                with self.assertRaises(recovery.RecoveryUnavailable):
+                    recovery.verify_database_backup_encryption(str(self.archive))
 
 
 class RestoredStore(RedactionStore):

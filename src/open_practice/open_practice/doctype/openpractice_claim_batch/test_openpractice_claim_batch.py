@@ -27,6 +27,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
             roster_file.write(SYNTHETIC_ROSTER_CSV)
         self.addCleanup(roster_path.unlink, missing_ok=True)
         roster_config = patch.dict(frappe.conf, {
+            "open_practice_novitas_test": 1,
             "open_practice_novitas_roster_mode": "approved-synthetic",
             "open_practice_novitas_roster_approval": "LOCAL-E2E",
         })

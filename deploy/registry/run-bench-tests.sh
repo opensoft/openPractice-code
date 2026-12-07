@@ -91,13 +91,22 @@ printf 'Source revision: %s\n' "$(git rev-parse HEAD)"
 printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %s\nTLS proxy image: %s\n' \
   "$platform" "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"
 
-# Limit the build context to installable source. Inject the HTTP probe only
-# into the disposable bench after the app is installed.
-cp pyproject.toml "$work/"
-cp -R src "$work/"
-docker build --platform "$platform" --pull \
-  --file deploy/registry/Bench.Dockerfile \
-  --build-arg "BENCH_IMAGE=$base_image" --tag "$test_image" "$work"
+if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+  # Test the same image recipe that packages the registry for PracticeLab.
+  docker build --platform "$platform" --pull \
+    --file deploy/practicelab/Dockerfile \
+    --build-arg "FRAPPE_BASE_IMAGE=$base_image" \
+    --build-arg INCLUDE_REGISTRY_STAFF=1 --tag "$test_image" .
+  printf 'PracticeLab registry image ID: %s\n' "$(docker image inspect --format '{{.Id}}' "$test_image")"
+else
+  # Limit the standalone context to installable source. The HTTP probe is
+  # injected into the disposable bench after the app is installed.
+  cp pyproject.toml "$work/"
+  cp -R src "$work/"
+  docker build --platform "$platform" --pull \
+    --file deploy/registry/Bench.Dockerfile \
+    --build-arg "BENCH_IMAGE=$base_image" --tag "$test_image" "$work"
+fi
 
 export REGISTRY_DB_ROOT_PASSWORD
 REGISTRY_DB_ROOT_PASSWORD=$(openssl rand -hex 24)
@@ -110,7 +119,6 @@ fi
 browser_port=()
 network_options=(--internal)
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
-  test -f "$work/src/open_practice/public/registry_staff/flutter_bootstrap.js"
   browser_port=(-p 127.0.0.1::8443)
   network_options=()
 fi

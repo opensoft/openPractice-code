@@ -2147,7 +2147,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
-    check_idle_expiry(registrar, password, sites_path, idle_expiry)
+    check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
 
 
 def set_disposable_idle_expiry(frappe, expiry):
@@ -2163,13 +2163,13 @@ def set_disposable_idle_expiry(frappe, expiry):
     assert get_expiry_period() == f"{expiry}:00"
 
 
-def check_idle_expiry(registrar, password, sites_path, expected_expiry):
+def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
     import frappe
     from frappe.sessions import get_expiry_in_seconds, get_expiry_period
 
     from open_practice.registry.audit import verify_practice
 
-    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
     frappe.set_user("Administrator")
     try:
@@ -2178,6 +2178,8 @@ def check_idle_expiry(registrar, password, sites_path, expected_expiry):
         assert actual_expiry == f"{expected_expiry}:00", (
             f"Expected the pinned registry idle policy {expected_expiry}, found {actual_expiry}."
         )
+        registrar = HttpSession(base_url, site)
+        registrar.login(REGISTRAR, password)
         identity = {"practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Idle Session Case"},
                     "birth_date": SYNTHETIC_DOB}
         match = api_ok(registrar, "search_candidates", identity)
@@ -2193,7 +2195,7 @@ def check_idle_expiry(registrar, password, sites_path, expected_expiry):
         set_disposable_idle_expiry(frappe, "00:01")
         try:
             short_expiry = get_expiry_in_seconds()
-            idle_read, idle_write, active = (HttpSession(registrar.base_url, registrar.site) for _ in range(3))
+            idle_read, idle_write, active = (HttpSession(base_url, site) for _ in range(3))
             for session in (idle_read, idle_write, active):
                 session.login(REGISTRAR, password)
                 assert api_ok(session, "read_patient", subject)["revision"] == patient["revision"]

@@ -181,6 +181,35 @@ def require_disposable_site(frappe, *, allow_recovery=False):
         raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
 
 
+def verify_registry_schema(frappe):
+    leading_indexes = {
+        "Registry Practice": {"setup_source"},
+        "Registry Office": {"practice"},
+        "Registry Party": {"practice", "legal_name_key", "birth_date"},
+        "Registry Roster Binding": {"practice", "user"},
+        "Registry Staff Grant": {"roster_binding"},
+        "Registry Audit Event": {"practice", "sequence"},
+        "Registry Own Record Review": {"practice"},
+        "Registry Boundary Intent": {"practice", "patient"},
+    }
+    installed = frappe.get_all("DocType", filters={"module": "Open Practice", "name": ["like", "Registry %"]},
+                               pluck="name")
+    assert leading_indexes.keys() <= set(installed)
+    for doctype in installed:
+        meta = frappe.get_meta(doctype)
+        assert not (meta.permissions or meta.allow_import or meta.get("allow_guest_to_view")), (
+            f"{doctype} unexpectedly enables direct registry access."
+        )
+    indexes = set(frappe.db.sql(
+        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND SEQ_IN_INDEX = 1"
+    ))
+    missing = {(doctype, field) for doctype, fields in leading_indexes.items() for field in fields
+               if (f"tab{doctype}", field) not in indexes}
+    assert not missing, f"Missing registry lookup indexes: {sorted(missing)}"
+    print("PASS: Installed registry schema preserves lookup indexes and private DocType defaults")
+
+
 def seed(site, sites_path, idle_expiry):
     """Use real Frappe document validation and the running site database."""
     import frappe
@@ -197,6 +226,7 @@ def seed(site, sites_path, idle_expiry):
     try:
         require_disposable_site(frappe)
         assert set(frappe.get_installed_apps()) == {"frappe", APP_NAME}
+        verify_registry_schema(frappe)
         assert not frappe.conf.get("ignore_csrf")
         set_disposable_idle_expiry(frappe, idle_expiry)
         assert frappe.db.exists("Role", SETUP_ROLE)
@@ -394,6 +424,7 @@ def verify_setup_binding(site, sites_path):
     frappe.set_user("Administrator")
     try:
         require_disposable_site(frappe)
+        verify_registry_schema(frappe)
         setup = frappe.get_doc("OpenPractice Practice Setup", LEGACY_SETUP)
         original = (setup.office_name, setup.office_address, setup.legal_entity_name,
                     setup.openhr_site, setup.openhr_company)

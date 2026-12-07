@@ -68,6 +68,7 @@ def render_appointment_calendar(
             not isinstance(location, str)
             or not location.strip()
             or re.search(r"[\x00-\x1f\x7f@]|://|www\.", location, re.I)
+            or re.match(r"\s*(?:[/\\?]|\.{1,2}[/\\]|[a-z][a-z0-9+.-]*:\S)", location, re.I)
         ):
             raise ValueError("The calendar location must be a public site label.")
         escaped = location.replace("\\", "\\\\").replace(",", "\\,").replace(";", "\\;")

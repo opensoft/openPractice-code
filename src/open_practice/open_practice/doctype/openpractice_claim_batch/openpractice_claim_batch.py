@@ -199,17 +199,44 @@ _ACK_DOCTYPE = "OpenPractice Claim Acknowledgment"
 _ACCEPTED_FILE = {"Accepted", "Accepted with errors"}
 
 
-def _recorded_acknowledgments(batch):
+def _read_released_payload(batch):
+    outbound = _read_frozen_pair(batch)
+    if sha256(outbound).hexdigest() != batch.file_sha256:
+        frappe.throw("The stored claim export does not match its release digest.")
+    return outbound
+
+
+def _decode_x12_report(report_base64):
+    if not report_base64 or len(report_base64) > 4 * ((MAX_REPORT_BYTES + 2) // 3):
+        raise ValueError("The X12 report is empty or too large.")
+    try:
+        return b64decode(report_base64, validate=True)
+    except (Base64Error, ValueError):
+        raise ValueError("Supply the original X12 report bytes.") from None
+
+
+def _recorded_acknowledgments(batch, outbound=None):
     records = frappe.db.get_values(
         _ACK_DOCTYPE, {"submission": batch.name},
-        ["name", "report_type", "portal_reference", "outbound_sha256", "report_sha256", "status", "scope"],
+        ["report_type", "portal_reference", "outbound_sha256", "report_sha256", "status", "scope", "report_base64"],
         as_dict=True, for_update=True,
     )
+    if records and outbound is None:
+        outbound = _read_released_payload(batch)
+    invalid_evidence = "The saved acknowledgment evidence is inconsistent with this submission."
     results = {}
     for row in records:
         if (row.report_type not in {"999", "277CA"} or row.report_type in results
                 or row.portal_reference != batch.portal_reference or row.outbound_sha256 != batch.file_sha256):
-            frappe.throw("The saved acknowledgment evidence is inconsistent with this submission.")
+            frappe.throw(invalid_evidence)
+        try:
+            report = correlate_acknowledgment(outbound, _decode_x12_report(row.report_base64))
+        except ValueError:
+            frappe.throw(invalid_evidence)
+        if (report.kind, report.report_sha256, report.status, report.scope) != (
+            row.report_type, row.report_sha256, row.status, row.scope,
+        ):
+            frappe.throw(invalid_evidence)
         results[row.report_type] = row
     return results
 
@@ -225,22 +252,13 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
             or not batch.portal_reference or not batch.file_sha256 or batch.upload_file_sha256 != batch.file_sha256):
         frappe.throw("Record the Novitasphere transmission for this released submission first.")
     _require_frozen_registry_access(batch)
-    if not report_base64 or len(report_base64) > 4 * ((MAX_REPORT_BYTES + 2) // 3):
-        frappe.throw("The X12 report is empty or too large.")
+    outbound = _read_released_payload(batch)
     try:
-        report = b64decode(report_base64, validate=True)
-    except (Base64Error, ValueError):
-        frappe.throw("Supply the original X12 report bytes.")
-
-    outbound = _read_frozen_pair(batch)
-    if sha256(outbound).hexdigest() != batch.file_sha256:
-        frappe.throw("The stored claim export does not match its release digest.")
-    try:
-        acknowledgment = correlate_acknowledgment(outbound, report)
+        acknowledgment = correlate_acknowledgment(outbound, _decode_x12_report(report_base64))
     except ValueError as error:
         frappe.throw(str(error))
 
-    evidence = _recorded_acknowledgments(batch)
+    evidence = _recorded_acknowledgments(batch, outbound)
     file_evidence = evidence.get("999")
     if acknowledgment.kind == "277CA" and (not file_evidence or file_evidence.status not in _ACCEPTED_FILE):
         frappe.throw("Record the matching accepted 999 before the 277CA.")
@@ -277,9 +295,7 @@ def download_837p(name: str):
     if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
         frappe.throw("Release the claim batch before downloading its 837P.")
     _require_frozen_registry_access(batch)
-    payload = _read_frozen_pair(batch)
-    if sha256(payload).hexdigest() != batch.file_sha256:
-        frappe.throw("The stored claim export does not match its release digest.")
+    payload = _read_released_payload(batch)
     frappe.get_doc(
         doctype="OpenPractice Reconstruction Event",
         submission=batch.name,

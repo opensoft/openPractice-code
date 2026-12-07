@@ -13,7 +13,9 @@ OPENHR = os.environ.get("PRACTICELAB_OPENHR_TEST_URL", "http://127.0.0.1:8010").
 API = "/api/method/open_practice.frappe_practice_onboarding."
 COMPANY = "/api/resource/Company"
 REQUEST_FIELD = "custom_openpractice_request_id"
-SYNTHETIC_NPI = "1234567893"
+MOCK_REGISTRY_NPI = "1234567893"
+SYNTHETIC_NPI = "S1992677330"
+SYNTHETIC_PRACTICE = "Synthetic Brett PracticeLab T13 LLC"
 REGISTRY_DETAILS = {
     "office_name": "Synthetic Solo Office",
     "legal_entity_name": "Synthetic Solo LLC",
@@ -62,7 +64,7 @@ def save_practice(page, office, company, practice_type):
 
 def verify_npi_lookup(page):
     def lookup(route):
-        assert route.request.post_data_json == {"npi": SYNTHETIC_NPI}
+        assert route.request.post_data_json == {"npi": MOCK_REGISTRY_NPI}
         route.fulfill(json={"message": {"match": "organization", "fields": REGISTRY_DETAILS}})
 
     def search(route):
@@ -70,7 +72,7 @@ def verify_npi_lookup(page):
             "practice_name": "Synthetic Solo", "city": "Denver", "region": "CO", "postal_code": "",
         }
         route.fulfill(json={"message": {"matches": [
-            {"npi": SYNTHETIC_NPI, "fields": REGISTRY_DETAILS},
+            {"npi": MOCK_REGISTRY_NPI, "fields": REGISTRY_DETAILS},
         ], "limited": False}})
 
     page.route("**" + API + "lookup_npi", lookup)
@@ -79,7 +81,7 @@ def verify_npi_lookup(page):
     office = page.get_by_label("Office name")
     address = page.get_by_label("Office address")
     expect(page.locator("#setup input").first).to_have_attribute("name", "npi")
-    npi.fill(SYNTHETIC_NPI)
+    npi.fill(MOCK_REGISTRY_NPI)
     expect(office).to_have_value(REGISTRY_DETAILS["office_name"])
     expect(address).to_have_value(REGISTRY_DETAILS["office_address"])
 
@@ -93,12 +95,40 @@ def verify_npi_lookup(page):
     page.get_by_label("City", exact=True).fill("Denver")
     page.get_by_label("State", exact=True).fill("CO")
     page.get_by_label("State", exact=True).press("Enter")
-    page.get_by_role("button", name=re.compile("NPI " + SYNTHETIC_NPI)).click()
-    expect(npi).to_have_value(SYNTHETIC_NPI)
+    page.get_by_role("button", name=re.compile("NPI " + MOCK_REGISTRY_NPI)).click()
+    expect(npi).to_have_value(MOCK_REGISTRY_NPI)
     expect(office).to_have_value("Reviewed office name")
     page.get_by_role("button", name="Use registry details").click()
     expect(office).to_have_value(REGISTRY_DETAILS["office_name"])
     expect(address).to_have_value(REGISTRY_DETAILS["office_address"])
+    page.unroute("**" + API + "lookup_npi", lookup)
+    page.unroute("**" + API + "search_npis", search)
+
+
+def verify_synthetic_npi(page):
+    npi = page.get_by_label("Organization NPI")
+    legal_entity = page.get_by_label("Legal entity name")
+    status = page.locator("#practice-npi-status")
+
+    npi.fill("S1992677331")
+    expect(status).to_have_text("No synthetic practice found for this identifier.")
+
+    npi.fill(SYNTHETIC_NPI)
+    expect(status).to_contain_text(f"QA fixture found {SYNTHETIC_PRACTICE}.")
+    expect(legal_entity).to_have_value(SYNTHETIC_PRACTICE)
+    save_practice(page, "Synthetic Denver QA Office", SYNTHETIC_PRACTICE, "Group")
+    expect(npi).to_have_value(SYNTHETIC_NPI)
+    response = page.request.get(PRACTICE + API + "get_setup")
+    assert response.ok, response.status
+    record = response.json()["message"]
+    assert record["npi"] == SYNTHETIC_NPI
+    assert record["legal_entity_name"] == SYNTHETIC_PRACTICE
+
+    # Clear the draft fields before continuing with the existing registry and Company tests.
+    npi.clear()
+    page.get_by_label("Office name").clear()
+    page.get_by_label("Office address").clear()
+    legal_entity.clear()
 
 
 def expect_connected(page, company):
@@ -125,9 +155,10 @@ def main():
             assert denied.status in (401, 403), denied.status
 
         solo = sign_in(browser, "solo")
+        verify_synthetic_npi(solo)
         verify_npi_lookup(solo)
         save_practice(solo, "Synthetic Solo Office", "Synthetic Solo LLC", "Single practitioner")
-        expect(solo.get_by_label("Organization NPI")).to_have_value(SYNTHETIC_NPI)
+        expect(solo.get_by_label("Organization NPI")).to_have_value(MOCK_REGISTRY_NPI)
         solo.get_by_role("button", name="Connect Company").click()
         expect_connected(solo, "Synthetic Solo LLC")
         assert_one_request(native, company_record(native, "Synthetic Solo LLC"))

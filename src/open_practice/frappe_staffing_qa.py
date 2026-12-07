@@ -17,6 +17,7 @@ from open_practice.frappe_practice_onboarding import DOCTYPE, require_admin
 from open_practice.frappe_session_desk import APPOINTMENT, APPOINTMENT_REFERENCE, FACILITY
 from open_practice.frappe_session_desk import enabled as practicelab_enabled
 from open_practice.qa_staffing_bookings import procedure_demand
+from open_practice.qa_staffing_results import EVENT_FIELDS, latest_completed, save_completed
 from open_practice.session_desk_staffing import PROCEDURE_VISIT, SCHEDULE_ZONE, staffing_date
 
 
@@ -73,6 +74,22 @@ def _put(key, result, status=None, **values):
     frappe.cache.set_value(key, result, expires_in_sec=RESULT_TTL)
 
 
+def _current_run(provider, company):
+    key, _ = _keys(provider)
+    live = _get(key)
+    completed = latest_completed(provider, company)
+    if (live and live["company"] == company
+            and (not completed or (live["id"] != completed["id"]
+                                   and live["updated"] > completed["updated"]))):
+        return live
+    return completed
+
+
+def _finish(provider, result, status, **values):
+    result.update(status=status, updated=time(), authorization=None, **values)
+    save_completed(provider, result)
+
+
 def _expired(run):
     duration = AUTH_TTL if run["status"] == "Sign in to Teams" else JOB_TIMEOUT + 30
     return time() - run["updated"] >= duration
@@ -84,7 +101,7 @@ def _enqueue(provider, key, result):
         frappe.enqueue("open_practice.frappe_staffing_qa.run_job", queue="long", timeout=JOB_TIMEOUT,
                        provider=provider, run_id=result["id"])
     except Exception:
-        _put(key, result, "Failed", detail="The PracticeLab worker could not queue this run.")
+        _finish(provider, result, "Failed", detail="The PracticeLab worker could not queue this run.")
         frappe.cache.delete_value(key + ":authorization")
 
 
@@ -94,9 +111,8 @@ def overview():
     company = _company()
     runs = {}
     for provider in PROVIDERS:
-        key, _ = _keys(provider)
-        run = _get(key)
-        if run and run["company"] == company:
+        run = _current_run(provider, company) if company else None
+        if run:
             if run["status"] in ACTIVE and _expired(run):
                 run = dict(run, status="Failed", authorization=None, detail="The QA run timed out. Start it again.")
             runs[provider] = run
@@ -148,7 +164,7 @@ def start(provider, booking_ids=None):
         frappe.throw(str(error))
     try:
         with frappe.cache.lock(key + ":start", timeout=30, blocking_timeout=2):
-            current = _get(key)
+            current = _current_run(provider, company)
             if current and current["status"] in ACTIVE and not _expired(current):
                 return current
             result = {"id": uuid4().hex, "company": company, "bookings": bookings, "events": []}
@@ -159,7 +175,7 @@ def start(provider, booking_ids=None):
             try:
                 device = qa_teams_auth.begin(config["teams"], "manager")
             except (RuntimeError, ValueError, OSError, KeyError):
-                _put(key, result, "Failed", detail="Microsoft QA sign-in could not start.")
+                _finish(provider, result, "Failed", detail="Microsoft QA sign-in could not start.")
                 return result
             frappe.cache.set_value(key + ":authorization", {"device": device, "tokens": {}}, expires_in_sec=AUTH_TTL)
             _put(key, result, "Sign in to Teams", authorization=qa_teams_auth.authorization(device, config["teams"]))
@@ -175,8 +191,9 @@ def poll_teams(run_id):
     secret_key = key + ":authorization"
     try:
         with frappe.cache.lock(key + ":start", timeout=36, blocking_timeout=2):
-            result = _get(key)
-            if not result or result["id"] != run_id or result["company"] != _company():
+            company = _company()
+            result = _current_run("T-13", company) if company else None
+            if not result or result["id"] != run_id:
                 raise frappe.PermissionError
             if result["status"] != "Sign in to Teams":
                 return result
@@ -198,10 +215,11 @@ def poll_teams(run_id):
             except (RuntimeError, ValueError, OSError, KeyError) as error:
                 detail = str(error) if isinstance(error, qa_teams_auth.DeviceSignInError) else "Microsoft QA sign-in was interrupted."
                 frappe.cache.delete_value(secret_key)
-                _put(key, result, "Failed", detail=detail, authorization=None)
+                _finish("T-13", result, "Failed", detail=detail)
             return result
     except LockError:
-        return _get(key)
+        company = _company()
+        return _current_run("T-13", company) if company else None
 
 
 def _openhr(config, company, contracts, bookings, progress):
@@ -234,9 +252,7 @@ def run_job(provider, run_id):
 
     def progress(**event):
         # Keep provider object IDs and authentication data out of the UI results.
-        public = ("stage", "simultaneous_rns", "rn_minutes", "start", "end", "fixture_date",
-                  "planned_shortfall_rn_minutes")
-        result["events"].append({field: event[field] for field in public if field in event})
+        result["events"].append({field: event[field] for field in EVENT_FIELDS if field in event})
         _put(key, result)
 
     try:
@@ -264,11 +280,12 @@ def run_job(provider, run_id):
                 frappe.cache.delete_value(secret_key)
                 final = qa_teams.run(config["teams"], tokens, contracts_dir=contracts,
                                      progress=progress, interval=procedure_demand(bookings))
-            _put(key, result, "Passed", outcome=final)
     except LockError:
-        _put(key, result, "Failed", detail="This live provider already has a QA run in progress. Try again shortly.")
+        _finish(provider, result, "Failed", detail="This live provider already has a QA run in progress. Try again shortly.")
     except Exception as error:
         detail = str(error) if type(error) in (RuntimeError, qa_teams_auth.DeviceSignInError) else type(error).__name__
-        _put(key, result, "Failed", detail=detail[:240])
+        _finish(provider, result, "Failed", detail=detail[:240])
+    else:
+        _finish(provider, result, "Passed", outcome=final)
     finally:
         frappe.cache.delete_value(secret_key)

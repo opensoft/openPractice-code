@@ -191,7 +191,7 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id, t
         route = _route(practice, office, actor.roster_id, patient["party_id"])
     data = {"proposed_action": proposed, "route": route.mode, "subject_role": "patient"}
     if scope is not None:
-        data["guarantor_scope"] = scope
+        data.update(guarantor_scope=scope, proposer_roster=actor.roster_id, proposer_role=actor.role)
         if actor.party_id not in same_person.protected_members(practice, patient["party_id"]):
             data["subject_role"] = "guarantor"
     event_id = audit.record_event(
@@ -224,6 +224,10 @@ def _proposal_data(review, tokens):
         raise audit.AuditUnavailable("Registry review proposal failed verification.")
     if (review.purpose == GUARANTOR_PURPOSE) != ("guarantor_scope" in payload):
         raise audit.AuditUnavailable("Registry review purpose failed verification.")
+    if review.purpose == GUARANTOR_PURPOSE and (
+        payload.get("proposer_roster"), payload.get("proposer_role")
+    ) != (review.proposer_roster, review.proposer_role):
+        raise audit.AuditUnavailable("Registry review authority failed verification.")
     return payload
 
 

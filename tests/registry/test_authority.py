@@ -55,6 +55,19 @@ class OwnRecordAuthorityTests(TestCase):
                 reviews._route("practice", "office", "staff", "staff-party",
                                scope={"patient": "staff-party"}, proposer_role="office_staff")
 
+    def test_guarantor_proposal_cannot_move_to_another_recorded_role(self):
+        review = SimpleNamespace(practice="practice", proposal_event="event", name="review", patient="patient",
+                                 subject_party="party", purpose=reviews.GUARANTOR_PURPOSE, intent_digest="digest",
+                                 proposer_roster="staff", proposer_role="other-role")
+        data = {"proposed_action": {}, "guarantor_scope": {}, "proposer_roster": "staff", "proposer_role": "verified-role"}
+        tokens = Mock()
+        tokens.fingerprint.return_value = "digest"
+        with patch.object(reviews.audit, "read_event_after", return_value=data):
+            with self.assertRaisesRegex(reviews.audit.AuditUnavailable, "authority failed verification"):
+                reviews._proposal_data(review, tokens)
+            review.proposer_role = "verified-role"
+            self.assertEqual(reviews._proposal_data(review, tokens), data)
+
     def test_another_eligible_human_owns_the_review_even_if_an_accountant_exists(self):
         route = route_own_review(PROPOSER, [PROPOSER, REVIEWER, ACCOUNTANT])
         self.assertEqual((route.mode, route.owner), ("independent", "peer"))

@@ -256,7 +256,7 @@ print("Installed apps verified on {}: {}".format(site, ", ".join(apps)))
 ' "$site" "$expected_apps"
 
 printf '%s\n' 'Verify frozen 837P reconstruction after an exporter change.'
-docker exec "$bench" bench --site "$site" set-config -p allow_tests true
+docker exec "$bench" bench --site "$site" set-config -p allow_tests True
 docker exec "$bench" bench --site "$site" run-tests --app open_practice \
   --module open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch \
   --skip-test-records

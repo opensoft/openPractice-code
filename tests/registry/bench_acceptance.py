@@ -2186,7 +2186,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_existing_guarantor_assignment(registrar, office_staff, manager)
     check_nonself_coverage(registrar, office_staff, other_staff, manager)
     check_subscriber_reactivation(registrar, office_staff, manager)
-    check_registration_race(registrar, password, sites_path)
+    check_registration_race(registrar, other_staff, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
@@ -2912,7 +2912,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     print("PASS: Authorized isolated release restores permitted access and preserves revocation, deletion and held delivery.")
 
 
-def check_registration_race(registrar, password, sites_path):
+def check_registration_race(registrar, other_staff, password, sites_path):
     import frappe
 
     from open_practice.registry import audit, patients
@@ -2931,22 +2931,34 @@ def check_registration_race(registrar, password, sites_path):
                           "registration_mode": "new_party", "administrative_sex": "unknown"})
     assert proposals[0]["match_check"] != proposals[1]["match_check"]
 
+    other_subject = {**subject, "practice_id": PRACTICE_B}
+    other_match = api_ok(other_staff, "search_candidates", other_subject)
+    assert other_match["items"] == []
+    other_proposal = {**proposals[0], **other_subject, "office_id": OFFICE_B,
+                      "match_check": other_match["match_check"]}
+
     frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
     try:
         require_disposable_site(frappe)
         assert frappe.db.get_value("Registry Practice", PRACTICE_A, "name", for_update=True) == PRACTICE_A
         with ThreadPoolExecutor(max_workers=2) as pool:
+            def submit_registration(index):
+                session = sessions[index]
+                return pool.submit(session.request, "POST", f"{REGISTRY_API}.register_patient",
+                                   {"request": proposals[index]}, csrf=session.csrf, idempotency_key=keys[index])
+
             try:
-                requests = [
-                    pool.submit(session.request, "POST", f"{REGISTRY_API}.register_patient",
-                                {"request": proposal}, csrf=session.csrf, idempotency_key=key)
-                    for session, proposal, key in zip(sessions, proposals, keys, strict=True)
-                ]
+                first_request = submit_registration(0)
+                _wait_for_practice_locks(frappe, PRACTICE_A, expected=1)
+                other_patient = api_ok(other_staff, "register_patient", other_proposal,
+                                       key="synthetic-concurrent-create-other-practice")
+                assert not first_request.done(), "The first practice's request stopped waiting on its lock."
+                second_request = submit_registration(1)
                 _wait_for_practice_locks(frappe, PRACTICE_A)
             finally:
                 frappe.db.rollback()
-            responses = [request.result() for request in requests]
+            responses = [first_request.result(), second_request.result()]
 
         assert sorted(status for status, _ in responses) == [200, 409], "Expected one winner and one stale match."
         winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
@@ -2968,9 +2980,13 @@ def check_registration_race(registrar, password, sites_path):
                      and result["patient_id"] in row["subjects"]]
         assert creation["actor_id"] == [BINDING_A, RACE_BINDING][winner]
         audit.verify_practice(PRACTICE_A)
+        assert other_patient["party_id"] != result["party_id"]
+        assert frappe.db.get_value("Registry Patient Role", other_patient["patient_id"], "practice") == PRACTICE_B
+        audit.verify_practice(PRACTICE_B)
     finally:
         frappe.destroy()
     print("PASS: Two registrars contended on MariaDB, created one patient, and refreshed the losing match check")
+    print("PASS: A second practice committed its own registration while the first practice's MariaDB row was locked")
 
 
 def check_owner_ending_review(manager, reviewer, recorded_owner, accountant, oversight, audit_tester):

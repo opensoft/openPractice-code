@@ -61,6 +61,9 @@ bench="$prefix-bench"
 proxy="$prefix-proxy"
 network="$prefix-net"
 test_image="$prefix:bench"
+upgrade_source_image="$prefix:upgrade-source"
+upgrade_container="$prefix-upgrade"
+upgrade_sites="$prefix-upgrade-sites"
 tls_dir="$work/tls"
 browser_trust_db=
 bench_origin=https://127.0.0.1:8443
@@ -76,10 +79,10 @@ cleanup() {
   if [[ -n $browser_trust_db ]]; then
     certutil -D -d "sql:$browser_trust_db" -n "$prefix" 2>/dev/null
   fi
-  docker rm -f -v "$proxy" "$bench" "$redis" "$db" >/dev/null 2>&1
-  docker volume rm "$db_keys" >/dev/null 2>&1
+  docker rm -f -v "$proxy" "$bench" "$redis" "$db" "$upgrade_container" >/dev/null 2>&1
+  docker volume rm "$db_keys" "$upgrade_sites" >/dev/null 2>&1
   docker network rm "$network" >/dev/null 2>&1
-  docker image rm "$test_image" >/dev/null 2>&1
+  docker image rm "$test_image" "$upgrade_source_image" >/dev/null 2>&1
   rm -rf -- "$work"
   exit "$result"
 }
@@ -93,9 +96,14 @@ printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   # Test the same image recipe that packages the registry for PracticeLab.
+  include_openhr=0
+  if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
+    include_openhr=1
+  fi
   docker build --platform "$platform" --pull \
     --file deploy/practicelab/Dockerfile \
     --build-arg "FRAPPE_BASE_IMAGE=$base_image" \
+    --build-arg "INCLUDE_OPENHR=$include_openhr" \
     --build-arg INCLUDE_REGISTRY_STAFF=1 --tag "$test_image" .
   printf 'PracticeLab registry image ID: %s\n' "$(docker image inspect --format '{{.Id}}' "$test_image")"
 else
@@ -184,15 +192,33 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
   [[ $REGISTRY_UPGRADE_FROM =~ ^[0-9a-f]{40}$ ]]
   [[ $(git rev-parse "$REGISTRY_UPGRADE_FROM^{commit}") == "$REGISTRY_UPGRADE_FROM" ]]
   printf 'Rehearse registry upgrade from PracticeLab source %s.\n' "$REGISTRY_UPGRADE_FROM"
+  source_context="$work/practicelab-source"
+  mkdir "$source_context"
+  git archive "$REGISTRY_UPGRADE_FROM" | tar -x -C "$source_context"
+  docker build --platform "$platform" --pull \
+    --file "$source_context/deploy/practicelab/Dockerfile" --build-arg INCLUDE_OPENHR=1 \
+    --tag "$upgrade_source_image" "$source_context"
+  source_image_id=$(docker image inspect --format '{{.Id}}' "$upgrade_source_image")
+  target_image_id=$(docker image inspect --format '{{.Id}}' "$test_image")
+  [[ $source_image_id != "$target_image_id" ]]
+  printf 'Packaged PracticeLab upgrade source image ID: %s\n' "$source_image_id"
+  printf 'Packaged PracticeLab upgrade target image ID: %s\n' "$target_image_id"
+  docker volume create "$upgrade_sites" >/dev/null
 
-  docker exec "$bench" mv apps/open_practice/src /tmp/registry-target-src
-  git archive "$REGISTRY_UPGRADE_FROM" src |
-    docker exec -i --workdir "$bench_path/apps/open_practice" "$bench" tar -x --no-same-owner
-  docker cp tests/registry/practicelab_upgrade.py "$bench:/tmp/practicelab_upgrade.py"
-  docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
-  docker cp "$fixture_manifest" "$bench:$bench_fixture_manifest"
+  start_upgrade_container() {
+    local image_id=$1
+    docker run -d --platform "$platform" --name "$upgrade_container" --network "$network" \
+      --mount "type=volume,source=$upgrade_sites,target=$bench_path/sites" \
+      -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
+      -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$image_id" sleep infinity >/dev/null
+    [[ $(docker inspect --format '{{.Image}}' "$upgrade_container") == "$image_id" ]]
+    docker cp tests/registry/practicelab_upgrade.py "$upgrade_container:/tmp/practicelab_upgrade.py"
+    docker cp "$acceptance" "$upgrade_container:/tmp/registry_bench_acceptance.py"
+    docker cp "$fixture_manifest" "$upgrade_container:$bench_fixture_manifest"
+  }
 
-  docker exec "$bench" bash -euc '
+  start_upgrade_container "$source_image_id"
+  docker exec "$upgrade_container" bash -euc '
     site=$1
     bench set-config -g db_host db
     bench set-config -g redis_cache redis://redis:6379/0
@@ -204,13 +230,22 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
     bench --site "$site" set-config -p open_practice_practicelab 1
     bench --site "$site" set-config -p registry_bench_acceptance 1
     bench --site "$site" install-app open_practice
+    cd sites
+    ../env/bin/python /tmp/practicelab_upgrade.py seed --sites-path "$PWD"
+  ' _ "$upgrade_site"
+
+  docker cp "$upgrade_container:/tmp/practicelab-registry-upgrade.json" "$work/upgrade-receipt.json"
+  docker rm -f "$upgrade_container" >/dev/null
+  start_upgrade_container "$target_image_id"
+  docker exec -i "$upgrade_container" sh -ec 'umask 077; cat > /tmp/practicelab-registry-upgrade.json' \
+    < "$work/upgrade-receipt.json"
+  printf '%s\n' 'Replaced the PracticeLab source container with the registry candidate on the same sites volume.'
+  docker exec "$upgrade_container" bash -euc '
+    site=$1
     run_upgrade_fixture() (
       cd sites
       ../env/bin/python /tmp/practicelab_upgrade.py "$1" --sites-path "$PWD"
     )
-    run_upgrade_fixture seed
-    mv apps/open_practice/src /tmp/practicelab-baseline-src
-    mv /tmp/registry-target-src apps/open_practice/src
     bench --site "$site" migrate --skip-search-index
     run_upgrade_fixture migrated
     bench --site "$site" migrate --skip-search-index

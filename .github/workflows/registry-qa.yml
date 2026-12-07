@@ -4,6 +4,11 @@ on:
   push:
     branches: [002-patient-registry, 'draft/registry-*']
   workflow_dispatch:
+    inputs:
+      registry_upgrade:
+        description: Rehearse the registry upgrade from the pinned PracticeLab source image build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,7 +16,7 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -39,6 +44,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libnss3-tools
       - name: Load the deployed PracticeLab source for the upgrade rehearsal
         if: >-
+          inputs.registry_upgrade ||
           github.ref_name == 'draft/registry-qa-source-rehearsal' ||
           github.ref_name == 'draft/registry-signup-handoff' ||
           github.ref_name == 'draft/registry-mvp-candidate'

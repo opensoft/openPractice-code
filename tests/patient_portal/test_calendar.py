@@ -64,6 +64,21 @@ class AppointmentCalendarTests(TestCase):
         self.assertIn(uid, first)
         self.assertIn(uid, second)
 
+    def test_public_site_label_can_contain_punctuation(self):
+        artifact = self.render(location="Clinic: North / Suite #2").decode("utf-8")
+        self.assertIn("LOCATION:Clinic: North / Suite #2\r\n", artifact)
+
+    def test_relative_and_nonstandard_location_links_are_refused(self):
+        for location in (
+            "/visit/synthetic-appointment",
+            " //portal.example.test/visit/synthetic-appointment",
+            "../visit/synthetic-appointment",
+            "?appointment=synthetic-appointment",
+            "https:portal.example.test/visit/synthetic-appointment",
+        ):
+            with self.subTest(location=location), self.assertRaisesRegex(ValueError, "public site label"):
+                self.render(location=location)
+
     def test_invalid_schedule_or_private_location_is_refused(self):
         for changes in (
             {"starts_at": datetime(2026, 11, 1, 1, 30)},

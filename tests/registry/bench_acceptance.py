@@ -1075,7 +1075,7 @@ if __name__ == PROBE_MODULE:
             assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": practice, "office": office})
             # The HTTP fixture changes the live identity after freezing its submission.
             frappe.db.set_value("Registry Patient Role", patient_id, "administrative_sex", "female")
-            config, _, _, _ = configure_novitas_fixture(frappe, practice, patient_id)
+            config, _, _, _ = configure_novitas_fixture(frappe, practice, {"BILLING-TEST-000001": patient_id})
             with patch.dict(frappe.conf, config):
                 settings = frappe.get_single("OpenPractice EDI Settings")
                 settings.update({**FLU_SETTINGS, "first_interchange_control": 720_001, "last_interchange_control": None})
@@ -2421,6 +2421,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_hard_delete_removal(registrar, office_staff, manager)
     check_backup_replay(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, office_staff, other_staff, sites_path, password)
+    check_colorado_25_claim_batch(registrar.base_url, site, sites_path, password)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -3604,7 +3605,7 @@ def write_bench_site_config(path, content):
     Path(temporary.name).replace(path)
 
 
-def configure_novitas_fixture(frappe, practice_id, patient_id):
+def configure_novitas_fixture(frappe, practice_id, subscribers, *, roster_csv=None):
     from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
 
     require_disposable_site(frappe)
@@ -3616,11 +3617,11 @@ def configure_novitas_fixture(frappe, practice_id, patient_id):
         "open_practice_novitas_roster_mode": "approved-synthetic",
         "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
         "open_practice_novitas_registry": {
-            "practice_id": practice_id, "subscribers": {"BILLING-TEST-000001": patient_id},
+            "practice_id": practice_id, "subscribers": subscribers,
         },
     }
     with roster_path.open("x", encoding="utf-8") as fixture:
-        fixture.write(SYNTHETIC_ROSTER_CSV)
+        fixture.write(SYNTHETIC_ROSTER_CSV if roster_csv is None else roster_csv)
     try:
         write_bench_site_config(config_path, json.dumps({**json.loads(original), **config}).encode("utf-8"))
     except Exception:
@@ -3720,7 +3721,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     frappe.connect()
     try:
         config, config_path, original_config, roster_path = configure_novitas_fixture(
-            frappe, scope["practice_id"], patient["patient_id"],
+            frappe, scope["practice_id"], {"BILLING-TEST-000001": patient["patient_id"]},
         )
         try:
             with patch.dict(frappe.conf, config):
@@ -3891,6 +3892,139 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
         frappe.destroy()
     print("PASS: Wrapped in-person registry session produced one reviewable mock openChart claim on retry")
     print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
+
+
+def check_colorado_25_claim_batch(base_url, site, sites_path, password):
+    import frappe
+
+    from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
+
+    biller = HttpSession(base_url, site)
+    biller.login(REGISTRAR, password)
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    subscribers = {}
+    roster_rows = [SYNTHETIC_ROSTER_CSV.splitlines()[0]]
+    for number, suffix in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXY", start=1):
+        ref = f"BILLING-TEST-{number:06d}"
+        family = f"VAXTEST{suffix}"
+        identity = {
+            "practice_id": scope["practice_id"], "legal_name": {"given": ["SYNTHETIC"], "family": family},
+            "birth_date": "1950-01-01",
+        }
+        match = api_ok(biller, "search_candidates", identity)
+        patient = api_ok(biller, "register_patient", {
+            **scope, **identity, "match_check": match["match_check"], "registration_mode": "new_party",
+            "administrative_sex": "female",
+        }, key=f"synthetic-colorado-batch-patient-{number}")
+        subscribers[ref] = patient["patient_id"]
+        roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,9AA0AA0AA{number:02d}")
+
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        config, config_path, original, roster_path = configure_novitas_fixture(
+            frappe, scope["practice_id"], subscribers, roster_csv="\n".join(roster_rows) + "\n",
+        )
+        try:
+            cases = []
+            start = datetime.fromisoformat("2026-11-24T08:00")
+            for index, patient_id in enumerate(subscribers.values()):
+                slot = start + timedelta(minutes=15 * index)
+                visit = api_ok(biller, "book_session", {
+                    **scope, "patient_id": patient_id, "location_id": "alf-bound-fixture", "mode": "in-person",
+                    "day": slot.date().isoformat(), "time": slot.strftime("%H:%M"),
+                })
+                selection = {**scope, "appointment_id": visit["appointment_id"]}
+                for stage in ("scheduled", "available", "ready", "started", "ended"):
+                    values = {**selection, "stage": stage}
+                    if stage == "ended":
+                        values["chart_complete"] = True
+                    wrapped = api_ok(biller, "advance_session", values)
+                assert wrapped["stage"] == "wrapped"
+                cases.append(api_ok(biller, "prepare_mock_billing", selection)["billing_case_id"])
+            assert len(set(cases)) == 25
+            with patch.dict(frappe.conf, config):
+                check_colorado_batch_release(frappe, config["open_practice_novitas_registry"], cases)
+        finally:
+            write_bench_site_config(config_path, original)
+            roster_path.unlink()
+    finally:
+        frappe.destroy()
+
+
+def check_colorado_batch_release(frappe, registry_config, cases):
+    from base64 import b64encode
+    from unittest import TestCase
+
+    from claimlab.x837p import parse
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import (
+        download_837p, record_novitas_acknowledgment,
+    )
+    from open_practice.tests.test_novitas_ack import response_277, response_999
+
+    frappe.set_user("Administrator")
+    settings = frappe.get_single("OpenPractice EDI Settings")
+    settings.update({"first_interchange_control": 730_001, "last_interchange_control": None})
+    settings.save()
+    frappe.set_user(REGISTRAR)
+    for case_id in cases:
+        case = frappe.get_doc("OpenPractice Billing Case", case_id)
+        case.place_of_service = "60"
+        case.coverage_verified = 1
+        case.save().submit()
+
+    batch = frappe.get_doc(
+        doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": case_id} for case_id in cases],
+    ).insert()
+    subscribers = dict(registry_config["subscribers"])
+    subscribers["BILLING-TEST-000025"] = subscribers["BILLING-TEST-000024"]
+    with patch.dict(frappe.conf, {"open_practice_novitas_registry": {**registry_config, "subscribers": subscribers}}):
+        with TestCase().assertRaisesRegex(frappe.ValidationError, "approved against the current registry binding"):
+            batch.submit()
+    batch.reload()
+    assert batch.docstatus == 0 and not batch.phi_snapshot_ref and not batch.file_sha256
+    assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": batch.name})
+    assert not any(frappe.get_all("OpenPractice Billing Case", filters={"name": ["in", cases]}, pluck="claim_batch"))
+
+    batch.submit()
+    assert batch.claim_count == 25
+    assert set(frappe.get_all("OpenPractice Billing Case", filters={"claim_batch": batch.name}, pluck="name")) == set(cases)
+    download_837p(batch.name)
+    payload = frappe.local.response["filecontent"]
+    digest = hashlib.sha256(payload).hexdigest()
+    assert digest == batch.file_sha256
+    segments = parse(payload.decode("ascii"))
+    assert segments[0][15] == "T"
+    assert [row[0] for row in segments if row[0] in {"ST", "SE"}] == ["ST", "SE"]
+    assert {row[1] for row in segments if row[0] == "CLM"} == set(cases)
+    assert [row[1] for row in segments if row[0] == "SV1"] == ["HC:G0008"] * 25
+    assert [row[1] for row in segments if row[0] == "HI"] == ["ABK:Z23"] * 25
+    with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
+        download_837p(batch.name)
+        assert frappe.local.response["filecontent"] == payload
+
+    reference = "SYNTHETIC-25-CLAIM-COLORADO"
+    batch.portal_reference = reference
+    batch.save()
+    file_report = response_999(payload)
+    claim_report = response_277(payload, rejected={cases[-1]})
+    file_ack = record_novitas_acknowledgment(batch.name, b64encode(file_report).decode("ascii"))
+    assert (file_ack["kind"], file_ack["portal_result"]) == ("999", "Awaiting acknowledgments")
+    claim_ack = record_novitas_acknowledgment(batch.name, b64encode(claim_report).decode("ascii"))
+    assert (claim_ack["kind"], claim_ack["portal_result"]) == ("277CA", "Rejected")
+    batch.reload()
+    assert (batch.portal_reference, batch.upload_file_sha256, batch.file_ack, batch.claim_ack) == (
+        reference, digest, "Accepted", "Rejected",
+    )
+    reports = frappe.get_all(
+        "OpenPractice Claim Acknowledgment",
+        filters={"submission": batch.name, "outbound_sha256": digest, "portal_reference": reference},
+        fields=["report_type", "report_sha256"],
+    )
+    assert {row.report_type: row.report_sha256 for row in reports} == {
+        "999": hashlib.sha256(file_report).hexdigest(), "277CA": hashlib.sha256(claim_report).hexdigest(),
+    }
+    print("PASS: 25 registry flu claims freeze as one test transaction and retain correlated mixed claim evidence")
 
 
 def api_ok(session, operation, request, *, key=None):

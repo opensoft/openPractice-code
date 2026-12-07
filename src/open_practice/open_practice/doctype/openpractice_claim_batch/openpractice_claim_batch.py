@@ -50,17 +50,10 @@ class OpenPracticeClaimBatch(Document):
                 frappe.throw("A billing case is still a draft or already belongs to a released claim batch.")
             cases.append(case.as_dict())
 
-        settings = frappe.get_single("OpenPractice EDI Settings")
+        # Serialize allocation for the site's EDI settings through the release transaction.
+        settings = frappe.db.get_singles_dict("OpenPractice EDI Settings", for_update=True)
         try:
-            first_control = int(settings.first_interchange_control or 0)
-            if not 1 <= first_control <= 999_999_999:
-                raise ValueError("Configure the first unused interchange control number in EDI Settings.")
-            last_control = int(settings.get("last_interchange_control") or 0)
-            if last_control and not first_control <= last_control <= 999_999_999:
-                raise ValueError("The last interchange control number must be between the first and 999999999.")
-            control_number = first_control + int(self.name.removeprefix("OPB-")) - 1
-            if last_control and control_number > last_control:
-                raise ValueError("The configured test interchange control number range is exhausted.")
+            control_number = _next_interchange_control(settings)
             now = now_datetime()
             roster = load_site_roster()
             service_dates = defaultdict(set)
@@ -71,7 +64,7 @@ class OpenPracticeClaimBatch(Document):
                 for ref in sorted(service_dates)
             }
             data = prepare_test_batch(
-                settings.as_dict(), cases, control_number=control_number, now=now, roster=roster,
+                settings, cases, control_number=control_number, now=now, roster=roster,
                 registry_identities=registry_identities,
             )
             billing, phi = freeze_837p(data, control_number=control_number, now=now)
@@ -134,6 +127,29 @@ class OpenPracticeClaimBatch(Document):
             self.portal_result = "Accepted"
         else:
             self.portal_result = "Awaiting acknowledgments"
+
+
+def _next_interchange_control(settings):
+    first = int(settings.get("first_interchange_control") or 0)
+    if not 1 <= first <= 999_999_999:
+        raise ValueError("Configure the first unused interchange control number in EDI Settings.")
+    last = int(settings.get("last_interchange_control") or 0) or 999_999_999
+    if not first <= last <= 999_999_999:
+        raise ValueError("The last interchange control number must be between the first and 999999999.")
+
+    used_controls = frappe.db.get_values(
+        "OpenPractice Claim Batch",
+        {"interchange_control": ["between", [f"{first:09d}", f"{last:09d}"]]},
+        "interchange_control", order_by="interchange_control asc", for_update=True,
+    )
+    control = first
+    for (used,) in used_controls:
+        if used != f"{control:09d}":
+            break
+        control += 1
+    if control > last:
+        raise ValueError("The configured test interchange control number range is exhausted.")
+    return control
 
 
 def _legacy_registry_scope(batch):

@@ -1,6 +1,6 @@
 """Render a neutral calendar attachment from an already authorized appointment projection."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 import re
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 def _utc(value: datetime) -> datetime:
     if not isinstance(value, datetime) or value.utcoffset() is None:
         raise ValueError("Calendar timestamps must include an offset.")
-    return value.astimezone(UTC)
+    return value.astimezone(timezone.utc)
 
 
 def _stamp(value: datetime) -> str:

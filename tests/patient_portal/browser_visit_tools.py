@@ -1,7 +1,7 @@
 """Verify the portal components in Chromium with a synthetic appointment source."""
 
 import argparse
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,10 +27,10 @@ class PortalFixture(SimpleHTTPRequestHandler):
         self.server.downloads += 1
         attachment = render_appointment_calendar(
             calendar_uid=UUID("afd326d9-b4ce-4f31-aa1c-dc5db7cf1261"),
-            starts_at=datetime(2026, 12, 7, 16, 15, tzinfo=UTC),
+            starts_at=datetime(2026, 12, 7, 16, 15, tzinfo=timezone.utc),
             time_zone="America/Denver",
             location="Synthetic Clinic",
-            issued_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+            issued_at=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
         )
         self.send_response(200)
         self.send_header("Content-Type", "text/calendar; charset=utf-8")

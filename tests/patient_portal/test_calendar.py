@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import TestCase
 from uuid import UUID
 
@@ -9,11 +9,11 @@ class AppointmentCalendarTests(TestCase):
     def setUp(self):
         self.event = {
             "calendar_uid": UUID("afd326d9-b4ce-4f31-aa1c-dc5db7cf1261"),
-            "starts_at": datetime(2026, 11, 1, 7, 30, tzinfo=UTC),
-            "ends_at": datetime(2026, 11, 1, 8, 0, tzinfo=UTC),
+            "starts_at": datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc),
+            "ends_at": datetime(2026, 11, 1, 8, 0, tzinfo=timezone.utc),
             "time_zone": "America/Denver",
             "location": "North Clinic, Suite 2",
-            "issued_at": datetime(2026, 10, 15, 12, tzinfo=UTC),
+            "issued_at": datetime(2026, 10, 15, 12, tzinfo=timezone.utc),
         }
 
     def render(self, **changes):
@@ -57,7 +57,7 @@ class AppointmentCalendarTests(TestCase):
     def test_no_location_and_same_uid_on_repeat(self):
         first = self.render(location=None).decode()
         second = self.render(
-            location=None, issued_at=datetime(2026, 10, 15, 13, tzinfo=UTC),
+            location=None, issued_at=datetime(2026, 10, 15, 13, tzinfo=timezone.utc),
         ).decode()
         self.assertNotIn("LOCATION:", first)
         uid = "UID:afd326d9-b4ce-4f31-aa1c-dc5db7cf1261"

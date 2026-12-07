@@ -542,10 +542,6 @@ def verify_setup_binding(site, sites_path):
             actor_kind="human", active=1,
         )
         for capability, office in (
-            ("patient.search", None),
-            ("patient.register", scope.primary_office),
-            ("patient.read", scope.primary_office),
-            ("patient.update", scope.primary_office),
             ("patient.contact.update", scope.primary_office),
             ("patient.coverage.update", scope.primary_office),
             ("patient.guarantor.update", scope.primary_office),
@@ -718,6 +714,8 @@ def verify_setup_binding(site, sites_path):
                        legal_name_json=json.dumps(browser_owner["legal_name"]), legal_name_key=browser_owner["match_key"],
                        birth_date=browser_owner["birth_date"])
         initialize_practice_anchor(fresh.name)
+        frappe.db.commit()
+        verify_registrar_provisioning(frappe, scope, roster.name, reader.name)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name
         assert resolve_staff_actor(AUTHORITY_STAFF, practice_id=scope.name, office_id=AUTHORITY_OFFICE,
@@ -734,6 +732,55 @@ def verify_setup_binding(site, sites_path):
         print("PASS: Existing setup maps once after migration, new setup binds on save, and grants stay explicit")
     finally:
         frappe.destroy()
+
+
+def verify_registrar_provisioning(frappe, scope, registrar, operator):
+    from open_practice.registry import audit
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.frappe_context import resolve_staff_actor
+    from open_practice.registry.registrar_provisioning import provision_registrar
+
+    filters = {"roster_binding": registrar, "capability": "patient.register"}
+    assert not frappe.db.exists("Registry Staff Grant", filters)
+    approval = "synthetic-bound-registrar-approval"
+    for target, approver in ((registrar, BINDING_B), (BINDING_B, operator), (registrar, registrar)):
+        try:
+            provision_registrar(scope.name, target, operator_roster=approver, approval_ref=approval)
+        except RegistryAccessDenied:
+            continue
+        raise AssertionError("Unscoped or self-approved registrar provisioning succeeded.")
+    with patch.object(frappe.local, "request", object(), create=True):
+        try:
+            provision_registrar(scope.name, registrar, operator_roster=operator, approval_ref=approval)
+        except RegistryAccessDenied:
+            pass
+        else:
+            raise AssertionError("A request was able to provision registrar grants.")
+    assert not frappe.db.exists("Registry Staff Grant", filters)
+
+    checkpoint = audit.verified_checkpoint(scope.name)
+    receipt = provision_registrar(scope.name, registrar, operator_roster=operator, approval_ref=approval)
+    assert provision_registrar(scope.name, registrar, operator_roster=operator, approval_ref=approval) == receipt
+    event_head, events = audit._read_chain(scope.name, checkpoint)
+    event, = events
+    assert audit.verified_checkpoint(scope.name) == event_head
+    assert (event["event_id"], event["actor_id"], event["role"], event["source"], event["office_id"]) == (
+        receipt["event_id"], operator, "site_operator", "site_operator", scope.primary_office,
+    )
+    assert event["subjects"] == [registrar, *receipt["grant_ids"].values()]
+    assert event["reason_code"] == "explicit_registrar_approval"
+    assert event["values"] == {}
+    assert frappe.db.count("Registry Staff Grant", filters) == 1
+    assert set(receipt["grant_ids"]) == {
+        "patient.search", "patient.register", "patient.read", "patient.update", "patient.lifecycle",
+    }
+    for office in (AUTHORITY_OFFICE, None):
+        try:
+            resolve_staff_actor(REGISTRAR, practice_id=scope.name, capability="patient.register", office_id=office)
+        except RegistryAccessDenied:
+            continue
+        raise AssertionError("The new registrar grant exceeded its primary office.")
+    print("PASS: Offline registrar provisioning is scoped, explicit, idempotent and anchored")
 
 
 def assert_audit_evidence(frappe, audit, patient_id):

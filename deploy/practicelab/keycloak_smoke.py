@@ -7,6 +7,7 @@ import os
 import re
 from secrets import token_hex
 from ssl import create_default_context
+from urllib.parse import quote
 import subprocess
 from urllib.request import urlopen
 from pathlib import Path
@@ -23,6 +24,8 @@ CLIENT = "openpractice-test"
 APPLICANT = "oidc-applicant@example.invalid"
 OUTSIDER = "oidc-outsider@example.invalid"
 NEW_PROVIDER = "oidc-provider@example.invalid"
+FIRST_PRACTICE_DOMAIN = "first-practice.example.invalid"
+LATE_PROSPECT = f"unconfirmed@{FIRST_PRACTICE_DOMAIN}"
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
 INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
@@ -72,7 +75,7 @@ def test_certificate(folder):
 def start_keycloak(origin, password):
     client_secret = token_hex(28)
     users = {}
-    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER):
+    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT):
         users[email] = {
             "id": token_hex(16), "username": email, "email": email,
             "emailVerified": email != NEW_PROVIDER, "enabled": True, "firstName": "Synthetic", "lastName": "QA",
@@ -146,7 +149,7 @@ def confirm_keycloak_logout(page, destination):
 
 def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_domain_signup", "1", parse=True)
-    address = "new-practice@first-practice.example.invalid"
+    address = f"new-practice@{FIRST_PRACTICE_DOMAIN}"
     setup = SETUP_API
 
     prospect = browser.new_page()
@@ -186,6 +189,15 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(replay.get_by_role("status")).to_contain_text("This link is no longer valid")
     assert replay.request.get(origin + setup).status in (401, 403)
 
+    unconfirmed = browser.new_page()
+    unconfirmed.goto(origin + "/start")
+    unconfirmed.get_by_label("Work email").fill(LATE_PROSPECT)
+    unconfirmed.get_by_role("button", name="Next", exact=True).click()
+    expect(unconfirmed.get_by_role("heading", name="Check your work email")).to_be_visible()
+    [unconfirmed_message] = captures(mailbox, LATE_PROSPECT)
+    unconfirmed_link = mail_link(mailbox, unconfirmed_message, VERIFY_LINK)
+    unconfirmed.close()
+
     recipient.get_by_label(OFFICE_NAME).fill("Synthetic Domain First Office")
     recipient.get_by_label("Office address").fill("1 Synthetic Avenue")
     recipient.get_by_label(LEGAL_ENTITY).fill("Synthetic Domain First LLC")
@@ -206,7 +218,23 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(recipient.get_by_role("link", name="Start setup")).to_have_count(0)
     expect(recipient.get_by_role("heading", name=PRACTICE, exact=True)).to_have_count(0)
 
-    same_domain = "other@first-practice.example.invalid"
+    late = browser.new_page()
+    late.goto(unconfirmed_link)
+    late.get_by_role("button", name=VERIFY_EMAIL).click()
+    expect(late.get_by_role("status")).to_contain_text("This link is no longer valid")
+    assert late.request.get(origin + setup).status in (401, 403)
+    late.goto(origin + "/")
+    expect(late.get_by_role("heading", name="Welcome to openPractice")).to_be_visible()
+
+    start(late, origin, LATE_PROSPECT, password)
+    expect(late.get_by_role("button", name="Request access")).to_be_visible()
+    assert late.request.get(origin + setup).status in (401, 403)
+    late.get_by_role("button", name="Request access").click()
+    expect(late.get_by_role("status")).to_have_text("Access requested. A QA operator will review your request.")
+    assert late.request.get(origin + setup).status in (401, 403)
+    assert [item["ID"] for item in captures(mailbox, LATE_PROSPECT)] == [unconfirmed_message["ID"]]
+
+    same_domain = f"other@{FIRST_PRACTICE_DOMAIN}"
     teammate = browser.new_page()
     teammate.goto(origin + "/start")
     teammate.get_by_label("Work email").fill(same_domain)
@@ -241,6 +269,13 @@ def verify_domain_signup(browser, origin, password, mailbox):
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
     operator.goto(origin + SIGNUP_REVIEW)
+    user_path = "/api/resource/User/" + quote(LATE_PROSPECT, safe="")
+    assert operator.request.get(origin + user_path).status == 404
+    access = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Access",
+        params={"filters": json.dumps([["email", "=", LATE_PROSPECT]])},
+    )
+    assert access.ok and access.json()["data"] == []
     assert post(operator, origin, "associate_signup_domain", registration).ok
     known_domain = browser.new_page()
     known_domain.goto(origin + "/start")
@@ -253,6 +288,7 @@ def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_staff_sso_only", "0", parse=True)
     config("open_practice_domain_signup", "0", parse=True)
     print("PASS: Domain-first signup verified the prospect by email, kept existing sign-in, and rejected replay.")
+    print("PASS: Domain association refused the earlier unused link and left Keycloak access request-only.")
 
 
 def verify(playwright, origin, password, pin):

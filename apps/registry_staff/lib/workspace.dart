@@ -6,6 +6,7 @@ import 'reviews/coverage_reviews.dart';
 import 'reviews/identity_reviews.dart';
 import 'reviews/owner_workspace.dart';
 import 'reviews/patient_lifecycle_reviews.dart';
+import 'session_locations.dart';
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
@@ -570,6 +571,29 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
 
   bool get _canSchedule => scope?['can_schedule'] == true;
 
+  Future<void> _openLocations() async {
+    final office = scope!;
+    final scopeArgs = _scopeArgs;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => SessionLocations(
+          api: widget.api,
+          scope: scopeArgs,
+          officeLabel: office['office_label'] as String,
+          onAccessLost: () {
+            if (mounted) setState(_clearSession);
+          },
+        ),
+      ),
+    );
+    if (mounted &&
+        identical(office, scope) &&
+        selected != null &&
+        loadedDay != null) {
+      await _operate(_loadSessions);
+    }
+  }
+
   Future<void> _loadSessions() async {
     final value = day.text.trim();
     if (!_date(value)) {
@@ -768,6 +792,14 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                       .toList(),
                   onChanged: busy ? null : _changeScope,
                 ),
+                if (_canSchedule)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(
+                      onPressed: busy ? null : _openLocations,
+                      child: const Text('Manage assisted living facilities'),
+                    ),
+                  ),
                 if (scope?['can_review_coverage'] == true ||
                     scope?['can_review_guarantor'] == true ||
                     scope?['can_acknowledge_review'] == true)

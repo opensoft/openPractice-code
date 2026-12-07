@@ -1,0 +1,53 @@
+name: T045 published PracticeLab source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    if: github.ref == 'refs/heads/qa/t045-3cf7652-606466c'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: t045-606466c
+    env:
+      REGISTRY_UPGRADE_FROM: 606466c36947509fe1b96d357788ad969f83a2f3
+      REGISTRY_UPGRADE_SOURCE_IMAGE: acropensoftxfactoryqa.azurecr.io/apps/open-practice@sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 3cf765201a003cdc508af530ca3c129f413b0f24
+          persist-credentials: false
+      - name: Verify source revisions and prerequisites
+        run: |
+          test "$(git rev-parse HEAD)" = 3cf765201a003cdc508af530ca3c129f413b0f24
+          git fetch --no-tags --depth 1 origin "$REGISTRY_UPGRADE_FROM"
+          python3 -m venv "$RUNNER_TEMP/registry-tests"
+          "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
+          "$RUNNER_TEMP/registry-tests/bin/python" -m playwright install --with-deps chromium
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Build the staff app with the pinned Flutter SDK
+        run: |
+          version=$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' deploy/registry/runtime-lock.yml)
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" remote add origin https://github.com/flutter/flutter.git
+          git -C "$sdk" fetch --depth 1 origin "refs/tags/$version:refs/tags/$version"
+          git -C "$sdk" checkout --detach "refs/tags/$version"
+          bash deploy/registry/build-staff-web.sh "$sdk"
+      - name: Pull the published source by digest
+        env:
+          ACR_PULL_TOKEN: ${{ secrets.ACR_PULL_TOKEN }}
+        run: |
+          test -n "$ACR_PULL_TOKEN"
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/t045-docker.XXXXXXXX")
+          trap 'docker logout acropensoftxfactoryqa.azurecr.io >/dev/null 2>&1 || true; rmdir "$DOCKER_CONFIG" 2>/dev/null || true' EXIT
+          printf '%s' "$ACR_PULL_TOKEN" | docker login acropensoftxfactoryqa.azurecr.io --username openpractice-t045-606466c --password-stdin
+          unset ACR_PULL_TOKEN
+          docker pull --platform linux/amd64 "$REGISTRY_UPGRADE_SOURCE_IMAGE"
+      - name: Run T045 on the isolated bench
+        run: REGISTRY_BROWSER_PYTHON="$RUNNER_TEMP/registry-tests/bin/python" bash deploy/registry/run-bench-tests.sh

@@ -1,3 +1,5 @@
+from base64 import b64decode
+from binascii import Error as Base64Error
 import json
 import re
 from hashlib import sha256
@@ -8,6 +10,7 @@ from frappe.utils import now_datetime
 
 from open_practice.billing import prepare_test_batch, validate_test_batch
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment
 from open_practice.site import load_site_roster, require_test_site
 
 
@@ -88,8 +91,7 @@ class OpenPracticeClaimBatch(Document):
         if previous.portal_reference and self.portal_reference != previous.portal_reference:
             frappe.throw("The recorded portal transmission reference is fixed for this submission.")
         if not self.portal_reference:
-            if (self.file_ack, self.claim_ack) != ("Pending", "Pending"):
-                frappe.throw("Enter the portal transmission reference before recording acknowledgments.")
+            self.file_ack = self.claim_ack = "Pending"
             self.portal_result = "Awaiting upload"
             self.upload_file_sha256 = None
             return
@@ -98,9 +100,12 @@ class OpenPracticeClaimBatch(Document):
         if not self.phi_snapshot_ref or not self.file_sha256:
             frappe.throw("Upload evidence requires a frozen submission.")
         self.upload_file_sha256 = self.file_sha256
+        evidence = _recorded_acknowledgments(self)
+        self.file_ack = evidence["999"]["status"] if "999" in evidence else "Pending"
+        self.claim_ack = evidence["277CA"]["status"] if "277CA" in evidence else "Pending"
         if "Rejected" in (self.file_ack, self.claim_ack):
             self.portal_result = "Rejected"
-        elif (self.file_ack, self.claim_ack) == ("Accepted", "Accepted"):
+        elif self.file_ack in _ACCEPTED_FILE and self.claim_ack == "Accepted":
             self.portal_result = "Accepted"
         else:
             self.portal_result = "Awaiting acknowledgments"
@@ -114,6 +119,78 @@ def _read_frozen_pair(batch):
         return render_frozen_837p(json.loads(batch.frozen_billing), json.loads(snapshot.frozen_phi))
     except (ValueError, KeyError, TypeError):
         frappe.throw("The stored submission could not be reconstructed.")
+
+
+_ACK_DOCTYPE = "OpenPractice Claim Acknowledgment"
+_ACCEPTED_FILE = {"Accepted", "Accepted with errors"}
+
+
+def _recorded_acknowledgments(batch):
+    records = frappe.db.get_values(
+        _ACK_DOCTYPE, {"submission": batch.name},
+        ["name", "report_type", "portal_reference", "outbound_sha256", "report_sha256", "status", "scope"],
+        as_dict=True, for_update=True,
+    )
+    results = {}
+    for row in records:
+        if (row.report_type not in {"999", "277CA"} or row.report_type in results
+                or row.portal_reference != batch.portal_reference or row.outbound_sha256 != batch.file_sha256):
+            frappe.throw("The saved acknowledgment evidence is inconsistent with this submission.")
+        results[row.report_type] = row
+    return results
+
+
+@frappe.whitelist(methods=["POST"])
+def record_novitas_acknowledgment(name: str, report_base64: str):
+    require_test_site()
+    frappe.flags.disable_traceback = True
+    frappe.only_for("OpenPractice Billing Evidence")
+    batch = frappe.get_doc("OpenPractice Claim Batch", name, for_update=True)
+    batch.check_permission("write")
+    if (batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing
+            or not batch.portal_reference or not batch.file_sha256 or batch.upload_file_sha256 != batch.file_sha256):
+        frappe.throw("Record the Novitasphere transmission for this released submission first.")
+    if not report_base64 or len(report_base64) > 4 * ((MAX_REPORT_BYTES + 2) // 3):
+        frappe.throw("The X12 report is empty or too large.")
+    try:
+        report = b64decode(report_base64, validate=True)
+    except (Base64Error, ValueError):
+        frappe.throw("Supply the original X12 report bytes.")
+
+    outbound = _read_frozen_pair(batch)
+    if sha256(outbound).hexdigest() != batch.file_sha256:
+        frappe.throw("The stored claim export does not match its release digest.")
+    try:
+        acknowledgment = correlate_acknowledgment(outbound, report)
+    except ValueError as error:
+        frappe.throw(str(error))
+
+    evidence = _recorded_acknowledgments(batch)
+    file_evidence = evidence.get("999")
+    if acknowledgment.kind == "277CA" and (not file_evidence or file_evidence.status not in _ACCEPTED_FILE):
+        frappe.throw("Record the matching accepted 999 before the 277CA.")
+    existing = evidence.get(acknowledgment.kind)
+    if existing:
+        if existing.report_sha256 != acknowledgment.report_sha256:
+            frappe.throw("This submission already has different evidence for that acknowledgment.")
+    else:
+        frappe.get_doc(
+            doctype=_ACK_DOCTYPE,
+            submission=batch.name,
+            portal_reference=batch.portal_reference,
+            outbound_sha256=batch.file_sha256,
+            report_type=acknowledgment.kind,
+            report_sha256=acknowledgment.report_sha256,
+            status=acknowledgment.status,
+            scope=acknowledgment.scope,
+            recorded_by=frappe.session.user,
+            report_base64=report_base64,
+        ).insert(ignore_permissions=True)
+        batch.save()
+    return {
+        "kind": acknowledgment.kind, "status": acknowledgment.status, "scope": acknowledgment.scope,
+        "report_sha256": acknowledgment.report_sha256, "portal_result": batch.portal_result,
+    }
 
 
 @frappe.whitelist(methods=["POST"])

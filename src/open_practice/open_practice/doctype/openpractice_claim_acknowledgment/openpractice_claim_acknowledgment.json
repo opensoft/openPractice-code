@@ -1,0 +1,99 @@
+{
+  "doctype": "DocType",
+  "name": "OpenPractice Claim Acknowledgment",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "autoname": "format:{submission}-{report_type}",
+  "field_order": [
+    "submission",
+    "portal_reference",
+    "outbound_sha256",
+    "report_type",
+    "report_sha256",
+    "status",
+    "scope",
+    "recorded_by",
+    "report_base64"
+  ],
+  "fields": [
+    {
+      "fieldname": "submission",
+      "label": "Submission",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "OpenPractice Claim Batch",
+      "search_index": 1
+    },
+    {
+      "fieldname": "portal_reference",
+      "label": "Portal transmission reference",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "outbound_sha256",
+      "label": "Frozen export SHA-256",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "report_type",
+      "label": "X12 acknowledgment type",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "999\n277CA"
+    },
+    {
+      "fieldname": "report_sha256",
+      "label": "Report SHA-256",
+      "fieldtype": "Data",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "status",
+      "label": "Acknowledgment status",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "Accepted\nAccepted with errors\nRejected"
+    },
+    {
+      "fieldname": "scope",
+      "label": "Acknowledgment scope",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "group\ntransaction\nprovider\nclaim"
+    },
+    {
+      "fieldname": "recorded_by",
+      "label": "Recorded by",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1,
+      "options": "User"
+    },
+    {
+      "fieldname": "report_base64",
+      "label": "Restricted report bytes",
+      "fieldtype": "Long Text",
+      "reqd": 1,
+      "read_only": 1,
+      "no_copy": 1
+    }
+  ],
+  "permissions": []
+}

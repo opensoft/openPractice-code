@@ -1,0 +1,206 @@
+"""Correlate raw Colorado test acknowledgments with a frozen 837P."""
+
+import re
+from dataclasses import dataclass
+from hashlib import sha256
+
+
+MAX_REPORT_BYTES = 1024 * 1024
+_FILE_CODES = {"A": "Accepted", "E": "Accepted with errors", "R": "Rejected"}
+_VALID_GROUPS = {"837": ("HC", "005010X222A1"), "999": ("FA", "005010X231A1"),
+                 "277": ("HN", "005010X214")}
+_ENVELOPE_TAGS = {"ISA", "GS", "ST", "SE", "GE", "IEA"}
+
+
+@dataclass(frozen=True)
+class Acknowledgment:
+    kind: str
+    status: str
+    scope: str
+    report_sha256: str
+
+
+@dataclass(frozen=True)
+class _Transaction:
+    kind: str
+    parties: tuple[str, str]
+    group: str
+    control: str
+    version: str
+    usage: str
+    component: str
+    body: list[list[str]]
+
+
+def _read_transaction(payload):
+    try:
+        text = payload.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("X12 evidence must use ASCII.") from None
+    if len(text) < 106 or not text.startswith("ISA"):
+        raise ValueError("A complete X12 interchange is required.")
+    element, repetition, component, terminator = (text[index] for index in (3, 82, 104, 105))
+    if (len({element, repetition, component, terminator}) != 4
+            or any(not re.fullmatch(r"[!-~]", char) or char.isalnum()
+                   for char in (element, repetition, component, terminator))):
+        raise ValueError("The X12 interchange delimiters are invalid.")
+    *parts, remainder = text.split(terminator)
+    if remainder.strip("\r\n") or len(parts) < 6:
+        raise ValueError("The X12 interchange is incomplete.")
+    segments = [part.strip("\r\n").split(element) for part in parts]
+    isa, gs, st, *body, se, ge, iea = segments
+    if (len(isa) != 17 or isa[16] != component or isa[12] != "00501" or len(gs) != 9 or len(st) != 4
+            or len(se) != 3 or len(ge) != 3 or len(iea) != 3
+            or [isa[0], gs[0], st[0], se[0], ge[0], iea[0]] != ["ISA", "GS", "ST", "SE", "GE", "IEA"]
+            or any(not re.fullmatch(r"[A-Z0-9]{2,3}", row[0]) or row[0] in _ENVELOPE_TAGS for row in body)
+            or se[2] != st[2] or ge[1:] != ["1", gs[6]] or iea[1:] != ["1", isa[13]]
+            or not re.fullmatch(r"[0-9]{1,9}", se[1]) or int(se[1]) != len(body) + 2
+            or not re.fullmatch(r"[0-9]{1,9}", gs[6]) or not re.fullmatch(r"[0-9]{9}", isa[13])
+            or not gs[2] or not gs[3] or not re.fullmatch(r"[A-Z0-9]{4,9}", st[2])):
+        raise ValueError("The X12 evidence must contain one valid group and transaction.")
+    if (gs[1], st[3]) != _VALID_GROUPS.get(st[1]) or gs[8] != st[3]:
+        raise ValueError("The X12 acknowledgment type or version is unsupported.")
+    return _Transaction(st[1], (gs[2], gs[3]), gs[6], st[2], st[3], isa[15], component, body)
+
+
+def _one(segments, name, minimum_fields):
+    matches = [row for row in segments if row[0] == name]
+    if len(matches) != 1 or len(matches[0]) < minimum_fields:
+        raise ValueError("A required X12 correlation segment is missing or ambiguous.")
+    return matches[0]
+
+
+def _file_status(outbound, report):
+    group = _one(report.body, "AK1", 3)
+    result = _one(report.body, "AK9", 5)
+    if (report.body[0] != group or report.body[-1] != result or group[1] != "HC"
+            or not re.fullmatch(r"[0-9]{1,9}", group[2]) or int(group[2]) != int(outbound.group)
+            or (len(group) > 3 and group[3] and group[3] != outbound.version)):
+        raise ValueError("The 999 group does not match the frozen submission.")
+    code = result[1]
+    if (code not in _FILE_CODES or result[2] != "1"
+            or (code == "R" and (result[3] not in {"0", "1"} or result[4] != "0"))
+            or (code != "R" and result[3:5] != ["1", "1"])):
+        raise ValueError("The 999 outcome is inconsistent with a single-transaction submission.")
+    if any(row[0] in {"AK2", "IK5"} for row in report.body):
+        transaction = _one(report.body, "AK2", 3)
+        outcome = _one(report.body, "IK5", 2)
+        if (transaction[1:3] != ["837", outbound.control]
+                or (len(transaction) > 3 and transaction[3] and transaction[3] != outbound.version)
+                or outcome[1] != code or result[3] != "1"
+                or report.body.index(transaction) >= report.body.index(outcome)):
+            raise ValueError("The 999 transaction does not match the frozen submission or group outcome.")
+    return _FILE_CODES[code]
+
+
+def _hierarchy(body):
+    levels = {}
+    loop = None
+    for segment in body:
+        if segment[0] == "HL":
+            if len(segment) < 4:
+                raise ValueError("The 277CA hierarchy is incomplete.")
+            _, number, parent, level, *_ = segment
+            parent_level = {"20": None, "21": "20", "19": "21", "PT": "19"}
+            if (level not in parent_level or not number or number in levels
+                    or (level == "20" and parent)
+                    or (level != "20" and (parent not in levels or levels[parent][0] != parent_level[level]))):
+                raise ValueError("The 277CA hierarchy is invalid.")
+            loop = []
+            levels[number] = (level, loop)
+        elif loop is not None:
+            loop.append(segment)
+    return levels.values()
+
+
+def _action(segments, component, *, claim=False):
+    statuses = [row for row in segments if row[0] == "STC"]
+    actions = {row[3] for row in statuses if len(row) >= 4}
+    codes = [row[1].split(component) for row in statuses if len(row) >= 4]
+    if (not statuses or len(codes) != len(statuses) or actions not in ({"WQ"}, {"U"})
+            or any(len(code) < 2 or not re.fullmatch(r"A[0-9A-Z]", code[0])
+                   or not re.fullmatch(r"[0-9A-Z]{1,3}", code[1]) for code in codes)):
+        raise ValueError("The 277CA contains missing or conflicting status actions.")
+    if actions == {"U"}:
+        return "Rejected"
+    if claim and not any(code[0] == "A2" for code in codes):
+        raise ValueError("The 277CA does not confirm claim acceptance into adjudication.")
+    return "Accepted"
+
+
+def _claim_status(outbound, report):
+    batch_ref = _one(outbound.body, "BHT", 4)[3]
+    expected = [row[1] for row in outbound.body if row[0] == "CLM" and len(row) > 1]
+    if not expected or len(expected) != len(set(expected)) or not batch_ref or not all(expected):
+        raise ValueError("The frozen 837P claim references are missing or ambiguous.")
+    _one(report.body, "BHT", 4)
+    hierarchy = list(_hierarchy(report.body))
+    receivers = [row for level, row in hierarchy if level == "21"]
+    providers = [row for level, row in hierarchy if level == "19"]
+    patients = [row for level, row in hierarchy if level == "PT"]
+    if len(receivers) != 1 or sum(level == "20" for level, _ in hierarchy) != 1:
+        raise ValueError("The 277CA receiver loop is missing or ambiguous.")
+    receiver = receivers[0]
+    if _one(receiver, "TRN", 3)[1:3] != ["2", batch_ref]:
+        raise ValueError("The 277CA batch trace does not match the frozen submission.")
+    if _action(receiver, report.component) == "Rejected":
+        if providers or patients:
+            raise ValueError("The 277CA receiver rejection conflicts with lower-level results.")
+        return "Rejected", "transaction"
+
+    if len(providers) != 1:
+        raise ValueError("The 277CA billing provider loop is missing or ambiguous.")
+    if _action(providers[0], report.component) == "Rejected":
+        outbound_provider = [row for row in outbound.body if row[:2] == ["NM1", "85"]]
+        rejected_provider = [row for row in providers[0] if row[:2] == ["NM1", "85"]]
+        if (patients or len(outbound_provider) != 1 or len(rejected_provider) != 1
+                or len(outbound_provider[0]) < 10 or outbound_provider[0][8] != "XX"
+                or rejected_provider[0][8:10] != outbound_provider[0][8:10]):
+            raise ValueError("The 277CA provider rejection does not match the frozen submission.")
+        return "Rejected", "provider"
+    claims = {}
+    for patient in patients:
+        trace = None
+        claim_segments = []
+        service_line = False
+        for segment in patient:
+            if segment[0] == "TRN":
+                if trace is not None:
+                    _record_claim(claims, trace, claim_segments, report.component)
+                trace = segment
+                claim_segments = []
+                service_line = False
+            elif segment[0] == "SVC":
+                service_line = True
+            elif trace is not None and not service_line:
+                claim_segments.append(segment)
+        if trace is None:
+            raise ValueError("The 277CA patient loop is missing a claim trace.")
+        _record_claim(claims, trace, claim_segments, report.component)
+    if claims.keys() != set(expected):
+        raise ValueError("The 277CA claim traces do not match the complete frozen submission.")
+    return ("Rejected" if "Rejected" in claims.values() else "Accepted"), "claim"
+
+
+def _record_claim(claims, trace, details, component):
+    if len(trace) < 3 or trace[1] != "2" or not trace[2] or trace[2] in claims:
+        raise ValueError("The 277CA claim trace is missing or duplicated.")
+    claims[trace[2]] = _action(details, component, claim=True)
+
+
+def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowledgment:
+    """Match one returned interchange without exposing subscriber or claim identifiers."""
+    if not raw_report or len(raw_report) > MAX_REPORT_BYTES:
+        raise ValueError("The X12 report is empty or too large.")
+    outbound = _read_transaction(outbound_837p)
+    report = _read_transaction(raw_report)
+    if (outbound.kind != "837" or outbound.usage != "T" or outbound.parties[1] != "04112"
+            or report.usage != "T" or report.parties != outbound.parties[::-1]):
+        raise ValueError("The X12 evidence does not match the Colorado test trading partners.")
+    digest = sha256(raw_report).hexdigest()
+    if report.kind == "999":
+        return Acknowledgment("999", _file_status(outbound, report), "group", digest)
+    if report.kind == "277":
+        status, scope = _claim_status(outbound, report)
+        return Acknowledgment("277CA", status, scope, digest)
+    raise ValueError("Supply a 999 or 277CA acknowledgment.")

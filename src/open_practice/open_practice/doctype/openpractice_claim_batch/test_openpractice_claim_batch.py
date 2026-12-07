@@ -202,6 +202,22 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     received = record(ack_999)
     checks.assertEqual(received["portal_result"], "Awaiting acknowledgments")
     checks.assertEqual(record(ack_999), received)
+    file_evidence_name = frappe.db.get_value(
+        "OpenPractice Claim Acknowledgment", {"submission": batch.name, "report_type": "999"}, "name",
+    )
+    for damaged in ("", "invalid base64", b64encode(response_999(payload, transaction=True)).decode("ascii")):
+        frappe.db.set_value("OpenPractice Claim Acknowledgment", file_evidence_name, "report_base64", damaged)
+        try:
+            with checks.assertRaisesRegex(frappe.ValidationError, "saved acknowledgment evidence is inconsistent"):
+                record(ack_999)
+            with checks.assertRaisesRegex(frappe.ValidationError, "saved acknowledgment evidence is inconsistent"):
+                record(ack_277)
+            checks.assertEqual(batch.reload().claim_ack, "Pending")
+        finally:
+            frappe.db.set_value(
+                "OpenPractice Claim Acknowledgment", file_evidence_name, "report_base64",
+                b64encode(ack_999).decode("ascii"),
+            )
     with checks.assertRaisesRegex(frappe.ValidationError, "already has different evidence"):
         record(response_999(payload, transaction=True))
     with checks.assertRaisesRegex(frappe.ValidationError, "billing provider does not match"):
@@ -228,3 +244,12 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
         checks.assertEqual(stored, b64encode(expected).decode("ascii"))
         with checks.assertRaises(frappe.PermissionError):
             frappe.get_doc("OpenPractice Claim Acknowledgment", item.name).check_permission("read")
+    claim_evidence = next(item for item in evidence if item.report_type == "277CA")
+    frappe.db.set_value("OpenPractice Claim Acknowledgment", claim_evidence.name, "status", "Accepted")
+    try:
+        with checks.assertRaisesRegex(frappe.ValidationError, "saved acknowledgment evidence is inconsistent"):
+            batch.reload().save()
+        checks.assertEqual(batch.reload().portal_result, "Rejected")
+    finally:
+        frappe.db.set_value("OpenPractice Claim Acknowledgment", claim_evidence.name, "status", "Rejected")
+    checks.assertEqual(record(ack_277), rejected)

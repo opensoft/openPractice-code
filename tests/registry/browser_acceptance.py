@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from bench_acceptance import (
-    AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF, BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
+    AUTHORITY_GUARANTOR_REVIEWER, AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF,
+    BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
@@ -603,8 +604,9 @@ def verify_coverage_review_office(browser):
     finally:
         context.close()
 
-    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
+    context, page = open_staff(browser, AUTHORITY_GUARANTOR_REVIEWER, from_home=True, office=AUTHORITY_OFFICE)
     try:
+        expect(button(page, "Coverage reviews")).to_have_count(0)
         queue = click_method(page, "Guarantor reviews", "list_guarantor_reviews")
         assert [item["review_id"] for item in queue["items"]] == [guarantor_review["review_id"]]
         proposal = click_method(page, "View guarantor review", "read_review")

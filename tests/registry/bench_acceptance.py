@@ -30,6 +30,8 @@ AUTHORITY_PATIENT = "synthetic-own-coverage-patient"
 AUTHORITY_PARTY = "synthetic-own-coverage-party"
 AUTHORITY_ROSTER = "synthetic-own-coverage-roster"
 AUTHORITY_PEER_GRANT = "synthetic-own-coverage-peer-grant"
+AUTHORITY_GUARANTOR_REVIEWER = "synthetic.guarantor-reviewer@registry.test"
+AUTHORITY_GUARANTOR_ROSTER = "synthetic-own-guarantor-reviewer-roster"
 AUTHORITY_GUARANTOR_GRANT = "synthetic-own-guarantor-peer-grant"
 AUTHORITY_DEPENDENT = "synthetic-own-guarantor-dependent"
 AUTHORITY_ACCOUNTANT = "synthetic-outside-accountant"
@@ -197,6 +199,7 @@ def seed(site, sites_path):
         assert frappe.db.exists("OpenPractice Desk Facility", "clinic")
         seed_user(frappe, REGISTRAR, password, api_token=True)
         seed_user(frappe, AUTHORITY_STAFF, password)
+        seed_user(frappe, AUTHORITY_GUARANTOR_REVIEWER, password)
         seed_user(frappe, SAFE_SUBJECT_USER, password)
         seed_user(frappe, RACE_REGISTRAR, password)
         seed_user(frappe, OTHER_REGISTRAR, password)
@@ -540,8 +543,14 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_PEER_GRANT,
                        roster_binding=reader.name, role="coverage_reviewer", capability="patient.coverage.update",
                        office=AUTHORITY_OFFICE, active=1)
+        identity = parse_identity({"single": "Synthetic Guarantor Reviewer"}, SYNTHETIC_DOB)
+        insert_fixture(frappe, "Registry Party", AUTHORITY_GUARANTOR_ROSTER + "-party", practice=scope.name, kind="person",
+                       legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
+                       birth_date=identity["birth_date"])
+        insert_fixture(frappe, "Registry Roster Binding", AUTHORITY_GUARANTOR_ROSTER, user=AUTHORITY_GUARANTOR_REVIEWER,
+                       practice=scope.name, party_id=AUTHORITY_GUARANTOR_ROSTER + "-party", actor_kind="human", active=1)
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_GUARANTOR_GRANT,
-                       roster_binding=reader.name, role="guarantor_reviewer", capability="patient.guarantor.update",
+                       roster_binding=AUTHORITY_GUARANTOR_ROSTER, role="guarantor_reviewer", capability="patient.guarantor.update",
                        office=AUTHORITY_OFFICE, active=1)
         identity = parse_identity({"single": "Synthetic Guarantor Review Dependent"}, "2014-03-01")
         insert_fixture(frappe, "Registry Party", AUTHORITY_DEPENDENT + "-party", practice=scope.name, kind="person",
@@ -2112,7 +2121,9 @@ def check_http(base_url, site, sites_path):
     own_staff = HttpSession(base_url, site)
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
-    check_own_guarantor_review(own_staff, office_staff, other_staff, manager)
+    guarantor_reviewer = HttpSession(base_url, site)
+    guarantor_reviewer.login(AUTHORITY_GUARANTOR_REVIEWER, password)
+    check_own_guarantor_review(own_staff, guarantor_reviewer, other_staff, manager)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
     check_owner_ending_review(registrar, office_staff, own_staff, other_staff, role_reader, manager)
     check_owner_link_changes(registrar, office_staff, own_staff, other_staff, manager)
@@ -4565,7 +4576,7 @@ def check_own_guarantor_review(proposer, reviewer, accountant, manager):
     readback = api_ok(reviewer, "read_review", case)
     assert readback["can_decide"] and readback["proposed_action"]["values"]["relationship"] == "parent"
     assert "reviewed-parent@registry.test" not in json.dumps(readback)
-    api_error(reviewer, "read_review", {key: value for key, value in case.items() if key != "kind"},
+    api_error(proposer, "read_review", {key: value for key, value in case.items() if key != "kind"},
               status=404, code="not_found")
     decision = {**case, "review_revision": opened["review_revision"], "decision": "approve"}
     api_error(proposer, "decide_review", decision, status=409, code="action_held")

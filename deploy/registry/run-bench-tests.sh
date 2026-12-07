@@ -405,6 +405,7 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
     REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
     REGISTRY_DIAGNOSTIC_PATIENT_FILE="$work/diagnostic-patient-id" \
+    PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
     REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_acceptance.py
   docker cp "$work/diagnostic-patient-id" "$bench:/tmp/diagnostic-patient-id"
   docker logs "$proxy" 2>&1 | docker exec -i --workdir "$bench_path/sites" "$bench" \

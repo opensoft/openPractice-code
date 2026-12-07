@@ -1067,11 +1067,19 @@ if __name__ == PROBE_MODULE:
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
         elif action == "configure-browser-flu-billing":
+            from open_practice.tests.test_billing import FLU_SETTINGS
+
             practice, office = frappe.db.get_value(
                 "Registry Practice", {"setup_source": LEGACY_SETUP}, ("name", "primary_office"),
             )
             assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": practice, "office": office})
-            configure_novitas_fixture(frappe, practice, patient_id)
+            # The HTTP fixture changes the live identity after freezing its submission.
+            frappe.db.set_value("Registry Patient Role", patient_id, "administrative_sex", "female")
+            config, _, _, _ = configure_novitas_fixture(frappe, practice, patient_id)
+            with patch.dict(frappe.conf, config):
+                settings = frappe.get_single("OpenPractice EDI Settings")
+                settings.update({**FLU_SETTINGS, "first_interchange_control": 720_001, "last_interchange_control": None})
+                settings.save()
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
         elif action == "seed-staff-parent-booking":

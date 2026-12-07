@@ -1,5 +1,6 @@
 """Exercise the registry UI against the disposable pinned Frappe bench."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,8 @@ import re
 from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import Error, expect, sync_playwright
+from claimlab.x837p import parse
+from open_practice.tests.test_novitas_ack import response_277, response_999
 
 from bench_acceptance import (
     AUTHORITY_GUARANTOR_REVIEWER, AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF,
@@ -1093,6 +1096,98 @@ def verify_patient_lifecycle_workflow(browser):
         reviewer_context.close()
     print("Registry staff browser passed dated lifecycle, protected removal refusal, reapproval and scoped receipt.")
 
+def save_desk_form(page, action):
+    with page.expect_response(
+        lambda reply: urlsplit(reply.url).path == "/api/method/frappe.desk.form.save.savedocs",
+    ) as pending:
+        button(page, action).click()
+        if action == "Submit":
+            button(page.get_by_role("dialog"), "Yes").click()
+    response = pending.value
+    assert response.ok, f"The synthetic Desk form could not {action.lower()}."
+    return response.json()["docs"][0]
+
+
+def verify_frozen_claim_desk(page, case_id):
+    page.locator('[data-fieldname="place_of_service"] select').select_option("60")
+    page.locator('input[data-fieldname="coverage_verified"][data-doctype="OpenPractice Billing Case"]').check()
+    saved = save_desk_form(page, "Save")
+    assert saved["name"] == case_id and saved["coverage_verified"] == 1 and saved["place_of_service"] == "60"
+    approved = save_desk_form(page, "Submit")
+    assert approved["name"] == case_id and approved["docstatus"] == 1
+
+    # Seed the new form's child row through Desk's client model. Release still uses the form's Submit action.
+    page.evaluate("() => { frappe.new_doc('OpenPractice Claim Batch'); }")
+    page.wait_for_function("() => window.cur_frm?.doctype === 'OpenPractice Claim Batch' && cur_frm.is_new()")
+    page.evaluate("""caseId => {
+        cur_frm.add_child('billing_cases', {billing_case: caseId});
+        cur_frm.refresh_field('billing_cases');
+    }""", case_id)
+    draft = save_desk_form(page, "Save")
+    assert draft["billing_cases"][0]["billing_case"] == case_id and draft["docstatus"] == 0
+    download = button(page, "Download test 837P")
+    import_report = button(page, "Import Novitas acknowledgment")
+    expect(download).to_have_count(0)
+    released = save_desk_form(page, "Submit")
+    assert released["name"] == draft["name"] and released["docstatus"] == 1 and released["claim_count"] == 1
+    assert released["phi_snapshot_ref"] and released["portal_result"] == "Awaiting upload"
+    expect(import_report).to_have_count(0)
+
+    with page.expect_download() as download_event:
+        download.click()
+    file = download_event.value
+    assert file.suggested_filename == f"{released['name']}-TEST.837"
+    payload = file.path().read_bytes()
+    file.delete()
+    digest = sha256(payload).hexdigest()
+    assert digest == released["file_sha256"]
+    segments = parse(payload.decode("ascii"))
+    assert segments[0][15] == "T"
+    assert [row[1] for row in segments if row[0] == "CLM"] == [case_id]
+    assert ["HI", "ABK:Z23"] in segments
+    assert any(row[:2] == ["SV1", "HC:G0008"] for row in segments)
+
+    reference = "SYNTHETIC-DESK-TRANSMISSION"
+    transmission = page.locator('input[data-fieldname="portal_reference"][data-doctype="OpenPractice Claim Batch"]')
+    transmission.fill(reference)
+    transmission.press("Tab")
+    recorded = save_desk_form(page, "Update")
+    assert recorded["portal_reference"] == reference and recorded["upload_file_sha256"] == digest
+    assert (recorded["file_ack"], recorded["claim_ack"], recorded["portal_result"]) == (
+        "Pending", "Pending", "Awaiting acknowledgments",
+    )
+
+    for kind, report, result in (
+        ("999", response_999(payload), "Awaiting acknowledgments"),
+        ("277CA", response_277(payload), "Accepted"),
+    ):
+        with page.expect_response(
+            lambda reply: urlsplit(reply.url).path.endswith(".record_novitas_acknowledgment"),
+        ) as pending:
+            with page.expect_file_chooser() as picker:
+                import_report.click()
+            picker.value.set_files({
+                "name": f"synthetic-{kind}.edi", "mimeType": "application/octet-stream", "buffer": report,
+            })
+        response = pending.value
+        assert response.ok, f"The Desk did not import the synthetic {kind}."
+        receipt = response.json()["message"]
+        assert (receipt["kind"], receipt["status"], receipt["portal_result"]) == (kind, "Accepted", result)
+        assert receipt["report_sha256"] == sha256(report).hexdigest()
+        page.wait_for_function("(status) => cur_frm.doc.portal_result === status", arg=result)
+        if kind == "999":
+            page.wait_for_function("() => cur_frm.doc.file_ack === 'Accepted' && cur_frm.doc.claim_ack === 'Pending'")
+
+    page.reload()
+    page.wait_for_function("() => window.cur_frm?.doc?.portal_result === 'Accepted'")
+    evidence = page.evaluate("""() => {
+        const doc = cur_frm.doc;
+        return [doc.name, doc.portal_reference, doc.file_sha256, doc.upload_file_sha256, doc.file_ack, doc.claim_ack];
+    }""")
+    assert evidence == [released["name"], reference, digest, digest, "Accepted", "Accepted"]
+    print("PASS: Desk downloaded the frozen test 837P and retained both matching synthetic acknowledgments after reload")
+
+
 def verify_flu_billing_handoff(browser):
     def select_flu_patient(page):
         field(page, "Legal first name", "EXAMPLE")
@@ -1147,9 +1242,10 @@ def verify_flu_billing_handoff(browser):
         assert (case["source_appointment"], case["service_date"], case["docstatus"]) == (visit["appointment_id"], day, 0)
         assert case["diagnosis_count"] == 1 and case["charges"][0]["procedure_code"] == "G0008"
         assert not case.get("coverage_verified") and not case.get("place_of_service")
+        print("Registry staff browser reopened the same wrapped-session flu billing draft in Desk after reload.")
+        verify_frozen_claim_desk(page, case_id)
     finally:
         context.close()
-    print("Registry staff browser reopened the same wrapped-session flu billing draft in Desk after reload.")
 
 
 def main():

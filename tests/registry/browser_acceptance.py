@@ -2,7 +2,7 @@
 
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1073,6 +1073,65 @@ def verify_patient_lifecycle_workflow(browser):
         reviewer_context.close()
     print("Registry staff browser passed dated lifecycle, protected removal refusal, reapproval and scoped receipt.")
 
+def verify_flu_billing_handoff(browser):
+    def select_flu_patient(page):
+        field(page, "Legal first name", "EXAMPLE")
+        field(page, "Legal last name", "ROSTERTEST")
+        field(page, "Birth date (YYYY-MM-DD)", "1950-01-01")
+        patient, = click_method(page, "Search patients", "search_candidates")["items"]
+        click_method(page, "EXAMPLE ROSTERTEST Select patient", "list_sessions")
+        return patient
+
+    manager = HttpSession(BASE, SITE)
+    manager.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        day = "2026-11-22"
+        patient = select_flu_patient(page)
+        run_audit_fixture(manager, "configure-browser-flu-billing", patient_id=patient["patient_id"])
+        field(page, "Session date (YYYY-MM-DD)", day)
+        click_method(page, "Load sessions", "list_sessions")
+        field(page, "Start time (HH:MM)", "10:45")
+        page.get_by_role("button", name=re.compile("Location")).click()
+        page.get_by_role("menuitem", name="Synthetic primary office", exact=True).click()
+        page.get_by_role("button", name=re.compile("Visit mode")).click()
+        page.get_by_role("menuitem", name="In person", exact=True).click()
+        visit = click_method(page, "Book session", "book_session")
+        assert visit["patient_id"] == patient["patient_id"] and visit["day"] == day
+        expect(button(page, "Prepare flu test claim")).to_have_count(0)
+        for label, stage in STAGES:
+            current = click_method(page, label, "advance_session")
+            assert current["appointment_id"] == visit["appointment_id"] and current["stage"] == stage
+        button(page, "Wrap up session").click()
+        wrapped = click_method(page, "Confirm and wrap up", "advance_session")
+        assert wrapped["appointment_id"] == visit["appointment_id"] and wrapped["ready_for_billing"]
+        case_id = click_method(page, "Prepare flu test claim", "prepare_mock_billing")["billing_case_id"]
+        expect(button(page, "Review billing case")).to_be_visible()
+
+        page.reload()
+        select_office(page)
+        assert select_flu_patient(page)["patient_id"] == patient["patient_id"]
+        field(page, "Session date (YYYY-MM-DD)", day)
+        listed = click_method(page, "Load sessions", "list_sessions")["sessions"]
+        assert [row["billing_case_id"] for row in listed if row["appointment_id"] == visit["appointment_id"]] == [case_id]
+        expect(button(page, "Prepare flu test claim")).to_have_count(0)
+        assert_no_browser_storage(page)
+
+        case_path = "/app/openpractice-billing-case/" + quote(case_id, safe="")
+        with page.expect_response(lambda reply: urlsplit(reply.url).path == "/api/method/frappe.desk.form.load.getdoc") as pending:
+            button(page, "Review billing case").click()
+        expect(page).to_have_url(BASE + case_path)
+        response = pending.value
+        assert response.ok, "The billing case could not load in the authenticated Desk session."
+        case, = [doc for doc in response.json()["docs"] if doc.get("name") == case_id]
+        assert (case["source_appointment"], case["service_date"], case["docstatus"]) == (visit["appointment_id"], day, 0)
+        assert case["diagnosis_count"] == 1 and case["charges"][0]["procedure_code"] == "G0008"
+        assert not case.get("coverage_verified") and not case.get("place_of_service")
+    finally:
+        context.close()
+    print("Registry staff browser reopened the same wrapped-session flu billing draft in Desk after reload.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -1189,6 +1248,7 @@ def main():
         verify_identity_review_workflow(browser)
         verify_duplicate_retirement_workflow(browser)
         verify_patient_lifecycle_workflow(browser)
+        verify_flu_billing_handoff(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

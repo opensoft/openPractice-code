@@ -177,10 +177,9 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
   [[ $(git rev-parse "$REGISTRY_UPGRADE_FROM^{commit}") == "$REGISTRY_UPGRADE_FROM" ]]
   printf 'Rehearse registry upgrade from PracticeLab source %s.\n' "$REGISTRY_UPGRADE_FROM"
 
-  mkdir "$work/upgrade-source"
-  git archive "$REGISTRY_UPGRADE_FROM" src | tar -x -C "$work/upgrade-source"
   docker exec "$bench" mv apps/open_practice/src /tmp/registry-target-src
-  docker cp "$work/upgrade-source/src" "$bench:$bench_path/apps/open_practice/src"
+  git archive "$REGISTRY_UPGRADE_FROM" src |
+    docker exec -i --workdir "$bench_path/apps/open_practice" "$bench" tar -x --no-same-owner
   docker cp tests/registry/practicelab_upgrade.py "$bench:/tmp/practicelab_upgrade.py"
 
   docker exec "$bench" bash -euc '

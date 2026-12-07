@@ -2897,8 +2897,10 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert b"synthetic-recovery-undeliverable" not in anchor_bytes
             assert revoked_user.encode() not in anchor_bytes
             target_anchor = anchor_dir / source_anchor.name
+            key_file = frappe.conf.get("registry_audit_key_file")
+            assert key_file and not frappe.conf.get("registry_audit_key")
             recovery_configuration = {
-                "registry_audit_key": frappe.conf.registry_audit_key,
+                "registry_audit_key_file": key_file,
                 "backup_encryption_key": frappe.conf.backup_encryption_key,
                 "registry_audit_anchor_dir": str(anchor_dir),
                 "registry_bench_acceptance": 1,
@@ -6697,13 +6699,17 @@ def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
 
 def inspect_diagnostics(site, sites_path, patient_ref_file):
     import frappe
+    from open_practice.registry import audit
 
     frappe.init(site=site, sites_path=sites_path)
     frappe.connect()
     try:
         require_disposable_site(frappe)
-        audit_key = frappe.conf.registry_audit_key
-        assert audit_key, "Missing disposable audit key"
+        assert audit.verify_audit_configuration() == {
+            "key_source": "mounted_file", "anchor_access": "private_writable",
+        }
+        assert not frappe.conf.get("registry_audit_key")
+        audit_key = audit._master_key().hex()
         patient_id = Path(patient_ref_file).read_text(encoding="ascii").strip()
         assert patient_id, "Missing diagnostic test patient ID"
         http_log = Path("/tmp/registry-http.log").read_text(encoding="utf-8", errors="replace")
@@ -6730,13 +6736,22 @@ def inspect_diagnostics(site, sites_path, patient_ref_file):
 def configure_audit(site, anchor_dir):
     import frappe
     from frappe.installer import update_site_config
+    from open_practice.registry import audit
 
     frappe.init(site=site)
     try:
         if frappe.conf.get("registry_bench_acceptance") != 1:
             raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
-        update_site_config("registry_audit_key", secrets.token_hex(32))
+        key_file = Path(anchor_dir).with_suffix(".key")
+        with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "w", encoding="ascii") as stream:
+            stream.write(secrets.token_hex(32) + "\n")
+        update_site_config("registry_audit_key_file", str(key_file))
         update_site_config("registry_audit_anchor_dir", anchor_dir)
+        assert not frappe.conf.get("registry_audit_key")
+        assert audit.verify_audit_configuration() == {
+            "key_source": "mounted_file", "anchor_access": "private_writable",
+        }
+        print("PASS: The registry audit key resolves from a private file outside the bench sites directory")
     finally:
         frappe.destroy()
 

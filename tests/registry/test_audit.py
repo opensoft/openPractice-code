@@ -1,6 +1,7 @@
 """Test the owner-local audit chain without network or a Frappe site."""
 
 import json
+import os
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -98,6 +99,53 @@ class RegistryAuditTests(TestCase):
             self.actor, action="update_patient", request_id="synthetic-request",
             subjects=["synthetic-patient"], before=before, after=after, reason_code="correction",
         )
+
+    @skipUnless(find_spec("cryptography"), "Cryptography is exercised on the Frappe bench.")
+    def test_mounted_key_preserves_the_existing_audit_chain(self):
+        key = self.store.conf["registry_audit_key"]
+        location = Path(self.store.conf["registry_audit_anchor_dir"]) / "mounted.key"
+        location.write_text(key + "\n", encoding="ascii")
+        location.chmod(0o400)
+        initial_path = audit._anchor_path(self.practice)
+        self.store.conf.update({"registry_audit_key_file": str(location), "registry_audit_key": "b2" * 32})
+        self.assertEqual(audit.verify_audit_configuration(), {
+            "key_source": "mounted_file", "anchor_access": "private_writable",
+        })
+        self.assertEqual(audit._anchor_path(self.practice), initial_path)
+        event_id = self.record(after={"value": "synthetic sealed audit value"})
+        audit.commit_and_anchor(self.practice)
+        metadata = json.loads(self.store.records["Registry Audit Event", event_id]["metadata"])
+        self.store.conf.pop("registry_audit_key_file")
+        self.store.conf["registry_audit_key"] = key
+        self.assertEqual(audit.verify_practice(self.practice), 1)
+        self.assertEqual(audit._decrypt_value(self.practice, metadata["values"]["after"]), {
+            "value": "synthetic sealed audit value",
+        })
+
+    def test_mounted_key_does_not_fall_back_if_unavailable(self):
+        root = Path(self.store.conf["registry_audit_anchor_dir"])
+        malformed = root / "bad.key"
+        malformed.write_text("malformed", encoding="ascii")
+        malformed.chmod(0o400)
+        for location in (root, root / "missing.key", Path("relative.key"), malformed):
+            with self.subTest(location=location), patch.dict(self.store.conf, {"registry_audit_key_file": str(location)}):
+                with self.assertRaisesRegex(audit.AuditUnavailable, "^Registry audit key is unavailable\\.$"):
+                    audit.verify_audit_configuration()
+
+    @skipUnless(os.name == "posix", "Unix file ownership and permissions are enforced on the bench.")
+    def test_mounted_key_checks_the_target_file_mode(self):
+        root = Path(self.store.conf["registry_audit_anchor_dir"])
+        secret = root / "provider-key"
+        secret.write_text(self.store.conf["registry_audit_key"], encoding="ascii")
+        mounted = root / "mounted.key"
+        mounted.symlink_to(secret)
+        self.store.conf["registry_audit_key_file"] = str(mounted)
+        secret.chmod(0o440)
+        self.assertEqual(audit.verify_audit_configuration()["key_source"], "mounted_file")
+        for mode in (0o444, 0o460):
+            secret.chmod(mode)
+            with self.subTest(mode=mode), self.assertRaises(audit.AuditUnavailable):
+                audit.verify_audit_configuration()
 
     @skipUnless(find_spec("cryptography"), "Cryptography is exercised on the Frappe bench.")
     def test_values_are_sealed_separately_with_attribution(self):

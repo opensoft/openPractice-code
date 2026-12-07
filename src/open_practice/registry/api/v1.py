@@ -65,8 +65,8 @@ def _search_scope(practice, actors):
 
 def _handle_key():
     try:
-        return RegistryTokens(bytes.fromhex(frappe.conf.get("registry_audit_key") or ""))
-    except (ValueError, TypeError):
+        return RegistryTokens(audit._master_key())
+    except audit.AuditUnavailable:
         raise ApiFault(503, "temporarily_unavailable") from None
 
 

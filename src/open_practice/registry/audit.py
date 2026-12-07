@@ -73,13 +73,32 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def _read_mounted_key(path):
+    location = Path(path)
+    if not location.is_absolute():
+        raise ValueError
+    # A secret mount can rotate through symlinks. Check the opened file, not the path.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(location, flags), "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode) or (os.name != "nt" and mode & (stat.S_IWGRP | stat.S_IXGRP | stat.S_IRWXO)):
+            raise ValueError
+        content = stream.read(67)
+    key = content.decode("ascii").strip()
+    if len(content) > 66 or len(key) != 64:
+        raise ValueError
+    return key
+
+
 def _master_key():
     try:
-        key = bytes.fromhex(frappe.conf["registry_audit_key"])
+        path = frappe.conf.get("registry_audit_key_file")
+        value = _read_mounted_key(path) if path is not None else frappe.conf["registry_audit_key"]
+        key = bytes.fromhex(value)
         if len(key) != 32:
             raise ValueError
         return key
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OSError, TypeError, ValueError):
         raise AuditUnavailable("Registry audit key is unavailable.") from None
 
 
@@ -296,7 +315,7 @@ def removal_receipt(practice, patient_id, tombstone_id, *, roster_id):
     }
 
 
-def _anchor_path(practice_id):
+def _anchor_directory():
     location = frappe.conf.get("registry_audit_anchor_dir")
     try:
         directory = Path(location)
@@ -304,9 +323,22 @@ def _anchor_path(practice_id):
             raise ValueError
         if os.name != "nt" and stat.S_IMODE(directory.stat().st_mode) & 0o077:
             raise ValueError
-        return directory / (_digest(_master_key(), "audit-filename", practice_id) + ".jsonl")
+        return directory
     except (OSError, TypeError, ValueError):
         raise AuditUnavailable("Registry audit anchor is unavailable.") from None
+
+
+def _anchor_path(practice_id):
+    return _anchor_directory() / (_digest(_master_key(), "audit-filename", practice_id) + ".jsonl")
+
+
+def verify_audit_configuration():
+    """Report local readiness without opening a journal or returning key or path values."""
+    _master_key()
+    if not os.access(_anchor_directory(), os.R_OK | os.W_OK | os.X_OK):
+        raise AuditUnavailable("Registry audit anchor is unavailable.")
+    key_source = "mounted_file" if frappe.conf.get("registry_audit_key_file") is not None else "site_config"
+    return {"key_source": key_source, "anchor_access": "private_writable"}
 
 
 @contextmanager

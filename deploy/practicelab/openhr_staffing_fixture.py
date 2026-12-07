@@ -10,8 +10,9 @@ DAY = "2027-01-12"
 SERIES = "synthetic-ap10-" + DAY
 ROSTER = "/api/resource/OpenPractice Roster Revision"
 ATTENDANCE = "/api/resource/OpenPractice Attendance Reconciliation"
-OUTAGE = "/tmp/practicelab-staffing-provider-unavailable"
-RECEIPT = "/tmp/practicelab-staffing-provider-outage-read"
+STATE_DIRECTORY = ".practicelab-staffing-fixture"
+OUTAGE = f"{STATE_DIRECTORY}/unavailable"
+RECEIPT = f"{STATE_DIRECTORY}/outage-read"
 AUTHORIZATION = "token synthetic-ap10-key:synthetic-ap10-secret"
 
 
@@ -37,6 +38,7 @@ def roster():
 
 class StaffingFixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
+        # The smoke assertion uses a receipt for 503s and needs no per-request log.
         pass
 
     def _send(self, data):
@@ -79,5 +81,6 @@ class StaffingFixture(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    Path(STATE_DIRECTORY).mkdir(mode=0o700)
     with ThreadingHTTPServer(("127.0.0.1", 8012), StaffingFixture) as server:
         server.serve_forever()

@@ -13,6 +13,9 @@ BASE = os.environ["PRACTICELAB_URL"].rstrip("/")
 EMAIL = os.environ["PRACTICELAB_SMOKE_USER"]
 PASSWORD = os.environ["PRACTICELAB_SMOKE_PASSWORD"]
 API = "/api/method/open_practice.frappe_session_desk.request"
+BOOK_APPOINTMENT_LABEL = "Book appointment"
+SELECTED_APPOINTMENT_SELECTOR = ".appointment[aria-pressed=true]"
+PUBLISHED_ROSTER_COVERED_TEXT = "Published roster · Meets demand"
 
 
 def sign_in(page, user):
@@ -63,9 +66,9 @@ def check_staffing_demand(page):
         booking.get_by_label("Visit type", exact=True).select_option("procedure-rn-10")
         booking.get_by_label("Location", exact=True).select_option("clinic")
         booking.get_by_label("Time", exact=True).fill("09:10")
-        booking.get_by_role("button", name="Book appointment").click()
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
         expect(booking).to_be_hidden()
-        booking_ids.append(page.locator(".appointment[aria-pressed=true]").get_attribute("data-appointment"))
+        booking_ids.append(page.locator(SELECTED_APPOINTMENT_SELECTOR).get_attribute("data-appointment"))
     expected = "09:10–09:20 · 2 procedure-qualified RNs · 20 RN-minutes"
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
     page.reload()
@@ -91,7 +94,7 @@ def read_staffing_coverage(page, booking_ids):
 
 def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     covered = {"published": [], "revised": [], "approved": None}
-    expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
     assert read_staffing_coverage(page, booking_ids) == covered
 
     subprocess.run(["docker", "exec", "practice", "rm", "-f", RECEIPT], check=True)
@@ -101,7 +104,7 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
         view_day.fill(DAY)
         expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
         expect(staffing.get_by_text("Roster coverage unavailable", exact=True)).to_be_visible()
-        expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_have_count(0)
+        expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_have_count(0)
         assert read_staffing_coverage(page, booking_ids) is None
         subprocess.run(["docker", "exec", "practice", "test", "-f", RECEIPT], check=True)
 
@@ -111,10 +114,10 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
         booking.get_by_label("Visit type", exact=True).select_option("standard")
         booking.get_by_label("Location", exact=True).select_option("clinic")
         booking.get_by_label("Time", exact=True).fill("09:25")
-        booking.get_by_role("button", name="Book appointment").click()
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
         expect(booking).to_be_hidden()
         expect(page.locator("#notice")).to_have_text("Appointment booked.")
-        reference = page.locator(".appointment[aria-pressed=true]").get_attribute("data-appointment")
+        reference = page.locator(SELECTED_APPOINTMENT_SELECTOR).get_attribute("data-appointment")
         response = page.request.get(BASE + API, params={"route": "/api/appointments"})
         assert response.ok
         saved = next(row for row in response.json()["message"] if row["id"] == reference)
@@ -126,7 +129,7 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     page.reload()
     view_day.fill(DAY)
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
-    expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
     assert read_staffing_coverage(page, booking_ids) == covered
     print("Passed saved-booking demand, appointment booking and roster readback through an openHR HTTP 503 and recovery.")
 
@@ -146,9 +149,9 @@ def main():
         page.get_by_role("button", name="New appointment").click()
         page.locator('#booking-form [name="patient"]').select_option("demo-01")
         page.locator('#booking-form [name="location"]').select_option("clinic")
-        page.get_by_role("button", name="Book appointment").click()
+        page.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
         expect(page.locator("#notice")).to_have_text("Appointment booked.")
-        appointment = page.locator(".appointment[aria-pressed=true]")
+        appointment = page.locator(SELECTED_APPOINTMENT_SELECTOR)
         reference = appointment.get_attribute("data-appointment")
 
         for action in ("Register arrival", "Mark patient ready", "Start session", "End session"):

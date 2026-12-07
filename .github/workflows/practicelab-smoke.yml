@@ -92,10 +92,10 @@ jobs:
             bench --site practicelab.localhost execute open_practice.practicelab_smoke.create_user
             bench use practicelab.localhost
           '
-          docker cp deploy/practicelab/openhr_staffing_fixture.py practice:/tmp/openhr_staffing_fixture.py
+          docker cp deploy/practicelab/openhr_staffing_fixture.py practice:/home/frappe/frappe-bench/openhr_staffing_fixture.py
           docker exec practice bench --site practicelab.localhost set-config -p open_practice_desk_openhr \
             '{"url":"http://127.0.0.1:8012","api_key":"synthetic-ap10-key","api_secret":"synthetic-ap10-secret","series":{"clinic":{"2027-01-12":"synthetic-ap10-2027-01-12"}}}'
-          docker exec -d practice env/bin/python /tmp/openhr_staffing_fixture.py
+          docker exec -d practice env/bin/python openhr_staffing_fixture.py
           docker exec practice curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:8012/ready
           docker exec -d practice bash -c \
             'bench --site practicelab.localhost serve --port 8000 --noreload >/tmp/frappe-http.log 2>&1'

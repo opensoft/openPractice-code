@@ -175,6 +175,42 @@ jobs:
       - name: Verify practice create, link, and lost response in the browser
         run: python deploy/practicelab/onboarding_smoke.py
 
+      - name: Check out the pinned provider contract for native T-26
+        uses: actions/checkout@v4
+        with:
+          repository: opensoft/openPractice-spec
+          ref: de65b804297fc5875ca016a2aceab789e47a0412
+          path: .ci/openpractice-spec
+          persist-credentials: false
+      - name: Verify native T-26 callout and two-company isolation
+        run: |
+          docker cp deploy/practicelab/seed_openhr_native_ci.py practice:/tmp/seed_openhr_native_ci.py
+          docker cp .ci/openpractice-spec/contracts practice:/tmp/openpractice-contracts
+          docker exec -e PRACTICELAB_OPENHR_NATIVE_DISPOSABLE=1 practice bash -euc '
+            umask 077
+            credentials=$(mktemp)
+            trap "rm -f -- $credentials" EXIT
+            export OPENHR_T26_NATIVE=1 OPENHR_T26_SITE_NAME=openhr.localhost
+            export CONTRACTS_DIR=/tmp/openpractice-contracts
+            export OPENHR_T26_URL=http://127.0.0.1:8010
+            env/bin/python /tmp/seed_openhr_native_ci.py setup >"$credentials"
+            set -a
+            source "$credentials"
+            set +a
+            env/bin/python apps/open_practice/scripts/setup_openhr_t26.py
+            printf "%s\n" openhr_ext >> sites/apps.txt
+            bench --site openhr.localhost install-app openhr_ext
+            env/bin/python /tmp/seed_openhr_native_ci.py actors >"$credentials"
+            set -a
+            source "$credentials"
+            set +a
+            env/bin/gunicorn --chdir sites --bind 127.0.0.1:8014 --workers 2 frappe.app:application >/tmp/openhr-native.log 2>&1 &
+            export OPENHR_T26_URL=http://127.0.0.1:8014
+            curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 6 \
+              -H "X-Frappe-Site-Name: $OPENHR_T26_SITE_NAME" "$OPENHR_T26_URL/api/method/ping" >/dev/null
+            env/bin/python -m unittest -v open_practice.tests.test_openhr_native.OpenHRNativeSiteAcceptanceTest
+          '
+
       - name: Collect disposable site diagnostics
         if: failure()
         run: |

@@ -2,8 +2,11 @@
 
 import os
 import re
+import subprocess
 
 from playwright.sync_api import expect, sync_playwright
+
+from openhr_staffing_fixture import DAY, OUTAGE, RECEIPT
 
 
 BASE = os.environ["PRACTICELAB_URL"].rstrip("/")
@@ -47,7 +50,7 @@ def check_desk_workspace(browser, appointment_reference):
 
 
 def check_staffing_demand(page):
-    day = "2027-01-12"
+    day = DAY
     view_day = page.get_by_label("Schedule date")
     view_day.fill(day)
     staffing = page.get_by_role("region", name="Staffing demand")
@@ -68,14 +71,64 @@ def check_staffing_demand(page):
     page.reload()
     view_day.fill(day)
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
-    response = page.request.get(BASE + API, params={"route": f"/api/staffing/{day}"})
+    read_staffing_coverage(page, booking_ids)
+    print("Passed booking two saved procedures and reading 2 qualified RNs from 09:10 to 09:20, for 20 RN-minutes.")
+
+    if os.environ.get("PRACTICELAB_SMOKE_STAFFING_OUTAGE") == "1":
+        check_staffing_outage(page, staffing, view_day, expected, booking_ids)
+
+
+def read_staffing_coverage(page, booking_ids):
+    response = page.request.get(BASE + API, params={"route": f"/api/staffing/{DAY}"})
     assert response.ok
     [clinic] = response.json()["message"]
     [interval] = clinic["demand"]
     assert clinic["location"] == "clinic" and len(set(booking_ids)) == 2
     assert interval["booking_ids"] == sorted(booking_ids)
     assert interval["headcount"] == 2 and interval["staff_minutes"] == 20
-    print("Passed booking two saved procedures and reading 2 qualified RNs from 09:10 to 09:20, for 20 RN-minutes.")
+    return clinic["coverage"]
+
+
+def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
+    covered = {"published": [], "revised": [], "approved": None}
+    expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_be_visible()
+    assert read_staffing_coverage(page, booking_ids) == covered
+
+    subprocess.run(["docker", "exec", "practice", "rm", "-f", RECEIPT], check=True)
+    subprocess.run(["docker", "exec", "practice", "touch", OUTAGE], check=True)
+    try:
+        page.reload()
+        view_day.fill(DAY)
+        expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+        expect(staffing.get_by_text("Roster coverage unavailable", exact=True)).to_be_visible()
+        expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_have_count(0)
+        assert read_staffing_coverage(page, booking_ids) is None
+        subprocess.run(["docker", "exec", "practice", "test", "-f", RECEIPT], check=True)
+
+        page.get_by_role("button", name="New appointment").click()
+        booking = page.get_by_role("dialog", name="New appointment")
+        booking.get_by_label("Patient", exact=True).select_option("demo-01")
+        booking.get_by_label("Visit type", exact=True).select_option("standard")
+        booking.get_by_label("Location", exact=True).select_option("clinic")
+        booking.get_by_label("Time", exact=True).fill("09:25")
+        booking.get_by_role("button", name="Book appointment").click()
+        expect(booking).to_be_hidden()
+        expect(page.locator("#notice")).to_have_text("Appointment booked.")
+        reference = page.locator(".appointment[aria-pressed=true]").get_attribute("data-appointment")
+        response = page.request.get(BASE + API, params={"route": "/api/appointments"})
+        assert response.ok
+        saved = next(row for row in response.json()["message"] if row["id"] == reference)
+        assert saved["day"] == DAY and saved["time"] == "09:25" and saved["visit_type"] == "standard"
+        assert read_staffing_coverage(page, booking_ids) is None
+    finally:
+        subprocess.run(["docker", "exec", "practice", "rm", "-f", OUTAGE], check=True)
+
+    page.reload()
+    view_day.fill(DAY)
+    expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    expect(staffing.get_by_text("Published roster · Meets demand", exact=True)).to_be_visible()
+    assert read_staffing_coverage(page, booking_ids) == covered
+    print("Passed saved-booking demand, appointment booking and roster readback through an openHR HTTP 503 and recovery.")
 
 
 def main():

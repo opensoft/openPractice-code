@@ -1,0 +1,83 @@
+"""Loopback roster fixture for the disposable PracticeLab browser test."""
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+DAY = "2027-01-12"
+SERIES = "synthetic-ap10-" + DAY
+ROSTER = "/api/resource/OpenPractice Roster Revision"
+ATTENDANCE = "/api/resource/OpenPractice Attendance Reconciliation"
+OUTAGE = "/tmp/practicelab-staffing-provider-unavailable"
+RECEIPT = "/tmp/practicelab-staffing-provider-outage-read"
+AUTHORIZATION = "token synthetic-ap10-key:synthetic-ap10-secret"
+
+
+def roster():
+    return {
+        "name": "synthetic-published-roster",
+        "roster_series": SERIES,
+        "docstatus": 1,
+        "sequence_number": 1,
+        "recorded_at_iso": f"{DAY}T08:00:00-07:00",
+        "modified_by": "synthetic-openhr-manager",
+        "reason": "Published synthetic staffing",
+        "assignments_json": json.dumps([
+            {
+                "staff_id": identifier, "location": "clinic",
+                "role": "RN", "qualification": "procedure-qualified",
+                "starts_at": f"{DAY}T09:10:00-07:00", "ends_at": f"{DAY}T09:20:00-07:00",
+            }
+            for identifier in ("synthetic-rn-1", "synthetic-rn-2")
+        ]),
+    }
+
+
+class StaffingFixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def _send(self, data):
+        body = json.dumps({"data": data}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        request = urlsplit(self.path)
+        path = unquote(request.path)
+        if path == "/ready":
+            self._send("ready")
+            return
+        if self.headers.get("Authorization") != AUTHORIZATION:
+            self.send_error(403)
+            return
+        document = roster()
+        if path in (ROSTER, ATTENDANCE):
+            filters = json.loads(parse_qs(request.query).get("filters", ["[]"])[0])
+            expected = (
+                [["roster_series", "=", SERIES], ["docstatus", "=", 1]]
+                if path == ROSTER
+                else [["roster_revision", "=", document["name"]], ["docstatus", "=", 1]]
+            )
+            if filters != expected:
+                self.send_error(400)
+                return
+            if Path(OUTAGE).is_file():
+                Path(RECEIPT).touch()
+                self.send_error(503)
+                return
+            self._send([{"name": document["name"]}] if path == ROSTER else [])
+        elif path == f"{ROSTER}/{document['name']}" and not request.query:
+            self._send(document)
+        else:
+            self.send_error(404)
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 8012), StaffingFixture) as server:
+        server.serve_forever()

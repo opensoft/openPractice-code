@@ -37,5 +37,11 @@ jobs:
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           "$python" -m playwright install --with-deps chromium
           sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Load the deployed PracticeLab source for the upgrade rehearsal
+        if: github.ref_name == 'draft/registry-qa-source-rehearsal'
+        run: |
+          source=606466c36947509fe1b96d357788ad969f83a2f3
+          git fetch --no-tags --depth 1 origin "$source"
+          echo "REGISTRY_UPGRADE_FROM=$source" >> "$GITHUB_ENV"
       - name: Verify the pinned bench and staff browser
         run: REGISTRY_BROWSER_PYTHON="$RUNNER_TEMP/registry-tests/bin/python" bash deploy/registry/run-bench-tests.sh

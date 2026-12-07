@@ -171,6 +171,40 @@ printf 'Running Frappe %s, Python %s, Bench %s\n' "$actual_frappe" "$actual_pyth
 [[ $actual_frappe == "$expected_frappe" && $actual_python == "$expected_python" && $actual_bench == "$expected_bench" ]] ||
   { echo 'Bench runtime versions differ from runtime-lock.yml.' >&2; exit 1; }
 
+if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
+  upgrade_site=practicelab.localhost
+  [[ $REGISTRY_UPGRADE_FROM =~ ^[0-9a-f]{40}$ ]]
+  [[ $(git rev-parse "$REGISTRY_UPGRADE_FROM^{commit}") == "$REGISTRY_UPGRADE_FROM" ]]
+  printf 'Rehearse registry upgrade from PracticeLab source %s.\n' "$REGISTRY_UPGRADE_FROM"
+
+  mkdir "$work/upgrade-source"
+  git archive "$REGISTRY_UPGRADE_FROM" src | tar -x -C "$work/upgrade-source"
+  docker exec "$bench" mv apps/open_practice/src /tmp/registry-target-src
+  docker cp "$work/upgrade-source/src" "$bench:$bench_path/apps/open_practice/src"
+  docker cp tests/registry/practicelab_upgrade.py "$bench:/tmp/practicelab_upgrade.py"
+
+  docker exec "$bench" bash -euc '
+    site=$1
+    bench set-config -g db_host db
+    bench set-config -g redis_cache redis://redis:6379/0
+    bench set-config -g redis_queue redis://redis:6379/1
+    bench set-config -g redis_socketio redis://redis:6379/2
+    printf "%s\n" frappe open_practice > sites/apps.txt
+    bench new-site "$site" --mariadb-user-host-login-scope=% \
+      --db-root-password "$REGISTRY_DB_ROOT_PASSWORD" --admin-password "$REGISTRY_TEST_PASSWORD"
+    bench --site "$site" set-config -p open_practice_practicelab 1
+    bench --site "$site" set-config -p registry_bench_acceptance 1
+    bench --site "$site" install-app open_practice
+    env/bin/python /tmp/practicelab_upgrade.py seed --sites-path "$PWD/sites"
+    mv apps/open_practice/src /tmp/practicelab-baseline-src
+    mv /tmp/registry-target-src apps/open_practice/src
+    bench --site "$site" migrate --skip-search-index
+    env/bin/python /tmp/practicelab_upgrade.py migrated --sites-path "$PWD/sites"
+    bench --site "$site" migrate --skip-search-index
+    env/bin/python /tmp/practicelab_upgrade.py replay --sites-path "$PWD/sites"
+  ' _ "$upgrade_site"
+fi
+
 printf '%s\n' 'Create fresh synthetic site, install open_practice, and migrate.'
 docker exec "$bench" bash -euc '
   site=$1

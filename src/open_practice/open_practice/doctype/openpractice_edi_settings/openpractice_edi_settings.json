@@ -7,6 +7,7 @@
     "submitter_id",
     "submitter_name",
     "first_interchange_control",
+    "last_interchange_control",
     "contact_name",
     "contact_phone",
     "provider_type",
@@ -43,6 +44,12 @@
       "label": "First unused interchange control number",
       "fieldtype": "Int",
       "reqd": 1
+    },
+    {
+      "fieldname": "last_interchange_control",
+      "label": "Last reserved interchange control number",
+      "fieldtype": "Int",
+      "description": "Optional inclusive limit for batches released on this test site."
     },
     {
       "fieldname": "contact_name",

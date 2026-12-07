@@ -51,7 +51,12 @@ class OpenPracticeClaimBatch(Document):
             first_control = int(settings.first_interchange_control or 0)
             if not 1 <= first_control <= 999_999_999:
                 raise ValueError("Configure the first unused interchange control number in EDI Settings.")
+            last_control = int(settings.get("last_interchange_control") or 0)
+            if last_control and not first_control <= last_control <= 999_999_999:
+                raise ValueError("The last interchange control number must be between the first and 999999999.")
             control_number = first_control + int(self.name.removeprefix("OPB-")) - 1
+            if last_control and control_number > last_control:
+                raise ValueError("The configured test interchange control number range is exhausted.")
             now = now_datetime()
             roster = load_site_roster()
             service_dates = defaultdict(set)

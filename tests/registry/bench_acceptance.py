@@ -2162,7 +2162,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     print("PASS: Real Frappe sessions, CSRF, explicit scope, API-key denial, and raw resource denial")
     office_staff = HttpSession(base_url, site)
     office_staff.login(OFFICE_REGISTRAR, password)
-    check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff)
+    check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff, site, sites_path)
     desk_only = HttpSession(base_url, site)
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
@@ -5138,7 +5138,7 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     print("PASS: One registered patient completed clinic and remote sessions in both modes with scoped reads and writes")
 
 
-def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff):
+def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff, site, sites_path):
     search = {
         "practice_id": PRACTICE_A,
         "legal_name": SYNTHETIC_NAME,
@@ -5200,6 +5200,7 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
     selection = {"practice_id": PRACTICE_A, "patient_id": patient_id}
     result = api_ok(registrar, "read_patient", selection)
     assert result["revision"] == revision and result["legal_name"] == SYNTHETIC_NAME
+    check_native_registry_permissions(registrar, manager, site, sites_path, result)
     api_error(
         other_staff, "read_patient", {**selection, "practice_id": PRACTICE_B},
         status=404, code="not_found",
@@ -5249,6 +5250,83 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
     check_audit_boundary(registrar, manager, selection, updated)
     check_dated_facts(registrar, other_staff, manager, setup_only, selection, updated["revision"])
     print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
+
+
+def check_native_registry_permissions(registrar, manager, site, sites_path, patient):
+    import frappe
+    from open_practice.registry.audit import verify_practice
+
+    form_path = "/api/method/frappe.desk.form.load.getdoc"
+    report_path = "/api/method/frappe.desk.reportview.get"
+    import_path = "/api/resource/Data%20Import"
+    protected = (
+        ("Registry Patient Role", patient["patient_id"], "gender_identity"),
+        ("Registry Party", patient["party_id"], "birth_date"),
+    )
+
+    def storage_state():
+        frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            role = frappe.db.get_value("Registry Patient Role", patient["patient_id"],
+                                       ["revision_token", "gender_identity"])
+            party = frappe.db.get_value("Registry Party", patient["party_id"],
+                                        ["legal_name_json", "birth_date"])
+            imports = frappe.db.count("Data Import", {"reference_doctype": ["in", [row[0] for row in protected]]})
+            return role, party, imports, verify_practice(PRACTICE_A)
+        finally:
+            frappe.destroy()
+
+    def report_query(doctype, name, field):
+        return {
+            "doctype": doctype, "fields": ["name", field],
+            "filters": [["name", "=", name]], "limit_page_length": 1,
+        }
+
+    # Ordinary controls prove that the native routes are live and the
+    # System Manager can use the same operations for a permitted DocType.
+    control_name = "Synthetic Native Access Control"
+    status, response = manager.request("POST", "/api/resource/Contact", {"first_name": control_name},
+                                       csrf=manager.csrf)
+    check_status("create ordinary native control", status, (200, 201))
+    control_id = response["data"]["name"]
+    status, response = manager.request("POST", form_path, {"doctype": "Contact", "name": control_id},
+                                       csrf=manager.csrf)
+    check_status("native Desk control", status, 200)
+    assert any(doc.get("first_name") == control_name for doc in response.get("docs", []))
+    status, response = manager.request("POST", report_path, report_query("Contact", control_id, "first_name"),
+                                       csrf=manager.csrf)
+    check_status("native report control", status, 200)
+    assert control_name in json.dumps(response)
+    status, response = manager.request("POST", import_path, {
+        "reference_doctype": "Contact", "import_type": "Update Existing Records",
+    }, csrf=manager.csrf)
+    check_status("native import draft control", status, (200, 201))
+    assert response.get("data", {}).get("reference_doctype") == "Contact"
+
+    original = storage_state()
+    assert original[0] and original[1] and original[2] == 0
+    for session in (registrar, manager):
+        for doctype, name, field in protected:
+            for label, path, payload, expected in (
+                ("Desk form", form_path, {"doctype": doctype, "name": name}, 403),
+                ("report", report_path, report_query(doctype, name, field), 403),
+                ("import draft", import_path, {
+                    "reference_doctype": doctype, "import_type": "Update Existing Records",
+                }, (403, 417)),
+            ):
+                status, response = session.request("POST", path, payload, csrf=session.csrf)
+                check_status(f"protected native {label}", status, expected)
+                assert response.get("exc_type") in {"PermissionError", "ValidationError"}
+                if status == 417:
+                    assert "Data Import is not allowed" in json.dumps(response)
+                assert not response.get("docs") and not response.get("data")
+                rendered = json.dumps(response, ensure_ascii=False)
+                assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
+                assert patient["gender_identity"] not in rendered
+    assert storage_state() == original, "Denied native requests changed registry data or its audit."
+    print("PASS: Native Desk forms, reports and imports respect registry permissions and leave protected state intact.")
 
 
 def check_dated_facts(registrar, other_staff, manager, setup_only, selection, revision):

@@ -195,7 +195,7 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     with checks.assertRaisesRegex(frappe.ValidationError, "999 group does not match"):
         record(ack_999.replace(f"AK1*HC*{int(batch.interchange_control)}".encode(), b"AK1*HC*1"))
     frappe.set_user(reviewer)
-    with checks.assertRaises(frappe.PermissionError):
+    with patch.dict(frappe.flags, in_test=False), checks.assertRaises(frappe.PermissionError):
         record(ack_999)
     frappe.set_user(biller)
     received = record(ack_999)

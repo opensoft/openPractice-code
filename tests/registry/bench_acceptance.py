@@ -22,6 +22,7 @@ from urllib.request import (
 
 
 SITE = "registry.localhost"
+RECOVERY_SITE = "registry-recovery.localhost"
 REGISTRAR = "synthetic.registrar@registry.test"
 AUTHORITY_STAFF = "synthetic.own-coverage@registry.test"
 AUTHORITY_OFFICE = "synthetic-own-coverage-office"
@@ -165,8 +166,9 @@ def seed_user(frappe, email, password, *, role=None, api_token=False):
     update_password(user.name, password)
 
 
-def require_disposable_site(frappe):
-    if frappe.local.site != SITE or frappe.conf.get("registry_bench_acceptance") != 1:
+def require_disposable_site(frappe, *, allow_recovery=False):
+    permitted = (SITE, RECOVERY_SITE) if allow_recovery else (SITE,)
+    if frappe.local.site not in permitted or frappe.conf.get("registry_bench_acceptance") != 1:
         raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
 
 
@@ -763,7 +765,7 @@ if __name__ == PROBE_MODULE:
 
     @frappe.whitelist(methods=["GET"])
     def csrf_token():
-        require_disposable_site(frappe)
+        require_disposable_site(frappe, allow_recovery=True)
         token = frappe.sessions.get_csrf_token()
         frappe.db.commit()
         return token
@@ -2268,6 +2270,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     from unittest import TestCase
 
     import frappe
+    from frappe.utils.background_jobs import execute_job
     from werkzeug.test import Client
     from werkzeug.wrappers import Response
 
@@ -2343,7 +2346,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     def bench(site_name, *args):
         run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
 
-    restored_site = "registry-recovery.localhost"
+    restored_site = RECOVERY_SITE
     with TemporaryDirectory(prefix="openpractice-recovery-") as temporary:
         work = Path(temporary)
         backup = work / "database-enc.sql.gz"
@@ -2412,6 +2415,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 "registry_audit_key": frappe.conf.registry_audit_key,
                 "backup_encryption_key": frappe.conf.backup_encryption_key,
                 "registry_audit_anchor_dir": str(anchor_dir),
+                "registry_bench_acceptance": 1,
                 "registry_recovery_quarantine": 1,
             }
             assert recovery_configuration["backup_encryption_key"]
@@ -2518,8 +2522,6 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             # The probe is readback only. Keep the independently reproduced head.
             frappe.db.rollback()
 
-            from frappe.utils.background_jobs import execute_job
-
             outbound_attempts = []
             try:
                 execute_job(restored_site, lambda: outbound_attempts.append("synthetic delivery"),
@@ -2607,18 +2609,56 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         try:
             assert recovery.verify_recovery_ready(latest_checkpoints) == {"verified_practices": len(latest_checkpoints)}
             assert frappe.db.get_value(charge_reconciliation.WORK, work_id, "state") == "held"
+            approval = "synthetic-registry-release-rehearsal"
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover every restored practice"):
+                recovery.release_recovery(
+                    {key: head for key, head in latest_checkpoints.items() if key != practice}, approval_ref=approval,
+                )
             frappe.db.set_value(charge_reconciliation.WORK, work_id, "state", "return_for_finalization")
             with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "evidence failed verification"):
-                recovery.verify_recovery_ready(latest_checkpoints)
+                recovery.release_recovery(latest_checkpoints, approval_ref=approval)
             assert frappe.db.get_value(charge_reconciliation.WORK, work_id, "state") == "held"
+            assert json.loads(config_path.read_text(encoding="utf-8"))["registry_recovery_quarantine"] == 1
+        finally:
+            frappe.destroy()
+        assert_quarantine()
+
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            assert recovery.release_recovery(
+                latest_checkpoints, approval_ref=approval,
+            ) == {"verified_practices": len(latest_checkpoints), "approval_ref": approval}
+            record = json.loads(config_path.read_text(encoding="utf-8"))["registry_recovery_quarantine"]
+            assert record["approval_ref"] == approval and record["site"] == restored_site
         finally:
             frappe.destroy()
         assert target_anchor.read_bytes() == latest_anchor
+
+        restored_registrar = HttpSession(registrar.base_url, restored_site)
+        restored_registrar.login(REGISTRAR, read_password())
+        restored_reader = HttpSession(registrar.base_url, restored_site)
+        restored_reader.login(revoked_user, read_password())
+        dependent_subject = {"practice_id": practice, "patient_id": dependent["patient_id"]}
+        projected = api_ok(restored_registrar, "read_patient", dependent_subject)
+        assert projected["patient_id"] == dependent["patient_id"]
+        assert projected["guarantor"] == {"party_id": patient["party_id"], "relationship": "parent"}
+        api_error(restored_registrar, "read_patient", subject, status=404, code="not_found")
+        api_error(restored_reader, "read_patient", {"practice_id": practice, "patient_id": GUARANTOR_CHILD + "-other-office"},
+                  status=403, code="permission_denied")
+        assert api_ok(restored_registrar, "resolve_contact_delivery", delivery) == held
+
+        worker_runs = []
+        execute_job(restored_site, lambda: worker_runs.append("synthetic worker probe"),
+                    event=None, job_name="synthetic-recovery-worker", kwargs={}, is_async=False)
+        assert worker_runs == ["synthetic worker probe"]
+        frappe.destroy()
     print("PASS: Encrypted pre-delete backup replays the signed removal under HTTP and job quarantine.")
     print("PASS: Encrypted pre-revocation backup denies the revoked scope and preserves the held delivery.")
     print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")
     print("PASS: Recovery verifies all practice heads and refuses stale or altered post-snapshot charge work.")
     print("PASS: Legacy charge work blocks readiness until signed on the source and verified in quarantine.")
+    print("PASS: Authorized isolated release restores permitted access and preserves revocation, deletion and held delivery.")
 
 
 def check_registration_race(registrar, password, sites_path):

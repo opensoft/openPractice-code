@@ -1,6 +1,6 @@
 # Registry restore in quarantine
 
-Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Enable `registry_recovery_quarantine` in the restored site's configuration before importing the database. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs on a quarantined site. Keep scheduler, email, and outbound workers offline for the whole rehearsal.
+Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
 
 ## Checkpoint and backup
 
@@ -55,5 +55,16 @@ bench --site "$restore_site" execute open_practice.registry.recovery.verify_reco
   --kwargs '{"checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
 ```
 
-Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, requires coverage of the full supported work inventory, and makes no changes. A missing checkpoint, inventory mismatch, incomplete journal, or unknown intervening operation keeps the site in quarantine. Keep ingress and workers closed while operators verify current authorization and delivery restrictions before release. Other integration controls require their own recovery evidence before their workers resume.
+Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, requires coverage of the full supported work inventory, and makes no changes. A missing checkpoint, inventory mismatch, incomplete journal, or unknown intervening operation keeps the site in quarantine.
+
+## Apply an approved release
+
+The site operator verifies current authorization and delivery restrictions while ingress and workers remain closed. Record the release decision in the approved change record. From offline Bench, pass that record's opaque reference and the complete independently recorded source checkpoints.
+
+```sh
+bench --site "$restore_site" execute open_practice.registry.recovery.release_recovery \
+  --kwargs '{"approval_ref":"approved-change-reference","checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
+```
+
+The command rechecks every practice under its database and journal locks and atomically installs a signed release receipt on this site. The receipt binds the release reference to the verified checkpoints. Resume permitted access after verifying the released site. The isolated rehearsal uses synthetic staff and an inert worker task. Outbound integration workers require their own recovery evidence and approval.
 

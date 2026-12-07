@@ -1,6 +1,14 @@
 """Verify and replay independently anchored protections in an offline restore."""
 
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+import hmac
+import json
+import os
+from pathlib import Path
 import re
+import stat
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 import frappe
@@ -30,9 +38,26 @@ class RecoveryUnavailable(RuntimeError):
     http_status_code = 503
 
 
+def _valid_release(state):
+    if not isinstance(state, dict):
+        return False
+    try:
+        receipt = dict(state)
+        signature = receipt.pop("signature")
+        return (receipt["version"] == 1 and receipt["site"] == frappe.local.site
+                and hmac.compare_digest(signature, audit._digest(audit._master_key(), "registry-recovery-release", receipt)))
+    except (AttributeError, audit.AuditUnavailable, KeyError, TypeError, ValueError):
+        return False
+
+
+def is_serving():
+    state = frappe.conf.get(_QUARANTINE, 0)
+    return state in (0, "0") or _valid_release(state)
+
+
 def require_serving(**_):
     """Keep Frappe requests and worker jobs closed during recovery."""
-    if frappe.conf.get(_QUARANTINE, 0) not in (0, "0"):
+    if not is_serving():
         frappe.flags.disable_traceback = True
         raise RecoveryUnavailable("The registry site is in recovery quarantine.")
 
@@ -151,7 +176,7 @@ def _verify_restored_head(practice_id, expected, frames):
 
 def capture_legacy_inventory(practice_id, *, operator_roster, expected_sequence, expected_digest):
     """Attest pre-existing work on the approved source at a separately known head."""
-    if (frappe.conf.get(_QUARANTINE, 0) not in (0, "0")
+    if (not is_serving()
             or getattr(frappe.local, "request", None) is not None
             or getattr(frappe.local, "job", None) is not None
             or not protective_effects._reference(operator_roster)):
@@ -201,8 +226,8 @@ def capture_legacy_inventory(practice_id, *, operator_roster, expected_sequence,
         raise
 
 
-def verify_recovery_ready(checkpoints):
-    """Read back every practice against separately established trusted heads."""
+@contextmanager
+def _verified_recovery(checkpoints):
     _require_offline_quarantine()
     if not isinstance(checkpoints, dict) or not checkpoints:
         raise RecoveryUnavailable("Supply the trusted checkpoints for all registry practices.")
@@ -210,18 +235,79 @@ def verify_recovery_ready(checkpoints):
         practices = frappe.get_all("Registry Practice", filters={}, fields=["name"], order_by="name asc")
         if set(checkpoints) != {row["name"] for row in practices}:
             raise RecoveryUnavailable("Trusted checkpoints do not cover every restored practice.")
-        for practice_id in sorted(checkpoints):
-            expected = _trusted_checkpoint(practice_id, **checkpoints[practice_id])
+        expected = {
+            practice_id: _trusted_checkpoint(practice_id, **checkpoints[practice_id])
+            for practice_id in sorted(checkpoints)
+        }
+        for practice_id in expected:
             audit._lock_practice(practice_id)
-            with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
-                known = _verify_restored_head(practice_id, expected, _verified_frames(stream, practice_id, expected))
+        with ExitStack() as anchors:
+            for practice_id, head in expected.items():
+                stream = anchors.enter_context(audit._open_anchor(audit._anchor_path(practice_id)))
+                known = _verify_restored_head(practice_id, head, _verified_frames(stream, practice_id, head))
                 if known != audit.held_work_inventory(practice_id):
                     raise RecoveryUnavailable("The restored work inventory is missing independent commitments.")
+            yield len(practices)
     except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
         raise RecoveryUnavailable("Registry recovery evidence failed verification.") from error
     finally:
         frappe.db.rollback()
-    return {"verified_practices": len(practices)}
+
+
+def verify_recovery_ready(checkpoints):
+    """Read back every practice against separately established trusted heads."""
+    with _verified_recovery(checkpoints) as verified:
+        return {"verified_practices": verified}
+
+
+def _publish_release(receipt):
+    from frappe.utils.synchronization import filelock
+
+    path = Path(frappe.get_site_path("site_config.json"))
+    with filelock("site_config"):
+        original = path.lstat()
+        if not stat.S_ISREG(original.st_mode):
+            raise RecoveryUnavailable("Recovery release requires a regular site configuration file.")
+        configuration = json.loads(path.read_text(encoding="utf-8"))
+        if configuration.get(_QUARANTINE) not in (1, "1"):
+            raise RecoveryUnavailable("The recorded quarantine changed before release.")
+        configuration[_QUARANTINE] = receipt
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                info = os.fstat(stream.fileno())
+                if hasattr(os, "chown") and (info.st_uid, info.st_gid) != (original.st_uid, original.st_gid):
+                    os.chown(temporary, original.st_uid, original.st_gid)
+                temporary.chmod(stat.S_IMODE(original.st_mode))
+                json.dump(configuration, stream, indent=1, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    frappe.conf[_QUARANTINE] = receipt
+
+
+def release_recovery(checkpoints, *, approval_ref):
+    """Apply the authorized offline release after rechecking every source head."""
+    if not protective_effects._reference(approval_ref):
+        raise RecoveryUnavailable("Supply the recorded release approval reference.")
+    with _verified_recovery(checkpoints) as verified:
+        result = {"verified_practices": verified, "approval_ref": approval_ref}
+        receipt = {
+            **result, "version": 1, "site": frappe.local.site,
+            "checkpoint_digest": audit._digest(audit._master_key(), "registry-recovery-heads", checkpoints),
+            "released_at": datetime.now(timezone.utc).isoformat(),
+        }
+        receipt["signature"] = audit._digest(audit._master_key(), "registry-recovery-release", receipt)
+        try:
+            _publish_release(receipt)
+        except OSError as error:
+            raise RecoveryUnavailable("The verified release could not be written to the site.") from error
+        return result
 
 
 def replay_registry(practice_id, *, expected_sequence, expected_digest):

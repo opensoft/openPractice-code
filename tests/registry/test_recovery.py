@@ -1,6 +1,7 @@
 """Earlier snapshots must honor the separately published patient removal."""
 
 from copy import deepcopy
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -59,13 +60,14 @@ class RegistryRecoveryTests(TestCase):
         self.store.flags = SimpleNamespace(disable_traceback=False)
         self.store.db.rollback.side_effect = self.store.rollback
         self.store.db.set_value.side_effect = self.store.set_value
-        module_name = "open_practice.registry.protective_effects"
-        previous_module = sys.modules.get(module_name)
-        sys.modules[module_name] = protective_effects
-        if previous_module is None:
-            self.addCleanup(sys.modules.pop, module_name)
-        else:
-            self.addCleanup(sys.modules.__setitem__, module_name, previous_module)
+        for module in (protective_effects, recovery):
+            module_name = module.__name__
+            previous_module = sys.modules.get(module_name)
+            sys.modules[module_name] = module
+            if previous_module is None:
+                self.addCleanup(sys.modules.pop, module_name)
+            else:
+                self.addCleanup(sys.modules.__setitem__, module_name, previous_module)
         for module in (audit, protective_effects, recovery):
             override = patch.object(module, "frappe", self.store)
             override.start()
@@ -313,6 +315,43 @@ class RegistryRecoveryTests(TestCase):
         self.store.records[injected] = {**self.store.records[key], "name": injected[1]}
         with self.assertRaisesRegex(recovery.RecoveryUnavailable, "work inventory"):
             recovery.verify_recovery_ready({self.practice: after})
+
+    def test_release_requires_complete_evidence_and_persists_a_site_bound_receipt(self):
+        self.store.records["Registry Practice", self.practice] = {"name": self.practice}
+        sequence, digest = audit.verified_checkpoint(self.practice)
+        checkpoints = {self.practice: {"expected_sequence": sequence, "expected_digest": digest}}
+        config = Path(self.store.conf["registry_audit_anchor_dir"]) / "site_config.json"
+        other_config = {"db_name": "synthetic-database", "registry_recovery_quarantine": 1}
+        config.write_text(json.dumps(other_config), encoding="utf-8")
+        self.store.local.site = "synthetic-recovery.localhost"
+        self.store.get_site_path = lambda name: str(config)
+        locks = SimpleNamespace(filelock=lambda name: nullcontext())
+        approval = "synthetic-recovery-approval"
+        with patch.dict("sys.modules", {"frappe.utils.synchronization": locks}):
+            with self.assertRaises(recovery.RecoveryUnavailable):
+                recovery.release_recovery({}, approval_ref=approval)
+            with self.assertRaises(recovery.RecoveryUnavailable):
+                recovery.release_recovery(checkpoints, approval_ref="")
+            with patch("open_practice.registry.recovery.os.replace", side_effect=OSError):
+                with self.assertRaises(recovery.RecoveryUnavailable):
+                    recovery.release_recovery(checkpoints, approval_ref=approval)
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), other_config)
+            with self.assertRaises(recovery.RecoveryUnavailable):
+                recovery.require_serving()
+            self.assertEqual(recovery.release_recovery(checkpoints, approval_ref=approval),
+                             {"verified_practices": 1, "approval_ref": approval})
+        stored = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(stored["db_name"], other_config["db_name"])
+        self.assertEqual(stored["registry_recovery_quarantine"]["approval_ref"], approval)
+        recovery.require_serving()
+        self.store.conf["registry_recovery_quarantine"] = stored["registry_recovery_quarantine"]
+        self.store.local.site = "different-recovery.localhost"
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.require_serving()
+        self.store.local.site = "synthetic-recovery.localhost"
+        self.store.conf["registry_recovery_quarantine"]["verified_practices"] = 99
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.require_serving()
 
     def test_replays_exact_removal_with_original_events_and_keeps_quarantine(self):
         expected, receipt, patient_ref, guarantor_ref, _ = self.prepare_older_snapshot()

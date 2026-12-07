@@ -73,10 +73,12 @@ def _grant_scope(practice, grant_id):
 
 def revoke_grant(practice_id, grant_id, *, operator_roster):
     """Offline site operator command. Supply the named approver's practice roster reference."""
+    from .recovery import is_serving
+
     if (not all(_reference(value) for value in (practice_id, grant_id, operator_roster))
             or getattr(frappe.local, "request", None) is not None
             or getattr(frappe.local, "job", None) is not None
-            or frappe.conf.get("registry_recovery_quarantine", 0) not in (0, "0")):
+            or not is_serving()):
         raise audit.AuditUnavailable("A named offline registry revocation is required.")
     try:
         audit._lock_practice(practice_id)

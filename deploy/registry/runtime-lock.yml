@@ -12,6 +12,7 @@ bench:
 services:
   mariadb: mariadb:10.6@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760
   redis: redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881
+  tls_proxy: nginx:1.30-alpine@sha256:0616b208d25086f7a903e993626c56193787307fec4423bf7d3ce77194d2b1c5
 flutter:
   version: "3.50.1"
   commit: ae9b586f34a8443573f82ef57c3bf914a908cbf7

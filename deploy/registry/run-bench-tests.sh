@@ -29,6 +29,7 @@ platform=$(lock_value platform)
 base_image=$(lock_value base_image)
 mariadb_image=$(lock_value mariadb)
 redis_image=$(lock_value redis)
+proxy_image=$(lock_value tls_proxy)
 expected_frappe=$(lock_value frappe_version)
 expected_python=$(lock_value python_version)
 expected_bench=$(lock_value bench_version)
@@ -39,7 +40,7 @@ expected_apps=$(awk '
   listing { exit }
 ' "$lock")
 
-for image in "$base_image" "$mariadb_image" "$redis_image"; do
+for image in "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"; do
   if [[ ! $image =~ @sha256:[0-9a-f]{64}$ || $image == *[[:space:]]* ]]; then
     printf 'The runtime lock must contain a digest-pinned image: %s\n' "$image" >&2
     exit 1
@@ -52,8 +53,12 @@ prefix="openpractice-registry-${suffix,,}"
 db="$prefix-db"
 redis="$prefix-redis"
 bench="$prefix-bench"
+proxy="$prefix-proxy"
 network="$prefix-net"
 test_image="$prefix:bench"
+tls_dir="$work/tls"
+browser_trust_db=
+bench_origin=https://127.0.0.1:8443
 
 cleanup() {
   local result=$?
@@ -61,8 +66,12 @@ cleanup() {
   if (( result != 0 )); then
     docker exec "$bench" sh -c 'if test -f /tmp/registry-http.log; then tail -80 /tmp/registry-http.log; fi'
     docker logs --tail 35 "$db"
+    docker logs --tail 20 "$proxy"
   fi
-  docker rm -f -v "$bench" "$redis" "$db" >/dev/null 2>&1
+  if [[ -n $browser_trust_db ]]; then
+    certutil -D -d "sql:$browser_trust_db" -n "$prefix" 2>/dev/null
+  fi
+  docker rm -f -v "$proxy" "$bench" "$redis" "$db" >/dev/null 2>&1
   docker network rm "$network" >/dev/null 2>&1
   docker image rm "$test_image" >/dev/null 2>&1
   rm -rf -- "$work"
@@ -73,8 +82,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 printf 'Source revision: %s\n' "$(git rev-parse HEAD)"
-printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %s\n' \
-  "$platform" "$base_image" "$mariadb_image" "$redis_image"
+printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %s\nTLS proxy image: %s\n' \
+  "$platform" "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"
 
 # Limit the build context to installable source. Inject the HTTP probe only
 # into the disposable bench after the app is installed.
@@ -96,7 +105,7 @@ browser_port=()
 network_options=(--internal)
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   test -f "$work/src/open_practice/public/registry_staff/flutter_bootstrap.js"
-  browser_port=(-p 127.0.0.1::8000)
+  browser_port=(-p 127.0.0.1::8443)
   network_options=()
 fi
 docker network create "${network_options[@]}" "$network" >/dev/null
@@ -181,7 +190,7 @@ docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" 
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   docker exec "$bench" ln -sfn "$bench_path/apps/open_practice/src/open_practice/public" sites/assets/open_practice
-  docker exec -d "$bench" bash -c '
+  docker exec -d -e USE_PROXY=1 "$bench" bash -c '
     exec bench --site "$1" serve --port 8000 --noreload >/tmp/registry-http.log 2>&1
   ' _ "$site"
 else
@@ -190,13 +199,50 @@ else
       >/tmp/registry-http.log 2>&1
   '
 fi
+
+printf '%s\n' 'Issue a disposable loopback certificate and start the HTTPS proxy.'
+(
+  umask 077
+  mkdir -p "$tls_dir/server"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj '/CN=openPractice registry acceptance CA' \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$tls_dir/ca.key" -out "$tls_dir/ca.crt"
+  openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+    -keyout "$tls_dir/server/server.key" -out "$tls_dir/server.csr"
+  openssl x509 -req -days 1 -sha256 -CA "$tls_dir/ca.crt" -CAkey "$tls_dir/ca.key" -CAcreateserial \
+    -in "$tls_dir/server.csr" -out "$tls_dir/server/server.crt" -extfile <(printf '%s\n' \
+      'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' \
+      'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1')
+  rm -f -- "$tls_dir/ca.key"
+  chmod 644 "$tls_dir/ca.crt"
+)
+docker cp "$tls_dir/ca.crt" "$bench:/tmp/registry-ca.crt"
+docker run -d --platform "$platform" --name "$proxy" --network "container:$bench" --entrypoint nginx \
+  --mount "type=bind,src=$PWD/deploy/registry/bench-nginx.conf,dst=/etc/nginx/nginx.conf,readonly" \
+  --mount "type=bind,src=$tls_dir/server,dst=/run/registry-tls,readonly" \
+  "$proxy_image" -g 'daemon off;' >/dev/null
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
-  -H "X-Frappe-Site-Name: $site" http://127.0.0.1:8000/api/method/ping >/dev/null
-docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py http \
-  --base-url http://127.0.0.1:8000 --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
-printf '%s\n' 'Fresh install, migration, scoped database and HTTP acceptance passed.'
+  --cacert /tmp/registry-ca.crt "$bench_origin/api/method/ping" >/dev/null
+docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt --workdir "$bench_path/sites" "$bench" \
+  "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py http \
+  --base-url "$bench_origin" --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
+printf '%s\n' 'Fresh install, migration, scoped database and HTTPS acceptance passed.'
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
-  REGISTRY_BROWSER_ORIGIN="http://$(docker port "$bench" 8000/tcp)" \
+  browser_data="$tls_dir/chromium"
+  browser_trust_db="$browser_data/pki/nssdb"
+  # Chromium continues to prefer an existing legacy NSS directory.
+  if [[ -d "$HOME/.pki/nssdb" ]]; then
+    browser_trust_db="$HOME/.pki/nssdb"
+  fi
+  mkdir -p "$browser_trust_db"
+  if [[ ! -f "$browser_trust_db/cert9.db" ]]; then
+    certutil -N --empty-password -d "sql:$browser_trust_db"
+  fi
+  certutil -A -d "sql:$browser_trust_db" -n "$prefix" -t 'C,,' -i "$tls_dir/ca.crt"
+  REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
+    REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
     REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_acceptance.py
 fi

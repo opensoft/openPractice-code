@@ -2194,6 +2194,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     office_staff = HttpSession(base_url, site)
     office_staff.login(OFFICE_REGISTRAR, password)
     check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff, site, sites_path)
+    registrar = check_audit_publication_retry(registrar, password, sites_path)
     desk_only = HttpSession(base_url, site)
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only)
@@ -2233,7 +2234,6 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
-    check_audit_publication_retry(registrar, password, sites_path)
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
 
 
@@ -6101,14 +6101,17 @@ def check_audit_publication_retry(registrar, password, sites_path):
     assert not pending["replays"]
 
     # The retry uses the running HTTPS service and the original authenticated actor.
-    assert api_ok(registrar, "update_patient", command, key=key) == {"patient_id": patient_id, "revision": revision}
-    api_error(registrar, "update_patient", {**command, "changes": {"preferred_name": old_name}},
+    resumed = HttpSession(registrar.base_url, registrar.site)
+    resumed.login(REGISTRAR, password)
+    assert api_ok(resumed, "update_patient", command, key=key) == {"patient_id": patient_id, "revision": revision}
+    api_error(resumed, "update_patient", {**command, "changes": {"preferred_name": old_name}},
               status=409, code="idempotency_conflict", key=key)
     reconciled = saved_state()
     assert reconciled["patient"] == pending["patient"] and reconciled["receipts"] == pending["receipts"]
     assert reconciled["updates"] == pending["updates"] and reconciled["replays"] == [BINDING_A]
     assert reconciled["head"] == before["head"] + 2 and reconciled["anchor"].startswith(before["anchor"])
     print("PASS: An unconfirmed audit write returned 503 and a same-key HTTPS retry anchored the original mutation once")
+    return resumed
 
 
 def main():

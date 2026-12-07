@@ -1054,10 +1054,11 @@ if __name__ == PROBE_MODULE:
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
         elif action == "configure-browser-flu-billing":
-            scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
-            assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": scope["practice_id"],
-                                                             "office": scope["office_id"]})
-            configure_novitas_fixture(frappe, scope["practice_id"], patient_id)
+            practice, office = frappe.db.get_value(
+                "Registry Practice", {"setup_source": LEGACY_SETUP}, ("name", "primary_office"),
+            )
+            assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": practice, "office": office})
+            configure_novitas_fixture(frappe, practice, patient_id)
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
         elif action == "seed-staff-parent-booking":

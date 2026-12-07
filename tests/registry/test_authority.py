@@ -36,6 +36,25 @@ class OwnRecordAuthorityTests(TestCase):
                 **proposal["proposed_action"], "review_id": "borrowed-approval",
             }})
 
+    def test_guarantor_review_uses_the_same_practice_grant_precedence_as_authorization(self):
+        bindings = [SimpleNamespace(name="staff", user="staff-user", party_id="staff-party",
+                                    actor_kind="human", sponsor_roster=None)]
+        grants = [SimpleNamespace(roster_binding="staff", role=role, office=office,
+                                  capability="patient.guarantor.update")
+                  for role, office in (("office_staff", "office"), ("practice_manager", None))]
+        db = Mock()
+        data = {"Registry Roster Binding": bindings, "Registry Staff Grant": grants, "User": [("staff-user",)]}
+        db.get_values.side_effect = lambda doctype, *args, **kwargs: data[doctype]
+        with patch.object(reviews, "frappe", SimpleNamespace(db=db)), patch.object(
+            reviews.guarantors, "affected_parties", return_value={"staff-party"},
+        ), patch.object(reviews.same_person, "protected_members", return_value={"staff-party"}):
+            route = reviews._route("practice", "office", "staff", "staff-party",
+                                   scope={"patient": "staff-party"}, proposer_role="practice_manager")
+            self.assertEqual(route.mode, "awaiting_accountant")
+            with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+                reviews._route("practice", "office", "staff", "staff-party",
+                               scope={"patient": "staff-party"}, proposer_role="office_staff")
+
     def test_another_eligible_human_owns_the_review_even_if_an_accountant_exists(self):
         route = route_own_review(PROPOSER, [PROPOSER, REVIEWER, ACCOUNTANT])
         self.assertEqual((route.mode, route.owner), ("independent", "peer"))

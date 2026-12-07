@@ -38,7 +38,7 @@ def format_due_at(value):
     return value.isoformat(timespec="seconds") + "Z"
 
 
-def authority_roster(practice, office, *, may_act=None):
+def authority_roster(practice, office, *, may_act=None, practice_grant_first=False):
     may_act = may_act or (lambda grant: grant.capability == CAPABILITY)
     bindings = frappe.db.get_values(
         "Registry Roster Binding", {"practice": practice, "active": 1},
@@ -63,6 +63,8 @@ def authority_roster(practice, office, *, may_act=None):
     for row in bindings:
         recipes = by_binding[row.name]
         allowed = [grant for grant in recipes if not grant.office or grant.office == office]
+        if practice_grant_first:
+            allowed.sort(key=lambda grant: bool(grant.office))
         # Human authorization also requires a unique active binding and account.
         can_act = row.actor_kind == "agent" or (row.user in enabled and occurrences[row.user] == 1)
         role = next((grant.role for grant in allowed if may_act(grant)), None) if can_act else None
@@ -105,7 +107,8 @@ def capability(purpose):
 
 def _route(practice, office, proposer_id, subject_party, *, scope=None, proposer_role=None):
     if scope is not None:
-        roster = authority_roster(practice, office, may_act=lambda grant: grant.capability == guarantors.CAPABILITY)
+        roster = authority_roster(practice, office, may_act=lambda grant: grant.capability == guarantors.CAPABILITY,
+                                  practice_grant_first=True)
         affected = guarantors.affected_parties(practice, scope)
     else:
         roster = authority_roster(practice, office)

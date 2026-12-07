@@ -188,6 +188,36 @@ docker exec "$bench" bench --site "$site" migrate --skip-search-index
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py setup-binding \
   --site "$site" --sites-path "$bench_path/sites"
 
+printf '%s\n' 'Verify MariaDB encryption for the migrated registry schema.'
+encryption_counts=$(docker exec -i "$bench" bash -euc '
+  db_name=$(env/bin/python -c "import json, sys; print(json.load(open(sys.argv[1]))[\"db_name\"])" \
+    "sites/$1/site_config.json")
+  mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NB "$db_name"
+' _ "$site" <<'SQL'
+SELECT COUNT(*) FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE';
+SELECT COUNT(*), COALESCE(SUM(e.ENCRYPTION_SCHEME > 0 AND e.CURRENT_KEY_VERSION > 0), 0)
+FROM information_schema.INNODB_SYS_TABLES AS t
+LEFT JOIN information_schema.INNODB_TABLESPACES_ENCRYPTION AS e ON e.SPACE = t.SPACE
+WHERE LEFT(t.NAME, CHAR_LENGTH(DATABASE()) + 1) = CONCAT(DATABASE(), '/');
+SELECT COUNT(*) FROM information_schema.PLUGINS
+WHERE PLUGIN_NAME = 'file_key_management' AND PLUGIN_STATUS = 'ACTIVE';
+SELECT @@GLOBAL.innodb_encrypt_tables, @@GLOBAL.innodb_encrypt_log,
+       @@GLOBAL.encrypt_tmp_disk_tables, @@GLOBAL.encrypt_tmp_files, @@GLOBAL.encrypt_binlog;
+SQL
+)
+read -r schema_tables innodb_tables encrypted_tables active_plugin table_policy redo_policy \
+  temp_table_policy temp_file_policy binlog_policy <<<"${encryption_counts//$'\n'/ }"
+if [[ $schema_tables -eq 0 || $schema_tables -ne $innodb_tables || $innodb_tables -ne $encrypted_tables ||
+      $active_plugin != 1 || $table_policy != FORCE || $redo_policy != 1 ||
+      $temp_table_policy != 1 || $temp_file_policy != 1 || $binlog_policy != 1 ]]; then
+  printf 'Registry storage encryption mismatch. Tables total/InnoDB/encrypted: %s/%s/%s. Plugin: %s. Policies: %s/%s/%s/%s/%s.\n' \
+    "$schema_tables" "$innodb_tables" "$encrypted_tables" "$active_plugin" "$table_policy" \
+    "$redo_policy" "$temp_table_policy" "$temp_file_policy" "$binlog_policy" >&2
+  exit 1
+fi
+printf 'PASS: All %s migrated registry-site tables are encrypted in InnoDB. Redo, temporary data and binlog encryption are enabled.\n' "$encrypted_tables"
+
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   docker exec "$bench" ln -sfn "$bench_path/apps/open_practice/src/open_practice/public" sites/assets/open_practice
   docker exec -d -e USE_PROXY=1 "$bench" bash -c '

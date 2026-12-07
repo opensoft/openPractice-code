@@ -2157,12 +2157,12 @@ def set_disposable_idle_expiry(frappe, expiry):
     settings.session_expiry = expiry
     settings.save()
     frappe.db.commit()
-    assert get_expiry_period() == expiry
+    assert get_expiry_period() == f"{expiry}:00"
 
 
 def check_idle_expiry(registrar, password, sites_path, expected_expiry):
     import frappe
-    from frappe.sessions import get_expiry_period
+    from frappe.sessions import get_expiry_in_seconds, get_expiry_period
 
     from open_practice.registry.audit import verify_practice
 
@@ -2172,7 +2172,7 @@ def check_idle_expiry(registrar, password, sites_path, expected_expiry):
     try:
         require_disposable_site(frappe)
         actual_expiry = get_expiry_period()
-        assert actual_expiry == expected_expiry, (
+        assert actual_expiry == f"{expected_expiry}:00", (
             f"Expected the pinned registry idle policy {expected_expiry}, found {actual_expiry}."
         )
         identity = {"practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Idle Session Case"},
@@ -2187,9 +2187,9 @@ def check_idle_expiry(registrar, password, sites_path, expected_expiry):
 
         # Use a short real interval only on the disposable site. Keep the active
         # control above the engine's half-window refresh threshold.
-        short_expiry = 16
-        set_disposable_idle_expiry(frappe, f"00:00:{short_expiry}")
+        set_disposable_idle_expiry(frappe, "00:01")
         try:
+            short_expiry = get_expiry_in_seconds()
             idle_read, idle_write, active = (HttpSession(registrar.base_url, registrar.site) for _ in range(3))
             for session in (idle_read, idle_write, active):
                 session.login(REGISTRAR, password)

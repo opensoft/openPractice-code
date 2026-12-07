@@ -5,7 +5,7 @@ bench:
   frappe_commit: fd94443a1c5ffe6f1ef0fc02436d62d9ceaa9917
   bench_version: "5.31.1"
   python_version: "3.11.18"
-  idle_expiry: "00:15:00"
+  idle_expiry: "00:15"
   site_apps:
     - frappe
     - open_practice

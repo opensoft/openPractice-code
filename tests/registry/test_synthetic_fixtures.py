@@ -2,11 +2,14 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+from urllib.parse import quote_plus
 
-from bench_acceptance import FIXTURE_MANIFEST_PATH, load_fixture_manifest
+from bench_acceptance import BROWSER_PATIENT_EMAIL, FIXTURE_MANIFEST_PATH, check_diagnostic_text, load_fixture_manifest
 
 
 class SyntheticFixtureTests(unittest.TestCase):
@@ -48,3 +51,22 @@ class SyntheticFixtureTests(unittest.TestCase):
             path.write_text('{"practices": [], "practices": []}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "duplicate fields"):
                 load_fixture_manifest(path)
+
+
+class DiagnosticFixtureTests(unittest.TestCase):
+    def test_accepts_status_and_endpoint_without_patient_data(self):
+        check_diagnostic_text(
+            "proxy", "POST /api/method/open_practice.registry.api.v1.register_patient 200", "synthetic-patient-id",
+        )
+
+    def test_rejects_raw_and_encoded_values_without_printing_them(self):
+        patient_id = "synthetic-patient-id"
+        password = "synthetic+test!password"
+        with patch.dict(os.environ, {"REGISTRY_TEST_PASSWORD": password}):
+            for category, value in (("email address", BROWSER_PATIENT_EMAIL), ("patient ID", patient_id),
+                                    ("test password", password)):
+                for logged in (value.upper(), quote_plus(value)):
+                    with self.subTest(category=category):
+                        with self.assertRaises(AssertionError) as error:
+                            check_diagnostic_text("proxy", f"received {logged}", patient_id)
+                        self.assertEqual(str(error.exception), f"proxy exposed a synthetic {category}")

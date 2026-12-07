@@ -11,11 +11,12 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import sys
 from time import monotonic, sleep
 from unittest.mock import patch
 import warnings
 from urllib.error import HTTPError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote_plus, urlparse
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPRedirectHandler,
@@ -29,6 +30,10 @@ from urllib.request import (
 FIXTURE_MANIFEST_PATH = Path(os.environ.get(
     "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
 ))
+BROWSER_PATIENT_NAME = "Synthetic Browser Registry"
+BROWSER_PATIENT_BIRTH_DATE = "1990-12-12"
+BROWSER_PATIENT_EMAIL = "old@registry.test"
+BROWSER_PATIENT_MEMBER_ID = "SYNTHETIC-CORRECTED"
 
 
 def load_fixture_manifest(path):
@@ -6452,6 +6457,49 @@ def check_audit_publication_retry(registrar, password, sites_path):
     return resumed
 
 
+def check_diagnostic_text(surface, content, patient_id):
+    markers = {
+        "patient name": BROWSER_PATIENT_NAME,
+        "birth date": BROWSER_PATIENT_BIRTH_DATE,
+        "email address": BROWSER_PATIENT_EMAIL,
+        "member ID": BROWSER_PATIENT_MEMBER_ID,
+        "patient ID": patient_id,
+        "test password": os.environ.get("REGISTRY_TEST_PASSWORD"),
+    }
+    decoded = unquote_plus(content).casefold()
+    original = content.casefold()
+    for label, marker in markers.items():
+        if marker and (marker.casefold() in original or marker.casefold() in decoded):
+            raise AssertionError(f"{surface} exposed a synthetic {label}")
+
+
+def inspect_diagnostics(site, sites_path, patient_ref_file):
+    import frappe
+
+    frappe.init(site=site, sites_path=sites_path)
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        patient_id = Path(patient_ref_file).read_text(encoding="ascii").strip()
+        assert patient_id, "Missing diagnostic test patient ID"
+        http_log = Path("/tmp/registry-http.log").read_text(encoding="utf-8", errors="replace")
+        assert "/api/method/open_practice.registry.api.v1.register_patient" in http_log, (
+            "Frappe HTTP log did not contain registration traffic"
+        )
+        check_diagnostic_text("Frappe HTTP log", http_log, patient_id)
+        check_diagnostic_text("Nginx error output", sys.stdin.read(), patient_id)
+        roots = (Path(sites_path).parent / "logs", Path(sites_path) / site / "logs")
+        for root in roots:
+            for log in root.glob("*.log"):
+                check_diagnostic_text("Frappe log", log.read_text(encoding="utf-8", errors="replace"), patient_id)
+        for entry in frappe.get_all("Error Log", fields=["method", "error"]):
+            for field in ("method", "error"):
+                check_diagnostic_text("Frappe Error Log record", entry[field] or "", patient_id)
+    finally:
+        frappe.destroy()
+    print("PASS: Bench Frappe logs, Error Log records and Nginx error output omit synthetic patient data")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -6465,7 +6513,10 @@ def main():
     http_parser.add_argument("--base-url", required=True)
     http_parser.add_argument("--idle-expiry", required=True)
     http_parser.add_argument("--sites-path", required=True)
-    for command in (seed_parser, setup_parser, http_parser):
+    diagnostics_parser = modes.add_parser("diagnostics")
+    diagnostics_parser.add_argument("--sites-path", required=True)
+    diagnostics_parser.add_argument("--patient-ref-file", required=True)
+    for command in (seed_parser, setup_parser, http_parser, diagnostics_parser):
         command.add_argument("--site", choices=(SITE,), required=True)
 
     args = parser.parse_args()
@@ -6475,6 +6526,8 @@ def main():
         seed(args.site, args.sites_path, args.idle_expiry)
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)
+    elif args.mode == "diagnostics":
+        inspect_diagnostics(args.site, args.sites_path, args.patient_ref_file)
     else:
         check_http(args.base_url, args.site, args.sites_path, args.idle_expiry)
 

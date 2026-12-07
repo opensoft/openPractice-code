@@ -66,12 +66,13 @@ upgrade_container="$prefix-upgrade"
 upgrade_sites="$prefix-upgrade-sites"
 tls_dir="$work/tls"
 browser_trust_db=
+show_failure_logs=1
 bench_origin=https://127.0.0.1:8443
 
 cleanup() {
   local result=$?
   set +e
-  if (( result != 0 )); then
+  if (( result != 0 && show_failure_logs )); then
     docker exec "$bench" sh -c 'if test -f /tmp/registry-http.log; then tail -80 /tmp/registry-http.log; fi'
     docker logs --tail 35 "$db"
     docker logs --tail 20 "$proxy"
@@ -403,7 +404,14 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
     certutil -N --empty-password -d "sql:$browser_trust_db"
   fi
   certutil -A -d "sql:$browser_trust_db" -n "$prefix" -t 'C,,' -i "$tls_dir/ca.crt"
+  # The diagnostic scan reports only categories if a synthetic value appears.
+  show_failure_logs=0
   REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
     REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
+    REGISTRY_DIAGNOSTIC_PATIENT_FILE="$work/diagnostic-patient-id" \
     REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_acceptance.py
+  docker cp "$work/diagnostic-patient-id" "$bench:/tmp/diagnostic-patient-id"
+  docker logs "$proxy" 2>&1 | docker exec -i --workdir "$bench_path/sites" "$bench" \
+    "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py diagnostics \
+    --site "$site" --sites-path "$bench_path/sites" --patient-ref-file /tmp/diagnostic-patient-id
 fi

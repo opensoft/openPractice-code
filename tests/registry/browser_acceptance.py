@@ -1,6 +1,7 @@
 """Exercise the registry UI against the disposable pinned Frappe bench."""
 
 import os
+from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
@@ -9,10 +10,12 @@ from playwright.sync_api import expect, sync_playwright
 from bench_acceptance import (
     AUTHORITY_GUARANTOR_REVIEWER, AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF,
     BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
+    BROWSER_PATIENT_BIRTH_DATE, BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_NAME,
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, fact_request, require_tls_origin, run_audit_fixture,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, check_diagnostic_text, fact_request,
+    require_tls_origin, run_audit_fixture,
 )
 
 
@@ -28,7 +31,7 @@ STAGES = (
 )
 
 
-def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY):
+def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY, diagnostics=None):
     context = browser.new_context(
         base_url=BASE, extra_http_headers={"X-Frappe-Site-Name": SITE},
         viewport={"width": 1440, "height": 1500},
@@ -40,6 +43,9 @@ def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=
     session, = [cookie for cookie in context.cookies(BASE) if cookie["name"] == "sid"]
     assert session["secure"] and session["httpOnly"], "Unsafe browser registry session cookie."
     page = context.new_page()
+    if diagnostics is not None:
+        page.on("console", lambda message: diagnostics.append(message.text))
+        page.on("pageerror", lambda error: diagnostics.append(str(error)))
     page.set_default_timeout(20_000)
     if from_home:
         page.goto("/")
@@ -88,9 +94,10 @@ def click_method(page, label, method, *, conflict=None, within=None):
 
 
 def search(page):
-    field(page, "Legal first name", "Synthetic Browser")
-    field(page, "Legal last name", "Registry")
-    field(page, "Birth date (YYYY-MM-DD)", "1990-12-12")
+    given_name, surname = BROWSER_PATIENT_NAME.rsplit(" ", 1)
+    field(page, "Legal first name", given_name)
+    field(page, "Legal last name", surname)
+    field(page, "Birth date (YYYY-MM-DD)", BROWSER_PATIENT_BIRTH_DATE)
     return click_method(page, "Search patients", "search_candidates")
 
 
@@ -116,10 +123,10 @@ def verify_record_editing(page, patient_id):
     assert updated["revision"] != initial["revision"]
 
     button(page, "Add email").click()
-    field(page, "Email address", "old@registry.test")
+    field(page, "Email address", BROWSER_PATIENT_EMAIL)
     field(page, "Effective from (YYYY-MM-DD)", "2025-01-01")
     created = click_method(page, "Save contact", "change_patient_fact")["fact"]
-    expect(page.get_by_text("old@registry.test", exact=True)).to_be_visible()
+    expect(page.get_by_text(BROWSER_PATIENT_EMAIL, exact=True)).to_be_visible()
 
     button(page, "Revise email").click()
     field(page, "Email address", "new@registry.test")
@@ -135,7 +142,7 @@ def verify_record_editing(page, patient_id):
     earlier, = historic["contacts"]["emails"]
     assert earlier["version_id"] == created["version_id"]
     assert earlier["effective_through"] == "2025-02-28"
-    expect(page.get_by_text("old@registry.test", exact=True)).to_be_visible()
+    expect(page.get_by_text(BROWSER_PATIENT_EMAIL, exact=True)).to_be_visible()
     expect(page.get_by_text("new@registry.test", exact=True)).to_have_count(0)
     expect(button(page, "Revise email")).to_have_count(0)
 
@@ -167,12 +174,12 @@ def verify_coverage_editing(page, patient_id):
     expect(page.get_by_text("Member ID: SYNTHETIC-ORIGINAL", exact=True)).to_be_visible()
 
     button(page, "Revise coverage").click()
-    field(page, "Member ID", "SYNTHETIC-CORRECTED")
+    field(page, "Member ID", BROWSER_PATIENT_MEMBER_ID)
     field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
     changed = click_method(page, "Save coverage", "change_patient_fact")
     revised = changed["fact"]
     assert revised["fact_id"] == created["fact_id"] and revised["version_id"] != created["version_id"]
-    expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_be_visible()
+    expect(page.get_by_text(f"Member ID: {BROWSER_PATIENT_MEMBER_ID}", exact=True)).to_be_visible()
 
     add_coverage("SYNTHETIC-OVERLAP", "2025-02-01")
     refused = click_method(page, "Save coverage", "change_patient_fact", conflict="coverage_overlap")
@@ -191,7 +198,7 @@ def verify_coverage_editing(page, patient_id):
     assert original["version_id"] == created["version_id"]
     assert original["effective_through"] == "2025-02-28"
     expect(page.get_by_text("Member ID: SYNTHETIC-ORIGINAL", exact=True)).to_be_visible()
-    expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_have_count(0)
+    expect(page.get_by_text(f"Member ID: {BROWSER_PATIENT_MEMBER_ID}", exact=True)).to_have_count(0)
     expect(button(page, "Revise coverage")).to_have_count(0)
     history = click_method(page, "Show version history", "read_patient")
     assert {row["version_id"] for row in history["coverage_history"]} == {
@@ -208,7 +215,7 @@ def verify_coverage_editing(page, patient_id):
     field(page, "Effective from (YYYY-MM-DD)", "2025-05-01")
     restored = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert restored["fact_id"] == created["fact_id"] and restored["active"] is True
-    assert restored["values"]["member_id"] == "SYNTHETIC-CORRECTED"
+    assert restored["values"]["member_id"] == BROWSER_PATIENT_MEMBER_ID
 
 
 def verify_guarantor_assignment(page, patient_id):
@@ -1135,7 +1142,8 @@ def verify_flu_billing_handoff(browser):
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
-        context, page = open_staff(browser, REGISTRAR, from_home=True)
+        diagnostics = []
+        context, page = open_staff(browser, REGISTRAR, from_home=True, diagnostics=diagnostics)
         registry_requests = []
         page.on("request", lambda request: registry_requests.append(request) if PREFIX in request.url else None)
         expect(page.get_by_role("heading", name="Find a patient")).to_be_visible(timeout=30_000)
@@ -1193,7 +1201,7 @@ def main():
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         sessions = click_method(
-            page, "Synthetic Browser Registry Select patient", "list_sessions"
+            page, f"{BROWSER_PATIENT_NAME} Select patient", "list_sessions"
         )["sessions"]
         assert [
             row["appointment_id"] for row in sessions if row["ready_for_billing"]
@@ -1217,10 +1225,10 @@ def main():
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()
 
-        context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
+        context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, diagnostics=diagnostics)
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
-        button(page, "Synthetic Browser Registry Select patient").click()
+        button(page, f"{BROWSER_PATIENT_NAME} Select patient").click()
         read_only = click_method(page, "Open patient record", "read_patient")
         assert set(read_only["staff_actions"]) == {
             "verify_subscriber", "verify_guarantor_assignment", "propose_hard_delete",
@@ -1229,12 +1237,16 @@ def main():
         assert "coverage_payers" not in read_only
         assert list(read_only["coverage_payer_names"].values()) == ["Synthetic Denver Payer"]
         expect(page.get_by_text("new@registry.test", exact=True)).to_be_visible()
-        expect(page.get_by_text("Member ID: SYNTHETIC-CORRECTED", exact=True)).to_be_visible()
+        expect(page.get_by_text(f"Member ID: {BROWSER_PATIENT_MEMBER_ID}", exact=True)).to_be_visible()
         expect(button(page, "Revise coverage")).to_have_count(0)
         expect(button(page, "Edit demographics")).to_have_count(0)
         expect(button(page, "Revise email")).to_have_count(0)
         expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
+        check_diagnostic_text("Chromium console and page errors", "\n".join(diagnostics), patient["patient_id"])
+        print("PASS: Chromium console and page errors omit synthetic patient data")
+        if diagnostic_file := os.environ.get("REGISTRY_DIAGNOSTIC_PATIENT_FILE"):
+            Path(diagnostic_file).write_text(patient["patient_id"], encoding="ascii")
 
         verify_patient_communication(browser, patient["patient_id"])
         verify_coverage_review_office(browser)

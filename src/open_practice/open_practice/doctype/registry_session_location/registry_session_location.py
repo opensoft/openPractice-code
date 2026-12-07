@@ -8,6 +8,8 @@ class RegistrySessionLocation(Document):
     def validate(self):
         if sum(bool(self.get(source)) for source in ("facility", "setup_source", "alf_key")) != 1:
             frappe.throw("A registry session location requires one facility, practice setup, or ALF registration.")
-        if self.alf_key and (not self.alf_label or not self.alf_address
-                             or self.alf_contract_status not in CONTRACT_STATUSES or self.alf_revision < 1):
+        if self.get("alf_key") and (
+            not self.get("alf_label") or not self.get("alf_address")
+            or self.get("alf_contract_status") not in CONTRACT_STATUSES or (self.get("alf_revision") or 0) < 1
+        ):
             frappe.throw("Complete the ALF registration.")

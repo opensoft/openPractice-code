@@ -1110,7 +1110,7 @@ def save_desk_form(page, action):
 
 def verify_frozen_claim_desk(page, case_id):
     page.locator('[data-fieldname="place_of_service"] select').select_option("60")
-    page.locator('[data-fieldname="coverage_verified"] input[type="checkbox"]').check()
+    page.locator('input[data-fieldname="coverage_verified"][data-doctype="OpenPractice Billing Case"]').check()
     saved = save_desk_form(page, "Save")
     assert saved["name"] == case_id and saved["coverage_verified"] == 1 and saved["place_of_service"] == "60"
     approved = save_desk_form(page, "Submit")
@@ -1148,8 +1148,9 @@ def verify_frozen_claim_desk(page, case_id):
     assert any(row[:2] == ["SV1", "HC:G0008"] for row in segments)
 
     reference = "SYNTHETIC-DESK-TRANSMISSION"
-    page.locator('[data-fieldname="portal_reference"] input').fill(reference)
-    page.locator('[data-fieldname="portal_reference"] input').press("Tab")
+    transmission = page.locator('input[data-fieldname="portal_reference"][data-doctype="OpenPractice Claim Batch"]')
+    transmission.fill(reference)
+    transmission.press("Tab")
     recorded = save_desk_form(page, "Update")
     assert recorded["portal_reference"] == reference and recorded["upload_file_sha256"] == digest
     assert (recorded["file_ack"], recorded["claim_ack"], recorded["portal_result"]) == (

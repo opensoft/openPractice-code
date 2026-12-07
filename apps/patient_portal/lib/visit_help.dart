@@ -68,7 +68,8 @@ class _VisitHelpState extends State<VisitHelp> {
       children: [
         if (widget.download != null) ...[
           OutlinedButton(
-            onPressed: _state == _DownloadState.downloading ? null : _download,
+            // Keep keyboard focus while the download is in progress.
+            onPressed: _download,
             child: const Text('Download calendar entry'),
           ),
           Semantics(liveRegion: true, child: Text(status)),

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from uuid import UUID
 
 from playwright.sync_api import expect, sync_playwright
@@ -23,6 +23,13 @@ class PortalFixture(SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/calendar" or self.headers.get("X-Portal-Fixture") != "confirmed":
             self.send_error(404)
+            return
+        self.server.calendar_requests += 1
+        if self.server.calendar_requests == 1:
+            if self.server.finish_failed_request.wait(timeout=30):
+                self.send_error(503)
+            else:
+                self.send_error(408)
             return
         self.server.downloads += 1
         attachment = render_appointment_calendar(
@@ -42,7 +49,7 @@ class PortalFixture(SimpleHTTPRequestHandler):
 def verify(browser, server):
     host, port = server.server_address
     base = f"http://{host}:{port}"
-    context = browser.new_context(viewport={"width": 390, "height": 844}, accept_downloads=True)
+    context = browser.new_context(viewport={"width": 320, "height": 740}, accept_downloads=True)
     context.add_cookies([{"name": "session", "value": "synthetic-do-not-forward", "url": base}])
     page = context.new_page()
     outgoing = []
@@ -64,9 +71,32 @@ def verify(browser, server):
     healthlinc = page.get_by_role("button", name="Open HealthLinc")
     expect(schedule).to_be_visible()
     expect(billing).to_be_visible()
-    assert server.downloads == 0 and not outgoing
+    page.locator('[aria-live="polite"]').evaluate(
+        """node => {
+            const announcements = [];
+            window.calendarAnnouncements = announcements;
+            new MutationObserver(() => {
+                const message = node.textContent.trim();
+                if (message) announcements.push(message);
+            }).observe(node, {childList: true, characterData: true, subtree: true});
+        }"""
+    )
 
-    calendar.focus()
+    def expect_announcement(message):
+        page.wait_for_function("(message) => window.calendarAnnouncements.includes(message)", arg=message)
+
+    assert server.calendar_requests == 0 and not outgoing
+
+    page.keyboard.press("Tab")
+    expect(calendar).to_be_focused()
+    page.keyboard.press("Enter")
+    expect_announcement("Preparing your calendar entry.")
+    page.keyboard.press("Enter")
+    server.finish_failed_request.set()
+    expect_announcement("Calendar download failed. Try again or call scheduling.")
+    expect(calendar).to_be_focused()
+    assert server.calendar_requests == 1 and server.downloads == 0
+
     with page.expect_download(timeout=30_000) as info:
         page.keyboard.press("Enter")
     download = info.value
@@ -77,10 +107,13 @@ def verify(browser, server):
     assert b"LOCATION:Synthetic Clinic\r\n" in attachment
     assert b"2026-12-07 09:15 (America/Denver)" in attachment
     assert b"https:" not in attachment and b"session" not in attachment
-    assert server.downloads == 1
-    expect(page.get_by_text("Calendar download started.")).to_be_visible()
+    assert server.calendar_requests == 2 and server.downloads == 1
+    expect_announcement("Calendar download started.")
+    expect(calendar).to_be_focused()
 
-    healthlinc.focus()
+    for control in (schedule, billing, healthlinc):
+        page.keyboard.press("Tab")
+        expect(control).to_be_focused()
     with context.expect_page(timeout=30_000) as external:
         page.keyboard.press("Enter")
     fallback = external.value
@@ -111,7 +144,9 @@ def main():
         parser.error("Build the Flutter browser fixture before running this test.")
     handler = partial(PortalFixture, directory=assets)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.calendar_requests = 0
         server.downloads = 0
+        server.finish_failed_request = Event()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -120,9 +155,10 @@ def main():
                 verify(browser, server)
                 browser.close()
         finally:
+            server.finish_failed_request.set()
             server.shutdown()
             thread.join()
-    print("PASS: Portal fixture downloaded a neutral calendar and opened the HealthLinc fallback without forwarding credentials.")
+    print("PASS: Keyboard calendar retry, live status, neutral attachment and private HealthLinc navigation.")
 
 
 if __name__ == "__main__":

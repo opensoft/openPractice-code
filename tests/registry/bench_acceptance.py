@@ -9,13 +9,15 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import ssl
+import sys
 from time import monotonic, sleep
 from unittest.mock import patch
 import warnings
 from urllib.error import HTTPError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote_plus, urlparse
 from urllib.request import (
     HTTPCookieProcessor,
     HTTPRedirectHandler,
@@ -29,6 +31,16 @@ from urllib.request import (
 FIXTURE_MANIFEST_PATH = Path(os.environ.get(
     "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
 ))
+BROWSER_PATIENT_GIVEN = "Synthetic Juniper"
+BROWSER_PATIENT_FAMILY = "Fieldmark"
+BROWSER_PATIENT_NAME = f"{BROWSER_PATIENT_GIVEN} {BROWSER_PATIENT_FAMILY}"
+BROWSER_PATIENT_PREFERRED = "Synthetic Preferred"
+BROWSER_PATIENT_BIRTH_DATE = "1990-12-12"
+BROWSER_PATIENT_EMAIL = "old@registry.test"
+BROWSER_PATIENT_REVISED_EMAIL = "new@registry.test"
+BROWSER_PATIENT_ORIGINAL_MEMBER_ID = "SYNTHETIC-ORIGINAL"
+BROWSER_PATIENT_MEMBER_ID = "SYNTHETIC-CORRECTED"
+BROWSER_PATIENT_CONFLICT_MEMBER_ID = "SYNTHETIC-OVERLAP"
 
 
 def load_fixture_manifest(path):
@@ -97,6 +109,7 @@ FIXTURE_PRACTICE_A, FIXTURE_PRACTICE_B = FIXTURES["practices"]
 
 SITE = "registry.localhost"
 RECOVERY_SITE = "registry-recovery.localhost"
+UPGRADE_SITE = "practicelab.localhost"
 REGISTRAR = FIXTURE_PRACTICE_A["user"]
 AUTHORITY_STAFF = "synthetic.own-coverage@registry.test"
 AUTHORITY_OFFICE = "synthetic-own-coverage-office"
@@ -2805,6 +2818,12 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         run(["bench", "--site", site_name, *args], check=True, cwd=bench_dir)
 
     restored_site = RECOVERY_SITE
+    acceptance = [sys.executable, str(Path(__file__).resolve())]
+
+    def restore_backup(path):
+        run([*acceptance, "restore-site", "--site", restored_site, "--backup", str(path)],
+            check=True, cwd=sites_path)
+
     with TemporaryDirectory(prefix="openpractice-recovery-") as temporary:
         work = Path(temporary)
         backup = work / "database-enc.sql.gz"
@@ -2880,14 +2899,12 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         finally:
             frappe.destroy()
 
-        password = os.environ["REGISTRY_DB_ROOT_PASSWORD"]
-        run(["bench", "new-site", restored_site, "--mariadb-user-host-login-scope=%",
-             "--db-root-password", password, "--admin-password", read_password()], check=True, cwd=bench_dir)
+        run([*acceptance, "create-site", "--site", restored_site], check=True, cwd=sites_path)
         config_path = sites_path / restored_site / "site_config.json"
         target_config = json.loads(config_path.read_text(encoding="utf-8"))
         config_path.write_text(json.dumps({**target_config, **recovery_configuration}), encoding="utf-8")
         config_path.chmod(0o600)
-        bench(restored_site, "restore", str(backup), "--db-root-password", password)
+        restore_backup(backup)
         with backup.open("rb") as sealed:
             assert hashlib.file_digest(sealed, "sha256").hexdigest() == sealed_digest, "Encrypted backup changed after import."
 
@@ -3058,7 +3075,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         bench(registrar.site, "backup", "--backup-path", str(work), "--backup-path-db", str(current_backup),
               "--ignore-backup-conf")
         assert_encrypted_backup(current_backup)
-        bench(restored_site, "restore", str(current_backup), "--db-root-password", password)
+        restore_backup(current_backup)
         assert_quarantine()
         frappe.init(site=restored_site, sites_path=str(sites_path))
         frappe.connect()
@@ -6452,6 +6469,75 @@ def check_audit_publication_retry(registrar, password, sites_path):
     return resumed
 
 
+def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
+    markers = {
+        "given name": BROWSER_PATIENT_GIVEN,
+        "family name": BROWSER_PATIENT_FAMILY,
+        "preferred name": BROWSER_PATIENT_PREFERRED,
+        "birth date": BROWSER_PATIENT_BIRTH_DATE,
+        "email address": BROWSER_PATIENT_EMAIL,
+        "revised email address": BROWSER_PATIENT_REVISED_EMAIL,
+        "original member ID": BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
+        "member ID": BROWSER_PATIENT_MEMBER_ID,
+        "overlapping member ID": BROWSER_PATIENT_CONFLICT_MEMBER_ID,
+        "patient ID": patient_id,
+        "test password": os.environ.get("REGISTRY_TEST_PASSWORD"),
+        "database root password": os.environ.get("REGISTRY_DB_ROOT_PASSWORD"),
+        "audit key": audit_key,
+    }
+    decoded = unquote_plus(content).casefold()
+    original = content.casefold()
+    for label, marker in markers.items():
+        if marker and (marker.casefold() in original or marker.casefold() in decoded):
+            raise AssertionError(f"{surface} exposed a synthetic {label}")
+
+
+def inspect_diagnostics(site, sites_path, patient_ref_file):
+    import frappe
+
+    frappe.init(site=site, sites_path=sites_path)
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        audit_key = frappe.conf.registry_audit_key
+        assert audit_key, "Missing disposable audit key"
+        patient_id = Path(patient_ref_file).read_text(encoding="ascii").strip()
+        assert patient_id, "Missing diagnostic test patient ID"
+        http_log = Path("/tmp/registry-http.log").read_text(encoding="utf-8", errors="replace")
+        assert "/api/method/open_practice.registry.api.v1.register_patient" in http_log, (
+            "Frappe HTTP log did not contain registration traffic"
+        )
+        check_diagnostic_text("Frappe HTTP log", http_log, patient_id, audit_key=audit_key)
+        check_diagnostic_text("Nginx error output", sys.stdin.read(), patient_id, audit_key=audit_key)
+        roots = (Path(sites_path).parent / "logs", Path(sites_path) / site / "logs")
+        for root in roots:
+            for log in root.glob("*.log"):
+                check_diagnostic_text(
+                    f"Frappe {log.name}", log.read_text(encoding="utf-8", errors="replace"), patient_id,
+                    audit_key=audit_key,
+                )
+        for entry in frappe.get_all("Error Log", fields=["method", "error"]):
+            for field in ("method", "error"):
+                check_diagnostic_text("Frappe Error Log record", entry[field] or "", patient_id, audit_key=audit_key)
+    finally:
+        frappe.destroy()
+    print("PASS: Bench Frappe logs, Error Log records and Nginx error output omit synthetic patient data")
+
+
+def configure_audit(site, anchor_dir):
+    import frappe
+    from frappe.installer import update_site_config
+
+    frappe.init(site=site)
+    try:
+        if frappe.conf.get("registry_bench_acceptance") != 1:
+            raise frappe.PermissionError("Registry acceptance fixture is disabled on this site.")
+        update_site_config("registry_audit_key", secrets.token_hex(32))
+        update_site_config("registry_audit_anchor_dir", anchor_dir)
+    finally:
+        frappe.destroy()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -6465,7 +6551,18 @@ def main():
     http_parser.add_argument("--base-url", required=True)
     http_parser.add_argument("--idle-expiry", required=True)
     http_parser.add_argument("--sites-path", required=True)
-    for command in (seed_parser, setup_parser, http_parser):
+    diagnostics_parser = modes.add_parser("diagnostics")
+    diagnostics_parser.add_argument("--sites-path", required=True)
+    diagnostics_parser.add_argument("--patient-ref-file", required=True)
+    create_parser = modes.add_parser("create-site")
+    create_parser.add_argument("--site", choices=(SITE, RECOVERY_SITE, UPGRADE_SITE), required=True)
+    restore_parser = modes.add_parser("restore-site")
+    restore_parser.add_argument("--site", choices=(RECOVERY_SITE,), required=True)
+    restore_parser.add_argument("--backup", required=True)
+    audit_parser = modes.add_parser("configure-audit")
+    audit_parser.add_argument("--site", choices=(SITE, UPGRADE_SITE), required=True)
+    audit_parser.add_argument("--anchor-dir", required=True)
+    for command in (seed_parser, setup_parser, http_parser, diagnostics_parser):
         command.add_argument("--site", choices=(SITE,), required=True)
 
     args = parser.parse_args()
@@ -6475,6 +6572,20 @@ def main():
         seed(args.site, args.sites_path, args.idle_expiry)
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)
+    elif args.mode == "diagnostics":
+        inspect_diagnostics(args.site, args.sites_path, args.patient_ref_file)
+    elif args.mode == "configure-audit":
+        configure_audit(args.site, args.anchor_dir)
+    elif args.mode in ("create-site", "restore-site"):
+        # Invoke the pinned Frappe commands in process. The Bench wrapper logs CLI arguments.
+        from frappe.utils.bench_helper import get_app_groups
+
+        if args.mode == "create-site":
+            command = ["new-site", args.site, "--mariadb-user-host-login-scope=%", "--admin-password", read_password()]
+        else:
+            command = ["--site", args.site, "restore", args.backup]
+        command.extend(["--db-root-password", os.environ["REGISTRY_DB_ROOT_PASSWORD"]])
+        get_app_groups()["frappe"].main(args=command, standalone_mode=False)
     else:
         check_http(args.base_url, args.site, args.sites_path, args.idle_expiry)
 

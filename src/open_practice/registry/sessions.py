@@ -12,6 +12,7 @@ from open_practice.session_desk_staffing import STANDARD_VISIT
 
 from . import audit, lifecycle
 from .frappe_context import authorize_request
+from .practice_binding import CONNECTED
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -35,8 +36,17 @@ def _location_rows(office):
              FROM `tabRegistry Session Location` AS link
              INNER JOIN `tabOpenPractice Desk Facility` AS site ON site.name = link.facility
             WHERE link.office = %s AND site.archived = 0 AND site.kind IN ('clinic', 'alf')
-            ORDER BY site.label, site.name""",
-        (office,), as_dict=True,
+            UNION ALL
+           SELECT link.name AS location_id, setup.office_name AS label, 'clinic' AS kind
+             FROM `tabRegistry Session Location` AS link
+             INNER JOIN `tabRegistry Office` AS office ON office.name = link.office
+             INNER JOIN `tabRegistry Practice` AS practice
+                ON practice.name = office.practice AND practice.primary_office = office.name
+               AND practice.setup_source = link.setup_source
+             INNER JOIN `tabOpenPractice Practice Setup` AS setup ON setup.name = link.setup_source
+            WHERE link.office = %s AND setup.connection_status = %s AND setup.office_name <> ''
+            ORDER BY label, location_id""",
+        (office, office, CONNECTED), as_dict=True,
     )
 
 

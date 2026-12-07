@@ -11,6 +11,7 @@ import frappe
 SETUP = "OpenPractice Practice Setup"
 PRACTICE = "Registry Practice"
 OFFICE = "Registry Office"
+SESSION_LOCATION = "Registry Session Location"
 ORGANIZATION = "Registry Party"
 CONNECTED = "Company connected"
 
@@ -27,6 +28,12 @@ class PracticeScope:
 
 def _insert(doctype, **fields):
     return frappe.get_doc({"doctype": doctype, **fields}).insert(ignore_permissions=True).name
+
+
+def _ensure_primary_clinic(setup_name, office):
+    fields = {"office": office, "setup_source": setup_name}
+    if not frappe.db.get_value(SESSION_LOCATION, fields, "name", for_update=True):
+        _insert(SESSION_LOCATION, **fields)
 
 
 def bind_completed_setup(setup_name: str) -> PracticeScope | None:
@@ -65,6 +72,7 @@ def bind_completed_setup(setup_name: str) -> PracticeScope | None:
             raise PracticeBindingError("The registry practice setup binding is inconsistent.")
         if existing.setup_source_revision != revision:
             frappe.db.set_value(PRACTICE, existing.name, "setup_source_revision", revision)
+        _ensure_primary_clinic(setup_name, existing.primary_office)
         return PracticeScope(existing.name, existing.primary_office)
 
     practice = _insert(PRACTICE, setup_source=setup_name, setup_source_revision=revision)
@@ -77,6 +85,7 @@ def bind_completed_setup(setup_name: str) -> PracticeScope | None:
     )
     office = _insert(OFFICE, practice=practice)
     frappe.db.set_value(PRACTICE, practice, {"organization_party": organization, "primary_office": office})
+    _ensure_primary_clinic(setup_name, office)
     return PracticeScope(practice, office)
 
 

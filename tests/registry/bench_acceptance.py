@@ -483,7 +483,7 @@ def verify_setup_binding(site, sites_path):
     """Exercise upgrade replay and a separate named grant against persisted rows."""
     import frappe
 
-    from open_practice.patches.bind_registry_practices import execute
+    from open_practice.patches.register_setup_clinics import execute
     from open_practice.registry.audit import initialize_practice_anchor
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
@@ -504,8 +504,14 @@ def verify_setup_binding(site, sites_path):
         scope = frappe.db.get_value("Registry Practice", filters, fields, as_dict=True)
         assert scope and scope.primary_office and scope.organization_party
         assert scope.setup_source_revision == str(setup.modified)
+        location_filter = {"office": scope.primary_office, "setup_source": LEGACY_SETUP}
+        clinic = frappe.db.get_value("Registry Session Location", location_filter, "name")
+        assert clinic and clinic != "clinic"
         execute()
         execute()
+        assert frappe.db.count("Registry Session Location", location_filter) == 1
+        assert frappe.db.get_value("Registry Session Location", location_filter, "name") == clinic
+        assert not frappe.db.exists("OpenPractice Desk Facility", {"label": SCOPE_OFFICE})
         assert frappe.db.count("Registry Practice", filters) == 1
         assert frappe.db.get_value("Registry Practice", filters, fields, as_dict=True) == scope
         assert frappe.db.count("Registry Office", {"practice": scope.name}) == 1
@@ -522,6 +528,10 @@ def verify_setup_binding(site, sites_path):
         )
         assert fresh and fresh.name != scope.name and fresh.primary_office != scope.primary_office
         assert frappe.db.get_value("Registry Office", fresh.primary_office, "practice") == fresh.name
+        new_clinic = frappe.db.get_value(
+            "Registry Session Location", {"office": fresh.primary_office, "setup_source": FUTURE_SETUP}, "name",
+        )
+        assert new_clinic and new_clinic != clinic
         setup.reload()
         assert (setup.office_name, setup.office_address, setup.legal_entity_name,
                 setup.openhr_site, setup.openhr_company) == original
@@ -622,11 +632,10 @@ def verify_setup_binding(site, sites_path):
             ("alf-not-registered", "Synthetic Out-of-scope ALF"),
         ):
             insert_fixture(frappe, "OpenPractice Desk Facility", location, label=label, kind="alf", facility_type="alf")
-        for location in ("clinic", "alf-bound-fixture"):
-            insert_fixture(
-                frappe, "Registry Session Location", f"synthetic-scope-{location}",
-                office=scope.primary_office, facility=location,
-            )
+        insert_fixture(
+            frappe, "Registry Session Location", "synthetic-scope-alf-bound-fixture",
+            office=scope.primary_office, facility="alf-bound-fixture",
+        )
         initialize_practice_anchor(scope.name)
         insert_fixture(frappe, "Registry Office", AUTHORITY_OFFICE, practice=scope.name, active=1)
         identity = parse_identity({"single": "Synthetic Staff Coverage Patient"}, SYNTHETIC_DOB)
@@ -5369,7 +5378,16 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     )
     initial = api_ok(registrar, "list_sessions", location_request)
     locations = {row["kind"]: row["location_id"] for row in initial["locations"]}
-    assert set(locations) == {"clinic", "alf"} and not initial["sessions"]
+    assert len(initial["locations"]) == 2 and set(locations) == {"clinic", "alf"} and not initial["sessions"]
+    primary_clinic, = [row for row in initial["locations"] if row["kind"] == "clinic"]
+    assert primary_clinic["label"] == SCOPE_OFFICE and primary_clinic["location_id"] != "clinic"
+    other_scope = {"practice_id": PRACTICE_B, "office_id": OFFICE_B}
+    other_sessions = api_ok(other_staff, "list_sessions", {**other_scope, "day": day})
+    assert primary_clinic["location_id"] not in {row["location_id"] for row in other_sessions["locations"]}
+    api_error(other_staff, "book_session",
+              {**other_scope, "location_id": primary_clinic["location_id"], "patient_id": other_patient["patient_id"],
+               "mode": "in-person", "day": day, "time": "09:10"},
+              status=404, code="not_found")
     for index, (kind, mode) in enumerate((
         ("clinic", "in-person"), ("clinic", "telemedicine"),
         ("alf", "in-person"), ("alf", "telemedicine"),
@@ -5417,8 +5435,9 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         final = api_ok(registrar, "list_sessions", location_request)
         saved = next(row for row in final["sessions"] if row["appointment_id"] == appointment)
         assert saved["stage"] == "wrapped" and saved["patient_id"] == patient_id
+        assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
-    print("PASS: One registered patient completed clinic and remote sessions in both modes with scoped reads and writes")
+    print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff, site, sites_path):

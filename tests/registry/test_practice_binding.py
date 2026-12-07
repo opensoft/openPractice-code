@@ -40,8 +40,8 @@ class PracticeBindingTests(TestCase):
         self.frappe.get_doc.assert_not_called()
         self.frappe.db.set_value.assert_not_called()
 
-    def test_completed_source_creates_one_pair_with_no_staff_grant(self):
-        self.frappe.db.get_value.side_effect = [self.setup, None]
+    def test_completed_source_creates_primary_scope_and_clinic_with_no_staff_grant(self):
+        self.frappe.db.get_value.side_effect = [self.setup, None, None]
 
         def inserted(values):
             document = Mock()
@@ -49,6 +49,7 @@ class PracticeBindingTests(TestCase):
                 "Registry Practice": "opaque-practice",
                 "Registry Office": "opaque-office",
                 "Registry Party": "opaque-organization",
+                "Registry Session Location": "opaque-clinic",
             }[values["doctype"]]
             return document
 
@@ -57,7 +58,10 @@ class PracticeBindingTests(TestCase):
         self.assertEqual((scope.practice_id, scope.office_id), ("opaque-practice", "opaque-office"))
         self.assertEqual(
             [call.args[0]["doctype"] for call in self.frappe.get_doc.call_args_list],
-            ["Registry Practice", "Registry Party", "Registry Office"],
+            ["Registry Practice", "Registry Party", "Registry Office", "Registry Session Location"],
+        )
+        self.frappe.get_doc.assert_called_with(
+            {"doctype": "Registry Session Location", "office": "opaque-office", "setup_source": self.setup.name},
         )
         self.assertTrue(self.frappe.db.get_value.call_args_list[0].kwargs["for_update"])
         self.frappe.db.set_value.assert_called_once_with(
@@ -73,13 +77,36 @@ class PracticeBindingTests(TestCase):
             organization_party="opaque-organization",
             setup_source_revision="2026-12-04 19:00:00.000000",
         )
-        self.frappe.db.get_value.side_effect = [self.setup, existing, "opaque-office", "opaque-organization"]
+        self.frappe.db.get_value.side_effect = [
+            self.setup, existing, "opaque-office", "opaque-organization", "opaque-clinic",
+        ]
         scope = practice_binding.bind_completed_setup(self.setup.name)
         self.assertEqual((scope.practice_id, scope.office_id), ("opaque-practice", "opaque-office"))
         self.frappe.get_doc.assert_not_called()
         self.frappe.db.set_value.assert_called_once_with(
             "Registry Practice", "opaque-practice", "setup_source_revision", self.setup.modified,
         )
+
+    def test_previously_bound_setup_backfills_missing_clinic_once(self):
+        existing = SimpleNamespace(
+            name="opaque-practice",
+            primary_office="opaque-office",
+            organization_party="opaque-organization",
+            setup_source_revision=self.setup.modified,
+        )
+        self.frappe.db.get_value.side_effect = [
+            self.setup, existing, "opaque-office", "opaque-organization", None,
+        ]
+        bound = practice_binding.bind_completed_setup(self.setup.name)
+        self.frappe.get_doc.assert_called_once_with(
+            {"doctype": "Registry Session Location", "office": "opaque-office", "setup_source": self.setup.name},
+        )
+        self.frappe.db.get_value.side_effect = [
+            self.setup, existing, "opaque-office", "opaque-organization", "opaque-clinic",
+        ]
+        self.assertEqual(practice_binding.bind_completed_setup(self.setup.name), bound)
+        self.assertEqual(self.frappe.get_doc.call_count, 1)
+        self.frappe.db.set_value.assert_not_called()
 
     def test_replay_refuses_office_in_a_different_practice(self):
         existing = SimpleNamespace(

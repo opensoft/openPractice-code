@@ -1524,6 +1524,10 @@ if __name__ == PROBE_MODULE:
             assert len(intents) == (3 if action == "inspect-boundary-released" else 2)
             initial = [row for row in intents if row.source_event == edge.evidence_ref]
             assert {row.patient for row in initial} == {BOUNDARY_LEFT, BOUNDARY_RIGHT}
+            checkpoint = audit.verify_practice(practice)
+            with audit._open_anchor(audit._anchor_path(practice)) as stream:
+                published = audit._independent_frames(stream, practice)["protections"]
+            work_sequences = {}
             for row in intents:
                 payload = audit.read_event_after(
                     practice, row.audit_event, action="queue_ehr_snapshot_refresh",
@@ -1533,11 +1537,23 @@ if __name__ == PROBE_MODULE:
                     "contract": "openpractice-registry-effects/1.0", "intent": "ehr_snapshot_refresh",
                     "restriction_codes": ["no_email"] if row in initial else [],
                 }
+                work, = [
+                    (event["sequence"], record)
+                    for event in published.values() if event["protection"]["kind"] == "held_work"
+                    for record in event["protection"]["records"]
+                    if record["doctype"] == "Registry Boundary Intent" and record["record"] == row.name
+                ]
+                audit.verify_held_work(practice, work[1])
+                source_sequence = frappe.db.get_value("Registry Audit Event", row.source_event, "sequence")
+                intent_sequence = frappe.db.get_value("Registry Audit Event", row.audit_event, "sequence")
+                assert source_sequence < intent_sequence < work[0] <= checkpoint
+                work_sequences[row.name] = work[0]
             if action == "inspect-boundary-released":
                 release, = [row for row in intents if row.source_event != edge.evidence_ref]
                 assert release.patient == BOUNDARY_RIGHT
                 assert frappe.db.get_value("Registry Pair Protection", {"decision_event": release.source_event}, "state") == "released"
-            audit.verify_practice(practice)
+                release_sequence = frappe.db.get_value("Registry Audit Event", release.source_event, "sequence")
+                assert max(work_sequences[row.name] for row in initial) < release_sequence
         elif action == "age-duplicate-conflict":
             from open_practice.registry.context import RegistryActor
 
@@ -3939,6 +3955,7 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     assert assess_fixture_charge(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
     run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
     print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
+    print("PASS: Local outbox intent commitments follow their source events in the verified audit journal")
     print("PASS: Same-date charges hold through split and filing escalation until scoped signed disposition")
 
 

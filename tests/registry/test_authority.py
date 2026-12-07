@@ -18,6 +18,24 @@ FRONT_DESK = AuthorityMember("observer", "observer-party", "human", ("front_desk
 
 
 class OwnRecordAuthorityTests(TestCase):
+    def test_guarantor_proposal_uses_only_the_guarantor_command(self):
+        proposal = {
+            "practice_id": "practice", "kind": "own_record", "reason_code": "request_guarantor_change",
+            "proposed_action": {
+                "patient_id": "patient", "expected_revision": "revision", "fact_kind": "guarantor_assignment",
+                "action": "create", "effective_on": "2025-01-01", "values": {"relationship": "self"},
+            },
+        }
+        _, command = reviews.parse_proposal(proposal)
+        self.assertEqual(command["fact_kind"], "guarantor_assignment")
+        for reason in ("request_coverage_change", "refund"):
+            with self.assertRaisesRegex(reviews.ApiFault, "invalid_request"):
+                reviews.parse_proposal({**proposal, "reason_code": reason})
+        with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+            reviews.parse_proposal({**proposal, "proposed_action": {
+                **proposal["proposed_action"], "review_id": "borrowed-approval",
+            }})
+
     def test_another_eligible_human_owns_the_review_even_if_an_accountant_exists(self):
         route = route_own_review(PROPOSER, [PROPOSER, REVIEWER, ACCOUNTANT])
         self.assertEqual((route.mode, route.owner), ("independent", "peer"))

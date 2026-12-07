@@ -531,12 +531,15 @@ def verify_setup_binding(site, sites_path):
                        revision_token="synthetic-authority-initial", administrative_sex="unknown")
         insert_fixture(frappe, "Registry Roster Binding", AUTHORITY_ROSTER, user=AUTHORITY_STAFF,
                        practice=scope.name, party_id=AUTHORITY_PARTY, actor_kind="human", active=1)
-        for capability in ("patient.search", "patient.read", "patient.coverage.update"):
+        for capability in ("patient.search", "patient.read", "patient.coverage.update", "patient.guarantor.update"):
             insert_fixture(frappe, "Registry Staff Grant", f"synthetic-own-coverage-{capability}",
                            roster_binding=AUTHORITY_ROSTER, role="coverage_staff", capability=capability,
                            office=AUTHORITY_OFFICE, active=1)
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_PEER_GRANT,
                        roster_binding=reader.name, role="coverage_reviewer", capability="patient.coverage.update",
+                       office=AUTHORITY_OFFICE, active=1)
+        insert_fixture(frappe, "Registry Staff Grant", "synthetic-own-guarantor-peer-grant",
+                       roster_binding=reader.name, role="guarantor_reviewer", capability="patient.guarantor.update",
                        office=AUTHORITY_OFFICE, active=1)
         accountant = parse_identity({"single": "Synthetic Outside Accountant"}, SYNTHETIC_DOB)
         insert_fixture(frappe, "Registry Party", AUTHORITY_ACCOUNTANT_PARTY, practice=scope.name, kind="person",
@@ -2072,6 +2075,7 @@ def check_http(base_url, site, sites_path):
     own_staff = HttpSession(base_url, site)
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
+    check_own_guarantor_review(own_staff, office_staff, other_staff)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
     check_owner_ending_review(registrar, office_staff, own_staff, other_staff, role_reader, manager)
     check_owner_link_changes(registrar, office_staff, own_staff, other_staff, manager)
@@ -4492,6 +4496,53 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
         "decision": "approve",
     })
     run_audit_fixture(manager, "enable-authority-peer")
+
+
+def check_own_guarantor_review(proposer, reviewer, accountant):
+    practice = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
+    scope = {"practice_id": practice, "patient_id": AUTHORITY_PATIENT}
+    office = {"practice_id": practice, "office_id": AUTHORITY_OFFICE}
+    before = api_ok(proposer, "read_patient", {**scope, "include_staff_actions": True})
+    assert "guarantor_review_request" in before["staff_actions"]
+    assert "guarantor_update" not in before["staff_actions"]
+    change = fact_request(scope, before["revision"], "guarantor_assignment", "2025-01-01", values={
+        "relationship": "parent", "new_guarantor": {
+            "legal_name": {"single": "Synthetic Reviewed Parent"},
+            "contact": {"kind": "email", "address": "reviewed-parent@registry.test"},
+        },
+    })
+    api_error(proposer, "change_patient_fact", change, status=409, code="action_held", key="direct-own-guarantor")
+    body = {
+        "practice_id": practice, "kind": "own_record", "reason_code": "request_guarantor_change",
+        "proposed_action": {key: value for key, value in change.items() if key != "practice_id"},
+    }
+    opened = api_ok(proposer, "open_review", body, key="own-guarantor-review")
+    assert opened["route"] == "independent" and opened["status"] == "pending"
+    assert api_ok(proposer, "open_review", body, key="own-guarantor-review") == opened
+    pending = api_ok(proposer, "read_patient", scope)
+    assert (pending["revision"], pending["guarantor"]) == (before["revision"], before["guarantor"])
+    assigned, = api_ok(reviewer, "list_guarantor_reviews", office)["items"]
+    assert assigned["review_id"] == opened["review_id"] and assigned["can_decide"]
+    api_error(accountant, "list_guarantor_reviews", office, status=403, code="permission_denied")
+    case = {"practice_id": practice, "kind": "guarantor_change", "review_id": opened["review_id"]}
+    readback = api_ok(reviewer, "read_review", case)
+    assert readback["can_decide"] and readback["proposed_action"]["values"]["relationship"] == "parent"
+    assert "reviewed-parent@registry.test" not in json.dumps(readback)
+    api_error(reviewer, "read_review", {key: value for key, value in case.items() if key != "kind"},
+              status=404, code="not_found")
+    decision = {**case, "review_revision": opened["review_revision"], "decision": "approve"}
+    api_error(proposer, "decide_review", decision, status=409, code="action_held")
+    api_error(reviewer, "decide_review", {**decision, "values": {"relationship": "self"}},
+              status=400, code="invalid_request")
+    decided = api_ok(reviewer, "decide_review", decision)
+    assert decided["status"] == "approved"
+    assert api_ok(reviewer, "decide_review", decision) == decided
+    after = api_ok(proposer, "read_patient", {**scope, "include_history": True})
+    assert after["revision"] != before["revision"] and after["guarantor"]["relationship"] == "parent"
+    historical = api_ok(proposer, "read_patient", {**scope, "as_of": "2024-12-31"})
+    assert historical["guarantor"] == before["guarantor"]
+    assert api_ok(reviewer, "list_guarantor_reviews", office)["items"] == []
+    print("PASS: Own guarantor change holds until its named reviewer approves the exact dated change")
 
 
 def check_guarantor_assignment(registrar, read_only, manager):

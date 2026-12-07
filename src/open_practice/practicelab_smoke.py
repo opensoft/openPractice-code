@@ -20,3 +20,27 @@ def create_user():
         "roles": [{"role": ROLE}],
     }).insert()
     frappe.db.commit()
+
+
+def verify_staffing_receipts():
+    from open_practice.qa_staffing_results import DOCTYPE, FAILED_DETAIL, latest_completed, save_completed
+
+    if frappe.local.site != "practicelab.localhost" or frappe.session.user != "Administrator":
+        raise frappe.PermissionError
+    company = "Synthetic Staffing Receipt QA"
+    first = {
+        "id": "f" * 32, "company": company, "status": "Failed", "updated": 1700000000.000001,
+        "bookings": [], "events": [], "detail": "Graph request: fixture-provider-id",
+    }
+    latest = dict(first, id="0" * 32, status="Passed", updated=1700000000.000002, outcome={"stage": "PASS"})
+    for result in (latest, first):
+        save_completed("T-13", result)
+        frappe.db.set_value(DOCTYPE, result["id"], "creation", "2026-12-04 09:20:00", update_modified=False)
+    assert latest_completed("T-13", company)["id"] == latest["id"]
+    assert latest_completed("T-26", company) is None
+    assert latest_completed("T-13", "Synthetic Other Practice") is None
+    assert "fixture-provider-id" not in frappe.db.get_value(DOCTYPE, first["id"], "result_json")
+    frappe.delete_doc(DOCTYPE, latest["id"], ignore_permissions=True)
+    assert latest_completed("T-13", company)["detail"] == FAILED_DETAIL
+    frappe.db.rollback()
+    print("Staffing QA database preserved completion order, scope, and public failure details.")

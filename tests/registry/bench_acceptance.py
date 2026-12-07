@@ -3788,6 +3788,14 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 check_status("foreign biller case list", status, 200)
                 assert listing.get("data") == []
 
+                second_visit = api_ok(registrar, "book_session", {**booking, "time": "09:25"})
+                second_selection = {**scope, "appointment_id": second_visit["appointment_id"]}
+                for stage in ("scheduled", "available", "ready", "started", "ended"):
+                    api_ok(registrar, "advance_session", {
+                        **second_selection, "stage": stage, **({"chart_complete": True} if stage == "ended" else {}),
+                    })
+                second_receipt = api_ok(registrar, "prepare_mock_billing", second_selection)
+
                 frappe.set_user(REGISTRAR)
                 case = frappe.get_doc("OpenPractice Billing Case", receipt["billing_case_id"])
                 assert frappe.db.count("OpenPractice Billing Case", {"source_appointment": visit["appointment_id"]}) == 1
@@ -3810,6 +3818,13 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 frappe.set_user(REGISTRAR)
                 case.reload().submit()
                 assert case.registry_binding_sha256
+                second_case = frappe.get_doc("OpenPractice Billing Case", second_receipt["billing_case_id"])
+                second_case.place_of_service = "60"
+                second_case.coverage_verified = 1
+                second_case.save().submit()
+                overflow = frappe.get_doc(
+                    doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": second_case.name}],
+                ).insert()
                 rows = [{"billing_case": case.name}]
                 batch = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=rows).insert()
 
@@ -3846,27 +3861,13 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "female")
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "deactivated_on", case.service_date)
 
-                # Reserve through the first draft's control number. A second
-                # draft for the same still-unreleased case is above the range.
-                last_control = settings.first_interchange_control + int(batch.name.removeprefix("OPB-")) - 1
+                first_control = settings.first_interchange_control
                 frappe.set_user("Administrator")
-                settings.last_interchange_control = last_control
+                settings.last_interchange_control = first_control
                 settings.save()
                 frappe.set_user(REGISTRAR)
-                overflow = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=rows).insert()
-                try:
-                    overflow.submit()
-                except frappe.ValidationError as error:
-                    assert "control number range is exhausted" in str(error)
-                else:
-                    raise AssertionError("A batch above the configured range released an 837P.")
-                assert overflow.reload().docstatus == 0 and not overflow.phi_snapshot_ref and not overflow.file_sha256
-                assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": overflow.name})
-                assert not case.reload().claim_batch
-
                 batch.submit()
-                assert batch.interchange_control == f"{last_control:09d}"
-                print("PASS: The exact range limit released once and an exhausted range produced no frozen evidence")
+                assert batch.interchange_control == f"{first_control:09d}"
                 frappe.local.response = frappe._dict()
                 download_837p(batch.name)
                 payload = frappe.local.response["filecontent"]
@@ -3879,6 +3880,21 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 for marker in markers:
                     assert marker not in batch.frozen_billing and marker not in protected
                     assert marker.encode() not in payload
+
+                with TestCase().assertRaisesRegex(frappe.ValidationError, "control number range is exhausted"):
+                    overflow.submit()
+                assert overflow.reload().docstatus == 0 and not overflow.phi_snapshot_ref and not overflow.file_sha256
+                assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": overflow.name})
+                assert not second_case.reload().claim_batch
+
+                frappe.set_user("Administrator")
+                settings.last_interchange_control = first_control + 1
+                settings.save()
+                frappe.set_user(REGISTRAR)
+                overflow.submit()
+                assert overflow.interchange_control == f"{first_control + 1:09d}"
+                assert second_case.reload().claim_batch == overflow.name
+                print("PASS: Earlier drafts did not consume the reserved control, and the next released only after extension")
 
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "male")
                 with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
@@ -3991,6 +4007,7 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     assert not any(frappe.get_all("OpenPractice Billing Case", filters={"name": ["in", cases]}, pluck="claim_batch"))
 
     batch.submit()
+    assert batch.interchange_control == "000730001"
     assert batch.claim_count == 25
     assert set(frappe.get_all("OpenPractice Billing Case", filters={"claim_batch": batch.name}, pluck="name")) == set(cases)
     download_837p(batch.name)

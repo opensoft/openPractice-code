@@ -51,6 +51,7 @@ work=$(mktemp -d)
 suffix="${work##*.}"
 prefix="openpractice-registry-${suffix,,}"
 db="$prefix-db"
+db_keys="$prefix-db-keys"
 redis="$prefix-redis"
 bench="$prefix-bench"
 proxy="$prefix-proxy"
@@ -72,6 +73,7 @@ cleanup() {
     certutil -D -d "sql:$browser_trust_db" -n "$prefix" 2>/dev/null
   fi
   docker rm -f -v "$proxy" "$bench" "$redis" "$db" >/dev/null 2>&1
+  docker volume rm "$db_keys" >/dev/null 2>&1
   docker network rm "$network" >/dev/null 2>&1
   docker image rm "$test_image" >/dev/null 2>&1
   rm -rf -- "$work"
@@ -109,9 +111,25 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   network_options=()
 fi
 docker network create "${network_options[@]}" "$network" >/dev/null
+docker volume create "$db_keys" >/dev/null
+docker run --rm --platform "$platform" --network none --entrypoint bash \
+  --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys" "$mariadb_image" -euo pipefail -c '
+  umask 077
+  key=$(od -v -An -N32 -tx1 /dev/urandom | tr -d "[:space:]")
+  [[ ${#key} == 64 ]]
+  printf "1;%s\n" "$key" > /run/registry-db-keys/keys
+  chown mysql:mysql /run/registry-db-keys /run/registry-db-keys/keys
+  chmod 0700 /run/registry-db-keys
+  chmod 0400 /run/registry-db-keys/keys
+'
 docker run -d --platform "$platform" --name "$db" --network "$network" --network-alias db \
+  --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys,readonly" \
   -e MARIADB_ROOT_PASSWORD="$REGISTRY_DB_ROOT_PASSWORD" "$mariadb_image" \
-  --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
+  --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci \
+  --plugin-load-add=file_key_management --file-key-management=FORCE_PLUS_PERMANENT \
+  --file-key-management-filename=/run/registry-db-keys/keys --file-key-management-encryption-algorithm=AES_CTR \
+  --innodb-encrypt-tables=FORCE --innodb-encryption-threads=1 --innodb-encrypt-log=ON \
+  --encrypt-tmp-disk-tables=ON --encrypt-tmp-files=ON --encrypt-binlog=ON >/dev/null
 docker run -d --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
 docker run -d --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
@@ -136,6 +154,10 @@ docker exec "$redis" sh -euc '
   echo "Redis did not respond to PING." >&2
   exit 1
 '
+docker exec --user mysql "$db" sh -ec 'test -r /run/registry-db-keys/keys && test ! -w /run/registry-db-keys/keys'
+docker exec --user nobody "$db" sh -ec 'test ! -r /run/registry-db-keys/keys'
+docker exec "$bench" sh -ec 'test ! -e /run/registry-db-keys'
+printf '%s\n' 'PASS: Only the database service mounts the per-run key volume, read-only. An unprivileged database container user cannot read it.'
 
 actual_frappe=$(docker exec "$bench" env/bin/python -c 'import frappe; print(frappe.__version__)')
 actual_python=$(docker exec "$bench" env/bin/python -c 'import platform; print(platform.python_version())')

@@ -29,6 +29,7 @@ def record_duplicate_work(actor, patient_roles, code, *, tokens, request_id, own
             "staying_patient": staying, "kind": kind, "reason_code": code,
             "owner_roster": owner or actor.roster_id, "state": "open", "due_at": reviews.review_due(),
         }).insert(ignore_permissions=True, set_name=name)
+        audit.record_held_work(actor, [(DUPLICATE_WORK, name)], request_id=request_id)
     audit.record_event(
         actor, action="record_duplicate_work", request_id=request_id, subjects=[name, duplicate, staying],
         reason_code=code,

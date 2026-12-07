@@ -2305,6 +2305,8 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     revoked_grant = "synthetic-recovery-other-office-read"
     revoked_user = "synthetic.recovery-reader@registry.test"
     revoked_binding = "synthetic-recovery-reader-roster"
+    legacy_work = "synthetic-legacy-recovery-charge"
+    operator_roster = "synthetic-registered-practice-reader"
     revoked_scope = {"practice_id": practice, "office_id": OTHER_GUARANTOR_OFFICE, "capability": "patient.read"}
     delivery = {"practice_id": practice, "patient_id": dependent["patient_id"], "role": "patient",
                 "channel": "email", "contact_ref": "synthetic-recovery-undeliverable"}
@@ -2352,8 +2354,21 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
                 frappe, "Registry Staff Grant", revoked_grant, roster_binding=revoked_binding,
                 capability="patient.read", role=ROLE, office=OTHER_GUARANTOR_OFFICE, active=1,
             )
+            legacy_actor = resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=scope["office_id"],
+                                               capability=privacy.RESOLVE_CAPABILITY, for_update=True)
+            first, second = sorted((dependent["patient_id"], GUARANTOR_CHILD))
+            event = audit.record_event(
+                legacy_actor, action="hold_charge_for_reconciliation", request_id="synthetic-legacy-charge",
+                subjects=[legacy_work, first, second], reason_code="same_date",
+                after={"service_on": "2024-01-14", "filing_on": "2027-01-13", "work_state": "held"},
+            )
+            insert_fixture(
+                frappe, charge_reconciliation.WORK, legacy_work, practice=practice, patient_a=first, patient_b=second,
+                service_on="2024-01-14", filing_on="2027-01-13", kind="same_date",
+                owner_roster=legacy_actor.roster_id, state="held", audit_event=event,
+            )
             frappe.db.set_single_value("System Settings", "encrypt_backup", 1)
-            frappe.db.commit()
+            audit.commit_and_anchor(practice)
             assert resolve_staff_actor(revoked_user, **revoked_scope).roster_id == revoked_binding
         finally:
             frappe.destroy()
@@ -2374,7 +2389,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         try:
             require_disposable_site(frappe)
             revocation = protective_effects.revoke_grant(
-                practice, revoked_grant, operator_roster="synthetic-registered-practice-reader",
+                practice, revoked_grant, operator_roster=operator_roster,
             )
             assert_access_revoked()
             checkpoints = capture_source_checkpoints(anchor_dir)
@@ -2458,13 +2473,15 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             assert replayed["replayed_protections"][-1] == revocation["event_id"]
             assert_access_revoked()
             event = json.loads(frappe.db.get_value("Registry Audit Event", revocation["event_id"], "metadata"))
-            assert event["actor_id"] == "synthetic-registered-practice-reader"
+            assert event["actor_id"] == operator_roster
             assert resolve_staff_actor(REGISTRAR, practice_id=practice, office_id=scope["office_id"],
                                        capability="patient.read")
             assert audit.verified_checkpoint(practice) == (request["expected_sequence"], request["expected_digest"])
             repeated = recovery.replay_registry(practice, **request)
             assert repeated["replayed_tombstones"] == repeated["replayed_protections"] == []
-            assert recovery.verify_recovery_ready(checkpoints) == {"verified_practices": len(checkpoints)}
+            assert frappe.db.get_value(charge_reconciliation.WORK, legacy_work, "state") == "held"
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "work inventory"):
+                recovery.verify_recovery_ready(checkpoints)
             with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "do not cover every restored practice"):
                 recovery.verify_recovery_ready({key: head for key, head in checkpoints.items() if key != practice})
             assert not frappe.db.exists("Registry Patient Role", patient["patient_id"])
@@ -2507,6 +2524,35 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         assert_quarantine()
         assert target_anchor.read_bytes() == anchor_bytes
+
+        frappe.init(site=registrar.site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            inventory_head = recovery.capture_legacy_inventory(practice, operator_roster=operator_roster, **request)
+            assert inventory_head["expected_sequence"] == request["expected_sequence"] + 1
+            assert recovery.capture_legacy_inventory(practice, operator_roster=operator_roster, **request) == inventory_head
+            inventoried = capture_source_checkpoints(anchor_dir)
+            assert inventoried[practice] == inventory_head
+            journal = target_anchor.read_bytes()
+            assert b"2024-01-14" not in journal and b"2027-01-13" not in journal
+        finally:
+            frappe.destroy()
+
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            with checks.assertRaises(recovery.RecoveryUnavailable):
+                recovery.capture_legacy_inventory(practice, operator_roster=operator_roster, **request)
+            assert len(recovery.replay_registry(practice, **inventory_head)["replayed_protections"]) == 1
+            assert recovery.verify_recovery_ready(inventoried) == {"verified_practices": len(inventoried)}
+            frappe.db.set_value(charge_reconciliation.WORK, legacy_work, "state", "return_for_finalization")
+            with checks.assertRaisesRegex(recovery.RecoveryUnavailable, "evidence failed verification"):
+                recovery.verify_recovery_ready(inventoried)
+            assert frappe.db.get_value(charge_reconciliation.WORK, legacy_work, "state") == "held"
+        finally:
+            frappe.destroy()
+        assert_quarantine()
 
         # Additional post-snapshot work contains protected source data. Apply its
         # newer encrypted recovery point before interpreting the signed work state.
@@ -2563,6 +2609,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
     print("PASS: Encrypted pre-revocation backup denies the revoked scope and preserves the held delivery.")
     print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")
     print("PASS: Recovery verifies all practice heads and refuses stale or altered post-snapshot charge work.")
+    print("PASS: Legacy charge work blocks readiness until signed on the source and verified in quarantine.")
 
 
 def check_registration_race(registrar, password, sites_path):

@@ -1,10 +1,12 @@
 """Verify and replay independently anchored protections in an offline restore."""
 
 import re
+from uuid import uuid4
 
 import frappe
 
 from . import audit, privacy, protective_effects
+from .context import RegistryActor
 
 
 _QUARANTINE = "registry_recovery_quarantine"
@@ -98,17 +100,21 @@ def _verify_current_protections(practice, events):
                 held_work[record["doctype"], record["record"]] = record
         elif proof:
             current[proof["kind"], proof["record"]] = proof
+            if proof["kind"] == "delivery":
+                held_work.pop((privacy.HOLD, proof["record"]), None)
         elif event["action"] == "review_contact_hold":
             for subject in event["subjects"]:
                 current.pop(("delivery", subject), None)
         elif event["action"] == audit._TOMBSTONE:
             for doctype, name in event.get("removed_rows", ()):
+                held_work.pop((doctype, name), None)
                 if doctype == privacy.HOLD:
                     current.pop(("delivery", name), None)
     for proof in current.values():
         protective_effects.apply(practice, proof, verify=True)
     for record in held_work.values():
         audit.verify_held_work(practice, record)
+    return set(held_work) | {(privacy.HOLD, record) for kind, record in current if kind == "delivery"}
 
 
 def _require_offline_quarantine():
@@ -132,12 +138,67 @@ def _verified_frames(stream, practice_id, expected):
     return audit._independent_frames(stream, practice_id)
 
 
+def _frames_for(events):
+    return {"removals": audit._removal_frames(events), "protections": audit._protection_frames(events)}
+
+
 def _verify_restored_head(practice_id, expected, frames):
     latest, events = audit._verify_tail(practice_id, audit._GENESIS)
-    actual = {"removals": audit._removal_frames(events), "protections": audit._protection_frames(events)}
-    if latest != expected or actual != frames:
+    if latest != expected or _frames_for(events) != frames:
         raise RecoveryUnavailable("The restored registry differs from the independently verified trail.")
-    _verify_current_protections(practice_id, events)
+    return _verify_current_protections(practice_id, events)
+
+
+def capture_legacy_inventory(practice_id, *, operator_roster, expected_sequence, expected_digest):
+    """Attest pre-existing work on the approved source at a separately known head."""
+    if (frappe.conf.get(_QUARANTINE, 0) not in (0, "0")
+            or getattr(frappe.local, "request", None) is not None
+            or getattr(frappe.local, "job", None) is not None
+            or not protective_effects._reference(operator_roster)):
+        raise RecoveryUnavailable("Legacy inventory requires an offline source operator.")
+    expected = _trusted_checkpoint(practice_id, expected_sequence=expected_sequence, expected_digest=expected_digest)
+    try:
+        audit._lock_practice(practice_id)
+        operator = frappe.db.get_value(
+            protective_effects.ROSTER, {"name": operator_roster, "practice": practice_id,
+                                        "active": 1, "actor_kind": "human"}, "party_id", for_update=True,
+        )
+        if not operator:
+            raise RecoveryUnavailable("A named practice operator is required.")
+        with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
+            published = audit._read_checkpoint(stream, practice_id)
+            latest, events = audit._verify_tail(practice_id, audit._GENESIS)
+            if latest != expected:
+                last = events[-1] if events else {}
+                retry = (latest[0] == expected_sequence + 1 and last.get("previous_digest") == expected_digest
+                         and last.get("action") == audit._HELD_WORK and last.get("source") == "site_operator"
+                         and last.get("reason_code") == audit._LEGACY_INVENTORY and last.get("actor_id") == operator_roster)
+                if not retry:
+                    raise RecoveryUnavailable("The source differs from the trusted checkpoint.")
+            frames = _frames_for([event for event in events if event["sequence"] <= published[0]])
+            if published not in (expected, latest) or audit._independent_frames(stream, practice_id) != frames:
+                raise RecoveryUnavailable("The source journal differs from its trusted trail.")
+            known = _verify_current_protections(practice_id, events)
+            inventory = audit.held_work_inventory(practice_id)
+            if known - inventory or (latest != expected and known != inventory):
+                raise RecoveryUnavailable("The source work inventory changed during attestation.")
+
+        legacy = inventory - known
+        if legacy:
+            actor = RegistryActor(operator_roster, operator, "site_operator", practice_id, None)
+            audit.record_held_work(actor, legacy, request_id=uuid4().hex, legacy_inventory=True)
+            latest, _ = audit._read_chain(practice_id, latest)
+        if latest != published:
+            audit.commit_and_anchor(practice_id)
+        else:
+            frappe.db.rollback()
+        return {"expected_sequence": latest[0], "expected_digest": latest[1]}
+    except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
+        frappe.db.rollback()
+        raise RecoveryUnavailable("Registry source inventory failed verification.") from error
+    except Exception:
+        frappe.db.rollback()
+        raise
 
 
 def verify_recovery_ready(checkpoints):
@@ -153,7 +214,9 @@ def verify_recovery_ready(checkpoints):
             expected = _trusted_checkpoint(practice_id, **checkpoints[practice_id])
             audit._lock_practice(practice_id)
             with audit._open_anchor(audit._anchor_path(practice_id)) as stream:
-                _verify_restored_head(practice_id, expected, _verified_frames(stream, practice_id, expected))
+                known = _verify_restored_head(practice_id, expected, _verified_frames(stream, practice_id, expected))
+                if known != audit.held_work_inventory(practice_id):
+                    raise RecoveryUnavailable("The restored work inventory is missing independent commitments.")
     except (audit.AuditUnavailable, KeyError, OSError, TypeError, ValueError) as error:
         raise RecoveryUnavailable("Registry recovery evidence failed verification.") from error
     finally:

@@ -333,6 +333,7 @@ def review_hold(patient, actor, *, work_id, channel, day, request_id, tokens):
             actor, action="review_contact_hold", request_id=request_id,
             subjects=list(dict.fromkeys([work_id, *subjects])), after={"channel": channel},
         )
+        audit.record_held_work(actor, [(HOLD, work_id)], request_id=request_id)
     return {"status": "reviewed", "work_id": work_id, "channel": channel}
 
 

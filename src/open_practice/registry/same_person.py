@@ -94,6 +94,7 @@ def hold_role_creation(actor, party, group, *, tokens, request_id):
             "doctype": work_type, "practice": practice, "party": party, "linked_patient": linked_patient,
             "owner_roster": actor.roster_id, "state": "open", "due_at": reviews.review_due(),
         }).insert(ignore_permissions=True, set_name=work_id)
+        audit.record_held_work(actor, [(work_type, work_id)], request_id=request_id)
     audit.record_event(
         actor, action="hold_linked_patient_role_creation", request_id=request_id,
         subjects=[work_id, party, linked_patient], reason_code="linked_patient_role",

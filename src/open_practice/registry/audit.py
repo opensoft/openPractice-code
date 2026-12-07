@@ -26,7 +26,18 @@ _REMOVAL_ACTIONS = {_REDACTION, _TOMBSTONE}
 _REMOVAL_REASON = "recorded_in_error"
 _BACKUP_BOUNDARY = "age_out_on_backup_schedule"
 _HELD_WORK = "checkpoint_held_work"
+_LEGACY_INVENTORY = "legacy_hold_inventory"
 _HELD_WORK_FIELDS = {
+    "Registry Contact Hold": (
+        "patient", "office", "recipient_party", "relationship_ref", "owner_roster", "role_kind", "channel_kind",
+        "opened_on", "intent_digest", "state", "reviewed_channel", "review_digest",
+    ),
+    "Registry Patient Role Hold": ("party", "linked_patient", "owner_roster", "due_at", "state"),
+    "Registry Duplicate Work": (
+        "duplicate_patient", "staying_patient", "kind", "reason_code", "owner_roster", "state", "due_at",
+    ),
+    "Registry Role Review Work": ("patient", "office", "source_event", "role_kind", "role_ref", "owner_roster",
+                                  "state", "due_at"),
     "Registry Same Person Edge": (
         "party_a", "party_b", "opened_at", "ended_at", "end_reason", "end_signer", "end_signer_party", "end_event",
         "signer", "evidence_ref", "review", "revision",
@@ -164,21 +175,32 @@ def _held_work_digest(practice, doctype, record):
     return _digest(_master_key(), "registry-held-work", [practice, doctype, record, values])
 
 
-def record_held_work(actor, records, *, request_id):
+def held_work_inventory(practice_id):
+    return {
+        (doctype, row["name"])
+        for doctype in _HELD_WORK_FIELDS
+        for row in frappe.db.get_values(doctype, filters={"practice": practice_id}, fieldname=["name"],
+                                        as_dict=True, for_update=True, order_by="name asc", limit=None)
+    }
+
+
+def record_held_work(actor, records, *, request_id, legacy_inventory=False):
     """Anchor exact work state while keeping operational values in the protected database."""
     _lock_practice(actor.practice_id)
     work = [{
         "doctype": doctype, "record": record, "digest": _held_work_digest(actor.practice_id, doctype, record),
     } for doctype, record in sorted(set(records))]
-    return _append_event(actor, _HELD_WORK, request_id, [row["record"] for row in work], None, {},
-                         proof={"protection": {"kind": "held_work", "records": work}})
+    reason, source = (_LEGACY_INVENTORY, "site_operator") if legacy_inventory else (None, "staff_api")
+    return _append_event(actor, _HELD_WORK, request_id, [row["record"] for row in work], reason, {},
+                         proof={"protection": {"kind": "held_work", "records": work}}, source=source)
 
 
 def validate_held_work(event):
     proof = event["protection"]
     records = proof["records"]
-    if (set(proof) != {"kind", "records"} or event["action"] != _HELD_WORK or event["source"] != "staff_api"
-            or event["reason_code"] is not None or not isinstance(records, list) or not records
+    if (set(proof) != {"kind", "records"} or event["action"] != _HELD_WORK
+            or (event["reason_code"], event["source"]) not in {(None, "staff_api"), (_LEGACY_INVENTORY, "site_operator")}
+            or not isinstance(records, list) or not records
             or any(set(row) != {"doctype", "record", "digest"} or row["doctype"] not in _HELD_WORK_FIELDS
                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", row["record"])
                    or not re.fullmatch(r"[a-f0-9]{64}", row["digest"]) for row in records)

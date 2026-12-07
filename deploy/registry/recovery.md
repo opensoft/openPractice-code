@@ -24,6 +24,17 @@ bench --site "$source_site" execute open_practice.registry.protective_effects.re
 
 The registry records a delivery hold automatically when a contact decision opens or reopens work. The independent journal records the work scope, channel category, and hold decision. It omits destinations and contact reference inputs.
 
+## Attest legacy holds on the trusted source
+
+For a practice with work that predates signed work commitments, reconcile that work on the approved source. Use its independently recorded current checkpoint and the named operator's active human roster reference. Run this command through offline Bench with ingress and workers closed.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.recovery.capture_legacy_inventory \
+  --kwargs '{"practice_id":"practice-reference","operator_roster":"operator-roster-reference","expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}'
+```
+
+The command checks existing commitments before signing the uncovered inventory. It records only opaque identifiers and keyed digests. Save the resulting head independently as part of the trusted recovery checkpoints. Retrying with the same source head and operator reconciles an interrupted publication without a second inventory event. A quarantined restore cannot attest its own inventory.
+
 ## Replay registry protections
 
 Supply the independently recorded checkpoint for the exact practice. On the isolated site, configure its original registry audit key and a protected path to the independent journal. Invoke the replay from a dedicated offline Bench process.
@@ -44,5 +55,5 @@ bench --site "$restore_site" execute open_practice.registry.recovery.verify_reco
   --kwargs '{"checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
 ```
 
-Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, rejects missing practice checkpoints and makes no changes. A missing checkpoint, incomplete journal, unknown intervening operation, or mismatched record keeps the site in quarantine. Keep ingress and workers closed while operators verify current authorization and delivery restrictions. The command does not enable access or dispatch. Other integration controls require their own recovery evidence before their workers resume.
+Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, requires coverage of the full supported work inventory, and makes no changes. A missing checkpoint, inventory mismatch, incomplete journal, or unknown intervening operation keeps the site in quarantine. Keep ingress and workers closed while operators verify current authorization and delivery restrictions before release. Other integration controls require their own recovery evidence before their workers resume.
 

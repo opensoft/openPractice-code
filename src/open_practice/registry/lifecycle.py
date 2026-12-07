@@ -150,6 +150,8 @@ def _create_role_work(actor, patient, name, day, *, tokens, request_id):
             after={"role_kind": kind, "role_ref": reference, "owner_roster": actor.roster_id},
         )
         work_ids.append(work_id)
+    if work_ids:
+        audit.record_held_work(actor, [(WORK, work_id) for work_id in work_ids], request_id=request_id)
     return work_ids
 
 

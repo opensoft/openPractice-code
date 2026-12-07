@@ -378,6 +378,7 @@ def decide_review(payload, practice, request_id, *, tokens):
                 "opened_at": reviews.work_now(), "signer": actor.roster_id, "evidence_ref": event,
                 "review": review.name, "revision": edge_revision,
             }).insert(ignore_permissions=True, set_name=edge)
+            audit.record_held_work(actor, [(EDGE, edge)], request_id=request_id)
             effects.record_link_effects(actor, first, second, event, tokens=tokens, request_id=request_id)
         if route.mode == "one_person":
             reviews.create_accountant_notice(review, actor, route, request_id, subject_role=kind)

@@ -267,6 +267,53 @@ class RegistryRecoveryTests(TestCase):
         self.assertEqual(recovery.replay_registry(self.practice, **point)["replayed_protections"], [])
         self.assertEqual(self.store.records[key]["state"], "held")
 
+    def test_legacy_inventory_must_be_signed_at_the_source_before_recovery_can_pass(self):
+        self.store.records["Registry Practice", self.practice] = {"name": self.practice}
+        self.store.records["Registry Roster Binding", self.actor.roster_id] = {
+            "name": self.actor.roster_id, "practice": self.practice, "party_id": self.actor.party_id,
+            "active": 1, "actor_kind": "human",
+        }
+        key = ("Registry Owner Notice Work", "legacy-notice")
+        self.store.records[key] = {
+            "name": key[1], "practice": self.practice, "review": "legacy-review", "recipient_party": GUARANTOR,
+            "owner_roster": self.actor.roster_id, "status": "delivery_indeterminate", "notice_event": "legacy-source",
+            "due_at": "2025-10-19 10:00:00", "attempt_id": "legacy-private-attempt", "dispatch_event": "legacy-dispatch",
+        }
+        sequence, digest = audit.verified_checkpoint(self.practice)
+        before = {"expected_sequence": sequence, "expected_digest": digest}
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "work inventory"):
+            recovery.verify_recovery_ready({self.practice: before})
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id, **before)
+
+        self.store.conf["registry_recovery_quarantine"] = 0
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.capture_legacy_inventory(self.practice, operator_roster="different-practice", **before)
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id,
+                                              **{**before, "expected_digest": "e" * 64})
+        with patch.object(audit, "_append_checkpoint", side_effect=OSError):
+            with self.assertRaises(audit.AuditOutcomeIndeterminate):
+                recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id, **before)
+        after = recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id, **before)
+        self.assertEqual(after["expected_sequence"], sequence + 1)
+        self.assertEqual(recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id, **before),
+                         after)
+        journal = audit._anchor_path(self.practice).read_bytes()
+        self.assertNotIn(b"legacy-private-attempt", journal)
+        self.assertNotIn(b"2025-10-19", journal)
+
+        self.store.records[key]["status"] = "ready_for_delivery"
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            recovery.capture_legacy_inventory(self.practice, operator_roster=self.actor.roster_id, **after)
+        self.store.records[key]["status"] = "delivery_indeterminate"
+        self.store.conf["registry_recovery_quarantine"] = 1
+        self.assertEqual(recovery.verify_recovery_ready({self.practice: after}), {"verified_practices": 1})
+        injected = ("Registry Owner Notice Work", "unexpected-work")
+        self.store.records[injected] = {**self.store.records[key], "name": injected[1]}
+        with self.assertRaisesRegex(recovery.RecoveryUnavailable, "work inventory"):
+            recovery.verify_recovery_ready({self.practice: after})
+
     def test_replays_exact_removal_with_original_events_and_keeps_quarantine(self):
         expected, receipt, patient_ref, guarantor_ref, _ = self.prepare_older_snapshot()
         anchored = audit._anchor_path(self.practice).read_bytes()

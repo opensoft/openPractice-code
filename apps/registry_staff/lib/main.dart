@@ -24,6 +24,9 @@ void main() {
       home: RegistryWorkspace(
         api: api,
         goHome: () => web.window.location.assign('/'),
+        openBillingCase: (caseId) => web.window.location.assign(
+          '/app/openpractice-billing-case/${Uri.encodeComponent(caseId)}',
+        ),
       ),
     ),
   );

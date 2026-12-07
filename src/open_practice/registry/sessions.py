@@ -6,6 +6,7 @@ import json
 import frappe
 
 from open_practice import frappe_session_desk as desk
+from open_practice.desk_billing import BILLING_CASE, prepare_registry_mock_billing, registry_mock_subscribers
 from open_practice.session_desk import TransitionConflict
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
@@ -88,7 +89,50 @@ def list_sessions(payload, practice, request_id):
         actor, action="list_sessions", request_id=request_id,
         subjects=list(dict.fromkeys(subject for row in rows for subject in (row.name, row.registry_patient))),
     )
-    return {"locations": locations, "sessions": [_project(row, kinds.get(row.location)) for row in rows]}
+    sessions = [_project(row, kinds.get(row.location)) for row in rows]
+    subscribers = registry_mock_subscribers(practice)
+    if subscribers and _can_read_patient(practice, office):
+        mapped_patients = {patient for patient in subscribers.values() if isinstance(patient, str)}
+        eligible = [row for row in sessions if row["ready_for_billing"] and row["mode"] == "in-person"
+                    and row["patient_id"] in mapped_patients]
+        if eligible:
+            cases = frappe.get_all(
+                BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
+                fields=["name", "source_appointment"],
+            )
+            by_appointment = {case.source_appointment: case.name for case in cases}
+            for row in eligible:
+                row["can_prepare_mock_billing"] = True
+                row["billing_case_id"] = by_appointment.get(row["appointment_id"])
+    return {"locations": locations, "sessions": sessions}
+
+
+def _can_read_patient(practice, office):
+    try:
+        authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
+    except frappe.PermissionError:
+        return False
+    return True
+
+
+def prepare_mock_billing(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
+    office, actor = _scope(payload, practice)
+    if not registry_mock_subscribers(practice):
+        raise ApiFault(403, "permission_denied")
+    authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
+    visit = _visit(practice, office, opaque_id(payload["appointment_id"]))
+    _allows_activity(practice, office, visit.registry_patient, visit.day)
+    try:
+        case, created = prepare_registry_mock_billing(visit.name)
+    except ValueError:
+        raise ApiFault(409, "action_held") from None
+    audit.record_event(
+        actor, action="prepare_mock_billing" if created else "read_mock_billing_case", request_id=request_id,
+        subjects=[visit.registry_patient, visit.name, case], reason_code="mock_openchart",
+    )
+    return {"billing_case_id": case}
+
 
 
 def book_session(payload, practice, request_id):

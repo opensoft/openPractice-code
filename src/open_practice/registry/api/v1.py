@@ -1383,6 +1383,11 @@ def advance_session(request=None):
 
 
 @frappe.whitelist(methods=["POST"])
+def prepare_mock_billing(request=None):
+    return _response(sessions.prepare_mock_billing, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
 def staff_contexts(request=None):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True

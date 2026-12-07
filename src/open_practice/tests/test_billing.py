@@ -9,7 +9,9 @@ from claimlab.x837p import parse, validate
 from open_practice.billing import build_test_batch, prepare_test_batch, validate_test_batch
 from open_practice.charting import read_billing_facts
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
-from open_practice.mock_openchart import desk_encounter_reference, read_mock_billing_facts, read_mock_response
+from open_practice.mock_openchart import (
+    desk_encounter_reference, read_mock_billing_facts, read_mock_response, registry_flu_encounter_reference,
+)
 from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import load_approved_synthetic_roster
 
@@ -112,6 +114,20 @@ class BillingTest(TestCase):
                         {"mode": "telemedicine"}, {"location": "home-" + "a" * 32}):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "wrapped in-person"):
                 desk_encounter_reference({**appointment, **changed})
+
+    def test_registry_flu_mock_uses_the_booking_reference_date_and_linked_subscriber(self):
+        appointment = "visit-" + "a" * 64
+        subscriber = "BILLING-TEST-000001"
+        encounter = registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", subscriber)
+        facts = read_mock_billing_facts(encounter)
+        self.assertEqual((facts.subscriber_ref, str(facts.service_date), list(facts.diagnoses)),
+                         (subscriber, "2026-11-21", ["Z23"]))
+        self.assertEqual(registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", subscriber), encounter)
+        self.assertNotEqual(
+            registry_flu_encounter_reference("visit-" + "b" * 64, "2026-11-21", "09:10", subscriber), encounter,
+        )
+        with self.assertRaises(ValueError):
+            registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", "UNLINKED")
 
     def test_colorado_test_file_matches_the_billing_cases(self):
         cases = [sample_case(number) for number in range(1, 26)]

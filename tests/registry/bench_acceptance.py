@@ -2369,7 +2369,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_hard_delete_eligibility(registrar, office_staff, other_staff, manager, sites_path)
     check_hard_delete_removal(registrar, office_staff, manager)
     check_backup_replay(registrar, office_staff, manager, sites_path)
-    check_payer_identity_projection(registrar, sites_path)
+    check_payer_identity_projection(registrar, office_staff, other_staff, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -3541,7 +3541,8 @@ def check_candidate_pages(registrar, office_staff, manager):
     print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
 
 
-def check_payer_identity_projection(registrar, sites_path):
+def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path):
+    from tempfile import NamedTemporaryFile
     from unittest import TestCase
 
     import frappe
@@ -3552,17 +3553,18 @@ def check_payer_identity_projection(registrar, sites_path):
     from open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch import (
         verify_novitas_report_import,
     )
-    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV, sample_flu_case
+    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV
 
-    identity = {"practice_id": PRACTICE_A, "legal_name": {"given": ["EXAMPLE"], "family": "ROSTERTEST"},
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {"practice_id": scope["practice_id"], "legal_name": {"given": ["EXAMPLE"], "family": "ROSTERTEST"},
                 "birth_date": "1950-01-01"}
     match = api_ok(registrar, "search_candidates", identity)
     patient = api_ok(registrar, "register_patient", {
-        **identity, "office_id": OFFICE_A, "registration_mode": "new_party", "match_check": match["match_check"],
+        **identity, "office_id": scope["office_id"], "registration_mode": "new_party", "match_check": match["match_check"],
         "administrative_sex": "female", "gender_identity": "SYNTHETIC-STAFF-IDENTITY",
         "pronouns": "SYNTHETIC-STAFF-PRONOUNS", "preferred_language": "es",
     }, key="synthetic-payer-identity")
-    staff_record = api_ok(registrar, "read_patient", {"practice_id": PRACTICE_A, "patient_id": patient["patient_id"]})
+    staff_record = api_ok(registrar, "read_patient", {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]})
     assert staff_record["administrative_sex"] == "female" and staff_record["preferred_language"] == "es"
     markers = [staff_record["gender_identity"], staff_record["pronouns"]]
     assert markers == ["SYNTHETIC-STAFF-IDENTITY", "SYNTHETIC-STAFF-PRONOUNS"]
@@ -3572,7 +3574,14 @@ def check_payer_identity_projection(registrar, sites_path):
     try:
         require_disposable_site(frappe)
         roster_path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
-        registry = {"practice_id": PRACTICE_A, "subscribers": {"BILLING-TEST-000001": patient["patient_id"]}}
+        registry = {"practice_id": scope["practice_id"], "subscribers": {"BILLING-TEST-000001": patient["patient_id"]}}
+        config_path = Path(frappe.get_site_path("site_config.json"))
+        original_config = config_path.read_bytes()
+
+        def configure_web(content):
+            with NamedTemporaryFile(dir=config_path.parent, delete=False) as temporary:
+                temporary.write(content)
+            Path(temporary.name).replace(config_path)
         config = {"open_practice_novitas_test": 1, "open_practice_novitas_roster_mode": "approved-synthetic",
                   "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
                   "open_practice_novitas_registry": registry}
@@ -3586,12 +3595,57 @@ def check_payer_identity_projection(registrar, sites_path):
                 settings = frappe.get_single("OpenPractice EDI Settings")
                 settings.update({**FLU_SETTINGS, "first_interchange_control": 710_001})
                 settings.save()
+                insert_fixture(
+                    frappe, "Registry Staff Grant", "synthetic-mock-billing-scheduler-only",
+                    roster_binding="synthetic-registered-practice-reader", capability="session.schedule",
+                    office=scope["office_id"], role=ROLE, active=1,
+                )
+                frappe.db.commit()
+                configure_web(json.dumps({**json.loads(original_config), **config}).encode("utf-8"))
+
+                booking = {**scope, "patient_id": patient["patient_id"], "location_id": "alf-bound-fixture",
+                           "mode": "in-person", "day": "2026-11-21", "time": "09:10"}
+                visit = api_ok(registrar, "book_session", booking)
+                selected = {**scope, "appointment_id": visit["appointment_id"]}
+                api_error(registrar, "prepare_mock_billing", selected, status=409, code="action_held")
+                api_error(registrar, "prepare_mock_billing", {**selected, "subscriber_ref": "WRONG"},
+                          status=400, code="invalid_request")
+                for stage in ("scheduled", "available", "ready", "started", "ended"):
+                    values = {**selected, "stage": stage}
+                    if stage == "ended":
+                        values["chart_complete"] = True
+                    wrapped = api_ok(registrar, "advance_session", values)
+                assert wrapped["stage"] == "wrapped"
+                api_error(scheduler, "prepare_mock_billing", selected, status=403, code="permission_denied")
+                api_error(other_staff, "prepare_mock_billing", selected, status=403, code="permission_denied")
+                request = {**scope, "day": booking["day"]}
+                listed, = api_ok(registrar, "list_sessions", request)["sessions"]
+                assert listed["can_prepare_mock_billing"] and not listed["billing_case_id"]
+                receipt = api_ok(registrar, "prepare_mock_billing", selected)
+                assert api_ok(registrar, "prepare_mock_billing", selected) == receipt
+                listed, = api_ok(registrar, "list_sessions", request)["sessions"]
+                assert listed["billing_case_id"] == receipt["billing_case_id"]
+                limited, = api_ok(scheduler, "list_sessions", request)["sessions"]
+                assert "billing_case_id" not in limited
+                raw_case = f"/api/resource/{quote('OpenPractice Billing Case', safe='')}/{receipt['billing_case_id']}"
+                check_status("named biller can open case", registrar.request("GET", raw_case)[0], 200)
+                check_status("foreign biller cannot open case", other_staff.request("GET", raw_case)[0], (403, 404))
+                raw_list = raw_case.rsplit("/", 1)[0]
+                filters = quote(json.dumps([["name", "=", receipt["billing_case_id"]]]))
+                status, listing = other_staff.request("GET", raw_list + "?filters=" + filters)
+                check_status("foreign biller case list", status, 200)
+                assert listing.get("data") == []
 
                 frappe.set_user(REGISTRAR)
-                values = sample_flu_case("60")
-                for field in ("name", "subscriber_ref", "chart_revision"):
-                    del values[field]
-                case = frappe.get_doc(doctype="OpenPractice Billing Case", **values).insert()
+                case = frappe.get_doc("OpenPractice Billing Case", receipt["billing_case_id"])
+                assert frappe.db.count("OpenPractice Billing Case", {"source_appointment": visit["appointment_id"]}) == 1
+                assert case.source_appointment == visit["appointment_id"]
+                assert not case.coverage_verified and not case.place_of_service and case.docstatus == 0
+                assert case.subscriber_ref == "BILLING-TEST-000001" and str(case.service_date) == booking["day"]
+                assert case.diagnosis_count == 1 and case.charges[0].procedure_code == "G0008"
+                case.place_of_service = "60"
+                case.coverage_verified = 1
+                case.save()
 
                 frappe.set_user(OTHER_REGISTRAR)
                 try:
@@ -3660,9 +3714,11 @@ def check_payer_identity_projection(registrar, sites_path):
                 verify_novitas_report_import(TestCase(), batch, payload, REGISTRAR, OTHER_REGISTRAR)
                 print("PASS: Matching raw 999 and 277CA were retained against the frozen Colorado 837P")
         finally:
+            configure_web(original_config)
             roster_path.unlink()
     finally:
         frappe.destroy()
+    print("PASS: Wrapped in-person registry session produced one reviewable mock openChart claim on retry")
     print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
 
 

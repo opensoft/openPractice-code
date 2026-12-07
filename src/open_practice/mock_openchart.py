@@ -10,6 +10,10 @@ from open_practice.charting import CONTRACT, ICD_10_CM, read_billing_facts
 
 ISSUER = "openchart-test"
 FLU_ENCOUNTER_PREFIX = "OC-MOCK-FLU-"
+REGISTRY_FLU_PREFIX = FLU_ENCOUNTER_PREFIX + "REG-"
+REGISTRY_FLU_ENCOUNTER = re.compile(
+    rf"{REGISTRY_FLU_PREFIX}([0-9]{{6}})-([0-9]{{8}}T[0-9]{{4}})-([a-f0-9]{{64}})"
+)
 DESK_ENCOUNTER_PREFIX = "OC-MOCK-DESK-"
 DESK_ENCOUNTER = re.compile(rf"{DESK_ENCOUNTER_PREFIX}(00000[1-4])-([0-9]{{8}}T[0-9]{{4}})")
 DEMO_PATIENT = re.compile(r"demo-0([1-4])")
@@ -32,9 +36,22 @@ def desk_encounter_reference(appointment):
     return f"{DESK_ENCOUNTER_PREFIX}{number:06d}-{start:%Y%m%dT%H%M}"
 
 
+def registry_flu_encounter_reference(appointment, day, slot, subscriber):
+    visit = re.fullmatch(r"visit-([a-f0-9]{64})", appointment or "")
+    member = re.fullmatch(r"BILLING-TEST-([0-9]{6})", subscriber or "")
+    if not visit or not member or not 1 <= int(member[1]) <= 25:
+        raise ValueError("This booking requires a linked mock openChart subscriber.")
+    start = datetime.fromisoformat(f"{day}T{slot}")
+    return f"{REGISTRY_FLU_PREFIX}{member[1]}-{start:%Y%m%dT%H%M}-{visit[1]}"
+
+
 def read_mock_response(encounter_ref):
-    if match := DESK_ENCOUNTER.fullmatch(encounter_ref or ""):
-        number, appointment_start = match.groups()
+    reference = encounter_ref or ""
+    match = DESK_ENCOUNTER.fullmatch(reference) or REGISTRY_FLU_ENCOUNTER.fullmatch(reference)
+    if match:
+        number, appointment_start = match.groups()[:2]
+        if not 1 <= int(number) <= 25:
+            raise ValueError("Choose a valid mock openChart subscriber.")
         start = datetime.strptime(appointment_start, "%Y%m%dT%H%M").replace(tzinfo=ZoneInfo("America/Denver"))
         signed_at = (start + timedelta(hours=1)).isoformat()
         start_at = start.isoformat()

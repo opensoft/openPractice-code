@@ -20,10 +20,16 @@ const stages = <String, (String, String)>{
 };
 
 class RegistryWorkspace extends StatefulWidget {
-  const RegistryWorkspace({required this.api, required this.goHome, super.key});
+  const RegistryWorkspace({
+    required this.api,
+    required this.goHome,
+    this.openBillingCase,
+    super.key,
+  });
 
   final RegistryApi api;
   final VoidCallback goHome;
+  final ValueChanged<String>? openBillingCase;
 
   @override
   State<RegistryWorkspace> createState() => _RegistryWorkspaceState();
@@ -649,6 +655,41 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     });
   }
 
+  Future<void> _prepareMockBilling(Record visit) async {
+    await _operate(() async {
+      await widget.api.call('prepare_mock_billing', {
+        ..._scopeArgs,
+        'appointment_id': visit['appointment_id'],
+      });
+      if (mounted) await _loadSessions();
+    });
+  }
+
+  Widget? _sessionAction(Record visit) {
+    final stageAction = stages[visit['stage']]?.$2 ?? '';
+    if (stageAction.isNotEmpty) {
+      return OutlinedButton(
+        onPressed: busy ? null : () => _advance(visit),
+        child: Text(stageAction),
+      );
+    }
+    if (visit['can_prepare_mock_billing'] != true) return null;
+
+    final caseId = visit['billing_case_id'] as String?;
+    if (caseId != null) {
+      return OutlinedButton(
+        onPressed: busy || widget.openBillingCase == null
+            ? null
+            : () => widget.openBillingCase!(caseId),
+        child: const Text('Review billing case'),
+      );
+    }
+    return OutlinedButton(
+      onPressed: busy ? null : () => _prepareMockBilling(visit),
+      child: const Text('Prepare flu test claim'),
+    );
+  }
+
   static bool _date(String value) {
     final parsed = DateTime.tryParse(value);
     return parsed != null && value == parsed.toIso8601String().split('T').first;
@@ -1119,12 +1160,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
             "${visit['day']} at ${visit['time']} Â· ${visit['mode']}"
             " Â· ${locations.where((row) => row['location_id'] == visit['location_id']).firstOrNull?['label'] ?? 'Saved location'}",
           ),
-          trailing: stages[visit['stage']]?.$2.isNotEmpty == true
-              ? OutlinedButton(
-                  onPressed: busy ? null : () => _advance(visit),
-                  child: Text(stages[visit['stage']]!.$2),
-                )
-              : null,
+          trailing: _sessionAction(visit),
         ),
       ),
   ];

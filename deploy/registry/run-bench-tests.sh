@@ -51,6 +51,52 @@ for image in "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"; do
   fi
 done
 
+upgrade_revision=${REGISTRY_UPGRADE_FROM:-}
+published_source=${REGISTRY_UPGRADE_SOURCE_IMAGE:-}
+published_target=${REGISTRY_UPGRADE_TARGET_IMAGE:-}
+if [[ -z $upgrade_revision && ( -n $published_source || -n $published_target ) ]]; then
+  echo 'Set REGISTRY_UPGRADE_FROM to the exact source commit when testing published upgrade images.' >&2
+  exit 1
+fi
+if [[ -n $upgrade_revision ]]; then
+  if [[ ! $upgrade_revision =~ ^[0-9a-f]{40}$ ]] ||
+    [[ $(git rev-parse "$upgrade_revision^{commit}") != "$upgrade_revision" ]]; then
+    echo 'REGISTRY_UPGRADE_FROM must identify an exact commit in the local repository.' >&2
+    exit 1
+  fi
+fi
+
+published_image_id() {
+  local reference=$1 details
+  local -a image_info
+  if [[ ! $reference =~ ^[a-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]]; then
+    echo 'Published upgrade images must use registry digest references.' >&2
+    return 1
+  fi
+  if ! details=$(docker image inspect --format '{{println .Id}}{{println (printf "%s/%s" .Os .Architecture)}}{{range .RepoDigests}}{{println .}}{{end}}' -- "$reference"); then
+    printf 'Pull the approved image before running acceptance: %s\n' "$reference" >&2
+    return 1
+  fi
+  mapfile -t image_info <<< "$details"
+  if [[ ! ${image_info[0]:-} =~ ^sha256:[0-9a-f]{64}$ || ${image_info[1]:-} != "$platform" ]] ||
+    ! grep -Fxq -- "$reference" <<< "$details"; then
+    printf 'The local image must match the requested repository digest and platform %s: %s\n' "$platform" "$reference" >&2
+    return 1
+  fi
+  printf '%s\n' "${image_info[0]}"
+}
+
+source_image_id=
+target_image_id=
+if [[ -n $published_source ]]; then
+  source_image_id=$(published_image_id "$published_source")
+  printf 'Published upgrade source image: %s\n' "$published_source"
+fi
+if [[ -n $published_target ]]; then
+  target_image_id=$(published_image_id "$published_target")
+  printf 'Published upgrade target image: %s\n' "$published_target"
+fi
+
 work=$(mktemp -d)
 suffix="${work##*.}"
 prefix="openpractice-registry-${suffix,,}"
@@ -95,10 +141,12 @@ printf 'Source revision: %s\n' "$(git rev-parse HEAD)"
 printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %s\nTLS proxy image: %s\n' \
   "$platform" "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"
 
-if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+if [[ -n $target_image_id ]]; then
+  printf 'Using published registry image ID: %s\n' "$target_image_id"
+elif [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   # Test the same image recipe that packages the registry for PracticeLab.
   include_openhr=0
-  if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
+  if [[ -n $upgrade_revision ]]; then
     include_openhr=1
   fi
   docker build --platform "$platform" --pull \
@@ -106,7 +154,6 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
     --build-arg "FRAPPE_BASE_IMAGE=$base_image" \
     --build-arg "INCLUDE_OPENHR=$include_openhr" \
     --build-arg INCLUDE_REGISTRY_STAFF=1 --tag "$test_image" .
-  printf 'PracticeLab registry image ID: %s\n' "$(docker image inspect --format '{{.Id}}' "$test_image")"
 else
   # Limit the standalone context to installable source. The HTTP probe is
   # injected into the disposable bench after the app is installed.
@@ -115,6 +162,10 @@ else
   docker build --platform "$platform" --pull \
     --file deploy/registry/Bench.Dockerfile \
     --build-arg "BENCH_IMAGE=$base_image" --tag "$test_image" "$work"
+fi
+if [[ -z $target_image_id ]]; then
+  target_image_id=$(docker image inspect --format '{{.Id}}' "$test_image")
+  printf 'Built registry image ID: %s\n' "$target_image_id"
 fi
 
 export REGISTRY_DB_ROOT_PASSWORD
@@ -153,9 +204,9 @@ docker run -d --platform "$platform" --name "$db" --network "$network" --network
   --encrypt-tmp-disk-tables=ON --encrypt-tmp-files=ON --encrypt-binlog=ON >/dev/null
 docker run -d --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
-docker run -d --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
+docker run -d --pull=never --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
   -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
-  -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$test_image" sleep infinity >/dev/null
+  -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$target_image_id" sleep infinity >/dev/null
 
 printf '%s\n' 'Wait for database and cache readiness.'
 docker exec "$bench" bash -euc '
@@ -188,19 +239,18 @@ printf 'Running Frappe %s, Python %s, Bench %s\n' "$actual_frappe" "$actual_pyth
 [[ $actual_frappe == "$expected_frappe" && $actual_python == "$expected_python" && $actual_bench == "$expected_bench" ]] ||
   { echo 'Bench runtime versions differ from runtime-lock.yml.' >&2; exit 1; }
 
-if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
+if [[ -n $upgrade_revision ]]; then
   upgrade_site=practicelab.localhost
-  [[ $REGISTRY_UPGRADE_FROM =~ ^[0-9a-f]{40}$ ]]
-  [[ $(git rev-parse "$REGISTRY_UPGRADE_FROM^{commit}") == "$REGISTRY_UPGRADE_FROM" ]]
-  printf 'Rehearse registry upgrade from PracticeLab source %s.\n' "$REGISTRY_UPGRADE_FROM"
-  source_context="$work/practicelab-source"
-  mkdir "$source_context"
-  git archive "$REGISTRY_UPGRADE_FROM" | tar -x -C "$source_context"
-  docker build --platform "$platform" --pull \
-    --file "$source_context/deploy/practicelab/Dockerfile" --build-arg INCLUDE_OPENHR=1 \
-    --tag "$upgrade_source_image" "$source_context"
-  source_image_id=$(docker image inspect --format '{{.Id}}' "$upgrade_source_image")
-  target_image_id=$(docker image inspect --format '{{.Id}}' "$test_image")
+  printf 'Rehearse registry upgrade from PracticeLab source %s.\n' "$upgrade_revision"
+  if [[ -z $source_image_id ]]; then
+    source_context="$work/practicelab-source"
+    mkdir "$source_context"
+    git archive "$upgrade_revision" | tar -x -C "$source_context"
+    docker build --platform "$platform" --pull \
+      --file "$source_context/deploy/practicelab/Dockerfile" --build-arg INCLUDE_OPENHR=1 \
+      --tag "$upgrade_source_image" "$source_context"
+    source_image_id=$(docker image inspect --format '{{.Id}}' "$upgrade_source_image")
+  fi
   [[ $source_image_id != "$target_image_id" ]]
   printf 'Packaged PracticeLab upgrade source image ID: %s\n' "$source_image_id"
   printf 'Packaged PracticeLab upgrade target image ID: %s\n' "$target_image_id"
@@ -208,7 +258,7 @@ if [[ -n ${REGISTRY_UPGRADE_FROM:-} ]]; then
 
   start_upgrade_container() {
     local image_id=$1
-    docker run -d --platform "$platform" --name "$upgrade_container" --network "$network" \
+    docker run -d --pull=never --platform "$platform" --name "$upgrade_container" --network "$network" \
       --mount "type=volume,source=$upgrade_sites,target=$bench_path/sites" \
       -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
       -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$image_id" sleep infinity >/dev/null

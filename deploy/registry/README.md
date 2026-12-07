@@ -32,3 +32,19 @@ The runner uses a digest-pinned reverse proxy on the same disposable network as 
 Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setup and a separately granted synthetic registrar.
 
 The registry CI source-to-candidate rehearsal builds the pinned PracticeLab source revision and the registry candidate as separate images. The source container completes synthetic signup and setup on a disposable site. The candidate container mounts the same sites volume, migrates and replays the migration, then tests the explicitly granted registrar, setup-only denial and second-practice denial. The job records both image IDs. For a candidate branch outside the regular upgrade runs, dispatch the **Registry pinned Frappe acceptance** workflow with `registry_upgrade` enabled. Hosted T049 records the approved source and target registry digests on the dedicated site.
+
+### Rehearsal with published images
+
+Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.
+
+```sh
+docker pull --platform linux/amd64 "$source_image"
+docker pull --platform linux/amd64 "$target_image"
+REGISTRY_UPGRADE_FROM="$source_commit" \
+  REGISTRY_UPGRADE_SOURCE_IMAGE="$source_image" \
+  REGISTRY_UPGRADE_TARGET_IMAGE="$target_image" \
+  REGISTRY_BROWSER_PYTHON="$playwright_python" \
+  bash deploy/registry/run-bench-tests.sh
+```
+
+The runner checks both local repository digests and the locked platform before creating containers. It runs and records the corresponding image IDs. Omit `REGISTRY_UPGRADE_TARGET_IMAGE` to test a published source against a locally built candidate. A disposable run supplies artifact compatibility evidence for T045. T049 requires the approved hosted site's signup, setup, upgrade and access results.

@@ -608,7 +608,7 @@ def verify_coverage_review_office(browser):
         queue = click_method(page, "Guarantor reviews", "list_guarantor_reviews")
         assert [item["review_id"] for item in queue["items"]] == [guarantor_review["review_id"]]
         proposal = click_method(page, "View guarantor review", "read_review")
-        expect(page.get_by_text("Relationship: Self", exact=True)).to_be_visible()
+        expect(page.get_by_text("Relationship: Patient (self)", exact=True)).to_be_visible()
         assert proposal["can_decide"]
         decided = click_method(page, "Approve guarantor change", "decide_review")
         assert decided["status"] == "approved"

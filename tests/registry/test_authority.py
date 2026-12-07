@@ -1,8 +1,13 @@
 """Registry own-record review rules with synthetic roster evidence."""
 
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 from open_practice.registry.authority import AuthorityMember, route_own_review
+
+with patch.dict("sys.modules", {"frappe": Mock()}):
+    from open_practice.registry import reviews
 
 
 PROPOSER = AuthorityMember("staff", "covered-party", "human", ("front_desk",), act_role="front_desk")
@@ -51,3 +56,44 @@ class OwnRecordAuthorityTests(TestCase):
             other = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor=sponsor)
             route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK, other, ACCOUNTANT])
             self.assertEqual((route.mode, route.owner), ("awaiting_independent_reviewer", "staff"))
+
+    def test_affected_representative_cannot_supply_an_independent_decision(self):
+        representative = AuthorityMember("affected", "representative-party", "human",
+                                         ("manager",), act_role="manager")
+        confirming_own_authority = route_own_review(
+            representative, [representative, REVIEWER, ACCOUNTANT], excluded_parties={"unrelated-patient-party"},
+        )
+        self.assertEqual((confirming_own_authority.mode, confirming_own_authority.owner),
+                         ("independent", REVIEWER.roster_id))
+        route = route_own_review(PROPOSER, [PROPOSER, representative, REVIEWER, ACCOUNTANT],
+                                 excluded_parties={"representative-party"})
+        self.assertEqual((route.mode, route.owner), ("independent", REVIEWER.roster_id))
+        route = route_own_review(PROPOSER, [PROPOSER, ACCOUNTANT], excluded_parties={ACCOUNTANT.party_id})
+        self.assertEqual((route.mode, route.accountant), ("awaiting_accountant", None))
+
+    def test_accountant_linked_to_staff_identity_cannot_review(self):
+        bindings = [
+            SimpleNamespace(name=PROPOSER.roster_id, user="staff-user", party_id=PROPOSER.party_id,
+                            actor_kind="human", sponsor_roster=None),
+            SimpleNamespace(name=ACCOUNTANT.roster_id, user="accountant-user", party_id=ACCOUNTANT.party_id,
+                            actor_kind="human", sponsor_roster=None),
+        ]
+        grants = [
+            SimpleNamespace(roster_binding=PROPOSER.roster_id, role="front_desk", office=None,
+                            capability=reviews.CAPABILITY),
+            SimpleNamespace(roster_binding=ACCOUNTANT.roster_id, role=reviews.ACCOUNTANT_ROLE, office=None,
+                            capability=reviews.ACCOUNTANT_CAPABILITY),
+        ]
+        data = {"Registry Roster Binding": bindings, "Registry Staff Grant": grants,
+                "User": [("staff-user",), ("accountant-user",)]}
+        db = Mock()
+        db.get_values.side_effect = lambda doctype, *args, **kwargs: data[doctype]
+        with patch.object(reviews, "frappe", SimpleNamespace(db=db)), patch.object(
+            reviews.same_person, "protected_members", return_value={ACCOUNTANT.party_id, PROPOSER.party_id},
+        ):
+            roster = {member.roster_id: member for member in reviews.authority_roster("practice", None)}
+            self.assertFalse(roster[ACCOUNTANT.roster_id].accountant)
+            accountant_actor = SimpleNamespace(role=reviews.ACCOUNTANT_ROLE, practice_id="practice",
+                                               roster_id=ACCOUNTANT.roster_id, office_id=None)
+            with self.assertRaisesRegex(reviews.ApiFault, "permission_denied"):
+                reviews.acknowledge(accountant_actor, "open-notice", request_id="synthetic-alias-refusal")

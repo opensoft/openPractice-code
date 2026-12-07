@@ -66,6 +66,7 @@ def authority_roster(practice, office, *, may_act=None):
         accountant = (
             row.actor_kind == "human" and can_act and row.party_id and parties[row.party_id] == 1
             and roles == (ACCOUNTANT_ROLE,) and any(grant.capability == ACCOUNTANT_CAPABILITY for grant in allowed)
+            and same_person.protected_members(practice, row.party_id).isdisjoint(parties.keys() - {row.party_id})
         )
         roster.append(AuthorityMember(
             row.name, row.party_id, row.actor_kind, roles,

@@ -119,8 +119,8 @@ bench --site test.localhost install-app open_practice
 1. Set up **OpenPractice EDI Settings** as a System Manager. Use the enrolled
    JH submitter ID and provider identifiers. Set the first unused interchange
    control number for the disposable site. If the submitter reserves a
-   numbered range for this test, enter its inclusive last number too. Release
-   stops when the batch sequence reaches past that range. Keep portal
+   numbered range for this test, enter its inclusive last number too. Each
+   released batch uses the next available number in that range. Keep portal
    sign-in credentials in Novitasphere.
 2. Assign **OpenPractice Test Biller** to the biller. Start an **OpenPractice
    Billing Case** using a chart encounter reference from

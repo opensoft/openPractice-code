@@ -2254,9 +2254,18 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
             for session in (idle_read, idle_write, active):
                 session.login(REGISTRAR, password)
                 assert api_ok(session, "read_patient", subject)["revision"] == patient["revision"]
+            idle_session_ids = []
+            for session in (idle_read, idle_write):
+                cookie, = [item for item in session.cookies if item.name == "sid"]
+                # Send the original cookie even after the client's expiry so
+                # the protected request must be rejected by Frappe itself.
+                cookie.expires = None
+                idle_session_ids.append(cookie.value)
             idle_at = monotonic()
             sleep(short_expiry * 0.65)
             assert api_ok(active, "read_patient", subject)["revision"] == patient["revision"]
+            assert all(frappe.db.get_value("Sessions", {"sid": sid}, "sid", for_update=True)
+                       for sid in idle_session_ids), "The idle test requires existing server sessions."
             before = verify_practice(PRACTICE_A)
             frappe.db.commit()
             sleep(max(0, idle_at + short_expiry + 1 - monotonic()))
@@ -2272,6 +2281,8 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
                 body = json.dumps(response)
                 assert patient["patient_id"] not in body and "Synthetic Idle Session Case" not in body
                 assert SYNTHETIC_DOB not in body and '"result"' not in body
+            assert all(not frappe.db.get_value("Sessions", {"sid": sid}, "sid", for_update=True)
+                       for sid in idle_session_ids), "Frappe did not invalidate both expired server sessions."
             assert verify_practice(PRACTICE_A) == before, "An expired request changed the anchored registry trail."
             frappe.db.commit()
             control = api_ok(active, "read_patient", subject)

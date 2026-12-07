@@ -252,7 +252,8 @@ def _read(payload, practice, request_id):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
         if {"guarantor_read", "guarantor_communication"}.intersection(patient["staff_actions"]) and "as_of" not in payload:
             patient["guarantor_relationship_id"] = selected_guarantor["version_id"]
-        if "guarantor_update" in patient["staff_actions"] and "as_of" not in payload:
+        if ({"guarantor_update", "guarantor_review_request"}.intersection(patient["staff_actions"])
+                and "as_of" not in payload):
             patient["guarantor_edit"] = guarantors.history_view(assignments[-1]) if assignments else None
         visible_payers = {
             row["values"]["payer_party_id"]
@@ -599,7 +600,8 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
     kind = command["fact_kind"]
     if kind == "guarantor_assignment":
         command.pop("fact_kind")
-        change = guarantors.change(patient, actor, _practice_day(practice), tokens=tokens, **command)
+        change = guarantors.change(patient, actor, _practice_day(practice), tokens=tokens,
+                                   reviewed=review_id is not None, **command)
     elif kind == "coverage":
         command.pop("fact_kind")
         change = coverage.change(
@@ -614,6 +616,8 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
     frappe.db.set_value("Registry Patient Role", patient_id, "revision_token", revision)
     rows = [*change["before"], *change["after"]]
     subjects = [patient_id, *(row["version_id"] for row in rows)]
+    if review_id is not None:
+        subjects.append(review_id)
     after = {"fact_kind": kind, "facts": change["after"]}
     if kind == privacy.KIND:
         subjects.append(recipient)
@@ -629,8 +633,6 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
             subjects.append(existing["evidence_ref"])
             after["guarantor_verification"] = existing["evidence_ref"]
     if kind == "coverage":
-        if review_id is not None:
-            subjects.append(review_id)
         subjects.extend(row["values"]["subscriber_party_id"] for row in rows
                         if row["values"]["subscriber"] != "self")
         subscriber = (command["values"] or {}).get("subscriber")
@@ -674,12 +676,14 @@ def _open_review(payload, practice, request_id):
             day=_practice_day(practice),
         )
     proposed, command = reviews.parse_proposal(payload)
-    actors = _actors(practice, reviews.CAPABILITY)
+    purpose = _own_review_purpose(payload)
+    actors = _actors(practice, reviews.capability(purpose))
     patient = patients.get_patient(practice, opaque_id(proposed["patient_id"]))
     actor = _actor_for(actors, patient["office_id"])
     return reviews.open_review(
         patient, actor, proposed, command, tokens=_handle_key(), request_id=request_id,
         key=frappe.request.headers.get("Idempotency-Key"),
+        today=_practice_day(practice) if purpose else None,
     )
 
 
@@ -704,10 +708,13 @@ def _read_review(payload, practice, request_id):
         return split_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.read_review(payload, practice, request_id, tokens=_handle_key())
-    closed_fields(payload, {"practice_id", "review_id"})
-    actors = _actors(practice, reviews.CAPABILITY)
-    review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
-    return reviews.read_review(review, actor, tokens=_handle_key(), request_id=request_id)
+    purpose = _own_review_purpose(payload)
+    closed_fields(payload, {"practice_id", "review_id", *({"kind"} if purpose else set())})
+    actors = _actors(practice, reviews.capability(purpose))
+    review, actor = reviews.review_actor(practice, payload["review_id"], purpose=purpose,
+                                        authorize=lambda office: _actor_for(actors, office))
+    return reviews.read_review(review, actor, tokens=_handle_key(), request_id=request_id,
+                               today=_practice_day(practice) if purpose else None)
 
 
 def _decide_review(payload, practice, request_id):
@@ -722,18 +729,19 @@ def _decide_review(payload, practice, request_id):
         return split_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") in identity_reviews.KINDS:
         return identity_reviews.decide_review(payload, practice, request_id, tokens=_handle_key())
-    closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision"})
-    actors = _actors(practice, reviews.CAPABILITY)
-    review, actor = reviews.review_actor(practice, payload["review_id"], authorize=lambda office: _actor_for(actors, office))
+    purpose = _own_review_purpose(payload)
+    closed_fields(payload, {"practice_id", "review_id", "review_revision", "decision", *({"kind"} if purpose else set())})
+    actors = _actors(practice, reviews.capability(purpose))
+    review, actor = reviews.review_actor(practice, payload["review_id"], purpose=purpose,
+                                        authorize=lambda office: _actor_for(actors, office))
     tokens = _handle_key()
 
-    def apply_coverage(patient, decider, command, *, review_id):
-        return _apply_fact_change(patient, decider, {"fact_kind": "coverage", **command},
-                                  request_id, tokens, review_id=review_id)
+    def apply_change(patient, decider, command, *, review_id):
+        return _apply_fact_change(patient, decider, command, request_id, tokens, review_id=review_id)
 
     return reviews.decide_review(
         review, actor, revision=payload["review_revision"], decision=payload["decision"], tokens=tokens,
-        request_id=request_id, apply_coverage=apply_coverage,
+        request_id=request_id, apply_change=apply_change, today=_practice_day(practice) if purpose else None,
     )
 
 
@@ -782,6 +790,28 @@ def _list_coverage_reviews(payload, practice, request_id):
     return reviews.list_coverage_reviews(actor, after=after, request_id=request_id)
 
 
+def _list_guarantor_reviews(payload, practice, request_id):
+    closed_fields(payload, {"practice_id", "office_id"}, {"after"})
+    office = opaque_id(payload["office_id"])
+    actor = authorize_request(practice_id=practice, office_id=office, capability=guarantors.CAPABILITY, for_update=True)
+    tokens = _handle_key()
+    today = _practice_day(practice)
+    items, cursor = identity_reviews._visible_page(
+        payload, actor, tokens, "guarantor-review-cursor", reviews.REVIEW,
+        {"practice": practice, "office": office, "purpose": reviews.GUARANTOR_PURPOSE, "state": "pending"},
+        lambda review: reviews.guarantor_queue_item(review, actor, tokens, today), anchor=office,
+    )
+    _record(actor, "list_guarantor_reviews", request_id, [item["review_id"] for item in items])
+    return {"items": items, "next_cursor": cursor}
+
+
+def _own_review_purpose(payload):
+    kind = payload.get("kind")
+    if kind == reviews.GUARANTOR_PURPOSE or (kind == "own_record" and payload.get("reason_code") == reviews.GUARANTOR_REASON):
+        return reviews.GUARANTOR_PURPOSE
+    return None
+
+
 def _review_capability(payload):
     kind = payload.get("kind")
     if kind == hard_delete.KIND:
@@ -792,7 +822,7 @@ def _review_capability(payload):
         return split_reviews.CAPABILITY
     if kind == duplicate_retirement.KIND:
         return duplicate_retirement.CAPABILITY
-    return identity_reviews.CAPABILITY if kind in identity_reviews.KINDS else reviews.CAPABILITY
+    return identity_reviews.CAPABILITY if kind in identity_reviews.KINDS else reviews.capability(_own_review_purpose(payload))
 
 
 def _list_own_record_notices(payload, practice, request_id):
@@ -1300,6 +1330,11 @@ def list_patient_lifecycle_reviews(request=None):
 @frappe.whitelist(methods=["POST"])
 def list_coverage_reviews(request=None):
     return _response(_list_coverage_reviews, reviews.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def list_guarantor_reviews(request=None):
+    return _response(_list_guarantor_reviews, guarantors.CAPABILITY, office_required=True)
 
 
 @frappe.whitelist(methods=["POST"])

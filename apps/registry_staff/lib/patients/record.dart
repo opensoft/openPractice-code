@@ -255,13 +255,18 @@ class _PatientRecordState extends State<PatientRecord> {
         method == 'change_patient_fact' &&
         args['fact_kind'] == 'coverage' &&
         _can('coverage_review_request');
-    final kind = coverageReview ? 'own_record' : reviewKind;
+    final guarantorReview =
+        method == 'change_patient_fact' &&
+        args['fact_kind'] == 'guarantor_assignment' &&
+        _can('guarantor_review_request');
+    final kind = coverageReview || guarantorReview ? 'own_record' : reviewKind;
     final request = kind == null
         ? payload
         : <String, dynamic>{
             'practice_id': widget.practiceId,
             'kind': kind,
             if (coverageReview) 'reason_code': 'request_coverage_change',
+            if (guarantorReview) 'reason_code': 'request_guarantor_change',
             'proposed_action': {
               ...payload,
               if (kind == 'patient_lifecycle') 'operation': method,
@@ -293,6 +298,8 @@ class _PatientRecordState extends State<PatientRecord> {
             ('patient_lifecycle', _, _) =>
               'Patient lifecycle review requested.',
             ('own_record', _, 'coverage') => 'Coverage change sent for review.',
+            ('own_record', _, 'guarantor_assignment') =>
+              'Guarantor change sent for review.',
             (_, 'deactivate_patient', _) =>
               'Deactivation recorded for ${args['effective_on']}.',
             (_, 'reactivate_patient', _) =>
@@ -884,6 +891,7 @@ class _PatientRecordState extends State<PatientRecord> {
   }
 
   void _editGuarantor() {
+    final reviewed = _can('guarantor_review_request');
     final previous = record!['guarantor_edit'] as Record?;
     final today = record!['facts_as_of'] as String;
     final lastDay = previous?['effective_on'] as String?;
@@ -932,7 +940,9 @@ class _PatientRecordState extends State<PatientRecord> {
             _ => !existing && _guarantorFieldVisible(field, input),
           };
         },
-        saveLabel: 'Save guarantor',
+        saveLabel: reviewed
+            ? 'Submit guarantor change for review'
+            : 'Save guarantor',
         cancel: _cancel,
         save: (input) {
           final start = input['effective_on'];
@@ -1492,10 +1502,15 @@ class _PatientRecordState extends State<PatientRecord> {
             editable: editable,
             available: editable,
           ),
-        if (_can('guarantor_update') && editable)
+        if ((_can('guarantor_update') || _can('guarantor_review_request')) &&
+            editable)
           TextButton(
             onPressed: _editGuarantor,
-            child: const Text('Change guarantor'),
+            child: Text(
+              _can('guarantor_review_request')
+                  ? 'Request guarantor change'
+                  : 'Change guarantor',
+            ),
           ),
         if (includeVersions) ...[
           _heading('Guarantor history'),

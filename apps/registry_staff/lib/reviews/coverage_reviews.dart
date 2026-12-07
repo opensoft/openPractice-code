@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../patients/record.dart' show patientName;
+import '../patients/record.dart' show guarantorRelationships, patientName;
 import '../registry_api.dart';
 
 const reviewRoutes = {
@@ -16,6 +16,7 @@ class CoverageReviews extends StatefulWidget {
     required this.office,
     this.notices = false,
     this.practiceNotices = false,
+    this.guarantor = false,
     super.key,
   });
 
@@ -23,6 +24,7 @@ class CoverageReviews extends StatefulWidget {
   final Record office;
   final bool notices;
   final bool practiceNotices;
+  final bool guarantor;
 
   @override
   State<CoverageReviews> createState() => _CoverageReviewsState();
@@ -36,6 +38,8 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   String? error;
   bool busy = true;
   bool accessLost = false;
+  String get subject => widget.guarantor ? 'Guarantor' : 'Coverage';
+  String get subjectLabel => subject.toLowerCase();
 
   Record get scope => {
     'practice_id': widget.office['practice_id'],
@@ -74,7 +78,11 @@ class _CoverageReviewsState extends State<CoverageReviews> {
 
   Future<void> _load([String? after]) async {
     final loaded = await widget.api.call(
-      widget.notices ? 'list_review_notices' : 'list_coverage_reviews',
+      widget.notices
+          ? 'list_review_notices'
+          : widget.guarantor
+          ? 'list_guarantor_reviews'
+          : 'list_coverage_reviews',
       {...scope, if (after != null) 'after': after},
     );
     if (!mounted) return;
@@ -91,6 +99,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   void _view(Record item) => _run(() async {
     final result = await widget.api.call('read_review', {
       'practice_id': scope['practice_id'],
+      if (widget.guarantor) 'kind': 'guarantor_change',
       'review_id': item['review_id'],
     });
     if (mounted) setState(() => selected = result);
@@ -99,6 +108,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   void _decide(Record review, String decision) => _run(() async {
     await widget.api.call('decide_review', {
       'practice_id': scope['practice_id'],
+      if (widget.guarantor) 'kind': 'guarantor_change',
       'review_id': review['review_id'],
       'review_revision': review['review_revision'],
       'decision': decision,
@@ -107,8 +117,8 @@ class _CoverageReviewsState extends State<CoverageReviews> {
     if (mounted)
       setState(() {
         message = decision == 'approve'
-            ? 'Coverage change approved.'
-            : 'Coverage change rejected.';
+            ? '$subject change approved.'
+            : '$subject change rejected.';
       });
   });
 
@@ -135,18 +145,20 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   List<Widget> _detail(Record review) {
     final proposal = review['proposed_action'] as Record;
     final values = proposal['values'] as Record? ?? {};
-    final action = switch (proposal['action']) {
-      'create' => 'Add coverage',
-      'revise' => 'Revise coverage',
-      'deactivate' => 'End coverage',
-      'reactivate' => 'Reactivate coverage',
-      _ => 'Coverage change',
-    };
+    final action = widget.guarantor
+        ? 'Change guarantor'
+        : switch (proposal['action']) {
+            'create' => 'Add coverage',
+            'revise' => 'Revise coverage',
+            'deactivate' => 'End coverage',
+            'reactivate' => 'Reactivate coverage',
+            _ => 'Coverage change',
+          };
     return [
       Text(action, style: Theme.of(context).textTheme.titleLarge),
       if (review['patient_legal_name'] is Record)
         Text(patientName({'legal_name': review['patient_legal_name']})),
-      Text(reviewRoutes[review['route']] ?? 'Coverage review'),
+      Text(reviewRoutes[review['route']] ?? '$subject review'),
       Text('Effective ${proposal['effective_on']}'),
       if (proposal['effective_through'] case final String end)
         Text('Through $end'),
@@ -155,24 +167,29 @@ class _CoverageReviewsState extends State<CoverageReviews> {
         Text('Priority: $priority'),
       if (values['member_id_suffix'] case final String suffix)
         Text('Member ID ending in $suffix'),
+      if (widget.guarantor &&
+          guarantorRelationships[values['relationship']] != null)
+        Text('Relationship: ${guarantorRelationships[values['relationship']]}'),
+      if (values['guarantor_name'] case final Record name)
+        Text(patientName({'legal_name': name})),
       if (review['stale_proposal'] == true)
         const Text('The patient record changed. Submit a new proposal.'),
       Wrap(
         spacing: 12,
         children: [
-          if (review['can_decide'] == true) ...[
+          if (review['can_decide'] == true)
             FilledButton(
               onPressed: busy ? null : () => _decide(review, 'approve'),
-              child: const Text('Approve coverage change'),
+              child: Text('Approve $subjectLabel change'),
             ),
+          if (review['can_decide'] == true || review['can_reject'] == true)
             TextButton(
               onPressed: busy ? null : () => _decide(review, 'reject'),
-              child: const Text('Reject coverage change'),
+              child: Text('Reject $subjectLabel change'),
             ),
-          ],
           TextButton(
             onPressed: busy ? null : () => setState(() => selected = null),
-            child: const Text('Back to coverage reviews'),
+            child: Text('Back to $subjectLabel reviews'),
           ),
         ],
       ),
@@ -186,7 +203,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
           ? reference.substring(reference.length - 8)
           : reference;
       return ListTile(
-        title: Text(reviewRoutes[item['route']] ?? 'Coverage review'),
+        title: Text(reviewRoutes[item['route']] ?? '$subject review'),
         subtitle: Text(
           [
             'Reference $shortReference',
@@ -195,7 +212,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
         ),
         trailing: TextButton(
           onPressed: busy ? null : () => _view(item),
-          child: const Text('View coverage review'),
+          child: Text('View $subjectLabel review'),
         ),
       );
     }
@@ -209,6 +226,8 @@ class _CoverageReviewsState extends State<CoverageReviews> {
             Text(
               widget.practiceNotices
                   ? 'One-person owner review'
+                  : item['kind'] == 'guarantor_change'
+                  ? 'One-person guarantor review'
                   : 'One-person coverage review',
               style: Theme.of(context).textTheme.titleMedium,
             ),
@@ -235,7 +254,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
             ? 'Owner accountant notices'
             : widget.notices
             ? 'Accountant notices'
-            : 'Coverage reviews',
+            : '$subject reviews',
       ),
     ),
     body: Center(
@@ -256,7 +275,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
                   Text(
                     widget.notices
                         ? 'No open accountant notices.'
-                        : 'No open coverage reviews.',
+                        : 'No open $subjectLabel reviews.',
                   ),
                 for (final item in items) _item(item),
                 if (nextCursor case final String after)

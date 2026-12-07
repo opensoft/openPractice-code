@@ -95,12 +95,13 @@ def list_contexts(user):
         for office in offices:
             search = wide_search or _allows(practice, "patient.search", office)
             coverage_review = _allows(practice, COVERAGE_CAPABILITY, office)
+            guarantor_review = _allows(practice, GUARANTOR_CAPABILITY, office)
             accountant = _actor(practice, ACCOUNTANT_CAPABILITY, office)
             acknowledge = accountant is not None and accountant.role == ACCOUNTANT_ROLE
             actions = owner_actions if office == owner_office else {}
             can_read = _allows(practice, "patient.read", office)
             lifecycle_review = can_read and bool(patient_review_actors(practice, office))
-            if not (search or coverage_review or acknowledge or lifecycle_review or any(actions.values())
+            if not (search or coverage_review or guarantor_review or acknowledge or lifecycle_review or any(actions.values())
                     or ((identity_review or retire_duplicates) and office == owner_office)):
                 continue
             contexts.append({
@@ -109,6 +110,7 @@ def list_contexts(user):
                 "office_label": setup.office_name if office == bound.primary_office else office,
                 "can_search": search,
                 "can_review_coverage": coverage_review,
+                "can_review_guarantor": guarantor_review,
                 "can_acknowledge_review": acknowledge,
                 "can_register": wide_search and _allows(practice, "patient.register", office),
                 "can_read": can_read,
@@ -177,10 +179,11 @@ def patient_actions(patient):
     if patient["guarantor"]["relationship"] != "self" and _allows(practice, GUARANTOR_READ_CAPABILITY, office):
         actions.append("guarantor_read")
     guarantor_actor = _actor(practice, GUARANTOR_CAPABILITY, office)
-    if guarantor_actor is not None and not acts_on_own_record(
-        guarantor_actor, patient["party_id"], patient["guarantor"]["party_id"],
-    ):
-        actions.append("guarantor_update")
+    if guarantor_actor is not None:
+        if not acts_on_own_record(guarantor_actor, patient["party_id"], patient["guarantor"]["party_id"]):
+            actions.append("guarantor_update")
+        elif patient["active"]:
+            actions.append("guarantor_review_request")
     if _allows(practice, RESOLVE_CAPABILITY, office):
         actions.append("contact_holds")
     communication_actor = _actor(practice, UPDATE_CAPABILITY, office)

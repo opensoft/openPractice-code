@@ -30,6 +30,8 @@ AUTHORITY_PATIENT = "synthetic-own-coverage-patient"
 AUTHORITY_PARTY = "synthetic-own-coverage-party"
 AUTHORITY_ROSTER = "synthetic-own-coverage-roster"
 AUTHORITY_PEER_GRANT = "synthetic-own-coverage-peer-grant"
+AUTHORITY_GUARANTOR_GRANT = "synthetic-own-guarantor-peer-grant"
+AUTHORITY_DEPENDENT = "synthetic-own-guarantor-dependent"
 AUTHORITY_ACCOUNTANT = "synthetic-outside-accountant"
 AUTHORITY_ACCOUNTANT_PARTY = "synthetic-outside-accountant-party"
 AUTHORITY_NOTICE_GRANT = "synthetic-own-coverage-accountant-grant"
@@ -538,9 +540,21 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_PEER_GRANT,
                        roster_binding=reader.name, role="coverage_reviewer", capability="patient.coverage.update",
                        office=AUTHORITY_OFFICE, active=1)
-        insert_fixture(frappe, "Registry Staff Grant", "synthetic-own-guarantor-peer-grant",
+        insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_GUARANTOR_GRANT,
                        roster_binding=reader.name, role="guarantor_reviewer", capability="patient.guarantor.update",
                        office=AUTHORITY_OFFICE, active=1)
+        identity = parse_identity({"single": "Synthetic Guarantor Review Dependent"}, "2014-03-01")
+        insert_fixture(frappe, "Registry Party", AUTHORITY_DEPENDENT + "-party", practice=scope.name, kind="person",
+                       legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
+                       birth_date=identity["birth_date"])
+        insert_fixture(frappe, "Registry Patient Role", AUTHORITY_DEPENDENT, practice=scope.name,
+                       office=AUTHORITY_OFFICE, party=AUTHORITY_DEPENDENT + "-party", active=1,
+                       revision_token="synthetic-own-guarantor-initial", administrative_sex="unknown")
+        insert_fixture(frappe, "Registry Guarantor Account", AUTHORITY_DEPENDENT + "-account", practice=scope.name,
+                       party=AUTHORITY_PARTY)
+        insert_fixture(frappe, "Registry Guarantor Assignment", AUTHORITY_DEPENDENT + "-assignment", practice=scope.name,
+                       patient=AUTHORITY_DEPENDENT, guarantor_party=AUTHORITY_PARTY, relationship="parent",
+                       account_ref=AUTHORITY_DEPENDENT + "-account", effective_on="2025-01-01")
         accountant = parse_identity({"single": "Synthetic Outside Accountant"}, SYNTHETIC_DOB)
         insert_fixture(frappe, "Registry Party", AUTHORITY_ACCOUNTANT_PARTY, practice=scope.name, kind="person",
                        legal_name_json=json.dumps(accountant["legal_name"]), legal_name_key=accountant["match_key"],
@@ -989,6 +1003,29 @@ if __name__ == PROBE_MODULE:
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_PEER_GRANT, "active",
                                 int(action == "enable-authority-peer"))
             frappe.db.commit()
+        elif action in {"disable-guarantor-peer", "enable-guarantor-peer", "disable-guarantor-accountant"}:
+            grant = AUTHORITY_NOTICE_GRANT if action == "disable-guarantor-accountant" else AUTHORITY_GUARANTOR_GRANT
+            frappe.db.set_value("Registry Staff Grant", grant, "active", int(action == "enable-guarantor-peer"))
+            frappe.db.commit()
+        elif action == "inspect-own-guarantor-review":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                      for row in frappe.get_all("Registry Audit Event", filters={"practice": practice},
+                                                fields=["metadata"], order_by="sequence asc")]
+            review = frappe.get_doc("Registry Own Record Review", patient_id)
+            assert review.purpose == "guarantor_change" and review.proposer_roster == AUTHORITY_ROSTER
+            assert review.state == "approved" and review.decider_roster == AUTHORITY_ROSTER
+            decided, = [event for event in events if event["action"] == "decide_own_record"
+                        and review.name in event["subjects"]]
+            detail = audit._decrypt_value(practice, decided["values"]["after"])
+            assert detail["route"] == "one_person" and detail["subject_role"] == "guarantor"
+            changed, = [event for event in events if event["action"] == "change_patient_fact"
+                        and review.name in event["subjects"]]
+            assert changed["actor_id"] == AUTHORITY_ROSTER and changed["role"] == "coverage_staff"
+            assert AUTHORITY_DEPENDENT + "-assignment" in changed["subjects"]
+            prior = frappe.get_doc("Registry Guarantor Assignment", AUTHORITY_DEPENDENT + "-assignment")
+            assert prior.guarantor_party == AUTHORITY_PARTY and prior.account_ref == AUTHORITY_DEPENDENT + "-account"
+            audit.verify_practice(practice)
         elif action == "enable-authority-accountant":
             frappe.db.set_value("Registry Staff Grant", AUTHORITY_NOTICE_GRANT, "active", 1)
             frappe.db.commit()
@@ -2075,7 +2112,7 @@ def check_http(base_url, site, sites_path):
     own_staff = HttpSession(base_url, site)
     own_staff.login(AUTHORITY_STAFF, password)
     check_own_coverage_review(own_staff, office_staff, other_staff, manager)
-    check_own_guarantor_review(own_staff, office_staff, other_staff)
+    check_own_guarantor_review(own_staff, office_staff, other_staff, manager)
     check_owner_link_recording(registrar, office_staff, own_staff, other_staff, manager, password, sites_path)
     check_owner_ending_review(registrar, office_staff, own_staff, other_staff, role_reader, manager)
     check_owner_link_changes(registrar, office_staff, own_staff, other_staff, manager)
@@ -4498,7 +4535,7 @@ def check_own_coverage_review(own_staff, peer, accountant, manager):
     run_audit_fixture(manager, "enable-authority-peer")
 
 
-def check_own_guarantor_review(proposer, reviewer, accountant):
+def check_own_guarantor_review(proposer, reviewer, accountant, manager):
     practice = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]
     scope = {"practice_id": practice, "patient_id": AUTHORITY_PATIENT}
     office = {"practice_id": practice, "office_id": AUTHORITY_OFFICE}
@@ -4534,6 +4571,9 @@ def check_own_guarantor_review(proposer, reviewer, accountant):
     api_error(proposer, "decide_review", decision, status=409, code="action_held")
     api_error(reviewer, "decide_review", {**decision, "values": {"relationship": "self"}},
               status=400, code="invalid_request")
+    competing = api_ok(proposer, "open_review", {**body, "proposed_action": {
+        **body["proposed_action"], "effective_on": "2025-01-02",
+    }}, key="competing-own-guarantor-review")
     decided = api_ok(reviewer, "decide_review", decision)
     assert decided["status"] == "approved"
     assert api_ok(reviewer, "decide_review", decision) == decided
@@ -4541,8 +4581,45 @@ def check_own_guarantor_review(proposer, reviewer, accountant):
     assert after["revision"] != before["revision"] and after["guarantor"]["relationship"] == "parent"
     historical = api_ok(proposer, "read_patient", {**scope, "as_of": "2024-12-31"})
     assert historical["guarantor"] == before["guarantor"]
+    stale = {**case, "review_id": competing["review_id"]}
+    stale_detail = api_ok(reviewer, "read_review", stale)
+    assert stale_detail["stale_proposal"] and not stale_detail["can_decide"] and stale_detail["can_reject"]
+    stale_decision = {**stale, "review_revision": competing["review_revision"], "decision": "approve"}
+    api_error(reviewer, "decide_review", stale_decision, status=409, code="stale_revision")
+    assert api_ok(reviewer, "decide_review", {**stale_decision, "decision": "reject"})["status"] == "rejected"
     assert api_ok(reviewer, "list_guarantor_reviews", office)["items"] == []
     print("PASS: Own guarantor change holds until its named reviewer approves the exact dated change")
+
+    # A guarantor acting on a dependent's record needs review even though it is not their patient role.
+    dependent = {**scope, "patient_id": AUTHORITY_DEPENDENT}
+    original = api_ok(proposer, "read_patient", {**dependent, "include_staff_actions": True})
+    assert "guarantor_review_request" in original["staff_actions"] and original["guarantor"]["party_id"] == AUTHORITY_PARTY
+    release = fact_request(dependent, original["revision"], "guarantor_assignment", "2025-02-01", action="revise",
+                           fact_id=original["guarantor_edit"]["version_id"], values={"relationship": "self"})
+    api_error(proposer, "change_patient_fact", release, status=409, code="action_held", key="direct-dependent-guarantor")
+    run_audit_fixture(manager, "disable-guarantor-peer")
+    run_audit_fixture(manager, "disable-guarantor-accountant")
+    pending = api_ok(proposer, "open_review", {**body, "proposed_action": {
+        key: value for key, value in release.items() if key != "practice_id"
+    }}, key="dependent-guarantor-review")
+    assert pending["route"] == "awaiting_accountant"
+    dependent_decision = {**decision, "review_id": pending["review_id"], "review_revision": pending["review_revision"]}
+    api_error(proposer, "decide_review", dependent_decision, status=409, code="action_held")
+    run_audit_fixture(manager, "enable-authority-accountant")
+    one_person = api_ok(proposer, "decide_review", dependent_decision)
+    assert one_person["status"] == "approved" and one_person["route"] == "one_person"
+    updated = api_ok(proposer, "read_patient", dependent)
+    assert updated["guarantor"] == {"party_id": updated["party_id"], "relationship": "self"}
+    former = api_ok(proposer, "read_patient", {**dependent, "as_of": "2025-01-31"})
+    assert former["guarantor"] == original["guarantor"]
+    notice, = [item for item in api_ok(accountant, "list_review_notices", office)["items"]
+               if item.get("kind") == "guarantor_change"]
+    assert set(notice) == {"notice_id", "kind", "status", "due_at", "past_due", "roster"}
+    ack = api_ok(accountant, "acknowledge_review_notice", {**office, "notice_id": notice["notice_id"]})
+    assert ack["status"] == "acknowledged"
+    run_audit_fixture(manager, "inspect-own-guarantor-review", patient_id=pending["review_id"])
+    run_audit_fixture(manager, "enable-guarantor-peer")
+    print("PASS: Staff guarantor change waits for an eligible accountant and preserves dependent history and audit")
 
 
 def check_guarantor_assignment(registrar, read_only, manager):

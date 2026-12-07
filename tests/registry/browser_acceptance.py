@@ -589,6 +589,31 @@ def verify_coverage_review_office(browser):
         assert applied["patient_id"] == AUTHORITY_PATIENT
         assert [row["values"]["member_id"] for row in applied["coverages"]] == ["SYNTHETIC-STAFF-REVIEW-1234"]
         expect(page.get_by_text("Member ID: SYNTHETIC-STAFF-REVIEW-1234", exact=True)).to_be_visible()
+        assert applied["guarantor"]["relationship"] == "parent"
+        button(page, "Request guarantor change").click()
+        field(page, "Effective from (YYYY-MM-DD)", "2025-03-02")
+        guarantor_review = click_method(page, "Submit guarantor change for review", "open_review")
+        assert guarantor_review["status"] == "pending" and guarantor_review["route"] == "independent"
+        expect(page.get_by_text("Guarantor change sent for review.", exact=True)).to_be_visible()
+        click_method(page, "Guarantor reviews", "list_guarantor_reviews")
+        proposal = click_method(page, "View guarantor review", "read_review")
+        assert not proposal["can_decide"] and proposal["proposed_action"]["values"]["relationship"] == "self"
+        expect(button(page, "Approve guarantor change")).to_have_count(0)
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        queue = click_method(page, "Guarantor reviews", "list_guarantor_reviews")
+        assert [item["review_id"] for item in queue["items"]] == [guarantor_review["review_id"]]
+        proposal = click_method(page, "View guarantor review", "read_review")
+        expect(page.get_by_text("Relationship: Self", exact=True)).to_be_visible()
+        assert proposal["can_decide"]
+        decided = click_method(page, "Approve guarantor change", "decide_review")
+        assert decided["status"] == "approved"
+        expect(page.get_by_text("No open guarantor reviews.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
     finally:
         context.close()
 
@@ -596,6 +621,7 @@ def verify_coverage_review_office(browser):
     try:
         expect(page.get_by_role("heading", name="Find a patient")).to_have_count(0)
         expect(button(page, "Coverage reviews")).to_have_count(0)
+        expect(button(page, "Guarantor reviews")).to_have_count(0)
         notices = click_method(page, "Accountant notices", "list_review_notices")
         notice, = notices["items"]
         assert not any(key in notice for key in ("patient_id", "proposed_action", "member_id"))
@@ -606,6 +632,7 @@ def verify_coverage_review_office(browser):
     finally:
         context.close()
     print("Registry staff browser passed own coverage submission, masked approval and accountant acknowledgement.")
+    print("Registry staff browser passed protected guarantor submission and named independent approval.")
 
 
 def verify_owner_workspace(browser):

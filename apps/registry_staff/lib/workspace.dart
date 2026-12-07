@@ -154,11 +154,15 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     birth.clear();
   }
 
-  void _openReviews({required bool notices}) {
+  void _openReviews({required bool notices, bool guarantor = false}) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            CoverageReviews(api: widget.api, office: scope!, notices: notices),
+        builder: (_) => CoverageReviews(
+          api: widget.api,
+          office: scope!,
+          notices: notices,
+          guarantor: guarantor,
+        ),
       ),
     );
   }
@@ -724,6 +728,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   onChanged: busy ? null : _changeScope,
                 ),
                 if (scope?['can_review_coverage'] == true ||
+                    scope?['can_review_guarantor'] == true ||
                     scope?['can_acknowledge_review'] == true)
                   Wrap(
                     spacing: 12,
@@ -734,6 +739,16 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                               ? null
                               : () => _openReviews(notices: false),
                           child: const Text('Coverage reviews'),
+                        ),
+                      if (scope?['can_review_guarantor'] == true)
+                        TextButton(
+                          onPressed: busy
+                              ? null
+                              : () => _openReviews(
+                                  notices: false,
+                                  guarantor: true,
+                                ),
+                          child: const Text('Guarantor reviews'),
                         ),
                       if (scope?['can_acknowledge_review'] == true)
                         TextButton(

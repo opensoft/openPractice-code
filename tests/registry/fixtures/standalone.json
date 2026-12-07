@@ -1,0 +1,40 @@
+{
+  "practices": [
+    {
+      "practice": "synthetic-qa-practice-a",
+      "office": "synthetic-qa-office-a",
+      "user": "synthetic.registrar@registry.test",
+      "roster_binding": "synthetic-qa-binding-a",
+      "party": "synthetic-qa-party-a",
+      "grant": "synthetic-qa-grant-a"
+    },
+    {
+      "practice": "synthetic-qa-practice-b",
+      "office": "synthetic-qa-office-b",
+      "user": "synthetic.other-registrar@registry.test",
+      "roster_binding": "synthetic-qa-binding-b",
+      "party": "synthetic-qa-party-b",
+      "grant": "synthetic-qa-grant-b"
+    }
+  ],
+  "dates": {
+    "birth_date": "1990-01-15",
+    "corrected_birth_date": "1990-01-16",
+    "expired_evidence": "2000-01-01",
+    "valid_evidence": "2099-01-01"
+  },
+  "audit": {
+    "patient_name": "Synthetic Audit Publication Retry",
+    "before_preferred_name": "Synthetic Audit Pending Before",
+    "after_preferred_name": "Synthetic Audit Pending After"
+  },
+  "dependencies": {
+    "payer_party": "synthetic-qa-payer",
+    "openhr_site": "synthetic-openhr",
+    "openhr_company": "Synthetic linked Company",
+    "lifetime_overrides": {
+      "seed-historical-ehr": {"ehr_historical_link": "present"},
+      "seed-unknown-lifetime": {"audit_hold": "unknown"}
+    }
+  }
+}

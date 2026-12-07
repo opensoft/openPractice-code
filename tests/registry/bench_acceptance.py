@@ -2,12 +2,13 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import http.cookiejar
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 from time import monotonic, sleep
@@ -25,9 +26,78 @@ from urllib.request import (
 )
 
 
+FIXTURE_MANIFEST_PATH = Path(os.environ.get(
+    "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
+))
+
+
+def load_fixture_manifest(path):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Registry fixture has duplicate fields.")
+        return result
+
+    def fields(record, expected):
+        if not isinstance(record, dict) or record.keys() != expected:
+            raise ValueError("Registry fixture has missing or unexpected fields.")
+
+    def matches(pattern, values):
+        return all(isinstance(value, str) and re.fullmatch(pattern, value) for value in values)
+
+    manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    fields(manifest, {"practices", "dates", "audit", "dependencies"})
+    practices = manifest["practices"]
+    if not isinstance(practices, list) or len(practices) != 2:
+        raise ValueError("Registry fixture requires two distinct practices.")
+    scoped_fields = {"practice", "office", "roster_binding", "party", "grant"}
+    for practice in practices:
+        fields(practice, scoped_fields | {"user"})
+    users = [practice["user"] for practice in practices]
+    if not matches(r"synthetic\.[a-z0-9][a-z0-9.-]*@registry\.test", users):
+        raise ValueError("Registry fixture actors must use reserved registry.test addresses.")
+
+    dependencies = manifest["dependencies"]
+    fields(dependencies, {"payer_party", "openhr_site", "openhr_company", "lifetime_overrides"})
+    ids = [practice[field] for practice in practices for field in scoped_fields]
+    ids.extend((dependencies["payer_party"], dependencies["openhr_site"]))
+    if not matches(r"synthetic-[a-z0-9]+(?:-[a-z0-9]+)*", ids):
+        raise ValueError("Registry fixture references must be opaque synthetic IDs.")
+    if len(set(ids + users)) != len(ids + users):
+        raise ValueError("Registry fixture scope IDs and actors must be distinct.")
+
+    dates = manifest["dates"]
+    fields(dates, {"birth_date", "corrected_birth_date", "expired_evidence", "valid_evidence"})
+    try:
+        parsed = {key: date.fromisoformat(value) for key, value in dates.items()}
+    except (TypeError, ValueError):
+        raise ValueError("Registry fixture requires valid ISO dates.") from None
+    if any(parsed[key].isoformat() != value for key, value in dates.items()):
+        raise ValueError("Registry fixture requires valid ISO dates.")
+    if not (parsed["birth_date"] < parsed["corrected_birth_date"] < parsed["expired_evidence"]
+            < parsed["valid_evidence"]):
+        raise ValueError("Registry fixture dates must be in chronological order.")
+
+    audit = manifest["audit"]
+    fields(audit, {"patient_name", "before_preferred_name", "after_preferred_name"})
+    if not matches(r"Synthetic [A-Za-z][A-Za-z ]{0,79}", [*audit.values(), dependencies["openhr_company"]]):
+        raise ValueError("Registry fixture audit and Company values must use synthetic display names.")
+    if audit["before_preferred_name"] == audit["after_preferred_name"]:
+        raise ValueError("Registry fixture audit values must describe a change.")
+    if dependencies["lifetime_overrides"] != {
+        "seed-historical-ehr": {"ehr_historical_link": "present"},
+        "seed-unknown-lifetime": {"audit_hold": "unknown"},
+    }:
+        raise ValueError("Registry fixture lifetime cases must exercise historical and unknown evidence.")
+    return manifest
+
+
+FIXTURES = load_fixture_manifest(FIXTURE_MANIFEST_PATH)
+FIXTURE_PRACTICE_A, FIXTURE_PRACTICE_B = FIXTURES["practices"]
+
 SITE = "registry.localhost"
 RECOVERY_SITE = "registry-recovery.localhost"
-REGISTRAR = "synthetic.registrar@registry.test"
+REGISTRAR = FIXTURE_PRACTICE_A["user"]
 AUTHORITY_STAFF = "synthetic.own-coverage@registry.test"
 AUTHORITY_OFFICE = "synthetic-own-coverage-office"
 AUTHORITY_PATIENT = "synthetic-own-coverage-patient"
@@ -54,25 +124,25 @@ OWNER_REVIEW = "practice.owner.review"
 OWNER_ACCOUNTANT = "synthetic-owner-fresh-accountant"
 OWNER_ACCOUNTANT_GRANT = "synthetic-owner-fresh-accountant-review"
 RACE_REGISTRAR = "synthetic.concurrent-registrar@registry.test"
-OTHER_REGISTRAR = "synthetic.other-registrar@registry.test"
+OTHER_REGISTRAR = FIXTURE_PRACTICE_B["user"]
 OFFICE_REGISTRAR = "synthetic.office-registrar@registry.test"
 GUARANTOR_READER = "synthetic.guarantor-reader@registry.test"
 SETUP_ONLY = "synthetic.setup@registry.test"
 SYSTEM_MANAGER = "synthetic.system-manager@registry.test"
 SETUP_ROLE = "OpenPractice Practice Administrator"
 DESK_ONLY = "synthetic.desk-only@registry.test"
-PRACTICE_A = "synthetic-qa-practice-a"
-PRACTICE_B = "synthetic-qa-practice-b"
-OFFICE_A = "synthetic-qa-office-a"
+PRACTICE_A = FIXTURE_PRACTICE_A["practice"]
+PRACTICE_B = FIXTURE_PRACTICE_B["practice"]
+OFFICE_A = FIXTURE_PRACTICE_A["office"]
 OFFICE_REVOKED = "synthetic-qa-office-revoked"
-OFFICE_B = "synthetic-qa-office-b"
-BINDING_A = "synthetic-qa-binding-a"
+OFFICE_B = FIXTURE_PRACTICE_B["office"]
+BINDING_A = FIXTURE_PRACTICE_A["roster_binding"]
 RACE_BINDING = "synthetic-qa-concurrent-binding"
-BINDING_B = "synthetic-qa-binding-b"
+BINDING_B = FIXTURE_PRACTICE_B["roster_binding"]
 OFFICE_BINDING = "synthetic-qa-office-binding"
-GRANT_A = "synthetic-qa-grant-a"
+GRANT_A = FIXTURE_PRACTICE_A["grant"]
 GRANT_REVOKED = "synthetic-qa-grant-revoked"
-GRANT_B = "synthetic-qa-grant-b"
+GRANT_B = FIXTURE_PRACTICE_B["grant"]
 CAPABILITY = "patient.read"
 ROLE = "registrar"
 APP_NAME = "open_practice"
@@ -82,20 +152,20 @@ SCOPE_OFFICE = "Synthetic primary office"
 SCOPE_ADDRESS = "1 Synthetic Way"
 SCOPE_ENTITY = "Synthetic Binding Practice LLC"
 FUTURE_SCOPE_ENTITY = "Synthetic Owner Review Practice LLC"
-SCOPE_SITE = "synthetic-openhr"
-SCOPE_COMPANY = "Synthetic linked Company"
+SCOPE_SITE = FIXTURES["dependencies"]["openhr_site"]
+SCOPE_COMPANY = FIXTURES["dependencies"]["openhr_company"]
 BOUND_SCOPE_FILE = Path(__file__).with_name("registry-bound-scope.json")
 OWNER_SCOPE_FILE = Path(__file__).with_name("registry-owner-scope.json")
 PROBE_MODULE = f"{APP_NAME}.registry._bench_acceptance"
 REGISTRY_API = f"/api/method/{APP_NAME}.registry.api.v1"
 SYNTHETIC_NAME = {"single": "Synthetic Ada Évidence"}
-SYNTHETIC_DOB = "1990-01-15"
-SYNTHETIC_CORRECTED_DOB = "1990-01-16"
+SYNTHETIC_DOB = FIXTURES["dates"]["birth_date"]
+SYNTHETIC_CORRECTED_DOB = FIXTURES["dates"]["corrected_birth_date"]
 PAGED_NAME = {"single": "Synthetic Paginated Identity"}
 PAGED_BIRTH = "1993-02-08"
 PAGED_PATIENT = "synthetic-page-patient-"
 PAGED_PARTY = "synthetic-page-party-"
-SYNTHETIC_PAYER = "synthetic-qa-payer"
+SYNTHETIC_PAYER = FIXTURES["dependencies"]["payer_party"]
 SCOPE_PAYER = "synthetic-bound-practice-payer"
 GUARANTOR = "synthetic-bound-guarantor"
 GUARANTOR_ASSIGNMENT = "synthetic-bound-guarantor-assignment"
@@ -256,9 +326,9 @@ def seed(site, sites_path, idle_expiry):
         ):
             insert_fixture(frappe, "Registry Office", office, practice=practice, active=1)
         for binding, user, practice, party_id in (
-            (BINDING_A, REGISTRAR, PRACTICE_A, "synthetic-qa-party-a"),
+            (BINDING_A, REGISTRAR, PRACTICE_A, FIXTURE_PRACTICE_A["party"]),
             (RACE_BINDING, RACE_REGISTRAR, PRACTICE_A, "synthetic-qa-concurrent-party"),
-            (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, "synthetic-qa-party-b"),
+            (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, FIXTURE_PRACTICE_B["party"]),
             (OFFICE_BINDING, OFFICE_REGISTRAR, PRACTICE_A, "synthetic-qa-office-party"),
         ):
             insert_fixture(
@@ -5821,13 +5891,12 @@ def seed_hard_delete_evidence(frappe, audit, action, patient_id):
         audit.commit_and_anchor(practice)
     else:
         report = dict.fromkeys(hard_delete_policy.LIFETIME_SOURCES, "absent")
-        if action == "seed-historical-ehr":
-            report["ehr_historical_link"] = "present"
-        if action == "seed-unknown-lifetime":
-            report["audit_hold"] = "unknown"
-        fields = {"source_ref": action, "valid_until": datetime(
-            2000 if action == "seed-expired-lifetime" else 2099, 1, 1
-        ), "lifetime_activity_json": json.dumps(report), "claim_in_flight": int(action == "seed-conflicting-ledger")}
+        report.update(FIXTURES["dependencies"]["lifetime_overrides"].get(action, {}))
+        expiry = "expired_evidence" if action == "seed-expired-lifetime" else "valid_evidence"
+        fields = {
+            "source_ref": action, "valid_until": datetime.fromisoformat(FIXTURES["dates"][expiry]),
+            "lifetime_activity_json": json.dumps(report), "claim_in_flight": int(action == "seed-conflicting-ledger"),
+        }
         name = patient_id + "-delete-evidence"
         if frappe.db.exists("Registry Retirement Evidence", name):
             frappe.db.set_value("Registry Retirement Evidence", name, fields)
@@ -6018,10 +6087,10 @@ def check_audit_publication_retry(registrar, password, sites_path):
 
     from open_practice.registry import audit, receipts
 
-    old_name = "Synthetic Audit Pending Before"
-    new_name = "Synthetic Audit Pending After"
+    old_name = FIXTURES["audit"]["before_preferred_name"]
+    new_name = FIXTURES["audit"]["after_preferred_name"]
     identity = {
-        "practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Audit Publication Retry"},
+        "practice_id": PRACTICE_A, "legal_name": {"single": FIXTURES["audit"]["patient_name"]},
         "birth_date": SYNTHETIC_DOB,
     }
     match = api_ok(registrar, "search_candidates", identity)
@@ -6117,6 +6186,7 @@ def check_audit_publication_retry(registrar, password, sites_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("lint-fixtures")
     seed_parser = modes.add_parser("seed")
     seed_parser.add_argument("--sites-path", required=True)
     seed_parser.add_argument("--idle-expiry", required=True)
@@ -6130,7 +6200,9 @@ def main():
         command.add_argument("--site", choices=(SITE,), required=True)
 
     args = parser.parse_args()
-    if args.mode == "seed":
+    if args.mode == "lint-fixtures":
+        print("PASS: Two-practice registry fixture manifest uses synthetic scopes, dates, audit and dependencies")
+    elif args.mode == "seed":
         seed(args.site, args.sites_path, args.idle_expiry)
     elif args.mode == "setup-binding":
         verify_setup_binding(args.site, args.sites_path)

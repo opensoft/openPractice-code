@@ -9,8 +9,12 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 lock=deploy/registry/runtime-lock.yml
 acceptance=tests/registry/bench_acceptance.py
+fixture_manifest=tests/registry/fixtures/standalone.json
+bench_fixture_manifest=/tmp/registry-standalone-fixture.json
 site=registry.localhost
 bench_path=/home/frappe/frappe-bench
+
+REGISTRY_BENCH_FIXTURE_MANIFEST="$fixture_manifest" python3 -B "$acceptance" lint-fixtures
 
 lock_value() {
   awk -v key="$1" '
@@ -133,7 +137,8 @@ docker run -d --platform "$platform" --name "$db" --network "$network" --network
 docker run -d --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
 docker run -d --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
-  -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD "$test_image" sleep infinity >/dev/null
+  -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
+  -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$test_image" sleep infinity >/dev/null
 
 printf '%s\n' 'Wait for database and cache readiness.'
 docker exec "$bench" bash -euc '
@@ -199,6 +204,7 @@ print("Installed apps verified on {}: {}".format(site, ", ".join(apps)))
 ' "$site" "$expected_apps"
 
 docker cp "$acceptance" "$bench:/tmp/registry_bench_acceptance.py"
+docker cp "$fixture_manifest" "$bench:$bench_fixture_manifest"
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \

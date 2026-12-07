@@ -171,7 +171,8 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
         return record_novitas_acknowledgment(batch.name, b64encode(raw).decode("ascii"))
 
     ack_999 = response_999(payload)
-    ack_277 = response_277(payload)
+    ack_277 = response_277(payload, receiver_rejection=True, provider_rejection=True,
+                           provider_tax_id=FLU_SETTINGS["tax_id"])
     with checks.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
         record(ack_999)
     batch.portal_reference = "TEST-TRANSMISSION-01"
@@ -203,14 +204,23 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     checks.assertEqual(record(ack_999), received)
     with checks.assertRaisesRegex(frappe.ValidationError, "already has different evidence"):
         record(response_999(payload, transaction=True))
-    checks.assertEqual(record(ack_277)["portal_result"], "Accepted")
+    with checks.assertRaisesRegex(frappe.ValidationError, "billing provider does not match"):
+        record(response_277(payload, receiver_rejection=True, provider_rejection=True,
+                            provider_tax_id="111111111"))
+    checks.assertEqual(batch.reload().claim_ack, "Pending")
+    rejected = record(ack_277)
+    checks.assertEqual((rejected["kind"], rejected["status"], rejected["scope"], rejected["portal_result"]),
+                       ("277CA", "Rejected", "transaction", "Rejected"))
+    checks.assertEqual(record(ack_277), rejected)
     batch.reload()
-    checks.assertEqual((batch.file_ack, batch.claim_ack), ("Accepted", "Accepted"))
+    checks.assertEqual((batch.file_ack, batch.claim_ack), ("Accepted", "Rejected"))
     filters = {"submission": batch.name, "portal_reference": batch.portal_reference, "outbound_sha256": digest}
     evidence = frappe.get_all("OpenPractice Claim Acknowledgment", filters=filters,
-                              fields=["name", "report_type", "report_sha256", "recorded_by"])
+                              fields=["name", "report_type", "report_sha256", "recorded_by", "status", "scope"])
     checks.assertEqual({item.report_type: item.report_sha256 for item in evidence},
                      {"999": sha256(ack_999).hexdigest(), "277CA": sha256(ack_277).hexdigest()})
+    checks.assertEqual({item.report_type: (item.status, item.scope) for item in evidence},
+                       {"999": ("Accepted", "group"), "277CA": ("Rejected", "transaction")})
     for item in evidence:
         checks.assertEqual(item.recorded_by, biller)
         stored = frappe.db.get_value("OpenPractice Claim Acknowledgment", item.name, "report_base64")

@@ -2202,6 +2202,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_payer_identity_projection(registrar, sites_path)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
+    check_audit_publication_retry(registrar, password, sites_path)
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
 
 
@@ -5976,6 +5977,108 @@ def check_audit_boundary(registrar, manager, selection, updated):
     assert after["birth_date"] == updated["birth_date"], "Audit outage committed a value."
     run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
     print("PASS: Attributable encrypted audit evidence, tamper detection and fail-closed API")
+
+def check_audit_publication_retry(registrar, password, sites_path):
+    """Exercise the committed but unconfirmed write through Frappe and MariaDB."""
+    import frappe
+    from frappe import app
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+
+    from open_practice.registry import audit, receipts
+
+    old_name = "Synthetic Audit Pending Before"
+    new_name = "Synthetic Audit Pending After"
+    identity = {
+        "practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Audit Publication Retry"},
+        "birth_date": SYNTHETIC_DOB,
+    }
+    match = api_ok(registrar, "search_candidates", identity)
+    patient = api_ok(registrar, "register_patient", {
+        **identity, "office_id": OFFICE_A, "match_check": match["match_check"],
+        "registration_mode": "new_party", "administrative_sex": "unknown", "preferred_name": old_name,
+    }, key="synthetic-register-audit-publication")
+    patient_id = patient["patient_id"]
+    sites_path = str(Path(sites_path).resolve())
+
+    def saved_state():
+        frappe.init(site=registrar.site, sites_path=sites_path)
+        frappe.connect()
+        try:
+            require_disposable_site(frappe)
+            _, events = audit_fixture_events(frappe)
+            updates = []
+            replays = []
+            for event in events:
+                if patient_id not in event["subjects"]:
+                    continue
+                if event["action"] == "update_patient":
+                    before = audit._decrypt_value(PRACTICE_A, event["values"]["before"])
+                    after = audit._decrypt_value(PRACTICE_A, event["values"]["after"])
+                    updates.append((event["request_id"], event["actor_id"],
+                                    before["preferred_name"], after["preferred_name"]))
+                elif event["action"] == "replay_update_patient":
+                    replays.append(event["actor_id"])
+            try:
+                head = audit.verify_practice(PRACTICE_A)
+            except audit.AuditUnavailable as exc:
+                assert str(exc) == "Registry audit trail differs from the independent anchor."
+                head = None
+            return {
+                "patient": frappe.db.get_value("Registry Patient Role", patient_id,
+                                               ["preferred_name", "revision_token"]),
+                "receipts": frappe.get_all(receipts.TYPE, filters={"patient_id": patient_id},
+                                           pluck="name", order_by="name"),
+                "updates": updates, "replays": replays, "head": head,
+                "anchor": audit._anchor_path(PRACTICE_A).read_bytes(),
+            }
+        finally:
+            frappe.destroy()
+
+    before = saved_state()
+    assert before["head"] is not None and before["patient"] == (old_name, patient["revision"])
+    assert len(before["receipts"]) == 1 and not before["updates"] and not before["replays"]
+    command = {
+        "practice_id": PRACTICE_A, "patient_id": patient_id, "expected_revision": patient["revision"],
+        "changes": {"preferred_name": new_name},
+    }
+    key = "synthetic-update-audit-publication"
+    # Use the real WSGI handler with the fault scoped to this process and one request.
+    with patch.object(app, "_sites_path", sites_path), patch.object(app, "_site", None):
+        interrupted = HttpSession(registrar.base_url, registrar.site, wsgi_client=Client(app.application, Response))
+        interrupted.login(REGISTRAR, password)
+        with patch.object(audit, "_append_checkpoint", side_effect=OSError("synthetic checkpoint publication")) as fault:
+            status, response = interrupted.request(
+                "POST", f"{REGISTRY_API}.update_patient", {"request": command},
+                csrf=interrupted.csrf, idempotency_key=key,
+            )
+        fault.assert_called_once()
+    check_status("unconfirmed registry write", status, 503)
+    assert "no-store" in interrupted.last_headers.get("Cache-Control", "").lower()
+    assert set(response) == {"message"}
+    message = response["message"]
+    assert message["request_id"] and message == {
+        "status": "error", "code": "outcome_indeterminate", "request_id": message["request_id"],
+    }
+
+    pending = saved_state()
+    assert pending["head"] is None and pending["anchor"] == before["anchor"]
+    preferred_name, revision = pending["patient"]
+    assert preferred_name == new_name and revision != patient["revision"]
+    assert len(set(pending["receipts"]) - set(before["receipts"])) == 1
+    assert pending["updates"] == [(message["request_id"], BINDING_A, old_name, new_name)]
+    assert not pending["replays"]
+
+    # The retry uses the running HTTPS service and the original authenticated actor.
+    assert api_ok(registrar, "update_patient", command, key=key) == {"patient_id": patient_id, "revision": revision}
+    api_error(registrar, "update_patient", {**command, "changes": {"preferred_name": old_name}},
+              status=409, code="idempotency_conflict", key=key)
+    reconciled = saved_state()
+    assert reconciled["patient"] == pending["patient"] and reconciled["receipts"] == pending["receipts"]
+    assert reconciled["updates"] == pending["updates"] and reconciled["replays"] == [BINDING_A]
+    assert reconciled["head"] == before["head"] + 2 and reconciled["anchor"].startswith(before["anchor"])
+    print("PASS: An unconfirmed audit write returned 503 and a same-key HTTPS retry anchored the original mutation once")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

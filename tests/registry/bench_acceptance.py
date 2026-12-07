@@ -2649,10 +2649,17 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         assert api_ok(restored_registrar, "resolve_contact_delivery", delivery) == held
 
         worker_runs = []
-        execute_job(restored_site, lambda: worker_runs.append("synthetic worker probe"),
-                    event=None, job_name="synthetic-recovery-worker", kwargs={}, is_async=False)
-        assert worker_runs == ["synthetic worker probe"]
-        frappe.destroy()
+        frappe.init(site=restored_site, sites_path=str(sites_path))
+        frappe.connect()
+        try:
+            execute_job(restored_site, lambda: worker_runs.append("synthetic worker probe"),
+                        event=None, job_name="synthetic-recovery-worker", kwargs={}, is_async=False)
+            assert worker_runs == ["synthetic worker probe"]
+            for charge in (legacy_work, work_id):
+                assert frappe.db.get_value(charge_reconciliation.WORK, charge, "state") == "held"
+            assert audit.verified_checkpoint(practice)[0] > latest_checkpoints[practice]["expected_sequence"]
+        finally:
+            frappe.destroy()
     print("PASS: Encrypted pre-delete backup replays the signed removal under HTTP and job quarantine.")
     print("PASS: Encrypted pre-revocation backup denies the revoked scope and preserves the held delivery.")
     print("PASS: Recovery remains quarantined across the injected migration failure and successful retry.")

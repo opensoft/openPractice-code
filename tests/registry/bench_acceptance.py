@@ -1876,10 +1876,6 @@ if __name__ == PROBE_MODULE:
         elif action in {"seed-patient-lifecycle", "inspect-patient-lifecycle"}:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             if action == "seed-patient-lifecycle":
-                office = frappe.db.get_value("Registry Practice", practice, "primary_office")
-                insert_fixture(frappe, "Registry Staff Grant", "synthetic-office-lifecycle",
-                               roster_binding="synthetic-registered-practice-roster",
-                               capability="patient.lifecycle", role=ROLE, office=office, active=1)
                 insert_fixture(frappe, "Registry Retirement Evidence", "synthetic-lifecycle-evidence",
                                practice=practice, patient=patient_id, source_ref="synthetic-lifecycle-ledger",
                                valid_until=datetime(2099, 1, 1), activity_complete=1, open_balance=1,

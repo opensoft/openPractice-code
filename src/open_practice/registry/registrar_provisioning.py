@@ -2,7 +2,7 @@
 
 import frappe
 
-from . import audit, lifecycle
+from . import audit, lifecycle, same_person
 from .context import RegistryAccessDenied, RegistryActor
 from .practice_binding import OFFICE, PRACTICE
 from .protective_effects import GRANT, ROSTER, _reference
@@ -76,7 +76,8 @@ def provision_registrar(practice_id, registrar_roster, *, operator_roster, appro
         office = scope.primary_office
         operator = _named_human(practice_id, operator_roster)
         registrar = _named_human(practice_id, registrar_roster)
-        if operator.user == registrar.user or operator.party_id == registrar.party_id:
+        if (operator.user == registrar.user
+                or operator.party_id in same_person.protected_members(practice_id, registrar.party_id)):
             raise RegistryAccessDenied(_DENIED)
 
         recipe = {

@@ -1053,6 +1053,11 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
+        elif action == "configure-browser-flu-billing":
+            scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+            assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": scope["practice_id"],
+                                                             "office": scope["office_id"]})
+            configure_novitas_fixture(frappe, scope["practice_id"], patient_id)
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
         elif action == "seed-staff-parent-booking":
@@ -3565,8 +3570,40 @@ def check_candidate_pages(registrar, office_staff, manager):
     print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
 
 
-def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path, password):
+def write_bench_site_config(path, content):
     from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        temporary.write(content)
+    Path(temporary.name).replace(path)
+
+
+def configure_novitas_fixture(frappe, practice_id, patient_id):
+    from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
+
+    require_disposable_site(frappe)
+    roster_path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
+    config_path = Path(frappe.get_site_path("site_config.json"))
+    original = config_path.read_bytes()
+    config = {
+        "open_practice_novitas_test": 1,
+        "open_practice_novitas_roster_mode": "approved-synthetic",
+        "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
+        "open_practice_novitas_registry": {
+            "practice_id": practice_id, "subscribers": {"BILLING-TEST-000001": patient_id},
+        },
+    }
+    with roster_path.open("x", encoding="utf-8") as fixture:
+        fixture.write(SYNTHETIC_ROSTER_CSV)
+    try:
+        write_bench_site_config(config_path, json.dumps({**json.loads(original), **config}).encode("utf-8"))
+    except Exception:
+        roster_path.unlink()
+        raise
+    return config, config_path, original, roster_path
+
+
+def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path, password):
     from unittest import TestCase
 
     import frappe
@@ -3578,7 +3615,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
         verify_novitas_report_import,
     )
     from open_practice.mock_openchart import registry_flu_encounter_reference
-    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV
+    from open_practice.tests.test_billing import FLU_SETTINGS
 
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {"practice_id": scope["practice_id"], "legal_name": {"given": ["EXAMPLE"], "family": "ROSTERTEST"},
@@ -3597,21 +3634,9 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
     try:
-        require_disposable_site(frappe)
-        roster_path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
-        registry = {"practice_id": scope["practice_id"], "subscribers": {"BILLING-TEST-000001": patient["patient_id"]}}
-        config_path = Path(frappe.get_site_path("site_config.json"))
-        original_config = config_path.read_bytes()
-
-        def configure_web(content):
-            with NamedTemporaryFile(dir=config_path.parent, delete=False) as temporary:
-                temporary.write(content)
-            Path(temporary.name).replace(config_path)
-        config = {"open_practice_novitas_test": 1, "open_practice_novitas_roster_mode": "approved-synthetic",
-                  "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
-                  "open_practice_novitas_registry": registry}
-        with roster_path.open("x", encoding="utf-8") as fixture:
-            fixture.write(SYNTHETIC_ROSTER_CSV)
+        config, config_path, original_config, roster_path = configure_novitas_fixture(
+            frappe, scope["practice_id"], patient["patient_id"],
+        )
         try:
             with patch.dict(frappe.conf, config):
                 frappe.set_user("Administrator")
@@ -3626,7 +3651,6 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                     office=scope["office_id"], role=ROLE, active=1,
                 )
                 frappe.db.commit()
-                configure_web(json.dumps({**json.loads(original_config), **config}).encode("utf-8"))
                 # Role writes revoke Frappe sessions. Use fresh sessions for the
                 # authored actors before exercising the normal HTTP boundary.
                 registrar = HttpSession(registrar.base_url, registrar.site)
@@ -3774,7 +3798,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 verify_novitas_report_import(TestCase(), batch, payload, REGISTRAR, OTHER_REGISTRAR)
                 print("PASS: Matching raw 999 and 277CA were retained against the frozen Colorado 837P")
         finally:
-            configure_web(original_config)
+            write_bench_site_config(config_path, original_config)
             roster_path.unlink()
     finally:
         frappe.destroy()

@@ -3882,7 +3882,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 assert frappe.local.response["filecontent"] == payload
                 checks = TestCase()
                 check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
-                verify_novitas_report_import(checks, batch, payload, REGISTRAR, OTHER_REGISTRAR)
+                verify_novitas_report_import(checks, batch.reload(), payload, REGISTRAR, OTHER_REGISTRAR)
                 print("PASS: Matching raw 999 and 277CA were retained against the frozen Colorado 837P")
         finally:
             write_bench_site_config(config_path, original_config)

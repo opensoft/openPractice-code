@@ -2369,7 +2369,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_hard_delete_eligibility(registrar, office_staff, other_staff, manager, sites_path)
     check_hard_delete_removal(registrar, office_staff, manager)
     check_backup_replay(registrar, office_staff, manager, sites_path)
-    check_payer_identity_projection(registrar, office_staff, other_staff, sites_path)
+    check_payer_identity_projection(registrar, office_staff, other_staff, sites_path, password)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -3541,7 +3541,7 @@ def check_candidate_pages(registrar, office_staff, manager):
     print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
 
 
-def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path):
+def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path, password):
     from tempfile import NamedTemporaryFile
     from unittest import TestCase
 
@@ -3603,6 +3603,12 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 )
                 frappe.db.commit()
                 configure_web(json.dumps({**json.loads(original_config), **config}).encode("utf-8"))
+                # Role writes revoke Frappe sessions. Use fresh sessions for the
+                # authored actors before exercising the normal HTTP boundary.
+                registrar = HttpSession(registrar.base_url, registrar.site)
+                registrar.login(REGISTRAR, password)
+                other_staff = HttpSession(other_staff.base_url, other_staff.site)
+                other_staff.login(OTHER_REGISTRAR, password)
 
                 booking = {**scope, "patient_id": patient["patient_id"], "location_id": "alf-bound-fixture",
                            "mode": "in-person", "day": "2026-11-21", "time": "09:10"}

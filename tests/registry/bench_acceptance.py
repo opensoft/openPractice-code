@@ -1924,6 +1924,21 @@ if __name__ == PROBE_MODULE:
                     assert event["actor_id"] == "synthetic-registered-practice-roster"
                     assert event["values"]["before"] and event["values"]["after"]
                 audit.verify_practice(practice)
+        elif action.startswith("inspect-alf-registration:"):
+            location = action.split(":", 1)[1]
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            records = frappe.get_all("Registry Audit Event", filters={"practice": practice}, fields=["metadata"])
+            events = (json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata for row in records)
+            relevant = [event for event in events if location in event["subjects"]]
+            created, = [event for event in relevant if event["action"] == "register_alf_location"]
+            changed, = [event for event in relevant if event["action"] == "set_alf_agreement"]
+            assert created["actor_id"] == changed["actor_id"] == "synthetic-registered-practice-roster"
+            original = audit._decrypt_value(practice, created["values"]["after"])
+            assert original == audit._decrypt_value(practice, changed["values"]["before"])
+            assert original["location_id"] == location and original["contract_status"] == "unknown"
+            revised = audit._decrypt_value(practice, changed["values"]["after"])
+            assert revised == {**original, "contract_status": "contracted", "revision": 2}
+            audit.verify_practice(practice)
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assert practice
@@ -5379,6 +5394,7 @@ def check_bound_patient(registrar, other_staff, setup_only, manager, desk_only):
         "party_id": "synthetic-registered-practice-actor", "relationship": "parent",
     }
     check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only, scope, created["patient_id"])
+    check_alf_registration(registrar, other_staff, setup_only, manager, desk_only, scope, created["patient_id"])
     print("PASS: A staff parent books a routine session under the ordinary scheduling grant")
 
 
@@ -5459,6 +5475,47 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
+
+
+def check_alf_registration(registrar, other_staff, setup_only, manager, desk_only, scope, patient_id):
+    request = {**scope, "label": "Synthetic Workflow ALF", "address": "1 Synthetic Avenue, Denver, CO",
+               "contract_status": "unknown"}
+    for refused in (setup_only, desk_only, other_staff):
+        api_error(refused, "register_alf_location", request, status=403, code="permission_denied")
+    assert api_ok(registrar, "list_alf_locations", scope)["locations"] == []
+    api_error(registrar, "register_alf_location", {**request, "address": ""}, status=400, code="invalid_request")
+    api_error(registrar, "register_alf_location", {**request, "contract_status": "preferred"},
+              status=400, code="invalid_request")
+    registered = api_ok(registrar, "register_alf_location", request)
+    location = registered["location_id"]
+    assert registered == {"location_id": location, "label": request["label"], "address": request["address"],
+                          "contract_status": "unknown", "revision": 1}
+    assert api_ok(registrar, "register_alf_location", {**request, "label": " synthetic  workflow alf "}) == registered
+    api_error(registrar, "register_alf_location", {**request, "contract_status": "contracted"},
+              status=409, code="location_exists")
+    update = {**scope, "location_id": location, "contract_status": "contracted", "expected_revision": 1}
+    other_scope = {"practice_id": PRACTICE_B, "office_id": OFFICE_B}
+    api_error(other_staff, "set_alf_agreement", {**update, **other_scope}, status=404, code="not_found")
+    assert api_ok(other_staff, "list_alf_locations", other_scope)["locations"] == []
+    raw = f"/api/resource/{quote('Registry Session Location', safe='')}/{location}"
+    check_status("raw ALF location denied", manager.request("GET", raw)[0], (403, 404))
+    visit = {**scope, "patient_id": patient_id, "location_id": location, "day": "2026-12-11",
+             "time": "09:10", "mode": "in-person"}
+    original = api_ok(registrar, "book_session", visit)
+    revised = api_ok(registrar, "set_alf_agreement", update)
+    assert revised == {**registered, "contract_status": "contracted", "revision": 2}
+    assert api_ok(registrar, "set_alf_agreement", update) == revised
+    api_error(registrar, "set_alf_agreement", {**update, "contract_status": "no_contract"},
+              status=409, code="stale_revision")
+    assert api_ok(registrar, "list_alf_locations", scope)["locations"] == [revised]
+    assert api_ok(registrar, "book_session", visit) == original
+    remote = api_ok(registrar, "book_session", {**visit, "mode": "telemedicine", "time": "10:10"})
+    assert remote["location_id"] == original["location_id"] == location
+    assert original["location_kind"] == remote["location_kind"] == "alf"
+    assert original["mode"] == "in-person" and remote["mode"] == "telemedicine"
+    api_error(other_staff, "book_session", {**visit, **other_scope}, status=404, code="not_found")
+    run_audit_fixture(manager, "inspect-alf-registration:" + location)
+    print("PASS: Office-scoped ALF registration, agreement audit, and stable in-person and telemedicine bookings")
 
 
 def check_registry_api(registrar, other_staff, manager, setup_only, guest, office_staff, site, sites_path):

@@ -1,8 +1,10 @@
 """Rehearse a source upgrade on a disposable PracticeLab site."""
 
 import argparse
+from base64 import b64decode, b64encode
 from contextlib import contextmanager
 from functools import partial
+from hashlib import sha256
 from html import unescape
 import json
 import os
@@ -29,6 +31,10 @@ OPERATOR = "synthetic.upgrade-admin@example.invalid"
 REGISTRAR = "synthetic.upgrade-registrar@example.invalid"
 APPROVER = "synthetic.upgrade-approver@example.invalid"
 FOREIGN = "synthetic.upgrade-foreign@example.invalid"
+BILLER = "synthetic.upgrade-biller@example.invalid"
+BILLING_REVIEWER = "synthetic.upgrade-billing-reviewer@example.invalid"
+BATCH = "OpenPractice Claim Batch"
+CLAIM_METHOD = "open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch"
 COMPANY = "Synthetic PracticeLab Upgrade Company"
 NPI = "S1992677330"
 RUN_ID = "711cc237137e41e6935166c78bc2d77d"
@@ -54,6 +60,9 @@ def configure_source():
     frappe.db.set_single_value("Website Settings", "disable_signup", 1)
     update_site_config("host_name", ORIGIN)
     update_site_config("open_practice_account_signup", 1)
+    update_site_config("open_practice_novitas_test", 1)
+    update_site_config("open_practice_novitas_roster_mode", "approved-synthetic")
+    update_site_config("open_practice_novitas_roster_approval", "SYNTHETIC-UPGRADE-FIXTURE")
     frappe.db.commit()
 
 
@@ -120,7 +129,54 @@ def signup_and_setup(password):
     return connector.create_or_recover.call_args.args[0]
 
 
-def capture_source(request_id):
+def roster_path():
+    return Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
+
+
+def freeze_source_claim(password):
+    from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ROSTER_CSV, sample_flu_case
+
+    roster_path().touch(mode=0o600, exist_ok=False)
+    roster_path().write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+    settings = frappe.get_single("OpenPractice EDI Settings")
+    settings.update({**FLU_SETTINGS, "first_interchange_control": 740_001})
+    settings.save()
+
+    seed_user(frappe, BILLER, password, role="OpenPractice Test Biller")
+    frappe.get_doc("User", BILLER).add_roles("OpenPractice Billing Evidence")
+    seed_user(frappe, BILLING_REVIEWER, password, role="OpenPractice Test Biller")
+    frappe.set_user(BILLER)
+    values = sample_flu_case("11")
+    for field in ("name", "subscriber_ref", "chart_revision"):
+        values.pop(field)
+    case = frappe.get_doc(doctype="OpenPractice Billing Case", **values).insert().submit()
+    batch = frappe.get_doc(doctype=BATCH, billing_cases=[{"billing_case": case.name}]).insert().submit()
+    batch.portal_reference = "SYNTHETIC-UPGRADE-TRANSMISSION"
+    batch.file_ack = batch.claim_ack = "Accepted"
+    batch.save()
+    assert batch.portal_result == "Accepted"
+    frappe.db.commit()
+    return {field: batch.get(field) for field in (
+        "name", "phi_snapshot_ref", "file_sha256", "interchange_control", "portal_reference",
+    )}
+
+
+def download_claim(browser, batch, expected=200):
+    response = browser.wsgi_client.post(
+        f"/api/method/{CLAIM_METHOD}.download_837p",
+        headers={"X-Frappe-Site-Name": SITE, "Host": SITE, "X-Frappe-CSRF-Token": browser.csrf},
+        json={"name": batch},
+    )
+    try:
+        check_status("historical test 837P download", response.status_code, expected)
+        if expected == 200:
+            assert f"{batch}-TEST.837" in response.headers["Content-Disposition"]
+            return response.get_data()
+    finally:
+        response.close()
+
+
+def capture_source(request_id, claim, outbound):
     before = setup_snapshot()
     assert before["request_id"] == request_id and before["openhr_company"] == COMPANY
     frappe.set_user(OPERATOR)
@@ -140,8 +196,13 @@ def capture_source(request_id):
     run = staffing.latest_completed("T-13", COMPANY)
     assert run["id"] == RUN_ID and run["status"] == "Passed"
     frappe.db.commit()
-    RECEIPT.write_text(json.dumps({"setup": before, "run": run}), encoding="utf-8")
+    assert sha256(outbound).hexdigest() == claim["file_sha256"]
+    assert b"ROSTERTEST" in outbound and b"HI*ABK:Z23~" in outbound and b"SV1*HC:G0008*" in outbound
+    RECEIPT.touch(mode=0o600, exist_ok=False)
+    claim["outbound"] = b64encode(outbound).decode("ascii")
+    RECEIPT.write_text(json.dumps({"setup": before, "run": run, "claim": claim}), encoding="utf-8")
     print("PASS: Baseline signup verified a work email and saved the synthetic setup, Company and T-13 record")
+    print("PASS: Source release froze a synthetic G0008/Z23 claim and recorded its original bytes and digest")
 
 
 def verify_target(replay):
@@ -184,6 +245,69 @@ def verify_target(replay):
         RECEIPT.write_text(json.dumps(receipt), encoding="utf-8")
         print("PASS: Registry migration kept the setup, Company and T-13 record and registered the primary clinic")
         print("PASS: The migrated setup did not grant patient access")
+
+
+def migrated_frozen_claim(replay):
+    claim = json.loads(RECEIPT.read_text(encoding="utf-8"))["claim"]
+    batch = frappe.get_doc(BATCH, claim["name"])
+    for field in ("phi_snapshot_ref", "file_sha256", "interchange_control", "portal_reference"):
+        assert batch.get(field) == claim[field]
+    assert batch.upload_file_sha256 == claim["file_sha256"]
+    assert frappe.db.get_value("OpenPractice Claim PHI Snapshot", claim["phi_snapshot_ref"], "submission") == batch.name
+    assert (batch.file_ack, batch.claim_ack, batch.portal_result) == (
+        "Pending", "Pending", "Awaiting acknowledgments",
+    )
+    assert json.loads(batch.legacy_ack_status) == {
+        "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
+    }
+    assert not frappe.db.exists("OpenPractice Claim Acknowledgment", {"submission": batch.name})
+    if not replay:
+        roster = roster_path()
+        before = roster.read_text(encoding="utf-8")
+        assert "ROSTERTEST" in before
+        roster.write_text(before.replace("ROSTERTEST", "REVISEDTEST"), encoding="utf-8")
+    return claim
+
+
+def verify_frozen_claim(password, claim, replay, sites_path):
+    biller = named_session(BILLER, password)
+    outbound = download_claim(biller, claim["name"])
+    assert outbound == b64decode(claim["outbound"], validate=True)
+    assert sha256(outbound).hexdigest() == claim["file_sha256"]
+    assert b"ROSTERTEST" in outbound and b"REVISEDTEST" not in outbound
+    if not replay:
+        print("PASS: The upgraded exporter reconstructed the exact historical 837P after a live roster edit")
+        return
+
+    from open_practice.tests.test_novitas_ack import response_277, response_999
+
+    download_claim(named_session(BILLING_REVIEWER, password), claim["name"], expected=403)
+    for report, kind, result in (
+        (response_999(outbound), "999", "Awaiting acknowledgments"),
+        (response_277(outbound), "277CA", "Accepted"),
+    ):
+        saved = post(
+            biller, f"{CLAIM_METHOD}.record_novitas_acknowledgment",
+            name=claim["name"], report_base64=b64encode(report).decode("ascii"),
+        )
+        assert (saved["kind"], saved["status"], saved["portal_result"], saved["report_sha256"]) == (
+            kind, "Accepted", result, sha256(report).hexdigest(),
+        )
+    with site_context(sites_path):
+        reports = frappe.get_all(
+            "OpenPractice Claim Acknowledgment",
+            filters={"submission": claim["name"], "portal_reference": claim["portal_reference"],
+                     "outbound_sha256": claim["file_sha256"], "recorded_by": BILLER},
+            pluck="report_type",
+        )
+        assert sorted(reports) == ["277CA", "999"]
+        assert frappe.db.count("OpenPractice Reconstruction Event", {
+            "submission": claim["name"], "file_sha256": claim["file_sha256"], "performed_by": BILLER,
+        }) == 3
+        assert not frappe.db.exists("OpenPractice Reconstruction Event", {
+            "submission": claim["name"], "performed_by": BILLING_REVIEWER,
+        })
+    print("PASS: Migration replay retained audited downloads and correlated synthetic 999 and 277CA for the original claim")
 
 
 def provision_target(password):
@@ -276,9 +400,13 @@ def main():
         if args.phase == "seed":
             with site_context(args.sites_path):
                 configure_source()
-            request_id = signup_and_setup(os.environ["REGISTRY_TEST_PASSWORD"])
+            password = os.environ["REGISTRY_TEST_PASSWORD"]
+            request_id = signup_and_setup(password)
             with site_context(args.sites_path):
-                capture_source(request_id)
+                claim = freeze_source_claim(password)
+            outbound = download_claim(named_session(BILLER, password), claim["name"])
+            with site_context(args.sites_path):
+                capture_source(request_id, claim, outbound)
         elif args.phase == "handoff":
             password = os.environ["REGISTRY_TEST_PASSWORD"]
             with site_context(args.sites_path):
@@ -289,8 +417,11 @@ def main():
 
                 audit.verify_practice(scope[0])
         else:
+            replay = args.phase == "replay"
             with site_context(args.sites_path):
-                verify_target(args.phase == "replay")
+                verify_target(replay)
+                claim = migrated_frozen_claim(replay)
+            verify_frozen_claim(os.environ["REGISTRY_TEST_PASSWORD"], claim, replay, args.sites_path)
 
 
 if __name__ == "__main__":

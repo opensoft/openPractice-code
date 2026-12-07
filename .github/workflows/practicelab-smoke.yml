@@ -108,6 +108,8 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           python -m playwright install --with-deps chromium
           python deploy/practicelab/smoke.py
+      - name: Verify Staffing QA receipt ordering and failure projection on MariaDB
+        run: docker exec practice bench --site practicelab.localhost execute open_practice.practicelab_smoke.verify_staffing_receipts
       - name: Select saved procedures and verify Staffing QA results
         run: python deploy/practicelab/staffing_qa_smoke.py
       - name: Verify self-service practice creation and provider invitation

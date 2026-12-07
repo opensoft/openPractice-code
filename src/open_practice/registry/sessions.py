@@ -2,23 +2,25 @@
 
 from hashlib import sha256
 import json
+from unicodedata import normalize
 
 import frappe
 
 from open_practice import frappe_session_desk as desk
 from open_practice.desk_billing import BILLING_CASE, prepare_registry_mock_billing, registry_mock_subscribers
-from open_practice.session_desk import TransitionConflict
+from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
 from . import audit, lifecycle
 from .frappe_context import authorize_request
-from .practice_binding import CONNECTED
+from .practice_binding import CONNECTED, SESSION_LOCATION
 from .transport import ApiFault, closed_fields, opaque_id
 
 
 CAPABILITY = "session.schedule"
 SCOPE_FIELDS = {"practice_id", "office_id"}
 SESSION_FIELDS = ("name", "registry_patient", "location", "day", "slot", "mode", "events")
+ALF_FIELDS = ("name", "alf_label", "alf_address", "alf_contract_status", "alf_revision")
 
 
 def _scope(payload, practice):
@@ -45,9 +47,101 @@ def _location_rows(office):
                AND practice.setup_source = link.setup_source
              INNER JOIN `tabOpenPractice Practice Setup` AS setup ON setup.name = link.setup_source
             WHERE link.office = %s AND setup.connection_status = %s AND setup.office_name <> ''
+            UNION ALL
+           SELECT link.name AS location_id, link.alf_label AS label, 'alf' AS kind
+             FROM `tabRegistry Session Location` AS link
+            WHERE link.office = %s AND link.alf_key <> ''
             ORDER BY label, location_id""",
-        (office, office, CONNECTED), as_dict=True,
+        (office, office, CONNECTED, office), as_dict=True,
     )
+
+
+def _alf_result(row):
+    return {
+        "location_id": row.name,
+        "label": row.alf_label,
+        "address": row.alf_address,
+        "contract_status": row.alf_contract_status,
+        "revision": row.alf_revision,
+    }
+
+
+def _agreement_status(payload):
+    status = payload["contract_status"]
+    if status not in CONTRACT_STATUSES:
+        raise ApiFault(400, "invalid_request")
+    return status
+
+
+def list_alf_locations(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS)
+    office, actor = _scope(payload, practice)
+    rows = frappe.get_all(
+        SESSION_LOCATION, filters={"office": office, "alf_key": ["is", "set"]},
+        fields=ALF_FIELDS, order_by="alf_label asc, name asc",
+    )
+    audit.record_event(actor, action="list_alf_locations", request_id=request_id, subjects=[office])
+    return {"locations": [_alf_result(row) for row in rows]}
+
+
+def register_alf_location(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"label", "address", "contract_status"})
+    office, actor = _scope(payload, practice)
+    try:
+        label = _location_text(payload, "label", "facility name", 140)
+        address = _location_text(payload, "address", "facility address", 140)
+    except ValueError:
+        raise ApiFault(400, "invalid_request") from None
+    status = _agreement_status(payload)
+    identity = [normalize("NFC", " ".join(value.casefold().split())) for value in (label, address)]
+    key = sha256(json.dumps(identity).encode()).hexdigest()
+    # The versioned API holds the practice row lock until this write and its audit commit.
+    existing = frappe.db.get_value(SESSION_LOCATION, {"office": office, "alf_key": key}, ALF_FIELDS,
+                                   as_dict=True, for_update=True)
+    if existing:
+        if existing.alf_contract_status != status:
+            raise ApiFault(409, "location_exists")
+        audit.record_event(actor, action="replay_register_alf_location", request_id=request_id,
+                           subjects=[office, existing.name])
+        return _alf_result(existing)
+    row = frappe.get_doc(
+        doctype=SESSION_LOCATION, office=office, alf_key=key, alf_label=label, alf_address=address,
+        alf_contract_status=status, alf_revision=1,
+    ).insert(ignore_permissions=True)
+    result = _alf_result(row)
+    audit.record_event(actor, action="register_alf_location", request_id=request_id,
+                       subjects=[office, row.name], after=result)
+    return result
+
+
+def set_alf_agreement(payload, practice, request_id):
+    closed_fields(payload, SCOPE_FIELDS | {"location_id", "expected_revision", "contract_status"})
+    office, actor = _scope(payload, practice)
+    location = opaque_id(payload["location_id"])
+    revision = payload["expected_revision"]
+    if type(revision) is not int or revision < 1:
+        raise ApiFault(400, "invalid_request")
+    status = _agreement_status(payload)
+    row = frappe.db.get_value(
+        SESSION_LOCATION, {"name": location, "office": office, "alf_key": ["is", "set"]},
+        ALF_FIELDS, as_dict=True, for_update=True,
+    )
+    if not row:
+        raise ApiFault(404, "not_found")
+    before = _alf_result(row)
+    if status == row.alf_contract_status:
+        audit.record_event(actor, action="replay_set_alf_agreement", request_id=request_id,
+                           subjects=[office, location])
+        return before
+    if revision != row.alf_revision:
+        raise ApiFault(409, "stale_revision")
+    updates = {"alf_contract_status": status, "alf_revision": revision + 1}
+    frappe.db.set_value(SESSION_LOCATION, location, updates)
+    row.update(updates)
+    result = _alf_result(row)
+    audit.record_event(actor, action="set_alf_agreement", request_id=request_id,
+                       subjects=[office, location], before=before, after=result)
+    return result
 
 
 def _project(row, location_kind=None):

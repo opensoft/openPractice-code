@@ -9,6 +9,57 @@ import 'package:registry_staff/registry_api.dart';
 import 'package:registry_staff/workspace.dart';
 
 void main() {
+  testWidgets('office schedulers can open assisted living locations', (
+    tester,
+  ) async {
+    const scope = {
+      'practice_id': 'synthetic-practice',
+      'office_id': 'synthetic-office',
+    };
+    final api = RegistryApi(
+      MockClient((request) async {
+        final operation = request.url.path.split('.').last;
+        final Record result;
+        switch (operation) {
+          case 'staff_contexts':
+            result = {
+              'contexts': [
+                {
+                  ...scope,
+                  'practice_label': 'Synthetic Practice',
+                  'office_label': 'Synthetic Office',
+                  'can_schedule': true,
+                  'can_search': false,
+                },
+              ],
+            };
+          case 'list_alf_locations':
+            expect(jsonDecode(request.body), {'request': scope});
+            result = {'locations': []};
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Manage assisted living facilities'));
+    await tester.pumpAndSettle();
+    expect(find.text('Register ALF'), findsOneWidget);
+  });
+
   testWidgets('a wrapped synthetic session opens its saved flu billing case', (
     tester,
   ) async {

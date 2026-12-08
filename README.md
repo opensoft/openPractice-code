@@ -148,6 +148,11 @@ bench --site test.localhost install-app open_practice
    `Accepted` once every submitted claim has a matching acceptance in the
    277CA. This is a front-end claim acknowledgment.
 
+   If Novitas returns a TA1 interchange rejection, import the original TA1
+   with the same action. Desk records the rejection code against the frozen
+   export and shows **Not generated** for the 999 and 277CA. [Novitas TA1
+   guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00004762)
+
 [Novitas JH 837P companion guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00198701) · [Novitasphere upload instructions](https://www.novitas-solutions.com/webcenter/portal/MedicareJL/pagebyid?contentId=00027493)
 
 For a registry-linked PracticeLab flu test, book and wrap an in-person session for a patient

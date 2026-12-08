@@ -17,7 +17,7 @@ from open_practice.patches.archive_manual_novitas_acknowledgments import execute
 from open_practice.site import load_site_roster
 from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
 
-from open_practice.tests.test_novitas_ack import response_277, response_999
+from open_practice.tests.test_novitas_ack import response_277, response_999, response_ta1
 
 
 class TestOpenPracticeClaimBatch(FrappeTestCase):
@@ -127,6 +127,13 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         with self.assertRaises(frappe.ValidationError):
             duplicate.submit()
 
+        # Use the same frozen fixture for both possible responses from the portal.
+        frappe.db.savepoint("ta1_rehearsal")
+        try:
+            verify_ta1_report_import(self, batch, payload, biller.name, reviewer.name)
+        finally:
+            frappe.db.rollback(save_point="ta1_rehearsal")
+            batch.reload()
         verify_novitas_report_import(self, batch, payload, biller.name, reviewer.name)
 
         roster_path.write_text(revised_roster_csv, encoding="utf-8")
@@ -175,6 +182,47 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertTrue(all(event.performed_by == biller.name and event.file_sha256 == digest for event in events))
 
 
+def verify_ta1_report_import(checks, batch, payload, biller, reviewer):
+    raw_ta1 = response_ta1(payload)
+    encoded = b64encode(raw_ta1).decode("ascii")
+    with checks.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
+        record_novitas_acknowledgment(batch.name, encoded)
+    batch.portal_reference = "TEST-TRANSMISSION-TA1"
+    batch.save()
+
+    other = raw_ta1.replace(f"TA1*{batch.interchange_control}*".encode(), b"TA1*999999999*", 1)
+    with checks.assertRaisesRegex(frappe.ValidationError, "control number, date and time"):
+        record_novitas_acknowledgment(batch.name, b64encode(other).decode("ascii"))
+    checks.assertEqual(batch.reload().portal_result, "Awaiting acknowledgments")
+
+    frappe.set_user(reviewer)
+    try:
+        with patch.dict(frappe.flags, in_test=False), checks.assertRaises(frappe.PermissionError):
+            record_novitas_acknowledgment(batch.name, encoded)
+    finally:
+        frappe.set_user(biller)
+
+    receipt = record_novitas_acknowledgment(batch.name, encoded)
+    checks.assertEqual((receipt["kind"], receipt["status"], receipt["scope"], receipt["portal_result"]),
+                       ("TA1", "Rejected", "interchange", "Rejected"))
+    checks.assertEqual(record_novitas_acknowledgment(batch.name, encoded), receipt)
+    checks.assertEqual((batch.reload().interchange_error_code, batch.file_ack, batch.claim_ack),
+                       ("024", "Not generated", "Not generated"))
+    for incompatible in (response_999(payload), response_277(payload)):
+        with checks.assertRaisesRegex(frappe.ValidationError, "cannot accompany"):
+            record_novitas_acknowledgment(batch.name, b64encode(incompatible).decode("ascii"))
+    [evidence] = frappe.get_all(
+        "OpenPractice Claim Acknowledgment", filters={"submission": batch.name},
+        fields=["name", "report_base64", "portal_reference", "outbound_sha256", "report_sha256", "recorded_by"],
+    )
+    checks.assertEqual((evidence.report_base64, evidence.report_sha256), (encoded, sha256(raw_ta1).hexdigest()))
+    checks.assertEqual((evidence.portal_reference, evidence.outbound_sha256, evidence.recorded_by),
+                       (batch.portal_reference, sha256(payload).hexdigest(), biller))
+    with checks.assertRaises(frappe.PermissionError):
+        frappe.get_doc("OpenPractice Claim Acknowledgment", evidence.name).check_permission("read")
+    print("PASS: A matching rejected TA1 retained the original report and stopped downstream acknowledgments.")
+
+
 def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     digest = sha256(payload).hexdigest()
     def record(raw):
@@ -212,6 +260,8 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     received = record(ack_999)
     checks.assertEqual(received["portal_result"], "Awaiting acknowledgments")
     checks.assertEqual(record(ack_999), received)
+    with checks.assertRaisesRegex(frappe.ValidationError, "cannot accompany"):
+        record(response_ta1(payload))
     file_evidence_name = frappe.db.get_value(
         "OpenPractice Claim Acknowledgment", {"submission": batch.name, "report_type": "999"}, "name",
     )

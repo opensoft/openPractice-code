@@ -12,6 +12,7 @@
     "phi_snapshot_ref",
     "portal_reference",
     "upload_file_sha256",
+    "interchange_error_code",
     "file_ack",
     "claim_ack",
     "portal_result",
@@ -77,10 +78,18 @@
       "no_copy": 1
     },
     {
+      "fieldname": "interchange_error_code",
+      "label": "TA1 interchange rejection code",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "allow_on_submit": 1,
+      "no_copy": 1
+    },
+    {
       "fieldname": "file_ack",
       "label": "999 file acknowledgment",
       "fieldtype": "Select",
-      "options": "Pending\nAccepted\nAccepted with errors\nRejected",
+      "options": "Pending\nAccepted\nAccepted with errors\nRejected\nNot generated",
       "default": "Pending",
       "allow_on_submit": 1,
       "no_copy": 1,
@@ -90,7 +99,7 @@
       "fieldname": "claim_ack",
       "label": "277CA claim acknowledgment",
       "fieldtype": "Select",
-      "options": "Pending\nAccepted\nRejected",
+      "options": "Pending\nAccepted\nRejected\nNot generated",
       "default": "Pending",
       "allow_on_submit": 1,
       "no_copy": 1,

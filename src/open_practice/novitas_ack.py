@@ -19,6 +19,7 @@ class Acknowledgment:
     status: str
     scope: str
     report_sha256: str
+    note_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,7 @@ class _Transaction:
     body: list[list[str]]
 
 
-def _read_transaction(payload):
+def _read_interchange(payload):
     try:
         text = payload.decode("ascii")
     except UnicodeDecodeError:
@@ -46,22 +47,44 @@ def _read_transaction(payload):
                    for char in (element, repetition, component, terminator))):
         raise ValueError("The X12 interchange delimiters are invalid.")
     *parts, remainder = text.split(terminator)
-    if remainder.strip("\r\n") or len(parts) < 6:
+    if remainder.strip("\r\n") or len(parts) < 3:
         raise ValueError("The X12 interchange is incomplete.")
     segments = [part.strip("\r\n").split(element) for part in parts]
-    isa, gs, st, *body, se, ge, iea = segments
-    if (len(isa) != 17 or isa[16] != component or isa[12] != "00501" or len(gs) != 9 or len(st) != 4
-            or len(se) != 3 or len(ge) != 3 or len(iea) != 3
-            or [isa[0], gs[0], st[0], se[0], ge[0], iea[0]] != ["ISA", "GS", "ST", "SE", "GE", "IEA"]
+    isa, *contents, iea = segments
+    if (len(isa) != 17 or isa[0] != "ISA" or isa[16] != component or isa[12] != "00501"
+            or not re.fullmatch(r"[0-9]{9}", isa[13]) or len(iea) != 3
+            or iea[0] != "IEA" or iea[2] != isa[13]):
+        raise ValueError("The X12 interchange envelope is invalid.")
+    return isa, contents, iea
+
+
+def _read_transaction(isa, contents, iea):
+    if len(contents) < 4:
+        raise ValueError("The X12 interchange is incomplete.")
+    gs, st, *body, se, ge = contents
+    if (len(gs) != 9 or len(st) != 4 or len(se) != 3 or len(ge) != 3
+            or [gs[0], st[0], se[0], ge[0]] != ["GS", "ST", "SE", "GE"]
             or any(not re.fullmatch(r"[A-Z0-9]{2,3}", row[0]) or row[0] in _ENVELOPE_TAGS for row in body)
-            or se[2] != st[2] or ge[1:] != ["1", gs[6]] or iea[1:] != ["1", isa[13]]
+            or se[2] != st[2] or ge[1:] != ["1", gs[6]] or iea[1] != "1"
             or not re.fullmatch(r"[0-9]{1,9}", se[1]) or int(se[1]) != len(body) + 2
-            or not re.fullmatch(r"[0-9]{1,9}", gs[6]) or not re.fullmatch(r"[0-9]{9}", isa[13])
+            or not re.fullmatch(r"[0-9]{1,9}", gs[6])
             or not gs[2] or not gs[3] or not re.fullmatch(r"[A-Z0-9]{4,9}", st[2])):
         raise ValueError("The X12 evidence must contain one valid group and transaction.")
     if (gs[1], st[3]) != _VALID_GROUPS.get(st[1]) or gs[8] != st[3]:
         raise ValueError("The X12 acknowledgment type or version is unsupported.")
-    return _Transaction(st[1], (gs[2], gs[3]), gs[6], st[2], st[3], isa[15], component, body)
+    return _Transaction(st[1], (gs[2], gs[3]), gs[6], st[2], st[3], isa[15], isa[16], body)
+
+
+def _ta1_status(outbound_isa, report_isa, contents, iea, digest):
+    if (len(contents) != 1 or iea[1] != "0" or report_isa[15] != "T"
+            or [report_isa[6], report_isa[8]] != [outbound_isa[8], outbound_isa[6]]):
+        raise ValueError("The TA1 does not match the frozen Colorado test interchange.")
+    row = contents[0]
+    if len(row) != 6 or row[1:4] != [outbound_isa[13], outbound_isa[9], outbound_isa[10]]:
+        raise ValueError("The TA1 control number, date and time must match the frozen submission.")
+    if row[4] != "R" or not re.fullmatch(r"[0-9]{3}", row[5]) or row[5] == "000":
+        raise ValueError("Supply a TA1 reporting an interchange rejection with an error code.")
+    return Acknowledgment("TA1", "Rejected", "interchange", digest, row[5])
 
 
 def _one(segments, name, minimum_fields):
@@ -241,15 +264,20 @@ def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowl
     """Match one returned interchange without exposing subscriber or claim identifiers."""
     if not raw_report or len(raw_report) > MAX_REPORT_BYTES:
         raise ValueError("The X12 report is empty or too large.")
-    outbound = _read_transaction(outbound_837p)
-    report = _read_transaction(raw_report)
-    if (outbound.kind != "837" or outbound.usage != "T" or outbound.parties[1] != "04112"
-            or report.usage != "T" or report.parties != outbound.parties[::-1]):
+    outbound_isa, outbound_contents, outbound_iea = _read_interchange(outbound_837p)
+    outbound = _read_transaction(outbound_isa, outbound_contents, outbound_iea)
+    if outbound.kind != "837" or outbound.usage != "T" or outbound.parties[1] != "04112":
         raise ValueError("The X12 evidence does not match the Colorado test trading partners.")
     digest = sha256(raw_report).hexdigest()
+    report_isa, contents, iea = _read_interchange(raw_report)
+    if contents[0][0] == "TA1":
+        return _ta1_status(outbound_isa, report_isa, contents, iea, digest)
+    report = _read_transaction(report_isa, contents, iea)
+    if report.usage != "T" or report.parties != outbound.parties[::-1]:
+        raise ValueError("The X12 evidence does not match the Colorado test trading partners.")
     if report.kind == "999":
         return Acknowledgment("999", _file_status(outbound, report), "group", digest)
     if report.kind == "277":
         status, scope = _claim_status(outbound, report)
         return Acknowledgment("277CA", status, scope, digest)
-    raise ValueError("Supply a 999 or 277CA acknowledgment.")
+    raise ValueError("Supply a rejected TA1, a 999 or a 277CA acknowledgment.")

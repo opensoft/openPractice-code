@@ -29,6 +29,15 @@ def response_999(outbound, *, code="A", transaction=False):
     return wrap_report(outbound, body, version="005010X231A1", group="FA")
 
 
+def response_ta1(outbound, *, status="R", code="024"):
+    isa, *_ = parse(outbound.decode("ascii"))
+    envelope = list(isa)
+    envelope[5:9] = isa[7:9] + isa[5:7]
+    envelope[13:15] = ["000000611", "0"]
+    segments = [envelope, ("TA1", isa[13], isa[9], isa[10], status, code), ("IEA", "0", envelope[13])]
+    return ("~\r\n".join("*".join(row) for row in segments) + "~\r\n").encode("ascii")
+
+
 def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_rejection=False,
                  provider_status=True, provider_tax_id=None, summary_counts=False,
                  delimiter="*", component=":", terminator="~"):
@@ -74,6 +83,28 @@ class NovitasAcknowledgmentTest(TestCase):
         self.outbound = build_test_batch(FLU_SETTINGS, [case], control_number=121, now=NOW)
         self.claim_id = case["name"]
         self.next_outbound = build_test_batch(FLU_SETTINGS, [case], control_number=122, now=NOW)
+
+    def test_matches_ta1_rejection_to_the_frozen_test_interchange(self):
+        report = response_ta1(self.outbound)
+        result = correlate_acknowledgment(self.outbound, report)
+        self.assertEqual((result.kind, result.status, result.scope, result.note_code, result.report_sha256),
+                         ("TA1", "Rejected", "interchange", "024", sha256(report).hexdigest()))
+
+    def test_ta1_refuses_other_interchanges_and_unconfirmed_rejection(self):
+        report = response_ta1(self.outbound)
+        for invalid in (
+            response_ta1(self.next_outbound),
+            report.replace(b"*1030*R*", b"*1031*R*"),
+            report.replace(b"DEMOCO01", b"OTHERCO1"),
+            report.replace(b"*0*T*:", b"*0*P*:"),
+            report.replace(b"IEA*0*000000611", b"IEA*1*000000611"),
+            report.replace(b"IEA*0*000000611", b"IEA*0*000000612"),
+            response_ta1(self.outbound, status="A", code="000"),
+            response_ta1(self.outbound, code="000"),
+        ):
+            self.assertNotEqual(invalid, report)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                correlate_acknowledgment(self.outbound, invalid)
 
     def test_matches_group_and_optional_transaction_in_999(self):
         for code, transaction, status in (

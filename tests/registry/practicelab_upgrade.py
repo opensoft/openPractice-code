@@ -3,6 +3,7 @@
 import argparse
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
+from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from html import unescape
@@ -41,6 +42,10 @@ RUN_ID = "711cc237137e41e6935166c78bc2d77d"
 RECEIPT = Path("/tmp/practicelab-registry-upgrade.json")
 SIGNUP = "open_practice.frappe_account_signup"
 ONBOARDING = "open_practice.frappe_practice_onboarding"
+PROCEDURE = {
+    "day": "2026-12-23", "time": "09:10", "visit_type": "procedure-rn-10",
+    "location": "clinic", "location_kind": "clinic", "mode": "in-person",
+}
 
 
 def setup_snapshot():
@@ -177,6 +182,9 @@ def download_claim(browser, batch, expected=200):
 
 
 def capture_source(request_id, claim, outbound):
+    from open_practice import frappe_session_desk as desk
+
+    desk._book(dict(PROCEDURE, patient="demo-01"))
     before = setup_snapshot()
     assert before["request_id"] == request_id and before["openhr_company"] == COMPANY
     frappe.set_user(OPERATOR)
@@ -245,6 +253,33 @@ def verify_target(replay):
         RECEIPT.write_text(json.dumps(receipt), encoding="utf-8")
         print("PASS: Registry migration kept the setup, Company and T-13 record and registered the primary clinic")
         print("PASS: The migrated setup did not grant patient access")
+
+
+def verify_booked_staffing_windows(replay):
+    from open_practice import frappe_session_desk as desk
+    from open_practice.session_desk_staffing import PROCEDURE_VISIT, VISIT_REQUIREMENTS
+    from open_practice.staffing_demand import StaffingWindow
+
+    original = desk._book(dict(PROCEDURE, patient="demo-02"))
+    legacy = desk._book(dict(PROCEDURE, patient="demo-01"))
+    assert not frappe.db.get_value(desk.APPOINTMENT, legacy["id"], "staffing_windows")
+    assert frappe.db.get_value(desk.APPOINTMENT, original["id"], "staffing_windows")
+    revised = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=15)),)
+    with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: revised}):
+        retried = desk._book(dict(PROCEDURE, patient="demo-02"))
+        assert retried["id"] == original["id"]
+        new = desk._book(dict(PROCEDURE, patient="demo-03", time="10:10"))
+        report, = desk._read(f"/api/staffing/{PROCEDURE['day']}")
+    prior_window, new_window = report["demand"]
+    assert set(prior_window["booking_ids"]) == {original["id"], legacy["id"]}
+    assert (prior_window["starts_at"][11:16], prior_window["ends_at"][11:16],
+            prior_window["headcount"], prior_window["staff_minutes"]) == ("09:10", "09:20", 2, 20)
+    assert new_window["booking_ids"] == [new["id"]]
+    assert (new_window["starts_at"][11:16], new_window["ends_at"][11:16],
+            new_window["staff_minutes"]) == ("10:05", "10:25", 20)
+    frappe.db.commit()
+    phase = "migration replay" if replay else "first migration"
+    print(f"PASS: Booked and legacy AP-10 staffing windows survived a visit definition change after {phase}")
 
 
 def migrated_frozen_claim(replay):
@@ -420,6 +455,7 @@ def main():
             replay = args.phase == "replay"
             with site_context(args.sites_path):
                 verify_target(replay)
+                verify_booked_staffing_windows(replay)
                 claim = migrated_frozen_claim(replay)
             verify_frozen_claim(os.environ["REGISTRY_TEST_PASSWORD"], claim, replay, args.sites_path)
 

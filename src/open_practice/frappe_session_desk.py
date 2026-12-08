@@ -18,7 +18,9 @@ from open_practice.session_desk import (
     SITE_FIELDS, STAGES, TransitionConflict, _address_values, _appointment, _event, _facility,
     _insurance_values, _location_reference, _location_text, _patient_values, _site_values,
 )
-from open_practice.session_desk_staffing import STANDARD_VISIT, STAFFING_ROUTE, staffing_date, staffing_report, visit_type
+from open_practice.session_desk_staffing import (
+    STANDARD_VISIT, STAFFING_ROUTE, capture_staffing_windows, staffing_date, staffing_report, visit_type,
+)
 
 
 ROLE = "OpenPractice Scheduler"
@@ -324,7 +326,8 @@ def save_session_booking(reference, booking):
             raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
     else:
         event = {**_event("scheduled"), "recorded_by": frappe.session.user}
-        _insert(APPOINTMENT, reference, **booking, events=json.dumps([event]))
+        windows = capture_staffing_windows(booking.get("visit_type") or STANDARD_VISIT)
+        _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, events=json.dumps([event]))
 
 
 def advance_session_row(row, values):
@@ -384,7 +387,7 @@ def _read(route):
                                   order_by="day asc, slot asc, creation asc"))
     if match := re.fullmatch(STAFFING_ROUTE, route):
         day = staffing_date(match[1])
-        rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type"), filters={
+        rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type", "staffing_windows"), filters={
             **LEGACY_APPOINTMENT,
             "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
         })

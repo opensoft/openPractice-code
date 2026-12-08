@@ -1,5 +1,6 @@
 """Project saved Session Desk visits into the staffing engines."""
 
+import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
@@ -13,10 +14,33 @@ SCHEDULE_ZONE = ZoneInfo("America/Denver")
 STAFFING_ROUTE = r"/api/staffing/([0-9]{4}-[0-9]{2}-[0-9]{2})"
 STANDARD_VISIT = "standard"
 PROCEDURE_VISIT = "procedure-rn-10"
-VISIT_REQUIREMENTS = {
+LEGACY_VISIT_REQUIREMENTS = {
     STANDARD_VISIT: (),
     PROCEDURE_VISIT: (StaffingWindow("RN", "procedure-qualified", timedelta(), timedelta(minutes=10)),),
 }
+VISIT_REQUIREMENTS = LEGACY_VISIT_REQUIREMENTS.copy()
+MICROSECOND = timedelta(microseconds=1)
+
+
+def capture_staffing_windows(visit):
+    """Serialize the current requirements once, when the booking is inserted."""
+    return json.dumps([
+        [window.role, window.qualification, window.start_offset // MICROSECOND,
+         window.end_offset // MICROSECOND, window.headcount]
+        for window in VISIT_REQUIREMENTS[visit]
+    ])
+
+
+def _booked_windows(row):
+    snapshot = dict(row).get("staffing_windows")
+    if not snapshot:
+        # Earlier bookings used these fixed, shipped definitions.
+        return LEGACY_VISIT_REQUIREMENTS[row["visit_type"] or STANDARD_VISIT]
+    return tuple(
+        StaffingWindow(role, qualification, timedelta(microseconds=start),
+                       timedelta(microseconds=end), headcount)
+        for role, qualification, start, end, headcount in json.loads(snapshot)
+    )
 
 
 def visit_type(values):
@@ -111,7 +135,7 @@ def demand_for_bookings(bookings):
     """Project saved Session Desk fields using the configured visit requirements."""
     candidates = []
     for row in bookings:
-        windows = VISIT_REQUIREMENTS[row["visit_type"] or STANDARD_VISIT]
+        windows = _booked_windows(row)
         if windows:
             starts = _booking_start(row["day"], row["slot"])
             candidates.append(BookedAppointment(str(row["name"]), row["location"], starts, windows))

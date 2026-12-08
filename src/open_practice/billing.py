@@ -11,6 +11,7 @@ from open_practice.test_subscriber_roster import get_test_subscriber
 
 
 PAYER_ID = "04112"
+_BILLING_BOX_ADDRESS = re.compile(r"(?:P\.? *O\.? *BOX|POST[ -]+OFFICE +BOX|LOCK[ -]*(?:BOX|BIN))\b")
 
 
 def _field(values, key, pattern=r"[ -~]+", limit=60):
@@ -194,6 +195,8 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None, reg
     if entity == "ORGANIZATION" and tax_type != "EI":
         raise ValueError("An organization must use an EIN.")
     address = _address(settings)
+    if _BILLING_BOX_ADDRESS.match(address["address"]):
+        raise ValueError("Enter the billing provider's physical street address.")
     if address["state"] != "CO" or len(address["zip"]) != 9:
         raise ValueError("Enter the Colorado billing provider address with its nine-digit ZIP code.")
     billing = {

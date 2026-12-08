@@ -172,6 +172,30 @@ class BillingTest(TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"{role} NPI has an invalid check digit"):
                 build_test_batch({**FLU_SETTINGS, field: npi}, [sample_flu_case("60")], control_number=121, now=NOW)
 
+    def test_new_colorado_batch_requires_a_physical_billing_provider_address(self):
+        options = {"control_number": 121, "now": NOW}
+        case = sample_flu_case("60")
+        for address in (" p.o. box 200 ", "PO BOX 200", "P O BOX 200", "POST OFFICE BOX 200",
+                        "POST-OFFICE BOX 200", "LOCK BOX 200", "LOCKBOX 200", "LOCK BIN 200"):
+            with self.subTest(address=address), self.assertRaisesRegex(
+                ValueError, "billing provider's physical street address",
+            ):
+                build_test_batch({**FLU_SETTINGS, "address": address}, [case], **options)
+
+        payload = build_test_batch({**FLU_SETTINGS, "address": "100 BOX CANYON RD"}, [case], **options)
+        self.assertIn(b"N3*100 BOX CANYON RD~", payload)
+
+    def test_legacy_frozen_claim_keeps_its_original_bytes_after_address_validation(self):
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["billing_provider"]["address"] = "P.O. BOX 200"
+        billing, restricted = freeze_837p(data, **options)
+
+        reconstructed = render_frozen_837p(billing, restricted)
+        self.assertIn(b"N3*P.O. BOX 200~", reconstructed)
+        self.assertEqual(sha256(reconstructed).hexdigest(),
+                         "f70ef74bd1c744ff85bfd169031e71cfb4d768f52e5d1428a2ea916a2458e5cb")
+
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_npi_validation(self):
         options = {"control_number": 121, "now": NOW}
         data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)

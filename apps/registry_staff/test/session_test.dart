@@ -63,6 +63,33 @@ void main() {
     },
   );
 
+  test('explains why booking and arrival were refused', () async {
+    final api = RegistryApi(
+      MockClient(
+        (_) async => http.Response(
+          '{"message":{"status":"error","code":"patient_inactive"}}',
+          409,
+        ),
+      ),
+      'csrf',
+    );
+    for (final operation in ['book_session', 'advance_session']) {
+      await expectLater(
+        api.call(operation, {}),
+        throwsA(
+          isA<RegistryFailure>()
+              .having((failure) => failure.code, 'code', 'patient_inactive')
+              .having((failure) => failure.accessLost, 'access lost', isFalse)
+              .having(
+                (failure) => failure.message,
+                'message',
+                'The patient record was inactive on the session date.',
+              ),
+        ),
+      );
+    }
+  });
+
   test('rejects an absolute or unexpected API operation', () async {
     final api = RegistryApi(
       MockClient((_) async => throw StateError('unexpected request')),

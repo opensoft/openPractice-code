@@ -4219,6 +4219,14 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     patient = {"practice_id": scope["practice_id"], "patient_id": patient_id}
     original = api_ok(registrar, "read_patient", patient)
+    locations = api_ok(registrar, "list_sessions", {**scope, "day": "2025-02-16"})["locations"]
+    location = next(row["location_id"] for row in locations if row["kind"] == "clinic")
+    booking = {**scope, "patient_id": patient_id, "location_id": location,
+               "mode": "in-person", "time": "16:10"}
+    future_day = "2025-02-18"
+    future_visit = api_ok(registrar, "book_session", {**booking, "day": future_day})
+    arrival = {**scope, "appointment_id": future_visit["appointment_id"], "stage": "scheduled"}
+
     command = {**patient, "expected_revision": original["revision"],
                "effective_on": "2025-02-16", "reason_code": "deceased"}
     api_error(ungranted, "deactivate_patient", command, status=403, code="permission_denied",
@@ -4237,10 +4245,9 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     api_error(registrar, "deactivate_patient", {**command, "reason_code": "other"}, status=409,
               code="idempotency_conflict", key="synthetic-lifecycle-deactivate")
 
-    locations = api_ok(registrar, "list_sessions", {**scope, "day": "2025-02-16"})["locations"]
-    location = next(row["location_id"] for row in locations if row["kind"] == "clinic")
-    booking = {**scope, "patient_id": patient_id, "location_id": location,
-               "mode": "in-person", "time": "16:10"}
+    api_error(registrar, "advance_session", arrival, status=409, code="patient_inactive")
+    listed = api_ok(registrar, "list_sessions", {**scope, "day": future_day})["sessions"]
+    assert future_visit in listed, "Refused arrival changed or removed the booked session."
     for day in ("2025-02-14", "2025-02-16"):
         visit = api_ok(registrar, "book_session", {**booking, "day": day})
         assert visit["patient_id"] == patient_id
@@ -4256,7 +4263,10 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     restored = api_ok(registrar, "reactivate_patient", restoration, key="synthetic-lifecycle-reactivate")
     assert restored["active"] and restored["patient_id"] == patient_id and restored["revision"] != inactive["revision"]
     assert api_ok(registrar, "reactivate_patient", restoration, key="synthetic-lifecycle-reactivate") == restored
-    api_ok(registrar, "book_session", {**booking, "day": "2025-02-18"})
+    assert api_ok(registrar, "book_session", {**booking, "day": future_day}) == future_visit
+    available = api_ok(registrar, "advance_session", arrival)
+    assert available["appointment_id"] == future_visit["appointment_id"]
+    assert available["stage"] == "available" and not available["ready_for_billing"]
     api_error(registrar, "book_session", {**booking, "day": "2025-02-17"}, status=409, code="patient_inactive")
     assert assess_fixture_charge(biller, "lifecycle-after-cutoff")["status"] == "patient_inactive"
     history = api_ok(registrar, "read_patient", {**patient, "include_history": True})["lifecycle_history"]
@@ -4267,6 +4277,7 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     child = api_ok(registrar, "read_patient", {**patient, "patient_id": GUARANTOR_CHILD})
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-patient-lifecycle", patient_id=patient_id)
+    print("PASS: Deactivation refuses arrival without removing the booking; reactivation restores the same session")
     print("PASS: Dated lifecycle preserves activity, ledger evidence and distinct roles with anchored attribution")
 
 

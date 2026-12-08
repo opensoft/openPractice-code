@@ -107,6 +107,8 @@ class RegistryApi {
           'This facility is already registered. Edit its agreement below.',
         'session_conflict' =>
           'This session has moved on. Load sessions to see its current status.',
+        'patient_inactive' =>
+          'The patient record was inactive on the session date.',
         'chart_confirmation_required' =>
           'Confirm chart completion before wrapping up.',
         'stale_revision' =>

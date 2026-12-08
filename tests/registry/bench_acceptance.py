@@ -4028,11 +4028,21 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     batch.portal_reference = reference
     batch.save()
     file_report = response_999(payload)
-    claim_report = response_277(payload, rejected={cases[-1]})
+    claim_report = response_277(payload, rejected={cases[-1]}, summary_counts=True)
     file_ack = record_novitas_acknowledgment(batch.name, b64encode(file_report).decode("ascii"))
     assert (file_ack["kind"], file_ack["portal_result"]) == ("999", "Awaiting acknowledgments")
+    contradictory = response_277(payload, summary_counts=True).replace(
+        b"QTY*90*25~\r\nQTY*AA*0~", b"QTY*90*24~\r\nQTY*AA*1~",
+    )
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "277CA claim quantities"):
+        record_novitas_acknowledgment(batch.name, b64encode(contradictory).decode("ascii"))
+    batch.reload()
+    assert (batch.file_ack, batch.claim_ack, batch.portal_result) == ("Accepted", "Pending", "Awaiting acknowledgments")
+    assert not frappe.db.exists("OpenPractice Claim Acknowledgment", {"submission": batch.name, "report_type": "277CA"})
+
     claim_ack = record_novitas_acknowledgment(batch.name, b64encode(claim_report).decode("ascii"))
     assert (claim_ack["kind"], claim_ack["portal_result"]) == ("277CA", "Rejected")
+    assert record_novitas_acknowledgment(batch.name, b64encode(claim_report).decode("ascii")) == claim_ack
     batch.reload()
     assert (batch.portal_reference, batch.upload_file_sha256, batch.file_ack, batch.claim_ack) == (
         reference, digest, "Accepted", "Rejected",
@@ -4045,7 +4055,7 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     assert {row.report_type: row.report_sha256 for row in reports} == {
         "999": hashlib.sha256(file_report).hexdigest(), "277CA": hashlib.sha256(claim_report).hexdigest(),
     }
-    print("PASS: 25 registry flu claims freeze as one test transaction and retain correlated mixed claim evidence")
+    print("PASS: The 25-claim batch refused contradictory 277CA quantities and retained the matching mixed report")
 
 
 def api_ok(session, operation, request, *, key=None):

@@ -149,6 +149,19 @@ def _billing_provider_matches(outbound, reported_provider):
     return tax_refs == [identifier]
 
 
+def _check_claim_counts(segments, expected_counts):
+    seen = set()
+    for row in segments:
+        if len(row) < 2 or row[0] != "QTY" or row[1] not in expected_counts:
+            continue
+        qualifier = row[1]
+        if (qualifier in seen or len(row) < 3 or len(row[2]) > 15
+                or not re.fullmatch(r"[0-9]+(?:\.0+)?", row[2])
+                or int(row[2].partition(".")[0]) != expected_counts[qualifier]):
+            raise ValueError("The 277CA claim quantities do not match the frozen submission and claim outcomes.")
+        seen.add(qualifier)
+
+
 def _claim_status(outbound, report):
     batch_ref = _one(outbound.body, "BHT", 4)[3]
     expected = [row[1] for row in outbound.body if row[0] == "CLM" and len(row) > 1]
@@ -166,6 +179,7 @@ def _claim_status(outbound, report):
         raise ValueError("The 277CA batch trace does not match the frozen submission.")
     receiver_rejected = _action(receiver, report.component) == "Rejected"
     if receiver_rejected and not providers and not patients:
+        _check_claim_counts(receiver, {"90": 0, "AA": len(expected)})
         return "Rejected", "transaction"
 
     if len(providers) != 1:
@@ -179,7 +193,22 @@ def _claim_status(outbound, report):
     if receiver_rejected or provider_rejected:
         if patients or not provider_rejected:
             raise ValueError("The 277CA rejection conflicts with lower-level results.")
-        return "Rejected", "transaction" if receiver_rejected else "provider"
+        rejected = len(expected)
+        scope = "transaction" if receiver_rejected else "provider"
+    else:
+        claims = _claim_results(patients, report.component)
+        if claims.keys() != set(expected):
+            raise ValueError("The 277CA claim traces do not match the complete frozen submission.")
+        rejected = sum(status == "Rejected" for status in claims.values())
+        scope = "claim"
+
+    accepted = len(expected) - rejected
+    _check_claim_counts(receiver, {"90": accepted, "AA": rejected})
+    _check_claim_counts(provider, {"QA": accepted, "QC": rejected})
+    return ("Rejected" if rejected else "Accepted"), scope
+
+
+def _claim_results(patients, component):
     claims = {}
     for patient in patients:
         trace = None
@@ -188,7 +217,7 @@ def _claim_status(outbound, report):
         for segment in patient:
             if segment[0] == "TRN":
                 if trace is not None:
-                    _record_claim(claims, trace, claim_segments, report.component)
+                    _record_claim(claims, trace, claim_segments, component)
                 trace = segment
                 claim_segments = []
                 service_line = False
@@ -198,10 +227,8 @@ def _claim_status(outbound, report):
                 claim_segments.append(segment)
         if trace is None:
             raise ValueError("The 277CA patient loop is missing a claim trace.")
-        _record_claim(claims, trace, claim_segments, report.component)
-    if claims.keys() != set(expected):
-        raise ValueError("The 277CA claim traces do not match the complete frozen submission.")
-    return ("Rejected" if "Rejected" in claims.values() else "Accepted"), "claim"
+        _record_claim(claims, trace, claim_segments, component)
+    return claims
 
 
 def _record_claim(claims, trace, details, component):

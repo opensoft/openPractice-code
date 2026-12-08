@@ -102,6 +102,17 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
             self.assertFalse(case.reload().claim_batch)
         finally:
             frappe.db.set_single_value("OpenPractice EDI Settings", "rendering_npi", FLU_SETTINGS["rendering_npi"])
+        frappe.db.set_single_value("OpenPractice EDI Settings", "address", "P.O. BOX 200")
+        try:
+            with self.assertRaisesRegex(frappe.ValidationError, "billing provider's physical street address"):
+                batch.submit()
+            self.assertEqual(batch.reload().docstatus, 0)
+            self.assertFalse(batch.phi_snapshot_ref)
+            self.assertFalse(batch.file_sha256)
+            self.assertFalse(case.reload().claim_batch)
+        finally:
+            frappe.db.set_single_value("OpenPractice EDI Settings", "address", FLU_SETTINGS["address"])
+        print("PASS: A billing provider P.O. box leaves the claim batch in draft with no frozen evidence")
         batch.submit()
         self.assertEqual(batch.interchange_control, "000500001")
         self.assertEqual(case.reload().claim_batch, batch.name)

@@ -99,6 +99,7 @@ class SessionDeskTest(TestCase):
         pending = report_for(StaffScheduleEvidence(published, (callout_roster,), None, ()))
         self.assertEqual(pending["published"], [])
         self.assertIsNone(pending["approved"])
+        self.assertIsNone(pending["unresolved_attendance_exceptions"])
         gap, = pending["revised"]
         self.assertEqual((gap["headcount"], gap["staff_minutes"], gap["booking_ids"]), (1, 10, sorted(ids)))
 
@@ -107,6 +108,13 @@ class SessionDeskTest(TestCase):
         self.assertEqual(confirmed["revised"], [])
         gap, = confirmed["approved"]
         self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]), ("09:10", "09:12", 2))
+        self.assertEqual(confirmed["unresolved_attendance_exceptions"], 0)
+
+        with_exception = ApprovedAttendance("replacement", attendance.worked_intervals, ("provider-reference-1",))
+        flagged = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), with_exception, ()))
+        self.assertEqual(flagged["approved"], confirmed["approved"])
+        self.assertEqual(flagged["unresolved_attendance_exceptions"], 1)
+        self.assertNotIn("provider-reference-1", json.dumps(flagged))
 
     def test_staffing_summary_splits_procedure_time_at_the_half_hour(self):
         day = "2027-01-12"

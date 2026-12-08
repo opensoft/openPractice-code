@@ -223,11 +223,15 @@ async function loadStaffing() {
       ].map(([label, gaps]) => `<li>${label} · ${gaps === null ? "Unavailable" :
         gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap)}</li>`).join("")}</ul>` :
           "Meets demand"}</li>`).join("") : "<li>Roster coverage unavailable</li>";
+      const exceptions = coverage?.unresolved_attendance_exceptions;
+      const attendanceReview = exceptions > 0
+        ? `<li>${exceptions} attendance ${exceptions === 1 ? "exception needs" : "exceptions need"} review</li>`
+        : "";
       return `<section class="staffing-site"><h3>${escapeHTML(name)}</h3>
         <ul>${demand.map((row) => `<li>${staffingLine(row)}</li>`).join("")}</ul>
         ${half_hour_demand.length ? `<h4>30-minute demand</h4>
         <ul>${half_hour_demand.map((row) => `<li>${staffingLine(row, true)}</li>`).join("")}</ul>` : ""}
-        <ul class="staffing-coverage">${coverageLines}</ul>
+        <ul class="staffing-coverage">${coverageLines}${attendanceReview}</ul>
       </section>`;
     }).join("") : '<p class="empty">No staffing requirements for this date.</p>';
   } catch (error) {

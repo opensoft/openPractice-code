@@ -10,6 +10,7 @@ DAY = "2027-01-12"
 SERIES = "synthetic-ap10-" + DAY
 ROSTER = "/api/resource/OpenPractice Roster Revision"
 ATTENDANCE = "/api/resource/OpenPractice Attendance Reconciliation"
+ATTENDANCE_EXCEPTION = "synthetic-review-reference"
 STATE_DIRECTORY = ".practicelab-staffing-fixture"
 OUTAGE = f"{STATE_DIRECTORY}/unavailable"
 RECEIPT = f"{STATE_DIRECTORY}/outage-read"
@@ -36,6 +37,16 @@ def roster():
     }
 
 
+def approved_attendance(document):
+    worked = json.loads(document["assignments_json"])
+    worked[1]["starts_at"] = f"{DAY}T09:12:00-07:00"
+    return {
+        "name": "synthetic-approved-attendance", "roster_revision": document["name"],
+        "docstatus": 1, "sequence_number": 1,
+        "worked_intervals_json": json.dumps(worked), "exceptions_json": json.dumps([ATTENDANCE_EXCEPTION]),
+    }
+
+
 class StaffingFixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         # The smoke assertion uses a receipt for 503s and needs no per-request log.
@@ -59,6 +70,7 @@ class StaffingFixture(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         document = roster()
+        attendance = approved_attendance(document)
         if path in (ROSTER, ATTENDANCE):
             filters = json.loads(parse_qs(request.query).get("filters", ["[]"])[0])
             expected = (
@@ -73,9 +85,11 @@ class StaffingFixture(BaseHTTPRequestHandler):
                 Path(RECEIPT).touch()
                 self.send_error(503)
                 return
-            self._send([{"name": document["name"]}] if path == ROSTER else [])
+            self._send([{"name": (document if path == ROSTER else attendance)["name"]}])
         elif path == f"{ROSTER}/{document['name']}" and not request.query:
             self._send(document)
+        elif path == f"{ATTENDANCE}/{attendance['name']}" and not request.query:
+            self._send(attendance)
         else:
             self.send_error(404)
 

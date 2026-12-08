@@ -6,7 +6,7 @@ import subprocess
 
 from playwright.sync_api import expect, sync_playwright
 
-from openhr_staffing_fixture import DAY, OUTAGE, RECEIPT
+from openhr_staffing_fixture import ATTENDANCE_EXCEPTION, DAY, OUTAGE, RECEIPT
 
 
 BASE = os.environ["PRACTICELAB_URL"].rstrip("/")
@@ -17,6 +17,7 @@ BOOK_APPOINTMENT_LABEL = "Book appointment"
 SELECTED_APPOINTMENT_SELECTOR = ".appointment[aria-pressed=true]"
 PUBLISHED_ROSTER_COVERED_TEXT = "Published roster · Meets demand"
 PROCEDURE_SUMMARY = "09:00–09:30 · Peak 2 procedure-qualified RNs · 20 RN-minutes"
+ATTENDANCE_REVIEW = "1 attendance exception needs review"
 
 
 def sign_in(page, user):
@@ -86,6 +87,7 @@ def check_staffing_demand(page):
 def read_staffing_coverage(page, booking_ids):
     response = page.request.get(BASE + API, params={"route": f"/api/staffing/{DAY}"})
     assert response.ok
+    assert ATTENDANCE_EXCEPTION not in response.text()
     [clinic] = response.json()["message"]
     [interval] = clinic["demand"]
     assert clinic["location"] == "clinic" and len(set(booking_ids)) == 2
@@ -100,9 +102,15 @@ def read_staffing_coverage(page, booking_ids):
 
 
 def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
-    covered = {"published": [], "revised": [], "approved": None}
     expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
-    assert read_staffing_coverage(page, booking_ids) == covered
+    expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_be_visible()
+    expect(staffing.get_by_text("09:10–09:12 · 1 procedure-qualified RN · 2 RN-minutes", exact=True)).to_be_visible()
+    covered = read_staffing_coverage(page, booking_ids)
+    assert covered["published"] == [] and covered["revised"] == []
+    assert covered["unresolved_attendance_exceptions"] == 1
+    [gap] = covered["approved"]
+    assert (gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]) == ("09:10", "09:12", 2)
+    assert gap["booking_ids"] == sorted(booking_ids)
 
     subprocess.run(["docker", "exec", "practice", "rm", "-f", RECEIPT], check=True)
     subprocess.run(["docker", "exec", "practice", "touch", OUTAGE], check=True)
@@ -113,6 +121,7 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
         expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
         expect(staffing.get_by_text("Roster coverage unavailable", exact=True)).to_be_visible()
         expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_have_count(0)
+        expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_have_count(0)
         assert read_staffing_coverage(page, booking_ids) is None
         subprocess.run(["docker", "exec", "practice", "test", "-f", RECEIPT], check=True)
 
@@ -139,8 +148,10 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
     expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
     expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_be_visible()
     assert read_staffing_coverage(page, booking_ids) == covered
     print("Passed saved-booking demand, appointment booking and roster readback through an openHR HTTP 503 and recovery.")
+    print("Passed separate display of the approved 2 RN-minute shortfall and 1 unresolved attendance exception.")
 
 
 def main():

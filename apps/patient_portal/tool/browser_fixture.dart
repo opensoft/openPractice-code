@@ -1,4 +1,5 @@
 import 'dart:js_interop';
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:patient_portal/browser_actions.dart';
@@ -6,7 +7,7 @@ import 'package:patient_portal/healthlinc.dart';
 import 'package:patient_portal/visit_help.dart';
 import 'package:web/web.dart' as web;
 
-Future<void> _downloadFixture() async {
+Future<Uint8List> _loadFixtureCalendar() async {
   final headers = web.Headers()..set('X-Portal-Fixture', 'confirmed');
   final request = web.RequestInit(
     method: 'POST',
@@ -17,7 +18,7 @@ Future<void> _downloadFixture() async {
   if (!response.ok)
     throw StateError('Synthetic calendar could not be downloaded.');
   final bytes = await response.arrayBuffer().toDart;
-  saveCalendarAttachment(bytes.toDart.asUint8List());
+  return bytes.toDart.asUint8List();
 }
 
 void main() {
@@ -41,7 +42,9 @@ void main() {
                 schedulingPhone: '+13035550120',
                 billingPhone: '+13035550121',
                 callPractice: callPractice,
-                download: available ? _downloadFixture : null,
+                download: available
+                    ? (load: _loadFixtureCalendar, save: saveCalendarAttachment)
+                    : null,
               ),
               const SizedBox(height: 24),
               HealthLincLink(

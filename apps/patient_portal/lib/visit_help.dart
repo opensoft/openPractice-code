@@ -1,4 +1,11 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
+
+typedef CalendarDownload = ({
+  Future<Uint8List> Function() load,
+  ValueChanged<Uint8List> save,
+});
 
 class VisitHelp extends StatefulWidget {
   const VisitHelp({
@@ -12,7 +19,7 @@ class VisitHelp extends StatefulWidget {
   final String schedulingPhone;
   final String billingPhone;
   final ValueChanged<Uri> callPractice;
-  final Future<void> Function()? download;
+  final CalendarDownload? download;
 
   @override
   State<VisitHelp> createState() => _VisitHelpState();
@@ -22,18 +29,33 @@ enum _DownloadState { ready, downloading, started, failed }
 
 class _VisitHelpState extends State<VisitHelp> {
   var _state = _DownloadState.ready;
+  var _downloadGeneration = 0;
+
+  @override
+  void didUpdateWidget(VisitHelp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.download != widget.download) {
+      _downloadGeneration++;
+      _state = _DownloadState.ready;
+    }
+  }
 
   Future<void> _download() async {
     final download = widget.download;
     if (download == null || _state == _DownloadState.downloading) return;
+    final generation = _downloadGeneration;
     setState(() => _state = _DownloadState.downloading);
     var result = _DownloadState.started;
     try {
-      await download();
+      final attachment = await download.load();
+      if (!mounted || generation != _downloadGeneration) return;
+      download.save(attachment);
     } catch (_) {
       result = _DownloadState.failed;
     }
-    if (mounted) setState(() => _state = result);
+    if (mounted && generation == _downloadGeneration) {
+      setState(() => _state = result);
+    }
   }
 
   Widget _contact(String service, String number) {

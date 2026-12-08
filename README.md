@@ -138,8 +138,8 @@ bench --site test.localhost install-app open_practice
    Colorado Part B receiver and payer ID `04112` and test flag `T`. Follow the
    enrollment instructions for the size and composition of the test batch.
 4. Use the enrolled test account to upload the file in **Novitasphere →
-   Claim Submission/ERA**. Save the portal transmission reference on the
-   released batch. A biller with **OpenPractice Billing Evidence** uses
+   Claim Submission/ERA**. A biller with **OpenPractice Billing Evidence**
+   saves the portal transmission reference on the released batch and uses
    **Import Novitas acknowledgment** to import the original **999** first
    and then the original **277CA**. The import checks each report against the
    frozen export, retains its original bytes in restricted evidence, and

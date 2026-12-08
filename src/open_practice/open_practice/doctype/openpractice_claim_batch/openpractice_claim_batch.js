@@ -5,9 +5,10 @@ frappe.ui.form.on("OpenPractice Claim Batch", {
         }));
     },
     refresh(frm) {
-        const canReconstruct = frappe.session.user === "Administrator" ||
+        const canRecordEvidence = frappe.session.user === "Administrator" ||
             frappe.user.has_role("OpenPractice Billing Evidence");
-        if (frm.doc.docstatus !== 1 || !frm.doc.phi_snapshot_ref || !canReconstruct) {
+        frm.set_df_property("portal_reference", "read_only", !canRecordEvidence);
+        if (frm.doc.docstatus !== 1 || !frm.doc.phi_snapshot_ref || !canRecordEvidence) {
             return;
         }
         const route = "open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch";

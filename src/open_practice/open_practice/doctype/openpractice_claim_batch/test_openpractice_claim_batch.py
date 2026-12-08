@@ -219,7 +219,8 @@ def verify_ta1_report_import(checks, batch, payload, biller, reviewer):
     with checks.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
         record_novitas_acknowledgment(batch.name, encoded)
     batch.portal_reference = "TEST-TRANSMISSION-TA1"
-    batch.save()
+    with patch.dict(frappe.flags, in_test=False):
+        batch.save()
 
     other = raw_ta1.replace(f"TA1*{batch.interchange_control}*".encode(), b"TA1*999999999*", 1)
     with checks.assertRaisesRegex(frappe.ValidationError, "control number, date and time"):
@@ -281,7 +282,8 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
         frappe.db.set_value(snapshot_type, batch.phi_snapshot_ref, "frozen_phi", frozen)
     batch.portal_reference = "TEST-TRANSMISSION-01"
     batch.file_ack = batch.claim_ack = "Accepted"
-    batch.save()
+    with patch.dict(frappe.flags, in_test=False):
+        batch.save()
     checks.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
     checks.assertEqual(batch.upload_file_sha256, digest)
     checks.assertEqual(batch.portal_result, "Awaiting acknowledgments")

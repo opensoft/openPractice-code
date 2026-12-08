@@ -115,6 +115,7 @@ class OpenPracticeClaimBatch(Document):
             self.portal_result = "Awaiting upload"
             self.upload_file_sha256 = None
             return
+        frappe.only_for("OpenPractice Billing Evidence")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}", self.portal_reference):
             frappe.throw("Enter the portal transmission reference only.")
         if not previous.phi_snapshot_ref or not previous.file_sha256:

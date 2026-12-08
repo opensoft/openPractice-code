@@ -112,6 +112,15 @@ class SessionDeskTest(TestCase):
         self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]), ("09:10", "09:12", 2))
         self.assertEqual(confirmed["unresolved_attendance_exceptions"], 0)
 
+        later_attendance = ApprovedAttendance("replacement", (
+            original, StaffingAssignment("float", "clinic", "RN", "procedure-qualified",
+                                         TimeWindow(arrival.replace(second=30), end)),
+        ))
+        precise = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), later_attendance, ()))
+        gap, = precise["approved"]
+        self.assertEqual((gap["starts_at"], gap["ends_at"], gap["staff_minutes"]),
+                         ("2027-01-12T09:10-07:00", "2027-01-12T09:12:30-07:00", 2.5))
+
         with_exception = ApprovedAttendance("replacement", attendance.worked_intervals, ("provider-reference-1",))
         flagged = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), with_exception, ()))
         self.assertEqual(flagged["approved"], confirmed["approved"])

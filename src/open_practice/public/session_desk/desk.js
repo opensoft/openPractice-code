@@ -197,8 +197,12 @@ function render() {
   renderSession(selected);
 }
 
+function staffingTime(timestamp) {
+  return escapeHTML(timestamp.slice(11).split(/[+Z-]/, 1)[0]);
+}
+
 function staffingLine(row, peak = false) {
-  const time = `${row.starts_at.slice(11, 16)}–${row.ends_at.slice(11, 16)}`;
+  const time = `${staffingTime(row.starts_at)}–${staffingTime(row.ends_at)}`;
   const role = escapeHTML(row.role);
   const qualification = escapeHTML(row.qualification);
   const headcount = peak ? row.peak_headcount : row.headcount;

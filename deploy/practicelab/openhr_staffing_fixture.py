@@ -39,7 +39,7 @@ def roster():
 
 def approved_attendance(document):
     worked = json.loads(document["assignments_json"])
-    worked[1]["starts_at"] = f"{DAY}T09:12:00-07:00"
+    worked[1]["starts_at"] = f"{DAY}T09:12:30-07:00"
     return {
         "name": "synthetic-approved-attendance", "roster_revision": document["name"],
         "docstatus": 1, "sequence_number": 1,

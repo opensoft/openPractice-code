@@ -19,7 +19,9 @@ from open_practice.patches.close_277ca_after_rejected_999 import execute as clos
 from open_practice.site import load_site_roster
 from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
 
-from open_practice.tests.test_novitas_ack import response_277, response_999, response_ta1
+from open_practice.tests.test_novitas_ack import (
+    mismatched_report_isa_party, response_277, response_999, response_ta1,
+)
 
 
 class TestOpenPracticeClaimBatch(FrappeTestCase):
@@ -372,9 +374,21 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     with patch.dict(frappe.flags, in_test=False), checks.assertRaises(frappe.PermissionError):
         record(ack_999)
     frappe.set_user(biller)
+    with checks.assertRaisesRegex(frappe.ValidationError, "does not match the Colorado test trading partners"):
+        record(mismatched_report_isa_party(ack_999, 6))
+    checks.assertEqual((batch.reload().file_ack, batch.claim_ack), ("Pending", "Pending"))
+    checks.assertFalse(frappe.db.exists("OpenPractice Claim Acknowledgment", {"submission": batch.name}))
+
     received = record(ack_999)
     checks.assertEqual(received["portal_result"], "Awaiting acknowledgments")
     checks.assertEqual(record(ack_999), received)
+    with checks.assertRaisesRegex(frappe.ValidationError, "does not match the Colorado test trading partners"):
+        record(mismatched_report_isa_party(response_277(payload), 8))
+    checks.assertEqual((batch.reload().file_ack, batch.claim_ack), ("Accepted", "Pending"))
+    checks.assertEqual(
+        frappe.db.count("OpenPractice Claim Acknowledgment", {"submission": batch.name}), 1,
+    )
+    print("PASS: Incorrect interchange parties left the Colorado reports pending and saved no invalid evidence.")
     claims = {row[1] for row in x837p.parse(payload.decode("ascii")) if row[0] == "CLM"}
     with checks.assertRaisesRegex(frappe.ValidationError, "service-line rejection conflicts with claim acceptance"):
         record(response_277(payload, service_rejected=claims))

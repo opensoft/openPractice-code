@@ -29,7 +29,9 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         roster_config = patch.dict(frappe.conf, {
             "open_practice_novitas_test": 1,
             "open_practice_novitas_roster_mode": "approved-synthetic",
-            "open_practice_novitas_roster_approval": "LOCAL-E2E",
+            "open_practice_novitas_roster_approval": {
+                "reference": "LOCAL-E2E", "sha256": sha256(roster_path.read_bytes()).hexdigest(),
+            },
         })
         roster_config.start()
         self.addCleanup(roster_config.stop)
@@ -64,6 +66,10 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         for field in ("diagnoses", "member_id", "date_of_birth", "patient_first_name"):
             self.assertIsNone(case.meta.get_field(field))
         self.assertFalse(frappe.db.exists("DocType", "OpenPractice Visit"))
+        with patch.dict(frappe.conf, {"open_practice_novitas_roster_approval": "LOCAL-E2E"}):
+            with self.assertRaisesRegex(frappe.ValidationError, "approval reference and approved CSV SHA-256"):
+                case.submit()
+        self.assertEqual(case.reload().docstatus, 0)
         case.submit()
         original_roster_digest = load_site_roster().sha256
         self.assertEqual(case.reload().synthetic_roster_sha256, original_roster_digest)
@@ -73,9 +79,19 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
             download_837p(batch.name)
         revised_roster_csv = SYNTHETIC_ROSTER_CSV.replace("ROSTERTEST", "UPDATED")
         roster_path.write_text(revised_roster_csv, encoding="utf-8")
-        with self.assertRaisesRegex(frappe.ValidationError, "approved against the current synthetic test roster"):
+        with self.assertRaisesRegex(frappe.ValidationError, "does not match the recorded payer approval digest"):
             batch.submit()
         self.assertFalse(batch.reload().phi_snapshot_ref)
+        self.assertFalse(batch.file_sha256)
+        self.assertFalse(case.reload().claim_batch)
+        revised_approval = {
+            "reference": "LOCAL-E2E-REVISED", "sha256": sha256(roster_path.read_bytes()).hexdigest(),
+        }
+        with patch.dict(frappe.conf, {"open_practice_novitas_roster_approval": revised_approval}):
+            with self.assertRaisesRegex(frappe.ValidationError, "approved against the current synthetic test roster"):
+                batch.reload().submit()
+        self.assertFalse(batch.reload().phi_snapshot_ref)
+        print("PASS: Payer approval pins the roster bytes and a changed roster needs new case approval")
         roster_path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
         frappe.db.set_single_value("OpenPractice EDI Settings", "rendering_npi", "1111111111")
         try:
@@ -137,7 +153,8 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         verify_novitas_report_import(self, batch, payload, biller.name, reviewer.name)
 
         roster_path.write_text(revised_roster_csv, encoding="utf-8")
-        new_roster = load_site_roster()
+        with patch.dict(frappe.conf, {"open_practice_novitas_roster_approval": revised_approval}):
+            new_roster = load_site_roster()
         new_case = {
             **case.as_dict(),
             "service_facility_address": "200 REVISED DEMO WAY",

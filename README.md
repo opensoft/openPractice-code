@@ -226,16 +226,23 @@ different dates, diagnoses or services, align the fixture and billing lines
 with those instructions before releasing the batch.
 
 ```sh
-bench --site test.localhost set-config open_practice_novitas_roster_approval YOUR-EDI-CASE-REFERENCE
+bench --site test.localhost set-config -p open_practice_novitas_roster_approval \
+  '{"reference":"YOUR-EDI-CASE-REFERENCE","sha256":"APPROVED-CSV-SHA256"}'
 bench --site test.localhost set-config open_practice_novitas_roster_mode approved-synthetic
 ```
 
+Use the lowercase SHA-256 of the exact CSV authorized under the payer
+reference. Record the reference and digest together. If a site has an older
+reference-only setting, confirm the approved CSV before updating the setting
+for new work.
+
 The default `rehearsal` mode uses the built-in `SYNTH…` member IDs for local
-tests. In `approved-synthetic` mode, case approval requires a matching row
-and batch release requires the roster digest recorded at approval. Keep the
-roster fixed through release. The frozen batch records the approval reference
-and digest. Reconstruction reads the frozen records even if the roster is
-later removed or replaced.
+tests. In `approved-synthetic` mode, the CSV must match the digest in the
+payer approval before staff can approve a case or release a batch. Release
+also checks the digest recorded on each approved case. When the payer approves
+a replacement roster, staff approve the affected cases against its new digest.
+The frozen batch records the approval reference and digest. Reconstruction
+reads the frozen records even if the live roster is later removed or replaced.
 
 To compare field mappings, export the same test cases from PC-ACE and compare the
 two files with `python -m src.claimlab.x837p diff pcace.dat openpractice.837`.

@@ -60,12 +60,13 @@ void main() {
     expect(find.text('Register ALF'), findsOneWidget);
   });
 
-  testWidgets('a wrapped synthetic session opens its saved flu billing case', (
-    tester,
-  ) async {
+  testWidgets('refreshes stale wrap-up and opens billing', (tester) async {
     const patientId = 'synthetic-flu-patient';
     const visitId = 'synthetic-flu-visit';
     const caseId = 'OPC-000000001';
+    var stage = 'ended';
+    var wrapRequests = 0;
+    var sessionReads = 0;
     String? savedCase;
     String? openedCase;
     final api = RegistryApi(
@@ -97,6 +98,7 @@ void main() {
               'guarantors': [],
             };
           case 'list_sessions':
+            sessionReads++;
             result = {
               'locations': [
                 {'location_id': 'synthetic-alf', 'label': 'Synthetic ALF'},
@@ -106,11 +108,11 @@ void main() {
                   'appointment_id': visitId,
                   'patient_id': patientId,
                   'location_id': 'synthetic-alf',
-                  'stage': 'wrapped',
+                  'stage': stage,
                   'mode': 'in-person',
                   'day': '2026-11-21',
                   'time': '09:10',
-                  'can_prepare_mock_billing': true,
+                  'can_prepare_mock_billing': stage == 'wrapped',
                   'billing_case_id': savedCase,
                 },
                 {
@@ -124,6 +126,22 @@ void main() {
                 },
               ],
             };
+          case 'advance_session':
+            wrapRequests++;
+            expect(jsonDecode(request.body), {
+              'request': {
+                'practice_id': 'synthetic-practice',
+                'office_id': 'synthetic-office',
+                'appointment_id': visitId,
+                'stage': 'ended',
+                'chart_complete': true,
+              },
+            });
+            stage = 'wrapped';
+            return http.Response(
+              '{"message":{"status":"error","code":"session_conflict"}}',
+              409,
+            );
           case 'prepare_mock_billing':
             expect(jsonDecode(request.body), {
               'request': {
@@ -167,7 +185,8 @@ void main() {
     ]) {
       await tester.enterText(
         find.byWidgetPredicate(
-          (widget) => widget is TextField && widget.decoration?.labelText == label,
+          (widget) =>
+              widget is TextField && widget.decoration?.labelText == label,
         ),
         value,
       );
@@ -176,6 +195,23 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Synthetic Flu Patient'));
     await tester.pumpAndSettle();
+
+    final wrap = find.text('Wrap up session');
+    expect(wrap, findsOneWidget);
+    await tester.ensureVisible(wrap);
+    await tester.tap(wrap);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm and wrap up'));
+    await tester.pumpAndSettle();
+
+    expect(wrapRequests, 1);
+    expect(sessionReads, 2);
+    expect(
+      find.text('This session changed. Showing its current status.'),
+      findsOneWidget,
+    );
+    expect(wrap, findsNothing);
+    expect(find.text('Ready for billing'), findsNWidgets(2));
 
     final prepare = find.text('Prepare flu test claim');
     expect(prepare, findsOneWidget);

@@ -250,6 +250,21 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
                            provider_tax_id=FLU_SETTINGS["tax_id"])
     with checks.assertRaisesRegex(frappe.ValidationError, "Record the Novitasphere transmission"):
         record(ack_999)
+    snapshot_type = "OpenPractice Claim PHI Snapshot"
+    frozen = frappe.db.get_value(snapshot_type, batch.phi_snapshot_ref, "frozen_phi")
+    altered = frozen.replace("ROSTERTEST", "DRIFTED")
+    checks.assertNotEqual(altered, frozen)
+    frappe.db.set_value(snapshot_type, batch.phi_snapshot_ref, "frozen_phi", altered)
+    try:
+        batch.portal_reference = "TEST-TRANSMISSION-01"
+        with checks.assertRaisesRegex(frappe.ValidationError, "does not match its release digest"):
+            batch.save()
+        batch.reload()
+        checks.assertFalse(batch.portal_reference)
+        checks.assertFalse(batch.upload_file_sha256)
+        checks.assertEqual(batch.portal_result, "Awaiting upload")
+    finally:
+        frappe.db.set_value(snapshot_type, batch.phi_snapshot_ref, "frozen_phi", frozen)
     batch.portal_reference = "TEST-TRANSMISSION-01"
     batch.file_ack = batch.claim_ack = "Accepted"
     batch.save()

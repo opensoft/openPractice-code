@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:patient_portal/healthlinc.dart';
@@ -31,17 +34,22 @@ void main() {
     tester,
   ) async {
     var downloads = 0;
+    final saved = <Uint8List>[];
     await tester.pumpWidget(
       MaterialApp(
         home: VisitHelp(
           schedulingPhone: '+13035550120',
           billingPhone: '+13035550121',
           callPractice: (_) {},
-          download: () async {
-            if (++downloads == 1) {
-              throw StateError('synthetic failure');
-            }
-          },
+          download: (
+            load: () async {
+              if (++downloads == 1) {
+                throw StateError('synthetic failure');
+              }
+              return Uint8List.fromList([1]);
+            },
+            save: saved.add,
+          ),
         ),
       ),
     );
@@ -57,6 +65,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Calendar download started.'), findsOneWidget);
     expect(downloads, 2);
+    expect(saved.single, [1]);
   });
 
   testWidgets(
@@ -76,6 +85,47 @@ void main() {
       expect(navigations, isEmpty);
       await tester.tap(find.text('Open HealthLinc'));
       expect(navigations.single.toString(), destination);
+    },
+  );
+
+  testWidgets(
+    'removing and restoring the visit discards a pending attachment',
+    (tester) async {
+      final pending = Completer<Uint8List>();
+      final current = Completer<Uint8List>();
+      final saved = <Uint8List>[];
+      var requests = 0;
+      final download = (
+        load: () => ++requests == 1 ? pending.future : current.future,
+        save: saved.add,
+      );
+
+      Widget portal(CalendarDownload? action) => MaterialApp(
+        home: VisitHelp(
+          schedulingPhone: '+13035550120',
+          billingPhone: '+13035550121',
+          callPractice: (_) {},
+          download: action,
+        ),
+      );
+
+      await tester.pumpWidget(portal(download));
+      await tester.tap(find.text('Download calendar entry'));
+      await tester.pump();
+      await tester.pumpWidget(portal(null));
+      expect(find.text('Download calendar entry'), findsNothing);
+      expect(find.text('Call scheduling'), findsOneWidget);
+      await tester.pumpWidget(portal(download));
+      await tester.tap(find.text('Download calendar entry'));
+      await tester.pump();
+      pending.complete(Uint8List.fromList([1]));
+      await tester.pumpAndSettle();
+      expect(saved, isEmpty);
+      expect(find.text('Preparing your calendar entry.'), findsOneWidget);
+      current.complete(Uint8List.fromList([2]));
+      await tester.pumpAndSettle();
+      expect(saved.single, [2]);
+      expect(find.text('Calendar download started.'), findsOneWidget);
     },
   );
 

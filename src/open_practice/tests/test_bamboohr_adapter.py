@@ -280,25 +280,32 @@ class BambooHRConformanceTest(TestCase):
         shift_reads = [params for path, params in self.api.requests if path == SHIFTS]
         self.assertEqual([params["page"] for params in shift_reads], ["1", "2"])
 
-    def test_approved_clock_entry_matches_the_exact_recurring_shift_instance(self):
+    def test_approved_clock_entry_needs_a_persisted_recurring_shift(self):
         first_shift = self.api.shifts[0]
         series_id = first_shift["id"]
         first_shift["id"] = f"{series_id}_20261126T091000"
-        later_window = TimeWindow(at(9, 20), at(9, 30))
-        later_shift = shift([FIRST], later_window)
+        later_shift = shift([FIRST], TimeWindow(at(9, 20), at(9, 30)))
         later_shift["id"] = f"{series_id}_20261126T092000"
         self.api.shifts.append(later_shift)
 
         clock_in, clock_out = at(9, 12), at(9, 20)
-        self.api.clock_entries.extend([
-            clock(FIRST, first_shift["id"], clock_in, clock_out),
-            {**clock(FIRST, f"{series_id}_20261126T093000", at(9, 22), at(9, 24)), "id": 9001},
-        ])
+        self.api.clock_entries.append(clock(FIRST, first_shift["id"], clock_in, clock_out))
+        virtual = self.read()
+        self.assertTrue(any(row.staff_id == WORKERS[FIRST].staff_id for row in virtual.published.assignments))
+        self.assertEqual(virtual.attendance.worked_intervals, ())
+        self.assertIn(f"bamboohr/clock/{FIRST + 2000}", virtual.attendance.unresolved_exceptions)
 
+        occurrence = shift([FIRST])
+        self.api.shifts[0] = occurrence
+        self.api.clock_entries[:] = [
+            clock(FIRST, occurrence["id"], clock_in, clock_out),
+            {**clock(FIRST, later_shift["id"], at(9, 22), at(9, 24)), "id": 9001},
+        ]
         attendance = self.read().attendance
         worked, = attendance.worked_intervals
         self.assertEqual((worked.staff_id, worked.location, worked.window),
                          (WORKERS[FIRST].staff_id, "Denver", TimeWindow(clock_in, clock_out)))
+        self.assertNotIn(f"bamboohr/clock/{FIRST + 2000}", attendance.unresolved_exceptions)
         self.assertIn("bamboohr/clock/9001", attendance.unresolved_exceptions)
 
     def test_retains_approved_work_after_schedule_removal_and_checks_edits(self):

@@ -77,7 +77,17 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
             batch.submit()
         self.assertFalse(batch.reload().phi_snapshot_ref)
         roster_path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+        frappe.db.set_single_value("OpenPractice EDI Settings", "rendering_npi", "1111111111")
+        try:
+            with self.assertRaisesRegex(frappe.ValidationError, "rendering NPI has an invalid check digit"):
+                batch.submit()
+            self.assertFalse(batch.reload().phi_snapshot_ref)
+            self.assertFalse(batch.file_sha256)
+            self.assertFalse(case.reload().claim_batch)
+        finally:
+            frappe.db.set_single_value("OpenPractice EDI Settings", "rendering_npi", FLU_SETTINGS["rendering_npi"])
         batch.submit()
+        self.assertEqual(batch.interchange_control, "000500001")
         self.assertEqual(case.reload().claim_batch, batch.name)
         self.assertEqual(batch.claim_count, 1)
         self.assertEqual(batch.billing_cases, [])

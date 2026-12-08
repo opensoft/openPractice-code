@@ -41,7 +41,7 @@ SETTINGS = {
     "postal_code": "802010001",
     "rendering_first_name": "TEST",
     "rendering_last_name": "CLINICIAN",
-    "rendering_npi": "1111111111",
+    "rendering_npi": "1111111112",
 }
 FLU_SETTINGS = {**SETTINGS, "provider_name": "MEDS RX INC"}
 SYNTHETIC_ALF = {
@@ -147,7 +147,7 @@ class BillingTest(TestCase):
         self.assertEqual(segments[1][3], "04112")
         self.assertEqual(segments[-1][2], "000000121")
         self.assertIn("SV1*HC:99213*149.9*UN*1***1:2~", text)
-        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111111~", text)
+        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111112~", text)
         self.assertEqual({segment[5] for segment in claim_segments}, {"11:B:1"})
 
     def test_flu_administration_uses_chart_diagnosis_and_selected_place_of_service(self):
@@ -163,6 +163,24 @@ class BillingTest(TestCase):
                 self.assertIn(b"*PI*04112~", payload)
                 self.assertEqual(segments[0][15], "T")
                 self.assertNotIn(b"NM1*77*", payload)
+
+    def test_new_colorado_batch_rejects_invalid_provider_npi_check_digits(self):
+        for field, npi, role in (
+            ("billing_npi", "1234567894", "billing"),
+            ("rendering_npi", "1111111111", "rendering"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"{role} NPI has an invalid check digit"):
+                build_test_batch({**FLU_SETTINGS, field: npi}, [sample_flu_case("60")], control_number=121, now=NOW)
+
+    def test_legacy_frozen_claim_keeps_its_original_bytes_after_npi_validation(self):
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["claims"][0]["claim"]["rendering_provider"]["npi"] = "1111111111"
+        billing, restricted = freeze_837p(data, **options)
+        reconstructed = render_frozen_837p(billing, restricted)
+        self.assertIn(b"NM1*82*1*CLINICIAN*TEST****XX*1111111111~", reconstructed)
+        self.assertEqual(sha256(reconstructed).hexdigest(),
+                         "841b4695373b61991991eb69fcae5b4c0c0f6e92fcb66c852c8b1f54603c3b87")
 
     def test_linked_subscriber_must_agree_with_the_approved_roster(self):
         with TemporaryDirectory() as directory:

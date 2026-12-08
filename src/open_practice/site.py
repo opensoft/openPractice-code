@@ -25,7 +25,13 @@ def load_site_roster():
     if mode != "approved-synthetic":
         raise ValueError("The Novitas test roster mode must be rehearsal or approved-synthetic.")
     path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
-    return load_approved_synthetic_roster(path, frappe.conf.get("open_practice_novitas_roster_approval"))
+    approval = frappe.conf.get("open_practice_novitas_roster_approval")
+    if not isinstance(approval, dict) or approval.keys() != {"reference", "sha256"}:
+        raise ValueError("Configure the Novitas roster approval reference and approved CSV SHA-256.")
+    roster = load_approved_synthetic_roster(path, approval["reference"])
+    if roster.sha256 != approval["sha256"]:
+        raise ValueError("The Novitas roster CSV does not match the recorded payer approval digest.")
+    return roster
 
 
 def registry_binding_fingerprint(practice, patient):

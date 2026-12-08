@@ -3618,13 +3618,15 @@ def configure_novitas_fixture(frappe, practice_id, subscribers, *, roster_csv=No
     config = {
         "open_practice_novitas_test": 1,
         "open_practice_novitas_roster_mode": "approved-synthetic",
-        "open_practice_novitas_roster_approval": "LOCAL-IDENTITY-ACCEPTANCE",
         "open_practice_novitas_registry": {
             "practice_id": practice_id, "subscribers": subscribers,
         },
     }
     with roster_path.open("x", encoding="utf-8") as fixture:
         fixture.write(SYNTHETIC_ROSTER_CSV if roster_csv is None else roster_csv)
+    config["open_practice_novitas_roster_approval"] = {
+        "reference": "LOCAL-IDENTITY-ACCEPTANCE", "sha256": hashlib.sha256(roster_path.read_bytes()).hexdigest(),
+    }
     try:
         write_bench_site_config(config_path, json.dumps({**json.loads(original), **config}).encode("utf-8"))
     except Exception:

@@ -117,10 +117,11 @@ class OpenPracticeClaimBatch(Document):
             return
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}", self.portal_reference):
             frappe.throw("Enter the portal transmission reference only.")
-        if not self.phi_snapshot_ref or not self.file_sha256:
+        if not previous.phi_snapshot_ref or not previous.file_sha256:
             frappe.throw("Upload evidence requires a frozen submission.")
-        self.upload_file_sha256 = self.file_sha256
-        evidence = _recorded_acknowledgments(self)
+        outbound = _read_released_payload(previous)
+        self.upload_file_sha256 = previous.file_sha256
+        evidence = _recorded_acknowledgments(self, outbound)
         if rejection := evidence.get("TA1"):
             self.interchange_error_code = rejection.note_code
             self.file_ack = self.claim_ack = "Not generated"
@@ -238,14 +239,12 @@ def _decode_x12_report(report_base64):
         raise ValueError("Supply the original X12 report bytes.") from None
 
 
-def _recorded_acknowledgments(batch, outbound=None):
+def _recorded_acknowledgments(batch, outbound):
     records = frappe.db.get_values(
         _ACK_DOCTYPE, {"submission": batch.name},
         ["report_type", "portal_reference", "outbound_sha256", "report_sha256", "status", "scope", "report_base64"],
         as_dict=True, for_update=True,
     )
-    if records and outbound is None:
-        outbound = _read_released_payload(batch)
     invalid_evidence = "The saved acknowledgment evidence is inconsistent with this submission."
     results = {}
     for row in records:

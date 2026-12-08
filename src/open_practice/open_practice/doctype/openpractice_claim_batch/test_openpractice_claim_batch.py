@@ -271,6 +271,7 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     checks.assertEqual((batch.file_ack, batch.claim_ack), ("Pending", "Pending"))
     checks.assertEqual(batch.upload_file_sha256, digest)
     checks.assertEqual(batch.portal_result, "Awaiting acknowledgments")
+    print("PASS: Desk refused upload evidence for altered frozen bytes and saved it after restoring the release.")
     frappe.db.set_value(batch.doctype, batch.name, {
         "file_ack": "Accepted", "claim_ack": "Accepted", "portal_result": "Accepted",
     })

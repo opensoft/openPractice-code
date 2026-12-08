@@ -143,6 +143,20 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         with self.assertRaises(frappe.ValidationError):
             duplicate.submit()
 
+        frappe.set_user(reviewer.name)
+        try:
+            batch.check_permission("write")
+            batch.portal_reference = "TEST-UNAUTHORIZED-TRANSMISSION"
+            # Frappe skips the request-time role check in bench tests.
+            with patch.dict(frappe.flags, in_test=False), self.assertRaises(frappe.PermissionError):
+                batch.save()
+        finally:
+            frappe.set_user(biller.name)
+        self.assertFalse(batch.reload().portal_reference)
+        self.assertFalse(batch.upload_file_sha256)
+        self.assertEqual(batch.portal_result, "Awaiting upload")
+        print("PASS: Test Biller alone cannot record upload evidence.")
+
         # Use the same frozen fixture for both possible responses from the portal.
         frappe.db.savepoint("ta1_rehearsal")
         try:

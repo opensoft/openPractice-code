@@ -86,6 +86,12 @@ published_image_id() {
   printf '%s\n' "${image_info[0]}"
 }
 
+verify_upgrade_image_source() {
+  local container=$1 revision=$2
+  docker cp "$container:$bench_path/apps/open_practice/." - |
+    python3 -B deploy/registry/verify_image_source.py "$revision"
+}
+
 source_image_id=
 target_image_id=
 if [[ -n $published_source ]]; then
@@ -207,6 +213,9 @@ docker run -d --platform "$platform" --name "$redis" --network "$network" --netw
 docker run -d --pull=never --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
   -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
   -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$target_image_id" sleep infinity >/dev/null
+if [[ -n $upgrade_revision ]]; then
+  verify_upgrade_image_source "$bench" "$(git rev-parse HEAD)"
+fi
 
 printf '%s\n' 'Wait for database and cache readiness.'
 docker exec "$bench" bash -euc '
@@ -269,6 +278,7 @@ if [[ -n $upgrade_revision ]]; then
   }
 
   start_upgrade_container "$source_image_id"
+  verify_upgrade_image_source "$upgrade_container" "$upgrade_revision"
   docker exec "$upgrade_container" bash -euc '
     site=$1
     bench set-config -g db_host db

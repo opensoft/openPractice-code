@@ -135,6 +135,35 @@ def verify(browser, server):
     context.close()
 
 
+def verify_retry_without_scheduling(browser, server):
+    host, port = server.server_address
+    server.calendar_requests = 0
+    server.downloads = 0
+    page = browser.new_page(viewport={"width": 320, "height": 740}, accept_downloads=True)
+    try:
+        page.goto(f"http://{host}:{port}/?scheduling=unavailable")
+        calendar = page.get_by_role("button", name="Download calendar entry")
+        billing = page.get_by_role("button", name="Call billing")
+        expect(calendar).to_be_visible(timeout=30_000)
+        expect(page.get_by_role("button", name="Call scheduling")).to_have_count(0)
+        expect(billing).to_be_visible()
+        page.keyboard.press("Tab")
+        expect(calendar).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(page.locator('[aria-live="polite"]')).to_have_text("Calendar download failed. Try again.")
+        expect(calendar).to_be_focused()
+        assert server.calendar_requests == 1 and server.downloads == 0
+
+        with page.expect_download(timeout=30_000) as info:
+            page.keyboard.press("Enter")
+        assert info.value.suggested_filename == "appointment.ics"
+        assert server.calendar_requests == 2 and server.downloads == 1
+        page.keyboard.press("Tab")
+        expect(billing).to_be_focused()
+    finally:
+        page.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
@@ -153,6 +182,7 @@ def main():
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
                 verify(browser, server)
+                verify_retry_without_scheduling(browser, server)
                 browser.close()
         finally:
             server.finish_failed_request.set()

@@ -106,6 +106,13 @@ class NovitasAcknowledgmentTest(TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 correlate_acknowledgment(self.outbound, invalid)
 
+    def test_ta1_must_stand_outside_the_downstream_functional_group(self):
+        ta1, = [row for row in parse(response_ta1(self.outbound).decode("ascii")) if row[0] == "TA1"]
+        _, _, st, ak1, ak9, *_ = parse(response_999(self.outbound).decode("ascii"))
+        mixed = wrap_report(self.outbound, [st, ak1, ta1, ak9], version="005010X231A1", group="FA")
+        with self.assertRaises(ValueError):
+            correlate_acknowledgment(self.outbound, mixed)
+
     def test_matches_group_and_optional_transaction_in_999(self):
         for code, transaction, status in (
             ("A", False, "Accepted"), ("A", True, "Accepted"), ("E", True, "Accepted with errors"),

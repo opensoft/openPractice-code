@@ -10,7 +10,7 @@ MAX_REPORT_BYTES = 1024 * 1024
 _FILE_CODES = {"A": "Accepted", "E": "Accepted with errors", "R": "Rejected"}
 _VALID_GROUPS = {"837": ("HC", "005010X222A1"), "999": ("FA", "005010X231A1"),
                  "277": ("HN", "005010X214")}
-_ENVELOPE_TAGS = {"ISA", "GS", "ST", "SE", "GE", "IEA"}
+_ENVELOPE_TAGS = {"ISA", "GS", "ST", "SE", "GE", "IEA", "TA1"}
 
 
 @dataclass(frozen=True)

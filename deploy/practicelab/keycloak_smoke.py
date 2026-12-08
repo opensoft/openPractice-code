@@ -1,15 +1,18 @@
 """Exercise the PracticeLab account boundary against a disposable Keycloak."""
 
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
 import re
 from secrets import token_hex
 from ssl import create_default_context
+from threading import Barrier
+from urllib.error import HTTPError
 from urllib.parse import quote
 import subprocess
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -36,6 +39,7 @@ MY_PRACTICE = "My Practice"
 REVIEWED_OFFICE = "Synthetic Reviewed Office"
 EXISTING_OFFICE = "Synthetic Signup Office"
 SETUP_API = "/api/method/open_practice.frappe_practice_onboarding.get_setup"
+SAVE_SETUP_API = "/api/method/open_practice.frappe_practice_onboarding.save_setup"
 VERIFY_EMAIL = "Verify work email"
 NEW_PRACTICE = "/new-practice"
 SIGNUP_REVIEW = "/signup-review"
@@ -291,6 +295,85 @@ def verify_domain_signup(browser, origin, password, mailbox):
     print("PASS: Domain association refused the earlier unused link and left Keycloak access request-only.")
 
 
+def verify_concurrent_domain_claim(browser, origin, password, mailbox):
+    config("open_practice_domain_signup", "1", parse=True)
+    domain = "concurrent-practice.example.invalid"
+    contenders = []
+    for address in (f"first@{domain}", f"second@{domain}"):
+        page = browser.new_page()
+        page.goto(origin + "/start")
+        page.get_by_label("Work email").fill(address)
+        page.get_by_role("button", name="Next", exact=True).click()
+        expect(page.get_by_role("heading", name="Check your work email")).to_be_visible()
+        [message] = captures(mailbox, address)
+        page.goto(mail_link(mailbox, message, VERIFY_LINK))
+        page.get_by_role("button", name=VERIFY_EMAIL).click()
+        expect(page).to_have_url(origin + NEW_PRACTICE, timeout=20_000)
+        assert page.request.get(origin + SETUP_API).json()["message"] == {}
+
+        details = {
+            "office_name": f"Synthetic {address.split('@')[0]} Office",
+            "office_address": "1 Synthetic Avenue",
+            "legal_entity_name": f"Synthetic {address.split('@')[0]} Practice LLC",
+            "practice_type": "Group",
+        }
+        csrf = page.locator('meta[name="practicelab-csrf"]').get_attribute("content")
+        cookie = "; ".join(f"{item['name']}={item['value']}" for item in page.context.cookies([origin]))
+        request = Request(origin + SAVE_SETUP_API, data=json.dumps(details).encode(), headers={
+            "Content-Type": "application/json", "X-Frappe-CSRF-Token": csrf, "Cookie": cookie,
+        })
+        contenders.append((address, page, details, request))
+
+    # The independent HTTP clients start the first save with both sessions already verified.
+    ready = Barrier(2, timeout=10)
+
+    def save_first(request):
+        ready.wait()
+        try:
+            with urlopen(request, timeout=25) as result:
+                return result.status
+        except HTTPError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        statuses = list(clients.map(save_first, [contender[3] for contender in contenders]))
+    assert sorted(statuses) == [200, 417], statuses
+    winner, winner_page, winning_details, _ = contenders[statuses.index(200)]
+    loser, loser_page, _, _ = contenders[statuses.index(417)]
+
+    operator = browser.new_page()
+    assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
+    records = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Setup",
+        params={
+            "filters": json.dumps([["signup_domain", "=", domain]]),
+            "fields": json.dumps(["name", "practice_admin", "legal_entity_name"]),
+        },
+    )
+    assert records.ok
+    [record] = records.json()["data"]
+    assert record["practice_admin"] == winner
+    assert record["legal_entity_name"] == winning_details["legal_entity_name"]
+    assert loser_page.request.get(origin + SETUP_API).json()["message"] == {}
+    assert loser_page.request.get(origin + "/?practice=" + record["name"]).status == 403
+    access = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Access",
+        params={"filters": json.dumps([["email", "=", loser]])},
+    )
+    assert access.ok and access.json()["data"] == []
+
+    retry = winner_page.request.post(origin + SAVE_SETUP_API, data=winning_details, headers={
+        "X-Frappe-CSRF-Token": winner_page.locator('meta[name="practicelab-csrf"]').get_attribute("content"),
+    })
+    assert retry.ok and retry.json()["message"]["legal_entity_name"] == record["legal_entity_name"]
+    assert operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Setup",
+        params={"filters": json.dumps([["signup_domain", "=", domain]])},
+    ).json()["data"] == [{"name": record["name"]}]
+    config("open_practice_domain_signup", "0", parse=True)
+    print("PASS: Concurrent verified prospects created one domain association and the other gained no access.")
+
+
 def verify(playwright, origin, password, pin):
     browser = playwright.chromium.launch(args=[f"--ignore-certificate-errors-spki-list={pin}"])
     existing = browser.new_page()
@@ -472,6 +555,7 @@ def verify(playwright, origin, password, pin):
     expect(existing.get_by_role("link", name="Start now", exact=True)).to_be_visible()
 
     verify_domain_signup(browser, origin, password, mailbox)
+    verify_concurrent_domain_claim(browser, origin, password, mailbox)
 
     toggle_signup("0")
     returning = browser.new_page()

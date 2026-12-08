@@ -139,12 +139,24 @@ def search_npis(practice_name="", city="", region="", postal_code=""):
     }
 
 
+SHARED_EMAIL_DOMAINS = frozenset({
+    "aol.com", "gmail.com", "googlemail.com", "hotmail.com", "icloud.com",
+    "live.com", "mac.com", "me.com", "msn.com", "outlook.com",
+    "proton.me", "protonmail.com", "yahoo.com", "ymail.com",
+})
+
+
+def organization_email_domain(email):
+    domain = email.rsplit("@", 1)[1]
+    return None if domain in SHARED_EMAIL_DOMAINS else domain
+
+
 def _email_link_domain(user):
     created_at = frappe.db.get_value(SIGNUP_REQUEST, {"email": user}, "email_link_user_created_at")
     if not created_at or get_datetime(created_at) != get_datetime(frappe.db.get_value("User", user, "creation")):
         return None
-    domain = user.rsplit("@", 1)[1]
-    if frappe.db.exists(DOCTYPE, {"signup_domain": domain}):
+    domain = organization_email_domain(user)
+    if domain and frappe.db.exists(DOCTYPE, {"signup_domain": domain}):
         frappe.throw("This work email domain is already associated with a practice.")
     return domain
 

@@ -20,7 +20,7 @@ from frappe.utils import get_datetime, now_datetime
 from open_practice.frappe_account_signup import (
     ACCESS, DOCTYPE, PRACTICE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
     _provider_destination, _provider_invitation, _require_guest, _valid_key,
-    normalize_email, qa_site_origin, signup_origin,
+    domain_signup_enabled, normalize_email, qa_site_origin, registered_signup_practice, signup_origin,
 )
 from open_practice.frappe_practice_onboarding import ROLE
 from open_practice.frappe_session_desk import enabled
@@ -239,6 +239,7 @@ def _accept_invite(invite, claims):
         or now_datetime() >= get_datetime(request.invited_at) + INVITE_LIFETIME
         or not compare_digest(request.keycloak_invite_digest, _digest(token))
         or request.email != _verified_email(claims)
+        or (domain_signup_enabled() and registered_signup_practice(request.email))
         or frappe.db.exists("User", {"email": request.email})
     ):
         return None

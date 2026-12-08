@@ -41,7 +41,7 @@
       {% set setup_step = 1 %}
       {% include "templates/includes/practice_setup_steps.html" %}
       <h2 tabindex="-1">Check your work email</h2>
-      <p>Open the verification link to continue to New Practice.</p>
+      <p>Open the verification link to continue.</p>
       <button id="change-domain-email" type="button">Change email or try again</button>
     </section>
     {% endif %}
@@ -68,12 +68,19 @@
         {% set setup_step = 1 %}
         {% include "templates/includes/practice_setup_steps.html" %}
         <h2>Verify your work email</h2>
-        <p>Confirm your email to continue to Practice details.</p>
+        <p>Confirm your email to join or create a practice.</p>
       {% else %}
         <p>Confirm that you requested access with this work email.</p>
       {% endif %}
       <button type="submit">Verify work email</button>
     </form>
+    {% if domain_signup %}
+    <form id="request-practice-join" class="onboarding-panel" hidden>
+      <h2 tabindex="-1">Join a practice</h2>
+      <p>Your email domain is registered to a practice. Request an invitation from its administrator.</p>
+      <button type="submit">Request access</button>
+    </form>
+    {% endif %}
     {% endif %}
     <form id="join-practice" hidden>
       <button type="submit">Accept practice invitation</button>

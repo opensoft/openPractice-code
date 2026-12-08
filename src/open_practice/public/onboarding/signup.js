@@ -48,6 +48,8 @@ if (signup) {
   const domainMessage = document.querySelector("#domain-signup-message");
   const acceptance = document.querySelector("#accept-invite");
   const access = document.querySelector("#request-access");
+  const practiceJoin = document.querySelector("#request-practice-join");
+  let practiceRequest;
   let submittedEmail = "";
   let invite;
 
@@ -111,6 +113,17 @@ if (signup) {
     });
   }
 
+  if (practiceJoin) {
+    handle(practiceJoin, async () => {
+      const result = await send("request_practice_join", practiceRequest);
+      practiceJoin.hidden = true;
+      practiceRequest = null;
+      notice.textContent = result.requested
+        ? "Request sent. Check your email for an invitation from the practice administrator."
+        : "This request is no longer available. Ask your practice administrator for an invitation.";
+    });
+  }
+
   let verification;
   function showVerification() {
     const invitation = /^#invite=([0-9a-f]{64}\.[0-9a-f]{64})$/.exec(location.hash);
@@ -133,6 +146,7 @@ if (signup) {
     notice.textContent = "";
     signup.hidden = true;
     options.hidden = true;
+    if (practiceJoin) practiceJoin.hidden = true;
     confirmation.hidden = false;
     if (domainMessage) domainMessage.hidden = true;
     if (acceptance) acceptance.hidden = true;
@@ -142,10 +156,16 @@ if (signup) {
 
   handle(confirmation, async () => {
     const result = await send(domainSignup ? "verify_domain_signup" : "verify_signup", verification);
+    if (result.join_token) {
+      practiceRequest = {request_id: verification.request_id, token: result.join_token};
+    }
     verification = null;
     confirmation.hidden = true;
     signup.hidden = result.verified;
-    if (result.verified) {
+    if (practiceRequest && result.join_token) {
+      practiceJoin.hidden = false;
+      practiceJoin.querySelector("h2").focus();
+    } else if (result.verified) {
       location.assign(result.next);
     } else {
       notice.textContent = "This link is no longer valid. Request another verification email or sign in.";
@@ -171,7 +191,7 @@ if (join) {
     if (!match) return;
     if (location.hash) history.replaceState(null, "", location.pathname);
     invitation = {request_id: match[1], token: match[2]};
-    for (const id of ["request-signup", "confirm-signup", "access-options", "signed-in-options"]) {
+    for (const id of ["request-signup", "confirm-signup", "access-options", "signed-in-options", "request-practice-join"]) {
       const element = document.getElementById(id);
       if (element) element.hidden = true;
     }

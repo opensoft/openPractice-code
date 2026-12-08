@@ -1,0 +1,59 @@
+name: Patient portal visit tools
+
+on:
+  pull_request:
+    paths:
+      - 'apps/patient_portal/**'
+      - 'src/open_practice/patient_portal/**'
+      - 'tests/patient_portal/**'
+      - 'deploy/registry/runtime-lock.yml'
+      - 'deploy/practicelab/requirements.txt'
+      - '.github/workflows/portal-visit-tools.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  portal-visit-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        id: portal-python
+        with:
+          python-version: '3.10'
+          update-environment: false
+      - name: Test the neutral calendar renderer on Python 3.10
+        env:
+          PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
+        run: |
+          "$PORTAL_PYTHON" --version
+          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_calendar.py -v
+      - name: Test and build the Flutter browser fixture
+        run: |
+          lock=deploy/registry/runtime-lock.yml
+          version=$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' "$lock")
+          expected=$(awk '$1 == "commit:" {print $2}' "$lock")
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" remote add origin https://github.com/flutter/flutter.git
+          git -C "$sdk" fetch --depth=1 origin "refs/tags/$version:refs/tags/$version"
+          git -C "$sdk" checkout --detach "refs/tags/$version"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$expected"
+          cd apps/patient_portal
+          "$sdk/bin/flutter" pub get --enforce-lockfile
+          "$sdk/bin/flutter" analyze --no-pub
+          "$sdk/bin/flutter" test --no-pub
+          "$sdk/bin/flutter" build web --release --no-pub --no-web-resources-cdn --target tool/browser_fixture.dart
+      - name: Verify download, practice help, and the fallback in Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/portal-browser"
+          python="$RUNNER_TEMP/portal-browser/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
+          "$python" -m playwright install --with-deps chromium
+          "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web

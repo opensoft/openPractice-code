@@ -1,0 +1,18 @@
+platform: linux/amd64
+bench:
+  base_image: frappe/erpnext:v15.127.0@sha256:5892977201bf5c40146f39f5ecaa84c43a626d1652153c2187ef3b645f859f67
+  frappe_version: "15.128.0"
+  frappe_commit: fd94443a1c5ffe6f1ef0fc02436d62d9ceaa9917
+  bench_version: "5.31.1"
+  python_version: "3.11.18"
+  idle_expiry: "00:15"
+  site_apps:
+    - frappe
+    - open_practice
+services:
+  mariadb: mariadb:10.6@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760
+  redis: redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881
+  tls_proxy: nginx:1.30-alpine@sha256:0616b208d25086f7a903e993626c56193787307fec4423bf7d3ce77194d2b1c5
+flutter:
+  version: "3.50.1"
+  commit: ae9b586f34a8443573f82ef57c3bf914a908cbf7

@@ -104,12 +104,14 @@ def read_staffing_coverage(page, booking_ids):
 def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
     expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_be_visible()
-    expect(staffing.get_by_text("09:10–09:12 · 1 procedure-qualified RN · 2 RN-minutes", exact=True)).to_be_visible()
+    expect(staffing.get_by_text("09:10–09:12:30 · 1 procedure-qualified RN · 2.5 RN-minutes", exact=True)).to_be_visible()
     covered = read_staffing_coverage(page, booking_ids)
     assert covered["published"] == [] and covered["revised"] == []
     assert covered["unresolved_attendance_exceptions"] == 1
     [gap] = covered["approved"]
-    assert (gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]) == ("09:10", "09:12", 2)
+    assert (gap["starts_at"], gap["ends_at"], gap["staff_minutes"]) == (
+        f"{DAY}T09:10-07:00", f"{DAY}T09:12:30-07:00", 2.5,
+    )
     assert gap["booking_ids"] == sorted(booking_ids)
 
     subprocess.run(["docker", "exec", "practice", "rm", "-f", RECEIPT], check=True)

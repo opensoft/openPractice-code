@@ -77,11 +77,17 @@ def _booking_start(day, slot):
     return datetime.combine(date.fromisoformat(str(day)), time.fromisoformat(slot), SCHEDULE_ZONE)
 
 
+def _staffing_timestamp(instant):
+    local = instant.astimezone(SCHEDULE_ZONE)
+    precision = "auto" if local.second or local.microsecond else "minutes"
+    return local.isoformat(timespec=precision)
+
+
 def _intervals(rows):
     return [{
         "role": row.role, "qualification": row.qualification, "headcount": row.headcount,
-        "starts_at": row.starts_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
-        "ends_at": row.ends_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+        "starts_at": _staffing_timestamp(row.starts_at),
+        "ends_at": _staffing_timestamp(row.ends_at),
         "staff_minutes": row.staff_minutes, "booking_ids": list(row.booking_ids),
     } for row in rows]
 
@@ -94,8 +100,8 @@ def _half_hour_demand(intervals, period):
         for row in summarize_demand(intervals, start, end):
             buckets.append({
                 "role": row.role, "qualification": row.qualification,
-                "starts_at": row.starts_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
-                "ends_at": row.ends_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+                "starts_at": _staffing_timestamp(row.starts_at),
+                "ends_at": _staffing_timestamp(row.ends_at),
                 "peak_headcount": row.peak_headcount, "staff_minutes": row.staff_minutes,
             })
         start = end

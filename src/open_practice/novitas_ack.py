@@ -289,7 +289,8 @@ def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowl
     if contents[0][0] == "TA1":
         return _ta1_status(outbound_isa, report_isa, contents, iea, digest)
     report = _read_transaction(report_isa, contents, iea)
-    if report.usage != "T" or report.parties != outbound.parties[::-1]:
+    if (report.usage != "T" or report.parties != outbound.parties[::-1]
+            or [report_isa[6], report_isa[8]] != [outbound_isa[8], outbound_isa[6]]):
         raise ValueError("The X12 evidence does not match the Colorado test trading partners.")
     if report.kind == "999":
         return Acknowledgment("999", _file_status(outbound, report), "group", digest)

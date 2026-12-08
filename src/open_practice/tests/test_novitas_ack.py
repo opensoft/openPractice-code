@@ -20,6 +20,13 @@ def wrap_report(outbound, body, *, version, group, delimiter="*", component=":",
     return ("\r\n".join(delimiter.join(row) + terminator for row in report) + "\r\n").encode("ascii")
 
 
+def mismatched_report_isa_party(report, position):
+    element = report[3:4]
+    header = report[:106].split(element)
+    header[position] = b"WRONG-PARTNER  "
+    return element.join(header) + report[106:]
+
+
 def response_999(outbound, *, code="A", transaction=False):
     _, gs, st, *_ = parse(outbound.decode("ascii"))
     body = [("ST", "999", "0002", "005010X231A1"), ("AK1", "HC", gs[6], gs[8])]
@@ -138,6 +145,17 @@ class NovitasAcknowledgmentTest(TestCase):
         ):
             with self.assertRaises(ValueError):
                 correlate_acknowledgment(self.outbound, altered)
+
+    def test_999_and_277ca_refuse_mismatched_interchange_parties(self):
+        for generate in (response_999, response_277):
+            report = generate(self.outbound)
+            for position in (6, 8):
+                with self.subTest(report=generate.__name__, isa_position=position):
+                    altered = mismatched_report_isa_party(report, position)
+                    self.assertNotEqual(altered[:106], report[:106])
+                    self.assertEqual(altered[106:], report[106:])
+                    with self.assertRaisesRegex(ValueError, "does not match the Colorado test trading partners"):
+                        correlate_acknowledgment(self.outbound, altered)
 
     def test_277ca_matches_transaction_and_every_claim_with_its_own_delimiters(self):
         report = response_277(self.outbound, summary_counts=True, delimiter="|", component=">", terminator="!")

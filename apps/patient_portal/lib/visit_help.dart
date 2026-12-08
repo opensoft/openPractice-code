@@ -58,9 +58,14 @@ class _VisitHelpState extends State<VisitHelp> {
     }
   }
 
-  Widget _contact(String service, String number) {
+  Uri? _phone(String number) {
     final dial = number.replaceAll(RegExp(r'[\s().-]'), '');
-    if (!RegExp(r'^\+?[0-9]{3,15}$').hasMatch(dial)) {
+    if (!RegExp(r'^\+?[0-9]{3,15}$').hasMatch(dial)) return null;
+    return Uri(scheme: 'tel', path: dial);
+  }
+
+  Widget _contact(String service, String number, Uri? destination) {
+    if (destination == null) {
       return Text('The $service phone number is unavailable.');
     }
     return Wrap(
@@ -68,7 +73,7 @@ class _VisitHelpState extends State<VisitHelp> {
       spacing: 8,
       children: [
         TextButton(
-          onPressed: () => widget.callPractice(Uri(scheme: 'tel', path: dial)),
+          onPressed: () => widget.callPractice(destination),
           child: Text('Call $service'),
         ),
         Text(number.trim()),
@@ -78,12 +83,15 @@ class _VisitHelpState extends State<VisitHelp> {
 
   @override
   Widget build(BuildContext context) {
+    final scheduling = _phone(widget.schedulingPhone);
     final status = switch (_state) {
       _DownloadState.ready => '',
       _DownloadState.downloading => 'Preparing your calendar entry.',
       _DownloadState.started => 'Calendar download started.',
       _DownloadState.failed =>
-        'Calendar download failed. Try again or call scheduling.',
+        scheduling == null
+            ? 'Calendar download failed. Try again.'
+            : 'Calendar download failed. Try again or call scheduling.',
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -104,8 +112,8 @@ class _VisitHelpState extends State<VisitHelp> {
             style: Theme.of(context).textTheme.titleLarge,
           ),
         ),
-        _contact('scheduling', widget.schedulingPhone),
-        _contact('billing', widget.billingPhone),
+        _contact('scheduling', widget.schedulingPhone, scheduling),
+        _contact('billing', widget.billingPhone, _phone(widget.billingPhone)),
       ],
     );
   }

@@ -39,7 +39,9 @@ void main() {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               VisitHelp(
-                schedulingPhone: '+13035550120',
+                schedulingPhone: parameters['scheduling'] == 'unavailable'
+                    ? ''
+                    : '+13035550120',
                 billingPhone: '+13035550121',
                 callPractice: callPractice,
                 download: available

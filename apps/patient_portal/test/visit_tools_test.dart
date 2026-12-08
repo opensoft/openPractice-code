@@ -129,6 +129,44 @@ void main() {
     },
   );
 
+  testWidgets('calendar retry works without a scheduling phone number', (
+    tester,
+  ) async {
+    var requests = 0;
+    final saved = <Uint8List>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: VisitHelp(
+          schedulingPhone: '',
+          billingPhone: '+13035550121',
+          callPractice: (_) {},
+          download: (
+            load: () async {
+              if (++requests == 1) throw StateError('synthetic outage');
+              return Uint8List.fromList([1]);
+            },
+            save: saved.add,
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Download calendar entry'));
+    await tester.pumpAndSettle();
+    expect(find.text('Calendar download failed. Try again.'), findsOneWidget);
+    expect(find.text('Call scheduling'), findsNothing);
+    expect(
+      find.text('The scheduling phone number is unavailable.'),
+      findsOneWidget,
+    );
+    expect(find.text('Call billing'), findsOneWidget);
+
+    await tester.tap(find.text('Download calendar entry'));
+    await tester.pumpAndSettle();
+    expect(find.text('Calendar download started.'), findsOneWidget);
+    expect(saved.single, [1]);
+  });
+
   testWidgets('absent or unsafe HealthLinc destinations are unavailable', (
     tester,
   ) async {

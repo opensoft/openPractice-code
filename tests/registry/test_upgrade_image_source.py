@@ -39,3 +39,14 @@ class UpgradeImageSourceTest(TestCase):
         for packaged, message in cases:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 verify_packaged_source(archive([(path, b"original")]), archive(packaged))
+
+    def test_untracked_package_files_are_refused(self):
+        files = [("pyproject.toml", b"source")]
+        for extra in (
+            ("src/open_practice/untracked.py", b"# untracked"),
+            ("src/claimlab/untracked.pyc", b"cache"),
+            ("src/open_practice/public/registry_staff/server.py", b"# not a browser asset"),
+            ("src/open_practice/public/registry_staff/main.dart.js", None),
+        ):
+            with self.subTest(path=extra[0]), self.assertRaisesRegex(ValueError, "Unexpected packaged app file"):
+                verify_packaged_source(archive(files), archive([*files, extra]))

@@ -3,10 +3,17 @@
 import argparse
 import hashlib
 import io
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
 import tarfile
+
+
+PACKAGE_TREES = ("src/open_practice", "src/claimlab")
+PACKAGE_PREFIXES = tuple(f"{path}/" for path in PACKAGE_TREES)
+BROWSER_ASSET_PREFIX = "src/open_practice/public/registry_staff/"
+PYTHON_SOURCE_SUFFIXES = {".py", ".pyc", ".pyo", ".pyd", ".so", ".pth"}
 
 
 def verify_packaged_source(expected_archive, packaged_archive):
@@ -22,8 +29,12 @@ def verify_packaged_source(expected_archive, packaged_archive):
     checked = set()
     with tarfile.open(fileobj=packaged_archive, mode="r|") as image:
         for member in image:
-            path = member.name.removeprefix("./")
+            path = PurePosixPath(member.name).as_posix()
             if path not in expected:
+                if not member.isdir() and path.startswith(PACKAGE_PREFIXES):
+                    if (not path.startswith(BROWSER_ASSET_PREFIX) or not member.isfile()
+                            or PurePosixPath(path).suffix.lower() in PYTHON_SOURCE_SUFFIXES):
+                        raise ValueError(f"Unexpected packaged app file in the image: {path}")
                 continue
             if path in checked or not member.isfile():
                 raise ValueError(f"The packaged app file must be a unique regular file: {path}")
@@ -43,7 +54,7 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         parser.error("The source revision must be a full Git commit SHA.")
     raw = subprocess.check_output(
-        ["git", "archive", "--format=tar", revision, "--", "pyproject.toml", "src/open_practice", "src/claimlab"],
+        ["git", "archive", "--format=tar", revision, "--", "pyproject.toml", *PACKAGE_TREES],
     )
     try:
         count = verify_packaged_source(io.BytesIO(raw), sys.stdin.buffer)

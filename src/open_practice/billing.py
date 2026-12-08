@@ -36,6 +36,17 @@ def _address(values):
     }
 
 
+def _npi(values, key):
+    npi = _field(values, key, r"[0-9]{10}")
+    digits = [int(digit) for digit in npi]
+    # The CMS check digit includes the 80840 prefix, which adds 24 to the Luhn total.
+    total = 24 + sum(digits[1::2]) + sum(2 * digit - (9 if digit > 4 else 0) for digit in digits[::2])
+    if total % 10:
+        role = key.removesuffix("_npi").replace("_", " ")
+        raise ValueError(f"The {role} NPI has an invalid check digit.")
+    return npi
+
+
 def _service_facility(case):
     fields = ("name", "address", "address_2", "city", "state", "postal_code", "npi")
     if not any(str(case.get(f"service_facility_{field}") or "").strip() for field in fields):
@@ -54,13 +65,7 @@ def _service_facility(case):
     if str(case.get("service_facility_address_2") or "").strip():
         facility["address_2"] = _field(case, "service_facility_address_2", limit=55)
     if str(case.get("service_facility_npi") or "").strip():
-        npi = _field(case, "service_facility_npi", r"[0-9]{10}")
-        digits = [int(digit) for digit in npi]
-        # The CMS check digit includes the 80840 prefix, which adds 24 to the Luhn total.
-        total = 24 + sum(digits[1::2]) + sum(2 * digit - (9 if digit > 4 else 0) for digit in digits[::2])
-        if total % 10:
-            raise ValueError("The service facility NPI has an invalid check digit.")
-        facility["npi"] = npi
+        facility["npi"] = _npi(case, "service_facility_npi")
     return facility
 
 
@@ -195,7 +200,7 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None, reg
         **address,
         "name": _field(settings, "provider_name"),
         "entity_type": "1" if entity == "INDIVIDUAL" else "2",
-        "npi": _field(settings, "billing_npi", r"[0-9]{10}"),
+        "npi": _npi(settings, "billing_npi"),
         "tax_id": _field(settings, "tax_id", r"[0-9]{9}"),
         "tax_qualifier": tax_type,
     }
@@ -207,7 +212,7 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None, reg
         rendering = {
             "first": _field(settings, "rendering_first_name", limit=35),
             "last": _field(settings, "rendering_last_name"),
-            "npi": _field(settings, "rendering_npi", r"[0-9]{10}"),
+            "npi": _npi(settings, "rendering_npi"),
         }
         if settings.get("rendering_taxonomy"):
             rendering["taxonomy"] = _field(settings, "rendering_taxonomy", r"[A-Z0-9]{10}")

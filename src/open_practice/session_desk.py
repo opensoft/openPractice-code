@@ -103,6 +103,8 @@ APPOINTMENT_TABLE = """
         mode TEXT NOT NULL,
         visit_type TEXT NOT NULL DEFAULT 'standard',
         staffing_windows TEXT,
+        staffing_first_day TEXT,
+        staffing_last_day TEXT,
         day TEXT NOT NULL,
         time TEXT NOT NULL,
         events TEXT NOT NULL,
@@ -153,7 +155,8 @@ def _facility(row):
 
 def _appointment(row):
     result = dict(row)
-    result.pop("staffing_windows", None)
+    for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+        result.pop(field, None)
     hospital_pos_code = result.pop("hospital_pos_code")
     result["pos_code"] = (
         HOME_POS_CODE if result["location_kind"] == "home"
@@ -351,8 +354,9 @@ class SessionDesk:
             else:
                 if "visit_type" not in appointment_columns:
                     connection.execute("ALTER TABLE appointments ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'standard'")
-                if "staffing_windows" not in appointment_columns:
-                    connection.execute("ALTER TABLE appointments ADD COLUMN staffing_windows TEXT")
+                for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+                    if field not in appointment_columns:
+                        connection.execute(f"ALTER TABLE appointments ADD COLUMN {field} TEXT")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS appointment_members (
                     appointment_id INTEGER NOT NULL REFERENCES appointments(id),
@@ -386,8 +390,13 @@ class SessionDesk:
         with closing(self.connect()) as connection:
             rows = connection.execute("""
                 SELECT id AS name, location, day, time AS slot, visit_type, staffing_windows FROM appointments
-                WHERE day BETWEEN ? AND ? AND visit_type != 'standard'
-            """, ((day - timedelta(days=1)).isoformat(), day.isoformat())).fetchall()
+                WHERE (staffing_first_day <= :day AND staffing_last_day >= :day)
+                   OR (staffing_first_day IS NULL AND (
+                        COALESCE(staffing_windows, '') NOT IN ('', '[]')
+                        OR (COALESCE(staffing_windows, '') = ''
+                            AND day BETWEEN :previous AND :day AND visit_type != 'standard')
+                   ))
+            """, {"day": day.isoformat(), "previous": (day - timedelta(days=1)).isoformat()}).fetchall()
         return staffing_report(rows, day, read_evidence)
 
     def patients(self):
@@ -597,9 +606,10 @@ class SessionDesk:
             self._book_location(connection, patient, location, values)
             booking = (patient, location, mode, day, slot)
             connection.execute("""
-                INSERT INTO appointments (patient, location, mode, day, time, visit_type, staffing_windows, events)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (patient, location, mode, day, time) DO NOTHING
-            """, (*booking, visit, capture_staffing_windows(visit), json.dumps([_event("scheduled")])))
+                INSERT INTO appointments (patient, location, mode, day, time, visit_type,
+                    staffing_windows, staffing_first_day, staffing_last_day, events)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (patient, location, mode, day, time) DO NOTHING
+            """, (*booking, visit, *capture_staffing_windows(visit, day, slot), json.dumps([_event("scheduled")])))
             row = connection.execute(
                 APPOINTMENT_SELECT + " WHERE a.patient = ? AND a.location = ? AND a.mode = ? AND a.day = ? AND a.time = ?",
                 booking,
@@ -653,10 +663,12 @@ class SessionDesk:
         if appointment is None:
             appointment_id = connection.execute("""
                 INSERT INTO appointments (
-                    group_reference, group_name, location, mode, day, time, visit_type, staffing_windows, events
+                    group_reference, group_name, location, mode, day, time, visit_type,
+                    staffing_windows, staffing_first_day, staffing_last_day, events
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (reference, name, *slot, visit, capture_staffing_windows(visit), json.dumps([_event("scheduled")]))).lastrowid
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (reference, name, *slot, visit, *capture_staffing_windows(visit, *slot[2:]),
+                  json.dumps([_event("scheduled")]))).lastrowid
             connection.executemany("""
                 INSERT INTO appointment_members (appointment_id, patient, position) VALUES (?, ?, ?)
             """, ((appointment_id, patient, order) for order, patient in enumerate(patients)))

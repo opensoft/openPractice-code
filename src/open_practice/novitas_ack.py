@@ -11,6 +11,8 @@ _FILE_CODES = {"A": "Accepted", "E": "Accepted with errors", "R": "Rejected"}
 _VALID_GROUPS = {"837": ("HC", "005010X222A1"), "999": ("FA", "005010X231A1"),
                  "277": ("HN", "005010X214")}
 _ENVELOPE_TAGS = {"ISA", "GS", "ST", "SE", "GE", "IEA", "TA1"}
+_REJECTION_CATEGORIES = {"A3", "A6", "A7", "A8"}
+_ADJUDICATION_ACCEPTANCE_CATEGORIES = {"A2", "A5"}
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,16 @@ def _action(segments, component, *, claim=False):
             or any(len(code) < 2 or not re.fullmatch(r"A[0-9A-Z]", code[0])
                    or not re.fullmatch(r"[0-9A-Z]{1,3}", code[1]) for code in codes)):
         raise ValueError("The 277CA contains missing or conflicting status actions.")
+    # STC01, STC10 and STC11 can each carry a category with an explicit outcome.
+    categories = {
+        value.partition(component)[0]
+        for row in statuses
+        for value in (row[1], *row[10:12])
+        if value
+    }
+    if (actions == {"WQ"} and categories & _REJECTION_CATEGORIES
+            or actions == {"U"} and categories & _ADJUDICATION_ACCEPTANCE_CATEGORIES):
+        raise ValueError("The 277CA status categories conflict with the reported action.")
     if actions == {"U"}:
         return "Rejected"
     if claim and not any(code[0] == "A2" for code in codes):

@@ -71,6 +71,9 @@ class SessionDeskTest(TestCase):
         self.assertEqual(span["booking_ids"], sorted(ids))
         self.assertEqual((span["starts_at"][11:16], span["ends_at"][11:16], span["headcount"], span["staff_minutes"]),
                          ("09:10", "09:20", 2, 20))
+        bucket, = report["half_hour_demand"]
+        self.assertEqual((bucket["starts_at"][11:16], bucket["ends_at"][11:16],
+                          bucket["peak_headcount"], bucket["staff_minutes"]), ("09:00", "09:30", 2, 20))
 
         start, end = (datetime.fromisoformat(span[key]) for key in ("starts_at", "ends_at"))
         arrival = start.replace(minute=12)
@@ -104,6 +107,18 @@ class SessionDeskTest(TestCase):
         self.assertEqual(confirmed["revised"], [])
         gap, = confirmed["approved"]
         self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]), ("09:10", "09:12", 2))
+
+    def test_staffing_summary_splits_procedure_time_at_the_half_hour(self):
+        day = "2027-01-12"
+        values = {"location": "clinic", "mode": "in-person", "day": day, "visit_type": "procedure-rn-10"}
+        for patient, slot in (("demo-02", "09:25"), ("demo-03", "09:29")):
+            self.request("/api/appointments", dict(values, patient=patient, time=slot))
+
+        report, = self.request(f"/api/staffing/{day}")
+        self.assertEqual([
+            (row["starts_at"][11:16], row["ends_at"][11:16], row["peak_headcount"], row["staff_minutes"])
+            for row in report["half_hour_demand"]
+        ], [("09:00", "09:30", 2, 6), ("09:30", "10:00", 2, 14)])
 
     def test_each_location_can_host_either_visit_mode(self):
         for location, pos_code in (("clinic", "11"), ("alf", "13")):

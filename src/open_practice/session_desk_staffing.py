@@ -85,6 +85,8 @@ def _coverage(location, demand, period, evidence):
         "revised": _intervals(report.revised_gaps),
         "approved": (_intervals(report.approved_attendance_gaps)
                      if report.approved_attendance_gaps is not None else None),
+        "unresolved_attendance_exceptions": (len(report.attendance.unresolved_exceptions)
+                                             if report.attendance is not None else None),
     }
 
 

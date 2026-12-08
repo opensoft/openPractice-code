@@ -669,13 +669,25 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       if (confirmed != true || !mounted) return;
     }
     await _operate(() async {
-      await widget.api.call('advance_session', {
-        ..._scopeArgs,
-        'appointment_id': visit['appointment_id'],
-        'stage': stage,
-        if (stage == 'ended') 'chart_complete': true,
-      });
-      if (mounted) await _loadSessions();
+      var changedElsewhere = false;
+      try {
+        await widget.api.call('advance_session', {
+          ..._scopeArgs,
+          'appointment_id': visit['appointment_id'],
+          'stage': stage,
+          if (stage == 'ended') 'chart_complete': true,
+        });
+      } on RegistryFailure catch (failure) {
+        if (failure.code != 'session_conflict' || failure.accessLost) rethrow;
+        changedElsewhere = true;
+      }
+      if (!mounted) return;
+      await _loadSessions();
+      if (mounted && changedElsewhere) {
+        setState(
+          () => error = 'This session changed. Showing its current status.',
+        );
+      }
     });
   }
 

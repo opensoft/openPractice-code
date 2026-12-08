@@ -356,12 +356,27 @@ class BillingTest(TestCase):
 
     @skipUnless(os.environ.get("CLINICAL_FACTS_SCHEMA"), "requires the pinned clinical-facts schema")
     def test_mock_handoffs_conform_to_the_pinned_clinical_facts_schema(self):
+        self._assert_mock_handoffs_match_schema(
+            os.environ["CLINICAL_FACTS_SCHEMA"], "6b2071fe61693d144aa91f4fc68e51d0cd7563d66b5cd2086f281a959f7e69ec",
+        )
+
+    @skipUnless(os.environ.get("RATIFIED_CLINICAL_FACTS_SCHEMA"), "requires the owner-ratified clinical-facts schema")
+    def test_mock_handoffs_conform_to_the_ratified_clinical_facts_schema(self):
+        validator = self._assert_mock_handoffs_match_schema(
+            os.environ["RATIFIED_CLINICAL_FACTS_SCHEMA"],
+            "9ae9648bd803f3bae6ee04fc0123409b741b8466a9a013f19d4dd91def07900d",
+        )
+        encounter = "OC-MOCK-FLU-000001"
+        response = {**read_mock_response(encounter), "contract_version": "1.1"}
+        self.assertFalse(validator.is_valid(response))
+        with self.assertRaisesRegex(ValueError, "admitted billing facts response"):
+            read_billing_facts(encounter, response)
+
+    def _assert_mock_handoffs_match_schema(self, path, digest):
         from jsonschema import Draft202012Validator
 
-        source = Path(os.environ["CLINICAL_FACTS_SCHEMA"]).read_bytes()
-        self.assertEqual(
-            sha256(source).hexdigest(), "6b2071fe61693d144aa91f4fc68e51d0cd7563d66b5cd2086f281a959f7e69ec",
-        )
+        source = Path(path).read_bytes()
+        self.assertEqual(sha256(source).hexdigest(), digest)
         schema = json.loads(source)
         Draft202012Validator.check_schema(schema)
         checker = Draft202012Validator.FORMAT_CHECKER
@@ -376,3 +391,4 @@ class BillingTest(TestCase):
         for encounter in encounters:
             with self.subTest(encounter=encounter):
                 validator.validate(read_mock_response(encounter))
+        return validator

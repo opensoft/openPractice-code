@@ -15,17 +15,26 @@ jobs:
       CONTRACTS_DIR: ${{ github.workspace }}/.ci/openpractice-spec/contracts
       CLINICAL_FACTS_SCHEMA: >-
         ${{ github.workspace }}/.ci/openpractice-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
+      RATIFIED_CLINICAL_FACTS_SCHEMA: >-
+        ${{ github.workspace }}/.ci/openpractice-spec-ratified/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
       PYTHONPATH: ${{ github.workspace }}/src
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check out the provider and clinical-facts contracts at the assembly spec pin
+      - name: Check out the provider contract and draft clinical-facts schema
         uses: actions/checkout@v4
         with:
           repository: opensoft/openPractice-spec
           ref: e54702f312c26209c2a00eedeb3ef1bc8cd1edc1
           path: .ci/openpractice-spec
+          persist-credentials: false
+      - name: Check out the owner-ratified clinical-facts schema
+        uses: actions/checkout@v4
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 748903bb7c7e9de4ca7edd5d827376daae8a0901
+          path: .ci/openpractice-spec-ratified
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:

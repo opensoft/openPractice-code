@@ -33,6 +33,7 @@ class OpenPracticeClaimBatch(Document):
         self.claim_count = 0
         self.portal_reference = None
         self.upload_file_sha256 = None
+        self.interchange_error_code = None
         self.file_ack = "Pending"
         self.claim_ack = "Pending"
         self.portal_result = "Awaiting upload"
@@ -108,6 +109,7 @@ class OpenPracticeClaimBatch(Document):
         _require_frozen_registry_access(previous)
         if previous.portal_reference and self.portal_reference != previous.portal_reference:
             frappe.throw("The recorded portal transmission reference is fixed for this submission.")
+        self.interchange_error_code = None
         if not self.portal_reference:
             self.file_ack = self.claim_ack = "Pending"
             self.portal_result = "Awaiting upload"
@@ -119,6 +121,11 @@ class OpenPracticeClaimBatch(Document):
             frappe.throw("Upload evidence requires a frozen submission.")
         self.upload_file_sha256 = self.file_sha256
         evidence = _recorded_acknowledgments(self)
+        if rejection := evidence.get("TA1"):
+            self.interchange_error_code = rejection.note_code
+            self.file_ack = self.claim_ack = "Not generated"
+            self.portal_result = "Rejected"
+            return
         self.file_ack = evidence["999"]["status"] if "999" in evidence else "Pending"
         self.claim_ack = evidence["277CA"]["status"] if "277CA" in evidence else "Pending"
         if "Rejected" in (self.file_ack, self.claim_ack):
@@ -242,7 +249,7 @@ def _recorded_acknowledgments(batch, outbound=None):
     invalid_evidence = "The saved acknowledgment evidence is inconsistent with this submission."
     results = {}
     for row in records:
-        if (row.report_type not in {"999", "277CA"} or row.report_type in results
+        if (row.report_type not in {"TA1", "999", "277CA"} or row.report_type in results
                 or row.portal_reference != batch.portal_reference or row.outbound_sha256 != batch.file_sha256):
             frappe.throw(invalid_evidence)
         try:
@@ -253,7 +260,10 @@ def _recorded_acknowledgments(batch, outbound=None):
             row.report_type, row.report_sha256, row.status, row.scope,
         ):
             frappe.throw(invalid_evidence)
+        row.note_code = report.note_code
         results[row.report_type] = row
+    if "TA1" in results and len(results) != 1:
+        frappe.throw(invalid_evidence)
     return results
 
 
@@ -275,6 +285,9 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
         frappe.throw(str(error))
 
     evidence = _recorded_acknowledgments(batch, outbound)
+    is_ta1 = acknowledgment.kind == "TA1"
+    if evidence and is_ta1 != ("TA1" in evidence):
+        frappe.throw("A rejected TA1 cannot accompany a 999 or 277CA for the same transmission.")
     file_evidence = evidence.get("999")
     if acknowledgment.kind == "277CA" and (not file_evidence or file_evidence.status not in _ACCEPTED_FILE):
         frappe.throw("Record the matching accepted 999 before the 277CA.")

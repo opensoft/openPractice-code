@@ -130,6 +130,8 @@ class OpenPracticeClaimBatch(Document):
             return
         self.file_ack = evidence["999"]["status"] if "999" in evidence else "Pending"
         self.claim_ack = evidence["277CA"]["status"] if "277CA" in evidence else "Pending"
+        if self.file_ack == "Rejected":
+            self.claim_ack = "Not generated"
         if "Rejected" in (self.file_ack, self.claim_ack):
             self.portal_result = "Rejected"
         elif self.file_ack in _ACCEPTED_FILE and self.claim_ack == "Accepted":
@@ -263,6 +265,8 @@ def _recorded_acknowledgments(batch, outbound):
         row.note_code = report.note_code
         results[row.report_type] = row
     if "TA1" in results and len(results) != 1:
+        frappe.throw(invalid_evidence)
+    if "277CA" in results and ("999" not in results or results["999"].status not in _ACCEPTED_FILE):
         frappe.throw(invalid_evidence)
     return results
 

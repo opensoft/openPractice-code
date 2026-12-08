@@ -4,3 +4,4 @@
 open_practice.patches.bind_registry_practices
 open_practice.patches.archive_manual_novitas_acknowledgments
 open_practice.patches.register_setup_clinics
+open_practice.patches.close_277ca_after_rejected_999

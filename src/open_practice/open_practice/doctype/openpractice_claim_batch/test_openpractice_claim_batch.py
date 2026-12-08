@@ -10,6 +10,7 @@ from frappe.utils import now_datetime
 
 from claimlab import x837p
 from open_practice.billing import build_test_batch
+from open_practice.mock_openchart import read_mock_response
 from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import (
     download_837p, record_novitas_acknowledgment,
 )
@@ -114,6 +115,16 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         finally:
             frappe.db.set_single_value("OpenPractice EDI Settings", "address", FLU_SETTINGS["address"])
         print("PASS: A billing provider P.O. box leaves the claim batch in draft with no frozen evidence")
+        response = read_mock_response(case.chart_encounter_ref)
+        response["payload"]["conditions"][0]["rank"] = True
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+            with self.assertRaisesRegex(frappe.ValidationError, "ranked ICD-10-CM encounter diagnoses"):
+                batch.submit()
+        self.assertEqual(batch.reload().docstatus, 0)
+        self.assertFalse(batch.phi_snapshot_ref)
+        self.assertFalse(batch.file_sha256)
+        self.assertFalse(case.reload().claim_batch)
+        print("PASS: An invalid chart diagnosis rank leaves the claim batch in draft without frozen evidence")
         batch.submit()
         self.assertEqual(batch.interchange_control, "000500001")
         self.assertEqual(case.reload().claim_batch, batch.name)

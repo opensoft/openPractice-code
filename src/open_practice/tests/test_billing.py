@@ -362,6 +362,35 @@ class BillingTest(TestCase):
             with self.assertRaisesRegex(ValueError, "finalized, signed billing facts"):
                 build_test_batch(SETTINGS, [case], control_number=1, now=NOW)
 
+    def test_export_refuses_unversioned_chart_references_and_boolean_rank(self):
+        case = sample_flu_case("60")
+        ref = case["chart_encounter_ref"]
+        invalid_fields = (
+            ("encounter", "version", None, "versioned encounter reference"),
+            ("encounter", "version", True, "versioned encounter reference"),
+            ("encounter", "version", 0, "versioned encounter reference"),
+            ("encounter", "version", "1", "versioned encounter reference"),
+            ("condition", "id", None, "versioned condition reference"),
+            ("condition", "id", " ", "versioned condition reference"),
+            ("condition", "id", "x" * 129, "versioned condition reference"),
+            ("condition", "version", None, "versioned condition reference"),
+            ("condition", "version", True, "versioned condition reference"),
+            ("condition", "version", -1, "versioned condition reference"),
+            ("condition", "rank", True, "ranked ICD-10-CM encounter diagnoses"),
+        )
+        for resource, field, value, error in invalid_fields:
+            with self.subTest(resource=resource, field=field, value=value):
+                response = read_mock_response(ref)
+                payload = response["payload"]
+                record = payload["encounter"] if resource == "encounter" else payload["conditions"][0]
+                if value is None:
+                    del record[field]
+                else:
+                    record[field] = value
+                with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+                    with self.assertRaisesRegex(ValueError, error):
+                        build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW)
+
     def test_handoff_rejects_extra_clinical_content(self):
         ref = "OC-MOCK-000001"
         response = read_mock_response(ref)

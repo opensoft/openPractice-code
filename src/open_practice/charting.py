@@ -40,6 +40,22 @@ def _has_final_signature(documentation):
     return True
 
 
+def _is_positive_integer(value):
+    return type(value) is int and value > 0
+
+
+def _is_versioned_reference(resource):
+    if not isinstance(resource, dict):
+        return False
+    reference = resource.get("id")
+    return (
+        isinstance(reference, str)
+        and bool(reference.strip())
+        and len(reference) <= 128
+        and _is_positive_integer(resource.get("version"))
+    )
+
+
 def read_billing_facts(encounter_ref, response):
     if (response.get("contract"), response.get("contract_version"), response.get("message_type")) != (
         CONTRACT, "1.0", "facts.result"
@@ -49,11 +65,14 @@ def read_billing_facts(encounter_ref, response):
     encounter = payload.get("encounter") or {}
     if (
         payload.get("result") != "facts"
+        or not isinstance(encounter, dict)
         or encounter.get("id") != encounter_ref
         or encounter.get("status") != "finished"
         or not _has_final_signature(payload.get("documentation_final"))
     ):
         raise ValueError("The charting system must supply finalized, signed billing facts.")
+    if not _is_versioned_reference(encounter):
+        raise ValueError("The charting response needs a versioned encounter reference.")
     if set(payload) - {"result", "encounter", "conditions", "documentation_final"}:
         raise ValueError("The charting adapter must supply only the diagnosis billing subset.")
 
@@ -71,30 +90,32 @@ def read_billing_facts(encounter_ref, response):
         raise ValueError("The charting service date needs a time zone.")
 
     conditions = payload.get("conditions") or []
-    if not 1 <= len(conditions) <= 12:
+    if not isinstance(conditions, list) or not 1 <= len(conditions) <= 12:
         raise ValueError("The charting system must provide one to twelve confirmed diagnoses.")
     ranked = {}
     for condition in conditions:
+        if not _is_versioned_reference(condition):
+            raise ValueError("Chart diagnoses need a versioned condition reference.")
         rank = condition.get("rank")
         coding = condition.get("code") or {}
         code = coding.get("code") or ""
         if (
             condition.get("encounter_ref") != encounter_ref
             or condition.get("category") != "encounter-diagnosis"
-            or not isinstance(rank, int)
+            or not _is_positive_integer(rank)
             or rank in ranked
             or set(coding) != {"system", "code"}
             or coding["system"] != ICD_10_CM
             or not re.fullmatch(r"[A-Z][0-9][A-Z0-9](?:\.?[A-Z0-9]{1,4})?", code)
         ):
             raise ValueError("The charting response needs ranked ICD-10-CM encounter diagnoses.")
-        ranked[rank] = (code, condition.get("id"), condition.get("version"))
+        ranked[rank] = (code, condition["id"], condition["version"])
     if set(ranked) != set(range(1, len(conditions) + 1)):
         raise ValueError("Chart diagnosis ranks must start at one and be consecutive.")
 
     ordered = [ranked[rank] for rank in sorted(ranked)]
     revision = sha256(repr((
         response.get("issuer"), response["link_id"], subscriber["value"],
-        encounter_ref, encounter.get("version"), start, ordered,
+        encounter_ref, encounter["version"], start, ordered,
     )).encode()).hexdigest()
     return BillingFacts(subscriber["value"], service_start.date(), tuple(row[0] for row in ordered), revision)

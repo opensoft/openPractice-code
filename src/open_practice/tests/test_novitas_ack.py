@@ -166,6 +166,34 @@ class NovitasAcknowledgmentTest(TestCase):
         self.assertEqual((result.kind, result.status, result.scope, result.report_sha256),
                          ("277CA", "Rejected", "claim", sha256(rejected).hexdigest()))
 
+    def test_277ca_refuses_rejection_categories_with_an_acceptance_action(self):
+        report = response_277(self.outbound, summary_counts=True)
+        acceptance = b"STC*A2:20*20261126*WQ~"
+        for original, conflicting in (
+            (acceptance, b"STC*A3:21*20261126*WQ~"),
+            (acceptance, b"STC*A2:20*20261126*WQ*25******A6:21~"),
+            (acceptance, b"STC*A2:20*20261126*WQ*25******A1:19*A8:496~"),
+        ):
+            with self.subTest(conflicting=conflicting):
+                prefix, separator, suffix = report.rpartition(original)
+                self.assertEqual(separator, original)
+                with self.assertRaisesRegex(ValueError, "status categories conflict"):
+                    correlate_acknowledgment(self.outbound, prefix + conflicting + suffix)
+
+    def test_277ca_retains_consistent_supplemental_rejection_details(self):
+        report = response_277(self.outbound, rejected={self.claim_id})
+        rejection = b"STC*A7:21*20261126*U~"
+        prefix, separator, suffix = report.rpartition(rejection)
+        self.assertEqual(separator, rejection)
+        conflicting = prefix + b"STC*A7:21*20261126*U*25******A2:20~" + suffix
+        with self.assertRaisesRegex(ValueError, "status categories conflict"):
+            correlate_acknowledgment(self.outbound, conflicting)
+
+        rejected = prefix + b"STC*A7:21*20261126*U*25******A7:504*A8:496~" + suffix
+        result = correlate_acknowledgment(self.outbound, rejected)
+        self.assertEqual((result.status, result.scope, result.report_sha256),
+                         ("Rejected", "claim", sha256(rejected).hexdigest()))
+
     def test_277ca_matches_receiver_and_provider_rejections_in_one_report(self):
         report = response_277(self.outbound, receiver_rejection=True, provider_rejection=True,
                               provider_tax_id=FLU_SETTINGS["tax_id"])

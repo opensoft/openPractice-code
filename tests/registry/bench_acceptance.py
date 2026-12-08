@@ -4038,6 +4038,11 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     )
     with TestCase().assertRaisesRegex(frappe.ValidationError, "277CA claim quantities"):
         record_novitas_acknowledgment(batch.name, b64encode(contradictory).decode("ascii"))
+    contradictory_status = response_277(payload, summary_counts=True).replace(
+        b"STC*A2:20*20261126*WQ~", b"STC*A2:20*20261126*WQ*25******A7:504~", 1,
+    )
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "status categories conflict"):
+        record_novitas_acknowledgment(batch.name, b64encode(contradictory_status).decode("ascii"))
     batch.reload()
     assert (batch.file_ack, batch.claim_ack, batch.portal_result) == ("Accepted", "Pending", "Awaiting acknowledgments")
     assert not frappe.db.exists("OpenPractice Claim Acknowledgment", {"submission": batch.name, "report_type": "277CA"})

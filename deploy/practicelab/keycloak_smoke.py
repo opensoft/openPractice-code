@@ -34,6 +34,7 @@ FIRST_PRACTICE_DOMAIN = "first-practice.example.invalid"
 LATE_PROSPECT = f"unconfirmed@{FIRST_PRACTICE_DOMAIN}"
 SHARED_DOMAINS = ("gmail.com", "outlook.com")
 SHARED_INVITEES = tuple(f"synthetic-qa-invite@{domain}" for domain in SHARED_DOMAINS)
+SHARED_OTHER_USERS = tuple(f"synthetic-qa-other@{domain}" for domain in SHARED_DOMAINS)
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
 INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
@@ -84,7 +85,8 @@ def test_certificate(folder):
 def start_keycloak(origin, password):
     client_secret = token_hex(28)
     users = {}
-    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT, *SHARED_INVITEES):
+    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT,
+                  *SHARED_INVITEES, *SHARED_OTHER_USERS):
         users[email] = {
             "id": token_hex(16), "username": email, "email": email,
             "emailVerified": email != NEW_PROVIDER, "enabled": True, "firstName": "Synthetic", "lastName": "QA",
@@ -260,7 +262,8 @@ def verify_domain_signup(browser, origin, password, mailbox):
     returning_link_user.get_by_label("Work email").fill(address)
     returning_link_user.get_by_role("button", name="Next", exact=True).click()
     expect(returning_link_user.get_by_role("heading", name="Check your work email")).to_be_visible()
-    [new_message] = [item for item in captures(mailbox, address) if item["ID"] != message["ID"]]
+    [new_message] = [item for item in captures(mailbox, address)
+                     if item["ID"] != message["ID"] and item["Subject"] == message["Subject"]]
     returning_link_user.goto(mail_link(mailbox, new_message, VERIFY_LINK))
     returning_link_user.get_by_role("button", name=VERIFY_EMAIL).click()
     expect(returning_link_user).to_have_url(origin + "/", timeout=20_000)
@@ -353,7 +356,7 @@ def verify_shared_domain_signup(browser, origin, password, mailbox, owner, opera
         wrong_mailbox = browser.new_page()
         wrong_mailbox.goto(invitation)
         wrong_mailbox.get_by_role("button", name="Accept practice invitation").click()
-        authenticate(wrong_mailbox, OUTSIDER, password)
+        authenticate(wrong_mailbox, f"synthetic-qa-other@{domain}", password)
         expect(wrong_mailbox.get_by_role("alert")).to_contain_text("This invitation is unavailable")
         member = browser.new_page()
         member.goto(invitation)

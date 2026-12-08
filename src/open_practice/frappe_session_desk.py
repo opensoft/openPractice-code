@@ -326,8 +326,11 @@ def save_session_booking(reference, booking):
             raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
     else:
         event = {**_event("scheduled"), "recorded_by": frappe.session.user}
-        windows = capture_staffing_windows(booking.get("visit_type") or STANDARD_VISIT)
-        _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, events=json.dumps([event]))
+        windows, first_day, last_day = capture_staffing_windows(
+            booking.get("visit_type") or STANDARD_VISIT, booking["day"], booking["slot"],
+        )
+        _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, staffing_first_day=first_day,
+                staffing_last_day=last_day, events=json.dumps([event]))
 
 
 def advance_session_row(row, values):
@@ -370,6 +373,24 @@ def _openhr_staffing(location, day):
         return None
 
 
+def _staffing_bookings(day):
+    fields = ("location", "day", "slot", "visit_type", "staffing_windows")
+    rows = _all(APPOINTMENT, fields, filters={
+        **LEGACY_APPOINTMENT, "staffing_first_day": ["<=", day], "staffing_last_day": [">=", day],
+    })
+    without_dates = {**LEGACY_APPOINTMENT, "staffing_first_day": ["is", "not set"]}
+    # Read earlier saved snapshots until they have report dates. They may include
+    # windows outside the original, fixed visit-type definitions.
+    rows.extend(_all(APPOINTMENT, fields, filters={
+        **without_dates, "staffing_windows": ["not in", ["", "[]"]],
+    }))
+    rows.extend(_all(APPOINTMENT, fields, filters={
+        **without_dates, "staffing_windows": ["is", "not set"],
+        "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
+    }))
+    return rows
+
+
 def _read(route):
     if route == "/api/facility-types":
         return {
@@ -387,11 +408,7 @@ def _read(route):
                                   order_by="day asc, slot asc, creation asc"))
     if match := re.fullmatch(STAFFING_ROUTE, route):
         day = staffing_date(match[1])
-        rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type", "staffing_windows"), filters={
-            **LEGACY_APPOINTMENT,
-            "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
-        })
-        return staffing_report(rows, day, _openhr_staffing)
+        return staffing_report(_staffing_bookings(day), day, _openhr_staffing)
     if match := re.fullmatch(rf"/api/facilities/npi/({NPI_PATTERN})", route):
         return lookup_facility(match[1])
     if match := re.fullmatch(rf"/api/patients/{PATIENT_REFERENCE}/homes", route):

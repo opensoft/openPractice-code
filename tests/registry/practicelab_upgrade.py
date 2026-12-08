@@ -282,6 +282,38 @@ def verify_booked_staffing_windows(replay):
     print(f"PASS: Booked and legacy AP-10 staffing windows survived a visit definition change after {phase}")
 
 
+def verify_staffing_across_midnight(replay):
+    from open_practice import frappe_session_desk as desk
+    from open_practice.session_desk_staffing import PROCEDURE_VISIT, VISIT_REQUIREMENTS
+    from open_practice.staffing_demand import StaffingWindow
+
+    overnight = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=5)),)
+    with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: overnight}):
+        appointment = desk._book(dict(PROCEDURE, patient="demo-04", day="2026-12-25", time="00:03"))
+    reference = appointment["id"]
+    fields = ("staffing_first_day", "staffing_last_day")
+    dates = frappe.db.get_value(desk.APPOINTMENT, reference, fields, as_dict=True)
+    assert tuple(str(dates[field]) for field in fields) == ("2026-12-24", "2026-12-25")
+
+    def check_report(day, starts, ends, minutes):
+        report, = desk._read(f"/api/staffing/{day}")
+        interval, = report["demand"]
+        assert interval["booking_ids"] == [reference]
+        assert (interval["starts_at"][11:16], interval["ends_at"][11:16],
+                interval["staff_minutes"]) == (starts, ends, minutes)
+
+    check_report("2026-12-24", "23:58", "00:00", 2)
+    check_report("2026-12-25", "00:00", "00:08", 8)
+    frappe.db.set_value(desk.APPOINTMENT, reference, dict.fromkeys(fields), update_modified=False)
+    try:
+        check_report("2026-12-24", "23:58", "00:00", 2)
+    finally:
+        frappe.db.set_value(desk.APPOINTMENT, reference, dates, update_modified=False)
+    frappe.db.commit()
+    phase = "migration replay" if replay else "first migration"
+    print(f"PASS: Staffing split 2 and 8 RN-minutes at local midnight after {phase}")
+
+
 def migrated_frozen_claim(replay):
     claim = json.loads(RECEIPT.read_text(encoding="utf-8"))["claim"]
     batch = frappe.get_doc(BATCH, claim["name"])
@@ -456,6 +488,7 @@ def main():
             with site_context(args.sites_path):
                 verify_target(replay)
                 verify_booked_staffing_windows(replay)
+                verify_staffing_across_midnight(replay)
                 claim = migrated_frozen_claim(replay)
             verify_frozen_claim(os.environ["REGISTRY_TEST_PASSWORD"], claim, replay, args.sites_path)
 

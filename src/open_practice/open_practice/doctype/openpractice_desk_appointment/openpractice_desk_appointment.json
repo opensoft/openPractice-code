@@ -15,6 +15,8 @@
     "mode",
     "visit_type",
     "staffing_windows",
+    "staffing_first_day",
+    "staffing_last_day",
     "day",
     "slot",
     "group_name",
@@ -74,6 +76,20 @@
       "fieldname": "staffing_windows",
       "label": "Booked Staffing Windows",
       "fieldtype": "Long Text",
+      "read_only": 1,
+      "hidden": 1
+    },
+    {
+      "fieldname": "staffing_first_day",
+      "label": "First Staffing Date",
+      "fieldtype": "Date",
+      "read_only": 1,
+      "hidden": 1
+    },
+    {
+      "fieldname": "staffing_last_day",
+      "label": "Last Staffing Date",
+      "fieldtype": "Date",
       "read_only": 1,
       "hidden": 1
     },

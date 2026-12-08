@@ -126,7 +126,8 @@ class SessionDeskTest(TestCase):
         }
         self.request("/api/appointments", dict(values, patient="demo-02"))
         with closing(SessionDesk(self.database).connect()) as connection, connection:
-            connection.execute("ALTER TABLE appointments DROP COLUMN staffing_windows")
+            for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+                connection.execute(f"ALTER TABLE appointments DROP COLUMN {field}")
         SessionDesk(self.database)
         original = self.request("/api/appointments", dict(values, patient="demo-01"))
 
@@ -149,6 +150,35 @@ class SessionDeskTest(TestCase):
             (new_window["starts_at"][11:16], new_window["ends_at"][11:16], new_window["staff_minutes"]),
             ("10:05", "10:25", 20),
         )
+
+    def test_staffing_reports_preparation_on_the_day_it_occurs(self):
+        overnight = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=5)),)
+        with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: overnight}):
+            appointment = self.request("/api/appointments", {
+                "patient": "demo-01", "location": "clinic", "mode": "in-person",
+                "day": "2027-01-13", "time": "00:03", "visit_type": PROCEDURE_VISIT,
+            })
+
+        def check_prep():
+            prep_report, = self.request("/api/staffing/2027-01-12")
+            prep, = prep_report["demand"]
+            self.assertEqual(
+                (prep["starts_at"][11:16], prep["ends_at"][11:16], prep["staff_minutes"], prep["booking_ids"]),
+                ("23:58", "00:00", 2, [str(appointment["id"])]),
+            )
+
+        check_prep()
+        day_report, = self.request("/api/staffing/2027-01-13")
+        day, = day_report["demand"]
+        self.assertEqual(
+            (day["starts_at"][11:16], day["ends_at"][11:16], day["staff_minutes"]),
+            ("00:00", "00:08", 8),
+        )
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            for field in ("staffing_first_day", "staffing_last_day"):
+                connection.execute(f"ALTER TABLE appointments DROP COLUMN {field}")
+        SessionDesk(self.database)
+        check_prep()
 
     def test_staffing_summary_splits_procedure_time_at_the_half_hour(self):
         day = "2027-01-12"

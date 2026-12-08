@@ -22,13 +22,22 @@ VISIT_REQUIREMENTS = LEGACY_VISIT_REQUIREMENTS.copy()
 MICROSECOND = timedelta(microseconds=1)
 
 
-def capture_staffing_windows(visit):
-    """Serialize the current requirements once, when the booking is inserted."""
-    return json.dumps([
+def capture_staffing_windows(visit, day, slot):
+    """Return the stored windows and their first and last local dates, inclusive."""
+    windows = VISIT_REQUIREMENTS[visit]
+    if not windows:
+        return "[]", None, None
+    snapshot = json.dumps([
         [window.role, window.qualification, window.start_offset // MICROSECOND,
          window.end_offset // MICROSECOND, window.headcount]
-        for window in VISIT_REQUIREMENTS[visit]
+        for window in windows
     ])
+    starts_at = _booking_start(day, slot).astimezone(timezone.utc)
+    first = starts_at + min(window.start_offset for window in windows)
+    # An exclusive end exactly at local midnight belongs to the preceding date.
+    last = starts_at + max(window.end_offset for window in windows) - MICROSECOND
+    return (snapshot, first.astimezone(SCHEDULE_ZONE).date().isoformat(),
+            last.astimezone(SCHEDULE_ZONE).date().isoformat())
 
 
 def _booked_windows(row):

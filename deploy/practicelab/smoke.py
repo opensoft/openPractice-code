@@ -16,6 +16,7 @@ API = "/api/method/open_practice.frappe_session_desk.request"
 BOOK_APPOINTMENT_LABEL = "Book appointment"
 SELECTED_APPOINTMENT_SELECTOR = ".appointment[aria-pressed=true]"
 PUBLISHED_ROSTER_COVERED_TEXT = "Published roster · Meets demand"
+PROCEDURE_SUMMARY = "09:00–09:30 · Peak 2 procedure-qualified RNs · 20 RN-minutes"
 
 
 def sign_in(page, user):
@@ -74,8 +75,9 @@ def check_staffing_demand(page):
     page.reload()
     view_day.fill(day)
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
     read_staffing_coverage(page, booking_ids)
-    print("Passed booking two saved procedures and reading 2 qualified RNs from 09:10 to 09:20, for 20 RN-minutes.")
+    print("Passed saved procedures with 2 qualified RNs from 09:10 to 09:20 and a 2-RN peak and 20 RN-minutes in the 09:00 to 09:30 bucket.")
 
     if os.environ.get("PRACTICELAB_SMOKE_STAFFING_OUTAGE") == "1":
         check_staffing_outage(page, staffing, view_day, expected, booking_ids)
@@ -89,6 +91,11 @@ def read_staffing_coverage(page, booking_ids):
     assert clinic["location"] == "clinic" and len(set(booking_ids)) == 2
     assert interval["booking_ids"] == sorted(booking_ids)
     assert interval["headcount"] == 2 and interval["staff_minutes"] == 20
+    [bucket] = clinic["half_hour_demand"]
+    assert (bucket["starts_at"][11:16], bucket["ends_at"][11:16]) == ("09:00", "09:30")
+    assert (bucket["role"], bucket["qualification"], bucket["peak_headcount"], bucket["staff_minutes"]) == (
+        "RN", "procedure-qualified", 2, 20,
+    )
     return clinic["coverage"]
 
 
@@ -103,6 +110,7 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
         page.reload()
         view_day.fill(DAY)
         expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+        expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
         expect(staffing.get_by_text("Roster coverage unavailable", exact=True)).to_be_visible()
         expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_have_count(0)
         assert read_staffing_coverage(page, booking_ids) is None
@@ -129,6 +137,7 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     page.reload()
     view_day.fill(DAY)
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
     expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
     assert read_staffing_coverage(page, booking_ids) == covered
     print("Passed saved-booking demand, appointment booking and roster readback through an openHR HTTP 503 and recovery.")

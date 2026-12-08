@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from open_practice.staffing_demand import BookedAppointment, StaffingWindow, calculate_demand
+from open_practice.staffing_demand import BookedAppointment, StaffingWindow, calculate_demand, summarize_demand
 from open_practice.staffing_variance import TimeWindow, compare_staffing
 
 
@@ -53,6 +53,22 @@ def _intervals(rows):
     } for row in rows]
 
 
+def _half_hour_demand(intervals, period):
+    buckets = []
+    start = period.starts_at
+    while start < period.ends_at:
+        end = min(start + timedelta(minutes=30), period.ends_at)
+        for row in summarize_demand(intervals, start, end):
+            buckets.append({
+                "role": row.role, "qualification": row.qualification,
+                "starts_at": row.starts_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+                "ends_at": row.ends_at.astimezone(SCHEDULE_ZONE).isoformat(timespec="minutes"),
+                "peak_headcount": row.peak_headcount, "staff_minutes": row.staff_minutes,
+            })
+        start = end
+    return buckets
+
+
 def _coverage(location, demand, period, evidence):
     if evidence is None:
         return None
@@ -84,6 +100,7 @@ def staffing_report(bookings, day, read_evidence=None):
     return [{
         "location": location,
         "demand": _intervals(intervals),
+        "half_hour_demand": _half_hour_demand(intervals, period),
         "coverage": _coverage(location, intervals, period, read_evidence(location, day) if read_evidence else None),
     } for location, intervals in locations.items()]
 

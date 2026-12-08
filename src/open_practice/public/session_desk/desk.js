@@ -197,11 +197,12 @@ function render() {
   renderSession(selected);
 }
 
-function staffingLine(row) {
+function staffingLine(row, peak = false) {
   const time = `${row.starts_at.slice(11, 16)}–${row.ends_at.slice(11, 16)}`;
   const role = escapeHTML(row.role);
   const qualification = escapeHTML(row.qualification);
-  return `${time} · ${row.headcount} ${qualification} ${role}${row.headcount === 1 ? "" : "s"} · ${row.staff_minutes} ${role}-minutes`;
+  const headcount = peak ? row.peak_headcount : row.headcount;
+  return `${time} · ${peak ? "Peak " : ""}${headcount} ${qualification} ${role}${headcount === 1 ? "" : "s"} · ${row.staff_minutes} ${role}-minutes`;
 }
 
 async function loadStaffing() {
@@ -213,7 +214,7 @@ async function loadStaffing() {
   try {
     const sites = await api(`/api/staffing/${viewDay.value}`, undefined, controller.signal);
     if (controller.signal.aborted) return;
-    results.innerHTML = sites.length ? sites.map(({ location, demand, coverage }) => {
+    results.innerHTML = sites.length ? sites.map(({ location, demand, half_hour_demand = [], coverage }) => {
       const name = facilities.find((facility) => facility.reference === location)?.name ?? "Patient home";
       const coverageLines = coverage ? [
         ["Published roster", coverage.published],
@@ -224,6 +225,8 @@ async function loadStaffing() {
           "Meets demand"}</li>`).join("") : "<li>Roster coverage unavailable</li>";
       return `<section class="staffing-site"><h3>${escapeHTML(name)}</h3>
         <ul>${demand.map((row) => `<li>${staffingLine(row)}</li>`).join("")}</ul>
+        ${half_hour_demand.length ? `<h4>30-minute demand</h4>
+        <ul>${half_hour_demand.map((row) => `<li>${staffingLine(row, true)}</li>`).join("")}</ul>` : ""}
         <ul class="staffing-coverage">${coverageLines}</ul>
       </section>`;
     }).join("") : '<p class="empty">No staffing requirements for this date.</p>';

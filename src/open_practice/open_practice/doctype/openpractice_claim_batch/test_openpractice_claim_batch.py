@@ -168,12 +168,18 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertEqual(batch.portal_result, "Awaiting upload")
         print("PASS: Test Biller alone cannot record upload evidence.")
 
-        # Use the same frozen fixture for both possible responses from the portal.
+        # Exercise mutually exclusive report paths with the same frozen fixture.
         frappe.db.savepoint("ta1_rehearsal")
         try:
             verify_ta1_report_import(self, batch, payload, biller.name, reviewer.name)
         finally:
             frappe.db.rollback(save_point="ta1_rehearsal")
+            batch.reload()
+        frappe.db.savepoint("rejected_999_rehearsal")
+        try:
+            verify_rejected_999_report_import(self, batch, payload)
+        finally:
+            frappe.db.rollback(save_point="rejected_999_rehearsal")
             batch.reload()
         verify_novitas_report_import(self, batch, payload, biller.name, reviewer.name)
 
@@ -264,6 +270,29 @@ def verify_ta1_report_import(checks, batch, payload, biller, reviewer):
     with checks.assertRaises(frappe.PermissionError):
         frappe.get_doc("OpenPractice Claim Acknowledgment", evidence.name).check_permission("read")
     print("PASS: A matching rejected TA1 retained the original report and stopped downstream acknowledgments.")
+
+
+def verify_rejected_999_report_import(checks, batch, payload):
+    batch.portal_reference = "TEST-TRANSMISSION-REJECTED-999"
+    batch.save()
+    raw = response_999(payload, code="R", transaction=True)
+    encoded = b64encode(raw).decode("ascii")
+    receipt = record_novitas_acknowledgment(batch.name, encoded)
+    checks.assertEqual((receipt["kind"], receipt["status"], receipt["portal_result"]),
+                       ("999", "Rejected", "Rejected"))
+    checks.assertEqual(record_novitas_acknowledgment(batch.name, encoded), receipt)
+    checks.assertEqual((batch.reload().file_ack, batch.claim_ack), ("Rejected", "Not generated"))
+    with checks.assertRaisesRegex(frappe.ValidationError, "Record the matching accepted 999"):
+        record_novitas_acknowledgment(batch.name, b64encode(response_277(payload)).decode("ascii"))
+    [evidence] = frappe.get_all(
+        "OpenPractice Claim Acknowledgment", filters={"submission": batch.name},
+        fields=["report_type", "report_base64", "portal_reference", "outbound_sha256", "report_sha256"],
+    )
+    checks.assertEqual((evidence.report_type, evidence.report_base64, evidence.report_sha256),
+                       ("999", encoded, sha256(raw).hexdigest()))
+    checks.assertEqual((evidence.portal_reference, evidence.outbound_sha256),
+                       (batch.portal_reference, sha256(payload).hexdigest()))
+    print("PASS: A rejected 999 retained its exact report and showed the 277CA as not generated.")
 
 
 def verify_novitas_report_import(checks, batch, payload, biller, reviewer):

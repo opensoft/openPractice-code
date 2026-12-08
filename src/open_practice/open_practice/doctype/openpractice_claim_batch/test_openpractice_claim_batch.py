@@ -14,6 +14,7 @@ from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_c
     download_837p, record_novitas_acknowledgment,
 )
 from open_practice.patches.archive_manual_novitas_acknowledgments import execute as archive_manual_acks
+from open_practice.patches.close_277ca_after_rejected_999 import execute as close_historical_rejections
 from open_practice.site import load_site_roster
 from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
 
@@ -286,12 +287,26 @@ def verify_rejected_999_report_import(checks, batch, payload):
         record_novitas_acknowledgment(batch.name, b64encode(response_277(payload)).decode("ascii"))
     [evidence] = frappe.get_all(
         "OpenPractice Claim Acknowledgment", filters={"submission": batch.name},
-        fields=["report_type", "report_base64", "portal_reference", "outbound_sha256", "report_sha256"],
+        fields=["name", "report_type", "report_base64", "portal_reference", "outbound_sha256", "report_sha256"],
     )
     checks.assertEqual((evidence.report_type, evidence.report_base64, evidence.report_sha256),
                        ("999", encoded, sha256(raw).hexdigest()))
     checks.assertEqual((evidence.portal_reference, evidence.outbound_sha256),
                        (batch.portal_reference, sha256(payload).hexdigest()))
+
+    frappe.db.set_value(batch.doctype, batch.name, "claim_ack", "Pending", update_modified=False)
+    ack_type = "OpenPractice Claim Acknowledgment"
+    frappe.db.set_value(ack_type, evidence.name, "report_base64", "", update_modified=False)
+    try:
+        close_historical_rejections()
+        checks.assertEqual(batch.reload().claim_ack, "Pending")
+    finally:
+        frappe.db.set_value(ack_type, evidence.name, "report_base64", encoded, update_modified=False)
+    close_historical_rejections()
+    close_historical_rejections()
+    checks.assertEqual((batch.reload().file_ack, batch.claim_ack), ("Rejected", "Not generated"))
+    checks.assertEqual(record_novitas_acknowledgment(batch.name, encoded), receipt)
+    print("PASS: The registry migration updated verified historical 999 rejections without changing either digest.")
     print("PASS: A rejected 999 retained its exact report and showed the 277CA as not generated.")
 
 

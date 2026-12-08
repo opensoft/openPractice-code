@@ -351,9 +351,16 @@ print("Installed apps verified on {}: {}".format(site, ", ".join(apps)))
 
 printf '%s\n' 'Verify frozen 837P reconstruction after an exporter change.'
 docker exec "$bench" bench --site "$site" set-config -p allow_tests True
+claim_test_log="$work/claim-batch-tests.log"
 docker exec "$bench" bench --site "$site" run-tests --app open_practice \
   --module open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch \
-  --skip-test-records
+  --skip-test-records 2>&1 | tee "$claim_test_log"
+# The pinned Frappe runner can exit zero after a unittest failure.
+if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$claim_test_log" ||
+    ! grep -Fxq 'OK' "$claim_test_log" || grep -q '^FAILED' "$claim_test_log"; then
+  printf '%s\n' 'The required claim batch tests did not pass.' >&2
+  exit 1
+fi
 
 docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
   apps/open_practice/src/open_practice/registry/_bench_acceptance.py

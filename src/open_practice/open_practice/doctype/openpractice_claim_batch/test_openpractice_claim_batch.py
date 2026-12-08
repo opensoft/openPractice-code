@@ -375,6 +375,14 @@ def verify_novitas_report_import(checks, batch, payload, biller, reviewer):
     received = record(ack_999)
     checks.assertEqual(received["portal_result"], "Awaiting acknowledgments")
     checks.assertEqual(record(ack_999), received)
+    claims = {row[1] for row in x837p.parse(payload.decode("ascii")) if row[0] == "CLM"}
+    with checks.assertRaisesRegex(frappe.ValidationError, "service-line rejection conflicts with claim acceptance"):
+        record(response_277(payload, service_rejected=claims))
+    checks.assertEqual(batch.reload().claim_ack, "Pending")
+    checks.assertFalse(frappe.db.exists(
+        "OpenPractice Claim Acknowledgment", {"submission": batch.name, "report_type": "277CA"},
+    ))
+    print("PASS: A service-line rejection cannot be imported as claim acceptance.")
     with checks.assertRaisesRegex(frappe.ValidationError, "cannot accompany"):
         record(response_ta1(payload))
     file_evidence_name = frappe.db.get_value(

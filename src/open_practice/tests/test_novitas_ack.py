@@ -39,7 +39,7 @@ def response_ta1(outbound, *, status="R", code="024"):
 
 
 def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_rejection=False,
-                 provider_status=True, provider_tax_id=None, summary_counts=False,
+                 provider_status=True, provider_tax_id=None, summary_counts=False, service_rejected=(),
                  delimiter="*", component=":", terminator="~"):
     _, _, _, bht, *rows = parse(outbound.decode("ascii"))
     claims = [row[1] for row in rows if row[0] == "CLM"]
@@ -73,6 +73,9 @@ def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_re
                      ("TRN", "2", claim),
                      ("STC", component.join(("A7", "21") if claim in rejected else ("A2", "20")),
                       "20261126", "U" if claim in rejected else "WQ")]
+            if claim in service_rejected:
+                body += [("SVC", component.join(("HC", "G0008")), "25", "0", "", "", "1"),
+                         ("STC", component.join(("A7", "21")), "20261126", "U")]
     return wrap_report(outbound, body, version="005010X214", group="HN", delimiter=delimiter,
                        component=component, terminator=terminator)
 
@@ -151,6 +154,17 @@ class NovitasAcknowledgmentTest(TestCase):
             with self.subTest(scope=scope):
                 result = correlate_acknowledgment(self.outbound, report)
                 self.assertEqual((result.status, result.scope), ("Rejected", scope))
+
+    def test_277ca_holds_claim_acceptance_with_service_line_rejection(self):
+        claims = {self.claim_id}
+        invalid = response_277(self.outbound, service_rejected=claims, summary_counts=True)
+        with self.assertRaisesRegex(ValueError, "service-line rejection conflicts with claim acceptance"):
+            correlate_acknowledgment(self.outbound, invalid)
+
+        rejected = response_277(self.outbound, rejected=claims, service_rejected=claims, summary_counts=True)
+        result = correlate_acknowledgment(self.outbound, rejected)
+        self.assertEqual((result.kind, result.status, result.scope, result.report_sha256),
+                         ("277CA", "Rejected", "claim", sha256(rejected).hexdigest()))
 
     def test_277ca_matches_receiver_and_provider_rejections_in_one_report(self):
         report = response_277(self.outbound, receiver_rejection=True, provider_rejection=True,

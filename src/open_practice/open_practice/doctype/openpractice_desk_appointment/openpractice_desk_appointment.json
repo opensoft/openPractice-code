@@ -14,6 +14,7 @@
     "location",
     "mode",
     "visit_type",
+    "staffing_windows",
     "day",
     "slot",
     "group_name",
@@ -68,6 +69,13 @@
       "label": "Visit type",
       "fieldtype": "Data",
       "default": "standard"
+    },
+    {
+      "fieldname": "staffing_windows",
+      "label": "Booked Staffing Windows",
+      "fieldtype": "Long Text",
+      "read_only": 1,
+      "hidden": 1
     },
     {
       "fieldname": "day",

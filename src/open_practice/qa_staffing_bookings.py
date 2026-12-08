@@ -16,8 +16,10 @@ def procedure_demand(bookings):
     if (any(row["visit_type"] != PROCEDURE_VISIT for row in bookings)
             or len({(row["day"], row["slot"], row["location"]) for row in bookings}) != 1):
         raise ValueError("Choose two procedure bookings at the same location, date, and time.")
-    interval, = demand_for_bookings(bookings)
-    return interval
+    intervals = demand_for_bookings(bookings)
+    if len(intervals) != 1 or len(intervals[0].booking_ids) != len(bookings):
+        raise ValueError("Choose two saved procedures with matching staffing windows.")
+    return intervals[0]
 
 
 def rehearsal_period(interval):

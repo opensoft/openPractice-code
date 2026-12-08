@@ -174,8 +174,11 @@ def _selected_bookings(booking_ids):
                    for value in booking_ids)):
         raise ValueError("Select two different saved procedure bookings.")
     rows = frappe.get_all(APPOINTMENT, filters={"name": ["in", booking_ids]},
-                          fields=BOOKING_FIELDS, order_by="name")
+                          fields=[*BOOKING_FIELDS, "staffing_windows"], order_by="name")
     bookings = [dict(row, day=str(row.day)) for row in rows]
+    for booking in bookings:
+        if not booking["staffing_windows"]:
+            booking.pop("staffing_windows")
     procedure_demand(bookings)
     return bookings
 

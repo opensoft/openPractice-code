@@ -1,6 +1,6 @@
 import json
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +12,9 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from open_practice.session_desk import SessionDesk, make_server
+from open_practice.session_desk_staffing import PROCEDURE_VISIT, VISIT_REQUIREMENTS
 from open_practice.staff_schedule_provider import StaffScheduleEvidence
+from open_practice.staffing_demand import StaffingWindow
 from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
 
 
@@ -115,6 +117,38 @@ class SessionDeskTest(TestCase):
         self.assertEqual(flagged["approved"], confirmed["approved"])
         self.assertEqual(flagged["unresolved_attendance_exceptions"], 1)
         self.assertNotIn("provider-reference-1", json.dumps(flagged))
+
+    def test_original_staffing_windows_survive_a_visit_definition_change(self):
+        day = "2027-01-12"
+        values = {
+            "location": "clinic", "mode": "in-person", "day": day, "time": "09:10",
+            "visit_type": PROCEDURE_VISIT,
+        }
+        self.request("/api/appointments", dict(values, patient="demo-02"))
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            connection.execute("ALTER TABLE appointments DROP COLUMN staffing_windows")
+        SessionDesk(self.database)
+        original = self.request("/api/appointments", dict(values, patient="demo-01"))
+
+        revised = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=15)),)
+        with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: revised}):
+            retried = self.request("/api/appointments", dict(values, patient="demo-01"))
+            self.assertEqual(retried["id"], original["id"])
+            report, = self.request(f"/api/staffing/{day}")
+            original_span, = report["demand"]
+            self.assertEqual(
+                (original_span["starts_at"][11:16], original_span["ends_at"][11:16],
+                 original_span["headcount"], original_span["staff_minutes"]),
+                ("09:10", "09:20", 2, 20),
+            )
+            new = self.request("/api/appointments", dict(values, patient="demo-03", time="10:10"))
+
+        report, = SessionDesk(self.database).staffing(date.fromisoformat(day))
+        new_window = next(row for row in report["demand"] if row["booking_ids"] == [str(new["id"])])
+        self.assertEqual(
+            (new_window["starts_at"][11:16], new_window["ends_at"][11:16], new_window["staff_minutes"]),
+            ("10:05", "10:25", 20),
+        )
 
     def test_staffing_summary_splits_procedure_time_at_the_half_hour(self):
         day = "2027-01-12"

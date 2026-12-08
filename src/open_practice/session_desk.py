@@ -12,7 +12,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
-from open_practice.session_desk_staffing import STAFFING_ROUTE, staffing_date, staffing_report, visit_type
+from open_practice.session_desk_staffing import (
+    STAFFING_ROUTE, capture_staffing_windows, staffing_date, staffing_report, visit_type,
+)
 
 
 STAGES = ("scheduled", "available", "ready", "started", "ended", "wrapped")
@@ -100,6 +102,7 @@ APPOINTMENT_TABLE = """
         location TEXT NOT NULL,
         mode TEXT NOT NULL,
         visit_type TEXT NOT NULL DEFAULT 'standard',
+        staffing_windows TEXT,
         day TEXT NOT NULL,
         time TEXT NOT NULL,
         events TEXT NOT NULL,
@@ -150,6 +153,7 @@ def _facility(row):
 
 def _appointment(row):
     result = dict(row)
+    result.pop("staffing_windows", None)
     hospital_pos_code = result.pop("hospital_pos_code")
     result["pos_code"] = (
         HOME_POS_CODE if result["location_kind"] == "home"
@@ -344,8 +348,11 @@ class SessionDesk:
                     SELECT id, patient, location, mode, day, time, events FROM appointments_previous
                 """)
                 connection.execute("DROP TABLE appointments_previous")
-            elif "visit_type" not in appointment_columns:
-                connection.execute("ALTER TABLE appointments ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'standard'")
+            else:
+                if "visit_type" not in appointment_columns:
+                    connection.execute("ALTER TABLE appointments ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'standard'")
+                if "staffing_windows" not in appointment_columns:
+                    connection.execute("ALTER TABLE appointments ADD COLUMN staffing_windows TEXT")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS appointment_members (
                     appointment_id INTEGER NOT NULL REFERENCES appointments(id),
@@ -378,7 +385,7 @@ class SessionDesk:
     def staffing(self, day, read_evidence=None):
         with closing(self.connect()) as connection:
             rows = connection.execute("""
-                SELECT id AS name, location, day, time AS slot, visit_type FROM appointments
+                SELECT id AS name, location, day, time AS slot, visit_type, staffing_windows FROM appointments
                 WHERE day BETWEEN ? AND ? AND visit_type != 'standard'
             """, ((day - timedelta(days=1)).isoformat(), day.isoformat())).fetchall()
         return staffing_report(rows, day, read_evidence)
@@ -590,9 +597,9 @@ class SessionDesk:
             self._book_location(connection, patient, location, values)
             booking = (patient, location, mode, day, slot)
             connection.execute("""
-                INSERT INTO appointments (patient, location, mode, day, time, visit_type, events)
-                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (patient, location, mode, day, time) DO NOTHING
-            """, (*booking, visit, json.dumps([_event("scheduled")])))
+                INSERT INTO appointments (patient, location, mode, day, time, visit_type, staffing_windows, events)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (patient, location, mode, day, time) DO NOTHING
+            """, (*booking, visit, capture_staffing_windows(visit), json.dumps([_event("scheduled")])))
             row = connection.execute(
                 APPOINTMENT_SELECT + " WHERE a.patient = ? AND a.location = ? AND a.mode = ? AND a.day = ? AND a.time = ?",
                 booking,
@@ -645,9 +652,11 @@ class SessionDesk:
         ).fetchone()
         if appointment is None:
             appointment_id = connection.execute("""
-                INSERT INTO appointments (group_reference, group_name, location, mode, day, time, visit_type, events)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (reference, name, *slot, visit, json.dumps([_event("scheduled")]))).lastrowid
+                INSERT INTO appointments (
+                    group_reference, group_name, location, mode, day, time, visit_type, staffing_windows, events
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (reference, name, *slot, visit, capture_staffing_windows(visit), json.dumps([_event("scheduled")]))).lastrowid
             connection.executemany("""
                 INSERT INTO appointment_members (appointment_id, patient, position) VALUES (?, ?, ?)
             """, ((appointment_id, patient, order) for order, patient in enumerate(patients)))

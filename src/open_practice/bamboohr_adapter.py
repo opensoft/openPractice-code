@@ -381,7 +381,14 @@ class BambooHRAdapter:
         work = []
         for ref, item, row, employee, approved_at in candidates:
             shift_id = row.get("schedulingShiftId")
-            windows = assigned.get((_shift_id(shift_id), employee), ()) if shift_id is not None else ()
+            # A clock entry can reference only a persisted shift, even if the roster lists virtual occurrences.
+            if shift_id is not None:
+                try:
+                    _uuid(shift_id)
+                except ValueError:
+                    unresolved.add(ref)
+                    continue
+            windows = assigned.get((shift_id, employee), ())
             if (ref in conflicts or _timestamp(row["updatedAt"]) > approved_at
                     or item.window.ends_at > approved_at or not windows):
                 unresolved.add(ref)

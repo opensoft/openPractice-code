@@ -133,6 +133,7 @@ def staffing_report(bookings, day, read_evidence=None):
     """Use the same booking intervals for demand and any available provider evidence."""
     period = TimeWindow(datetime.combine(day, time.min, SCHEDULE_ZONE),
                         datetime.combine(day + timedelta(days=1), time.min, SCHEDULE_ZONE))
+    clock_change = period.ends_at - period.starts_at != timedelta(days=1)
     locations = defaultdict(list)
     for interval in demand_for_bookings(bookings):
         start, end = max(interval.starts_at, period.starts_at), min(interval.ends_at, period.ends_at)
@@ -140,6 +141,7 @@ def staffing_report(bookings, day, read_evidence=None):
             locations[interval.location].append(replace(interval, starts_at=start, ends_at=end))
     return [{
         "location": location,
+        "clock_change": clock_change,
         "demand": _intervals(intervals),
         "half_hour_demand": _half_hour_demand(intervals, period),
         "coverage": _coverage(location, intervals, period, read_evidence(location, day) if read_evidence else None),

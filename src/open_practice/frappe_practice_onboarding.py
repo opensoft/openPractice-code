@@ -95,6 +95,8 @@ def _practice_details(fields):
 
 def _draft(practice=None, *, lock=False):
     if practice:
+        if not isinstance(practice, str):
+            raise frappe.PermissionError
         if frappe.db.get_value(DOCTYPE, practice, "practice_admin", for_update=lock) != frappe.session.user:
             raise frappe.PermissionError
         return frappe.get_doc(DOCTYPE, practice, for_update=lock)

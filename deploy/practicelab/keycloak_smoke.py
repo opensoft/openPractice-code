@@ -300,6 +300,10 @@ def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_turnstile_sitekey", "qa-test-sitekey")
     config("open_practice_turnstile_secret", "qa-turnstile-secret")
     config("open_practice_turnstile_fixture", "1", parse=True)
+    # Exercise the upgrade from the original unique-owner schema on this disposable DB.
+    bench("frappe.db.sql", "ALTER TABLE `tabOpenPractice Practice Setup` "
+                          "ADD UNIQUE INDEX `practice_admin` (`practice_admin`)")
+    bench("open_practice.patches.allow_multiple_owned_practices.execute")
     address = "new-owner@" + FIRST_PRACTICE_DOMAIN
     recipient, link = verify_new_email(browser, origin, mailbox, address)
     late, late_link = verify_new_email(browser, origin, mailbox, LATE_PROSPECT)
@@ -327,6 +331,21 @@ def verify_domain_signup(browser, origin, password, mailbox):
     replay.goto(link)
     replay.get_by_role("button", name=VERIFY_EMAIL).click()
     expect(replay.get_by_role("status")).to_contain_text("This link is no longer valid")
+    # A setup-only owner can still return to their practices via a fresh verification link.
+    bench("frappe.client.set_value", "OpenPractice Signup Request", sha256(address.encode()).hexdigest(),
+          "sent_at", "2020-01-01 00:00:00")
+    returning = browser.new_page()
+    returning.goto(origin + "/start")
+    returning.get_by_label("Work email").fill(address)
+    returning.get_by_role("button", name="Next", exact=True).click()
+    expect(returning.get_by_role("heading", name="Check your work email")).to_be_visible()
+    messages = [message for message in captures(mailbox, address) if message["Subject"] == "Verify your openPractice QA email"]
+    [fresh_link] = [candidate for message in messages if (candidate := mail_link(mailbox, message, VERIFY_LINK)) != link]
+    returning.goto(fresh_link)
+    returning.get_by_role("button", name=VERIFY_EMAIL).click()
+    expect(returning).to_have_url(origin + "/")
+    expect(returning.get_by_text("Switch practice", exact=True)).to_be_visible()
+
     open_verified_choices(late, origin, late_link)
     expect(late.get_by_text("Your email domain is associated", exact=False)).to_be_visible()
     coworker, _ = create_practice(late, "Synthetic Coworker LLC", "Synthetic Coworker Office")

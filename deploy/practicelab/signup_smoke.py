@@ -190,7 +190,7 @@ def test_signup(playwright, origin):
     expect(returning.get_by_role("link", name=re.compile("^Practice setup"))).to_be_visible()
     expect(returning.get_by_role("link", name=re.compile("^My Practices"))).to_be_visible()
     returning.get_by_role("link", name=re.compile("^Practice setup")).click()
-    expect(returning).to_have_url(origin + "/new-practice")
+    expect(returning).to_have_url(origin + "/new-practice?practice=" + practice_id)
     account = returning.locator(".account-menu summary")
     expect(returning.get_by_role("button", name="Sign out")).to_be_hidden()
     account.click()

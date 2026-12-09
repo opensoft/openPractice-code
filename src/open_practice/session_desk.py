@@ -592,7 +592,9 @@ class SessionDesk:
         if not isinstance(location, str) or mode not in ("in-person", "telemedicine"):
             raise ValueError("Choose a location and visit mode.")
         try:
-            if date.fromisoformat(day).isoformat() != day or time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
+            parsed_time = time.fromisoformat(slot)
+            if (date.fromisoformat(day).isoformat() != day or parsed_time.tzinfo is not None
+                    or parsed_time.isoformat(timespec="minutes") != slot):
                 raise ValueError
         except (TypeError, ValueError):
             raise ValueError("Enter a valid appointment date and time.") from None

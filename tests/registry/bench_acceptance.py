@@ -5735,6 +5735,10 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         appointment = visit["appointment_id"]
         transition = {**operations, "appointment_id": appointment, "stage": "scheduled"}
         if index == 0:
+            api_error(registrar, "book_session", {**request, "time": request["time"] + "+00:00"},
+                      status=400, code="invalid_request")
+            scheduled = api_ok(registrar, "list_sessions", location_request)["sessions"]
+            assert [row["appointment_id"] for row in scheduled] == [appointment]
             api_error(registrar, "book_session", {**request, "location_id": "alf-not-registered"}, status=404, code="not_found")
             api_error(registrar, "book_session", {**request, "patient_id": other_patient["patient_id"]},
                       status=404, code="not_found")

@@ -271,7 +271,8 @@ def session_slot(values):
         raise ValueError("Choose a location and visit mode.")
     try:
         session_date(day)
-        if time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
+        parsed_time = time.fromisoformat(slot)
+        if parsed_time.tzinfo is not None or parsed_time.isoformat(timespec="minutes") != slot:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Enter a valid appointment date and time.") from None

@@ -689,6 +689,21 @@ class SessionDeskTest(TestCase):
         self.assertEqual(self.request("/api/patients/demo-01/homes"), [])
         self.assertEqual(self.request("/api/patients/demo-02/homes"), [{"reference": booked["location"], **ADDRESS}])
 
+    def test_booking_rejects_utc_offsets_without_creating_another_appointment(self):
+        values = {
+            "patient": "demo-01", "location": "clinic", "mode": "in-person",
+            "day": "2027-01-12", "time": "09:10",
+        }
+        original = self.request("/api/appointments", values)
+        for offset in ("+00:00", "-07:00"):
+            with self.subTest(offset=offset):
+                with self.assertRaises(HTTPError) as rejected:
+                    self.request("/api/appointments", {**values, "time": values["time"] + offset})
+                with rejected.exception as response:
+                    self.assertEqual(response.code, 400)
+        self.assertEqual(self.request("/api/appointments", values)["id"], original["id"])
+        self.assertEqual(self.request("/api/appointments"), [original])
+
     def test_rejected_bookings_leave_patient_directory_unchanged(self):
         values = {
             "patient": "patient-" + "a" * 32, "location": "clinic", "mode": "in-person",

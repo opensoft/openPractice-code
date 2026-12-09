@@ -301,8 +301,9 @@ def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_turnstile_secret", "qa-turnstile-secret")
     config("open_practice_turnstile_fixture", "1", parse=True)
     # Exercise the upgrade from the original unique-owner schema on this disposable DB.
-    bench("frappe.db.sql", "ALTER TABLE `tabOpenPractice Practice Setup` "
-                          "ADD UNIQUE INDEX `practice_admin` (`practice_admin`)")
+    bench("frappe.db.sql_ddl", "ALTER TABLE `tabOpenPractice Practice Setup` DROP INDEX IF EXISTS `practice_admin`")
+    bench("frappe.db.sql_ddl", "ALTER TABLE `tabOpenPractice Practice Setup` "
+                              "ADD UNIQUE INDEX `practice_admin` (`practice_admin`)")
     bench("open_practice.patches.allow_multiple_owned_practices.execute")
     address = "new-owner@" + FIRST_PRACTICE_DOMAIN
     recipient, link = verify_new_email(browser, origin, mailbox, address)

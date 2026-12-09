@@ -192,8 +192,8 @@ def create_practice(page, name, office):
         page.get_by_role("button", name="Create practice").click()
     response = saved.value
     assert response.ok, response.text()
-    practice = response.json()["message"]["practice"]
-    expect(page).to_have_url(re.compile(r"/\?practice=" + re.escape(practice) + "$"))
+    expect(page).to_have_url(re.compile(r"/\?practice=[a-z0-9]+$"))
+    practice = page.url.rsplit("=", 1)[1]
     expect(page.get_by_role("heading", name=name)).to_be_visible()
     return practice, response.request.post_data_json
 

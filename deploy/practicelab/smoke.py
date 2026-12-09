@@ -156,6 +156,31 @@ def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
     print("Passed separate display of the approved 2 RN-minute shortfall and 1 unresolved attendance exception.")
 
 
+def check_staffing_clock_change(page):
+    page.get_by_label("Schedule date").fill("2027-11-07")
+    staffing = page.get_by_role("region", name="Staffing demand")
+    for slot, summary in (
+        ("01:10", "01:10 UTC-06:00–01:20 UTC-06:00 · 1 procedure-qualified RN · 10 RN-minutes"),
+        ("01:55", "01:55 UTC-06:00–01:05 UTC-07:00 · 1 procedure-qualified RN · 10 RN-minutes"),
+    ):
+        page.get_by_role("button", name="New appointment").click()
+        booking = page.get_by_role("dialog", name="New appointment")
+        booking.get_by_label("Patient", exact=True).select_option("demo-02")
+        booking.get_by_label("Visit type", exact=True).select_option("procedure-rn-10")
+        booking.get_by_label("Location", exact=True).select_option("clinic")
+        booking.get_by_label("Time", exact=True).fill(slot)
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
+        expect(booking).to_be_hidden()
+        expect(staffing.get_by_text(summary, exact=True)).to_be_visible()
+
+    for summary in (
+        "01:30 UTC-06:00–01:00 UTC-07:00 · Peak 1 procedure-qualified RN · 5 RN-minutes",
+        "01:00 UTC-07:00–01:30 UTC-07:00 · Peak 1 procedure-qualified RN · 5 RN-minutes",
+    ):
+        expect(staffing.get_by_text(summary, exact=True)).to_be_visible()
+    print("Passed staffing display through the fall clock change, including both UTC offsets.")
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -200,6 +225,7 @@ def main():
             expect(page.get_by_role("button", name="Open test billing case")).to_have_count(0)
             check_desk_workspace(browser, reference)
         check_staffing_demand(page)
+        check_staffing_clock_change(page)
         browser.close()
 
 

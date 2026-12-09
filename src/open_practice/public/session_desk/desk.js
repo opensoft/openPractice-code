@@ -197,12 +197,18 @@ function render() {
   renderSession(selected);
 }
 
-function staffingTime(timestamp) {
-  return escapeHTML(timestamp.slice(11).split(/[+Z-]/, 1)[0]);
+const staffingOffset = /(?:[+-]\d{2}:\d{2}(?::\d{2})?|Z)$/;
+
+function staffingTime(timestamp, showOffset) {
+  const time = timestamp.slice(11).replace(staffingOffset, (offset) => {
+    if (!showOffset) return "";
+    return offset === "Z" ? " UTC" : ` UTC${offset}`;
+  });
+  return escapeHTML(time);
 }
 
-function staffingLine(row, peak = false) {
-  const time = `${staffingTime(row.starts_at)}–${staffingTime(row.ends_at)}`;
+function staffingLine(row, { peak = false, showOffset } = {}) {
+  const time = `${staffingTime(row.starts_at, showOffset)}–${staffingTime(row.ends_at, showOffset)}`;
   const role = escapeHTML(row.role);
   const qualification = escapeHTML(row.qualification);
   const headcount = peak ? row.peak_headcount : row.headcount;
@@ -218,23 +224,23 @@ async function loadStaffing() {
   try {
     const sites = await api(`/api/staffing/${viewDay.value}`, undefined, controller.signal);
     if (controller.signal.aborted) return;
-    results.innerHTML = sites.length ? sites.map(({ location, demand, half_hour_demand = [], coverage }) => {
+    results.innerHTML = sites.length ? sites.map(({ location, demand, half_hour_demand = [], coverage, clock_change: showOffset }) => {
       const name = facilities.find((facility) => facility.reference === location)?.name ?? "Patient home";
       const coverageLines = coverage ? [
         ["Published roster", coverage.published],
         ["Revised roster", coverage.revised],
         ["Approved attendance", coverage.approved],
       ].map(([label, gaps]) => `<li>${label} · ${gaps === null ? "Unavailable" :
-        gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap)}</li>`).join("")}</ul>` :
+        gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap, { showOffset })}</li>`).join("")}</ul>` :
           "Meets demand"}</li>`).join("") : "<li>Roster coverage unavailable</li>";
       const exceptions = coverage?.unresolved_attendance_exceptions;
       const attendanceReview = exceptions > 0
         ? `<li>${exceptions} attendance ${exceptions === 1 ? "exception needs" : "exceptions need"} review</li>`
         : "";
       return `<section class="staffing-site"><h3>${escapeHTML(name)}</h3>
-        <ul>${demand.map((row) => `<li>${staffingLine(row)}</li>`).join("")}</ul>
+        <ul>${demand.map((row) => `<li>${staffingLine(row, { showOffset })}</li>`).join("")}</ul>
         ${half_hour_demand.length ? `<h4>30-minute demand</h4>
-        <ul>${half_hour_demand.map((row) => `<li>${staffingLine(row, true)}</li>`).join("")}</ul>` : ""}
+        <ul>${half_hour_demand.map((row) => `<li>${staffingLine(row, { peak: true, showOffset })}</li>`).join("")}</ul>` : ""}
         <ul class="staffing-coverage">${coverageLines}${attendanceReview}</ul>
       </section>`;
     }).join("") : '<p class="empty">No staffing requirements for this date.</p>';

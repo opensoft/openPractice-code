@@ -81,6 +81,14 @@ jobs:
             printf "%s\n" frappe open_practice > sites/apps.txt
             mkdir -p sites/assets
             ln -s /home/frappe/frappe-bench/apps/open_practice/src/open_practice/public sites/assets/open_practice
+            bench new-site standalone.localhost --mariadb-user-host-login-scope="%" \
+              --db-root-password "$PRACTICELAB_DB_ROOT_PASSWORD" --admin-password "$PRACTICELAB_SMOKE_PASSWORD" \
+              --install-app open_practice
+            if output=$(bench --site standalone.localhost execute open_practice.site.load_site_roster 2>&1); then
+              echo "Standalone OpenPractice must reject Novitas test roster operations."
+              exit 1
+            fi
+            grep -Fq "OpenPractice claims are enabled only on a configured Novitas test site." <<< "$output"
             bench new-site practicelab.localhost --mariadb-user-host-login-scope="%" \
               --db-root-password "$PRACTICELAB_DB_ROOT_PASSWORD" --admin-password "$PRACTICELAB_SMOKE_PASSWORD"
             bench --site practicelab.localhost set-config -p open_practice_practicelab 1

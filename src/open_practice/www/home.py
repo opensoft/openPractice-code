@@ -7,7 +7,7 @@ from frappe.sessions import get_csrf_token
 
 from open_practice.frappe_account_signup import signup_origin
 from open_practice.frappe_keycloak import configuration
-from open_practice.frappe_practice_onboarding import ROLE as ADMIN_ROLE
+from open_practice.frappe_practice_onboarding import ROLE as ADMIN_ROLE, verified_practice_email
 from open_practice.frappe_session_desk import ROLE as SCHEDULER_ROLE, enabled
 from open_practice.www.my_practices import visible_practices
 
@@ -42,6 +42,7 @@ def get_context(context):
     else:
         context.practice = context.practices[0] if context.practices else None
     context.account_name = frappe.get_cached_value("User", user, "full_name") or "Account"
-    context.can_setup = ADMIN_ROLE in roles
+    context.can_setup = ADMIN_ROLE in roles or any(row["role"] == "Owner" for row in context.practices)
+    context.verified_email = bool(verified_practice_email())
     context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles

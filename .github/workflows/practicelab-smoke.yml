@@ -122,6 +122,9 @@ jobs:
       - name: Verify Keycloak signup and existing admin access
         run: |
           echo '127.0.0.1 qa-oidc.test' | sudo tee -a /etc/hosts >/dev/null
+          docker cp deploy/practicelab/turnstile_fixture.py practice:/home/frappe/frappe-bench/turnstile_fixture.py
+          docker exec -d practice env/bin/python turnstile_fixture.py
+          docker exec practice curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:8014/ready
           python deploy/practicelab/keycloak_smoke.py
       - name: Start the disposable openHR fork site
         shell: bash

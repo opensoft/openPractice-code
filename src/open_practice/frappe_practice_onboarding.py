@@ -1,4 +1,4 @@
-"""PracticeLab's authenticated, one-office practice setup."""
+"""PracticeLab practice setup and practice-scoped Company connections."""
 
 import re
 from uuid import uuid4
@@ -29,8 +29,31 @@ PUBLIC_FIELDS = (
 )
 
 
+def verified_practice_email():
+    from open_practice.frappe_account_signup import domain_signup_enabled
+
+    user = frappe.session.user
+    if user == "Guest" or not domain_signup_enabled():
+        return None
+    account = frappe.db.get_value("User", user, ["email", "enabled", "creation"], as_dict=True)
+    if not account or not account.enabled or not account.email:
+        return None
+    email = account.email.strip().lower()
+    if frappe.cache.get(frappe.cache.make_key(f"openpractice:verified-email:{frappe.session.sid}")) == email.encode():
+        return email
+    return email if email_link_account(email, account.creation) else None
+
+
+def email_link_account(email, creation):
+    created_at = frappe.db.get_value(SIGNUP_REQUEST, {"email": email}, "email_link_user_created_at")
+    return bool(created_at and creation and get_datetime(created_at) == get_datetime(creation))
+
+
 def require_admin():
-    if not enabled() or ROLE not in frappe.get_roles():
+    if not enabled() or not (
+        ROLE in frappe.get_roles() or verified_practice_email()
+        or frappe.db.exists(DOCTYPE, {"practice_admin": frappe.session.user})
+    ):
         raise frappe.PermissionError
 
 
@@ -70,13 +93,23 @@ def _practice_details(fields):
     }
 
 
-def _draft(*, lock=False):
-    name = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user}, for_update=lock)
+def _draft(practice=None, *, lock=False):
+    if practice:
+        if not isinstance(practice, str):
+            raise frappe.PermissionError
+        if frappe.db.get_value(DOCTYPE, practice, "practice_admin", for_update=lock) != frappe.session.user:
+            raise frappe.PermissionError
+        return frappe.get_doc(DOCTYPE, practice, for_update=lock)
+
+    # Keep the original practice as the default for callers that omit a practice ID.
+    name = frappe.db.get_value(
+        DOCTYPE, {"practice_admin": frappe.session.user}, order_by="creation asc, name asc", for_update=lock,
+    )
     return frappe.get_doc(DOCTYPE, name, for_update=lock) if name else None
 
 
 def _show(draft):
-    return {field: draft.get(field) for field in PUBLIC_FIELDS} if draft else {}
+    return {"practice": draft.name, **{field: draft.get(field) for field in PUBLIC_FIELDS}} if draft else {}
 
 
 def _connector():
@@ -91,9 +124,9 @@ def _connector():
 
 
 @frappe.whitelist(methods=["GET"])
-def get_setup():
+def get_setup(practice=None):
     require_admin()
-    return _show(_draft())
+    return _show(_draft(practice))
 
 
 @frappe.whitelist(methods=["POST"])
@@ -139,18 +172,29 @@ def search_npis(practice_name="", city="", region="", postal_code=""):
     }
 
 
+SHARED_EMAIL_DOMAINS = frozenset({
+    "aol.com", "gmail.com", "googlemail.com", "hotmail.com", "icloud.com",
+    "live.com", "mac.com", "me.com", "msn.com", "outlook.com",
+    "proton.me", "protonmail.com", "yahoo.com", "ymail.com",
+})
+
+
+def organization_email_domain(email):
+    domain = email.rsplit("@", 1)[1]
+    return None if domain in SHARED_EMAIL_DOMAINS else domain
+
+
 def _email_link_domain(user):
-    created_at = frappe.db.get_value(SIGNUP_REQUEST, {"email": user}, "email_link_user_created_at")
-    if not created_at or get_datetime(created_at) != get_datetime(frappe.db.get_value("User", user, "creation")):
+    if not email_link_account(user, frappe.db.get_value("User", user, "creation")):
         return None
-    domain = user.rsplit("@", 1)[1]
-    if frappe.db.exists(DOCTYPE, {"signup_domain": domain}):
-        frappe.throw("This work email domain is already associated with a practice.")
+    domain = organization_email_domain(user)
+    if domain and frappe.db.exists(DOCTYPE, {"signup_domain": domain}):
+        return None
     return domain
 
 
 @frappe.whitelist(methods=["POST"])
-def save_setup(office_name, office_address, legal_entity_name, practice_type, npi=None):
+def save_setup(office_name, office_address, legal_entity_name, practice_type, npi=None, practice=None, setup_id=None):
     require_admin()
     values = dict(office_name=office_name, office_address=office_address, legal_entity_name=legal_entity_name)
     values = {field: _required(values[field], maximum) for field, maximum in SETUP_FIELDS.items()}
@@ -162,7 +206,20 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
     if practice_type not in ("Single practitioner", "Group"):
         frappe.throw("Choose Single practitioner or Group.")
     values["practice_type"] = practice_type
-    draft = _draft(lock=True)
+    # Serialize first saves and retries for this owner.
+    user = frappe.session.user
+    frappe.db.get_value("User", user, "name", for_update=True)
+    if setup_id is not None:
+        if practice or not isinstance(setup_id, str) or not re.fullmatch(r"[0-9a-f]{32}", setup_id):
+            frappe.throw("Start practice setup again.")
+        if not verified_practice_email():
+            raise frappe.PermissionError
+        previous = frappe.db.get_value(DOCTYPE, {"request_id": setup_id}, "name", for_update=True)
+        if previous:
+            return _show(_draft(previous, lock=True))
+        draft = None
+    else:
+        draft = _draft(practice, lock=True)
     if draft and draft.create_submitted and draft.legal_entity_name != legal_entity_name.strip():
         frappe.throw("The legal entity is fixed for this Company request.")
     if draft and draft.openhr_company and draft.legal_entity_name != legal_entity_name.strip():
@@ -170,19 +227,30 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
     if not draft:
         draft = frappe.new_doc(DOCTYPE)
         draft.practice_admin = frappe.session.user
-        draft.request_id = uuid4().hex
+        draft.request_id = setup_id or uuid4().hex
         draft.signup_domain = _email_link_domain(draft.practice_admin)
     draft.update(values)
-    draft.save(ignore_permissions=True)
+    try:
+        draft.save(ignore_permissions=True)
+    except frappe.UniqueValidationError:
+        domain = draft.signup_domain
+        if not draft.is_new() or not domain or not frappe.db.get_value(
+            DOCTYPE, {"signup_domain": domain}, "name", for_update=True,
+        ):
+            raise
+        draft.signup_domain = None
+        draft.save(ignore_permissions=True)
     return _show(draft)
 
 
 @frappe.whitelist(methods=["POST"])
-def connect_company(mode, company_id=None, confirmed=False):
+def connect_company(mode, company_id=None, confirmed=False, practice=None):
     require_admin()
-    if mode == "Link existing Company" and self_service_creator(frappe.session.user):
+    if mode == "Link existing Company" and (
+        self_service_creator(frappe.session.user) or ROLE not in frappe.get_roles()
+    ):
         raise frappe.PermissionError
-    draft = _draft(lock=True)
+    draft = _draft(practice, lock=True)
     if not draft:
         frappe.throw("Save the practice first.")
     if draft.openhr_company:
@@ -234,7 +302,7 @@ def connect_company(mode, company_id=None, confirmed=False):
 
     if draft.create_submitted:
         # A retry can have finished reconciliation during the original HTTP call.
-        current = _draft(lock=True)
+        current = _draft(draft.name, lock=True)
         if current.openhr_company:
             return _show(current)
         current.openhr_company = draft.openhr_company

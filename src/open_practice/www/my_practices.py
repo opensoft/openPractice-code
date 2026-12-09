@@ -4,6 +4,7 @@ import frappe
 from frappe.sessions import get_csrf_token
 
 from open_practice.frappe_keycloak import configuration
+from open_practice.frappe_practice_onboarding import verified_practice_email
 
 from open_practice.frappe_account_signup import ACCESS, PRACTICE, signup_home_page, signup_origin
 
@@ -38,5 +39,6 @@ def get_context(context):
             raise frappe.PermissionError
     context.practices = rows
     context.signup_open = signup_open
+    context.verified_email = bool(verified_practice_email())
     context.can_create = signup_home_page(user) == "new-practice"
     context.csrf_token = escape(get_csrf_token(), quote=True)

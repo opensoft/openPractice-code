@@ -20,7 +20,7 @@ from frappe.utils import get_datetime, now_datetime
 from open_practice.frappe_account_signup import (
     ACCESS, DOCTYPE, PRACTICE, QA_ORIGIN, _digest, _join_provider, _locked_request, _new_website_user,
     _provider_destination, _provider_invitation, _require_guest, _valid_key,
-    normalize_email, qa_site_origin, signup_origin,
+    _can_use_email_link, normalize_email, qa_site_origin, signup_origin,
 )
 from open_practice.frappe_practice_onboarding import ROLE
 from open_practice.frappe_session_desk import enabled
@@ -278,8 +278,15 @@ def _accept_provider_oidc(invite, claims, linked_user):
     if account:
         if (
             not account.enabled or account.user_type != "Website User"
-            or set(frappe.get_roles(account.name)) - {"All", "Guest"}
-            or not frappe.db.exists(ACCESS, {"member": account.name})
+            or not (
+                _can_use_email_link(record.email, frappe.get_doc("User", account.name), frappe.db.get_value(
+                    DOCTYPE, {"email": record.email}, ["email_link_user_created_at"], as_dict=True,
+                ))
+                or (
+                    not (set(frappe.get_roles(account.name)) - {"All", "Guest"})
+                    and frappe.db.exists(ACCESS, {"member": account.name})
+                )
+            )
             or frappe.db.exists(IDENTITY, {"local_user": account.name})
         ):
             return None
@@ -348,6 +355,10 @@ def callback(state=None, code=None, error=None):
     if destination:
         frappe.flags.open_practice_oidc_user = user
         frappe.local.login_manager.login_as(user)
+        email = _verified_email(claims)
+        if email and email == str(frappe.db.get_value("User", user, "email")).strip().lower():
+            key = frappe.cache.make_key(f"openpractice:verified-email:{frappe.session.sid}")
+            frappe.cache.set(key, email, ex=86400)
         # Frappe's GET transaction does not commit application changes by default.
         frappe.db.commit()
         return _redirect(destination)

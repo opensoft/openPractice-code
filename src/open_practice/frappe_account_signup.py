@@ -3,15 +3,18 @@
 from datetime import timedelta
 from hashlib import sha256
 from hmac import compare_digest
+from html import escape
 import re
 from secrets import token_hex
 from urllib.parse import urlencode, urlsplit
+
+import requests
 
 import frappe
 from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime, validate_email_address
 
-from open_practice.frappe_practice_onboarding import DOCTYPE as PRACTICE, ROLE, SIGNUP_REQUEST
+from open_practice.frappe_practice_onboarding import DOCTYPE as PRACTICE, ROLE, SIGNUP_REQUEST, organization_email_domain
 from open_practice.frappe_session_desk import enabled as practicelab_enabled
 
 
@@ -27,6 +30,43 @@ INVITE_LIFETIME = timedelta(days=1)
 RESEND_INTERVAL = timedelta(minutes=2)
 SEND_WINDOW = timedelta(days=1)
 MAX_EMAILS = 5
+CAPTCHA_ACTION = "practice_join"
+CAPTCHA_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+
+
+def captcha_config():
+    origin = signup_origin()
+    sitekey = frappe.conf.get("open_practice_turnstile_sitekey")
+    secret = frappe.conf.get("open_practice_turnstile_secret")
+    if not origin or not sitekey or not secret:
+        return None
+    hostname = urlsplit(origin).hostname
+    fixture = hostname == "127.0.0.1" and frappe.conf.get("open_practice_turnstile_fixture") == 1
+    if not fixture and re.fullmatch(r"[123]x0{15,}[A-Z]{2}", secret):
+        return None
+    url = "http://127.0.0.1:8014/siteverify" if fixture else CAPTCHA_VERIFY_URL
+    return sitekey, secret, hostname, url
+
+
+def _redeem_captcha(token):
+    config = captcha_config()
+    if not config or not isinstance(token, str) or not 0 < len(token) <= 2048:
+        return False
+    _, secret, hostname, url = config
+    try:
+        response = requests.post(url, data={"secret": secret, "response": token}, timeout=5)
+        response.raise_for_status()
+        verdict = response.json()
+    except (requests.RequestException, ValueError):
+        return False
+    if not (
+        isinstance(verdict, dict) and verdict.get("success") is True
+        and verdict.get("hostname") == hostname and verdict.get("action") == CAPTCHA_ACTION
+    ):
+        return False
+    # Siteverify's replay detection can lag. Redeem the token once across app workers.
+    key = frappe.cache.make_key(f"openpractice:practice-join:captcha:{_digest(token)}")
+    return bool(frappe.cache.set(key, 1, nx=True, ex=300))
 
 
 def qa_site_origin():
@@ -155,8 +195,8 @@ def _new_website_user(email, redirect, *, creator=False):
     }).insert(ignore_permissions=True)
 
 
-def _verification_digest(token, domain_signup):
-    return _digest("domain-signup:" + token if domain_signup else token)
+def _verification_digest(token, purpose):
+    return _digest(f"{purpose}:{token}" if purpose else token)
 
 
 def _queue_verification(email, origin, *, domain_signup=False):
@@ -183,14 +223,14 @@ def _queue_verification(email, origin, *, domain_signup=False):
         recipients=[email],
         subject="Verify your openPractice QA email",
         message=(
-            '<p>Confirm your work email to create a synthetic practice in openPractice QA.</p>'
+            '<p>Confirm your email to join or create a synthetic practice in openPractice QA.</p>'
             f'<p><a href="{link}">Verify work email</a></p>'
             '<p>This link expires after 30 minutes. If you did not request access, you can ignore it.</p>'
         ),
         delayed=True,
         add_unsubscribe_link=0,
     )
-    request.token_digest = _verification_digest(token, domain_signup)
+    request.token_digest = _verification_digest(token, "domain-signup" if domain_signup else None)
     request.sent_at = now
     request.sent_count += 1
     request.save(ignore_permissions=True)
@@ -206,7 +246,7 @@ def request_signup(email):
     return {"accepted": True}
 
 
-def _verification_request(request_id, token, *, domain_signup=False):
+def _verification_request(request_id, token, *, purpose=None):
     if not _valid_key(request_id) or not _valid_key(token):
         return None
     try:
@@ -219,7 +259,7 @@ def _verification_request(request_id, token, *, domain_signup=False):
         not request.token_digest
         or not request.sent_at
         or now >= get_datetime(request.sent_at) + TOKEN_LIFETIME
-        or not compare_digest(request.token_digest, _verification_digest(token, domain_signup))
+        or not compare_digest(request.token_digest, _verification_digest(token, purpose))
     ):
         return None
     return request
@@ -271,7 +311,9 @@ def associate_signup_domain(practice, verified_domain):
     require_operator()
     if not domain_signup_enabled():
         raise frappe.PermissionError
-    domain = _work_email(f"verification@{verified_domain}").rsplit("@", 1)[1]
+    domain = organization_email_domain(_work_email(f"verification@{verified_domain}"))
+    if not domain:
+        frappe.throw("Use an organization-owned email domain for practice matching.")
     record = frappe.get_doc(PRACTICE, practice, for_update=True)
     if domain != _work_email(record.practice_admin).rsplit("@", 1)[1]:
         frappe.throw("The verified domain must match the practice administrator’s work email.")
@@ -284,8 +326,9 @@ def associate_signup_domain(practice, verified_domain):
     return {"domain": domain}
 
 
-def _signup_domain_associated(email):
-    return frappe.db.exists(PRACTICE, {"signup_domain": email.rsplit("@", 1)[1]})
+def registered_signup_practice(email):
+    domain = organization_email_domain(email)
+    return frappe.db.exists(PRACTICE, {"signup_domain": domain}) if domain else None
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
@@ -293,14 +336,11 @@ def _signup_domain_associated(email):
 def start_domain_signup(email):
     origin = _require_domain_signup_guest()
     email = _work_email(email)
-    associated = _signup_domain_associated(email)
     user_name = frappe.db.get_value("User", {"email": email}, "name")
     if user_name:
         request = frappe.db.get_value(DOCTYPE, _digest(email), ("email_link_user_created_at",), as_dict=True)
         if not _can_use_email_link(email, frappe.get_doc("User", user_name), request):
             return {"keycloak": True}
-    elif associated:
-        return {"keycloak": True}
 
     _queue_verification(email, origin, domain_signup=True)
     return {"keycloak": False}
@@ -310,7 +350,7 @@ def start_domain_signup(email):
 @rate_limit(limit=20, seconds=600)
 def verify_domain_signup(request_id, token):
     _require_domain_signup_guest()
-    request = _verification_request(request_id, token, domain_signup=True)
+    request = _verification_request(request_id, token, purpose="domain-signup")
     if not request:
         return {"verified": False}
 
@@ -321,8 +361,6 @@ def verify_domain_signup(request_id, token):
         if not _can_use_email_link(email, user, request):
             return {"verified": False}
     else:
-        if _signup_domain_associated(email):
-            return {"verified": False}
         user = _new_website_user(email, NEW_PRACTICE, creator=True)
         request.self_service_creator = 1
         request.email_link_user_created_at = user.creation
@@ -332,8 +370,34 @@ def verify_domain_signup(request_id, token):
     request.save(ignore_permissions=True)
     frappe.flags.open_practice_email_link_user = user.name
     frappe.local.login_manager.login_as(user.name)
-    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else NEW_PRACTICE
+    destination = "/" if frappe.db.exists(PRACTICE, {"practice_admin": user.name}) else "/start?verified=1"
     return {"verified": True, "next": destination}
+
+
+@frappe.whitelist(methods=["POST"])
+@rate_limit(limit=10, seconds=600)
+def request_practice_join(contact_email, captcha_token=None):
+    from open_practice.frappe_practice_onboarding import verified_practice_email
+
+    origin = _require_qa()
+    sender = verified_practice_email()
+    if not sender:
+        raise frappe.PermissionError
+    recipient = _work_email(contact_email)
+    if not _redeem_captcha(captcha_token):
+        return {"accepted": False}
+
+    contact = frappe.db.get_value("User", {"email": recipient, "enabled": 1}, "name")
+    if contact and contact != frappe.session.user and frappe.db.exists(PRACTICE, {"practice_admin": contact}):
+        frappe.sendmail(
+            recipients=[recipient], subject="Request to join your openPractice QA practice",
+            message=(
+                f"<p>{escape(sender)} verified their email and requested access to your practice.</p>"
+                f'<p><a href="{origin}/my-practices">Open My Practices</a> to invite this email if approved.</p>'
+            ),
+            delayed=True, add_unsubscribe_link=0,
+        )
+    return {"accepted": True}
 
 
 @frappe.whitelist(methods=["POST"])

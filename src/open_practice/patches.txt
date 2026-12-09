@@ -1,0 +1,4 @@
+[pre_model_sync]
+
+[post_model_sync]
+open_practice.patches.allow_multiple_owned_practices

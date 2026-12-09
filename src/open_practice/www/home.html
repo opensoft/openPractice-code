@@ -35,6 +35,10 @@
         <nav class="dashboard-nav" aria-label="Practice workspace">
           <a href="/" aria-current="page">{{ icon('home') }} Home</a>
           {% if my_practices %}<a href="/my-practices">{{ icon('building') }} My Practices</a>{% endif %}
+          {% if verified_email %}
+            {% if practice %}<a href="/new-practice?setup=1">{{ icon('building') }} Create a practice</a>{% endif %}
+            <a href="/start#practice-join-options">{{ icon('building') }} Request to join a practice</a>
+          {% endif %}
           {% if session_desk %}<a href="/practice">{{ icon('calendar') }} Session Desk</a>{% endif %}
         </nav>
         {% if practice %}
@@ -79,7 +83,7 @@
               <p>{% if practice.office_name %}{{ icon('pin') }} {{ practice.office_name | e }}{% endif %}</p>
             </div>
             {% if can_setup and practice.role == "Owner" %}
-              <a class="dashboard-hero-action" href="/new-practice">Practice setup <span aria-hidden="true">↗</span></a>
+              <a class="dashboard-hero-action" href="/new-practice?practice={{ practice.name | urlencode }}">Practice setup <span aria-hidden="true">↗</span></a>
             {% elif my_practices and practice.role == "Provider" %}
               <a class="dashboard-hero-action" href="/my-practices?practice={{ practice.name | urlencode }}">Open practice <span aria-hidden="true">↗</span></a>
             {% endif %}
@@ -120,7 +124,7 @@
         {% else %}
           <section class="dashboard-empty">
             <span class="dashboard-tile">{{ icon('building') }}</span>
-            {% if signed_in and can_setup %}
+            {% if signed_in and (can_setup or verified_email) %}
               <h1>Set up your practice</h1>
               <p>Add your office and legal entity details to open your dashboard.</p>
               <a class="primary-action" href="/new-practice?setup=1">Start setup <span aria-hidden="true">→</span></a>

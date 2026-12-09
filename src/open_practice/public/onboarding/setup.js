@@ -33,6 +33,8 @@ let registryDetails;
 let busy = false;
 let connected = false;
 let reviewedDetails;
+let practice = setup.dataset.practice;
+const setupId = setup.dataset.setupId;
 
 async function api(method, values, signal) {
   const options = values ? {
@@ -40,7 +42,8 @@ async function api(method, values, signal) {
     headers: {"Content-Type": "application/json", "X-Frappe-CSRF-Token": csrf},
     body: JSON.stringify(values),
   } : {};
-  const response = await fetch("/api/method/open_practice.frappe_practice_onboarding." + method, {...options, signal});
+  const query = !values && practice ? "?" + new URLSearchParams({practice}) : "";
+  const response = await fetch("/api/method/open_practice.frappe_practice_onboarding." + method + query, {...options, signal});
   const result = await response.json();
   if (!response.ok) {
     const messages = result._server_messages && JSON.parse(result._server_messages);
@@ -201,6 +204,7 @@ function updateLinkFields() {
 
 function render(record) {
   if (!record || !record.office_name) return;
+  practice = record.practice;
   const practices = document.querySelector("#my-practices");
   if (practices) practices.hidden = false;
   resetRegistryLookup();
@@ -256,7 +260,7 @@ setup.addEventListener("submit", event => {
     showReview(true);
     return;
   }
-  void run(() => api("save_setup", details));
+  void run(() => api("save_setup", {...details, practice}));
 });
 
 function showReview(show) {
@@ -272,8 +276,8 @@ if (review) {
   editDetails.addEventListener("click", () => showReview(false));
   createPractice.addEventListener("click", () => {
     void run(async () => {
-      await api("save_setup", reviewedDetails);
-      location.assign("/");
+      const record = await api("save_setup", {...reviewedDetails, setup_id: setupId});
+      location.assign(setupId ? "/?" + new URLSearchParams({practice: record.practice}) : "/");
     });
   });
 }
@@ -283,6 +287,7 @@ connection.addEventListener("submit", event => {
     mode: mode.value,
     company_id: connection.elements.company_id.value,
     confirmed: connection.elements.confirmed.checked,
+    practice,
   }));
 });
-void run(() => api("get_setup"));
+if (!setupId) void run(() => api("get_setup"));

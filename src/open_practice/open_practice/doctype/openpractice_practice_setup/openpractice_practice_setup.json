@@ -27,8 +27,8 @@
       "label": "Practice administrator",
       "fieldtype": "Link",
       "options": "User",
-      "unique": 1,
-      "reqd": 1
+      "reqd": 1,
+      "search_index": 1
     },
     {
       "fieldname": "signup_domain",

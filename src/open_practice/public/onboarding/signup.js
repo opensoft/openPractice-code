@@ -155,6 +155,61 @@ if (signup) {
   showVerification();
 }
 
+const joinRequest = document.querySelector("#request-practice-join");
+if (joinRequest) {
+  const details = document.querySelector("#practice-join-options");
+  const captcha = document.querySelector("#practice-join-captcha");
+  let widget;
+  let token;
+  let loading = false;
+
+  details.addEventListener("toggle", () => {
+    if (!details.open || loading || widget !== undefined) return;
+    loading = true;
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.onload = () => {
+      window.turnstile.ready(() => {
+        widget = window.turnstile.render(captcha, {
+          sitekey: captcha.dataset.sitekey,
+          action: "practice_join",
+          callback: value => { token = value; },
+          "expired-callback": () => { token = null; },
+          "error-callback": () => {
+            token = null;
+            notice.textContent = "CAPTCHA could not load. Try again.";
+          },
+        });
+        loading = false;
+      });
+    };
+    script.onerror = () => {
+      loading = false;
+      script.remove();
+      notice.textContent = "CAPTCHA could not load. Close and reopen the request form to retry.";
+    };
+    document.head.append(script);
+  });
+  if (location.hash === "#practice-join-options") details.open = true;
+
+  handle(joinRequest, async () => {
+    if (!token) throw new Error("Complete the CAPTCHA before sending.");
+    try {
+      const result = await send("request_practice_join", {
+        contact_email: joinRequest.elements.contact_email.value,
+        captcha_token: token,
+      });
+      notice.textContent = result.accepted
+        ? "If this address can receive practice requests, we'll email your request."
+        : "CAPTCHA could not be verified. Please try again.";
+      if (result.accepted) joinRequest.reset();
+    } finally {
+      token = null;
+      window.turnstile.reset(widget);
+    }
+  });
+}
+
 const join = document.querySelector("#join-practice");
 if (join) {
   const signIn = document.querySelector("#join-sign-in");
@@ -171,7 +226,7 @@ if (join) {
     if (!match) return;
     if (location.hash) history.replaceState(null, "", location.pathname);
     invitation = {request_id: match[1], token: match[2]};
-    for (const id of ["request-signup", "confirm-signup", "access-options", "signed-in-options"]) {
+    for (const id of ["request-signup", "confirm-signup", "access-options", "signed-in-options", "request-practice-join"]) {
       const element = document.getElementById(id);
       if (element) element.hidden = true;
     }

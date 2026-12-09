@@ -56,7 +56,7 @@ def _require():
 def _company():
     setup = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user}, [
         "legal_entity_name", "openhr_company", "openhr_site", "connection_mode", "connection_status",
-    ], as_dict=True)
+    ], as_dict=True, order_by="creation asc, name asc")
     if (setup and setup.connection_status == "Company connected" and setup.connection_mode == "Create Company"
             and setup.openhr_site == "openhr.practicelab.internal" and setup.openhr_company == setup.legal_entity_name
             and (setup.openhr_company or "").startswith("Synthetic ")):

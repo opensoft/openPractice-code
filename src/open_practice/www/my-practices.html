@@ -12,7 +12,7 @@
   {% include "templates/includes/practicelab_header.html" %}
   <main>
     <h1>My Practices</h1>
-    <p><a href="/me">My Account</a>{% if can_create %} · <a href="/new-practice">New Practice</a>{% endif %}</p>
+    <p><a href="/me">My Account</a>{% if verified_email %} · <a href="/new-practice?setup=1">Create a practice</a> · <a href="/start#practice-join-options">Request to join a practice</a>{% elif can_create %} · <a href="/new-practice">New Practice</a>{% endif %}</p>
     {% for practice in practices %}
     <section class="onboarding-panel" data-practice="{{ practice.name | e }}">
       <h2>{{ practice.legal_entity_name | e }}</h2>

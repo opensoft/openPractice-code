@@ -27,7 +27,6 @@
       "label": "Practice administrator",
       "fieldtype": "Link",
       "options": "User",
-      "unique": 1,
       "reqd": 1
     },
     {

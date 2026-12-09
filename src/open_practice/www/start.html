@@ -14,9 +14,28 @@
   <main>
     <h1>{% if signed_in %}openPractice{% else %}Sign in or sign up{% endif %}</h1>
     {% if signed_in %}
-    <p id="signed-in-options">
-      {% if can_create %}<a href="/new-practice">New Practice</a> · {% endif %}<a href="/my-practices">My Practices</a>
-    </p>
+    <section id="signed-in-options" class="onboarding-panel">
+      {% if verified_email %}
+      <h2>Choose how to continue</h2>
+      {% if domain_hint %}<p>Your email domain is associated with a practice. You can request access or create a separate practice.</p>{% endif %}
+      <p><a href="/new-practice?setup=1">Create a practice</a></p>
+      <details id="practice-join-options">
+        <summary>Request to join a practice</summary>
+        {% if captcha_sitekey %}
+        <form id="request-practice-join">
+          <label>Practice contact email <input name="contact_email" type="email" maxlength="140" required></label>
+          <div id="practice-join-captcha" data-sitekey="{{ captcha_sitekey | e }}"></div>
+          <button type="submit" disabled>Send join request</button>
+        </form>
+        {% else %}
+        <p>Join requests are temporarily unavailable. A practice contact can still send you an invitation.</p>
+        {% endif %}
+      </details>
+      {% elif can_create %}
+      <p><a href="/new-practice">New Practice</a></p>
+      {% endif %}
+      <p><a href="/my-practices">My Practices</a></p>
+    </section>
     {% else %}
     <form id="request-signup" data-keycloak="{{ 1 if keycloak else 0 }}" data-domain-signup="{{ 1 if domain_signup else 0 }}" {% if request_only %}hidden{% endif %} method="post" action="/api/method/open_practice.frappe_account_signup.request_signup">
       <p>Enter your work email to {% if keycloak %}get started{% else %}sign in or create a synthetic practice{% endif %}.</p>
@@ -74,13 +93,6 @@
       {% endif %}
       <button type="submit">Verify work email</button>
     </form>
-    {% if domain_signup %}
-    <form id="request-practice-join" class="onboarding-panel" hidden>
-      <h2 tabindex="-1">Join a practice</h2>
-      <p>Your email domain is registered to a practice. Request an invitation from its administrator.</p>
-      <button type="submit">Request access</button>
-    </form>
-    {% endif %}
     {% endif %}
     <form id="join-practice" hidden>
       <button type="submit">Accept practice invitation</button>

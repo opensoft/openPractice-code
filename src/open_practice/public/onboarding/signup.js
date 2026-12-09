@@ -48,8 +48,6 @@ if (signup) {
   const domainMessage = document.querySelector("#domain-signup-message");
   const acceptance = document.querySelector("#accept-invite");
   const access = document.querySelector("#request-access");
-  const practiceJoin = document.querySelector("#request-practice-join");
-  let practiceRequest;
   let submittedEmail = "";
   let invite;
 
@@ -113,17 +111,6 @@ if (signup) {
     });
   }
 
-  if (practiceJoin) {
-    handle(practiceJoin, async () => {
-      const result = await send("request_practice_join", practiceRequest);
-      practiceJoin.hidden = true;
-      practiceRequest = null;
-      notice.textContent = result.requested
-        ? "Request sent. Check your email for an invitation from the practice administrator."
-        : "This request is no longer available. Ask your practice administrator for an invitation.";
-    });
-  }
-
   let verification;
   function showVerification() {
     const invitation = /^#invite=([0-9a-f]{64}\.[0-9a-f]{64})$/.exec(location.hash);
@@ -146,7 +133,6 @@ if (signup) {
     notice.textContent = "";
     signup.hidden = true;
     options.hidden = true;
-    if (practiceJoin) practiceJoin.hidden = true;
     confirmation.hidden = false;
     if (domainMessage) domainMessage.hidden = true;
     if (acceptance) acceptance.hidden = true;
@@ -156,16 +142,10 @@ if (signup) {
 
   handle(confirmation, async () => {
     const result = await send(domainSignup ? "verify_domain_signup" : "verify_signup", verification);
-    if (result.join_token) {
-      practiceRequest = {request_id: verification.request_id, token: result.join_token};
-    }
     verification = null;
     confirmation.hidden = true;
     signup.hidden = result.verified;
-    if (practiceRequest && result.join_token) {
-      practiceJoin.hidden = false;
-      practiceJoin.querySelector("h2").focus();
-    } else if (result.verified) {
+    if (result.verified) {
       location.assign(result.next);
     } else {
       notice.textContent = "This link is no longer valid. Request another verification email or sign in.";
@@ -173,6 +153,61 @@ if (signup) {
   });
   window.addEventListener("hashchange", showVerification);
   showVerification();
+}
+
+const joinRequest = document.querySelector("#request-practice-join");
+if (joinRequest) {
+  const details = document.querySelector("#practice-join-options");
+  const captcha = document.querySelector("#practice-join-captcha");
+  let widget;
+  let token;
+  let loading = false;
+
+  details.addEventListener("toggle", () => {
+    if (!details.open || loading || widget !== undefined) return;
+    loading = true;
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.onload = () => {
+      window.turnstile.ready(() => {
+        widget = window.turnstile.render(captcha, {
+          sitekey: captcha.dataset.sitekey,
+          action: "practice_join",
+          callback: value => { token = value; },
+          "expired-callback": () => { token = null; },
+          "error-callback": () => {
+            token = null;
+            notice.textContent = "CAPTCHA could not load. Try again.";
+          },
+        });
+        loading = false;
+      });
+    };
+    script.onerror = () => {
+      loading = false;
+      script.remove();
+      notice.textContent = "CAPTCHA could not load. Close and reopen the request form to retry.";
+    };
+    document.head.append(script);
+  });
+  if (location.hash === "#practice-join-options") details.open = true;
+
+  handle(joinRequest, async () => {
+    if (!token) throw new Error("Complete the CAPTCHA before sending.");
+    try {
+      const result = await send("request_practice_join", {
+        contact_email: joinRequest.elements.contact_email.value,
+        captcha_token: token,
+      });
+      notice.textContent = result.accepted
+        ? "If this address can receive practice requests, we'll email your request."
+        : "CAPTCHA could not be verified. Please try again.";
+      if (result.accepted) joinRequest.reset();
+    } finally {
+      token = null;
+      window.turnstile.reset(widget);
+    }
+  });
 }
 
 const join = document.querySelector("#join-practice");

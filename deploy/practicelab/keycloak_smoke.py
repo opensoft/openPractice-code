@@ -33,6 +33,7 @@ NEW_PROVIDER = "oidc-provider@example.invalid"
 FIRST_PRACTICE_DOMAIN = "first-practice.example.invalid"
 LATE_PROSPECT = f"unconfirmed@{FIRST_PRACTICE_DOMAIN}"
 SHARED_DOMAINS = ("gmail.com", "outlook.com")
+GMAIL_REQUESTER = "verified-join-qa@gmail.com"
 SHARED_INVITEES = tuple(f"synthetic-qa-invite@{domain}" for domain in SHARED_DOMAINS)
 SHARED_OTHER_USERS = tuple(f"synthetic-qa-other@{domain}" for domain in SHARED_DOMAINS)
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
@@ -85,7 +86,7 @@ def test_certificate(folder):
 def start_keycloak(origin, password):
     client_secret = token_hex(28)
     users = {}
-    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT,
+    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT, GMAIL_REQUESTER,
                   *SHARED_INVITEES, *SHARED_OTHER_USERS):
         users[email] = {
             "id": token_hex(16), "username": email, "email": email,
@@ -158,122 +159,186 @@ def confirm_keycloak_logout(page, destination):
     expect(page).to_have_url(destination)
 
 
+def verify_new_email(browser, origin, mailbox, address):
+    page = browser.new_page()
+    page.goto(origin + "/start")
+    page.get_by_label("Work email").fill(address)
+    page.get_by_role("button", name="Next", exact=True).click()
+    expect(page.get_by_role("heading", name="Check your work email")).to_be_visible()
+    [message] = captures(mailbox, address)
+    return page, mail_link(mailbox, message, VERIFY_LINK)
+
+
+def open_verified_choices(page, origin, link):
+    page.goto(link)
+    page.get_by_role("button", name=VERIFY_EMAIL).click()
+    expect(page).to_have_url(origin + "/start?verified=1")
+    expect(page.get_by_role("link", name="Create a practice")).to_be_visible()
+    expect(page.get_by_text("Request to join a practice", exact=True)).to_be_visible()
+
+
+def create_practice(page, name, office):
+    page.get_by_role("link", name="Create a practice").click()
+    expect(page.get_by_role("heading", name="New Practice")).to_be_visible()
+    expect(page.get_by_label(OFFICE_NAME)).to_have_value("")
+    expect(page.locator('#setup-progress [aria-current="step"]')).to_contain_text("Practice details")
+    page.get_by_label(OFFICE_NAME).fill(office)
+    page.get_by_label("Office address").fill("1 Synthetic Avenue")
+    page.get_by_label(LEGAL_ENTITY).fill(name)
+    page.get_by_label("Practice type").select_option("Group")
+    page.get_by_role("button", name="Review practice").click()
+    expect(page.locator('#review-progress [aria-current="step"]')).to_contain_text("Review & create")
+    with page.expect_response(lambda response: response.url.endswith(".save_setup")) as saved:
+        page.get_by_role("button", name="Create practice").click()
+    response = saved.value
+    assert response.ok, response.text()
+    practice = response.json()["message"]["practice"]
+    expect(page).to_have_url(re.compile(r"/\?practice=" + re.escape(practice) + "$"))
+    expect(page.get_by_role("heading", name=name)).to_be_visible()
+    return practice, response.request.post_data_json
+
+
+def verify_exact_join(browser, origin, password, mailbox, owner, practice, contact):
+    sender = GMAIL_REQUESTER
+    page, link = verify_new_email(browser, origin, mailbox, sender)
+    open_verified_choices(page, origin, link)
+    expect(page.get_by_text("Your email domain is associated", exact=False)).to_have_count(0)
+
+    # Keep the browser-to-backend CAPTCHA flow deterministic in disposable QA.
+    widget = """
+        window.turnstile = {
+          ready: callback => callback(),
+          render: (target, options) => {
+            const control = document.createElement('input');
+            control.type = 'checkbox';
+            control.setAttribute('aria-label', 'Complete CAPTCHA');
+            target.append(control);
+            control.onchange = () => {
+              window.lastCaptchaToken = 'qa-' + crypto.randomUUID();
+              options.callback(window.lastCaptchaToken);
+            };
+            return control;
+          },
+          reset: control => { control.checked = false; },
+        };
+    """
+    page.route("https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit", lambda route: route.fulfill(
+        body=widget, content_type="application/javascript",
+    ))
+    page.get_by_text("Request to join a practice", exact=True).click()
+    captcha = page.get_by_role("checkbox", name="Complete CAPTCHA")
+    expect(captcha).to_be_visible()
+    email = page.get_by_label("Practice contact email")
+    button = page.get_by_role("button", name="Send join request")
+    banner = page.get_by_role("status")
+
+    def submit(address):
+        email.fill(address)
+        captcha.check()
+        button.click()
+        expect(banner).to_have_text("If this address can receive practice requests, we'll email your request.")
+        return page.evaluate("window.lastCaptchaToken")
+
+    email.fill(contact)
+    button.click()
+    expect(banner).to_have_text("Complete the CAPTCHA before sending.")
+    for token in (None, "invalid", "qa-wrong-host", "qa-wrong-action"):
+        attempt = post(page, origin, "request_practice_join", {"contact_email": contact, "captcha_token": token})
+        assert attempt.ok and attempt.json()["message"] == {"accepted": False}
+
+    subject = "Request to join your openPractice QA practice"
+    def sent_requests():
+        bench("frappe.email.queue.flush")
+        return [item for item in mailbox.get("/api/v1/messages").json()["messages"] or []
+                if item["Subject"] == subject]
+
+    assert sent_requests() == []
+    same_domain = "unregistered@" + contact.split("@", 1)[1]
+    no_practice = "registered-no-practice@example.invalid"
+    disabled = "disabled-practice@example.invalid"
+    for email_address, enabled in [(no_practice, 1), (disabled, 0)]:
+        bench("frappe.client.insert", {
+            "doctype": "User", "email": email_address, "enabled": enabled, "first_name": "Synthetic contact",
+            "user_type": "Website User", "send_welcome_email": 0,
+        })
+    bench("frappe.client.insert", {
+        "doctype": "OpenPractice Practice Setup", "practice_admin": disabled, "office_name": "Quarantined site",
+        "office_address": "1 Synthetic Street", "legal_entity_name": "Disabled Contact Practice",
+        "practice_type": "Group", "request_id": token_hex(16),
+    })
+    for wrong in [same_domain, no_practice, disabled]:
+        submit(wrong)
+    assert sent_requests() == []
+
+    redeemed = submit(contact.upper())
+    replay = post(page, origin, "request_practice_join", {"contact_email": contact, "captcha_token": redeemed})
+    assert replay.ok and replay.json()["message"] == {"accepted": False}
+    [delivery] = sent_requests()
+    assert [item["Address"] for item in delivery["To"]] == [contact]
+    body = mailbox.get("/api/v1/message/" + delivery["ID"]).json()
+    assert sender in (body["HTML"] or body["Text"])
+    assert page.request.get(origin + "/?practice=" + practice).status == 403
+    assert page.request.get(origin + SETUP_API, params={"practice": practice}).status == 403
+
+    owner.goto(origin + "/my-practices")
+    card = owner.locator(f'[data-practice="{practice}"]')
+    card.get_by_label("Provider work email").fill(sender)
+    card.get_by_role("button", name="Invite provider").click()
+    expect(owner.get_by_role("status")).to_contain_text("Provider invitation queued")
+    [invite] = [item for item in captures(mailbox, sender) if item["Subject"] == "Join a practice in openPractice QA"]
+    member = browser.new_page()
+    member.goto(mail_link(mailbox, invite, JOIN_LINK))
+    member.get_by_role("button", name="Accept practice invitation").click()
+    authenticate(member, sender, password)
+    expect(member).to_have_url(re.compile(r"/my-practices\?practice=" + re.escape(practice) + "$"), timeout=20_000)
+    expect(member.locator(f'[data-practice="{practice}"]')).to_contain_text("Provider")
+    print("PASS: Verified Gmail requester completed CAPTCHA. Exactly one email reached the exact eligible contact; bad CAPTCHA, replay, and three ineligible recipients sent nothing.")
+
+
 def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_domain_signup", "1", parse=True)
-    address = f"new-practice@{FIRST_PRACTICE_DOMAIN}"
-    setup = SETUP_API
+    config("open_practice_turnstile_sitekey", "qa-test-sitekey")
+    config("open_practice_turnstile_secret", "qa-turnstile-secret")
+    config("open_practice_turnstile_fixture", "1", parse=True)
+    address = "new-owner@" + FIRST_PRACTICE_DOMAIN
+    recipient, link = verify_new_email(browser, origin, mailbox, address)
+    late, late_link = verify_new_email(browser, origin, mailbox, LATE_PROSPECT)
+    assert recipient.request.get(origin + SETUP_API).status in (401, 403)
 
-    prospect = browser.new_page()
-    prospect.goto(origin + "/")
-    expect(prospect.get_by_role("heading", name="Welcome to openPractice")).to_be_visible()
-    prospect.get_by_role("link", name="Start now").click()
-    expect(prospect.locator("#request-signup")).to_have_attribute("data-domain-signup", "1")
-    prospect.get_by_label("Work email").fill(address)
-    prospect.get_by_role("button", name="Next", exact=True).click()
-    expect(prospect.get_by_role("heading", name="Check your work email")).to_be_visible()
-    expect(prospect).to_have_url(origin + "/start")
-    expect(prospect.locator('#domain-signup-message [aria-current="step"]')).to_contain_text("Verify email")
-    assert prospect.request.get(origin + setup).status in (401, 403)
-
-    [message] = captures(mailbox, address)
-    link = mail_link(mailbox, message, VERIFY_LINK)
-    # A fresh browser simulates opening the email on a different device.
-    recipient = browser.new_page()
-    recipient.goto(link)
-    expect(recipient.get_by_role("button", name=VERIFY_EMAIL)).to_be_visible()
-    assert recipient.request.get(origin + setup).status in (401, 403)
-    recipient.get_by_role("button", name=VERIFY_EMAIL).click()
-    expect(recipient).to_have_url(origin + NEW_PRACTICE, timeout=20_000)
-    expect(recipient.get_by_role("heading", name="New Practice")).to_be_visible()
-    expect(recipient.get_by_label(OFFICE_NAME)).to_have_value("")
-    expect(recipient.locator('#setup-progress [aria-current="step"]')).to_contain_text("Practice details")
-    recipient.goto(origin + "/")
-    expect(recipient.get_by_role("heading", name="Set up your practice")).to_be_visible()
-    expect(recipient.get_by_role("heading", name=MY_PRACTICE, exact=True)).to_have_count(0)
-    recipient.get_by_role("link", name="Start setup").click()
+    open_verified_choices(recipient, origin, link)
     assert recipient.request.get(origin + SIGNUP_REVIEW).status == 403
     assert recipient.request.get(origin + "/api/resource/OpenPractice%20Claim%20Batch").status == 403
+    first, _ = create_practice(recipient, "Synthetic First LLC", REVIEWED_OFFICE)
+    first_record = recipient.request.get(origin + SETUP_API, params={"practice": first}).json()["message"]
+    second, submission = create_practice(recipient, "Synthetic Separate LLC", "Synthetic Second Office")
+    assert second != first
+    retry = recipient.request.post(origin + SAVE_SETUP_API, data=submission, headers={
+        "X-Frappe-CSRF-Token": recipient.locator('meta[name="practicelab-csrf"]').get_attribute("content"),
+    })
+    assert retry.ok and retry.json()["message"]["practice"] == second
+    recipient.get_by_text("Switch practice", exact=True).click()
+    recipient.get_by_role("link", name="Synthetic First LLC").click()
+    recipient.get_by_role("link", name=PRACTICE_SETUP).click()
+    expect(recipient.get_by_label(OFFICE_NAME)).to_have_value(REVIEWED_OFFICE)
+    assert recipient.request.get(origin + SETUP_API, params={"practice": first}).json()["message"] == first_record
+    print("PASS: The verified owner created a second practice, retried without duplication, and switched back to the unchanged first practice.")
 
     replay = browser.new_page()
     replay.goto(link)
     replay.get_by_role("button", name=VERIFY_EMAIL).click()
     expect(replay.get_by_role("status")).to_contain_text("This link is no longer valid")
-    assert replay.request.get(origin + setup).status in (401, 403)
-
-    unconfirmed = browser.new_page()
-    unconfirmed.goto(origin + "/start")
-    unconfirmed.get_by_label("Work email").fill(LATE_PROSPECT)
-    unconfirmed.get_by_role("button", name="Next", exact=True).click()
-    expect(unconfirmed.get_by_role("heading", name="Check your work email")).to_be_visible()
-    [unconfirmed_message] = captures(mailbox, LATE_PROSPECT)
-    unconfirmed_link = mail_link(mailbox, unconfirmed_message, VERIFY_LINK)
-    unconfirmed.close()
-
-    recipient.get_by_label(OFFICE_NAME).fill("Synthetic Domain First Office")
-    recipient.get_by_label("Office address").fill("1 Synthetic Avenue")
-    recipient.get_by_label(LEGAL_ENTITY).fill("Synthetic Domain First LLC")
-    recipient.get_by_label("Practice type").select_option("Group")
-    recipient.get_by_role("button", name="Review practice").click()
-    expect(recipient.locator('#review-progress [aria-current="step"]')).to_contain_text("Review & create")
-    assert not recipient.request.get(origin + setup).json()["message"]
-    recipient.get_by_role("button", name="Edit details").click()
-    recipient.get_by_label(OFFICE_NAME).fill(REVIEWED_OFFICE)
-    recipient.get_by_role("button", name="Review practice").click()
-    expect(recipient.locator('[data-review-field="office_name"]')).to_have_text(REVIEWED_OFFICE)
-    recipient.get_by_role("button", name="Create practice").click()
-    expect(recipient).to_have_url(origin + "/")
-    expect(recipient.get_by_role("heading", name=MY_PRACTICE, exact=True)).to_be_visible()
-    expect(recipient.get_by_role("heading", name="Synthetic Domain First LLC")).to_be_visible()
-    expect(recipient.locator(HERO).get_by_text(REVIEWED_OFFICE, exact=True)).to_be_visible()
-    expect(recipient.get_by_text("Not connected", exact=True)).to_be_visible()
-    expect(recipient.get_by_role("link", name="Start setup")).to_have_count(0)
-    expect(recipient.get_by_role("heading", name=PRACTICE, exact=True)).to_have_count(0)
-
-    late = browser.new_page()
-    late.goto(unconfirmed_link)
-    # The mailbox link cannot be used as the access request itself.
-    assert post(late, origin, "request_practice_join", link_credentials(unconfirmed_link)).json()["message"] == {
-        "requested": False,
-    }
-    with late.expect_response(lambda response: response.url.endswith(".verify_domain_signup")) as verified:
-        late.get_by_role("button", name=VERIFY_EMAIL).click()
-    action = {"request_id": link_credentials(unconfirmed_link)["request_id"],
-              "token": verified.value.json()["message"]["join_token"]}
-    expect(late.get_by_role("heading", name="Join a practice")).to_be_visible()
-    assert late.request.get(origin + setup).status in (401, 403)
-    assert post(late, origin, "verify_domain_signup", link_credentials(unconfirmed_link)).json()["message"] == {
-        "verified": False,
-    }
-    late.get_by_role("button", name="Request access").click()
-    expect(late.get_by_role("status")).to_contain_text("Request sent")
-    assert post(late, origin, "request_practice_join", action).json()["message"] == {"requested": False}
-    [notice] = [item for item in captures(mailbox, address)
-                if item["Subject"] == "Request to join your openPractice QA practice"]
-    message_body = mailbox.get("/api/v1/message/" + notice["ID"]).json()
-    assert LATE_PROSPECT in (message_body["HTML"] or message_body["Text"])
-    assert late.request.get(origin + setup).status in (401, 403)
-    assert [item["ID"] for item in captures(mailbox, LATE_PROSPECT)] == [unconfirmed_message["ID"]]
-
-    returning_link_user = browser.new_page()
-    config("open_practice_staff_sso_only", "1", parse=True)
-    # Move the last issue back two minutes to exercise the existing resend limit.
-    bench("frappe.client.set_value", "OpenPractice Signup Request", sha256(address.encode()).hexdigest(), "sent_at", "2020-01-01 00:00:00")
-    returning_link_user.goto(origin + "/start")
-    returning_link_user.get_by_label("Work email").fill(address)
-    returning_link_user.get_by_role("button", name="Next", exact=True).click()
-    expect(returning_link_user.get_by_role("heading", name="Check your work email")).to_be_visible()
-    [new_message] = [item for item in captures(mailbox, address)
-                     if item["ID"] != message["ID"] and item["Subject"] == message["Subject"]]
-    returning_link_user.goto(mail_link(mailbox, new_message, VERIFY_LINK))
-    returning_link_user.get_by_role("button", name=VERIFY_EMAIL).click()
-    expect(returning_link_user).to_have_url(origin + "/", timeout=20_000)
-    expect(returning_link_user.locator(HERO).get_by_text(REVIEWED_OFFICE, exact=True)).to_be_visible()
+    open_verified_choices(late, origin, late_link)
+    expect(late.get_by_text("Your email domain is associated", exact=False)).to_be_visible()
+    coworker, _ = create_practice(late, "Synthetic Coworker LLC", "Synthetic Coworker Office")
+    assert coworker not in (first, second)
+    assert late.request.get(origin + SETUP_API, params={"practice": first}).status == 403
+    verify_exact_join(browser, origin, password, mailbox, recipient, first, address)
 
     existing = browser.new_page()
     start(existing, origin, FRESH, password)
     expect(existing).to_have_url(origin + "/", timeout=20_000)
-    expect(existing.get_by_role("heading", name=MY_PRACTICE, exact=True)).to_be_visible()
     expect(existing.locator(HERO).get_by_text(EXISTING_OFFICE, exact=True)).to_be_visible()
+    expect(existing.get_by_role("link", name="Create a practice")).to_be_visible()
 
     existing.goto(origin + "/my-practices")
     practice_id = existing.locator("[data-practice]").filter(has_text=PRACTICE).get_attribute("data-practice")
@@ -282,33 +347,10 @@ def verify_domain_signup(browser, origin, password, mailbox):
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
     operator.goto(origin + SIGNUP_REVIEW)
-    user_path = "/api/resource/User/" + quote(LATE_PROSPECT, safe="")
-    assert operator.request.get(origin + user_path).status == 404
-    access = operator.request.get(
-        origin + "/api/resource/OpenPractice%20Practice%20Access",
-        params={"filters": json.dumps([["email", "=", LATE_PROSPECT]])},
-    )
-    assert access.ok and access.json()["data"] == []
     assert post(operator, origin, "associate_signup_domain", registration).ok
-    known_domain = browser.new_page()
-    known_domain.goto(origin + "/start")
-    coworker = "second-administrator@" + registration["verified_domain"]
-    known_domain.get_by_label("Work email").fill(coworker)
-    known_domain.get_by_role("button", name="Next", exact=True).click()
-    expect(known_domain.get_by_role("heading", name="Check your work email")).to_be_visible()
-    expect(known_domain).to_have_url(origin + "/start")
-    expect(known_domain.get_by_role("heading", name="Join a practice")).to_have_count(0)
-    [mail] = captures(mailbox, coworker)
-    known_domain.goto(mail_link(mailbox, mail, VERIFY_LINK))
-    known_domain.get_by_role("button", name=VERIFY_EMAIL).click()
-    expect(known_domain.get_by_role("heading", name="Join a practice")).to_be_visible()
-    assert known_domain.request.get(origin + setup).status in (401, 403)
-
     verify_shared_domain_signup(browser, origin, password, mailbox, existing, operator, registration)
-    config("open_practice_staff_sso_only", "0", parse=True)
     config("open_practice_domain_signup", "0", parse=True)
-    print("PASS: Domain-first signup verified the prospect by email, kept existing sign-in, and rejected replay.")
-    print("PASS: A newly registered domain required verified email and routed an explicit request to its owner.")
+    print("PASS: A registered domain offered creation and join after verification, and a stale verification link was denied.")
 
 
 def verify_shared_domain_signup(browser, origin, password, mailbox, owner, operator, registration):
@@ -330,14 +372,9 @@ def verify_shared_domain_signup(browser, origin, password, mailbox, owner, opera
         [verification] = captures(mailbox, address)
         signup.goto(mail_link(mailbox, verification, VERIFY_LINK))
         signup.get_by_role("button", name=VERIFY_EMAIL).click()
-        expect(signup).to_have_url(origin + NEW_PRACTICE)
-        signup.get_by_label(OFFICE_NAME).fill(f"Synthetic {domain} Office")
-        signup.get_by_label("Office address").fill("1 Synthetic Avenue")
-        signup.get_by_label(LEGAL_ENTITY).fill(f"Synthetic {domain} LLC")
-        signup.get_by_label("Practice type").select_option("Group")
-        signup.get_by_role("button", name="Review practice").click()
-        signup.get_by_role("button", name="Create practice").click()
-        expect(signup).to_have_url(origin + "/")
+        expect(signup).to_have_url(origin + "/start?verified=1")
+        expect(signup.get_by_text("Your email domain is associated", exact=False)).to_have_count(0)
+        create_practice(signup, f"Synthetic {domain} LLC", f"Synthetic {domain} Office")
         saved = operator.request.get(origin + owner_api, params={
             "filters": json.dumps([["practice_admin", "=", address]]),
             "fields": json.dumps(["signup_domain"]),
@@ -385,7 +422,7 @@ def verify_concurrent_domain_claim(browser, origin, password, mailbox):
         [message] = captures(mailbox, address)
         page.goto(mail_link(mailbox, message, VERIFY_LINK))
         page.get_by_role("button", name=VERIFY_EMAIL).click()
-        expect(page).to_have_url(origin + NEW_PRACTICE, timeout=20_000)
+        expect(page).to_have_url(origin + "/start?verified=1", timeout=20_000)
         assert page.request.get(origin + SETUP_API).json()["message"] == {}
 
         details = {
@@ -414,10 +451,7 @@ def verify_concurrent_domain_claim(browser, origin, password, mailbox):
 
     with ThreadPoolExecutor(max_workers=2) as clients:
         statuses = list(clients.map(save_first, [contender[3] for contender in contenders]))
-    assert sorted(statuses) == [200, 417], statuses
-    winner, winner_page, winning_details, _ = contenders[statuses.index(200)]
-    loser, loser_page, _, _ = contenders[statuses.index(417)]
-
+    assert statuses == [200, 200], statuses
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
     records = operator.request.get(
@@ -429,9 +463,10 @@ def verify_concurrent_domain_claim(browser, origin, password, mailbox):
     )
     assert records.ok
     [record] = records.json()["data"]
-    assert record["practice_admin"] == winner
+    winner, winner_page, winning_details, _ = next(item for item in contenders if item[0] == record["practice_admin"])
+    loser, loser_page, losing_details, _ = next(item for item in contenders if item[0] != winner)
     assert record["legal_entity_name"] == winning_details["legal_entity_name"]
-    assert loser_page.request.get(origin + SETUP_API).json()["message"] == {}
+    assert loser_page.request.get(origin + SETUP_API).json()["message"]["legal_entity_name"] == losing_details["legal_entity_name"]
     assert loser_page.request.get(origin + "/?practice=" + record["name"]).status == 403
     access = operator.request.get(
         origin + "/api/resource/OpenPractice%20Practice%20Access",
@@ -448,7 +483,7 @@ def verify_concurrent_domain_claim(browser, origin, password, mailbox):
         params={"filters": json.dumps([["signup_domain", "=", domain]])},
     ).json()["data"] == [{"name": record["name"]}]
     config("open_practice_domain_signup", "0", parse=True)
-    print("PASS: Concurrent verified prospects created one domain association and the other gained no access.")
+    print("PASS: Concurrent verified prospects each created their own practice with only one domain association.")
 
 
 def verify(playwright, origin, password, pin):

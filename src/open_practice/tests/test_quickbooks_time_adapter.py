@@ -92,6 +92,8 @@ class SyntheticTimeAPI:
                 filters = {key: values[0] for key, values in parse_qs(url.query).items()}
                 api.calls.append((self.command, url.path, filters))
                 if self.headers.get("Authorization") != f"Bearer {api.bearer}":
+                    # A rejected write can arrive in two packets. Drain it before closing with a 401.
+                    self.rfile.read(int(self.headers.get("Content-Length", 0)))
                     self.send_json(401, {"message": "invalid test token"})
                     return None, filters
                 resource = url.path.removeprefix("/api/v1/")

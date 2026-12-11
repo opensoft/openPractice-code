@@ -11,6 +11,11 @@ from playwright.sync_api import expect, sync_playwright
 from open_practice.session_desk import SessionDesk, make_server
 
 
+def stored_appointments(desk):
+    with closing(desk.connect()) as connection:
+        return connection.execute("SELECT * FROM appointments ORDER BY id").fetchall()
+
+
 def verify(page, desk, url):
     page.clock.set_fixed_time("2027-01-12T16:00:00Z")
     page.goto(url)
@@ -21,7 +26,7 @@ def verify(page, desk, url):
     with closing(desk.connect()) as connection, connection:
         connection.execute("UPDATE appointments SET time = '09:10-07:00' WHERE patient = 'demo-01'")
         connection.execute("UPDATE appointments SET time = '09:30+00:00' WHERE patient = 'demo-03'")
-    original = desk.appointments()
+    original = stored_appointments(desk)
 
     page.reload()
     times = page.locator("#appointments time")
@@ -41,7 +46,7 @@ def verify(page, desk, url):
     expect(selected).to_have_attribute("data-appointment", str(original[0]["id"]))
     expect(page.locator("#session .session-description").first).to_contain_text("9:10 AM")
     expect(times).to_have_count(3)
-    assert desk.appointments() == original
+    assert stored_appointments(desk) == original
     print("Session Desk displayed mixed saved times and reused the original appointment on retry.")
 
 

@@ -11,6 +11,12 @@ import 'session_locations.dart';
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
 
+String _sessionTime(String time) {
+  final saved = RegExp(r'^(\d{2}:\d{2})([+-].+)$').firstMatch(time);
+  if (saved == null) return time;
+  return '${saved[1]} clinic time (saved offset ${saved[2]})';
+}
+
 const stages = <String, (String, String)>{
   'scheduled': ('Scheduled', 'Mark available'),
   'available': ('Available', 'Mark patient ready'),
@@ -1201,7 +1207,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         child: ListTile(
           title: Text(stages[visit['stage']]?.$1 ?? 'Unknown stage'),
           subtitle: Text(
-            "${visit['day']} at ${visit['time']} Â· ${visit['mode']}"
+            "${visit['day']} at ${_sessionTime(visit['time'])} Â· ${visit['mode']}"
             " Â· ${locations.where((row) => row['location_id'] == visit['location_id']).firstOrNull?['label'] ?? 'Saved location'}",
           ),
           trailing: _sessionAction(visit),

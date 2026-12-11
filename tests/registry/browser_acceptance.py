@@ -769,7 +769,9 @@ def verify_owner_workspace(browser):
         expect(button(page, "Owner reviews")).to_have_count(0)
         expect(button(page, "Search patients")).to_have_count(0)
         work = click_method(page, "Owner notice work", "list_owner_notice_work")
-        assert work["items"] and {item["review_id"] for item in work["items"]} == {error_review["review_id"]}
+        assert len(work["items"]) == len({item["work_id"] for item in work["items"]}) == 3
+        assert {item["review_id"] for item in work["items"]} == {error_review["review_id"]}
+        assert {item["owner_roster"] for item in work["items"]} == {result["owner_roster"]}
         assert all(set(item) == {"work_id", "review_id", "owner_roster", "status"} for item in work["items"])
         for item in work["items"]:
             assert item["status"] == "open"
@@ -783,6 +785,7 @@ def verify_owner_workspace(browser):
     sample = work["items"][0]
     fixture = HttpSession(BASE, SITE)
     fixture.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+    run_audit_fixture(fixture, "inspect-browser-owner-notices", patient_id=error_review["review_id"])
     run_audit_fixture(fixture, "age-owner-delivery", patient_id=sample["work_id"])
     context, page = open_as(REGISTRAR)
     try:

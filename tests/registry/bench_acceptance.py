@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import http.cookiejar
@@ -198,6 +199,9 @@ MISTAKEN_FIRST = "synthetic-distinct-first"
 MISTAKEN_SECOND = "synthetic-distinct-second"
 DUPLICATE_RECORD = "synthetic-retirement-duplicate"
 STAYING_RECORD = "synthetic-retirement-staying"
+STAYING_EHR_TARGET = "synthetic-ehr-017"
+RETIREMENT_MONDAY = "2025-06-02"
+FOLLOWUP_WEDNESDAY = "2025-06-04"
 BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
 BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
 BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
@@ -1072,10 +1076,15 @@ if __name__ == PROBE_MODULE:
         facts = {
             "new-reference": (BOUNDARY_RIGHT, "2025-06-01", "synthetic-new-encounter", "new"),
             "different-date": (BOUNDARY_RIGHT, "2025-06-04", "synthetic-unrelated-encounter", "new"),
+            "retired-new-visit": (DUPLICATE_RECORD, FOLLOWUP_WEDNESDAY, "synthetic-followup-encounter", "new"),
             "retired-correction": (STAYING_RECORD, "2025-06-04", "synthetic-original-encounter", "corrected"),
             "retired-retraction": (STAYING_RECORD, "2025-06-04", "synthetic-original-encounter", "retracted"),
             "ended-link-retraction": (DUPLICATE_RECORD, "2025-06-01", "synthetic-original-encounter", "retracted"),
         }
+        if action == "surviving-new-visit":
+            # Resolve the synthetic EHR subject after retirement, without accepting a caller-supplied patient.
+            patient, _ = surviving_ehr_patient(frappe, practice)
+            facts[action] = (patient, FOLLOWUP_WEDNESDAY, "synthetic-followup-encounter", "new")
         if action in {"lifecycle-prior-service", "lifecycle-after-cutoff"}:
             patient = frappe.db.get_value("Registry Patient Role", {"practice": practice, "party": GUARANTOR}, "name")
             day = "2025-02-14" if action == "lifecycle-prior-service" else "2025-02-17"
@@ -1544,19 +1553,20 @@ if __name__ == PROBE_MODULE:
                 "browser-retirement-evidence": (BROWSER_DUPLICATE_RECORD, BROWSER_STAYING_RECORD),
             }
             if action in evidence_roles:
+                target = STAYING_EHR_TARGET if action == "retirement-evidence" else "synthetic-ehr-staying"
                 for index, patient in enumerate(evidence_roles[action]):
                     remaining = index == 1 and action != "mistaken-retirement-evidence"
                     insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
                                    source_ref="synthetic-controlled-retirement", valid_until=datetime(2099, 1, 1),
                                    ehr_state="active" if remaining else "none",
-                                   ehr_target="synthetic-ehr-staying" if remaining else None, activity_complete=1,
+                                   ehr_target=target if remaining else None, activity_complete=1,
                                    claim_in_flight=int(not remaining), open_balance=int(not remaining))
             else:
                 linked = action in {"retirement-pending", "retirement-conflict"}
                 frappe.db.set_value(EVIDENCE, DUPLICATE_RECORD + "-evidence", {
                     "ehr_state": "pending" if linked else "none",
                     "ehr_target": ("synthetic-ehr-other" if action == "retirement-conflict"
-                                   else "synthetic-ehr-staying") if linked else None,
+                                   else STAYING_EHR_TARGET) if linked else None,
                     "uncharged_visit": int(action == "retirement-uncharged"),
                     "unbilled_charge": int(action == "retirement-unbilled"),
                 })
@@ -1610,7 +1620,7 @@ if __name__ == PROBE_MODULE:
             elif action in {"gateway-notice-failed", "gateway-notice-delivered", "gateway-continuity"}:
                 notice = {"policy_ref": "synthetic-approved-grace", "grace_seconds": 86400,
                           "outcome": "failed" if action == "gateway-notice-failed" else "delivered",
-                          "delivered_at": "2025-06-01T00:00:00Z", "permitted_channel": True}
+                          "delivered_at": RETIREMENT_MONDAY + "T18:00:00Z", "permitted_channel": True}
                 if action == "gateway-continuity":
                     notice["continuity_until"] = "2099-01-01T00:00:00Z"
                 save(duplicate, {**current(duplicate), "notice": notice})
@@ -1786,7 +1796,10 @@ if __name__ == PROBE_MODULE:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             retired = frappe.db.get_value("Registry Patient Role", DUPLICATE_RECORD,
                                           ["active", "deactivated_on", "deactivation_reason", "party"])
-            assert (retired[0], str(retired[1]), *retired[2:]) == (0, "2025-06-01", "duplicate", DUPLICATE_RECORD + "-party")
+            assert (retired[0], str(retired[1]), *retired[2:]) == (
+                0, RETIREMENT_MONDAY, "duplicate", DUPLICATE_RECORD + "-party",
+            )
+            _, surviving_link = surviving_ehr_patient(frappe, practice)
             assert frappe.db.get_value("Registry Patient Role", STAYING_RECORD, ["active", "revision_token"]) == (
                 1, "synthetic-retirement-initial",
             )
@@ -1806,6 +1819,7 @@ if __name__ == PROBE_MODULE:
                        and patient_id in event["subjects"]]
             assert signed["actor_id"] == review.decider_roster and signed["role"] == "identity_reviewer"
             data = audit._decrypt_value(practice, signed["values"]["after"])
+            assert data["source_evidence"][1] == asdict(surviving_link)
             work = data["receipt"]["relationship_work_id"]
             assert review.name in signed["subjects"] and work in signed["subjects"]
             assert frappe.db.get_value("Registry Duplicate Work", work, ["kind", "owner_roster", "state"]) == (
@@ -2497,10 +2511,10 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_guarantor_pages(registrar, sites_path)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
-    check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
+    retirement_id = check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
     check_mistaken_retirement(registrar, office_staff, role_reader, manager)
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
-    check_retired_encounter_charge(registrar, role_reader, manager)
+    check_retired_encounter_charge(registrar, role_reader, manager, retirement_id)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
     check_patient_lifecycle(registrar, role_reader, other_staff, manager, dual_role_patient)
     check_own_patient_lifecycle(own_staff, office_staff, other_staff, manager)
@@ -4721,7 +4735,7 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     scope = {"practice_id": office["practice_id"]}
     action = {"duplicate_patient_id": DUPLICATE_RECORD, "staying_patient_id": STAYING_RECORD,
               "expected_duplicate_revision": "synthetic-retirement-initial",
-              "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-01"}
+              "expected_staying_revision": "synthetic-retirement-initial", "effective_on": RETIREMENT_MONDAY}
     draft = {**scope, "kind": "duplicate_retirement", "proposed_action": action}
     api_error(ungranted, "open_review", draft, status=403, code="permission_denied",
               key="synthetic-unauthorized-retirement")
@@ -4812,6 +4826,19 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     print("PASS: Duplicate retirement preserves the linked survivor, historical ownership and anchored signature")
     check_gateway_handoff(verifier, ungranted, manager, scope, receipt["gateway_handoff_id"])
     check_lone_duplicate_signer(registrar, link_signer, verifier, manager, scope)
+    return receipt["review_id"]
+
+
+def surviving_ehr_patient(frappe, practice):
+    from open_practice.registry import dependencies, reviews
+
+    (patient,), = frappe.db.get_values(dependencies.EVIDENCE, {
+        "practice": practice, "ehr_state": "active", "ehr_target": STAYING_EHR_TARGET,
+    }, "patient", for_update=True)
+    assert patient == STAYING_RECORD
+    link = dependencies.retirement_evidence(practice, patient, reviews.work_now())
+    assert link and link.ehr_target == STAYING_EHR_TARGET and link.ehr_state == "active"
+    return patient, link
 
 
 def assess_fixture_charge(session, action):
@@ -4822,9 +4849,12 @@ def assess_fixture_charge(session, action):
     return response["message"]
 
 
-def check_retired_encounter_charge(manager_view, biller, manager):
+def check_retired_encounter_charge(manager_view, biller, manager, retirement_id):
     run_audit_fixture(manager, "seed-duplicate-encounter-charge")
     scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    ordinary = {"status": "normal_finalization", "work_ids": []}
+    assert assess_fixture_charge(biller, "surviving-new-visit") == ordinary
+    assert assess_fixture_charge(biller, "retired-new-visit") == {"status": "patient_inactive", "work_ids": []}
     correction = assess_fixture_charge(biller, "retired-correction")
     retraction = assess_fixture_charge(biller, "retired-retraction")
     assert correction["status"] == retraction["status"] == "held"
@@ -4835,6 +4865,9 @@ def check_retired_encounter_charge(manager_view, biller, manager):
         assert escalated[work]["escalated"] and escalated[work]["status"] == "held"
         run_audit_fixture(manager, "inspect-duplicate-encounter-reconciliation", patient_id=work)
     assert assess_fixture_charge(biller, "retired-correction") == correction
+    assert assess_fixture_charge(biller, "surviving-new-visit") == ordinary
+    run_audit_fixture(manager, "inspect-duplicate-retirement", patient_id=retirement_id)
+    print("PASS: Wednesday's new visit on the retained EHR link clears the registry after Monday retirement")
     print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
 
 

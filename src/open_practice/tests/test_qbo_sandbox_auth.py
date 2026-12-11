@@ -15,6 +15,10 @@ QA_ACCOUNT = {"id": SUBSCRIPTION_ID, "name": "Synthetic QA Subscription"}
 LIST_ARGS = [
     "list", "--query", "[].{id:id,name:name}", "--output", "json", "--only-show-errors",
 ]
+SHOW_ARGS = [
+    "show", "--subscription", SUBSCRIPTION_ID,
+    "--query", "{id:id,state:state}", "--output", "json", "--only-show-errors",
+]
 TOKEN_ARGS = [
     "get-access-token", "--subscription", SUBSCRIPTION_ID,
     "--resource", "https://vault.azure.net", "--query", "accessToken",
@@ -31,19 +35,20 @@ class SandboxSubscriptionTest(unittest.TestCase):
         return sandbox_auth.SandboxVault("synthetic-vault", subscription, self.cli_python)
 
     def test_name_and_id_select_same_canonical_subscription(self):
-        accounts = [QA_ACCOUNT, {"id": OTHER_ID, "name": SUBSCRIPTION_ID}]
+        accounts = [QA_ACCOUNT, {"id": OTHER_ID, "name": "Other subscription"}]
         for selector in ("synthetic QA subscription", SUBSCRIPTION_ID.upper()):
             with self.subTest(selector=selector), patch.object(
                 sandbox_auth.subprocess, "run",
                 side_effect=[
                     subprocess.CompletedProcess([], 0, stdout=json.dumps(accounts)),
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps({**QA_ACCOUNT, "state": "Enabled"})),
                     subprocess.CompletedProcess([], 0, stdout="synthetic-token\n"),
                 ],
             ) as run:
                 self.vault(selector)
                 self.assertEqual(
                     [call.args[0] for call in run.call_args_list],
-                    [self.azure_account + LIST_ARGS, self.azure_account + TOKEN_ARGS],
+                    [self.azure_account + args for args in (LIST_ARGS, SHOW_ARGS, TOKEN_ARGS)],
                 )
                 for call in run.call_args_list:
                     self.assertTrue(call.kwargs["capture_output"])
@@ -52,6 +57,8 @@ class SandboxSubscriptionTest(unittest.TestCase):
     def test_unresolved_or_invalid_selection_never_requests_a_token(self):
         cases = [
             ("Unknown QA", [QA_ACCOUNT]),
+            (SUBSCRIPTION_ID, [{"id": OTHER_ID, "name": SUBSCRIPTION_ID}]),
+            (SUBSCRIPTION_ID, [QA_ACCOUNT, {**QA_ACCOUNT, "name": "Duplicate UUID"}]),
             ("--unrecognized", [QA_ACCOUNT]),
             ("Synthetic QA Subscription", [QA_ACCOUNT, {**QA_ACCOUNT, "id": OTHER_ID}]),
             ("Synthetic QA Subscription", [{**QA_ACCOUNT, "id": "invalid-id"}]),
@@ -64,6 +71,26 @@ class SandboxSubscriptionTest(unittest.TestCase):
                 with self.assertRaises(sandbox_auth.SandboxOAuthError):
                     self.vault(selector)
                 self.assertEqual([call.args[0] for call in run.call_args_list], [self.azure_account + LIST_ARGS])
+
+
+    def test_cli_must_confirm_the_same_enabled_subscription_before_token_request(self):
+        cases = (
+            subprocess.CalledProcessError(1, SHOW_ARGS),
+            subprocess.CompletedProcess([], 0, stdout=json.dumps({"id": OTHER_ID, "state": "Enabled"})),
+            subprocess.CompletedProcess([], 0, stdout=json.dumps({**QA_ACCOUNT, "state": "Disabled"})),
+            subprocess.CompletedProcess([], 0, stdout="[]"),
+        )
+        for result in cases:
+            with self.subTest(result=result), patch.object(
+                sandbox_auth.subprocess, "run",
+                side_effect=[subprocess.CompletedProcess([], 0, stdout=json.dumps([QA_ACCOUNT])), result],
+            ) as run:
+                with self.assertRaisesRegex(sandbox_auth.SandboxOAuthError, "unique, enabled QA subscription"):
+                    self.vault(SUBSCRIPTION_ID)
+                self.assertEqual(
+                    [call.args[0] for call in run.call_args_list],
+                    [self.azure_account + LIST_ARGS, self.azure_account + SHOW_ARGS],
+                )
 
 
 if __name__ == "__main__":

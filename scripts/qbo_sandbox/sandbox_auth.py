@@ -104,17 +104,33 @@ def _resolve_subscription_id(cli_python, selector):
     # Match locally so the supplied subscription value never becomes a CLI argument.
     listing = _azure_account(cli_python, "list", "--query", "[].{id:id,name:name}", "--output", "json")
     try:
-        names = {str(UUID(account["id"])): account["name"].casefold() for account in json.loads(listing)}
+        accounts = [(str(UUID(account["id"])), account["name"].casefold()) for account in json.loads(listing)]
     except (AttributeError, KeyError, TypeError, ValueError):
         raise SandboxOAuthError("Azure CLI did not return a readable subscription list.") from None
 
-    selector = selector.casefold()
-    matches = [subscription_id for subscription_id in names if subscription_id == selector]
-    if not matches:
-        matches = [subscription_id for subscription_id, name in names.items() if name == selector]
+    try:
+        requested_id = str(UUID(selector))
+    except ValueError:
+        matches = [subscription_id for subscription_id, name in accounts if name == selector.casefold()]
+    else:
+        matches = [subscription_id for subscription_id, _ in accounts if subscription_id == requested_id]
     if len(matches) != 1:
         raise SandboxOAuthError("Provide the ID of an enabled QA subscription available to this Azure CLI sign-in.")
-    return matches[0]
+    subscription_id = matches[0]
+
+    # The CLI also resolves IDs against cached display names, including accounts
+    # omitted from the enabled listing. Confirm the selected account before requesting a token.
+    try:
+        selected = json.loads(_azure_account(
+            cli_python, "show", "--subscription", subscription_id,
+            "--query", "{id:id,state:state}", "--output", "json",
+        ))
+        confirmed = str(UUID(selected["id"])) == subscription_id and selected["state"] == "Enabled"
+    except (SandboxOAuthError, KeyError, TypeError, ValueError, AttributeError):
+        confirmed = False
+    if not confirmed:
+        raise SandboxOAuthError("Azure CLI could not confirm a unique, enabled QA subscription.")
+    return subscription_id
 
 
 class SandboxVault:

@@ -100,18 +100,22 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     super.dispose();
   }
 
-  void _resetPatient() {
+  void _clearSearch() {
     matches = [];
     guarantors = [];
     issuedEvidence = null;
     verificationIntent = null;
     verificationKey = null;
     query = null;
-    selected = null;
     matchCheck = null;
     nextCursor = null;
     registerKey = null;
     registrationIntent = null;
+  }
+
+  void _resetPatient() {
+    _clearSearch();
+    selected = null;
     sessions = [];
     locations = [];
     location = null;
@@ -297,6 +301,14 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           practiceId: practiceId,
           patientId: patientId,
           onAccessLost: () => setState(_clearSession),
+          onRecordWriteStarted: () {
+            if (!mounted || selected?['patient_id'] != patientId) return;
+            setState(() {
+              _clearSearch();
+              identityPicks = [];
+              identityNotice = null;
+            });
+          },
           onPatientChanged: (record) {
             if (!mounted || selected?['patient_id'] != patientId) return;
             setState(() {
@@ -306,9 +318,6 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                 'birth_date': record['birth_date'],
                 if (record.containsKey('active')) 'active': record['active'],
               };
-              query = null;
-              matches = [];
-              nextCursor = null;
             });
           },
         ),
@@ -386,6 +395,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     });
   }
 
+  bool get _hasCandidates => matches.isNotEmpty || guarantors.isNotEmpty;
+
   Future<void> _registerDistinct() async {
     String? reason = registrationIntent?.$1;
     final decision = await showDialog<String>(
@@ -397,8 +408,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
             mainAxisSize: MainAxisSize.min,
             children: [
               const Text(
-                'A record already matches the name and birth date. Review '
-                'the matches and record why you are creating a separate patient.',
+                'Review the matching records. Choose a reason to register '
+                'a separate patient without changing the existing records.',
               ),
               const SizedBox(height: 16),
               DropdownButtonFormField<String>(
@@ -942,14 +953,12 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
-  Widget _guarantorMatch(Record candidate, {bool linked = false}) => Column(
+  Widget _guarantorMatch(Record candidate) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Text(patientName(candidate)),
       Text(
-        linked
-            ? identityRoleLabel(candidate)
-            : candidate['birth_date'] == null
+        candidate['birth_date'] == null
             ? 'Guarantor · Birth date on file unavailable'
             : 'Guarantor · Birth date ${candidate['birth_date']}',
       ),
@@ -1006,7 +1015,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                     'role_kind': 'patient',
                   }, linked: true)
                 else if (guarantorMatches[member['party_id']] case final match?)
-                  _guarantorMatch(match, linked: true)
+                  _guarantorMatch(match)
                 else
                   ListTile(
                     contentPadding: EdgeInsets.zero,
@@ -1092,21 +1101,19 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           child: const Text('Load more matches'),
         ),
       ),
-    if (registerKey != null &&
-        guarantors.isEmpty &&
-        scope!['can_register'] == true)
+    if (registerKey != null && scope!['can_register'] == true)
       Align(
         alignment: Alignment.centerLeft,
         child: OutlinedButton(
           onPressed: busy
               ? null
-              : matches.isEmpty
-              ? () => _register()
-              : _registerDistinct,
+              : _hasCandidates
+              ? _registerDistinct
+              : () => _register(),
           child: Text(
-            matches.isEmpty
-                ? 'Register patient'
-                : 'Register a different patient',
+            _hasCandidates
+                ? 'Register a different patient'
+                : 'Register patient',
           ),
         ),
       ),

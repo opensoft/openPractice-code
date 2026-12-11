@@ -98,6 +98,7 @@ class PatientRecord extends StatefulWidget {
     required this.patientId,
     required this.onAccessLost,
     required this.onPatientChanged,
+    this.onRecordWriteStarted,
     super.key,
   });
 
@@ -106,6 +107,7 @@ class PatientRecord extends StatefulWidget {
   final String patientId;
   final VoidCallback onAccessLost;
   final ValueChanged<Record> onPatientChanged;
+  final VoidCallback? onRecordWriteStarted;
 
   @override
   State<PatientRecord> createState() => _PatientRecordState();
@@ -282,6 +284,9 @@ class _PatientRecordState extends State<PatientRecord> {
         method == 'deactivate_patient' || method == 'reactivate_patient';
     _operate(
       () async {
+        // Back navigation can dispose this route before the write returns.
+        // Retire the search proof even if the outcome remains unknown.
+        if (kind == null) widget.onRecordWriteStarted?.call();
         final result = await widget.api.call(
           kind == null ? method : 'open_review',
           request,

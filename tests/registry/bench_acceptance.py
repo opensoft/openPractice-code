@@ -1966,6 +1966,14 @@ if __name__ == PROBE_MODULE:
             revised = audit._decrypt_value(practice, changed["values"]["after"])
             assert revised == {**original, "contract_status": "contracted", "revision": 2}
             audit.verify_practice(practice)
+        elif action == "inspect-distinct-guarantor":
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+                      for row in frappe.get_all("Registry Audit Event", filters={"practice": practice},
+                                                fields=["metadata"])]
+            event, = [e for e in events if e["action"] == "register_patient" and patient_id in e["subjects"]]
+            assert event["actor_id"] == "synthetic-registered-practice-roster"
+            assert event["reason_code"] == "verified_distinct"
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assert practice
@@ -2388,7 +2396,8 @@ def check_http(base_url, site, sites_path, idle_expiry):
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only, office_staff, sites_path)
     dual_role_patient = check_guarantor_reuse(registrar, office_staff, other_staff, manager)
-    expired_assignment = check_guarantor_assignment(registrar, office_staff, manager)
+    check_distinct_guarantor(registrar, manager)
+    expired_assignment = check_guarantor_assignment(registrar, office_staff, manager, sites_path)
     role_reader = HttpSession(base_url, site)
     role_reader.login(GUARANTOR_READER, password)
     check_guarantor_role_read(registrar, role_reader, office_staff, other_staff, setup_only, manager,
@@ -2409,6 +2418,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_subscriber_reactivation(registrar, office_staff, manager)
     check_registration_race(registrar, other_staff, password, sites_path)
     check_candidate_pages(registrar, office_staff, manager)
+    check_guarantor_pages(registrar, sites_path)
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
@@ -2519,17 +2529,21 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
 
 
 def _wait_for_practice_locks(frappe, practice, expected=2):
+    _wait_for_registry_locks(frappe, "tabregistry practice", practice, expected)
+
+
+def _wait_for_registry_locks(frappe, table, record, expected):
     deadline = monotonic() + 10
     while monotonic() < deadline:
         waiting = set()
         for connection in frappe.db.sql("SHOW FULL PROCESSLIST", as_dict=True):
             query = (connection.Info or "").lower()
-            if "tabregistry practice" in query and practice.casefold() in query and "for update" in query:
+            if table in query and record.casefold() in query and "for update" in query:
                 waiting.add(connection.Id)
         if len(waiting) == expected:
             return
         sleep(0.05)
-    raise AssertionError(f"{expected} requests did not reach the held MariaDB practice lock.")
+    raise AssertionError(f"{expected} requests did not reach the held MariaDB lock on {table}.")
 
 
 def check_hard_delete_eligibility(registrar, verifier, ungranted, manager, sites_path):
@@ -3600,6 +3614,53 @@ def check_candidate_pages(registrar, office_staff, manager):
     print("PASS: Exact candidate pages include inactive matches and audit only the permitted subjects")
 
 
+def check_guarantor_pages(registrar, sites_path):
+    """The hidden 26th party must block a write even after a full page of visible matches."""
+    import frappe
+    from open_practice.registry.patients import parse_identity
+
+    subject = {"practice_id": PRACTICE_A, "legal_name": {"single": "Synthetic Paged Parent"},
+               "birth_date": "1970-01-12"}
+    identity = parse_identity(subject["legal_name"], subject["birth_date"])
+    command = {**subject, "office_id": OFFICE_A, "registration_mode": "new_party",
+               "distinct_reason_code": "identity_unconfirmed", "administrative_sex": "unknown"}
+
+    def assign(index):
+        suffix = f"{index:02d}"
+        insert_fixture(frappe, "Registry Guarantor Assignment", "synthetic-paged-assignment-" + suffix,
+                       practice=PRACTICE_A, patient=PAGED_PATIENT + suffix, relationship="parent",
+                       guarantor_party="synthetic-paged-parent-" + suffix,
+                       account_ref="synthetic-paged-account-" + suffix, effective_on="2025-01-01")
+
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        for index in range(26):
+            insert_fixture(frappe, "Registry Party", f"synthetic-paged-parent-{index:02d}",
+                           practice=PRACTICE_A, kind="person", legal_name_json=json.dumps(subject["legal_name"]),
+                           legal_name_key=identity["match_key"], birth_date=subject["birth_date"])
+            if index < 25:
+                assign(index)
+        frappe.db.commit()
+        visible = api_ok(registrar, "search_candidates", subject)
+        assert len(visible["guarantors"]) == 25 and "next_cursor" not in visible
+        api_error(registrar, "register_patient", {**command, "match_check": visible["match_check"]},
+                  status=409, code="action_held", key="synthetic-paged-hidden")
+        assign(25)
+        frappe.db.commit()
+    finally:
+        frappe.destroy()
+    first = api_ok(registrar, "search_candidates", subject)
+    assert not first["items"] and len(first["guarantors"]) == 25 and "match_check" not in first
+    last = api_ok(registrar, "search_candidates", {"practice_id": PRACTICE_A, "cursor": first["next_cursor"]})
+    assert len(last["guarantors"]) == 1 and "next_cursor" not in last
+    created = api_ok(registrar, "register_patient", {**command, "match_check": last["match_check"]},
+                     key="synthetic-paged-distinct")
+    assert created["party_id"] not in {f"synthetic-paged-parent-{index:02d}" for index in range(26)}
+    print("PASS: A hidden 26th party blocked registration until both visible guarantor pages were reviewed")
+
+
 def write_bench_site_config(path, content):
     from tempfile import NamedTemporaryFile
 
@@ -4170,8 +4231,12 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
     booking = {**office, "patient_id": DUPLICATE_RECORD, "location_id": availability["locations"][0]["location_id"],
                "day": "2099-02-01", "time": "17:00", "mode": "in-person"}
     appointment = api_ok(registrar, "book_session", booking, key="synthetic-competing-duplicate-booking")
-    api_error(verifier, "retire_duplicate", command, status=409, code="future_appointment",
-              key="synthetic-duplicate-busy-at-commit")
+    refused = api_error(verifier, "retire_duplicate", command, status=409, code="future_appointment",
+                        key="synthetic-duplicate-busy-at-commit")
+    work, = [item for item in api_ok(registrar, "list_duplicate_work", scope)["items"]
+             if item["work_id"] == refused["work_id"]]
+    assert work["reason_code"] == "future_appointment" and work["owner_roster"] == "synthetic-registered-practice-roster"
+    assert work["due_at"] and api_ok(registrar, "read_patient", {**scope, "patient_id": STAYING_RECORD})["active"]
     assert api_ok(registrar, "read_patient", {**scope, "patient_id": DUPLICATE_RECORD})["active"]
     run_audit_fixture(manager, "age-duplicate-booking", patient_id=appointment["appointment_id"])
     fresh = api_ok(verifier, "read_review", target)
@@ -5402,7 +5467,83 @@ def check_own_guarantor_review(proposer, reviewer, accountant, manager):
     print("PASS: Staff guarantor change waits for an eligible accountant and preserves dependent history and audit")
 
 
-def check_guarantor_assignment(registrar, read_only, manager):
+def check_distinct_guarantor(registrar, manager):
+    """PR-15-L268: a matching guarantor remains separate after a coded new registration."""
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    identity = {"practice_id": scope["practice_id"], "birth_date": "1985-02-14",
+                "legal_name": {"single": "Synthetic Distinct Parent"}}
+    before = api_ok(registrar, "search_candidates", identity)
+    child = {**identity, "birth_date": "2016-04-05", "legal_name": {"single": "Synthetic Distinct Child"}}
+    found = api_ok(registrar, "search_candidates", child)
+    dependent = api_ok(registrar, "register_patient", {
+        **scope, **child, "match_check": found["match_check"], "administrative_sex": "unknown",
+        "registration_mode": "new_party",
+    }, key="synthetic-distinct-child")
+    selection = {"practice_id": scope["practice_id"], "patient_id": dependent["patient_id"]}
+    assigned = api_ok(registrar, "change_patient_fact", fact_request(
+        selection, dependent["revision"], "guarantor_assignment", "2025-01-01",
+        values={"relationship": "parent", "new_guarantor": {
+            "legal_name": identity["legal_name"], "birth_date": identity["birth_date"],
+            "contact": {"kind": "email", "address": "synthetic-distinct-parent@registry.test"},
+        }},
+    ), key="synthetic-distinct-parent")
+    parent = assigned["fact"]["party_id"]
+    matches = api_ok(registrar, "search_candidates", identity)
+    candidate, = matches["guarantors"]
+    assert not matches["items"] and candidate["birth_date"] == identity["birth_date"]
+    request = {**scope, **identity, "registration_mode": "new_party", "administrative_sex": "unknown",
+               "match_check": matches["match_check"], "distinct_reason_code": "verified_distinct"}
+    api_error(registrar, "register_patient", {**request, "match_check": before["match_check"]},
+              status=409, code="refresh_search", key="synthetic-distinct-stale")
+    api_error(registrar, "register_patient", {k: v for k, v in request.items() if k != "distinct_reason_code"},
+              status=400, code="invalid_request", key="synthetic-distinct-no-reason")
+    registered = api_ok(registrar, "register_patient", request, key="synthetic-distinct-registration")
+    assert registered["party_id"] != parent
+    retry = api_ok(registrar, "register_patient", request, key="synthetic-distinct-registration")
+    assert retry["patient_id"] == registered["patient_id"]
+    retained = api_ok(registrar, "read_patient", selection)
+    assert retained["guarantor"] == {"party_id": parent, "relationship": "parent"}
+    assert retained["revision"] == assigned["revision"]
+    after = api_ok(registrar, "search_candidates", identity)
+    assert [item["patient_id"] for item in after["items"]] == [registered["patient_id"]]
+    assert len(after["guarantors"]) == 1
+    run_audit_fixture(manager, "inspect-distinct-guarantor", patient_id=registered["patient_id"])
+    print("PASS: PR-15-L268 distinct registration preserved the matching guarantor and audited one reason")
+
+
+def replace_guarantor_during_registration(registrar, change, separate, sites_path):
+    """Hold the patient row until the change owns the practice lock and registration waits behind it."""
+    from copy import copy
+    import frappe
+
+    writer = HttpSession(registrar.base_url, registrar.site)
+    for cookie in registrar.cookies:
+        writer.cookies.set_cookie(copy(cookie))
+    writer.csrf = registrar.csrf
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        child = change["patient_id"]
+        assert frappe.db.get_value("Registry Patient Role", child, "name", for_update=True) == child
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                changed = pool.submit(api_ok, writer, "change_patient_fact", change,
+                                      key="synthetic-assign-return-to-self")
+                _wait_for_registry_locks(frappe, "tabregistry patient role", child, 1)
+                stale = pool.submit(api_error, registrar, "register_patient", separate,
+                                    status=409, code="refresh_search", key="synthetic-previous-assignment-stale")
+                _wait_for_practice_locks(frappe, separate["practice_id"], expected=1)
+            finally:
+                frappe.db.rollback()
+            result = changed.result()
+            stale.result()
+            return result
+    finally:
+        frappe.destroy()
+
+
+def check_guarantor_assignment(registrar, read_only, manager, sites_path):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {
         "practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Child"},
@@ -5432,17 +5573,26 @@ def check_guarantor_assignment(registrar, read_only, manager):
         "practice_id": scope["practice_id"], "legal_name": {"single": "Synthetic Assignment Parent"},
         "birth_date": "1990-01-15",
     }
-    guarantor, = api_ok(registrar, "search_candidates", parent_match)["guarantors"]
+    parent_results = api_ok(registrar, "search_candidates", parent_match)
+    guarantor, = parent_results["guarantors"]
     assert guarantor["birth_date"] is None and "contact" not in guarantor
     api_error(registrar, "change_patient_fact",
               {**proposed, "expected_revision": created["revision"], "effective_on": "2025-02-01",
                "action": "revise", "fact_id": parent["version_id"]},
               status=409, code="action_held", key="synthetic-assign-existing-name")
-    replaced = api_ok(registrar, "change_patient_fact", fact_request(
+    change = fact_request(
         selection, created["revision"], "guarantor_assignment", "2025-03-01",
         action="revise", fact_id=parent["version_id"], values={"relationship": "self"},
-    ), key="synthetic-assign-return-to-self")
+    )
+    separate = {**scope, **parent_match, "registration_mode": "new_party", "administrative_sex": "unknown",
+                "match_check": parent_results["match_check"], "distinct_reason_code": "identity_unconfirmed"}
+    replaced = replace_guarantor_during_registration(registrar, change, separate, sites_path)
     assert replaced["fact"]["party_id"] == patient["party_id"]
+    refreshed = api_ok(registrar, "search_candidates", parent_match)
+    assert not refreshed["items"] and not refreshed.get("guarantors")
+    api_error(registrar, "register_patient", {**separate, "match_check": refreshed["match_check"]},
+              status=409, code="action_held", key="synthetic-invisible-assignment-held")
+    print("PASS: Concurrent assignment replacement invalidated the original search and held the hidden match")
     at = lambda day: api_ok(registrar, "read_patient", {
         **selection, "as_of": day, "include_history": True,
     })

@@ -120,26 +120,32 @@ class PartyMatchGuardTest(unittest.TestCase):
         db = Mock()
         db.sql.return_value = [("synthetic-opaque-party",)]
         with patch.dict("sys.modules", {"frappe": SimpleNamespace(db=db)}):
-            self.assertIs(patients.has_unreviewed_party_match("synthetic-practice", identity), True)
+            matches = patients.nonpatient_match_ids("synthetic-practice", identity, after="prior-id", limit=25)
+        self.assertEqual(matches, ["synthetic-opaque-party"])
         query, parameters = db.sql.call_args.args
-        self.assertEqual(parameters, ("synthetic-practice", identity["match_key"], identity["birth_date"]))
+        self.assertEqual(parameters, ["synthetic-practice", identity["match_key"], identity["birth_date"], "prior-id", 25])
         for fragment in (
             "party.practice = %s",
             "party.kind = 'person'",
             "party.legal_name_key = %s",
             "party.birth_date = %s OR party.birth_date IS NULL",
             "patient.name IS NULL",
-            "FOR UPDATE",
+            "party.name > %s",
+            "ORDER BY party.name LIMIT %s FOR UPDATE",
         ):
             self.assertIn(fragment, query)
         db.commit.assert_not_called()
 
-    def test_no_unreviewed_party_match_returns_only_false(self):
+    def test_no_nonpatient_match_returns_an_empty_page(self):
         identity = patients.parse_identity({"single": "Synthetic Álex"}, "1992-02-29")
         db = Mock()
         db.sql.return_value = []
         with patch.dict("sys.modules", {"frappe": SimpleNamespace(db=db)}):
-            self.assertIs(patients.has_unreviewed_party_match("synthetic-practice", identity), False)
+            self.assertEqual(patients.nonpatient_match_ids("synthetic-practice", identity, after=None, limit=25), [])
+            for bad_limit in (0, patients.MAX_PAGE_SIZE + 1):
+                with self.assertRaises(ValueError):
+                    patients.nonpatient_match_ids("synthetic-practice", identity, after=None, limit=bad_limit)
+        db.sql.assert_called_once()
         db.commit.assert_not_called()
 
 

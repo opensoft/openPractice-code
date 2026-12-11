@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -232,94 +233,171 @@ void main() {
     expect(openedCase, caseId);
   });
 
-  testWidgets('shows a linked identity once and keeps each role labeled', (
-    tester,
-  ) async {
-    final patient = {
-      'party_id': 'synthetic-patient-party',
-      'patient_id': 'synthetic-patient',
-      'role_kind': 'patient',
-      'legal_name': {'single': 'Synthetic Linked Patient'},
-      'active': true,
-    };
-    final guarantor = {
-      'party_id': 'synthetic-guarantor-party',
-      'role_kind': 'guarantor',
-      'legal_name': {'single': 'Synthetic Linked Guarantor'},
-    };
-    final group = {
-      'group_id': 'synthetic-group',
-      'members': [patient, guarantor],
-    };
-    final api = RegistryApi(
-      MockClient((request) async {
-        final result = switch (request.url.path.split('.').last) {
-          'staff_contexts' => {
-            'contexts': [
-              {
-                'practice_id': 'synthetic-practice',
-                'office_id': 'synthetic-office',
-                'office_label': 'Synthetic Office',
-                'practice_label': 'Synthetic Practice',
-                'can_read': true,
-                'can_verify_identity': true,
+  testWidgets(
+    'shows a linked identity once and clears matches when leaving during a save',
+    (tester) async {
+      final saving = Completer<void>();
+      final respond = Completer<void>();
+      final patient = {
+        'party_id': 'synthetic-patient-party',
+        'patient_id': 'synthetic-patient',
+        'role_kind': 'patient',
+        'legal_name': {'single': 'Synthetic Linked Patient'},
+        'active': true,
+      };
+      final guarantor = {
+        'party_id': 'synthetic-guarantor-party',
+        'role_kind': 'guarantor',
+        'legal_name': {'single': 'Synthetic Linked Guarantor'},
+      };
+      final group = {
+        'group_id': 'synthetic-group',
+        'members': [patient, guarantor],
+      };
+      final api = RegistryApi(
+        MockClient((request) async {
+          if (request.url.path.endsWith('.change_patient_fact')) {
+            saving.complete();
+            await respond.future;
+          }
+          final result = switch (request.url.path.split('.').last) {
+            'staff_contexts' => {
+              'contexts': [
+                {
+                  'practice_id': 'synthetic-practice',
+                  'office_id': 'synthetic-office',
+                  'office_label': 'Synthetic Office',
+                  'practice_label': 'Synthetic Practice',
+                  'can_read': true,
+                  'can_register': true,
+                  'can_verify_identity': true,
+                },
+              ],
+            },
+            'search_candidates' => {
+              'items': [
+                {...patient, 'identity_group': group},
+              ],
+              'guarantors': [
+                {
+                  'party_id': guarantor['party_id'],
+                  'legal_name': guarantor['legal_name'],
+                  'role_kinds': ['guarantor'],
+                  'candidate_token': 'synthetic-guarantor',
+                  'birth_date': null,
+                  'identity_group': group,
+                },
+              ],
+              'match_check': 'synthetic-match',
+            },
+            'read_patient' => {
+              ...patient,
+              'birth_date': '1990-12-12',
+              'revision': 'synthetic-revision',
+              'facts_as_of': '2026-12-10',
+              'staff_actions': ['contact_update'],
+              'administrative_sex': 'unknown',
+              'guarantor': {'relationship': 'self'},
+              'contacts': {
+                'phones': [],
+                'emails': [
+                  {
+                    'fact_id': 'synthetic-email',
+                    'fact_kind': 'email',
+                    'active': true,
+                    'effective_on': '2026-01-01',
+                    'values': {'address': 'previous@registry.test'},
+                  },
+                ],
+                'addresses': [],
               },
-            ],
-          },
-          'search_candidates' => {
-            'items': [
-              {...patient, 'identity_group': group},
-            ],
-            'guarantors': [
-              {...guarantor, 'identity_group': group},
-            ],
-            'match_check': 'synthetic-match',
-          },
-          _ => throw StateError('Unexpected request'),
-        };
-        return http.Response(
-          jsonEncode({
-            'message': {'status': 'ok', 'result': result},
-          }),
-          200,
+              'coverages': [],
+            },
+            'change_patient_fact' => {
+              'patient_id': 'synthetic-patient',
+              'revision': 'changed-contact',
+            },
+            _ => throw StateError('Unexpected request'),
+          };
+          return http.Response(
+            jsonEncode({
+              'message': {'status': 'ok', 'result': result},
+            }),
+            200,
+          );
+        }),
+        'synthetic-csrf',
+      );
+      tester.view.physicalSize = const Size(1200, 1500);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RegistryWorkspace(api: api, goHome: () {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final (label, value) in [
+        ('Legal first name', 'Synthetic'),
+        ('Legal last name', 'Linked'),
+        ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+      ]) {
+        await tester.enterText(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is TextField && widget.decoration?.labelText == label,
+          ),
+          value,
         );
-      }),
-      'synthetic-csrf',
-    );
-    tester.view.physicalSize = const Size(1200, 1500);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: RegistryWorkspace(api: api, goHome: () {}),
-      ),
-    );
-    await tester.pumpAndSettle();
-    for (final (label, value) in [
-      ('Legal first name', 'Synthetic'),
-      ('Legal last name', 'Linked'),
-      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
-    ]) {
-      await tester.enterText(
-        find.byWidgetPredicate(
+      }
+      await tester.tap(find.text('Search patients'));
+      await tester.pumpAndSettle();
+      expect(find.text('Linked records'), findsOneWidget);
+      expect(find.text('Synthetic Linked Patient'), findsOneWidget);
+      expect(find.text('Synthetic Linked Guarantor'), findsOneWidget);
+      expect(find.text('Patient record'), findsOneWidget);
+      expect(find.text('Verify identity'), findsOneWidget);
+      expect(
+        find.textContaining('Birth date on file unavailable'),
+        findsOneWidget,
+      );
+      expect(find.text('Register a different patient'), findsOneWidget);
+      await tester.tap(find.text('Synthetic Linked Patient'));
+      await tester.pumpAndSettle();
+      expect(find.text('Open patient record'), findsOneWidget);
+      await tester.tap(find.text('Open patient record'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Revise email'));
+      await tester.tap(find.text('Revise email'));
+      await tester.pumpAndSettle();
+      for (final (label, value) in [
+        ('Email address', 'revised@registry.test'),
+        ('Effective from (YYYY-MM-DD)', '2026-03-01'),
+      ]) {
+        final field = find.byWidgetPredicate(
           (widget) =>
               widget is TextField && widget.decoration?.labelText == label,
-        ),
-        value,
-      );
-    }
-    await tester.tap(find.text('Search patients'));
-    await tester.pumpAndSettle();
-    expect(find.text('Linked records'), findsOneWidget);
-    expect(find.text('Synthetic Linked Patient'), findsOneWidget);
-    expect(find.text('Synthetic Linked Guarantor'), findsOneWidget);
-    expect(find.text('Patient record'), findsOneWidget);
-    expect(find.text('Verify identity'), findsOneWidget);
-    await tester.tap(find.text('Synthetic Linked Patient'));
-    await tester.pumpAndSettle();
-    expect(find.text('Open patient record'), findsOneWidget);
-  });
+        );
+        await tester.ensureVisible(field);
+        await tester.enterText(field, value);
+      }
+      await tester.ensureVisible(find.text('Save contact'));
+      await tester.tap(find.text('Save contact'));
+      await tester.pump();
+      expect(saving.isCompleted, isTrue);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Register a different patient'), findsNothing);
+      respond.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic Linked Patient'), findsOneWidget);
+      expect(find.text('Register a different patient'), findsNothing);
+      expect(find.text('Register patient'), findsNothing);
+      expect(find.text('Register this guarantor'), findsNothing);
+      expect(find.text('Verify identity'), findsNothing);
+    },
+  );
 
   testWidgets('revises a patient and shows the earlier dated email', (
     tester,
@@ -675,101 +753,124 @@ void main() {
       expect(find.text('Member ID: SYNTHETIC-CURRENT'), findsOneWidget);
     },
   );
-  testWidgets('requires a coded decision before creating a distinct patient', (
-    tester,
-  ) async {
-    var writes = 0;
-    final api = RegistryApi(
-      MockClient((request) async {
-        final operation = request.url.path.split('.').last;
-        final body = (jsonDecode(request.body) as Map)['request'] as Map;
-        final result = switch (operation) {
-          'staff_contexts' => {
-            'contexts': [
-              {
-                'practice_id': 'practice',
-                'practice_label': 'Synthetic Practice',
-                'office_id': 'office',
-                'office_label': 'Synthetic Office',
-                'can_register': true,
-                'can_read': false,
-                'can_schedule': false,
+  for (final isGuarantor in [false, true]) {
+    testWidgets(
+      'requires a coded decision for a matching ${isGuarantor ? 'guarantor' : 'patient'}',
+      (tester) async {
+        var writes = 0;
+        final api = RegistryApi(
+          MockClient((request) async {
+            final operation = request.url.path.split('.').last;
+            final body = (jsonDecode(request.body) as Map)['request'] as Map;
+            final result = switch (operation) {
+              'staff_contexts' => {
+                'contexts': [
+                  {
+                    'practice_id': 'practice',
+                    'practice_label': 'Synthetic Practice',
+                    'office_id': 'office',
+                    'office_label': 'Synthetic Office',
+                    'can_register': true,
+                    'can_read': false,
+                    'can_schedule': false,
+                  },
+                ],
               },
-            ],
-          },
-          'search_candidates' => {
-            'items': [
-              {
-                'patient_id': 'old-patient',
-                'active': false,
-                'legal_name': {
-                  'given': ['Synthetic'],
-                  'family': 'Patient',
-                },
+              'search_candidates' => {
+                'items': [
+                  if (!isGuarantor)
+                    {
+                      'patient_id': 'old-patient',
+                      'active': false,
+                      'legal_name': {
+                        'given': ['Synthetic'],
+                        'family': 'Patient',
+                      },
+                    },
+                ],
+                if (isGuarantor)
+                  'guarantors': [
+                    {
+                      'legal_name': {
+                        'given': ['Synthetic'],
+                        'family': 'Patient',
+                      },
+                      'birth_date': '1990-12-12',
+                      'role_kinds': ['guarantor'],
+                      'candidate_token': 'synthetic-candidate',
+                    },
+                  ],
+                'match_check': 'synthetic-match',
               },
-            ],
-            'match_check': 'synthetic-match',
-          },
-          'register_patient' => {'patient_id': 'new-patient'},
-          _ => throw StateError('Unexpected operation: $operation'),
-        };
-        if (operation == 'register_patient') {
-          writes++;
-          expect(body['match_check'], 'synthetic-match');
-          expect(body['registration_mode'], 'new_party');
-          expect(body['distinct_reason_code'], 'verified_distinct');
-          expect(request.headers['idempotency-key'], isNotEmpty);
-        }
-        return http.Response(
-          jsonEncode({
-            'message': {'status': 'ok', 'result': result},
+              'register_patient' => {'patient_id': 'new-patient'},
+              _ => throw StateError('Unexpected operation: $operation'),
+            };
+            if (operation == 'register_patient') {
+              writes++;
+              expect(body['match_check'], 'synthetic-match');
+              expect(body['registration_mode'], 'new_party');
+              expect(body.containsKey('candidate_token'), isFalse);
+              expect(body.containsKey('evidence_ref'), isFalse);
+              expect(body['distinct_reason_code'], 'verified_distinct');
+              expect(request.headers['idempotency-key'], isNotEmpty);
+            }
+            return http.Response(
+              jsonEncode({
+                'message': {'status': 'ok', 'result': result},
+              }),
+              200,
+            );
           }),
-          200,
+          'synthetic-csrf',
         );
-      }),
-      'synthetic-csrf',
+        tester.view.physicalSize = const Size(1200, 1500);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RegistryWorkspace(api: api, goHome: () {}),
+          ),
+        );
+        await tester.pumpAndSettle();
+        for (final (label, value) in [
+          ('Legal first name', 'Synthetic'),
+          ('Legal last name', 'Patient'),
+          ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+        ]) {
+          await tester.enterText(
+            find.byWidgetPredicate(
+              (widget) =>
+                  widget is TextField && widget.decoration?.labelText == label,
+            ),
+            value,
+          );
+        }
+        await tester.tap(find.text('Search patients'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text(isGuarantor ? 'Register this guarantor' : 'Inactive'),
+          findsOneWidget,
+        );
+        expect(find.text('Register a different patient'), findsOneWidget);
+        expect(find.text('Register patient'), findsNothing);
+        await tester.tap(find.text('Register a different patient'));
+        await tester.pumpAndSettle();
+        expect(writes, 0);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(writes, 0);
+        await tester.tap(find.text('Register a different patient'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(DropdownButtonFormField<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Verified as a different person').last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Confirm registration'));
+        await tester.pumpAndSettle();
+        expect(writes, 1);
+        expect(find.text('Selected patient'), findsOneWidget);
+      },
     );
-    tester.view.physicalSize = const Size(1200, 1500);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: RegistryWorkspace(api: api, goHome: () {}),
-      ),
-    );
-    await tester.pumpAndSettle();
-    for (final (label, value) in [
-      ('Legal first name', 'Synthetic'),
-      ('Legal last name', 'Patient'),
-      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
-    ]) {
-      await tester.enterText(
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is TextField && widget.decoration?.labelText == label,
-        ),
-        value,
-      );
-    }
-    await tester.tap(find.text('Search patients'));
-    await tester.pumpAndSettle();
-    expect(find.text('Inactive'), findsOneWidget);
-    await tester.tap(find.text('Register a different patient'));
-    await tester.pumpAndSettle();
-    expect(writes, 0);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    expect(writes, 0);
-    await tester.tap(find.text('Register a different patient'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byType(DropdownButtonFormField<String>));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Verified as a different person').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm registration'));
-    await tester.pumpAndSettle();
-    expect(writes, 1);
-    expect(find.text('Selected patient'), findsOneWidget);
-  });
+  }
 }

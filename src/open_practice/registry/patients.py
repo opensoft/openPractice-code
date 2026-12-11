@@ -234,12 +234,20 @@ def roles_for_parties(practice_id, party_ids):
     return [row[0] for row in rows]
 
 
-def has_unreviewed_party_match(practice_id, identity):
-    """Check for exact nonpatient matches while the caller holds the practice lock."""
+def nonpatient_match_ids(practice_id, identity, *, after, limit):
+    """Lock a page of all matching nonpatients, including those hidden from search."""
     import frappe
 
+    if not 1 <= limit <= MAX_PAGE_SIZE:
+        raise ValueError("Invalid registry page limit.")
+    params = [practice_id, identity["match_key"], identity["birth_date"]]
+    continuation = ""
+    if after is not None:
+        continuation = " AND party.name > %s"
+        params.append(after)
+    params.append(limit)
     rows = frappe.db.sql(
-        """SELECT 1
+        """SELECT party.name
              FROM `tabRegistry Party` AS party
              LEFT JOIN `tabRegistry Patient Role` AS patient
                ON patient.party = party.name AND patient.practice = party.practice
@@ -247,11 +255,11 @@ def has_unreviewed_party_match(practice_id, identity):
               AND party.kind = 'person'
               AND party.legal_name_key = %s
               AND (party.birth_date = %s OR party.birth_date IS NULL)
-              AND patient.name IS NULL
-            LIMIT 1 FOR UPDATE""",
-        (practice_id, identity["match_key"], identity["birth_date"]),
+              AND patient.name IS NULL"""
+        + continuation + " ORDER BY party.name LIMIT %s FOR UPDATE",
+        params,
     )
-    return bool(rows)
+    return [row[0] for row in rows]
 
 
 def get_patient(practice_id, patient_id):

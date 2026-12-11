@@ -78,6 +78,14 @@ def _extend_digest(digest, rows):
     return digest
 
 
+def _extend_guarantor_digest(digest, rows):
+    for row in rows:
+        digest = hashlib.sha256(canonical_json([
+            digest, row.party_id, str(row.modified), row.office_id, row.legal_name_json, str(row.birth_date),
+        ])).hexdigest()
+    return digest
+
+
 def _record(actor, action, request_id, subjects, **changes):
     audit.record_event(
         actor, action=action, request_id=request_id, subjects=subjects, **changes
@@ -113,6 +121,9 @@ def _search(payload, practice, request_id):
         digest = position["digest"]
         count = position["count"]
         phase = position["phase"]
+        if "guarantor_digest" not in position:
+            raise ApiFault(409, "refresh_search")
+        guarantor_digest = position["guarantor_digest"]
         include_identity_group = position.get("include_identity_group", False)
         include_identity_selection = position.get("include_identity_selection", False)
     else:
@@ -124,13 +135,17 @@ def _search(payload, practice, request_id):
             raise ApiFault(400, "invalid_request")
         identity = patients.parse_identity(payload["legal_name"], payload["birth_date"])
         after, digest, count, phase = None, "", 0, "patient"
+        guarantor_digest = ""
     offices = None if None in actors else list(actors)
     rows = (
         patients.find_candidates(practice, offices, identity, after=after, limit=PAGE_SIZE + 1)
         if phase == "patient" else []
     )
     page = rows[:PAGE_SIZE]
-    handle = {"identity": identity, "digest": _extend_digest(digest, page), "count": count + len(page)}
+    handle = {
+        "identity": identity, "digest": _extend_digest(digest, page), "count": count + len(page),
+        "guarantor_digest": guarantor_digest,
+    }
     subjects = {}
     result = {"items": []}
     group_seeds = []
@@ -160,6 +175,7 @@ def _search(payload, practice, request_id):
         )
         visible = matches[:available]
         if visible:
+            handle["guarantor_digest"] = _extend_guarantor_digest(guarantor_digest, visible)
             result["guarantors"] = [
                 guarantor_registration.candidate_view(row, tokens, scope, identity) for row in visible
             ]
@@ -204,6 +220,28 @@ def _current_match_set(practice, identity):
         if len(page) < PAGE_SIZE:
             return digest, count
         after = page[-1]["patient_id"]
+
+
+def _check_guarantor_matches(practice, identity, match, *, new_party):
+    """Recheck the complete scoped search under the registration lock."""
+    day = _practice_day(practice)
+    after, digest, hidden = None, "", False
+    while True:
+        page = guarantor_registration.candidates(practice, None, identity, day, after=after, limit=PAGE_SIZE)
+        digest = _extend_guarantor_digest(digest, page)
+        if new_party and not hidden:
+            # A reason covers only candidates staff could actually review. Compare
+            # the same ordered pages, including a final empty page at exact multiples.
+            all_ids = patients.nonpatient_match_ids(practice, identity, after=after, limit=PAGE_SIZE)
+            hidden = all_ids != [row.party_id for row in page]
+        if len(page) < PAGE_SIZE:
+            break
+        after = page[-1].party_id
+    if "guarantor_digest" not in match or not hmac.compare_digest(match["guarantor_digest"], digest):
+        raise ApiFault(409, "refresh_search")
+    if hidden:
+        raise ApiFault(409, "action_held")
+    return bool(digest)
 
 
 def _read(payload, practice, request_id):
@@ -394,6 +432,7 @@ def _register(payload, practice, request_id):
     digest, count = _current_match_set(practice, data)
     if not hmac.compare_digest(match["digest"], digest) or match["count"] != count:
         raise ApiFault(409, "refresh_search")
+    has_guarantors = _check_guarantor_matches(practice, data, match, new_party=mode == "new_party")
     if mode == "reuse_party":
         candidate = guarantor_registration.resolve(
             practice, None, _practice_day(practice), tokens, scope, payload["candidate_token"],
@@ -422,10 +461,8 @@ def _register(payload, practice, request_id):
             value_owner=patient["patient_id"],
         )
     else:
-        if count and reason is None:
+        if (count or has_guarantors) and reason is None:
             raise ApiFault(400, "invalid_request")
-        if patients.has_unreviewed_party_match(practice, data):
-            raise ApiFault(409, "action_held")
         patient = patients.create_patient(practice, office, data)
         _record(actor, "register_party_identity", request_id, [patient["party_id"]],
                 after={field: patient[field] for field in ("legal_name", "birth_date")},

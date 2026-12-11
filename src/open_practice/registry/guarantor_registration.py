@@ -5,7 +5,7 @@ import json
 
 import frappe
 
-from .guarantors import CURRENT_ASSIGNMENT_FILTERS
+from .guarantors import current_assignment_filters
 from .transport import ApiFault, opaque_id
 
 VERIFY_CAPABILITY = "patient.identity.verify"
@@ -19,7 +19,7 @@ def candidates(practice, offices, identity, day, *, after=None, limit=26, party_
     filters = [
         "party.practice = %s", "party.kind = 'person'", "party.legal_name_key = %s",
         "(party.birth_date = %s OR party.birth_date IS NULL)",
-        *CURRENT_ASSIGNMENT_FILTERS,
+        *current_assignment_filters(for_update=True),
         "existing.name IS NULL",
     ]
     args = [practice, identity["match_key"], identity["birth_date"], day, day, day]
@@ -50,7 +50,7 @@ def candidates(practice, offices, identity, day, *, after=None, limit=26, party_
                ON existing.party = party.name AND existing.practice = party.practice
             WHERE """ + " AND ".join(filters) + """
             GROUP BY party.name, party.legal_name_json, party.birth_date, party.modified
-            ORDER BY party.name LIMIT %s""",
+            ORDER BY party.name LIMIT %s FOR UPDATE""",
         args, as_dict=True,
     )
 

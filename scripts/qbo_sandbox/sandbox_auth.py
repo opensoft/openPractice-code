@@ -100,7 +100,7 @@ def _azure_account(cli_python, *arguments):
     return result.stdout.strip()
 
 
-def _resolve_subscription_id(cli_python, selector):
+def _resolve_subscription(cli_python, selector):
     # Match locally so the supplied subscription value never becomes a CLI argument.
     listing = _azure_account(cli_python, "list", "--query", "[].{id:id,name:name}", "--output", "json")
     try:
@@ -123,14 +123,14 @@ def _resolve_subscription_id(cli_python, selector):
     try:
         selected = json.loads(_azure_account(
             cli_python, "show", "--subscription", subscription_id,
-            "--query", "{id:id,state:state}", "--output", "json",
+            "--query", "{id:id,state:state,tenant:tenantId}", "--output", "json",
         ))
-        confirmed = str(UUID(selected["id"])) == subscription_id and selected["state"] == "Enabled"
+        tenant_id = str(UUID(selected["tenant"]))
+        if str(UUID(selected["id"])) == subscription_id and selected["state"] == "Enabled":
+            return subscription_id, tenant_id
     except (SandboxOAuthError, KeyError, TypeError, ValueError, AttributeError):
-        confirmed = False
-    if not confirmed:
-        raise SandboxOAuthError("Azure CLI could not confirm a unique, enabled QA subscription.")
-    return subscription_id
+        pass
+    raise SandboxOAuthError("Azure CLI could not confirm a unique, enabled QA subscription.")
 
 
 class SandboxVault:
@@ -138,13 +138,23 @@ class SandboxVault:
         if not re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", vault_name):
             raise SandboxOAuthError("Provide a valid Azure Key Vault name.")
         self._origin = f"https://{vault_name}.vault.azure.net"
-        subscription_id = _resolve_subscription_id(cli_python, subscription)
-        self._token = _azure_account(
+        subscription_id, tenant_id = _resolve_subscription(cli_python, subscription)
+        response = _azure_account(
             cli_python, "get-access-token", "--subscription", subscription_id,
-            "--resource", "https://vault.azure.net", "--query", "accessToken", "--output", "tsv",
+            "--resource", "https://vault.azure.net",
+            "--query", "{subscription:subscription,tenant:tenant,accessToken:accessToken}", "--output", "json",
         )
-        if not TOKEN.fullmatch(self._token):
+        try:
+            account_token = json.loads(response)
+            account = (str(UUID(account_token["subscription"])), str(UUID(account_token["tenant"])))
+            token = account_token["accessToken"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise SandboxOAuthError("Azure CLI did not return a usable Key Vault token.") from None
+        if account != (subscription_id, tenant_id):
+            raise SandboxOAuthError("Azure CLI returned a token for a different subscription or tenant.")
+        if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise SandboxOAuthError("Azure CLI did not return a usable Key Vault token.")
+        self._token = token
         self._opener = build_opener(_NoRedirect)
 
     def _request(self, name, method, data=None):

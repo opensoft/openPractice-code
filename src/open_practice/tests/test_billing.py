@@ -229,6 +229,43 @@ class BillingTest(TestCase):
             with self.subTest(updated=updated), self.assertRaisesRegex(ValueError, problem):
                 build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: {**identity, **updated}}, **options)
 
+    def test_release_checks_the_exact_coverage_for_the_chart_service_day(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "roster.csv"
+            path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+            roster = load_approved_synthetic_roster(path, "LOCAL-IDENTITY-ACCEPTANCE")
+        patient = parse_identity({"given": ["Example"], "family": "Rostertest"}, "1950-01-01")
+        identity = {"binding_sha256": "a" * 64, "legal_name_key": patient["match_key"],
+                    "birth_date": patient["birth_date"], "administrative_sex": "female"}
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256,
+                "registry_binding_sha256": identity["binding_sha256"]}
+        day = read_mock_billing_facts(case["chart_encounter_ref"]).service_date.isoformat()
+        case["service_date"] = day
+        reference = case["subscriber_ref"]
+
+        def render(row, binding):
+            return build_test_batch(FLU_SETTINGS, [row], registry_identities={reference: binding},
+                                    control_number=121, now=NOW, roster=roster)
+
+        baseline = render(case, identity)
+        wrong_date = {**case, "service_date": "2025-01-01"}
+        with self.assertRaisesRegex(ValueError, "chart service date"):
+            render(wrong_date, identity)
+        version = "d" * 32
+        approved = {**case, "registry_coverage_sha256": sha256(version.encode()).hexdigest()}
+        linked = {**identity, "coverage_versions": {day: version}}
+        self.assertEqual(render(approved, linked), baseline)
+        with self.assertRaisesRegex(ValueError, "chart service date"):
+            render({**approved, "service_date": "2025-01-01"},
+                   {**identity, "coverage_versions": {"2025-01-01": version}})
+        for invalid, binding in (
+            (case, linked), (approved, identity), (approved, {**identity, "coverage_versions": {day: "e" * 32}}),
+            (approved, {**identity, "coverage_versions": {"2025-01-01": version}}),
+            ({**approved, "service_date": "2025-01-01"}, linked),
+        ):
+            with self.subTest(binding=binding), self.assertRaisesRegex(ValueError, "coverage version"):
+                render(invalid, binding)
+
     def test_flu_administration_exports_2310c_with_optional_facility_npi(self):
         for npi in (SYNTHETIC_ALF["service_facility_npi"], ""):
             with self.subTest(facility_npi_supplied=bool(npi)):

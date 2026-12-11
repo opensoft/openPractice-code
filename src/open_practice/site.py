@@ -38,13 +38,28 @@ def registry_binding_fingerprint(practice, patient):
     return sha256(json.dumps([practice, patient], separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def load_site_registry_identity(subscriber_ref, *, service_dates=()):
-    """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+def lock_billing_practice():
+    """Take the same practice-before-case lock order as Prepare mock billing."""
     config = frappe.conf.get("open_practice_novitas_registry")
     if config is None:
+        return
+    practice = config.get("practice_id") if isinstance(config, dict) else None
+    if not isinstance(practice, str) or not practice or frappe.db.get_value(
+        "Registry Practice", {"name": practice, "active": 1}, "name", for_update=True,
+    ) != practice:
+        frappe.throw("The linked billing practice is unavailable.", frappe.PermissionError)
+
+
+def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
+    """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+    config = frappe.conf.get("open_practice_novitas_registry")
+    payer = frappe.conf.get("open_practice_novitas_payer_party")
+    if config is None:
+        if payer is not None:
+            raise ValueError("The Novitas payer requires a scoped registry binding.")
         return None
 
-    from open_practice.registry import lifecycle
+    from open_practice.registry import coverage, lifecycle
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
     from open_practice.registry.transport import ApiFault, opaque_id
@@ -55,6 +70,8 @@ def load_site_registry_identity(subscriber_ref, *, service_dates=()):
             or not isinstance(config["subscribers"], dict)):
         raise ValueError("Configure the Novitas registry binding for the approved synthetic roster.")
     try:
+        if payer is not None:
+            payer = opaque_id(payer)
         practice = opaque_id(config["practice_id"])
         patient = opaque_id(config["subscribers"].get(subscriber_ref))
     except ApiFault:
@@ -81,7 +98,12 @@ def load_site_registry_identity(subscriber_ref, *, service_dates=()):
     )
     if not party:
         raise ValueError("The registry binding has no eligible patient identity.")
+    versions = coverage.claim_versions(
+        {"practice_id": practice, "patient_id": patient, "party_id": role.party}, service_dates,
+        payer=payer, member=roster.get_subscriber(subscriber_ref)["member_id"],
+    )
     return {
+        **({"coverage_versions": versions} if versions else {}),
         "binding_sha256": registry_binding_fingerprint(practice, patient),
         "practice_id": practice,
         "office_id": role.office,

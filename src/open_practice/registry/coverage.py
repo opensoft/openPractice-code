@@ -183,6 +183,39 @@ def _contains(day, start, through):
     return start <= day and (through is None or day <= through)
 
 
+def _in_force(version, day):
+    return (
+        version["active"] and not version["superseded"]
+        and _contains(day, version["effective_on"], version["effective_through"])
+    )
+
+
+def claim_versions(patient, service_dates, *, payer, member):
+    """Resolve only immutable version IDs under the same lock as the scoped patient read."""
+    versions = list(_versions(_timelines(patient)))
+    selected = {}
+    if not versions and payer is None:
+        # Only roster-only fixtures without any registry history can omit this link.
+        return selected
+    for day in sorted({str(value) for value in service_dates}):
+        primary = [
+            row for row in versions
+            if _in_force(row, day) and row["values"]["priority"] == "primary"
+        ]
+        if len(primary) != 1:
+            raise ValueError("Verify exactly one primary registry coverage for the service date.")
+        values = primary[0]["values"]
+        if not payer or values["payer_party_id"] != payer:
+            raise ValueError("The primary coverage must match the configured Novitas payer.")
+        if (values["subscriber"] != "self" or values["relationship"] != "self"
+                or values["subscriber_party_id"] != patient["party_id"]):
+            raise ValueError("The primary coverage subscriber must be the registry patient.")
+        if values["member_id"] != member:
+            raise ValueError("The primary member identifier must match the approved synthetic roster.")
+        selected[day] = primary[0]["version_id"]
+    return selected
+
+
 def project(patient, *, as_of, include_history=False):
     """Return dated active coverage or the authorized immutable version history."""
     day = _date(as_of)
@@ -191,11 +224,7 @@ def project(patient, *, as_of, include_history=False):
         return sorted(versions, key=lambda version: version["effective_on"])
     current = []
     for version in versions:
-        if (
-            not version["superseded"]
-            and version["active"]
-            and _contains(day, version["effective_on"], version["effective_through"])
-        ):
+        if _in_force(version, day):
             current.append({
                 key: value for key, value in version.items()
                 if key not in {"superseded", "recorded_effective_through"}

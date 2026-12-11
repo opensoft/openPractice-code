@@ -9,14 +9,16 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import now_datetime
 
-from open_practice.billing import prepare_test_batch, validate_test_batch
+from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
 from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
-from open_practice.site import load_site_registry_identity, load_site_roster, registry_binding_fingerprint, require_test_site
+from open_practice.site import (
+    load_site_registry_identity, load_site_roster, lock_billing_practice, registry_binding_fingerprint, require_test_site,
+)
 
 
 class OpenPracticeClaimBatch(Document):
@@ -43,6 +45,7 @@ class OpenPracticeClaimBatch(Document):
         case_names = [row.billing_case for row in self.billing_cases]
         if not case_names or len(case_names) != len(set(case_names)):
             frappe.throw("Select distinct approved billing cases for this batch.")
+        lock_billing_practice()
         cases = []
         for name in sorted(case_names):
             case = frappe.get_doc("OpenPractice Billing Case", name, for_update=True)
@@ -61,13 +64,18 @@ class OpenPracticeClaimBatch(Document):
             for case in cases:
                 service_dates[case["subscriber_ref"]].add(case["service_date"])
             registry_identities = {
-                ref: load_site_registry_identity(ref, service_dates=service_dates[ref])
+                ref: load_site_registry_identity(ref, service_dates=service_dates[ref], roster=roster)
                 for ref in sorted(service_dates)
             }
             data = prepare_test_batch(
                 settings, cases, control_number=control_number, now=now, roster=roster,
                 registry_identities=registry_identities,
             )
+            versions = {}
+            for case in cases:
+                version = registry_coverage_version(case, registry_identities[case["subscriber_ref"]])
+                if version:
+                    versions[case["name"]] = version
             billing, phi = freeze_837p(data, control_number=control_number, now=now)
         except ValueError as error:
             frappe.throw(str(error))
@@ -78,11 +86,17 @@ class OpenPracticeClaimBatch(Document):
             (identity["practice_id"], identity["office_id"])
             for identity in registry_identities.values() if identity is not None
         })
+        references = None
+        if versions:
+            references = json.dumps(versions, sort_keys=True, separators=(",", ":"))
+            billing["coverage_versions_sha256"] = sha256(references.encode("utf-8")).hexdigest()
         self.frozen_billing = json.dumps(billing, separators=(",", ":"))
         snapshot = frappe.get_doc(
             doctype="OpenPractice Claim PHI Snapshot",
             submission=self.name,
             frozen_phi=json.dumps(phi, separators=(",", ":")),
+            coverage_versions=references,
+            registry_scope_sha256=_scope_digest(billing["registry_scope"]),
         ).insert(ignore_permissions=True)
         self.phi_snapshot_ref = snapshot.name
         payload = _read_frozen_pair(self)
@@ -195,11 +209,25 @@ def _legacy_registry_scope(batch):
     return sorted(scopes)
 
 
+def _scope_digest(scope):
+    return sha256(json.dumps(scope, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def _require_frozen_registry_access(batch):
     try:
         scope = json.loads(batch.frozen_billing).get("registry_scope")
         if scope is None:
             scope = _legacy_registry_scope(batch)
+        sealed = frappe.db.get_value(
+            "OpenPractice Claim PHI Snapshot",
+            {"name": batch.phi_snapshot_ref, "submission": batch.name}, "registry_scope_sha256",
+        )
+        if sealed and sealed != _scope_digest(scope):
+            raise RegistryAccessDenied()
+        if not sealed and not scope and frappe.db.exists("OpenPractice Billing Case", {
+            "claim_batch": batch.name, "registry_binding_sha256": ["is", "set"],
+        }):
+            raise RegistryAccessDenied()
         for practice, office in scope:
             if not practice or not office:
                 raise RegistryAccessDenied()
@@ -212,12 +240,39 @@ def _require_frozen_registry_access(batch):
         frappe.throw("The frozen submission is unavailable in your registry scope.", frappe.PermissionError)
 
 
-def _read_frozen_pair(batch):
+def _check_approved_versions(batch, references):
+    # Submitted case digests are sealed at release. Never consult current patient data.
+    approvals = frappe.get_all(
+        "OpenPractice Billing Case",
+        filters={"claim_batch": batch.name, "registry_coverage_sha256": ["is", "set"]},
+        fields=["name", "registry_coverage_sha256"],
+    )
+    if not approvals and not references:
+        return
+    frozen = json.loads(references or "{}")
+    if not isinstance(frozen, dict) or not approvals or len(frozen) != len(approvals):
+        raise ValueError("Inconsistent claim coverage references.")
+    for case in approvals:
+        version = frozen.get(case.name)
+        if not isinstance(version, str) or coverage_digest(version) != case.registry_coverage_sha256:
+            raise ValueError("Coverage reference differs from the approved case.")
+
+
+def _read_frozen_pair(batch, *, released=False):
     snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
     if snapshot.submission != batch.name:
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
-        return render_frozen_837p(json.loads(batch.frozen_billing), json.loads(snapshot.frozen_phi))
+        billing = json.loads(batch.frozen_billing)
+        references = snapshot.coverage_versions
+        if references and not snapshot.registry_scope_sha256:
+            raise ValueError("The restricted coverage references lack a scope commitment.")
+        digest = sha256(references.encode("utf-8")).hexdigest() if references else None
+        if billing.get("coverage_versions_sha256") != digest:
+            raise ValueError("The restricted coverage references do not match the submission.")
+        if released:
+            _check_approved_versions(batch, references)
+        return render_frozen_837p(billing, json.loads(snapshot.frozen_phi))
     except (ValueError, KeyError, TypeError):
         frappe.throw("The stored submission could not be reconstructed.")
 
@@ -227,7 +282,7 @@ _ACCEPTED_FILE = {"Accepted", "Accepted with errors"}
 
 
 def _read_released_payload(batch):
-    outbound = _read_frozen_pair(batch)
+    outbound = _read_frozen_pair(batch, released=True)
     if sha256(outbound).hexdigest() != batch.file_sha256:
         frappe.throw("The stored claim export does not match its release digest.")
     return outbound

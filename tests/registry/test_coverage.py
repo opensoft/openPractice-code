@@ -80,6 +80,63 @@ class CoverageVersionTests(TestCase):
         self.assertEqual(result["values"]["subscriber_party_id"], PATIENT["party_id"])
         self.db.commit.assert_not_called()
 
+    def test_primary_versions_are_selected_per_date_in_one_scoped_read(self):
+        first = self.create()
+        next_day = "2026-01-02"
+        second = coverage.change(
+            PATIENT, action="revise", fact_id=first["fact_id"], effective_on=next_day,
+            values={**VALUES, "group_number": "new-group"},
+        )["result"]
+        self.create(priority="secondary", member_id="different-member")
+        self.db.get_values.reset_mock()
+        found = coverage.claim_versions(
+            PATIENT, ["2026-01-01", next_day, next_day],
+            payer=VALUES["payer_party_id"], member=VALUES["member_id"],
+        )
+        self.assertEqual(found, {"2026-01-01": first["version_id"], next_day: second["version_id"]})
+        self.db.get_values.assert_called_once()
+        self.assertEqual(self.db.get_values.call_args.args[1], {
+            "practice": PATIENT["practice_id"], "patient": PATIENT["patient_id"],
+        })
+
+    def test_primary_claim_match_rejects_missing_wrong_and_ambiguous_coverage(self):
+        def select(**args):
+            return coverage.claim_versions(PATIENT, ["2026-01-01"], **{
+                "payer": VALUES["payer_party_id"], "member": VALUES["member_id"], **args,
+            })
+
+        self.create(priority="secondary")
+        with self.assertRaisesRegex(ValueError, "primary"):
+            select()
+        self.create()
+        with self.assertRaisesRegex(ValueError, "payer"):
+            select(payer="different-payer")
+        with self.assertRaisesRegex(ValueError, "member") as raised:
+            select(member="wrong-member")
+        self.assertNotIn(VALUES["member_id"], str(raised.exception))
+        self.assertNotIn("wrong-member", str(raised.exception))
+        with self.assertRaisesRegex(ValueError, "subscriber"):
+            coverage.claim_versions(
+                {**PATIENT, "party_id": "different-party"}, ["2026-01-01"],
+                payer=VALUES["payer_party_id"], member=VALUES["member_id"],
+            )
+        self.rows.append({**self.rows[-1], "fact_id": "duplicate", "name": "duplicate"})
+        with self.assertRaisesRegex(ValueError, "primary"):
+            select()
+
+    def test_roster_only_compatibility_requires_no_registry_history(self):
+        def lookup(day):
+            return coverage.claim_versions(PATIENT, [day], payer=None, member=VALUES["member_id"])
+
+        self.assertEqual(lookup("2026-01-01"), {})
+        first = self.create(through="2026-01-31")
+        with self.assertRaisesRegex(ValueError, "payer"):
+            lookup("2026-01-01")
+        coverage.change(PATIENT, action="deactivate", fact_id=first["fact_id"], effective_on="2026-01-20")
+        for day in ("2025-12-31", "2026-01-20", "2026-02-01"):
+            with self.subTest(day=day), self.assertRaisesRegex(ValueError, "primary"):
+                lookup(day)
+
     def test_revising_preserves_used_version_and_emits_dated_event(self):
         original = self.create(through="2026-03-31")
         immutable_row = deepcopy(self.rows[0])

@@ -13,6 +13,7 @@
     "chart_revision",
     "synthetic_roster_sha256",
     "registry_binding_sha256",
+    "registry_coverage_sha256",
     "coverage_verified",
     "charges",
     "claim_batch",
@@ -95,6 +96,14 @@
       "no_copy": 1
     },
     {
+      "fieldname": "registry_coverage_sha256",
+      "label": "Approved registry coverage version digest",
+      "fieldtype": "Data",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
       "fieldname": "coverage_verified",
       "label": "Primary Medicare Part B coverage verified for this service date",
       "fieldtype": "Check",
@@ -111,6 +120,7 @@
       "fieldname": "claim_batch",
       "label": "Released claim batch",
       "fieldtype": "Data",
+      "search_index": 1,
       "read_only": 1,
       "in_list_view": 1
     },

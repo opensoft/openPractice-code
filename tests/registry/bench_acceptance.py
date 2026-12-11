@@ -2432,6 +2432,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_backup_replay(registrar, office_staff, manager, sites_path)
     check_payer_identity_projection(registrar, office_staff, other_staff, sites_path, password)
     check_colorado_25_claim_batch(registrar.base_url, site, sites_path, password)
+    check_claim_coverage_history(registrar.base_url, site, sites_path, password)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -3977,6 +3978,281 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
 
 
+def _wrap_flu_case(biller, scope, patient, day, slot):
+    visit = api_ok(biller, "book_session", {
+        **scope, "patient_id": patient, "location_id": "alf-bound-fixture", "mode": "in-person",
+        "day": day, "time": slot,
+    })
+    selection = {**scope, "appointment_id": visit["appointment_id"]}
+    for stage in ("scheduled", "available", "ready", "started", "ended"):
+        values = {**selection, "stage": stage}
+        if stage == "ended":
+            values["chart_complete"] = True
+        wrapped = api_ok(biller, "advance_session", values)
+    assert wrapped["stage"] == "wrapped"
+    return api_ok(biller, "prepare_mock_billing", selection)["billing_case_id"]
+
+
+def check_claim_coverage_history(base_url, site, sites_path, password):
+    """PR-07-L97: read the actual frozen references after correcting the member number."""
+    import frappe
+
+    from open_practice.registry.patients import parse_identity
+    from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
+
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    staff = HttpSession(base_url, site)
+    staff.login(REGISTRAR, password)
+    identity = {
+        "practice_id": scope["practice_id"], "legal_name": {"given": ["EXAMPLE"], "family": "VERSIONTEST"},
+        "birth_date": "1950-01-01",
+    }
+    search = api_ok(staff, "search_candidates", identity)
+    patient = api_ok(staff, "register_patient", {
+        **identity, **scope, "match_check": search["match_check"], "registration_mode": "new_party",
+        "administrative_sex": "female",
+    }, key="synthetic-coverage-claim-patient")
+    subject = {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]}
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        config, path, original, roster_path = configure_novitas_fixture(
+            frappe, scope["practice_id"], {"BILLING-TEST-000001": subject["patient_id"]},
+            roster_csv=SYNTHETIC_ROSTER_CSV.replace("ROSTERTEST", "VERSIONTEST"),
+        )
+        try:
+            payer = parse_identity({"single": "Synthetic Colorado Payer"}, SYNTHETIC_DOB)
+            config["open_practice_novitas_payer_party"] = "synthetic-colorado-payer"
+            insert_fixture(
+                frappe, "Registry Party", config["open_practice_novitas_payer_party"],
+                practice=subject["practice_id"], kind="organization",
+                legal_name_json=json.dumps(payer["legal_name"]), legal_name_key=payer["match_key"],
+            )
+            with patch.dict(frappe.conf, config):
+                frappe.set_user("Administrator")
+                settings = frappe.get_single("OpenPractice EDI Settings")
+                settings.update({"first_interchange_control": 740_001, "last_interchange_control": None})
+                settings.save()
+                frappe.db.commit()
+                _verify_coverage_release(frappe, staff, scope, subject)
+        finally:
+            write_bench_site_config(path, original)
+            roster_path.unlink()
+    finally:
+        frappe.destroy()
+    print("PASS: PR-07-L97 persisted both service-date coverage references through correction and blocked stale release")
+
+
+def _verify_coverage_release(frappe, staff, scope, subject):
+    from unittest import TestCase
+
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+
+    values = {
+        "payer_party_id": frappe.conf["open_practice_novitas_payer_party"], "member_id": "1EG4TE5MK73",
+        "priority": "primary", "subscriber": "self", "relationship": "self",
+    }
+
+    def change(day, prior=None, **changes):
+        revision = api_ok(staff, "read_patient", subject)["revision"]
+        action = {"action": "revise", "fact_id": prior["fact_id"]} if prior else {}
+        return api_ok(staff, "change_patient_fact", fact_request(
+            subject, revision, "coverage", day, values={**values, **changes}, **action,
+        ), key=f"synthetic-coverage-claim-{revision}")["fact"]
+
+    day_one, day_two = "2026-11-25", "2026-11-26"
+    first = change(day_one)
+    second = change(day_two, first, group_number="synthetic-second")
+    cases = [
+        _wrap_flu_case(staff, scope, subject["patient_id"], day, slot)
+        for day, slot in [(day_one, "09:10"), (day_two, "09:10"), (day_two, "09:40"), (day_two, "10:10")]
+    ]
+    frappe.set_user(REGISTRAR)
+    for name in cases:
+        case = frappe.get_doc("OpenPractice Billing Case", name)
+        case.place_of_service = "60"
+        case.coverage_verified = 1
+        case.save().submit()
+
+    def draft(names):
+        return frappe.get_doc(
+            doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": name} for name in names],
+        ).insert()
+
+    batch = draft(cases[:2])
+    pending = draft(cases[2:3])
+    revised_batch = draft(cases[3:])
+    batch.submit()
+    download_837p(batch.name)
+    original = frappe.local.response["filecontent"]
+    assert original.count(b"*MI*1EG4TE5MK73~") == 2
+    digest = hashlib.sha256(original).hexdigest()
+    assert digest == batch.file_sha256
+    expected = {cases[0]: first["version_id"], cases[1]: second["version_id"]}
+    snapshot_id = batch.phi_snapshot_ref
+
+    def read_versions():
+        frozen = frappe.get_doc("OpenPractice Claim PHI Snapshot", snapshot_id)
+        assert frozen.submission == batch.name
+        assert frozen.get("coverage_versions"), "Released claim lost its coverage version references"
+        return json.loads(frozen.coverage_versions)
+
+    assert read_versions() == expected
+    assert all(ref not in batch.frozen_billing and ref.encode() not in original for ref in expected.values())
+    assert values["member_id"] not in batch.frozen_billing
+    frappe.db.commit()
+
+    # Changing the restricted pointer alone leaves the wire bytes unchanged.
+    # The commitment in the paired billing record must still reject it.
+    for incorrect in (None, json.dumps({cases[0]: second["version_id"], cases[1]: first["version_id"]})):
+        frappe.db.set_value("OpenPractice Claim PHI Snapshot", snapshot_id, "coverage_versions", incorrect)
+        with TestCase().assertRaisesRegex(frappe.ValidationError, "could not be reconstructed"):
+            download_837p(batch.name)
+        frappe.db.rollback()
+
+    _check_tampered_coverage(frappe, batch, expected, download_837p)
+    # A same-member revision must also require a fresh approval.
+    third = change(day_two, second, group_number="synthetic-changed")
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "coverage version"):
+        pending.reload().submit()
+    assert not pending.reload().phi_snapshot_ref and not pending.file_sha256 and pending.docstatus == 0
+    assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": pending.name})
+    assert not frappe.db.get_value("OpenPractice Billing Case", cases[2], "claim_batch")
+    frappe.db.rollback()
+
+    _check_coverage_reapproval(frappe, revised_batch, cases[3], cases[0], second, third)
+    corrected = change(day_two, third, member_id="1EG4TE5MK74")
+    current = api_ok(staff, "read_patient", {**subject, "as_of": day_two, "include_history": True})
+    assert current["coverages"][0]["version_id"] == corrected["version_id"]
+    assert current["coverages"][0]["values"]["member_id"] == "1EG4TE5MK74"
+    versions = read_versions()
+    assert versions == expected
+    history = {row["version_id"]: row for row in current["coverage_history"]}
+    for case_id, ref in versions.items():
+        assert frappe.db.get_value("OpenPractice Billing Case", case_id, "claim_batch") == batch.name
+        assert history[ref]["values"]["member_id"] == values["member_id"]
+    batch.reload()
+    assert batch.phi_snapshot_ref == snapshot_id and batch.file_sha256 == digest
+    frappe.local.response = frappe._dict()
+    download_837p(batch.name)
+    assert frappe.local.response["filecontent"] == original
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "member"):
+        pending.reload().submit()
+    assert not pending.reload().phi_snapshot_ref and not pending.file_sha256
+    frappe.db.rollback()
+    _check_replacement_roster(frappe, pending, cases[2], corrected)
+    download_837p(batch.name)
+    assert frappe.local.response["filecontent"] == original and read_versions() == expected
+
+
+def _check_replacement_roster(frappe, batch, case, corrected):
+    from unittest import TestCase
+
+    from open_practice.open_practice.doctype.openpractice_billing_case.openpractice_billing_case import (
+        reapprove_registry_coverage, review_registry_coverage,
+    )
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+
+    path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
+    old = frappe.conf["open_practice_novitas_roster_approval"]["sha256"]
+    path.write_bytes(path.read_bytes().replace(b"1EG4TE5MK73", b"1EG4TE5MK74"))
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "approval digest"):
+        review_registry_coverage(case)
+    new = hashlib.sha256(path.read_bytes()).hexdigest()
+    approval = {"reference": "LOCAL-CORRECTED-COVERAGE", "sha256": new}
+    with patch.dict(frappe.conf, {"open_practice_novitas_roster_approval": approval}):
+        preview = review_registry_coverage(case)
+        assert preview["changed"] and preview["roster_changed"] and preview["roster_digest"] == new
+        assert preview["digest"] == hashlib.sha256(corrected["version_id"].encode()).hexdigest()
+        with TestCase().assertRaisesRegex(frappe.ValidationError, "changed again"):
+            reapprove_registry_coverage(case, preview["digest"], old)
+        reapprove_registry_coverage(case, preview["digest"], new)
+        assert frappe.db.exists("Comment", {
+            "reference_doctype": "OpenPractice Billing Case", "reference_name": case,
+            "comment_type": "Info", "owner": REGISTRAR,
+            "content": ["like", f"%Approved roster changed from {old} to {new}.%"],
+        })
+        batch.reload().submit()
+        download_837p(batch.name)
+        assert b"*MI*1EG4TE5MK74~" in frappe.local.response["filecontent"]
+        frappe.db.commit()
+    print("PASS: A corrected synthetic roster and current coverage required explicit joint approval")
+
+
+def _check_tampered_coverage(frappe, batch, versions, download):
+    from unittest import TestCase
+
+    swapped = json.dumps(dict(zip(versions, reversed(list(versions.values())))))
+    for replacement in (None, swapped):
+        redacted = json.loads(batch.frozen_billing)
+        if replacement:
+            redacted["coverage_versions_sha256"] = hashlib.sha256(replacement.encode()).hexdigest()
+        else:
+            del redacted["coverage_versions_sha256"]
+        frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", json.dumps(redacted))
+        frappe.db.set_value("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref, "coverage_versions", replacement)
+        with TestCase().assertRaisesRegex(frappe.ValidationError, "could not be reconstructed"):
+            download(batch.name)
+        frappe.db.rollback()
+    for new_scope in ([], [[PRACTICE_B, OFFICE_B]]):
+        altered = {**json.loads(batch.frozen_billing), "registry_scope": new_scope}
+        frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", json.dumps(altered))
+        with patch.dict(frappe.flags, in_test=False):
+            frappe.set_user(OTHER_REGISTRAR)
+            try:
+                with TestCase().assertRaises(frappe.PermissionError):
+                    download(batch.name)
+                outside = frappe.get_doc(batch.doctype, batch.name)
+                outside.portal_reference = "SYNTHETIC-BAD-SCOPE"
+                with TestCase().assertRaises(frappe.PermissionError):
+                    outside.save()
+                assert not frappe.db.exists("OpenPractice Reconstruction Event", {
+                    "submission": batch.name, "performed_by": OTHER_REGISTRAR,
+                })
+            finally:
+                frappe.set_user(REGISTRAR)
+                frappe.db.rollback()
+
+
+def _check_coverage_reapproval(frappe, batch, case, released, previous, current):
+    from unittest import TestCase
+
+    from open_practice.open_practice.doctype.openpractice_billing_case.openpractice_billing_case import (
+        reapprove_registry_coverage, review_registry_coverage,
+    )
+
+    roster = frappe.conf["open_practice_novitas_roster_approval"]["sha256"]
+    old_digest = hashlib.sha256(previous["version_id"].encode()).hexdigest()
+    expected = hashlib.sha256(current["version_id"].encode()).hexdigest()
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "unreleased"):
+        reapprove_registry_coverage(released, expected, roster)
+    with TestCase().assertRaisesRegex(frappe.ValidationError, "changed again"):
+        reapprove_registry_coverage(case, old_digest, roster)
+    assert frappe.db.get_value("OpenPractice Billing Case", case, "registry_coverage_sha256") == old_digest
+    with patch.dict(frappe.flags, in_test=False):
+        frappe.set_user(OTHER_REGISTRAR)
+        try:
+            with TestCase().assertRaises(frappe.PermissionError):
+                reapprove_registry_coverage(case, expected, roster)
+        finally:
+            frappe.set_user(REGISTRAR)
+    preview = review_registry_coverage(case)
+    assert preview == {"changed": True, "digest": expected, "roster_digest": roster, "roster_changed": False}
+    for _ in range(2):
+        assert reapprove_registry_coverage(case, expected, roster) == {"approved": True}
+    assert review_registry_coverage(case) == {**preview, "changed": False}
+    notes = frappe.get_all("Comment", filters={
+        "reference_doctype": "OpenPractice Billing Case", "reference_name": case, "comment_type": "Info",
+        "owner": REGISTRAR, "content": ["like", f"%{old_digest}%{expected}%"],
+    }, pluck="content")
+    assert len(notes) == 1 and "Approved roster changed" not in notes[0]
+    batch.reload().submit()
+    stored = frappe.db.get_value("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref, "coverage_versions")
+    assert json.loads(stored) == {case: current["version_id"]}
+    frappe.db.commit()
+    print("PASS: A scoped biller reapproved one corrected version once while the released claim stayed locked")
+
+
 def check_colorado_25_claim_batch(base_url, site, sites_path, password):
     import frappe
 
@@ -4013,18 +4289,9 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
             start = datetime.fromisoformat("2026-11-24T08:00")
             for index, patient_id in enumerate(subscribers.values()):
                 slot = start + timedelta(minutes=15 * index)
-                visit = api_ok(biller, "book_session", {
-                    **scope, "patient_id": patient_id, "location_id": "alf-bound-fixture", "mode": "in-person",
-                    "day": slot.date().isoformat(), "time": slot.strftime("%H:%M"),
-                })
-                selection = {**scope, "appointment_id": visit["appointment_id"]}
-                for stage in ("scheduled", "available", "ready", "started", "ended"):
-                    values = {**selection, "stage": stage}
-                    if stage == "ended":
-                        values["chart_complete"] = True
-                    wrapped = api_ok(biller, "advance_session", values)
-                assert wrapped["stage"] == "wrapped"
-                cases.append(api_ok(biller, "prepare_mock_billing", selection)["billing_case_id"])
+                cases.append(_wrap_flu_case(
+                    biller, scope, patient_id, slot.date().isoformat(), slot.strftime("%H:%M"),
+                ))
             assert len(set(cases)) == 25
             with patch.dict(frappe.conf, config):
                 check_colorado_batch_release(frappe, config["open_practice_novitas_registry"], cases)

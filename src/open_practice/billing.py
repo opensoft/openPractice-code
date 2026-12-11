@@ -2,6 +2,7 @@
 
 import re
 from datetime import date
+from hashlib import sha256
 from decimal import Decimal, InvalidOperation
 
 from claimlab import x837p
@@ -116,6 +117,19 @@ def _payer_sex(subscriber, registry_identity):
     return sex
 
 
+def registry_coverage_version(case, identity):
+    if not identity or "coverage_versions" not in identity:
+        return None
+    version = identity["coverage_versions"].get(str(case.get("service_date")))
+    if not isinstance(version, str) or not re.fullmatch(r"[a-f0-9]{32}", version):
+        raise ValueError("The service date needs a current registry coverage version.")
+    return version
+
+
+def coverage_digest(version):
+    return sha256(version.encode("ascii")).hexdigest() if version else None
+
+
 def case_to_claim(case, *, today, roster=None, registry_identity=None):
     if not case.get("coverage_verified"):
         raise ValueError("Verify primary Medicare Part B coverage for the date of service.")
@@ -125,6 +139,8 @@ def case_to_claim(case, *, today, roster=None, registry_identity=None):
         raise ValueError("The charting handoff changed. Review the latest facts before release.")
     subscriber = roster.get_subscriber(facts.subscriber_ref) if roster else get_test_subscriber(facts.subscriber_ref)
     service_date = facts.service_date
+    if registry_identity and "service_date" in case and str(case["service_date"]) != str(service_date):
+        raise ValueError("The coverage version must match the chart service date.")
     birth_date = _date(subscriber, "date_of_birth")
     if not birth_date <= service_date <= today:
         raise ValueError("Service date must fall between the patient's date of birth and today.")
@@ -186,6 +202,9 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None, reg
         identity = registry_identities.get(case.get("subscriber_ref"))
         if (case.get("registry_binding_sha256") or None) != (identity["binding_sha256"] if identity else None):
             raise ValueError("The selected case must be approved against the current registry binding.")
+        version = registry_coverage_version(case, identity)
+        if (case.get("registry_coverage_sha256") or None) != coverage_digest(version):
+            raise ValueError("The selected case needs approval against the current registry coverage version.")
         claims.append(case_to_claim(case, today=now.date(), roster=roster, registry_identity=identity))
     if len({row["claim"]["id"] for row in claims}) != len(claims):
         raise ValueError("Each billing case may appear once in a claim batch.")

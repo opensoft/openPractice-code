@@ -244,6 +244,31 @@ a replacement roster, staff approve the affected cases against its new digest.
 The frozen batch records the approval reference and digest. Reconstruction
 reads the frozen records even if the live roster is later removed or replaced.
 
+### Registry coverage for a synthetic claim
+
+On a registry-linked test site, set `open_practice_novitas_payer_party` to the
+registry organization ID for the approved test payer in that practice. Apply
+the DocType migration before testing this workflow. The site must already
+have an approved synthetic roster and a scoped subscriber-to-patient mapping.
+Do not put a member number in the payer setting.
+
+For each service date the biller verifies the patient's primary coverage.
+The payer, self-subscriber and member ID must match. An inactive, missing or
+ambiguous primary stops approval. A legacy test fixture can use the roster
+alone only when it has no registry coverage history and no payer configured.
+
+If coverage changes before release, open the submitted Billing Case and
+select **Review coverage**. Check the registry for that service date before
+confirming. A corrected member ID also requires a newly approved roster.
+The confirmation names both changes when the roster has changed. A different
+patient binding, a stale review or a case that already belongs to a released
+batch cannot be reapproved.
+
+The restricted snapshot keeps the version used for each claim. The redacted
+record stores a digest of those references. The outbound file still uses
+the approved roster. Corrections leave released claims and their original
+coverage references intact.
+
 To compare field mappings, export the same test cases from PC-ACE and compare the
 two files with `python -m src.claimlab.x837p diff pcace.dat openpractice.837`.
 Expect different transmission dates, times and control numbers between runs.

@@ -755,6 +755,8 @@ def _read_review(payload, practice, request_id):
 
 
 def _decide_review(payload, practice, request_id):
+    if payload.get("kind") == duplicate_retirement.KIND:
+        return duplicate_retirement.decline(payload, practice, request_id, tokens=_handle_key())
     if payload.get("kind") == lifecycle_reviews.KIND:
         closed_fields(payload, {"practice_id", "kind", "review_id", "review_revision", "decision"})
         review, actor, patient = _scoped_lifecycle_review(practice, payload["review_id"])

@@ -185,8 +185,10 @@ def open_review(payload, practice, request_id, *, tokens, key):
     return {**reviews.review_summary(item), "relationship_work_id": work}
 
 
-def _load(actor, review_id, tokens):
+def _load(actor, review_id, tokens, *, pending_only=False):
     review = identity_reviews._load(actor.practice_id, review_id, KIND)
+    if pending_only and review.state != "pending":
+        raise ApiFault(404, "not_found")
     saved = _read_proposal(review, tokens)
     duplicate, staying, offices = _patients(actor, saved["action"])
     if [duplicate["party_id"], staying["party_id"]] != [review.party_a, review.party_b]:
@@ -196,9 +198,65 @@ def _load(actor, review_id, tokens):
 
 def _visible_route(actor, review, offices, affected, edges):
     route = _route(review.practice, review.proposer_roster, offices, affected, edges) if review.state == "pending" else None
-    if actor.roster_id not in {review.proposer_roster, route.owner if route else review.decider_roster}:
+    reviewer = route.owner if route else review.decider_roster
+    if review.state == "superseded":
+        reviewer = review.owner_roster
+    if actor.roster_id not in {review.proposer_roster, reviewer}:
         raise ApiFault(404, "not_found")
     return route
+
+
+def _work_state(practice, saved):
+    action = saved["action"]
+    return frappe.db.get_value(WORK, {
+        "practice": practice, "name": saved["relationship_work"], "kind": "relationship_review",
+        "duplicate_patient": action["duplicate_patient_id"], "staying_patient": action["staying_patient_id"],
+    }, "state", for_update=True)
+
+
+def _parallel_reviews(review, route, offices, affected, edges):
+    # Each party has one unique patient role. Only pending retirement requests
+    # for these two parties can share the refused decision's relationship work.
+    parties = sorted((review.party_a, review.party_b))
+    rows = frappe.db.get_values(REVIEW, {
+        "practice": review.practice, "kind": KIND, "state": "pending",
+        "party_a": ["in", parties], "party_b": ["in", parties],
+    }, ["name", "party_a", "party_b", "proposer_roster"], for_update=True, order_by="name asc")
+    # The assigned owner can change while a proposal is open. Freeze the
+    # current route per proposer, never the reviewer who was replaced.
+    routes = {review.proposer_roster: (route.owner, route.mode)}
+    parallel = {}
+    for name, left, right, proposer in rows:
+        if name == review.name or left == right:
+            continue
+        if proposer not in routes:
+            try:
+                current = _route(review.practice, proposer, offices, affected, edges)
+                routes[proposer] = (current.owner, current.mode)
+            except ApiFault as fault:
+                if fault.code != "action_held":
+                    raise
+                # No eligible route remains for this proposer.
+                routes[proposer] = (proposer, "awaiting_independent_reviewer")
+        parallel[name] = routes[proposer]
+    return parallel
+
+
+def _resolve_pair_work(actor, saved, request_id):
+    # Under the practice lock a refusal invalidates outstanding comparisons in
+    # either direction. EHR conflicts, other pairs and split reviews are separate.
+    action = saved["action"]
+    pair = sorted((action["duplicate_patient_id"], action["staying_patient_id"]))
+    rows = frappe.db.get_values(WORK, {
+        "practice": actor.practice_id, "kind": "relationship_review", "state": "open",
+        "duplicate_patient": ["in", pair], "staying_patient": ["in", pair],
+    }, ["name", "duplicate_patient", "staying_patient"], for_update=True, order_by="name asc")
+    closed = [(WORK, name) for name, left, right in rows if left != right]
+    if (WORK, saved["relationship_work"]) not in closed:
+        raise ApiFault(409, "stale_revision")
+    for table, name in closed:
+        frappe.db.set_value(table, name, {"state": "resolved"})
+    audit.record_held_work(actor, closed, request_id=request_id)
 
 
 def read_review(payload, practice, request_id, *, tokens):
@@ -207,7 +265,9 @@ def read_review(payload, practice, request_id, *, tokens):
     review, saved, duplicate, staying, offices = _load(actor, payload["review_id"], tokens)
     basis, blocker, affected, edges, _ = _current(practice, duplicate, staying, saved["action"], tokens)
     route = _visible_route(actor, review, offices, affected, edges)
-    stale = review.state == "pending" and basis != saved["basis"]
+    stale = review.state == "superseded" or (
+        review.state == "pending" and (basis != saved["basis"] or _work_state(practice, saved) != "open")
+    )
     can_decide = bool(route and route.owner == actor.roster_id and route.mode in {"independent", "one_person"}
                       and not blocker and not stale)
     sides = [{key: row[key] for key in ("patient_id", "party_id", "legal_name", "birth_date", "active", "revision")}
@@ -225,6 +285,67 @@ def read_review(payload, practice, request_id, *, tokens):
     }
 
 
+def _decision_route(actor, review, offices, affected, edges):
+    route = _visible_route(actor, review, offices, affected, edges)
+    if route.owner != actor.roster_id or route.mode not in {"independent", "one_person"}:
+        raise ApiFault(409, "action_held")
+    return route
+
+
+def _matches_comparison(actor, review, saved, basis, payload, tokens):
+    revision = opaque_id(payload["review_revision"])
+    proof = tokens.open(payload["comparison"], KIND, _scope(actor))
+    return (revision == review.revision and basis == saved["basis"]
+            and proof == {"review_id": review.name, "revision": revision, "basis": basis})
+
+
+def _finish(review, actor, route, state, digest, event):
+    frappe.db.set_value(REVIEW, review.name, {
+        "state": state, "revision": uuid4().hex, "route": route.mode, "owner_roster": route.owner,
+        "decider_roster": actor.roster_id, "decision_digest": digest, "decision_event": event,
+    })
+
+
+def decline(payload, practice, request_id, *, tokens):
+    """Refuse this retirement only. Ending a link requires its own signed review."""
+    closed_fields(payload, {"practice_id", "kind", "review_id", "review_revision", "decision", "comparison"})
+    if payload["decision"] != "reject":
+        raise ApiFault(400, "invalid_request")
+    actor = _actor(practice)
+    review, saved, duplicate, staying, offices = _load(actor, payload["review_id"], tokens)
+    digest = tokens.fingerprint("decline-duplicate-retirement", [_scope(actor), payload])
+    subjects = [review.name, duplicate["patient_id"], staying["patient_id"], saved["relationship_work"]]
+    if review.state != "pending":
+        _visible_route(actor, review, offices, set(), [])
+        if review.state == "rejected" and actor.roster_id == review.decider_roster and digest == review.decision_digest:
+            return audit.read_event_after(
+                practice, review.decision_event, action="decline_duplicate_retirement", subjects=subjects,
+            )["receipt"]
+        raise ApiFault(409, "stale_revision")
+
+    basis, blocker, affected, edges, _ = _current(practice, duplicate, staying, saved["action"], tokens)
+    route = _decision_route(actor, review, offices, affected, edges)
+    if (blocker or not _matches_comparison(actor, review, saved, basis, payload, tokens)
+            or _work_state(practice, saved) != "open"):
+        raise ApiFault(409, "stale_revision")
+    parallel = _parallel_reviews(review, route, offices, affected, edges)
+    receipt = {"status": "rejected", "review_id": review.name}
+    event = audit.record_event(
+        actor, action="decline_duplicate_retirement", request_id=request_id, subjects=subjects,
+        reason_code="retirement_declined",
+        after={"receipt": receipt, "basis": basis, "route": route.mode, "roster": route.roster_evidence,
+               "superseded_reviews": list(parallel)},
+    )
+    for name, (owner, mode) in parallel.items():
+        frappe.db.set_value(REVIEW, name, {
+            "state": "superseded", "revision": uuid4().hex, "decision_event": event,
+            "owner_roster": owner, "route": mode,
+        })
+    _resolve_pair_work(actor, saved, request_id)
+    _finish(review, actor, route, "rejected", digest, event)
+    return receipt
+
+
 def retire(payload, practice, request_id, *, tokens):
     closed_fields(payload, {"practice_id", "review_id", "review_revision", "comparison", "confirmed_comparison"}
                   | ACTION_FIELDS)
@@ -239,30 +360,25 @@ def retire(payload, practice, request_id, *, tokens):
     subjects = [review.name, duplicate["patient_id"], staying["patient_id"], saved["relationship_work"]]
     if review.state != "pending":
         _visible_route(actor, review, offices, set(), [])
-        if actor.roster_id == review.decider_roster and digest == review.decision_digest:
+        if review.state == "approved" and actor.roster_id == review.decider_roster and digest == review.decision_digest:
             return audit.read_event_after(
                 practice, review.decision_event, action="retire_duplicate", subjects=subjects,
             )["receipt"]
         raise ApiFault(409, "stale_revision")
 
     basis, blocker, affected, edges, source = _current(practice, duplicate, staying, action, tokens)
-    route = _visible_route(actor, review, offices, affected, edges)
-    if route.owner != actor.roster_id or route.mode not in {"independent", "one_person"}:
-        raise ApiFault(409, "action_held")
+    route = _decision_route(actor, review, offices, affected, edges)
+    state = _work_state(practice, saved)
+    if not state:
+        return _hold(actor, action, "relationship_review_required", tokens=tokens, request_id=request_id)
+    if state != "open":
+        raise ApiFault(409, "stale_revision")
     if blocker:
         return _hold(actor, action, blocker, tokens=tokens, request_id=request_id,
                      owner=review.proposer_roster, evidence=source)
-    revision = opaque_id(payload["review_revision"])
-    proof = tokens.open(payload["comparison"], KIND, _scope(actor))
-    if (revision != review.revision or basis != saved["basis"]
-            or proof != {"review_id": review.name, "revision": revision, "basis": basis}):
+    if not _matches_comparison(actor, review, saved, basis, payload, tokens):
         return _hold(actor, action, "stale_revision", tokens=tokens, request_id=request_id, owner=review.proposer_roster)
-    work = frappe.db.get_value(WORK, {
-        "practice": practice, "name": saved["relationship_work"], "kind": "relationship_review",
-        "duplicate_patient": duplicate["patient_id"], "staying_patient": staying["patient_id"],
-    }, "name", for_update=True)
-    if not work:
-        return _hold(actor, action, "relationship_review_required", tokens=tokens, request_id=request_id)
+    work = saved["relationship_work"]
 
     change = {"active": 0, "deactivated_on": action["effective_on"], "deactivation_reason": "duplicate",
               "reactivated_on": None, "revision_token": uuid4().hex}
@@ -285,10 +401,7 @@ def retire(payload, practice, request_id, *, tokens):
         after={"receipt": receipt, "source_evidence": source, "basis": basis,
                "route": route.mode, "roster": route.roster_evidence},
     )
-    frappe.db.set_value(REVIEW, review.name, {
-        "state": "approved", "revision": uuid4().hex, "route": route.mode, "owner_roster": route.owner,
-        "decider_roster": actor.roster_id, "decision_digest": digest, "decision_event": event,
-    })
+    _finish(review, actor, route, "approved", digest, event)
     if route.mode == "one_person":
         reviews.create_accountant_notice(review, actor, route, request_id, subject_role=KIND)
     return receipt
@@ -299,7 +412,7 @@ def list_reviews(payload, practice, request_id, *, tokens):
     actor = _actor(practice)
 
     def project(row):
-        _, saved, duplicate, staying, offices = _load(actor, row.name, tokens)
+        _, saved, duplicate, staying, offices = _load(actor, row.name, tokens, pending_only=True)
         _, _, affected, edges, _ = _current(practice, duplicate, staying, saved["action"], tokens)
         route = _visible_route(actor, row, offices, affected, edges)
         return {**reviews.review_summary(row, route), "kind": KIND}

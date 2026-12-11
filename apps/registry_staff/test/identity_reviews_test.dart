@@ -37,8 +37,9 @@ http.Response reply(Record result) => http.Response(
 
 Future<void> openWorkspace(
   WidgetTester tester,
-  http.Response Function(String, Record) dispatch,
-) async {
+  http.Response Function(String, Record) dispatch, {
+  bool canReviewIdentity = true,
+}) async {
   tester.view.physicalSize = const Size(1200, 1400);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
@@ -55,7 +56,7 @@ Future<void> openWorkspace(
             'office_id': 'synthetic-office',
             'office_label': 'Synthetic Office',
             'can_search': false,
-            'can_review_identity': true,
+            'can_review_identity': canReviewIdentity,
             'can_read_split_reviews': true,
             'can_retire_duplicates': true,
           },
@@ -87,6 +88,115 @@ Future<void> tap(WidgetTester tester, String text) async {
 }
 
 void main() {
+  for (final canLink in [false, true]) {
+    testWidgets(
+      'declining retirement keeps link correction separate, link grant $canLink',
+      (tester) async {
+        const review = {
+          'kind': 'duplicate_retirement',
+          'review_id': 'synthetic-disputed',
+        };
+        const people = [
+          {
+            'party_id': 'left',
+            'legal_name': {'single': 'Synthetic Rowan'},
+            'birth_date': '1974-02-05',
+            'role_kinds': ['patient'],
+          },
+          {
+            'party_id': 'right',
+            'legal_name': {'single': 'Synthetic Arden'},
+            'birth_date': '1991-10-12',
+            'role_kinds': ['patient'],
+          },
+        ];
+        final writes = <Record>[];
+        await openWorkspace(tester, (operation, payload) {
+          switch (operation) {
+            case 'list_duplicate_reviews':
+              return reply({
+                'items': [if (writes.isEmpty) review],
+              });
+            case 'read_review':
+              return reply({
+                ...review,
+                'review_revision': 'pending-version',
+                'effective_on': '2026-01-04',
+                'duplicate': {...people[0], 'patient_id': 'first'},
+                'staying': {...people[1], 'patient_id': 'second'},
+                'can_decide': true,
+                'comparison': 'proof',
+              });
+            case 'decide_review':
+              writes.add(payload);
+              return reply({...review, 'status': 'rejected'});
+            case 'list_active_identity_links':
+              expect(canLink, isTrue);
+              expect(payload['patient_id'], 'first');
+              return reply({
+                'items': [
+                  {
+                    'edge_id': 'edge',
+                    'edge_revision': 'edge-v1',
+                    'parties': people,
+                  },
+                ],
+              });
+            case 'open_review':
+              writes.add(payload);
+              return reply({'review_id': 'ending-review'});
+            default:
+              throw StateError(operation);
+          }
+        }, canReviewIdentity: canLink);
+        await tap(tester, 'Duplicate retirement reviews');
+        await tap(tester, 'Compare records');
+        expect(find.text('Synthetic Rowan'), findsOneWidget);
+        expect(find.text('Synthetic Arden'), findsOneWidget);
+        expect(find.text('Birth date 1974-02-05'), findsOneWidget);
+        expect(find.text('Birth date 1991-10-12'), findsOneWidget);
+        await tap(tester, 'Decline retirement');
+        expect(writes.single, {
+          ...review,
+          'practice_id': 'synthetic-practice',
+          'review_revision': 'pending-version',
+          'comparison': 'proof',
+          'decision': 'reject',
+        });
+        expect(find.text('Approve retirement'), findsNothing);
+        expect(find.text('Decline retirement'), findsNothing);
+        expect(find.textContaining('Retirement declined.'), findsOneWidget);
+        expect(find.textContaining('Retirement approved'), findsNothing);
+        if (!canLink) {
+          expect(find.text('Review active links'), findsNothing);
+          return;
+        }
+        await tap(tester, 'Review active links');
+        await tap(tester, 'Propose ending');
+        await tap(tester, 'Ending reason');
+        await tap(tester, 'Link was mistaken');
+        await tester.enterText(
+          find.byType(TextField).last,
+          'verified-distinct',
+        );
+        await tester.pumpAndSettle();
+        await tap(tester, 'Submit identity review');
+        expect(writes, hasLength(2));
+        expect(writes.last, {
+          'kind': 'same_person_end',
+          'practice_id': 'synthetic-practice',
+          'proposed_action': {
+            'edge_id': 'edge',
+            'expected_revision': 'edge-v1',
+            'reason_code': 'mistaken',
+            'source_ref': 'verified-distinct',
+          },
+        });
+        expect(find.text('Review ending-r submitted.'), findsOneWidget);
+      },
+    );
+  }
+
   for (final reviewer in [false, true]) {
     testWidgets(
       'duplicate retirement uses current signing eligibility: $reviewer',
@@ -157,6 +267,7 @@ void main() {
         expect(find.text('Effective date 2026-01-04'), findsOneWidget);
         if (!reviewer) {
           expect(find.text('Approve retirement'), findsNothing);
+          expect(find.text('Decline retirement'), findsNothing);
           expect(writes, isEmpty);
           return;
         }

@@ -63,6 +63,7 @@
       "fieldname": "state",
       "fieldtype": "Select",
       "label": "Status",
+      "description": "Resolved relationship reviews cannot authorize a later retirement.",
       "options": "open\nresolved",
       "reqd": 1,
       "search_index": 1

@@ -193,6 +193,8 @@ LINK_RACE_NAME = {"single": "Synthetic Identity Link Race Guarantor"}
 BROWSER_REVIEW_NAME = {"single": "Synthetic Identity Review Jordan"}
 BROWSER_REVIEW_PATIENT = "synthetic-browser-identity-patient"
 BROWSER_REVIEW_GUARANTOR = "synthetic-browser-identity-guarantor"
+MISTAKEN_FIRST = "synthetic-distinct-first"
+MISTAKEN_SECOND = "synthetic-distinct-second"
 DUPLICATE_RECORD = "synthetic-retirement-duplicate"
 STAYING_RECORD = "synthetic-retirement-staying"
 BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
@@ -1479,12 +1481,15 @@ if __name__ == PROBE_MODULE:
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
         elif action in {"seed-duplicate-retirement", "seed-solo-retirement", "seed-browser-retirement",
-                        "seed-boundary-effects"}:
+                        "seed-boundary-effects", "seed-mistaken-retirement"}:
             from open_practice.registry.patients import parse_identity
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             office = frappe.db.get_value("Registry Practice", practice, "primary_office")
             role_fixtures = {
+                "seed-mistaken-retirement": (
+                    (MISTAKEN_FIRST, "Synthetic Rowan"), (MISTAKEN_SECOND, "Synthetic Arden"),
+                ),
                 "seed-duplicate-retirement": (
                     (DUPLICATE_RECORD, "Synthetic Retired Duplicate"), (STAYING_RECORD, "Synthetic Retired Duplicate"),
                 ),
@@ -1500,7 +1505,8 @@ if __name__ == PROBE_MODULE:
                 ),
             }
             for patient, name in role_fixtures[action]:
-                identity = parse_identity({"single": name}, SYNTHETIC_DOB)
+                birth = {MISTAKEN_FIRST: "1974-02-05", MISTAKEN_SECOND: "1991-10-12"}.get(patient, SYNTHETIC_DOB)
+                identity = parse_identity({"single": name}, birth)
                 insert_fixture(frappe, "Registry Party", patient + "-party", practice=practice, kind="person",
                                legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
                                birth_date=identity["birth_date"])
@@ -1515,18 +1521,19 @@ if __name__ == PROBE_MODULE:
                                    active=1)
         elif action in {"retirement-evidence", "retirement-pending", "retirement-conflict",
                         "retirement-uncharged", "retirement-unbilled", "retirement-clear", "solo-retirement-evidence",
-                        "browser-retirement-evidence"}:
+                        "browser-retirement-evidence", "mistaken-retirement-evidence"}:
             from open_practice.registry.dependencies import EVIDENCE
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             evidence_roles = {
+                "mistaken-retirement-evidence": (MISTAKEN_FIRST, MISTAKEN_SECOND),
                 "retirement-evidence": (DUPLICATE_RECORD, STAYING_RECORD),
                 "solo-retirement-evidence": (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD),
                 "browser-retirement-evidence": (BROWSER_DUPLICATE_RECORD, BROWSER_STAYING_RECORD),
             }
             if action in evidence_roles:
                 for index, patient in enumerate(evidence_roles[action]):
-                    remaining = index == 1
+                    remaining = index == 1 and action != "mistaken-retirement-evidence"
                     insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
                                    source_ref="synthetic-controlled-retirement", valid_until=datetime(2099, 1, 1),
                                    ehr_state="active" if remaining else "none",
@@ -1758,6 +1765,8 @@ if __name__ == PROBE_MODULE:
             assert review.proposer_roster == "synthetic-registered-practice-roster"
             assert review.decider_roster == "synthetic-registered-practice-reader"
             audit.verify_practice(practice)
+        elif action == "inspect-mistaken-retirement":
+            verify_mistaken_retirement(frappe, audit, patient_id)
         elif action == "inspect-duplicate-retirement":
             from open_practice.frappe_session_desk import APPOINTMENT
             from open_practice.registry.dependencies import EVIDENCE
@@ -2480,6 +2489,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_linked_role_guard(registrar, office_staff, setup_only, role_reader, own_staff, manager)
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
+    check_mistaken_retirement(registrar, office_staff, role_reader, manager)
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
     check_retired_encounter_charge(registrar, role_reader, manager)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
@@ -4480,6 +4490,164 @@ def api_error(session, operation, request, *, status, code, key=None):
     assert "Évidence" not in rendered and SYNTHETIC_DOB not in rendered
     assert SYNTHETIC_CORRECTED_DOB not in rendered, "Error echoed a patient value."
     return message
+
+
+def verify_mistaken_retirement(frappe, audit, review_id):
+    practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+    review = frappe.get_doc("Registry Person Link Review", review_id)
+    assert (review.practice, review.kind, review.state, review.route) == (
+        practice, "duplicate_retirement", "rejected", "independent",
+    )
+    assert review.decider_roster == "synthetic-registered-practice-reader"
+    parallel = frappe.get_all("Registry Person Link Review", filters={
+        "practice": practice, "kind": "duplicate_retirement", "state": "superseded",
+        "decision_event": review.decision_event,
+    }, fields=["name", "decider_roster"])
+    proposal = audit.read_event_after(
+        practice, review.proposal_event, action="open_duplicate_retirement",
+        subjects=[review.name, review.party_a, review.party_b],
+    )
+    event = audit.read_event_after(
+        practice, review.decision_event, action="decline_duplicate_retirement",
+        subjects=[review_id, MISTAKEN_FIRST, MISTAKEN_SECOND, proposal["relationship_work"]],
+    )
+    assert sorted(row.name for row in parallel) == event["superseded_reviews"]
+    assert parallel and all(not row.decider_roster for row in parallel)
+    edge, = frappe.get_all("Registry Same Person Edge", filters={
+        "practice": practice, "party_a": MISTAKEN_FIRST + "-party", "party_b": MISTAKEN_SECOND + "-party",
+    }, fields=["name", "signer", "ended_at", "end_signer", "end_reason"])
+    assert edge.signer == GUARANTOR_READER_BINDING and edge.signer != review.decider_roster
+    assert edge.ended_at and edge.end_reason == "mistaken" and edge.end_signer
+    split, = frappe.get_all("Registry Split Review", filters={"practice": practice, "edge": edge.name},
+                            fields=["name", "state", "ending_review"])
+    assert split.state == "pending"
+    assert frappe.db.get_value("Registry Person Link Review", split.ending_review, "proposer_roster") == (
+        review.decider_roster
+    )
+    from open_practice.registry import same_person
+
+    patients = [MISTAKEN_FIRST, MISTAKEN_SECOND]
+    parties = {key + "-party" for key in patients}
+    pair, = frappe.get_all("Registry Pair Protection", filters={"practice": practice, "split_review": split.name},
+                           fields=["party_a", "party_b", "state", "charge_state"])
+    assert {pair.party_a, pair.party_b} == parties and (pair.state, pair.charge_state) == ("open", "held")
+    for party in parties:
+        assert same_person.members(practice, party) == {party}
+        assert same_person.protected_members(practice, party) == parties
+    work = frappe.get_all("Registry Duplicate Work", filters={
+        "practice": practice, "kind": "relationship_review", "duplicate_patient": ["in", patients],
+        "staying_patient": ["in", patients],
+    }, fields=["state", "duplicate_patient"])
+    assert {row.duplicate_patient for row in work} == set(patients) and all(row.state == "resolved" for row in work)
+    assert not frappe.db.exists("Registry Gateway Handoff", {
+        "practice": practice, "duplicate_patient": ["in", [MISTAKEN_FIRST, MISTAKEN_SECOND]],
+    })
+    events = [json.loads(raw) if isinstance(raw, str) else raw for raw in frappe.get_all(
+        "Registry Audit Event", filters={"practice": practice}, pluck="metadata",
+    )]
+    decisions = [item for item in events if review_id in item["subjects"]]
+    refusal, = [item for item in decisions if item["action"] == "decline_duplicate_retirement"]
+    assert refusal["event_id"] == review.decision_event and refusal["actor_id"] == review.decider_roster
+    assert not any(item["action"] == "retire_duplicate" for item in decisions)
+    audit.verify_practice(practice)
+
+
+def check_mistaken_retirement(registrar, verifier, link_signer, manager):
+    """PR-15-L344. The second human refuses retirement before a separately reviewed ending."""
+    scope = {"practice_id": json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))["practice_id"]}
+    run_audit_fixture(manager, "seed-mistaken-retirement")
+    run_audit_fixture(manager, "mistaken-retirement-evidence")
+
+    def sign_link_change(proposer, kind, proposal):
+        base = {**scope, "kind": kind}
+        opened = api_ok(proposer, "open_review", {**base, "proposed_action": proposal},
+                        key="synthetic-distinct-" + kind)
+        target = {**base, "review_id": opened["review_id"]}
+        detail = api_ok(link_signer, "read_review", target)
+        assert detail["can_decide"] and detail["route"] == "independent"
+        return api_ok(link_signer, "decide_review", {
+            **target, "review_revision": detail["review_revision"], "comparison": detail["comparison"],
+            "decision": "approve", "confirmed_evidence": True,
+        })
+
+    link = sign_link_change(registrar, "same_person_link", {
+        "party_ids": [MISTAKEN_FIRST + "-party", MISTAKEN_SECOND + "-party"],
+        "source_ref": "synthetic-mistaken-original",
+    })
+    action = {"duplicate_patient_id": MISTAKEN_FIRST, "staying_patient_id": MISTAKEN_SECOND,
+              "expected_duplicate_revision": "synthetic-retirement-initial",
+              "expected_staying_revision": "synthetic-retirement-initial", "effective_on": "2025-06-01"}
+    kind = {**scope, "kind": "duplicate_retirement"}
+    opened = api_ok(registrar, "open_review", {**kind, "proposed_action": action}, key="synthetic-distinct-retire")
+    target = {**kind, "review_id": opened["review_id"]}
+    api_error(link_signer, "read_review", target, status=404, code="not_found")
+    detail = api_ok(verifier, "read_review", target)
+    assert detail["can_decide"] and detail["route"] == "independent"
+    for side, key, name, birth in (
+        ("duplicate", MISTAKEN_FIRST, "Synthetic Rowan", "1974-02-05"),
+        ("staying", MISTAKEN_SECOND, "Synthetic Arden", "1991-10-12"),
+    ):
+        assert detail[side]["patient_id"] == key and detail[side]["active"]
+        assert detail[side]["legal_name"] == {"single": name} and detail[side]["birth_date"] == birth
+    proof = {**scope, "review_id": opened["review_id"], "review_revision": detail["review_revision"],
+             "comparison": detail["comparison"]}
+
+    def open_work():
+        ids, query = set(), scope
+        while True:
+            page = api_ok(registrar, "list_duplicate_work", query)
+            ids.update(row["work_id"] for row in page["items"])
+            if not page["next_cursor"]:
+                return ids
+            query = {**scope, "after": page["next_cursor"]}
+
+    # Both choices of surviving record may already be on another reviewer's screen.
+    parallel = []
+    work_ids = {opened["relationship_work_id"]}
+    reverse = {**action, "duplicate_patient_id": MISTAKEN_SECOND, "staying_patient_id": MISTAKEN_FIRST}
+    for index, proposed in enumerate((action, reverse)):
+        other = api_ok(registrar, "open_review", {**kind, "proposed_action": proposed},
+                       key=f"synthetic-distinct-parallel-{index}")
+        work_ids.add(other["relationship_work_id"])
+        other_target = {**kind, "review_id": other["review_id"]}
+        pending = api_ok(verifier, "read_review", other_target)
+        assert pending["can_decide"] and pending["comparison"]
+        parallel.append((other_target, {
+            **scope, **proposed, "review_id": other["review_id"], "confirmed_comparison": True,
+            "review_revision": pending["review_revision"], "comparison": pending["comparison"],
+        }))
+    assert len(work_ids) == 2 and work_ids <= open_work()
+    refusal = {**proof, "kind": "duplicate_retirement", "decision": "reject"}
+    declined = api_ok(verifier, "decide_review", refusal)
+    assert declined["status"] == "rejected" and api_ok(verifier, "decide_review", refusal) == declined
+    assert work_ids.isdisjoint(open_work())
+    retired_requests = {opened["review_id"]}
+    for index, (other_target, other_command) in enumerate(parallel):
+        api_error(verifier, "retire_duplicate", other_command, status=409, code="stale_revision",
+                  key=f"synthetic-distinct-parallel-approval-{index}")
+        blocked = api_ok(verifier, "read_review", other_target)
+        assert blocked["status"] == "superseded" and blocked["stale_proposal"]
+        assert not blocked["can_decide"] and not blocked["comparison"]
+        retired_requests.add(other_target["review_id"])
+    assert not any(row["review_id"] in retired_requests
+                   for row in api_ok(verifier, "list_duplicate_reviews", scope)["items"])
+    api_error(verifier, "retire_duplicate", {**proof, **action, "confirmed_comparison": True},
+              status=409, code="stale_revision", key="synthetic-distinct-late-approval")
+    patient = {**scope, "patient_id": MISTAKEN_FIRST}
+    edge, = api_ok(verifier, "list_active_identity_links", patient)["items"]
+    assert edge["edge_id"] == link["edge_id"] and edge["edge_revision"] == link["edge_revision"]
+    ended = sign_link_change(verifier, "same_person_end", {
+        "edge_id": edge["edge_id"], "expected_revision": edge["edge_revision"],
+        "reason_code": "mistaken", "source_ref": "synthetic-distinct-correction",
+    })
+    assert ended["status"] == "approved" and ended["split_review_id"]
+    assert not api_ok(verifier, "list_active_identity_links", patient)["items"]
+    for key in (MISTAKEN_FIRST, MISTAKEN_SECOND):
+        current = api_ok(registrar, "read_patient", {**scope, "patient_id": key})
+        assert current["active"] and current["revision"] == "synthetic-retirement-initial"
+        assert current["party_id"] == key + "-party" and not current.get("deactivated_on")
+    run_audit_fixture(manager, "inspect-mistaken-retirement", patient_id=opened["review_id"])
+    print("PASS: Second reviewer declined retirement, mistaken link ended, both patients active and split protected")
 
 
 def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, manager):

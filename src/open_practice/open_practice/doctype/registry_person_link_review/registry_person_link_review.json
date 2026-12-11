@@ -99,7 +99,7 @@
       "fieldname": "state",
       "label": "Review State",
       "fieldtype": "Select",
-      "options": "pending\napproved\nrejected",
+      "options": "pending\napproved\nrejected\nsuperseded",
       "reqd": 1
     },
     {

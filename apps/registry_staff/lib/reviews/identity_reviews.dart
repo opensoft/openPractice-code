@@ -128,6 +128,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                 ? _split
                 : item['kind'] as String,
             reviewId: item['review_id'] as String,
+            canReviewLinks: widget.canComparePairs,
             onAccessLost: _clear,
           ),
         ),
@@ -233,6 +234,7 @@ class _IdentityComparison extends StatefulWidget {
     required this.reviewId,
     required this.onAccessLost,
     this.pairId,
+    this.canReviewLinks = false,
   });
 
   final RegistryApi api;
@@ -240,6 +242,7 @@ class _IdentityComparison extends StatefulWidget {
   final String kind;
   final String reviewId;
   final String? pairId;
+  final bool canReviewLinks;
   final VoidCallback onAccessLost;
 
   @override
@@ -329,7 +332,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
 
   Future<void> _decide(String decision) => _run(() async {
     final reviewed = details!;
-    final result = retirement
+    final result = retirement && decision == 'approve'
         ? await _approveRetirement(reviewed)
         : await _decideIdentity(reviewed, decision);
     if (!mounted) return;
@@ -387,6 +390,31 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     });
   }
 
+  void _clearComparison() {
+    if (mounted) {
+      setState(() {
+        details = null;
+        receipt = null;
+        accessLost = true;
+      });
+    }
+    widget.onAccessLost();
+  }
+
+  void _reviewLinks(Record row) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => IdentityReviews(
+          api: widget.api,
+          practiceId: widget.practiceId,
+          page: IdentityPage.links,
+          patientId: (row['duplicate'] as Record)['patient_id'] as String,
+          onAccessLost: _clearComparison,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openPair(Record pair) async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -396,14 +424,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           kind: _split,
           reviewId: widget.reviewId,
           pairId: pair['pair_id'] as String,
-          onAccessLost: () {
-            if (mounted)
-              setState(() {
-                details = null;
-                accessLost = true;
-              });
-            widget.onAccessLost();
-          },
+          onAccessLost: _clearComparison,
         ),
       ),
     );
@@ -429,6 +450,9 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
       return value['charge_state'] == 'held'
           ? '$outcome Charge protection remains held.'
           : '$outcome Listed charge work returned to finalization.';
+    }
+    if (retirement && value['status'] == 'rejected') {
+      return 'Retirement declined. This decision keeps both records and their identity link unchanged.';
     }
     if (retirement) return 'Retirement approved for ${value['effective_on']}.';
     if (value['status'] == 'rejected') return 'Review declined.';
@@ -541,13 +565,18 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
                     : 'Approve link',
               ),
             ),
-            if (!retirement)
-              OutlinedButton(
-                onPressed: busy
-                    ? null
-                    : () => _decide(split ? 'retain' : 'reject'),
-                child: Text(split ? 'Keep pair protections' : 'Decline review'),
+            OutlinedButton(
+              onPressed: busy
+                  ? null
+                  : () => _decide(split ? 'retain' : 'reject'),
+              child: Text(
+                split
+                    ? 'Keep pair protections'
+                    : retirement
+                    ? 'Decline retirement'
+                    : 'Decline review',
               ),
+            ),
           ],
         ),
       ],
@@ -585,6 +614,20 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
                 _receiptMessage(saved),
                 style: Theme.of(context).textTheme.titleMedium,
               ),
+            if (retirement &&
+                details != null &&
+                (receipt ?? details)?['status'] == 'rejected') ...[
+              if (receipt == null) Text(_receiptMessage(details!)),
+              if (widget.canReviewLinks)
+                TextButton(
+                  onPressed: busy ? null : () => _reviewLinks(details!),
+                  child: const Text('Review active links'),
+                )
+              else
+                const Text(
+                  'Ask an identity reviewer to check any mistaken link.',
+                ),
+            ],
           ],
         ),
       ),

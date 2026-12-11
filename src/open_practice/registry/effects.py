@@ -22,8 +22,20 @@ def record_duplicate_work(actor, patient_roles, code, *, tokens, request_id, own
     duplicate, staying = patient_roles
     # The EHR conflict belongs to the pair, whichever patient was selected for retirement.
     targets = sorted((duplicate, staying)) if kind == "ehr_identity_conflict" else [duplicate, staying]
-    name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, code, targets])
-    if not frappe.db.exists(DUPLICATE_WORK, name):
+    if kind == "relationship_review":
+        # Proposals share open work under the practice lock. Never revive a
+        # resolved ID, which would also revive every earlier comparison.
+        name = frappe.db.get_value(DUPLICATE_WORK, {
+            "practice": actor.practice_id, "kind": kind, "state": "open",
+            "duplicate_patient": duplicate, "staying_patient": staying,
+        }, "name", for_update=True)
+        create = not name
+        if create:
+            name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, targets, request_id])
+    else:
+        name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, code, targets])
+        create = not frappe.db.exists(DUPLICATE_WORK, name)
+    if create:
         frappe.get_doc({
             "doctype": DUPLICATE_WORK, "practice": actor.practice_id, "duplicate_patient": duplicate,
             "staying_patient": staying, "kind": kind, "reason_code": code,

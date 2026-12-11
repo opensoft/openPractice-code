@@ -324,11 +324,11 @@ def save_session_booking(reference, booking):
         patient_key = "registry_patient" if "registry_practice" in booking else "patient"
         filters = {**scope, **{key: booking[key] for key in (patient_key, "location", "mode", "day")},
                    "slot": ["like", f"{booking['slot']}%"]}
-        matches = [row for row in _all(APPOINTMENT, fields, filters=filters)
+        matches = [row.name for row in _all(APPOINTMENT, ("slot",), filters=filters)
                    if local_booking_minute(row.slot) == booking["slot"]]
         if len(matches) > 1:
             raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
-        existing = matches[0] if matches else None
+        existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields) if matches else None
     if existing:
         saved = {key: existing[key] or None for key in booking}
         saved.update(day=str(existing.day), slot=local_booking_minute(existing.slot),

@@ -66,14 +66,23 @@ def manager(practice, *, for_update=False):
 def _recipients(practice, *, user=None, for_update=False):
     import frappe
 
+    filters = {"practice": practice, "active": 1}
+    if user is not None:
+        filters["user"] = user
     bindings = frappe.db.get_values(
-        "Registry Roster Binding", {"practice": practice, "active": 1, "actor_kind": "human"},
-        ["name", "user", "party_id"], as_dict=True, order_by="name asc", for_update=for_update,
+        "Registry Roster Binding", filters,
+        ["name", "user", "party_id", "actor_kind"], as_dict=True, order_by="name asc", for_update=for_update,
     )
     counts = {}
     for row in bindings:
-        counts[row.user] = counts.get(row.user, 0) + 1
-    candidates = {row.name: row for row in bindings if counts[row.user] == 1 and (user is None or user == row.user)}
+        key = row.user.casefold()
+        counts[key] = counts.get(key, 0) + 1
+    # A second binding of any kind makes the login ambiguous.
+    candidates = {
+        row.name: row for row in bindings
+        if counts[row.user.casefold()] == 1 and row.actor_kind == "human" and row.party_id
+        and (user is None or user == row.user)
+    }
     if not candidates:
         return {}
     enabled = {row[0] for row in frappe.db.get_values(

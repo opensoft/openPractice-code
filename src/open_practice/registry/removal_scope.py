@@ -22,7 +22,7 @@ def _party_roles(practice, party, patient_id):
         "practice": practice, "guarantor_party": party, "patient": ["!=", patient_id],
     }):
         yield "guarantor"
-    if _rows("Registry Roster Binding", {"practice": practice, "party_id": party}):
+    if _rows("Registry Roster Binding", {"practice": practice, "party_id": party, "actor_kind": "human"}):
         yield "staff"
     if _rows(owner_links.OWNER_LINK, {"practice": practice, "owner_party": party}):
         yield "owner"

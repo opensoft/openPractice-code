@@ -75,7 +75,7 @@ def authority_roster(practice, office, *, may_act=None, practice_grant_first=Fal
             and same_person.protected_members(practice, row.party_id).isdisjoint(parties.keys() - {row.party_id})
         )
         roster.append(AuthorityMember(
-            row.name, row.party_id, row.actor_kind, roles,
+            row.name, row.party_id if row.actor_kind == "human" else None, row.actor_kind, roles,
             act_role=role, accountant=accountant, sponsor=row.sponsor_roster,
         ))
     return roster

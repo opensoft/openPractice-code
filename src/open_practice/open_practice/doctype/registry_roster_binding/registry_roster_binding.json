@@ -33,7 +33,7 @@
       "fieldname": "party_id",
       "fieldtype": "Data",
       "label": "Party ID",
-      "reqd": 1
+      "mandatory_depends_on": "eval:doc.actor_kind == 'human'"
     },
     {
       "fieldname": "actor_kind",

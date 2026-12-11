@@ -56,6 +56,21 @@ class FrappeContextTests(TestCase):
         self.assertEqual((actor.roster_id, actor.role, actor.office_id),
                          ("synthetic-roster", "registrar", self.office))
 
+    def test_nonhuman_binding_is_denied_before_staff_grant_lookup(self):
+        for kind in ("agent", "integration"):
+            for locked in (False, True):
+                with self.subTest(kind=kind, locked=locked):
+                    self.frappe.db.get_value.side_effect = [1, self.office]
+                    lookup = self.frappe.db.get_values if locked else self.frappe.get_all
+                    lookup.reset_mock()
+                    lookup.side_effect = [[dict(self.binding, actor_kind=kind, party_id=None)], [self.grant]]
+                    with self.assertRaises(RegistryAccessDenied):
+                        frappe_context.resolve_staff_actor(
+                            self.user, practice_id=self.practice, capability=self.capability,
+                            office_id=self.office, for_update=locked,
+                        )
+                    self.assertEqual(lookup.call_count, 1)
+
     def test_inactive_practice_stops_before_roster_lookup(self):
         self.frappe.db.get_value.side_effect = [0]
         with self.assertRaises(RegistryAccessDenied):

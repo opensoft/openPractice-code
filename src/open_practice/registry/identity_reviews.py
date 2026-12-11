@@ -232,7 +232,9 @@ def _party_side(practice, row, patients):
         role_kinds.append("patient")
     if frappe.db.exists("Registry Guarantor Account", {"practice": practice, "party": row.name}):
         role_kinds.append("guarantor")
-    if frappe.db.exists("Registry Roster Binding", {"practice": practice, "party_id": row.name, "active": 1}):
+    if frappe.db.exists("Registry Roster Binding", {
+        "practice": practice, "party_id": row.name, "actor_kind": "human", "active": 1,
+    }):
         role_kinds.append("staff")
     return {"party_id": row.name, "legal_name": json.loads(row.legal_name_json),
             "birth_date": str(row.birth_date) if row.birth_date else None, "role_kinds": role_kinds}

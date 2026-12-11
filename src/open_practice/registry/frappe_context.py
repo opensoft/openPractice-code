@@ -52,7 +52,7 @@ def resolve_staff_actor(
             "Registry Roster Binding", filters=binding_filters,
             fields=binding_fields, limit_page_length=2,
         )
-    if len(bindings) != 1:
+    if len(bindings) != 1 or bindings[0].get("actor_kind") != "human":
         raise RegistryAccessDenied(DENIED)
 
     binding = bindings[0]

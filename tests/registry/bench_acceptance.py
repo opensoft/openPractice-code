@@ -293,6 +293,64 @@ def verify_registry_schema(frappe):
     print("PASS: Installed registry schema preserves lookup indexes and private DocType defaults")
 
 
+def seed_staff_party(frappe, practice, party, label, *, birth_date=None):
+    from open_practice.registry.patients import parse_party_name
+
+    person = parse_party_name({"single": label})
+    insert_fixture(
+        frappe, "Registry Party", party, practice=practice, kind="person",
+        legal_name_json=json.dumps(person["legal_name"]), legal_name_key=person["match_key"],
+        birth_date=birth_date,
+    )
+
+
+def verify_nonhuman_roster(frappe, must_deny):
+    """PR-15 checks the registry boundary on the disposable site only."""
+    doctype = "Registry Roster Binding"
+    parties = set(frappe.get_all("Registry Party", pluck="name"))
+    frappe.db.savepoint("synthetic_roster")
+    try:
+        human = frappe.get_doc(doctype, BINDING_A)
+        original = human.party_id
+        human.party_id = original.swapcase()
+        assert human.party_id != original
+        try:
+            human.save(ignore_permissions=True)
+        except frappe.ValidationError as error:
+            assert "person in this practice" in str(error)
+        else:
+            raise AssertionError("A differently spelled ID could bypass own-record review.")
+        assert frappe.get_doc(doctype, BINDING_A).party_id == original
+
+        # Use existing unbound logins so rollback leaves no User after-commit work.
+        for kind, user in (("agent", SETUP_ONLY), ("integration", DESK_ONLY)):
+            assert not frappe.db.exists(doctype, {"practice": PRACTICE_A, "user": user})
+            name = f"synthetic-{kind}-binding"
+            insert_fixture(
+                frappe, doctype, name, user=user, practice=PRACTICE_A, actor_kind=kind,
+                sponsor_roster=BINDING_A, active=1,
+            )
+            entry = frappe.get_doc(doctype, name)
+            assert entry.actor_kind == kind and not entry.party_id and entry.sponsor_roster == BINDING_A
+            assert set(frappe.get_all("Registry Party", pluck="name")) == parties
+            insert_fixture(
+                frappe, "Registry Staff Grant", f"{name}-grant", roster_binding=name,
+                role=ROLE, capability=CAPABILITY, office=OFFICE_A, active=1,
+            )
+            must_deny(f"{kind} using a human staff grant", user=user)
+            entry.party_id = FIXTURE_PRACTICE_A["party"]
+            try:
+                entry.save(ignore_permissions=True)
+            except frappe.ValidationError as error:
+                assert "cannot reference a party" in str(error)
+            else:
+                raise AssertionError("A nonhuman binding borrowed a human party.")
+            assert not frappe.get_doc(doctype, name).party_id
+    finally:
+        frappe.db.rollback(save_point="synthetic_roster")
+    print("PASS: Agent and integration bindings created no parties and could not use staff grants")
+
+
 def seed(site, sites_path, idle_expiry):
     """Use real Frappe document validation and the running site database."""
     import frappe
@@ -344,6 +402,7 @@ def seed(site, sites_path, idle_expiry):
             (BINDING_B, OTHER_REGISTRAR, PRACTICE_B, FIXTURE_PRACTICE_B["party"]),
             (OFFICE_BINDING, OFFICE_REGISTRAR, PRACTICE_A, "synthetic-qa-office-party"),
         ):
+            seed_staff_party(frappe, practice, party_id, f"Synthetic Staff {binding}")
             insert_fixture(
                 frappe,
                 "Registry Roster Binding",
@@ -460,6 +519,7 @@ def seed(site, sites_path, idle_expiry):
                 return
             raise AssertionError(f"Database authorization did not refuse {label}.")
 
+        verify_nonhuman_roster(frappe, must_deny)
         assert resolve().role == ROLE
         assert resolve(user=OTHER_REGISTRAR, practice=PRACTICE_B, office=OFFICE_B).role == ROLE
         must_deny("a different practice", practice=PRACTICE_B, office=OFFICE_B)
@@ -559,9 +619,12 @@ def verify_setup_binding(site, sites_path):
             raise AssertionError("Practice setup alone granted registry access.")
 
         # This explicit grant is part of the synthetic fixture, independent of setup and migration.
+        seed_staff_party(frappe, scope.name, OWNER_MANAGER_PARTY, "Synthetic Manager Owner", birth_date=SYNTHETIC_DOB)
+        seed_staff_party(frappe, scope.name, "synthetic-reader-actor", "Synthetic Office Reader")
+        seed_staff_party(frappe, scope.name, "synthetic-guarantor-reader-actor", "Synthetic Guarantor Reader")
         roster = insert_fixture(
             frappe, "Registry Roster Binding", "synthetic-registered-practice-roster",
-            user=REGISTRAR, practice=scope.name, party_id="synthetic-registered-practice-actor",
+            user=REGISTRAR, practice=scope.name, party_id=OWNER_MANAGER_PARTY,
             actor_kind="human", active=1,
         )
         for capability, office in (
@@ -700,17 +763,10 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", AUTHORITY_STAFF_GRANT,
                        roster_binding=AUTHORITY_ACCOUNTANT, role="front_desk",
                        capability="patient.read", office=AUTHORITY_OFFICE, active=0)
-        for practice_id, party_id, roster_id, label in (
-            (scope.name, "synthetic-registered-practice-actor", roster.name, "Synthetic Manager Owner"),
-            (fresh.name, OWNER_SOLE_PARTY, OWNER_SOLE_ROSTER, "Synthetic Sole Owner"),
-        ):
-            owner = parse_identity({"single": label}, SYNTHETIC_DOB)
-            insert_fixture(frappe, "Registry Party", party_id, practice=practice_id, kind="person",
-                           legal_name_json=json.dumps(owner["legal_name"]), legal_name_key=owner["match_key"],
-                           birth_date=owner["birth_date"])
-            if practice_id == fresh.name:
-                insert_fixture(frappe, "Registry Roster Binding", roster_id, user=REGISTRAR,
-                               practice=practice_id, party_id=party_id, actor_kind="human", active=1)
+        seed_staff_party(frappe, fresh.name, OWNER_SOLE_PARTY, "Synthetic Sole Owner", birth_date=SYNTHETIC_DOB)
+        insert_fixture(frappe, "Registry Roster Binding", OWNER_SOLE_ROSTER, user=REGISTRAR,
+                       practice=fresh.name, party_id=OWNER_SOLE_PARTY, actor_kind="human", active=1)
+        for roster_id in (roster.name, OWNER_SOLE_ROSTER):
             insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-grant-" + roster_id,
                            roster_binding=roster_id, role="practice_manager", capability=OWNER_WRITE, active=1)
         insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-controller",
@@ -719,6 +775,7 @@ def verify_setup_binding(site, sites_path):
         insert_fixture(frappe, "Registry Staff Grant", "synthetic-owner-controller-review",
                        roster_binding=reader.name, role="controller_or_office_manager",
                        capability=OWNER_REVIEW, active=1)
+        seed_staff_party(frappe, fresh.name, "synthetic-owner-accountant-party", "Synthetic Owner Accountant")
         insert_fixture(frappe, "Registry Roster Binding", OWNER_ACCOUNTANT, user=OTHER_REGISTRAR,
                        practice=fresh.name, party_id="synthetic-owner-accountant-party", actor_kind="human", active=1)
         insert_fixture(frappe, "Registry Staff Grant", OWNER_ACCOUNTANT_GRANT, roster_binding=OWNER_ACCOUNTANT,
@@ -1676,6 +1733,7 @@ if __name__ == PROBE_MODULE:
                                     "active", int(action == "restore-retirement-authority"))
         elif action == "grant-retirement-accountant":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            seed_staff_party(frappe, practice, "synthetic-retirement-accountant-party", "Synthetic Retirement Reviewer")
             insert_fixture(frappe, "Registry Roster Binding", RETIREMENT_ACCOUNTANT,
                            practice=practice, user=RETIREMENT_ACCOUNTANT_USER,
                            party_id="synthetic-retirement-accountant-party", actor_kind="human", active=1)
@@ -2845,6 +2903,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         try:
             require_disposable_site(frappe)
             seed_user(frappe, revoked_user, read_password())
+            seed_staff_party(frappe, practice, "synthetic-recovery-reader-party", "Synthetic Recovery Reader")
             insert_fixture(
                 frappe, "Registry Roster Binding", revoked_binding, user=revoked_user, practice=practice,
                 party_id="synthetic-recovery-reader-party", actor_kind="human", active=1,

@@ -104,7 +104,8 @@ def _other_roles(patient, effective_on):
             if fact["values"]["subscriber_party_id"] == party:
                 yield "subscriber", fact["fact_id"]
     for (binding,) in frappe.db.get_values(
-        "Registry Roster Binding", {"practice": practice, "party_id": party, "active": 1}, "name", for_update=True,
+        "Registry Roster Binding", {"practice": practice, "party_id": party, "actor_kind": "human", "active": 1},
+        "name", for_update=True,
     ):
         yield "staff", binding
     for row in owner_links._party_links(practice, party):

@@ -99,6 +99,19 @@ class OwnRecordAuthorityTests(TestCase):
         self.assertEqual((route.mode, route.owner, route.accountant), ("one_person", "staff", "accountant"))
         self.assertIn({"roster_id": "alias", "roles": ["manager"]}, route.roster_evidence)
 
+    def test_legacy_nonhuman_party_never_enters_the_review_roster(self):
+        bindings = [
+            SimpleNamespace(name=kind, user=kind, party_id="legacy-party", actor_kind=kind,
+                            sponsor_roster="staff")
+            for kind in ("agent", "integration")
+        ]
+        db = Mock()
+        db.get_values.side_effect = [bindings, [], []]
+        with patch.object(reviews, "frappe", SimpleNamespace(db=db)):
+            members = reviews.authority_roster("practice", None)
+        self.assertEqual([(m.kind, m.party_id, m.sponsor) for m in members],
+                         [("agent", None, "staff"), ("integration", None, "staff")])
+
     def test_agents_block_the_alternative_only_with_an_independent_or_unknown_sponsor(self):
         sponsored = AuthorityMember("agent", None, "agent", ("agent",), act_role="agent", sponsor="staff")
         self.assertEqual(route_own_review(PROPOSER, [PROPOSER, sponsored, ACCOUNTANT]).mode, "one_person")

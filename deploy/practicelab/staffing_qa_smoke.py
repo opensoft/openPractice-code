@@ -21,11 +21,14 @@ OPTIONS = [
 ]
 
 
-def verify(page):
+def verify(page, *, legacy_api=False):
     runs = {}
     starts = []
     company = "Synthetic Practice Staffing QA"
-    options = OPTIONS.copy()
+    options = [row.copy() for row in OPTIONS]
+    if legacy_api:
+        for row in options:
+            row["time"] = row.pop("local_minute")
 
     def handle(route):
         url = urlsplit(route.request.url)
@@ -73,7 +76,7 @@ def verify(page):
     expect(teams).to_be_disabled()
     first.select_option(REFERENCES[0])
     expect(second.locator("option")).to_have_count(2)
-    expect(second.locator("option").last).to_contain_text("09:10-07:00")
+    expect(second.locator("option").last).to_contain_text(options[1]["time"])
     second.select_option(REFERENCES[1])
 
     page.reload()
@@ -106,7 +109,7 @@ def verify(page):
     expect(first).to_have_value(REFERENCES[0])
     expect(second).to_have_value(REFERENCES[1])
 
-    options.remove(OPTIONS[1])
+    options.pop(1)
     page.reload()
     expect(date).to_have_value(DAY)
     expect(first).to_have_value(REFERENCES[0])
@@ -126,5 +129,6 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(channel=os.environ.get("PRACTICELAB_BROWSER_CHANNEL"))
         try:
             verify(browser.new_page())
+            verify(browser.new_page(), legacy_api=True)
         finally:
             browser.close()

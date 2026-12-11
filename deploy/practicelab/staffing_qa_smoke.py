@@ -13,16 +13,22 @@ DAY = "2026-12-03"
 TODAY = "2026-12-04"
 REFERENCES = ["visit-" + suffix * 64 for suffix in ("a", "b", "c")]
 OPTIONS = [
-    {"reference": reference, "time": time, "location": "clinic", "location_name": "Demo clinic"}
-    for reference, time in zip(REFERENCES, ("09:10", "09:10", "09:20"), strict=True)
+    {"reference": reference, "time": time, "local_minute": minute,
+     "location": "clinic", "location_name": "Demo clinic"}
+    for reference, time, minute in zip(
+        REFERENCES, ("09:10+00:00", "09:10", "09:20"), ("09:10", "09:10", "09:20"), strict=True,
+    )
 ]
 
 
-def verify(page):
+def verify(page, *, legacy_api=False):
     runs = {}
     starts = []
     company = "Synthetic Practice Staffing QA"
-    options = OPTIONS.copy()
+    options = [row.copy() for row in OPTIONS]
+    if legacy_api:
+        for row in options:
+            row["time"] = row.pop("local_minute")
 
     def handle(route):
         url = urlsplit(route.request.url)
@@ -43,8 +49,10 @@ def verify(page):
             starts.append(request)
             provider = request["provider"]
             pending = "pending_float" if provider == "T-26" else "pending_float_claim"
+            times_by_reference = {row["reference"]: row["time"] for row in options}
             result = {"status": "Running", "events": [{"stage": pending}],
-                      "bookings": [{"name": ref, "day": DAY, "slot": "09:10"} for ref in request["booking_ids"]]}
+                      "bookings": [{"name": ref, "day": DAY, "slot": times_by_reference[ref]}
+                                   for ref in request["booking_ids"]]}
             runs[provider] = result
         else:
             route.fulfill(status=404)
@@ -68,6 +76,8 @@ def verify(page):
     expect(teams).to_be_disabled()
     first.select_option(REFERENCES[0])
     expect(second.locator("option")).to_have_count(2)
+    expect(first.locator("option:checked")).to_contain_text(options[0]["time"])
+    expect(second.locator("option").last).to_contain_text(options[1]["time"])
     second.select_option(REFERENCES[1])
 
     page.reload()
@@ -84,6 +94,8 @@ def verify(page):
     teams.click()
     expect(page.get_by_text("The float claimed the open shift and is pending publication.")).to_be_visible()
     expect(teams).to_be_disabled()
+    booking_summary = page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")
+    expect(booking_summary).to_have_count(2)
     assert starts == [{"provider": provider, "booking_ids": REFERENCES[:2]} for provider in ("T-26", "T-13")]
 
     for provider, completed in (("T-26", "confirmed_float"), ("T-13", "confirmed_published_float")):
@@ -95,12 +107,12 @@ def verify(page):
     expect(page.get_by_text("Approved 09:12 arrival left 2 RN-minutes short (09:10–09:12).")).to_have_count(2)
     expect(page.get_by_text("openHR confirmed the float. Planned coverage is complete.")).to_be_visible()
     expect(page.get_by_text("Teams published the float. Planned coverage is complete.")).to_be_visible()
-    expect(page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")).to_have_count(2)
+    expect(booking_summary).to_have_count(2)
     expect(date).to_have_value(DAY)
     expect(first).to_have_value(REFERENCES[0])
     expect(second).to_have_value(REFERENCES[1])
 
-    options.remove(OPTIONS[1])
+    options.pop(1)
     page.reload()
     expect(date).to_have_value(DAY)
     expect(first).to_have_value(REFERENCES[0])
@@ -120,5 +132,6 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(channel=os.environ.get("PRACTICELAB_BROWSER_CHANNEL"))
         try:
             verify(browser.new_page())
+            verify(browser.new_page(), legacy_api=True)
         finally:
             browser.close()

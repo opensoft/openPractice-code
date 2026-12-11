@@ -80,10 +80,15 @@
     select.disabled = options.length === 0;
   }
 
+  function bookingMinute(booking) {
+    return Object.hasOwn(booking, "local_minute") ? booking.local_minute : booking.time;
+  }
+
   function setSecondOptions(selected) {
     const first = bookingOptions.find((booking) => booking.reference === firstProcedure.value);
-    const matches = first ? bookingOptions.filter((booking) => booking.reference !== first.reference
-      && booking.time === first.time && booking.location === first.location) : [];
+    const minute = first && bookingMinute(first);
+    const matches = minute ? bookingOptions.filter((booking) => booking.reference !== first.reference
+      && bookingMinute(booking) === minute && booking.location === first.location) : [];
     setOptions(secondProcedure, matches, "Select second procedure", selected);
     if (!bookingDate.value) bookingStatus.textContent = "Choose a booking date.";
     else if (!bookingOptions.length) bookingStatus.textContent = "No saved procedure bookings on this date.";
@@ -124,7 +129,7 @@
     const bookings = run && run.bookings;
     bookingLine.hidden = !bookings || bookings.length !== 2;
     bookingLine.textContent = bookingLine.hidden ? "" : "Bookings " + bookings.map((row) => row.name.slice(-8)).join(" and ")
-      + " · " + bookings[0].day + " at " + bookings[0].slot + " Mountain time";
+      + " · " + bookings[0].day + " at " + bookings[0].slot.slice(0, 5) + " Mountain time";
     const events = panel.querySelector(".events");
     const lines = ((run && run.events) || []).map(message).filter(Boolean);
     events.replaceChildren(...lines.map((line) => {

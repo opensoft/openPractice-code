@@ -259,7 +259,7 @@ def book_session(payload, practice, request_id):
         "roster": "[]", "visit_type": STANDARD_VISIT,
     }
     try:
-        desk.save_session_booking(reference, booking)
+        reference = desk.save_session_booking(reference, booking)
     except TransitionConflict:
         raise ApiFault(409, "session_conflict") from None
     row = _visit(practice, office, reference)

@@ -5728,13 +5728,35 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     )):
         request = {**operations, "patient_id": patient_id, "location_id": locations[kind],
                    "mode": mode, "day": day, "time": f"{9 + index:02d}:10"}
+        if index == 0:
+            legacy_slot = request["time"] + "-07:00"
+            legacy_reference = seed_legacy_scoped_session(registrar, request, legacy_slot, sites_path)
+            seed_legacy_scoped_session(
+                registrar, request, legacy_slot, sites_path, office="synthetic-desk-other-office",
+            )
         visit = api_ok(registrar, "book_session", request)
         assert visit["patient_id"] == patient_id and visit["stage"] == "scheduled"
+        if index == 0:
+            assert visit["appointment_id"] == legacy_reference and visit["time"] == legacy_slot
         assert visit["location_kind"] == kind and visit["mode"] == mode
         assert api_ok(registrar, "book_session", request)["appointment_id"] == visit["appointment_id"]
         appointment = visit["appointment_id"]
         transition = {**operations, "appointment_id": appointment, "stage": "scheduled"}
         if index == 0:
+            api_error(registrar, "book_session", {**request, "time": request["time"] + "+00:00"},
+                      status=400, code="invalid_request")
+            scheduled = api_ok(registrar, "list_sessions", location_request)["sessions"]
+            assert [row["appointment_id"] for row in scheduled] == [appointment]
+            collision_request = {**request, "day": (date.fromisoformat(day) + timedelta(days=1)).isoformat()}
+            historical = {
+                seed_legacy_scoped_session(registrar, collision_request, request["time"] + offset, sites_path)
+                for offset in ("-07:00", "+00:00")
+            }
+            api_error(registrar, "book_session", collision_request, status=409, code="session_conflict")
+            collision_day = {**scope, "day": collision_request["day"]}
+            saved_ids = {row["appointment_id"] for row in api_ok(registrar, "list_sessions", collision_day)["sessions"]}
+            assert saved_ids == historical
+            print("PASS: A canonical retry ignored the other office and refused two local aliases")
             api_error(registrar, "book_session", {**request, "location_id": "alf-not-registered"}, status=404, code="not_found")
             api_error(registrar, "book_session", {**request, "patient_id": other_patient["patient_id"]},
                       status=404, code="not_found")
@@ -5764,7 +5786,7 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
                 api_error(registrar, "advance_session", transition, status=400, code="chart_confirmation_required")
                 transition["chart_complete"] = True
             if index == 0 and current == "ended":
-                result = check_concurrent_session_wrap(registrar, office_staff, transition, sites_path)
+                result = check_concurrent_session_writes(registrar, office_staff, request, transition, sites_path)
             else:
                 result = api_ok(registrar, "advance_session", transition)
             assert result["stage"] == expected and result["patient_id"] == patient_id
@@ -5777,7 +5799,74 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
 
 
-def check_concurrent_session_wrap(registrar, office_staff, transition, sites_path):
+def seed_legacy_scoped_session(registrar, request, slot, sites_path, *, office=None):
+    import frappe
+
+    from open_practice.session_desk import _event
+
+    scoped_office = office or request["office_id"]
+    key = [request[field] for field in ("patient_id", "location_id", "mode", "day")]
+    reference = "visit-" + hashlib.sha256(json.dumps([request["practice_id"], scoped_office, *key, slot]).encode()).hexdigest()
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        if office:
+            insert_fixture(frappe, "Registry Office", office, practice=request["practice_id"], active=1)
+        insert_fixture(
+            frappe, "OpenPractice Desk Appointment", reference,
+            registry_practice=request["practice_id"], registry_office=scoped_office,
+            registry_patient=request["patient_id"], location=request["location_id"],
+            mode=request["mode"], day=request["day"], slot=slot, visit_type="standard", roster="[]",
+            staffing_windows="[]", events=json.dumps([{**_event("scheduled"), "recorded_by": REGISTRAR}]),
+        )
+        if office:
+            verify_appointment_minute_indexes(frappe, request)
+        frappe.db.commit()
+    finally:
+        frappe.destroy()
+    return reference
+
+
+def verify_appointment_minute_indexes(frappe, request):
+    common = {"location": request["location_id"], "mode": request["mode"], "day": request["day"],
+              "slot": ["like", f"{request['time']}%"]}
+    filters_by_index = (
+        ("desk_appointment_scoped_minute", {
+            **common, "registry_practice": request["practice_id"], "registry_office": request["office_id"],
+            "registry_patient": request["patient_id"],
+        }),
+        ("desk_appointment_legacy_minute", {
+            **common, "registry_practice": ["is", "not set"], "patient": "demo-01",
+        }),
+    )
+    for index, filters in filters_by_index:
+        query, params = frappe.qb.get_query(
+            table="OpenPractice Desk Appointment", fields=["name", "slot"], filters=filters, for_update=True,
+        ).walk()
+        plan = frappe.db.sql(f"EXPLAIN {query}", params, as_dict=True)
+        assert any(index in (step.possible_keys or "").split(",") for step in plan), index
+    print("PASS: MariaDB EXPLAIN recognizes both scoped minute lookup indexes")
+
+
+def concurrent_session_requests(frappe, actors, operation, payload):
+    # Each request must pass preflight before either writer can proceed.
+    practice = payload["practice_id"]
+    assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            pending = [
+                pool.submit(session.request, "POST", f"{REGISTRY_API}.{operation}",
+                            {"request": payload}, csrf=session.csrf)
+                for session, _, _ in actors
+            ]
+            _wait_for_practice_locks(frappe, practice)
+        finally:
+            frappe.db.rollback()
+        return [request.result() for request in pending]
+
+
+def check_concurrent_session_writes(registrar, office_staff, booking, transition, sites_path):
     import frappe
 
     from open_practice.registry import audit
@@ -5794,23 +5883,21 @@ def check_concurrent_session_wrap(registrar, office_staff, transition, sites_pat
                        capability="session.schedule", office=transition["office_id"], active=1)
         frappe.db.commit()
         try:
-            # Hold both HTTP requests before either can read or change the appointment.
-            assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
             actors = (
                 (registrar, REGISTRAR, "synthetic-registered-practice-roster"),
                 (office_staff, OFFICE_REGISTRAR, office_roster),
             )
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                try:
-                    pending = [
-                        pool.submit(session.request, "POST", f"{REGISTRY_API}.advance_session",
-                                    {"request": transition}, csrf=session.csrf)
-                        for session, _, _ in actors
-                    ]
-                    _wait_for_practice_locks(frappe, practice)
-                finally:
-                    frappe.db.rollback()
-                responses = [request.result() for request in pending]
+            fresh = {**booking, "time": "09:11"}
+            bookings = concurrent_session_requests(frappe, actors, "book_session", fresh)
+            statuses = [status for status, _ in bookings]
+            assert statuses == [200, 200], statuses
+            first, second = [body["message"]["result"] for _, body in bookings]
+            assert first == second and first["time"] == fresh["time"] and first["stage"] == "scheduled"
+            scheduled = frappe.db.get_value("OpenPractice Desk Appointment", first["appointment_id"], "events")
+            assert [event["stage"] for event in json.loads(scheduled)] == ["scheduled"]
+            print("PASS: Both schedulers received the same new appointment and one scheduled event")
+
+            responses = concurrent_session_requests(frappe, actors, "advance_session", transition)
             assert sorted(status for status, _ in responses) == [200, 409]
             winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
             _, user, roster = actors[winner]

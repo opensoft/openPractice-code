@@ -111,7 +111,7 @@ void main() {
                   'stage': stage,
                   'mode': 'in-person',
                   'day': '2026-11-21',
-                  'time': '09:10',
+                  'time': '09:10+00:00',
                   'can_prepare_mock_billing': stage == 'wrapped',
                   'billing_case_id': savedCase,
                 },
@@ -196,6 +196,11 @@ void main() {
     await tester.tap(find.text('Synthetic Flu Patient'));
     await tester.pumpAndSettle();
 
+    expect(
+      find.textContaining('at 09:10 clinic time (saved offset +00:00)'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('at 10:10 '), findsOneWidget);
     final wrap = find.text('Wrap up session');
     expect(wrap, findsOneWidget);
     await tester.ensureVisible(wrap);

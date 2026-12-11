@@ -31,6 +31,15 @@ class SavedStaffingRehearsalTest(TestCase):
         self.assertEqual((local_time(actual.ends_at), actual.staff_minutes, actual.booking_ids),
                          ("09:12", 2, interval.booking_ids))
 
+    def test_saved_offset_and_canonical_slots_drive_the_same_interval(self):
+        first, second = bookings()
+        first["slot"] = "09:10-07:00"
+        interval = procedure_demand([first, second])
+        self.assertEqual(interval.booking_ids, (first["name"], second["name"]))
+        self.assertEqual((interval.headcount, interval.staff_minutes), (2, 20))
+        self.assertEqual((local_time(interval.starts_at), local_time(interval.ends_at)), ("09:10", "09:20"))
+        self.assertEqual((first["slot"], second["slot"]), ("09:10-07:00", "09:10"))
+
     def test_rejects_missing_duplicate_or_mismatched_bookings(self):
         first, second = bookings()
         for rows in ([first], [first, first], *(

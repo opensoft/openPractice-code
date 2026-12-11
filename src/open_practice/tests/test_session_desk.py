@@ -648,6 +648,10 @@ class SessionDeskTest(TestCase):
         moved = self.request(f"/api/appointments/{booked['id']}/advance", {"stage": "scheduled"})
         self.assertEqual((moved["stage"], moved["member_count"]), ("available", 2))
         self.assertEqual(SessionDesk(self.database).appointments(), [moved, individual])
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            connection.execute("UPDATE appointments SET time = ? WHERE id = ?",
+                               ("09:00-07:00", moved["id"]))
+        self.assertEqual(self.request("/api/appointments", values), {**moved, "time": "09:00-07:00"})
 
     def test_group_booking_rejects_invalid_roster_and_coverage_atomically(self):
         values = {
@@ -688,6 +692,52 @@ class SessionDeskTest(TestCase):
         self.assertEqual(booked["location_address"], ADDRESS)
         self.assertEqual(self.request("/api/patients/demo-01/homes"), [])
         self.assertEqual(self.request("/api/patients/demo-02/homes"), [{"reference": booked["location"], **ADDRESS}])
+
+    def test_booking_rejects_utc_offsets_without_creating_another_appointment(self):
+        values = {
+            "patient": "demo-01", "location": "clinic", "mode": "in-person",
+            "day": "2027-01-12", "time": "09:10",
+        }
+        original = self.request("/api/appointments", values)
+        for offset in ("+00:00", "-07:00"):
+            with self.subTest(offset=offset):
+                with self.assertRaises(HTTPError) as rejected:
+                    self.request("/api/appointments", {**values, "time": values["time"] + offset})
+                with rejected.exception as response:
+                    self.assertEqual(response.code, 400)
+        self.assertEqual(self.request("/api/appointments", values)["id"], original["id"])
+        self.assertEqual(self.request("/api/appointments"), [original])
+
+    def test_canonical_retry_preserves_legacy_appointment_and_detects_a_collision(self):
+        values = {
+            "patient": "demo-01", "location": "clinic", "mode": "in-person",
+            "day": "2027-01-12", "time": "09:10", "visit_type": PROCEDURE_VISIT,
+        }
+        original = self.request("/api/appointments", values)
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            connection.execute("UPDATE appointments SET time = ? WHERE id = ?",
+                               ("09:10-07:00", original["id"]))
+            stored = connection.execute("SELECT * FROM appointments WHERE id = ?", (original["id"],)).fetchone()
+        previous = self.request("/api/appointments")[0]
+        staffing = self.request("/api/staffing/2027-01-12")
+        self.assertEqual(self.request("/api/appointments", values), previous)
+        self.assertEqual(self.request("/api/appointments"), [previous])
+        self.assertEqual(self.request("/api/staffing/2027-01-12"), staffing)
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            self.assertEqual(
+                tuple(connection.execute("SELECT * FROM appointments WHERE id = ?", (original["id"],)).fetchone()),
+                tuple(stored),
+            )
+            connection.execute(
+                "INSERT INTO appointments (patient, location, mode, day, time, visit_type, events) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("demo-01", "clinic", "in-person", "2027-01-12", "09:10+00:00", PROCEDURE_VISIT, stored["events"]),
+            )
+        with self.assertRaises(HTTPError) as conflict:
+            self.request("/api/appointments", values)
+        with conflict.exception as response:
+            self.assertEqual(response.code, 409)
+        self.assertEqual(len(self.request("/api/appointments")), 2)
 
     def test_rejected_bookings_leave_patient_directory_unchanged(self):
         values = {

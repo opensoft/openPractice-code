@@ -5728,8 +5728,13 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     )):
         request = {**operations, "patient_id": patient_id, "location_id": locations[kind],
                    "mode": mode, "day": day, "time": f"{9 + index:02d}:10"}
+        if index == 0:
+            legacy_slot = request["time"] + "-07:00"
+            legacy_reference = seed_legacy_scoped_session(registrar, request, legacy_slot, sites_path)
         visit = api_ok(registrar, "book_session", request)
         assert visit["patient_id"] == patient_id and visit["stage"] == "scheduled"
+        if index == 0:
+            assert visit["appointment_id"] == legacy_reference and visit["time"] == legacy_slot
         assert visit["location_kind"] == kind and visit["mode"] == mode
         assert api_ok(registrar, "book_session", request)["appointment_id"] == visit["appointment_id"]
         appointment = visit["appointment_id"]
@@ -5779,6 +5784,30 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
+
+
+def seed_legacy_scoped_session(registrar, request, slot, sites_path):
+    import frappe
+
+    from open_practice.session_desk import _event
+
+    key = [request[field] for field in ("practice_id", "office_id", "patient_id", "location_id", "mode", "day")]
+    reference = "visit-" + hashlib.sha256(json.dumps([*key, slot]).encode()).hexdigest()
+    frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        insert_fixture(
+            frappe, "OpenPractice Desk Appointment", reference,
+            registry_practice=request["practice_id"], registry_office=request["office_id"],
+            registry_patient=request["patient_id"], location=request["location_id"],
+            mode=request["mode"], day=request["day"], slot=slot, visit_type="standard", roster="[]",
+            staffing_windows="[]", events=json.dumps([{**_event("scheduled"), "recorded_by": REGISTRAR}]),
+        )
+        frappe.db.commit()
+    finally:
+        frappe.destroy()
+    return reference
 
 
 def check_concurrent_session_wrap(registrar, office_staff, transition, sites_path):

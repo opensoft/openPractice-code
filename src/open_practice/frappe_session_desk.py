@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date, time, timedelta
+from datetime import date, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
@@ -16,7 +16,7 @@ from open_practice.session_desk import (
     ADDRESS_FIELDS, CONTRACT_STATUSES, FACILITY_NAME_LIMIT, FACILITY_TYPES, HOSPITAL_SETTINGS,
     INSURANCE_FIELDS, LIVING_ARRANGEMENTS, NPI_SEARCH_FIELDS, PATIENT_FIELDS, PATIENT_REFERENCE,
     SITE_FIELDS, STAGES, TransitionConflict, _address_values, _appointment, _event, _facility,
-    _insurance_values, _location_reference, _location_text, _patient_values, _site_values,
+    _insurance_values, _location_reference, _location_text, _patient_values, _site_values, local_booking_minute,
 )
 from open_practice.session_desk_staffing import (
     STANDARD_VISIT, STAFFING_ROUTE, capture_staffing_windows, staffing_date, staffing_report, visit_type,
@@ -271,8 +271,8 @@ def session_slot(values):
         raise ValueError("Choose a location and visit mode.")
     try:
         session_date(day)
-        parsed_time = time.fromisoformat(slot)
-        if parsed_time.tzinfo is not None or parsed_time.isoformat(timespec="minutes") != slot:
+        minute = local_booking_minute(slot)
+        if not minute or minute != slot:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Enter a valid appointment date and time.") from None
@@ -309,7 +309,7 @@ def _book(values):
         "patient": patient, "location": location, "mode": mode, "day": day, "slot": slot,
         "group_name": group_name, "roster": json.dumps(members), "visit_type": visit,
     }
-    save_session_booking(reference, booking)
+    reference = save_session_booking(reference, booking)
     row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS)
     return _appointments([row])[0]
 
@@ -317,21 +317,32 @@ def _book(values):
 def save_session_booking(reference, booking):
     scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
              if "registry_practice" in booking else LEGACY_APPOINTMENT)
-    existing = _one(APPOINTMENT, {"name": reference, **scope}, APPOINTMENT_FIELDS + (
-        "registry_practice", "registry_office", "registry_patient",
-    ))
-    if existing:
-        existing.visit_type = existing.visit_type or STANDARD_VISIT
-        if any((str(existing[key]) if key == "day" else existing[key] or None) != value
-               for key, value in booking.items()):
-            raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
+    fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient")
+    if reference.startswith("group-"):
+        existing = _one(APPOINTMENT, {"name": reference, **scope}, fields)
     else:
-        event = {**_event("scheduled"), "recorded_by": frappe.session.user}
-        windows, first_day, last_day = capture_staffing_windows(
-            booking.get("visit_type") or STANDARD_VISIT, booking["day"], booking["slot"],
-        )
-        _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, staffing_first_day=first_day,
-                staffing_last_day=last_day, events=json.dumps([event]))
+        patient_key = "registry_patient" if "registry_practice" in booking else "patient"
+        filters = {**scope, **{key: booking[key] for key in (patient_key, "location", "mode", "day")},
+                   "slot": ["like", f"{booking['slot']}%"]}
+        matches = [row for row in _all(APPOINTMENT, fields, filters=filters)
+                   if local_booking_minute(row.slot) == booking["slot"]]
+        if len(matches) > 1:
+            raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
+        existing = matches[0] if matches else None
+    if existing:
+        saved = {key: existing[key] or None for key in booking}
+        saved.update(day=str(existing.day), slot=local_booking_minute(existing.slot),
+                     visit_type=existing.visit_type or STANDARD_VISIT)
+        if saved != booking:
+            raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
+        return existing.name
+    event = {**_event("scheduled"), "recorded_by": frappe.session.user}
+    windows, first_day, last_day = capture_staffing_windows(
+        booking.get("visit_type") or STANDARD_VISIT, booking["day"], booking["slot"],
+    )
+    _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, staffing_first_day=first_day,
+            staffing_last_day=last_day, events=json.dumps([event]))
+    return reference
 
 
 def advance_session_row(row, values):

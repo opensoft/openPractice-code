@@ -4259,6 +4259,11 @@ def _verify_coverage_release(frappe, staff, scope, subject):
         frappe.db.rollback()
 
     _check_tampered_coverage(frappe, batch, expected, download_837p)
+    batch.reload()
+    batch.portal_reference = "SYNTHETIC-COVERAGE-RELEASE"
+    batch.save()
+    assert batch.upload_file_sha256 == digest
+    frappe.db.commit()
     # A same-member revision must also require a fresh approval.
     third = change(day_two, second, group_number="synthetic-changed")
     with TestCase().assertRaisesRegex(frappe.ValidationError, "coverage version"):
@@ -4289,8 +4294,59 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     assert not pending.reload().phi_snapshot_ref and not pending.file_sha256
     frappe.db.rollback()
     _check_replacement_roster(frappe, pending, cases[2], corrected)
-    download_837p(batch.name)
-    assert frappe.local.response["filecontent"] == original and read_versions() == expected
+    # Correct a second live source after approval and the simulated upload.
+    before = api_ok(staff, "read_patient", subject)
+    assert before["birth_date"] == "1950-01-01"
+    changed = api_ok(staff, "update_patient", {
+        **subject, "expected_revision": before["revision"], "reason_code": "verified_correction",
+        "changes": {"birth_date": SYNTHETIC_CORRECTED_DOB},
+    }, key="synthetic-coverage-claim-dob")
+    assert changed["revision"] != before["revision"]
+    assert api_ok(staff, "read_patient", subject)["birth_date"] == SYNTHETIC_CORRECTED_DOB
+    _check_corrected_claim_evidence(frappe, batch, original)
+    assert batch.phi_snapshot_ref == snapshot_id and read_versions() == expected
+
+
+def _check_corrected_claim_evidence(frappe, batch, original):
+    """EB-16 and PR-07-L97 share the same released file, restricted snapshot and upload."""
+    from base64 import b64encode
+    from contextlib import ExitStack
+
+    from open_practice.open_practice.doctype.openpractice_claim_batch import openpractice_claim_batch as claims
+    from open_practice.tests.test_novitas_ack import response_277, response_999
+
+    digest = hashlib.sha256(original).hexdigest()
+    reference = "SYNTHETIC-COVERAGE-RELEASE"
+    assert original.count(b"DMG*D8*19500101*") == 2
+    reports = {"999": response_999(original, transaction=True), "277CA": response_277(original, summary_counts=True)}
+    events = {"submission": batch.name, "performed_by": REGISTRAR, "file_sha256": digest}
+    count = frappe.db.count("OpenPractice Reconstruction Event", events)
+    frappe.local.response = frappe._dict()
+    with ExitStack() as offline:
+        offline.enter_context(patch("claimlab.x837p.build_segments", side_effect=AssertionError("Exporter called")))
+        for name in ("load_site_registry_identity", "load_site_roster"):
+            offline.enter_context(patch.object(claims, name, side_effect=AssertionError(f"Live lookup via {name}")))
+        claims.download_837p(batch.name)
+        assert frappe.local.response["filecontent"] == original
+        for kind, report in reports.items():
+            result = claims.record_novitas_acknowledgment(batch.name, b64encode(report).decode("ascii"))
+            assert (result["kind"], result["status"]) == (kind, "Accepted")
+            assert result["portal_result"] == ("Awaiting acknowledgments" if kind == "999" else "Accepted")
+    frappe.db.commit()
+    batch.reload()
+    assert batch.portal_reference == reference and batch.portal_result == "Accepted"
+    assert batch.file_sha256 == batch.upload_file_sha256 == digest
+    assert frappe.db.count("OpenPractice Reconstruction Event", events) == count + 1
+    rows = frappe.get_all(
+        "OpenPractice Claim Acknowledgment",
+        filters={"submission": batch.name},
+        fields=["report_type", "report_sha256", "outbound_sha256", "portal_reference", "recorded_by"],
+    )
+    assert len(rows) == 2 and {row.report_type for row in rows} == set(reports)
+    for row in rows:
+        assert row.report_sha256 == hashlib.sha256(reports[row.report_type]).hexdigest()
+        assert (row.outbound_sha256, row.portal_reference, row.recorded_by) == (digest, reference, REGISTRAR)
+    print("PASS: EB-16 retained the same upload, audited bytes and both reports after identity and coverage edits")
 
 
 def _check_replacement_roster(frappe, batch, case, corrected):

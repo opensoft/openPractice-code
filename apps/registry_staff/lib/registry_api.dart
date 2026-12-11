@@ -105,6 +105,8 @@ class RegistryApi {
         'not_found' => 'The selected record is unavailable in this office.',
         'location_exists' =>
           'This facility is already registered. Edit its agreement below.',
+        'session_conflict' when operation == 'book_session' =>
+          'Load sessions for this date. Review matching sessions before booking again.',
         'session_conflict' =>
           'This session has moved on. Load sessions to see its current status.',
         'patient_inactive' =>

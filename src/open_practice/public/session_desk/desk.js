@@ -149,7 +149,11 @@ function escapeHTML(value) {
 }
 
 function displaySlot(slot) {
-  return slotFormat.format(new Date(`2000-01-01T${slot}:00Z`));
+  // Keep the clinic wall time even when the saved value carries a legacy offset.
+  const minute = /^(?:[01]\d|2[0-3]):[0-5]\d(?=$|[+-])/.exec(slot)?.[0];
+  if (!minute) return "Time unavailable";
+  const label = slotFormat.format(new Date(`2000-01-01T${minute}:00Z`));
+  return `<time datetime="${minute}">${label}</time>`;
 }
 
 function showError(element, message) {
@@ -188,7 +192,7 @@ function render() {
   selectedId = selected?.id ?? null;
   get("appointments").innerHTML = visible.length ? visible.map((row) => `
     <button type="button" class="appointment" data-appointment="${escapeHTML(String(row.id))}" aria-pressed="${row.id === selectedId}">
-      <time datetime="${row.time}">${displaySlot(row.time)}</time>
+      ${displaySlot(row.time)}
       <span><strong>${escapeHTML(appointmentLabel(row))}</strong>
         <small>${escapeHTML(row.facility_name)} · ${modes[row.mode]}</small>
         <small class="row-stage">${stageLabel(row.stage, row.mode)}</small>

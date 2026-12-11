@@ -5786,7 +5786,7 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
                 api_error(registrar, "advance_session", transition, status=400, code="chart_confirmation_required")
                 transition["chart_complete"] = True
             if index == 0 and current == "ended":
-                result = check_concurrent_session_wrap(registrar, office_staff, transition, sites_path)
+                result = check_concurrent_session_writes(registrar, office_staff, request, transition, sites_path)
             else:
                 result = api_ok(registrar, "advance_session", transition)
             assert result["stage"] == expected and result["patient_id"] == patient_id
@@ -5841,15 +5841,32 @@ def verify_appointment_minute_indexes(frappe, request):
         }),
     )
     for index, filters in filters_by_index:
-        query = frappe.get_all(
-            "OpenPractice Desk Appointment", fields=["name", "slot"], filters=filters, run=False,
-        )
-        plan = frappe.db.sql(f"EXPLAIN {query}", as_dict=True)
+        query, params = frappe.qb.get_query(
+            table="OpenPractice Desk Appointment", fields=["name", "slot"], filters=filters, for_update=True,
+        ).walk()
+        plan = frappe.db.sql(f"EXPLAIN {query}", params, as_dict=True)
         assert any(index in (step.possible_keys or "").split(",") for step in plan), index
     print("PASS: MariaDB EXPLAIN recognizes both scoped minute lookup indexes")
 
 
-def check_concurrent_session_wrap(registrar, office_staff, transition, sites_path):
+def concurrent_session_requests(frappe, actors, operation, payload):
+    # Each request must pass preflight before either writer can proceed.
+    practice = payload["practice_id"]
+    assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            pending = [
+                pool.submit(session.request, "POST", f"{REGISTRY_API}.{operation}",
+                            {"request": payload}, csrf=session.csrf)
+                for session, _, _ in actors
+            ]
+            _wait_for_practice_locks(frappe, practice)
+        finally:
+            frappe.db.rollback()
+        return [request.result() for request in pending]
+
+
+def check_concurrent_session_writes(registrar, office_staff, booking, transition, sites_path):
     import frappe
 
     from open_practice.registry import audit
@@ -5866,23 +5883,21 @@ def check_concurrent_session_wrap(registrar, office_staff, transition, sites_pat
                        capability="session.schedule", office=transition["office_id"], active=1)
         frappe.db.commit()
         try:
-            # Hold both HTTP requests before either can read or change the appointment.
-            assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
             actors = (
                 (registrar, REGISTRAR, "synthetic-registered-practice-roster"),
                 (office_staff, OFFICE_REGISTRAR, office_roster),
             )
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                try:
-                    pending = [
-                        pool.submit(session.request, "POST", f"{REGISTRY_API}.advance_session",
-                                    {"request": transition}, csrf=session.csrf)
-                        for session, _, _ in actors
-                    ]
-                    _wait_for_practice_locks(frappe, practice)
-                finally:
-                    frappe.db.rollback()
-                responses = [request.result() for request in pending]
+            fresh = {**booking, "time": "09:11"}
+            bookings = concurrent_session_requests(frappe, actors, "book_session", fresh)
+            statuses = [status for status, _ in bookings]
+            assert statuses == [200, 200], statuses
+            first, second = [body["message"]["result"] for _, body in bookings]
+            assert first == second and first["time"] == fresh["time"] and first["stage"] == "scheduled"
+            scheduled = frappe.db.get_value("OpenPractice Desk Appointment", first["appointment_id"], "events")
+            assert [event["stage"] for event in json.loads(scheduled)] == ["scheduled"]
+            print("PASS: Both schedulers received the same new appointment and one scheduled event")
+
+            responses = concurrent_session_requests(frappe, actors, "advance_session", transition)
             assert sorted(status for status, _ in responses) == [200, 409]
             winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
             _, user, roster = actors[winner]

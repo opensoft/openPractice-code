@@ -16,7 +16,7 @@ OPTIONS = [
     {"reference": reference, "time": time, "local_minute": minute,
      "location": "clinic", "location_name": "Demo clinic"}
     for reference, time, minute in zip(
-        REFERENCES, ("09:10", "09:10-07:00", "09:20"), ("09:10", "09:10", "09:20"), strict=True,
+        REFERENCES, ("09:10+00:00", "09:10", "09:20"), ("09:10", "09:10", "09:20"), strict=True,
     )
 ]
 
@@ -76,6 +76,7 @@ def verify(page, *, legacy_api=False):
     expect(teams).to_be_disabled()
     first.select_option(REFERENCES[0])
     expect(second.locator("option")).to_have_count(2)
+    expect(first.locator("option:checked")).to_contain_text(options[0]["time"])
     expect(second.locator("option").last).to_contain_text(options[1]["time"])
     second.select_option(REFERENCES[1])
 
@@ -93,6 +94,8 @@ def verify(page, *, legacy_api=False):
     teams.click()
     expect(page.get_by_text("The float claimed the open shift and is pending publication.")).to_be_visible()
     expect(teams).to_be_disabled()
+    booking_summary = page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")
+    expect(booking_summary).to_have_count(2)
     assert starts == [{"provider": provider, "booking_ids": REFERENCES[:2]} for provider in ("T-26", "T-13")]
 
     for provider, completed in (("T-26", "confirmed_float"), ("T-13", "confirmed_published_float")):
@@ -104,7 +107,7 @@ def verify(page, *, legacy_api=False):
     expect(page.get_by_text("Approved 09:12 arrival left 2 RN-minutes short (09:10–09:12).")).to_have_count(2)
     expect(page.get_by_text("openHR confirmed the float. Planned coverage is complete.")).to_be_visible()
     expect(page.get_by_text("Teams published the float. Planned coverage is complete.")).to_be_visible()
-    expect(page.get_by_text(f"Bookings aaaaaaaa and bbbbbbbb · {DAY} at 09:10 Mountain time")).to_have_count(2)
+    expect(booking_summary).to_have_count(2)
     expect(date).to_have_value(DAY)
     expect(first).to_have_value(REFERENCES[0])
     expect(second).to_have_value(REFERENCES[1])

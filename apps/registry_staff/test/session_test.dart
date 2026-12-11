@@ -90,6 +90,31 @@ void main() {
     }
   });
 
+  test('distinguishes a booking conflict from a stale session', () async {
+    final api = RegistryApi(
+      MockClient(
+        (_) async => http.Response(
+          '{"message":{"status":"error","code":"session_conflict"}}',
+          409,
+        ),
+      ),
+      'csrf',
+    );
+    for (final (operation, hint) in [
+      ('book_session', 'Review matching sessions before booking again.'),
+      ('advance_session', 'This session has moved on.'),
+    ]) {
+      await expectLater(
+        api.call(operation, {}),
+        throwsA(
+          isA<RegistryFailure>()
+              .having((failure) => failure.code, 'code', 'session_conflict')
+              .having((failure) => failure.message, 'message', contains(hint)),
+        ),
+      );
+    }
+  });
+
   test('rejects an absolute or unexpected API operation', () async {
     final api = RegistryApi(
       MockClient((_) async => throw StateError('unexpected request')),

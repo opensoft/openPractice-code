@@ -129,7 +129,7 @@
     const bookings = run && run.bookings;
     bookingLine.hidden = !bookings || bookings.length !== 2;
     bookingLine.textContent = bookingLine.hidden ? "" : "Bookings " + bookings.map((row) => row.name.slice(-8)).join(" and ")
-      + " · " + bookings[0].day + " at " + bookings[0].slot + " Mountain time";
+      + " · " + bookings[0].day + " at " + bookings[0].slot.slice(0, 5) + " Mountain time";
     const events = panel.querySelector(".events");
     const lines = ((run && run.events) || []).map(message).filter(Boolean);
     events.replaceChildren(...lines.map((line) => {

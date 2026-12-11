@@ -92,8 +92,8 @@ def _insert(doctype, reference, **fields):
     )
 
 
-def _one(doctype, reference, fields):
-    return frappe.db.get_value(doctype, reference, ("name", *fields), as_dict=True)
+def _one(doctype, reference, fields, *, for_update=False):
+    return frappe.db.get_value(doctype, reference, ("name", *fields), as_dict=True, for_update=for_update)
 
 
 def _all(doctype, fields, **kwargs):
@@ -310,7 +310,7 @@ def _book(values):
         "group_name": group_name, "roster": json.dumps(members), "visit_type": visit,
     }
     reference = save_session_booking(reference, booking)
-    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS)
+    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS, for_update=True)
     return _appointments([row])[0]
 
 
@@ -318,17 +318,19 @@ def save_session_booking(reference, booking):
     scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
              if "registry_practice" in booking else LEGACY_APPOINTMENT)
     fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient")
+    # Preflight can establish a snapshot before the practice or clinic lock.
+    # Read the winner's committed appointment when a concurrent retry resumes.
     if reference.startswith("group-"):
-        existing = _one(APPOINTMENT, {"name": reference, **scope}, fields)
+        existing = _one(APPOINTMENT, {"name": reference, **scope}, fields, for_update=True)
     else:
         patient_key = "registry_patient" if "registry_practice" in booking else "patient"
         filters = {**scope, **{key: booking[key] for key in (patient_key, "location", "mode", "day")},
                    "slot": ["like", f"{booking['slot']}%"]}
-        matches = [row.name for row in _all(APPOINTMENT, ("slot",), filters=filters)
-                   if local_booking_minute(row.slot) == booking["slot"]]
+        candidates = frappe.db.get_values(APPOINTMENT, filters, ("name", "slot"), as_dict=True, for_update=True)
+        matches = [row.name for row in candidates if local_booking_minute(row.slot) == booking["slot"]]
         if len(matches) > 1:
             raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
-        existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields) if matches else None
+        existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields, for_update=True) if matches else None
     if existing:
         saved = {key: existing[key] or None for key in booking}
         saved.update(day=str(existing.day), slot=local_booking_minute(existing.slot),

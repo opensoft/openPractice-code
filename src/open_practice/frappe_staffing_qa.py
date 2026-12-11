@@ -25,6 +25,7 @@ from open_practice.qa_staffing_results import (
     public_failure_detail,
     save_completed,
 )
+from open_practice.session_desk import local_booking_minute
 from open_practice.session_desk_staffing import PROCEDURE_VISIT, SCHEDULE_ZONE, staffing_date
 
 
@@ -164,8 +165,8 @@ def booking_options(day):
     if locations:
         labels = {row.name: row.label for row in frappe.get_all(
             FACILITY, filters={"name": ["in", sorted(locations)]}, fields=["name", "label"])}
-    return [{"reference": row.name, "time": row.slot, "location": row.location,
-             "location_name": labels.get(row.location) or row.location} for row in rows]
+    return [{"reference": row.name, "time": row.slot, "local_minute": local_booking_minute(row.slot),
+             "location": row.location, "location_name": labels.get(row.location) or row.location} for row in rows]
 
 
 def _selected_bookings(booking_ids):

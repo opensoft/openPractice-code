@@ -82,8 +82,8 @@
 
   function setSecondOptions(selected) {
     const first = bookingOptions.find((booking) => booking.reference === firstProcedure.value);
-    const matches = first ? bookingOptions.filter((booking) => booking.reference !== first.reference
-      && booking.time === first.time && booking.location === first.location) : [];
+    const matches = first && first.local_minute ? bookingOptions.filter((booking) => booking.reference !== first.reference
+      && booking.local_minute === first.local_minute && booking.location === first.location) : [];
     setOptions(secondProcedure, matches, "Select second procedure", selected);
     if (!bookingDate.value) bookingStatus.textContent = "Choose a booking date.";
     else if (!bookingOptions.length) bookingStatus.textContent = "No saved procedure bookings on this date.";

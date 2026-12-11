@@ -13,8 +13,11 @@ DAY = "2026-12-03"
 TODAY = "2026-12-04"
 REFERENCES = ["visit-" + suffix * 64 for suffix in ("a", "b", "c")]
 OPTIONS = [
-    {"reference": reference, "time": time, "location": "clinic", "location_name": "Demo clinic"}
-    for reference, time in zip(REFERENCES, ("09:10", "09:10", "09:20"), strict=True)
+    {"reference": reference, "time": time, "local_minute": minute,
+     "location": "clinic", "location_name": "Demo clinic"}
+    for reference, time, minute in zip(
+        REFERENCES, ("09:10", "09:10-07:00", "09:20"), ("09:10", "09:10", "09:20"), strict=True,
+    )
 ]
 
 
@@ -43,8 +46,10 @@ def verify(page):
             starts.append(request)
             provider = request["provider"]
             pending = "pending_float" if provider == "T-26" else "pending_float_claim"
+            times_by_reference = {row["reference"]: row["time"] for row in options}
             result = {"status": "Running", "events": [{"stage": pending}],
-                      "bookings": [{"name": ref, "day": DAY, "slot": "09:10"} for ref in request["booking_ids"]]}
+                      "bookings": [{"name": ref, "day": DAY, "slot": times_by_reference[ref]}
+                                   for ref in request["booking_ids"]]}
             runs[provider] = result
         else:
             route.fulfill(status=404)
@@ -68,6 +73,7 @@ def verify(page):
     expect(teams).to_be_disabled()
     first.select_option(REFERENCES[0])
     expect(second.locator("option")).to_have_count(2)
+    expect(second.locator("option").last).to_contain_text("09:10-07:00")
     second.select_option(REFERENCES[1])
 
     page.reload()

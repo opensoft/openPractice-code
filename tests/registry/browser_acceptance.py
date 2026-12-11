@@ -320,20 +320,22 @@ def verify_existing_guarantor_assignment(browser, patient_id, parent_party):
     print("Registry staff browser passed verification and assignment of an existing guarantor.")
 
 
-def verify_distinct_registration(browser, original_id):
-    context, page = open_staff(browser, REGISTRAR, from_home=True)
+def register_different_patient(page, original_id):
+    registrations = []
+
+    def observe(request):
+        if urlsplit(request.url).path == PREFIX + "register_patient":
+            registrations.append(request)
+
+    page.on("request", observe)
     try:
-        matches = search(page)
-        assert [row["patient_id"] for row in matches["items"]] == [original_id]
-        registrations = []
-        page.on("request", lambda request: registrations.append(request)
-                if urlsplit(request.url).path == PREFIX + "register_patient" else None)
         button(page, "Register a different patient").click()
         expect(button(page, "Confirm registration")).to_be_disabled()
         button(page, "Cancel").click()
         assert not registrations
 
         button(page, "Register a different patient").click()
+        expect(button(page, "Confirm registration")).to_be_disabled()
         page.get_by_role("button", name=re.compile("^Reason for separate registration")).click()
         page.get_by_role("menuitem", name="Verified as a different person", exact=True).click()
         new_patient = click_method(page, "Confirm registration", "register_patient")
@@ -344,6 +346,17 @@ def verify_distinct_registration(browser, original_id):
         assert command["registration_mode"] == "new_party"
         assert registrations[0].headers["idempotency-key"]
         expect(page.get_by_role("heading", name="Selected patient")).to_be_visible()
+        return new_patient
+    finally:
+        page.remove_listener("request", observe)
+
+
+def verify_distinct_registration(browser, original_id):
+    context, page = open_staff(browser, REGISTRAR, from_home=True)
+    try:
+        matches = search(page)
+        assert [row["patient_id"] for row in matches["items"]] == [original_id]
+        new_patient = register_different_patient(page, original_id)
         kept = search(page)
         assert {row["patient_id"] for row in kept["items"]} == {original_id, new_patient["patient_id"]}
     finally:
@@ -973,6 +986,83 @@ def verify_duplicate_retirement_workflow(browser):
 
 
 
+def search_lifecycle_patient(page, name):
+    selector = page.get_by_role("checkbox", name="Patient uses one legal name")
+    if not selector.is_checked():
+        selector.click()
+    field(page, "Legal name", name)
+    field(page, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
+    return click_method(page, "Search patients", "search_candidates")["items"]
+
+
+def open_lifecycle_record(page, name, patient_id):
+    found, = search_lifecycle_patient(page, name)
+    assert found["patient_id"] == patient_id
+    button(page, f"{name} Select patient").click()
+    assert click_method(page, "Open patient record", "read_patient")["patient_id"] == patient_id
+
+
+def verify_historical_ehr_refusal(page, name, held):
+    """PR-12-L175. A prior EHR link blocks deletion but permits authorized deactivation."""
+    open_lifecycle_record(page, name, held["patient_id"])
+    button(page, "Request hard-delete review").click()
+    click_method(page, "Check removal eligibility", "open_review", conflict="linked_activity")
+    expect(page.locator("span").and_(page.get_by_text("Linked activity prevents hard deletion.", exact=True))).to_be_visible()
+    button(page, "Deactivate patient").click()
+    field(page, "Effective date (YYYY-MM-DD)", "2025-02-16")
+    page.get_by_role("button", name=re.compile("^Deactivation reason")).click()
+    page.get_by_role("menuitem", name="No longer a patient", exact=True).click()
+    deactivated = click_method(page, "Confirm deactivation", "deactivate_patient")
+    assert deactivated["patient_id"] == held["patient_id"] and not deactivated["active"]
+    expect(page.get_by_text("Inactive patient", exact=True)).to_be_visible()
+    page.get_by_role("button", name=re.compile("^Back")).click()
+    expect(button(page, "Book session")).to_have_count(0)
+    return deactivated
+
+
+def verify_inactive_registration(page, registrar, manager, scope, name, held, deactivated):
+    """PR-08-L108. The inactive record is visible and a new person needs a recorded reason."""
+    original_id = held["patient_id"]
+    found, = search_lifecycle_patient(page, name)
+    assert found["patient_id"] == original_id and found["active"] is False
+    expect(button(page, f"{name} Inactive")).to_be_visible()
+    expect(button(page, "Register patient")).to_have_count(0)
+
+    # The API caller needs its own session-bound search proof.
+    identity = {"practice_id": scope["practice_id"], "legal_name": {"single": name}, "birth_date": SYNTHETIC_DOB}
+    match = api_ok(registrar, "search_candidates", identity)
+    command = {**scope, **identity, "registration_mode": "new_party", "administrative_sex": "unknown",
+               "match_check": match["match_check"]}
+    for reason, suffix in (({}, "missing"), ({"distinct_reason_code": "free_text"}, "invalid")):
+        api_error(registrar, "register_patient", {**command, **reason}, status=400, code="invalid_request",
+                  key="synthetic-inactive-" + suffix)
+
+    created = register_different_patient(page, original_id)
+    assert created["party_id"] != held["party_id"]
+    kept = search_lifecycle_patient(page, name)
+    assert len(kept) == 2 and {row["patient_id"]: row["active"] for row in kept} == {
+        original_id: False, created["patient_id"]: True,
+    }
+    expect(button(page, f"{name} Select patient")).to_be_visible()
+    button(page, f"{name} Inactive").click()
+    original = click_method(page, "Open patient record", "read_patient")
+    assert original["patient_id"] == original_id and original["party_id"] == held["party_id"]
+    assert not original["active"] and original["revision"] == deactivated["revision"]
+    assert original["deactivated_on"] == deactivated["effective_on"]
+    run_audit_fixture(manager, "inspect-inactive-match:" + original_id, patient_id=created["patient_id"])
+    print("PASS: Historical EHR deletion refused, inactive match preserved and separate registration reason verified")
+
+
+def verify_original_reactivation(page, original_id):
+    button(page, "Reactivate patient").click()
+    field(page, "Effective date (YYYY-MM-DD)", "2025-02-18")
+    reactivated = click_method(page, "Confirm reactivation", "reactivate_patient")
+    assert reactivated["patient_id"] == original_id
+    assert reactivated["active"] and reactivated["effective_on"] == "2025-02-18"
+    expect(button(page, "Deactivate patient")).to_be_visible()
+    expect(page.get_by_text("Inactive patient", exact=True)).to_have_count(0)
+
+
 def verify_patient_lifecycle_workflow(browser):
     password = os.environ["REGISTRY_TEST_PASSWORD"]
     manager = HttpSession(BASE, SITE)
@@ -1005,17 +1095,6 @@ def verify_patient_lifecycle_workflow(browser):
         removable["revision"], "guarantor_assignment", "2025-02-15", values={"relationship": "self"},
     ), key="synthetic-browser-removal-account")
 
-    def open_record(page, name, patient_id):
-        selector = page.get_by_role("checkbox", name="Patient uses one legal name")
-        if not selector.is_checked():
-            selector.click()
-        field(page, "Legal name", name)
-        field(page, "Birth date (YYYY-MM-DD)", SYNTHETIC_DOB)
-        found, = click_method(page, "Search patients", "search_candidates")["items"]
-        assert found["patient_id"] == patient_id
-        button(page, f"{name} Select patient").click()
-        assert click_method(page, "Open patient record", "read_patient")["patient_id"] == patient_id
-
     def reviewed(page, review_id):
         row = page.get_by_role("group", name=f"Review {review_id[:8]}", exact=True)
         return click_method(page, "Review removal", "read_review", within=row)
@@ -1026,29 +1105,12 @@ def verify_patient_lifecycle_workflow(browser):
     registrar_context, proposer = open_staff(browser, REGISTRAR)
     reviewer_context, reviewer = open_staff(browser, OFFICE_REGISTRAR)
     try:
-        open_record(proposer, held_name, held["patient_id"])
-        button(proposer, "Request hard-delete review").click()
-        click_method(proposer, "Check removal eligibility", "open_review", conflict="linked_activity")
-        expect(proposer.locator("span").and_(proposer.get_by_text("Linked activity prevents hard deletion.", exact=True))).to_be_visible()
-        button(proposer, "Deactivate patient").click()
-        field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-16")
-        proposer.get_by_role("button", name=re.compile("^Deactivation reason")).click()
-        proposer.get_by_role("menuitem", name="No longer a patient", exact=True).click()
-        deactivated = click_method(proposer, "Confirm deactivation", "deactivate_patient")
-        assert deactivated["patient_id"] == held["patient_id"] and not deactivated["active"]
-        expect(proposer.get_by_text("Inactive patient", exact=True)).to_be_visible()
-        go_back(proposer)
-        expect(button(proposer, "Book session")).to_have_count(0)
-        inactive = click_method(proposer, "Open patient record", "read_patient")
-        assert not inactive["active"]
-        button(proposer, "Reactivate patient").click()
-        field(proposer, "Effective date (YYYY-MM-DD)", "2025-02-18")
-        reactivated = click_method(proposer, "Confirm reactivation", "reactivate_patient")
-        assert reactivated["active"] and reactivated["effective_on"] == "2025-02-18"
-        expect(proposer.get_by_text("Inactive patient", exact=True)).to_have_count(0)
+        deactivated = verify_historical_ehr_refusal(proposer, held_name, held)
+        verify_inactive_registration(proposer, registrar, manager, scope, held_name, held, deactivated)
+        verify_original_reactivation(proposer, held["patient_id"])
         go_back(proposer)
 
-        open_record(proposer, remove_name, removable["patient_id"])
+        open_lifecycle_record(proposer, remove_name, removable["patient_id"])
         button(proposer, "Request hard-delete review").click()
         request = click_method(proposer, "Check removal eligibility", "open_review")
         assert request["route"] == "independent"

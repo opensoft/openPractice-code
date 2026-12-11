@@ -2034,13 +2034,9 @@ if __name__ == PROBE_MODULE:
             assert revised == {**original, "contract_status": "contracted", "revision": 2}
             audit.verify_practice(practice)
         elif action == "inspect-distinct-guarantor":
-            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
-            events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
-                      for row in frappe.get_all("Registry Audit Event", filters={"practice": practice},
-                                                fields=["metadata"])]
-            event, = [e for e in events if e["action"] == "register_patient" and patient_id in e["subjects"]]
-            assert event["actor_id"] == "synthetic-registered-practice-roster"
-            assert event["reason_code"] == "verified_distinct"
+            verify_distinct_registration_audit(frappe, audit, patient_id)
+        elif action.startswith("inspect-inactive-match:"):
+            verify_distinct_registration_audit(frappe, audit, patient_id, inactive_id=action.split(":", 1)[1])
         elif action == "inspect-guarantor-reuse":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             assert practice
@@ -7196,6 +7192,38 @@ def assert_owner_notice_reconciliation(frappe, review_id):
     )
     assert evidence["attempt_id"] == receipt.attempt_id and evidence["receipt_source"] == "reconciliation"
     assert evidence["receipt_ref"] == "synthetic-reconciled-receipt"
+    audit.verify_practice(practice)
+
+
+def verify_distinct_registration_audit(frappe, audit, patient_id, *, inactive_id=None):
+    from open_practice.registry import same_person
+
+    practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+    events = [json.loads(row.metadata) if isinstance(row.metadata, str) else row.metadata
+              for row in frappe.get_all("Registry Audit Event", filters={"practice": practice},
+                                        fields=["metadata"])]
+    event, = [e for e in events if e["action"] == "register_patient" and patient_id in e["subjects"]]
+    assert event["actor_id"] == "synthetic-registered-practice-roster"
+    assert event["reason_code"] == "verified_distinct"
+    if inactive_id is not None:
+        original = frappe.get_doc("Registry Patient Role", inactive_id)
+        created = frappe.get_doc("Registry Patient Role", patient_id)
+        assert original.practice == created.practice == practice and original.party != created.party
+        assert not original.active and created.active
+        for role in (original, created):
+            assert same_person.members(practice, role.party) == {role.party}
+        original_events = [e for e in events if inactive_id in e["subjects"]]
+        held, = [e for e in original_events if e["action"] == "hold_hard_delete"]
+        deactivated, = [e for e in original_events if e["action"] == "deactivate_patient"]
+        assert held["actor_id"] == deactivated["actor_id"] == event["actor_id"]
+        assert held["sequence"] < deactivated["sequence"] < event["sequence"]
+        assert held["reason_code"] == "linked_activity"
+        assert deactivated["reason_code"] == "no_longer_a_patient"
+        assert not frappe.db.exists("Registry Retirement Evidence", {"practice": practice, "patient": patient_id})
+        prior = frappe.db.get_value("Registry Retirement Evidence", {"practice": practice, "patient": inactive_id},
+                                    "lifetime_activity_json")
+        report = json.loads(prior) if isinstance(prior, str) else prior
+        assert report["ehr_historical_link"] == "present"
     audit.verify_practice(practice)
 
 

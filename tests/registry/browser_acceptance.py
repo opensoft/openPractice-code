@@ -966,6 +966,8 @@ def verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, man
     retry = api_error(registrar, "open_review", draft, status=409, code="future_appointment",
                       key="synthetic-booked-duplicate-retry")
     assert retry["work_id"] == work
+    # Use the same overdue work for successful paging and the later change of access.
+    run_audit_fixture(manager, "seed-overdue-queue")
     verify_duplicate_work_queue(proposer, registrar, scope, work)
     assert api_ok(registrar, "list_sessions", day)["sessions"] == [booking]
     assert booking["patient_id"] == BOOKED_DUPLICATE and booking["time"] == "09:10"
@@ -977,19 +979,28 @@ def verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, man
 
 
 def verify_duplicate_work_queue(proposer, registrar, scope, work):
-    proposer.set_viewport_size({"width": 1440, "height": 4200})
+    proposer.set_viewport_size({"width": 1440, "height": 6500})
     snapshots = []
     for _ in range(2):
         proposer.reload()
         select_office(proposer)
         result = click_method(proposer, "Duplicate record work", "list_duplicate_work")
         items = list(result["items"])
+        assert len(items) == 25 and result["next_cursor"]
+        first_id = items[0]["work_id"]
         cursors = set()
         while result["next_cursor"]:
             assert result["next_cursor"] not in cursors
             cursors.add(result["next_cursor"])
             result = click_method(proposer, "Load more", "list_duplicate_work")
             items.extend(result["items"])
+        ids = [item["work_id"] for item in items]
+        assert len(ids) == len(set(ids)) and len(ids) > 25
+        overdue = {f"0000-synthetic-overdue-{index:02d}" for index in range(1, 27)}
+        assert overdue <= set(ids)
+        expect(proposer.get_by_text(f"Work reference {ids[-1]}", exact=True)).to_be_visible()
+        expect(proposer.get_by_text(f"Work reference {first_id}", exact=True)).to_be_visible()
+        expect(button(proposer, "Load more")).to_have_count(0)
         row, = [entry for entry in items if entry["work_id"] == work]
         assert all(set(item) == {"work_id", "kind", "reason_code", "owner_roster", "status", "past_due", "due_at"}
                    for item in items)
@@ -1000,7 +1011,7 @@ def verify_duplicate_work_queue(proposer, registrar, scope, work):
         expect(proposer.get_by_text(re.compile("future appointment")).first).to_be_visible()
         expect(button(proposer, "Compare records")).to_have_count(0)
         assert_no_browser_storage(proposer)
-        snapshots.append(row)
+        snapshots.append(items)
     assert snapshots[0] == snapshots[1]
     api_error(registrar, "list_duplicate_work", {"practice_id": PRACTICE_B}, status=403, code="permission_denied")
     outsider = HttpSession(BASE, SITE)
@@ -1010,7 +1021,6 @@ def verify_duplicate_work_queue(proposer, registrar, scope, work):
 
 
 def verify_queue_scope_change(proposer, manager, work):
-    run_audit_fixture(manager, "seed-overdue-queue")
     proposer.set_viewport_size({"width": 1440, "height": 5200})
     proposer.reload()
     select_office(proposer)

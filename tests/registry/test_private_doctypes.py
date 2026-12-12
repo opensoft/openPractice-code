@@ -25,8 +25,7 @@ class PrivateDocTypeTests(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.owned = sorted(private.private_names())
-        self.frappe.get_all.return_value = self.owned
-        self.frappe.db.exists.return_value = False
+        self.frappe.db.get_value.return_value = None
 
     def test_shipped_scope_and_lifecycle(self):
         self.assertEqual(len(self.owned), 48)
@@ -65,7 +64,7 @@ class PrivateDocTypeTests(TestCase):
 
     def test_first_install_repairs_only_known_rows_and_replay_writes_nothing(self):
         rows = [grant(), grant(name="second", parent="Registry Office")]
-        self.frappe.db.get_values.side_effect = [rows, []]
+        self.frappe.db.get_values.side_effect = [self.owned, rows, self.owned, []]
         private.reconcile()
         private.reconcile()
         self.frappe.db.delete.assert_called_once_with("DocPerm", {
@@ -75,7 +74,9 @@ class PrivateDocTypeTests(TestCase):
         self.assertEqual(self.frappe.clear_cache.call_count, 2)
         for name in ("Registry Party", "Registry Office"):
             self.frappe.clear_cache.assert_any_call(doctype=name)
-        for invocation in self.frappe.db.get_values.call_args_list:
+        locks = self.frappe.db.get_values.call_args_list
+        self.assertEqual([inv.args[0] for inv in locks], ["DocType", "DocPerm"] * 2)
+        for invocation in locks + self.frappe.db.get_value.call_args_list:
             self.assertIs(invocation.kwargs["for_update"], True)
         self.frappe.db.commit.assert_not_called()
 
@@ -83,24 +84,31 @@ class PrivateDocTypeTests(TestCase):
         for owned, custom, rows in (([], False, []), (self.owned, True, []),
                                     (self.owned, False, [grant(), grant(name="duplicate")]),
                                     (self.owned, False, [grant(role="All")])):
-            self.frappe.get_all.return_value = owned
-            self.frappe.db.get_values.return_value = rows
-            self.frappe.db.exists.return_value = custom
+            self.frappe.db.get_values.side_effect = [owned, rows]
+            self.frappe.db.get_value.return_value = custom
             with self.assertRaises(ValueError):
                 private.reconcile()
             self.frappe.db.delete.assert_not_called()
 
     def test_custom_grant_prevents_removal_of_generated_grants(self):
-        self.frappe.db.exists.return_value = True
-        self.frappe.db.get_values.return_value = [grant()]
+        def lock_rows(doctype, *args, **kwargs):
+            if doctype == "DocType":
+                return self.owned
+            # Simulate another writer committing an override during the wait.
+            self.frappe.db.get_value.return_value = "custom-grant"
+            return [grant()]
+
+        self.frappe.db.get_values.side_effect = lock_rows
         with self.assertRaises(ValueError):
             private.reconcile()
-        self.frappe.db.exists.assert_called_once_with("Custom DocPerm", {"parent": ["in", self.owned]})
-        self.frappe.db.get_values.assert_not_called()
+        self.frappe.db.get_value.assert_called_once_with(
+            "Custom DocPerm", {"parent": ["in", self.owned]}, "name", for_update=True,
+        )
         self.frappe.db.delete.assert_not_called()
 
     def test_remaining_direct_permission_stops_migration(self):
-        self.frappe.db.get_values.return_value = []
-        self.frappe.db.exists.side_effect = [False, True]
-        with self.assertRaises(ValueError):
-            private.reconcile()
+        for reads in ([None, "standard"], [None, None, "custom"]):
+            self.frappe.db.get_values.side_effect = [self.owned, []]
+            self.frappe.db.get_value.side_effect = reads
+            with self.assertRaises(ValueError):
+                private.reconcile()

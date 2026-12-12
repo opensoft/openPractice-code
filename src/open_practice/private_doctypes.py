@@ -49,16 +49,19 @@ def before_insert(doc, method=None):
 def reconcile():
     """First install sync runs before app hooks are registered. Repair earlier installs too."""
     names = sorted(private_names())
-    owned = frappe.get_all(
+    owned = frappe.db.get_values(
         "DocType", filters={"name": ["in", names], "module": _MODULE, "custom": 0, "istable": 0},
-        pluck="name",
+        fieldname="name", pluck=True, for_update=True,
     )
     if set(owned) != set(names):
         raise frappe.ValidationError("Private openPractice DocType ownership could not be verified.")
-    if frappe.db.exists("Custom DocPerm", {"parent": ["in", names]}):
-        raise frappe.ValidationError("Review custom grants on private openPractice DocTypes before continuing.")
     filters = {"parent": ["in", names], "parenttype": "DocType", "parentfield": "permissions"}
     rows = frappe.db.get_values("DocPerm", filters, "*", as_dict=True, for_update=True)
+    # The standard row lock may have waited on another transaction. Read current
+    # overrides after acquiring it so an intervening grant cannot go unnoticed.
+    custom = {"parent": ["in", names]}
+    if frappe.db.get_value("Custom DocPerm", custom, "name", for_update=True):
+        raise frappe.ValidationError("Review custom grants on private openPractice DocTypes before continuing.")
     parents = {row["parent"] for row in rows}
     if len(parents) != len(rows) or not all(_framework_default(row) for row in rows):
         raise frappe.ValidationError("Unexpected standard grants on private openPractice DocTypes.")
@@ -66,5 +69,6 @@ def reconcile():
         frappe.db.delete("DocPerm", {**filters, "name": ["in", [row["name"] for row in rows]]})
         for parent in sorted(parents):
             frappe.clear_cache(doctype=parent)
-    if frappe.db.exists("DocPerm", filters):
+    if (frappe.db.get_value("DocPerm", filters, "name", for_update=True)
+            or frappe.db.get_value("Custom DocPerm", custom, "name", for_update=True)):
         raise frappe.ValidationError("Direct grants remain on private openPractice DocTypes.")

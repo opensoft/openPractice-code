@@ -2531,7 +2531,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     desk_only.login(DESK_ONLY, password)
     check_bound_patient(registrar, other_staff, setup_only, manager, desk_only, office_staff, sites_path)
     dual_role_patient = check_guarantor_reuse(registrar, office_staff, other_staff, manager)
-    check_distinct_guarantor(registrar, manager)
+    family = check_distinct_guarantor(registrar, manager)
     expired_assignment = check_guarantor_assignment(registrar, office_staff, manager, sites_path)
     role_reader = HttpSession(base_url, site)
     role_reader.login(GUARANTOR_READER, password)
@@ -2571,6 +2571,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_colorado_25_claim_batch(registrar.base_url, site, sites_path, password)
     check_claim_coverage_history(registrar.base_url, site, sites_path, password)
     check_survivor_billing(registrar.base_url, site, sites_path, password)
+    check_prior_visit_release(registrar.base_url, site, sites_path, password, family)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -5203,6 +5204,181 @@ def check_retired_encounter_charge(manager_view, biller, manager, retirement_id)
     print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
 
 
+def check_prior_visit_release(base_url, site, sites_path, password, family):
+    """PR-11-L147 and PR-15-L264/L268/L432. Reuse the actual guarantor despite the matching patient."""
+    import frappe
+
+    from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
+
+    identity, parent, dependent, other_id = family
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    staff, verifier = HttpSession(base_url, site), HttpSession(base_url, site)
+    staff.login(REGISTRAR, password)
+    verifier.login(OFFICE_REGISTRAR, password)
+    matches = api_ok(staff, "search_candidates", identity)
+    assert [item["patient_id"] for item in matches["items"]] == [other_id]
+    candidate, = matches["guarantors"]
+    independent, = api_ok(verifier, "search_candidates", identity)["guarantors"]
+    proof = api_ok(verifier, "verify_guarantor_match", {
+        **scope, "candidate_token": independent["candidate_token"],
+        "method": "identity_document_and_prior_record", "source_ref": "synthetic-family-identity",
+    }, key="synthetic-family-match")
+    patient = api_ok(staff, "register_patient", {
+        **scope, **identity, "match_check": matches["match_check"], "registration_mode": "reuse_party",
+        "candidate_token": candidate["candidate_token"], "administrative_sex": "female",
+        "evidence_ref": proof["evidence_ref"],
+    }, key="synthetic-family-reuse")
+    assert patient["party_id"] == parent and patient["patient_id"] != other_id
+    patient_id = patient["patient_id"]
+    subscriber = "BILLING-TEST-000002"
+    roster = (SYNTHETIC_ROSTER_CSV.replace("BILLING-TEST-000001", subscriber)
+              .replace("ROSTERTEST", "FAMILYTEST").replace("1950-01-01", identity["birth_date"]))
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        config, path, original, roster_path = configure_novitas_fixture(
+            frappe, scope["practice_id"], {subscriber: patient_id}, roster_csv=roster,
+        )
+        try:
+            config["open_practice_novitas_payer_party"] = SCOPE_PAYER
+            write_bench_site_config(path, json.dumps({**json.loads(original), **config}).encode())
+            with patch.dict(frappe.conf, config):
+                frappe.set_user("Administrator")
+                settings = frappe.get_single("OpenPractice EDI Settings")
+                settings.update({"first_interchange_control": 760_001, "last_interchange_control": None})
+                settings.save()
+                insert_fixture(frappe, "Registry Retirement Evidence", "synthetic-prior-visit-link",
+                               practice=scope["practice_id"], patient=patient_id, source_ref="synthetic-prior-visit",
+                               valid_until=datetime(2099, 1, 1), activity_complete=1, ehr_state="active",
+                               ehr_target="OC-PATIENT-000002")
+                frappe.db.commit()
+                frappe.set_user(REGISTRAR)
+                _check_cutoff_and_subscriber(frappe, staff, scope, patient_id, other_id, dependent, subscriber)
+        finally:
+            write_bench_site_config(path, original)
+            roster_path.unlink()
+    finally:
+        frappe.destroy()
+    print("PASS: PR-11-L147 late charge for Monday released after Wednesday death and Thursday release refused")
+    print("PASS: Two patient substitutions refused before freeze and original subscriber restored on the same draft")
+
+
+def _check_cutoff_and_subscriber(frappe, staff, scope, patient, other, dependent, subscriber):
+    from open_practice.mock_openchart import _linked_patient
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+    from open_practice.registry import audit
+
+    practice = scope["practice_id"]
+    subject = {"practice_id": practice, "patient_id": patient}
+    monday, wednesday, thursday = "2025-06-02", "2025-06-04", "2025-06-05"
+    versions = {}
+    for index, role in enumerate((patient, other)):
+        selected = {**subject, "patient_id": role}
+        revision = api_ok(staff, "read_patient", selected)["revision"]
+        versions[role] = api_ok(staff, "change_patient_fact", fact_request(
+            selected, revision, "coverage", "2025-05-01", values={
+                "payer_party_id": SCOPE_PAYER, "member_id": "1EG4TE5MK73", "priority": "primary",
+                "subscriber": "self", "relationship": "self",
+            },
+        ), key=f"synthetic-family-coverage-{index}")["fact"]["version_id"]
+
+    def approve(visit, day):
+        name = api_ok(staff, "prepare_mock_billing", visit)["billing_case_id"]
+        frappe.db.commit()
+        case = frappe.get_doc("OpenPractice Billing Case", name)
+        assert case.charge_source == "Chart" and case.chart_revision and str(case.service_date) == day
+        assert case.subscriber_ref == subscriber
+        target = frappe.db.get_value("Registry Retirement Evidence", "synthetic-prior-visit-link", "ehr_target")
+        assert _linked_patient(case.chart_encounter_ref).ehr_patient[2] == target
+        case.place_of_service = "60"
+        case.coverage_verified = 1
+        case.save().submit()
+        batch = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": name}]).insert()
+        frappe.db.commit()
+        return case, batch
+
+    def child():
+        return api_ok(staff, "read_patient", {**dependent, "include_staff_actions": True})
+
+    original = child()
+    early = _wrap_flu_visit(staff, scope, patient, monday, "10:15")
+    late = _wrap_flu_visit(staff, scope, patient, thursday, "10:15")
+    late_case, pending = approve(late, thursday)
+    assert not frappe.db.exists("OpenPractice Billing Case", {"source_appointment": early["appointment_id"]})
+    frappe.db.commit()
+    revision = api_ok(staff, "read_patient", subject)["revision"]
+    inactive = api_ok(staff, "deactivate_patient", {
+        **subject, "expected_revision": revision, "effective_on": wednesday, "reason_code": "deceased",
+    }, key="synthetic-family-death")
+    work = set(inactive["review_work_ids"])
+    assert not inactive["active"] and len(work) == 2
+    api_error(staff, "prepare_mock_billing", late, status=409, code="patient_inactive")
+    _assert_release_refused(frappe, late_case, pending, "inactive for the date of service")
+
+    case, batch = approve(early, monday)
+    _check_subscriber_substitution(frappe, case, batch, subscriber, practice, other, versions, monday)
+    batch.reload().submit()
+    frappe.db.commit()
+    snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
+    assert snapshot.submission == batch.name
+    assert json.loads(snapshot.coverage_versions) == {case.name: versions[patient]}
+    assert case.reload().claim_batch == batch.name
+    assert frappe.db.count(case.doctype, {"source_appointment": early["appointment_id"]}) == 1
+    download_837p(batch.name)
+    wire = frappe.local.response["filecontent"]
+    assert hashlib.sha256(wire).hexdigest() == batch.file_sha256 and wire.split(b"~")[0].split(b"*")[15] == b"T"
+    assert wire.count(b"CLM*") == 1 and b"CLM*" + case.name.encode() + b"*" in wire
+    assert b"DTP*472*D8*20250602~" in wire and b"HI*ABK:Z23" in wire and b"SV1*HC:G0008" in wire
+    assert late_case.name.encode() not in wire and b"DTP*472*D8*20250605~" not in wire
+    frappe.db.commit()
+    current = child()
+    for key in ("guarantor", "guarantor_relationship_id", "revision"):
+        assert current[key] == original[key]
+    reviews = frappe.get_all("Registry Role Review Work", filters={"patient": patient, "state": "open"},
+                             fields=["name", "role_kind", "role_ref"])
+    assert {item.name for item in reviews} == work
+    assert {(item.role_kind, item.role_ref) for item in reviews} == {
+        ("guarantor", original["guarantor_relationship_id"]), ("ehr_link", "synthetic-prior-visit-link"),
+    }
+    download_837p(batch.name)
+    assert frappe.local.response["filecontent"] == wire
+    audit.verify_practice(practice)
+    frappe.db.commit()
+
+
+def _assert_release_refused(frappe, case, batch, reason):
+    from unittest import TestCase
+
+    with TestCase().assertRaisesRegex(frappe.ValidationError, reason):
+        frappe.get_doc(batch.doctype, batch.name).submit()
+    frappe.db.rollback()
+    saved = frappe.get_doc(batch.doctype, batch.name)
+    assert saved.docstatus == 0 and not saved.frozen_billing and not saved.phi_snapshot_ref and not saved.file_sha256
+    assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": batch.name})
+    assert not frappe.db.get_value(case.doctype, case.name, "claim_batch")
+    assert frappe.db.get_value(case.doctype, case.name, "registry_binding_sha256") == case.registry_binding_sha256
+
+
+def _check_subscriber_substitution(frappe, case, batch, subscriber, practice, other, versions, day):
+    from open_practice.site import load_site_registry_identity, load_site_roster
+
+    def identity():
+        return load_site_registry_identity(subscriber, cases=[case.as_dict()], roster=load_site_roster())
+
+    approved = identity()
+    assert approved["binding_sha256"] == case.registry_binding_sha256
+    substitute = {"practice_id": practice, "subscribers": {subscriber: other}}
+    with patch.dict(frappe.conf, {"open_practice_novitas_registry": substitute}):
+        changed = identity()
+        for field in ("practice_id", "office_id", "legal_name_key", "birth_date", "administrative_sex"):
+            assert approved[field] == changed[field]
+        assert changed["binding_sha256"] != approved["binding_sha256"]
+        assert changed["coverage_versions"][day] == versions[other] != approved["coverage_versions"][day]
+        for _ in range(2):
+            _assert_release_refused(frappe, case, batch, "must be approved against the current registry binding")
+    assert identity() == approved
+
+
 def check_survivor_billing(base_url, site, sites_path, password):
     """PR-15. The ordinary follow-up reaches a frozen claim, never a same-day conflict."""
     import frappe
@@ -6582,7 +6758,7 @@ def check_distinct_guarantor(registrar, manager):
     """PR-15-L268: a matching guarantor remains separate after a coded new registration."""
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     identity = {"practice_id": scope["practice_id"], "birth_date": "1985-02-14",
-                "legal_name": {"single": "Synthetic Distinct Parent"}}
+                "legal_name": {"given": ["EXAMPLE"], "family": "FAMILYTEST"}}
     before = api_ok(registrar, "search_candidates", identity)
     child = {**identity, "birth_date": "2016-04-05", "legal_name": {"single": "Synthetic Distinct Child"}}
     found = api_ok(registrar, "search_candidates", child)
@@ -6602,7 +6778,7 @@ def check_distinct_guarantor(registrar, manager):
     matches = api_ok(registrar, "search_candidates", identity)
     candidate, = matches["guarantors"]
     assert not matches["items"] and candidate["birth_date"] == identity["birth_date"]
-    request = {**scope, **identity, "registration_mode": "new_party", "administrative_sex": "unknown",
+    request = {**scope, **identity, "registration_mode": "new_party", "administrative_sex": "female",
                "match_check": matches["match_check"], "distinct_reason_code": "verified_distinct"}
     api_error(registrar, "register_patient", {**request, "match_check": before["match_check"]},
               status=409, code="refresh_search", key="synthetic-distinct-stale")
@@ -6620,6 +6796,7 @@ def check_distinct_guarantor(registrar, manager):
     assert len(after["guarantors"]) == 1
     run_audit_fixture(manager, "inspect-distinct-guarantor", patient_id=registered["patient_id"])
     print("PASS: PR-15-L268 distinct registration preserved the matching guarantor and audited one reason")
+    return identity, parent, selection, registered["patient_id"]
 
 
 def replace_guarantor_during_registration(registrar, change, separate, sites_path):

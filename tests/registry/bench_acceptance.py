@@ -689,6 +689,11 @@ def verify_setup_binding(site, sites_path):
                 frappe, "Registry Party", GUARANTOR + suffix, practice=scope.name, kind="person",
                 legal_name_json=json.dumps(guarantor["legal_name"]), legal_name_key=guarantor["match_key"],
             )
+            if not suffix:
+                insert_fixture(
+                    frappe, "Registry Guarantor Account", GUARANTOR_ACCOUNT, practice=scope.name,
+                    party=GUARANTOR, contact_kind="email", contact_value="synthetic.parent@example.invalid",
+                )
             child_name = "Synthetic Browser Guarantor Child" if suffix == "-browser" else "Synthetic Guarantor Child"
             child = parse_identity({"single": child_name}, "2014-02-01")
             child_party = insert_fixture(
@@ -2028,11 +2033,28 @@ if __name__ == PROBE_MODULE:
                 insert_fixture(frappe, "Registry Retirement Evidence", "synthetic-lifecycle-evidence",
                                practice=practice, patient=patient_id, source_ref="synthetic-lifecycle-ledger",
                                valid_until=datetime(2099, 1, 1), activity_complete=1, open_balance=1,
-                               claim_in_flight=1, ehr_state="active", ehr_target="synthetic-lifecycle-ehr")
+                               claim_in_flight=1, ehr_state="active", ehr_target="synthetic-lifecycle-ehr",
+                               gateway_evidence_json=json.dumps({
+                                   "state": "active", "link_ref": "synthetic-dependent-parent-app",
+                                   "account": ["synthetic-healthlinc", "healthlinc", "synthetic-parent-account"],
+                               }))
+                insert_fixture(frappe, "Registry Retirement Evidence", "synthetic-dependent-balance",
+                               practice=practice, patient=GUARANTOR_CHILD, source_ref=GUARANTOR_ACCOUNT,
+                               valid_until=datetime(2099, 1, 1), activity_complete=1, open_balance=1,
+                               claim_in_flight=1, ehr_state="none")
             else:
                 ledger = frappe.get_doc("Registry Retirement Evidence", "synthetic-lifecycle-evidence")
                 assert (ledger.patient, ledger.open_balance, ledger.claim_in_flight, ledger.ehr_state,
                         ledger.ehr_target) == (patient_id, 1, 1, "active", "synthetic-lifecycle-ehr")
+                assert json.loads(ledger.gateway_evidence_json)["link_ref"] == "synthetic-dependent-parent-app"
+                child = frappe.get_doc("Registry Retirement Evidence", "synthetic-dependent-balance")
+                assert (child.patient, child.source_ref, child.open_balance, child.claim_in_flight) == (
+                    GUARANTOR_CHILD, GUARANTOR_ACCOUNT, 1, 1,
+                )
+                account = frappe.get_doc("Registry Guarantor Account", GUARANTOR_ACCOUNT)
+                assert (account.party, account.contact_kind, account.contact_value) == (
+                    GUARANTOR, "email", "synthetic.parent@example.invalid",
+                )
                 assignment = frappe.get_doc("Registry Guarantor Assignment", GUARANTOR_ASSIGNMENT)
                 assert (assignment.patient, assignment.guarantor_party, assignment.account_ref,
                         assignment.relationship, assignment.effective_through) == (
@@ -2042,9 +2064,11 @@ if __name__ == PROBE_MODULE:
                     "Registry Role Review Work", filters={"practice": practice, "patient": patient_id},
                     fields=["role_kind", "role_ref", "owner_roster", "state", "due_at"],
                 )
-                assert {("guarantor", GUARANTOR_ASSIGNMENT), ("ehr_link", ledger.name)} <= {
-                    (row.role_kind, row.role_ref) for row in work
-                }
+                references = {(row.role_kind, row.role_ref) for row in work}
+                assert len(references) == len(work)
+                assert {("guarantor", GUARANTOR_ASSIGNMENT), ("ehr_link", ledger.name),
+                        ("gateway_link", ledger.name)} <= references
+                assert any(kind == "subscriber" for kind, _ in references)
                 assert all(row.owner_roster == "synthetic-registered-practice-roster"
                            and row.state == "open" and row.due_at for row in work)
                 role = frappe.get_doc("Registry Patient Role", patient_id)
@@ -2060,9 +2084,11 @@ if __name__ == PROBE_MODULE:
                     for (raw,) in frappe.db.get_values("Registry Audit Event", {"practice": practice}, "metadata")
                 ]
                 for operation in ("deactivate_patient", "reactivate_patient"):
-                    event, = [e for e in events if e["action"] == operation and patient_id in e["subjects"]]
-                    assert event["actor_id"] == "synthetic-registered-practice-roster"
-                    assert event["values"]["before"] and event["values"]["after"]
+                    lifecycle_events = [e for e in events if e["action"] == operation and patient_id in e["subjects"]]
+                    assert len(lifecycle_events) == 2
+                    for event in lifecycle_events:
+                        assert event["actor_id"] == "synthetic-registered-practice-roster"
+                        assert event["values"]["before"] and event["values"]["after"]
                 audit.verify_practice(practice)
         elif action.startswith("inspect-alf-registration:"):
             location = action.split(":", 1)[1]
@@ -5312,7 +5338,40 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     run_audit_fixture(manager, "seed-patient-lifecycle", patient_id=patient_id)
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     patient = {"practice_id": scope["practice_id"], "patient_id": patient_id}
-    original = api_ok(registrar, "read_patient", patient)
+    work_scope = {key: scope[key] for key in ("practice_id", "office_id")}
+    role = {"practice_id": scope["practice_id"], "role_kind": "guarantor", "party_id": GUARANTOR,
+            "relationship_id": GUARANTOR_ASSIGNMENT}
+    original = api_ok(registrar, "read_patient", {**patient, "include_history": True, "include_communication": True})
+    assert original["party_id"] == GUARANTOR and original["contacts"]["history"]
+    assert original["communication_instruction_history"]
+
+    def check_other_roles():
+        current = api_ok(registrar, "read_patient", {**patient, "include_history": True, "include_communication": True})
+        assert not current["active"] and current["party_id"] == GUARANTOR
+        for field in ("contacts", "communication_instruction_history"):
+            assert current[field] == original[field]
+        child = api_ok(registrar, "read_patient", {**patient, "patient_id": GUARANTOR_CHILD})
+        assert child["active"] and child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
+        # The link-review fixture has granted this biller office-scoped patient.read by now.
+        assert api_ok(biller, "read_role_party", role) == {
+            "party_id": GUARANTOR, "role_kind": "guarantor", "legal_name": GUARANTOR_NAME,
+            "relationship_id": GUARANTOR_ASSIGNMENT, "relationship": "parent", "effective_on": "2025-01-01",
+        }
+        api_error(ungranted, "read_role_party", role, status=403, code="permission_denied")
+        api_error(ungranted, "read_patient", patient, status=403, code="permission_denied")
+
+    departure = {**patient, "expected_revision": original["revision"],
+                 "effective_on": "2025-02-09", "reason_code": "no_longer_a_patient"}
+    left = api_ok(registrar, "deactivate_patient", departure, key="synthetic-guarantor-departure")
+    assert api_ok(registrar, "deactivate_patient", departure, key="synthetic-guarantor-departure") == left
+    assert not left["review_work_ids"]
+    assert all(row["patient_id"] != patient_id
+               for row in api_ok(registrar, "list_death_reviews", work_scope)["items"])
+    check_other_roles()
+    resumed = api_ok(registrar, "reactivate_patient", {
+        **patient, "expected_revision": left["revision"], "effective_on": "2025-02-10", "reason_code": "resumed_care",
+    }, key="synthetic-guarantor-resume")
+    assert resumed["active"] and resumed["patient_id"] == patient_id
     locations = api_ok(registrar, "list_sessions", {**scope, "day": "2025-02-16"})["locations"]
     location = next(row["location_id"] for row in locations if row["kind"] == "clinic")
     booking = {**scope, "patient_id": patient_id, "location_id": location,
@@ -5321,7 +5380,7 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     future_visit = api_ok(registrar, "book_session", {**booking, "day": future_day})
     arrival = {**scope, "appointment_id": future_visit["appointment_id"], "stage": "scheduled"}
 
-    command = {**patient, "expected_revision": original["revision"],
+    command = {**patient, "expected_revision": resumed["revision"],
                "effective_on": "2025-02-16", "reason_code": "deceased"}
     api_error(ungranted, "deactivate_patient", command, status=403, code="permission_denied",
               key="synthetic-lifecycle-ungranted")
@@ -5331,7 +5390,7 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     assert inactive["patient_id"] == patient_id and inactive["deactivated_on"] == "2025-02-16"
     assert not inactive["active"] and inactive["deactivation_reason"] == "deceased"
     assert inactive["review_work_ids"]
-    work_scope = {key: scope[key] for key in ("practice_id", "office_id")}
+    check_other_roles()
     items = api_ok(registrar, "list_death_reviews", work_scope)["items"]
     assert {item["work_id"] for item in items if item["patient_id"] == patient_id} == set(inactive["review_work_ids"])
     api_error(ungranted, "list_death_reviews", work_scope, status=403, code="permission_denied")
@@ -5365,14 +5424,17 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     assert assess_fixture_charge(biller, "lifecycle-after-cutoff")["status"] == "patient_inactive"
     history = api_ok(registrar, "read_patient", {**patient, "include_history": True})["lifecycle_history"]
     assert [(row["operation"], row["effective_on"], row["reason_code"]) for row in history] == [
+        ("deactivate_patient", "2025-02-09", "no_longer_a_patient"),
+        ("reactivate_patient", "2025-02-10", "resumed_care"),
         ("deactivate_patient", "2025-02-16", "deceased"), ("reactivate_patient", "2025-02-18", None),
     ]
-    assert history[1]["prior_cutoff"] == "2025-02-16"
+    assert [history[i]["prior_cutoff"] for i in (1, 3)] == ["2025-02-09", "2025-02-16"]
     child = api_ok(registrar, "read_patient", {**patient, "patient_id": GUARANTOR_CHILD})
     assert child["guarantor"] == {"party_id": GUARANTOR, "relationship": "parent"}
     run_audit_fixture(manager, "inspect-patient-lifecycle", patient_id=patient_id)
     print("PASS: Deactivation refuses arrival without removing the booking; reactivation restores the same session")
     print("PASS: Dated lifecycle preserves activity, ledger evidence and distinct roles with anchored attribution")
+    print("PASS: Guarantor departure and death preserve the dependent account and contacts with separate role work")
 
 
 def check_own_patient_lifecycle(staff, verifier, accountant, manager):

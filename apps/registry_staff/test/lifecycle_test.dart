@@ -97,6 +97,11 @@ const removalScope = {
   'removed': ['patient_role', 'patient_audit_values'],
   'retained': [
     {
+      'category': 'shared_identity',
+      'reason': 'retained_party_roles',
+      'roles': ['guarantor'],
+    },
+    {
       'category': 'guarantor_account_and_contact',
       'reason': 'independent_guarantor_role',
     },
@@ -278,6 +283,17 @@ void main() {
     expect(submissions, 3);
     expect(find.text('Patient role removed'), findsOneWidget);
     expect(find.text('Tombstone reference: audit-tombstone'), findsOneWidget);
+    expect(find.text('Removed from live records and audit'), findsOneWidget);
+    expect(find.text('Patient role'), findsOneWidget);
+    expect(find.text('Patient audit values'), findsOneWidget);
+    expect(find.text('Retained'), findsOneWidget);
+    expect(find.text('Shared identity'), findsOneWidget);
+    expect(find.text('Used by these roles: guarantor'), findsOneWidget);
+    expect(find.text('Guarantor account and contact'), findsOneWidget);
+    expect(
+      find.text('Used by an independent guarantor relationship.'),
+      findsOneWidget,
+    );
     expect(
       find.text('Backup copies age out on the backup retention schedule.'),
       findsOneWidget,

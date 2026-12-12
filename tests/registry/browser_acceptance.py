@@ -1150,6 +1150,13 @@ def verify_patient_lifecycle_workflow(browser):
         receipt = click_method(reviewer, "Remove patient role", "hard_delete_patient")
         assert receipt["removal_scope"] == refreshed["removal_scope"]
         expect(reviewer.get_by_text("Tombstone reference: " + receipt["tombstone_id"], exact=True)).to_be_visible()
+        assert {"patient_role", "patient_audit_values"} <= set(receipt["removal_scope"]["removed"])
+        for label in (
+            "Removed from live records and audit", "Patient role", "Patient audit values",
+            "Retained", "Shared identity", "Used by these roles: guarantor",
+            "Guarantor account and contact", "Used by an independent guarantor relationship.",
+        ):
+            expect(reviewer.get_by_text(label, exact=True)).to_be_visible()
         expect(reviewer.get_by_text("Backup copies age out on the backup retention schedule.", exact=True)).to_be_visible()
         expect(reviewer.get_by_text(remove_name, exact=True)).to_have_count(0)
         api_error(registrar, "read_patient", {"practice_id": scope["practice_id"],

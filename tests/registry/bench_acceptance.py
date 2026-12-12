@@ -7522,6 +7522,7 @@ def check_registry_api(registrar, other_staff, manager, setup_only, guest, offic
     assert len(updated_search["items"]) == 1, "Updated birth date failed exact search."
     check_office_registration_boundary(office_staff)
     check_audit_boundary(registrar, manager, selection, updated)
+    check_protected_audit_documents(site, sites_path, patient_id)
     check_dated_facts(registrar, other_staff, manager, setup_only, selection, updated["revision"])
     print("PASS: Actual registry RPCs, exact matching, scoped reads, idempotency and revisions")
 
@@ -8279,6 +8280,14 @@ def assert_sanctioned_redaction(frappe, audit):
     )
     assert tombstone["values"] == {} and tombstone["backup_copies"] == "age_out_on_backup_schedule"
     assert contact not in json.dumps(tombstone)
+    redaction = json.loads(frappe.db.get_value("Registry Audit Event", receipt["redaction_id"], "metadata"))
+    assert redaction["actor_id"] == actor.roster_id and redaction["reason_code"] == "recorded_in_error"
+    assert datetime.fromisoformat(redaction["occurred_at"].replace("Z", "+00:00")).utcoffset() == timedelta(0)
+    assert redaction["redactions"] == [{
+        "event_id": patient_event, "label": "after", "value_id": payload_id,
+        "commitment": patient_ref["commitment"],
+    }]
+    assert tombstone["redaction_id"] == redaction["event_id"] and not redaction["values"]
 
     frappe.db.savepoint("redaction_restore")
     insert_fixture(frappe, "Registry Audit Value", payload_id, practice=practice, ciphertext=original_cipher)
@@ -8576,6 +8585,89 @@ def main():
         get_app_groups()["frappe"].main(args=command, standalone_mode=False)
     else:
         check_http(args.base_url, args.site, args.sites_path, args.idle_expiry)
+
+
+def check_protected_audit_documents(site, sites_path, patient_id):
+    """PR-10-L132/L136/L140. Use the actual corrected patient on the disposable site."""
+    import frappe
+    from open_practice.registry import audit
+
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        checkpoint = audit.verified_checkpoint(PRACTICE_A)
+        _, events = audit_fixture_events(frappe)
+        change, = [
+            event for event in events
+            if event["action"] == "update_patient" and patient_id in event["subjects"]
+            and "before" in event["values"]
+        ]
+        assert (change["actor_id"], change["office_id"], change["role"]) == (BINDING_A, OFFICE_A, ROLE)
+        assert (change["source"], change["reason_code"]) == ("staff_api", "verified_correction")
+        assert datetime.fromisoformat(change["occurred_at"].replace("Z", "+00:00")).utcoffset() == timedelta(0)
+        before, after = (change["values"][label] for label in ("before", "after"))
+        assert before["value_id"] != after["value_id"]
+        assert audit._decrypt_value(PRACTICE_A, before)["birth_date"] == SYNTHETIC_DOB
+        assert audit._decrypt_value(PRACTICE_A, after)["birth_date"] == SYNTHETIC_CORRECTED_DOB
+        print("PASS: PR-10-L132 named correction, UTC time, staff channel, reason and two protected dates")
+
+        documents = [
+            ("Registry Audit Event", change["event_id"], "metadata"),
+            ("Registry Audit Value", before["value_id"], "ciphertext"),
+            ("Registry Audit Key", before["value_id"], "wrapped_key"),
+        ]
+        for user in (REGISTRAR, SYSTEM_MANAGER, "Administrator"):
+            frappe.set_user(user)
+            for doctype, name, field in documents:
+                _assert_immutable_audit_document(frappe, doctype, name, field)
+            assert audit.verified_checkpoint(PRACTICE_A) == checkpoint
+        print("PASS: PR-10-L136 registrar, manager and Administrator refused audit event, value and key edits and deletes")
+
+        for ref in (before, after):
+            for doctype in ("Registry Audit Value", "Registry Audit Key"):
+                _assert_missing_audit_material(frappe, audit, doctype, ref["value_id"], checkpoint)
+        print("PASS: PR-10-L140 missing before or after ciphertext or key fails verification until rollback")
+    finally:
+        frappe.db.rollback()
+        frappe.destroy()
+
+
+def _assert_immutable_audit_document(frappe, doctype, name, field):
+    from unittest import TestCase
+
+    original = frappe.db.get_value(doctype, name, field)
+    assert original
+    for action in ("save", "delete"):
+        doc = frappe.get_doc(doctype, name)
+        if action == "save":
+            doc.set(field, "synthetic-forbidden-edit")
+        with TestCase().assertRaises(frappe.PermissionError) as denied:
+            if action == "save":
+                doc.save()
+            else:
+                doc.delete()
+        # Administrator must reach the controller guard even with full document permissions.
+        if frappe.session.user == "Administrator":
+            assert str(denied.exception) == "Registry audit is append-only."
+        assert frappe.db.get_value(doctype, name, field) == original
+        frappe.db.rollback()
+
+
+def _assert_missing_audit_material(frappe, audit, doctype, name, checkpoint):
+    from unittest import TestCase
+
+    # Emulate missing storage outside the command path. Never commit the staged deletion.
+    try:
+        assert frappe.db.exists(doctype, name)
+        frappe.db.delete(doctype, {"practice": PRACTICE_A, "name": name})
+        assert not frappe.db.exists(doctype, name)
+        with TestCase().assertRaisesRegex(audit.AuditUnavailable, r"^Registry audit value failed verification\.$"):
+            audit.verify_practice(PRACTICE_A)
+    finally:
+        frappe.db.rollback()
+    assert frappe.db.exists(doctype, name)
+    assert audit.verified_checkpoint(PRACTICE_A) == checkpoint
 
 
 if __name__ == "__main__":

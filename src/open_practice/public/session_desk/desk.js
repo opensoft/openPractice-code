@@ -105,7 +105,45 @@ function stageLabel(stage, mode) {
   }[stage];
 }
 
+function sessionStatus(appointment) {
+  if (appointment.billing_check_required) return "Wrapped up";
+  if (!appointment.documentation_hold) return stageLabel(appointment.stage, appointment.mode);
+  return appointment.documentation_hold.status === "unsigned"
+    ? "Waiting on clinical documentation" : "Chart verification unavailable";
+}
+
+let filingTimer;
+let scheduleReadAt = 0;
+
+function showFilingClock(hold) {
+  const clock = get("filing-clock");
+  if (!hold.deadline_at || !Number.isInteger(hold.remaining_seconds)) {
+    clock.textContent = "Filing deadline unavailable. Check the payer agreement.";
+    return;
+  }
+  const due = hold.deadline_at.replace("T", " ").replace("Z", " UTC");
+  const update = () => {
+    const left = hold.remaining_seconds - Math.floor((performance.now() - scheduleReadAt) / 1000);
+    if (left <= 0) {
+      clock.textContent = `Filing deadline reached · ${due}`;
+      clearInterval(filingTimer);
+      return;
+    }
+    const days = Math.floor(left / 86400);
+    const hours = Math.floor(left / 3600);
+    const minutes = Math.floor(left / 60) % 60;
+    const seconds = String(left % 60).padStart(2, "0");
+    const remaining = [days && days + "d", hours && hours % 24 + "h", minutes + "m", seconds + "s"]
+      .filter(Boolean).join(" ");
+    clock.textContent = `File by ${due} · ${remaining} left`;
+  };
+  filingTimer = setInterval(update, 1000);
+  update();
+}
+
 function actionFor(appointment) {
+  if (appointment.billing_check_required) return [null, "Billing readiness requires a biller to check the chart."];
+  if (appointment.documentation_hold) return [null, "Billing is on hold until the signed chart can be verified."];
   const telemedicine = appointment.mode === "telemedicine";
   const inHome = appointment.location_kind === "home";
   return {
@@ -195,7 +233,7 @@ function render() {
       ${displaySlot(row.time)}
       <span><strong>${escapeHTML(appointmentLabel(row))}</strong>
         <small>${escapeHTML(row.facility_name)} · ${modes[row.mode]}</small>
-        <small class="row-stage">${stageLabel(row.stage, row.mode)}</small>
+        <small class="row-stage">${sessionStatus(row)}</small>
       </span>
     </button>`).join("") : `<p class="empty">No appointments on this date.</p>`;
   renderSession(selected);
@@ -254,6 +292,7 @@ async function loadStaffing() {
 }
 
 function renderSession(appointment) {
+  clearInterval(filingTimer);
   const session = get("session");
   const previousRoster = get("patient-roster");
   if (!appointment) {
@@ -262,7 +301,8 @@ function renderSession(appointment) {
   }
   const [action, hint] = actionFor(appointment);
   const needsConfirmation = appointment.stage === "ended";
-  const current = stageLabel(appointment.stage, appointment.mode);
+  const current = sessionStatus(appointment);
+  const canOpenBilling = appointment.mock_billing_available && appointment.ready_for_billing && !appointment.documentation_hold;
   const identifiers = appointment.patient_details ? patientIdentifiers(appointment.patient_details) : "";
   const address = locationAddress(appointment.location_address);
   const locationClassification = [
@@ -291,14 +331,16 @@ function renderSession(appointment) {
     <div class="session-action">
       <h3>${current}</h3>
       <p>${hint}</p>
-      ${appointment.mock_billing_available ? '<button type="button" class="primary" id="open-mock-billing">Open test billing case</button>' : ""}
+      ${appointment.documentation_hold ? '<p id="filing-clock"></p><button type="button" id="check-chart">Check documentation</button>' : ""}
+      ${canOpenBilling ? '<button type="button" class="primary" id="open-mock-billing">Open test billing case</button>' : ""}
       ${needsConfirmation ? `<label class="confirm"><input id="chart-complete" type="checkbox"> The clinician has finished charting for this session.</label>` : ""}
       ${action ? `<button type="button" class="primary" id="advance-session" ${needsConfirmation ? "disabled" : ""}>${action}</button>` : ""}
     </div>
     <ol class="steps" aria-label="Session progress">
       ${stages.map((stage) => {
         const event = appointment.events.find((entry) => entry.stage === stage);
-        const label = stage === "wrapped" ? "Wrapped up · Ready for billing" : stageLabel(stage, appointment.mode);
+        const wrappedLabel = appointment.ready_for_billing ? "Wrapped up · Ready for billing" : "Wrapped up";
+        const label = stage === "wrapped" ? wrappedLabel : stageLabel(stage, appointment.mode);
         return `<li ${event ? 'class="done"' : ""} ${stage === appointment.stage ? 'aria-current="step"' : ""}>
           ${label}${event ? `<time datetime="${event.at}">${eventFormat.format(new Date(event.at))}</time>` : ""}
         </li>`;
@@ -317,7 +359,21 @@ function renderSession(appointment) {
     });
   }
   if (action) get("advance-session").addEventListener("click", () => advance(appointment));
-  if (appointment.mock_billing_available) {
+  if (appointment.documentation_hold) {
+    showFilingClock(appointment.documentation_hold);
+    get("check-chart").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      showError(get("desk-error"), "");
+      try {
+        await refresh();
+      } catch (error) {
+        showError(get("desk-error"), error.message);
+        button.disabled = false;
+      }
+    });
+  }
+  if (canOpenBilling) {
     get("open-mock-billing").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       button.disabled = true;
@@ -327,7 +383,7 @@ function renderSession(appointment) {
         window.location.assign("/app/openpractice-billing-case/" + encodeURIComponent(result.billing_case));
       } catch (error) {
         showError(get("desk-error"), error.message);
-        button.disabled = false;
+        try { await refresh(); } catch { button.disabled = false; }
       }
     });
   }
@@ -406,9 +462,11 @@ async function loadFacilityTypes() {
 }
 
 async function refresh() {
+  const started = performance.now();
   [appointments, patients, facilities] = await Promise.all([
     api("/api/appointments"), api("/api/patients"), api("/api/facilities"),
   ]);
+  scheduleReadAt = started;
   render();
   void loadStaffing();
   get("new-appointment").disabled = false;
@@ -424,7 +482,7 @@ async function advance(appointment) {
       stage: appointment.stage,
       chart_complete: get("chart-complete")?.checked ?? false,
     });
-    get("notice").textContent = stageLabel(updated.stage, updated.mode);
+    get("notice").textContent = sessionStatus(updated);
     await refresh();
     get("advance-session")?.focus();
   } catch (error) {

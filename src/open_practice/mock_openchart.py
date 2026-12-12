@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
-from open_practice.charting import CONTRACT, ICD_10_CM, read_billing_facts
+from open_practice.charting import CONTRACT, ICD_10_CM, ClinicalDocumentationPending, read_billing_facts
 
 
 ISSUER = "openchart-test"
@@ -103,8 +103,36 @@ def _first_mock_response(encounter_ref):
     }
 
 
+def _unsigned_fixture(encounter_ref):
+    # The portable exporter also runs outside Frappe, with the original signed fixtures.
+    try:
+        import frappe
+    except ModuleNotFoundError as error:
+        if error.name != "frappe":
+            raise
+        return False
+
+    config = getattr(frappe, "conf", None)
+    if not config or config.get("open_practice_novitas_test") != 1:
+        return False
+    pending = config.get("open_practice_mock_unsigned_encounters", [])
+    if not isinstance(pending, list) or not all(isinstance(ref, str) and ref for ref in pending):
+        raise ValueError("Configure a list of unsigned synthetic encounter references.")
+    return encounter_ref in pending
+
+
 def read_mock_response(encounter_ref):
-    return _first_mock_response(encounter_ref)
+    response = _first_mock_response(encounter_ref)
+    if _unsigned_fixture(encounter_ref):
+        response["payload"]["documentation_final"] = {"final": False}
+        response["payload"].pop("conditions")
+    return response
+
+
+def _matches_handoff(response, original):
+    binding = ("contract", "contract_version", "message_type", "issuer", "link_id", "subject")
+    return (isinstance(response, dict) and response.keys() == original.keys()
+            and all(response.get(key) == original[key] for key in binding))
 
 
 def _valid_mock_revision(original, latest):
@@ -122,6 +150,22 @@ def _valid_mock_revision(original, latest):
     return True
 
 
+def _verified_mock_facts(encounter_ref, response, original):
+    """This mock has one known clinician and a closed diagnosis-only read profile."""
+    facts = read_billing_facts(encounter_ref, response)
+    payload = response["payload"]
+    signed = payload["documentation_final"]
+    if signed["signer_ref"] != original["documentation_final"]["signer_ref"]:
+        raise ClinicalDocumentationPending("The mock chart requires a known clinician signer.")
+    encounter = payload["encounter"]
+    if (signed.keys() != original["documentation_final"].keys()
+            or encounter.keys() != original["encounter"].keys()
+            or encounter["period"] != original["encounter"]["period"]
+            or not _valid_mock_revision(original, payload)):
+        raise ValueError("The charting response does not match the linked billing facts.")
+    return facts
+
+
 def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
     """Compare a released mock encounter with a fresh signed read. Never cache the read."""
     unavailable = {"status": "unavailable", "current": []}
@@ -134,17 +178,12 @@ def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
                 or list(approved.diagnoses) != submitted):
             return unavailable
         fresh = read_mock_response(encounter_ref)
-        binding = ("contract", "contract_version", "message_type", "issuer", "link_id", "subject")
-        if any(fresh[key] != first[key] for key in binding):
+        if not _matches_handoff(fresh, first):
             return unavailable
         payload = fresh["payload"]
         if payload == {"result": "no_billable_facts"}:
             return {"status": "no_billable_facts", "current": []}
-        facts = read_billing_facts(encounter_ref, fresh)
-        original = first["payload"]
-        if (payload["encounter"]["period"]["start"] != original["encounter"]["period"]["start"]
-                or not _valid_mock_revision(original, payload)):
-            return unavailable
+        facts = _verified_mock_facts(encounter_ref, fresh, first["payload"])
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         return unavailable
 
@@ -154,4 +193,11 @@ def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
 
 
 def read_mock_billing_facts(encounter_ref):
-    return read_billing_facts(encounter_ref, read_mock_response(encounter_ref))
+    response = read_mock_response(encounter_ref)
+    expected = _first_mock_response(encounter_ref)
+    if not _matches_handoff(response, expected):
+        raise ValueError("The charting response does not match the linked encounter.")
+    try:
+        return _verified_mock_facts(encounter_ref, response, expected["payload"])
+    except (AttributeError, KeyError, TypeError, OverflowError):
+        raise ValueError("The charting response could not be verified.") from None

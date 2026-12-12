@@ -1,0 +1,176 @@
+"""Scoped session and billing handoff checks with a synthetic site and no live EHR."""
+
+from datetime import datetime, timezone
+import json
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from open_practice.mock_openchart import desk_encounter_reference, registry_flu_encounter_reference
+from open_practice.registry.transport import ApiFault
+
+
+with patch.dict("sys.modules", {"frappe": Mock()}):
+    from open_practice import desk_billing
+    from open_practice.registry import sessions
+
+
+class SignedHandoffTest(TestCase):
+    def setUp(self):
+        self.scope = {"practice_id": "clinic", "office_id": "office"}
+        self.source = "visit-" + "1" * 64
+        self.selected = dict(self.scope, appointment_id=self.source)
+        self.visit = SimpleNamespace(
+            name=self.source, registry_practice="clinic", registry_office="office",
+            registry_patient="patient", day="2026-11-26", slot="09:10", location="alf",
+            mode="in-person", events=json.dumps([{"stage": "ended"}]), stage="ended",
+        )
+        self.encounter = registry_flu_encounter_reference(
+            self.source, self.visit.day, self.visit.slot, "BILLING-TEST-000001",
+        )
+        self.site = Mock()
+        self.site.PermissionError = PermissionError
+        self.site.session.user = "synthetic-biller"
+        self.site.get_roles.return_value = ["OpenPractice Test Biller"]
+        self.site.conf = {
+            "open_practice_practicelab": 1,
+            "open_practice_novitas_test": 1,
+            "open_practice_novitas_roster_mode": "approved-synthetic",
+            "open_practice_novitas_registry": {
+                "practice_id": "clinic", "subscribers": {"BILLING-TEST-000001": "patient"},
+            },
+            "open_practice_mock_unsigned_encounters": [self.encounter],
+            "open_practice_test_filing_deadlines": {self.source: "2026-12-03T15:00:00-07:00"},
+        }
+        self.enterContext(patch.dict("sys.modules", frappe=self.site))
+        for module in (sessions, sessions.desk, desk_billing):
+            self.enterContext(patch.object(module, "frappe", self.site))
+        self.authorize = self.enterContext(patch.object(sessions, "authorize_request"))
+        self.audit = self.enterContext(patch.object(sessions.audit, "record_event"))
+        self.enterContext(patch.object(sessions, "_location_rows", return_value=[]))
+        self.enterContext(patch.object(sessions.lifecycle, "allows_activity", return_value=True))
+        self.enterContext(patch.object(desk_billing, "resolve_staff_actor"))
+        self.roster = self.enterContext(patch.object(desk_billing, "load_site_roster"))
+        self.case = None
+        self.site.db.get_value.side_effect = self.value
+        self.site.db.set_value.side_effect = self.save
+        self.site.get_all.side_effect = self.all_rows
+        self.site.get_doc.side_effect = self.get_document
+
+    def value(self, kind, *args, **kwargs):
+        if kind == sessions.desk.APPOINTMENT:
+            return self.visit
+        self.assertEqual(kind, desk_billing.BILLING_CASE)
+        return self.case
+
+    def save(self, kind, name, values):
+        self.assertEqual((kind, name), (sessions.desk.APPOINTMENT, self.source))
+        vars(self.visit).update(values)
+
+    def all_rows(self, kind, **kwargs):
+        if kind == sessions.desk.APPOINTMENT:
+            return [self.visit]
+        self.assertEqual(kind, desk_billing.BILLING_CASE)
+        return [self.case] if self.case else []
+
+    def get_document(self, *args, **values):
+        if args:
+            self.assertEqual(args, (desk_billing.BILLING_CASE, self.case.name))
+            return self.case
+        self.assertIsNone(self.case)
+        self.case = SimpleNamespace(**values, name="OPC-000000001", claim_batch=None, insert=Mock(),
+                                    subscriber_ref="BILLING-TEST-000001", flags=SimpleNamespace(), check_permission=Mock())
+        return self.case
+
+    def wrap(self):
+        payload = dict(self.selected, stage="ended", chart_complete=True)
+        return sessions.advance_session(payload, "clinic", "wrap")
+
+    def reload_visit(self):
+        return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
+
+    def test_unsigned_at_wrap_and_on_reload_cannot_create_case_even_after_expiry(self):
+        with patch("open_practice.documentation.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2027, 1, 1, tzinfo=timezone.utc)
+            wrapped = self.wrap()
+            event = self.audit.call_args.kwargs["after"]
+            self.assertFalse(event["ready_for_billing"])
+            self.assertNotIn("documentation_hold", event)
+            for visit in (wrapped, self.reload_visit()):
+                self.assertEqual(visit["stage"], "wrapped")
+                self.assertFalse(visit["ready_for_billing"])
+                self.assertNotIn("can_prepare_mock_billing", visit)
+                self.assertEqual(visit["documentation_hold"], {
+                    "status": "unsigned", "deadline_at": "2026-12-03T22:00:00Z", "remaining_seconds": 0,
+                })
+        with self.assertRaises(ApiFault) as rejected:
+            sessions.prepare_mock_billing(self.selected, "clinic", "blocked")
+        self.assertEqual((rejected.exception.status, rejected.exception.code), (409, "action_held"))
+        self.site.get_doc.assert_not_called()
+        self.roster.assert_not_called()
+
+    def test_new_signature_allows_one_draft_and_rechecking_stale_screen_blocks_insert(self):
+        unsigned = self.site.conf["open_practice_mock_unsigned_encounters"]
+        unsigned.clear()
+        self.assertTrue(self.wrap()["can_prepare_mock_billing"])
+        unsigned.append(self.encounter)
+        with self.assertRaises(ApiFault):
+            sessions.prepare_mock_billing(self.selected, "clinic", "stale")
+        self.assertIsNone(self.case)
+        unsigned.clear()
+        self.assertTrue(self.reload_visit()["ready_for_billing"])
+        receipt = sessions.prepare_mock_billing(self.selected, "clinic", "ready")
+        self.assertEqual(sessions.prepare_mock_billing(self.selected, "clinic", "retry"), receipt)
+        self.case.insert.assert_called_once_with()
+        self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
+        self.assertEqual(self.reload_visit()["billing_case_id"], receipt["billing_case_id"])
+
+    def test_scheduler_does_not_read_chart_or_learn_filing_window(self):
+        self.site.get_roles.return_value = []
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("chart read")):
+            for row in (self.wrap(), self.reload_visit()):
+                self.assertNotIn("documentation_hold", row)
+                self.assertNotIn("billing_case_id", row)
+                self.assertFalse(row["ready_for_billing"])
+            with self.assertRaises(ApiFault) as rejected:
+                sessions.prepare_mock_billing(self.selected, "clinic", "unauthorized")
+            self.assertEqual(rejected.exception.status, 403)
+
+    def test_client_cannot_supply_a_signature_or_a_deadline(self):
+        for field in ("chart_complete", "documentation_final", "filing_deadline"):
+            with self.assertRaises(ApiFault) as rejected:
+                sessions.prepare_mock_billing({**self.selected, field: True}, "clinic", "extra-field")
+            self.assertEqual(rejected.exception.status, 400)
+        self.site.get_doc.assert_not_called()
+
+    def test_legacy_practicelab_desk_checks_the_same_gate_before_inserting(self):
+        self.site.conf["open_practice_novitas_roster_mode"] = "rehearsal"
+        appointment = dict(patient="demo-01", stage="wrapped", location="clinic",
+                           mode="in-person", day=self.visit.day, slot=self.visit.slot)
+        self.site.db.get_value.side_effect = [appointment, None]
+        self.site.conf["open_practice_mock_unsigned_encounters"] = [desk_encounter_reference(appointment)]
+        with self.assertRaisesRegex(ValueError, "signed clinical documentation"):
+            desk_billing.start_mock_billing("legacy")
+        self.site.get_doc.assert_not_called()
+
+    def test_legacy_list_keeps_the_hold_private_and_rechecks_on_reload(self):
+        self.site.conf["open_practice_novitas_roster_mode"] = "rehearsal"
+        row = dict(id="legacy", patient="demo-01", stage="wrapped", location="clinic",
+                   mode="in-person", day=self.visit.day, time=self.visit.slot, ready_for_billing=True)
+        encounter = desk_encounter_reference({**row, "slot": row["time"]})
+        self.site.conf["open_practice_mock_unsigned_encounters"] = [encounter]
+        self.enterContext(patch.object(sessions.desk, "_all", return_value=[]))
+        self.enterContext(patch.object(sessions.desk, "_display_appointment", side_effect=lambda *_: row.copy()))
+        held, = sessions.desk._appointments([row])
+        self.assertEqual(held["documentation_hold"]["status"], "unsigned")
+        self.assertFalse(held["ready_for_billing"])
+        self.assertNotIn("mock_billing_available", held)
+        self.site.get_roles.return_value = []
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("chart read")):
+            limited, = sessions.desk._appointments([row])
+            self.assertNotIn("documentation_hold", limited)
+            self.assertFalse(limited["ready_for_billing"])
+        self.site.conf["open_practice_mock_unsigned_encounters"] = []
+        self.site.get_roles.return_value = ["OpenPractice Test Biller"]
+        ready, = sessions.desk._appointments([row])
+        self.assertTrue(ready["ready_for_billing"] and ready["mock_billing_available"])

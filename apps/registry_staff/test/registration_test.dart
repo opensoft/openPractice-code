@@ -66,6 +66,7 @@ void main() {
     const visitId = 'synthetic-flu-visit';
     const caseId = 'OPC-000000001';
     var stage = 'ended';
+    var unsigned = true;
     var wrapRequests = 0;
     var sessionReads = 0;
     String? savedCase;
@@ -113,7 +114,13 @@ void main() {
                   'mode': 'in-person',
                   'day': '2026-11-21',
                   'time': '09:10+00:00',
-                  'can_prepare_mock_billing': stage == 'wrapped',
+                  'can_prepare_mock_billing': stage == 'wrapped' && !unsigned,
+                  if (stage == 'wrapped' && unsigned)
+                    'documentation_hold': {
+                      'status': 'unsigned',
+                      'deadline_at': '2026-12-01T10:00:00Z',
+                      'remaining_seconds': 62,
+                    },
                   'billing_case_id': savedCase,
                 },
                 {
@@ -217,6 +224,26 @@ void main() {
       findsOneWidget,
     );
     expect(wrap, findsNothing);
+    expect(find.text('Ready for billing'), findsOneWidget);
+    expect(find.text('Waiting on clinical documentation'), findsOneWidget);
+    expect(find.text('Prepare flu test claim'), findsNothing);
+    expect(find.textContaining('2026-12-01 10:00:00 UTC'), findsOneWidget);
+    expect(find.textContaining('1m 02s left'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.textContaining('1m 00s left'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 60));
+    expect(find.textContaining('Filing deadline reached'), findsOneWidget);
+    expect(savedCase, isNull);
+    expect(find.text('Prepare flu test claim'), findsNothing);
+    final recheck = find.text('Check documentation');
+    await tester.ensureVisible(recheck);
+    await tester.tap(recheck);
+    await tester.pumpAndSettle();
+    expect(find.text('Waiting on clinical documentation'), findsOneWidget);
+    unsigned = false;
+    await tester.tap(recheck);
+    await tester.pumpAndSettle();
+    expect(find.text('Waiting on clinical documentation'), findsNothing);
     expect(find.text('Ready for billing'), findsNWidgets(2));
 
     final prepare = find.text('Prepare flu test claim');

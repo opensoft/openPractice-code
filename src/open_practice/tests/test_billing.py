@@ -596,3 +596,104 @@ class SubmittedDiagnosisTest(TestCase):
             ):
                 self.assertEqual(compare_mock_diagnoses(ref, subscriber, revision, original),
                                  {"status": "unavailable", "current": []})
+
+
+class DocumentationHoldTest(TestCase):
+    def setUp(self):
+        from datetime import timezone
+
+        self.visit = "visit-" + "1" * 64
+        self.ref = registry_flu_encounter_reference(self.visit, "2026-11-26", "09:10", "BILLING-TEST-000001")
+        self.now = NOW.replace(tzinfo=timezone.utc)
+        self.deadline = "2026-11-26T03:32:00-07:00"
+
+    def hold(self, deadline=None, now=None):
+        from open_practice.documentation import documentation_hold
+
+        return documentation_hold(self.ref, deadline, now=now or self.now)
+
+    def test_unsigned_visit_waits_through_the_deadline_then_clears_only_on_signature(self):
+        from datetime import timedelta
+
+        unsigned = read_mock_response(self.ref)
+        unsigned["payload"]["documentation_final"] = {"final": False}
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=unsigned):
+            self.assertEqual(self.hold(self.deadline), {
+                "status": "unsigned", "deadline_at": "2026-11-26T10:32:00Z", "remaining_seconds": 120,
+            })
+            for elapsed, remaining in [(1, 119), (119, 1), (120, 0), (900, 0)]:
+                hold = self.hold(self.deadline, self.now + timedelta(seconds=elapsed))
+                self.assertEqual((hold["status"], hold["remaining_seconds"]), ("unsigned", remaining))
+        self.assertIsNone(self.hold(self.deadline))
+
+    def test_never_infers_a_filing_period_or_treats_a_naive_timestamp_as_utc(self):
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=TimeoutError("private")):
+            for bad in (None, "", 42, "2026-12-01", "2026-12-01T10:00:00", "2026-02-30T10:00:00Z"):
+                with self.subTest(bad=bad):
+                    self.assertEqual(self.hold(bad), {
+                        "status": "unavailable", "deadline_at": None, "remaining_seconds": None,
+                    })
+
+    def test_missing_signer_or_bad_signature_never_allows_billing(self):
+        for signature in (None, {"final": True}, {"final": True, "signer_ref": "  ", "signed_at": self.deadline},
+                          {"final": True, "signer_ref": "PRIVATE", "signed_at": "not-a-time"}):
+            msg = read_mock_response(self.ref)
+            msg["payload"]["documentation_final"] = signature
+            with patch("open_practice.mock_openchart.read_mock_response", return_value=msg):
+                self.assertEqual(self.hold(self.deadline)["status"], "unsigned")
+                with self.assertRaises(ValueError):
+                    read_mock_billing_facts(self.ref)
+
+    def test_only_the_expected_signed_encounter_can_be_used(self):
+        for field, value in (("issuer", "other"), ("link_id", "unrelated"), ("subject", {}), ("payload", None),
+                             ("payload", {"result": "no_billable_facts"})):
+            msg = read_mock_response(self.ref)
+            msg[field] = value
+            with self.subTest(field=field), patch("open_practice.mock_openchart.read_mock_response", return_value=msg):
+                self.assertEqual(self.hold(self.deadline)["status"], "unavailable")
+                with self.assertRaises(ValueError):
+                    read_mock_billing_facts(self.ref)
+
+    def test_site_unsigned_fixture_blocks_a_previously_approved_case_and_only_that_encounter(self):
+        import sys
+        from types import SimpleNamespace
+
+        case = sample_flu_case("60")
+        ref = case["chart_encounter_ref"]
+        conf = {"open_practice_novitas_test": 1, "open_practice_mock_unsigned_encounters": [ref]}
+        with patch.dict(sys.modules, frappe=SimpleNamespace(conf=conf)):
+            self.assertFalse(read_mock_response(ref)["payload"]["documentation_final"]["final"])
+            self.assertIsNone(self.hold(self.deadline))
+            with self.assertRaisesRegex(ValueError, "finalized, signed"):
+                build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW)
+            conf["open_practice_mock_unsigned_encounters"] = []
+            self.assertIn(b"HI*ABK:Z23~", build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW))
+
+    def test_patient_report_or_unknown_signer_cannot_make_a_mock_visit_billable(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        ref = "OC-MOCK-FLU-000001"
+        approved = read_mock_billing_facts(ref)
+        for path, field, value in (
+            (("documentation_final",), "signer_ref", "OC-PATIENT-000001"),
+            (("documentation_final",), "signer_ref", "UNKNOWN"),
+            (("conditions", 0), "patient_reported", True),
+            (("conditions", 0), "verification_status", "unconfirmed"),
+            (("conditions", 0), "category", "problem-list-item"),
+            (("encounter",), "note", "PRIVATE"),
+            (("encounter", "period"), "text", "PRIVATE"),
+            (("conditions", 0, "code"), "display", "PRIVATE"),
+            (("documentation_final",), "note", "PRIVATE"),
+        ):
+            with self.subTest(path=path, field=field):
+                response = read_mock_response(ref)
+                target = response["payload"]
+                for key in path:
+                    target = target[key]
+                target[field] = value
+                with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+                    with self.assertRaises(ValueError) as rejected:
+                        read_mock_billing_facts(ref)
+                    self.assertNotIn("PRIVATE", str(rejected.exception))
+                    comparison = compare_mock_diagnoses(ref, approved.subscriber_ref, approved.revision, ["Z23"])
+                    self.assertEqual(comparison, {"status": "unavailable", "current": []})

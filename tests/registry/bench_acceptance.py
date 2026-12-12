@@ -3845,6 +3845,35 @@ def configure_novitas_fixture(frappe, practice_id, subscribers, *, roster_csv=No
     return config, config_path, original, roster_path
 
 
+def check_unsigned_documentation(frappe, registrar, scheduler, config_path, encounter, selected, request):
+    """A signed result seen earlier must not authorize a later unsigned handoff."""
+    require_disposable_site(frappe)
+    source = selected["appointment_id"]
+    original = config_path.read_bytes()
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+    config = {
+        **json.loads(original),
+        "open_practice_mock_unsigned_encounters": [encounter],
+        "open_practice_test_filing_deadlines": {source: deadline},
+    }
+    try:
+        write_bench_site_config(config_path, json.dumps(config).encode("utf-8"))
+        api_error(registrar, "prepare_mock_billing", selected, status=409, code="action_held")
+        assert not frappe.db.exists("OpenPractice Billing Case", {"source_appointment": source})
+        held, = api_ok(registrar, "list_sessions", request)["sessions"]
+        assert held["stage"] == "wrapped" and not held["ready_for_billing"]
+        assert not held.get("can_prepare_mock_billing") and not held.get("billing_case_id")
+        hold = held["documentation_hold"]
+        assert hold["status"] == "unsigned" and hold["deadline_at"] == deadline.replace("+00:00", "Z")
+        assert 0 < hold["remaining_seconds"] <= 7200
+        limited, = api_ok(scheduler, "list_sessions", request)["sessions"]
+        assert "documentation_hold" not in limited and not limited["ready_for_billing"]
+    finally:
+        write_bench_site_config(config_path, original)
+    restored, = api_ok(registrar, "list_sessions", request)["sessions"]
+    assert "documentation_hold" not in restored and restored["can_prepare_mock_billing"]
+
+
 def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case):
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
 
@@ -3981,6 +4010,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 encounter = registry_flu_encounter_reference(
                     visit["appointment_id"], booking["day"], booking["time"], "BILLING-TEST-000001",
                 )
+                check_unsigned_documentation(frappe, registrar, scheduler, config_path, encounter, selected, request)
                 check_status("generic create cannot bypass the registry handoff", registrar.request(
                     "POST", raw_create, {"source_appointment": visit["appointment_id"], "chart_encounter_ref": encounter},
                     csrf=registrar.csrf,

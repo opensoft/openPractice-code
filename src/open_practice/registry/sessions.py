@@ -7,7 +7,10 @@ from unicodedata import normalize
 import frappe
 
 from open_practice import frappe_session_desk as desk
-from open_practice.desk_billing import BILLING_CASE, prepare_registry_mock_billing, registry_mock_subscribers
+from open_practice.desk_billing import (
+    BILLING_CASE, documentation_ready, prepare_registry_mock_billing, registry_mock_subscribers,
+)
+from open_practice.mock_openchart import registry_flu_encounter_reference
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
@@ -160,6 +163,13 @@ def _project(row, location_kind=None):
     }
 
 
+def _session_event(row):
+    # Retain the actual readiness decision, without the transient chart read or its deadline.
+    return {key: value for key, value in row.items() if key not in {
+        "can_prepare_mock_billing", "billing_case_id", "billing_check_required", "documentation_hold",
+    }}
+
+
 def _visit(practice, office, appointment):
     row = frappe.db.get_value(
         desk.APPOINTMENT,
@@ -194,21 +204,50 @@ def list_sessions(payload, practice, request_id):
         subjects=list(dict.fromkeys(subject for row in rows for subject in (row.name, row.registry_patient))),
     )
     sessions = [_project(row, kinds.get(row.location)) for row in rows]
-    subscribers = registry_mock_subscribers(practice)
-    if subscribers and _can_read_patient(practice, office):
-        mapped_patients = {patient for patient in subscribers.values() if isinstance(patient, str)}
-        eligible = [row for row in sessions if row["ready_for_billing"] and row["mode"] == "in-person"
-                    and row["patient_id"] in mapped_patients]
-        if eligible:
-            cases = frappe.get_all(
-                BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
-                fields=["name", "source_appointment"],
-            )
-            by_appointment = {case.source_appointment: case.name for case in cases}
-            for row in eligible:
-                row["can_prepare_mock_billing"] = True
-                row["billing_case_id"] = by_appointment.get(row["appointment_id"])
+    _apply_billing_status(sessions, practice, office)
     return {"locations": locations, "sessions": sessions}
+
+
+def _apply_billing_status(sessions, practice, office):
+    wrapped = [row for row in sessions if row["stage"] == "wrapped" and row["mode"] == "in-person"]
+    if not wrapped:
+        return
+    subscribers = registry_mock_subscribers(practice)
+    if not subscribers or not _can_read_patient(practice, office):
+        # Scheduling alone grants no chart read. Do not disclose which visits have a link.
+        config = frappe.conf.get("open_practice_novitas_registry")
+        if isinstance(config, dict) and config.get("practice_id") == practice:
+            for row in wrapped:
+                row.update(ready_for_billing=False, billing_check_required=True)
+        return
+
+    links = {}
+    for ref, patient in subscribers.items():
+        if isinstance(patient, str):
+            links.setdefault(patient, []).append(ref)
+    eligible = [row for row in wrapped if row["patient_id"] in links]
+    if not eligible:
+        return
+    cases = frappe.get_all(
+        BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
+        fields=["name", "source_appointment", "claim_batch"],
+    )
+    by_appointment = {case.source_appointment: case for case in cases}
+    for row in eligible:
+        visit = row["appointment_id"]
+        case = by_appointment.get(visit)
+        if not case or not case.claim_batch:
+            refs = links[row["patient_id"]]
+            try:
+                if len(refs) != 1:
+                    raise ValueError("Ambiguous subscriber link.")
+                encounter = registry_flu_encounter_reference(visit, row["day"], row["time"], refs[0])
+            except (ValueError, TypeError):
+                row.update(ready_for_billing=False, billing_check_required=True)
+                continue
+            if not documentation_ready(row, visit, encounter):
+                continue
+        row.update(can_prepare_mock_billing=True, billing_case_id=case.name if case else None)
 
 
 def _can_read_patient(practice, office):
@@ -264,8 +303,9 @@ def book_session(payload, practice, request_id):
         raise ApiFault(409, "session_conflict") from None
     row = _visit(practice, office, reference)
     result = _project(row, site.kind)
+    _apply_billing_status([result], practice, office)
     audit.record_event(actor, action="book_session", request_id=request_id,
-                       subjects=[patient, reference], after=result)
+                       subjects=[patient, reference], after=_session_event(result))
     return result
 
 
@@ -284,6 +324,7 @@ def advance_session(payload, practice, request_id):
     except ValueError:
         raise ApiFault(400, "chart_confirmation_required") from None
     after = _project(row)
+    _apply_billing_status([after], practice, office)
     audit.record_event(actor, action="advance_session", request_id=request_id,
-                       subjects=[row.registry_patient, row.name], before=before, after=after)
+                       subjects=[row.registry_patient, row.name], before=before, after=_session_event(after))
     return after

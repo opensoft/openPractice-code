@@ -161,6 +161,19 @@ session desk. The saved draft can be reopened from the same session. A biller re
 mock diagnosis and service line, verifies coverage, and selects the approved place of service
 before submitting the case.
 
+Wrap-up records the end of the administrative workflow. On both test desks, a biller
+sees **Waiting on clinical documentation** if the linked mock chart is unsigned.
+**Check documentation** reads the chart again. The server also checks the signature
+when preparing charges, even if the desk previously showed a signed result.
+
+On a disposable Novitas test site, set `open_practice_mock_unsigned_encounters` to a
+list of synthetic encounter references to exercise the hold. Set
+`open_practice_test_filing_deadlines` to a map from synthetic appointment IDs to
+payer-supplied timestamps with seconds and a UTC offset, such as
+`2026-12-03T15:00:00-07:00`. Use only synthetic identifiers. Missing or invalid
+deadlines display as unavailable. The countdown never releases a hold or sets a
+filing policy. Remove the fixture reference to simulate a newly signed chart.
+
 The charting system owns the visit, clinical intake and signed diagnosis.
 openChart is the preferred integration and the example in this test slice.
 Other charting systems can supply billing facts through an adapter. The

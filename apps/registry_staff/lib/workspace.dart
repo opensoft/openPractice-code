@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'filing_clock.dart';
 import 'patients/record.dart';
 import 'registry_api.dart';
 import 'reviews/coverage_reviews.dart';
@@ -57,6 +58,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   String? identityNotice;
   List<Record> locations = [];
   List<Record> sessions = [];
+  final sessionAge = Stopwatch();
   Record? scope;
   Record? query;
   Record? selected;
@@ -623,6 +625,9 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     });
     if (!mounted) return;
     setState(() {
+      sessionAge
+        ..reset()
+        ..start();
       loadedDay = value;
       locations = rows(result, 'locations');
       sessions = rows(
@@ -710,12 +715,77 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
 
   Future<void> _prepareMockBilling(Record visit) async {
     await _operate(() async {
-      await widget.api.call('prepare_mock_billing', {
-        ..._scopeArgs,
-        'appointment_id': visit['appointment_id'],
-      });
+      try {
+        await widget.api.call('prepare_mock_billing', {
+          ..._scopeArgs,
+          'appointment_id': visit['appointment_id'],
+        });
+      } on RegistryFailure catch (failure) {
+        if (failure.code != 'action_held' || failure.accessLost) rethrow;
+        if (!mounted) return;
+        await _loadSessions();
+        if (!sessions.any(
+          (row) =>
+              row['appointment_id'] == visit['appointment_id'] &&
+              row['documentation_hold'] != null,
+        )) {
+          rethrow;
+        }
+        return;
+      }
       if (mounted) await _loadSessions();
     });
+  }
+
+  Widget _sessionCard(Record visit) {
+    final locationName = locations
+        .where((row) => row['location_id'] == visit['location_id'])
+        .firstOrNull?['label'];
+    final details =
+        "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
+        " · ${locationName ?? 'Saved location'}";
+    final hold = visit['documentation_hold'] as Record?;
+    if (hold == null) {
+      final title = visit['billing_check_required'] == true
+          ? 'Wrapped up'
+          : stages[visit['stage']]?.$1 ?? 'Unknown stage';
+      return Card(
+        child: ListTile(
+          title: Text(title),
+          subtitle: Text(details),
+          trailing: _sessionAction(visit),
+        ),
+      );
+    }
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              hold['status'] == 'unsigned'
+                  ? 'Waiting on clinical documentation'
+                  : 'Chart verification unavailable',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            Text(details),
+            const SizedBox(height: 8),
+            FilingClock(
+              key: ObjectKey(hold),
+              deadline: hold['deadline_at'] as String?,
+              seconds: hold['remaining_seconds'] as int?,
+              elapsed: sessionAge,
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              onPressed: busy ? null : () => _operate(_loadSessions),
+              child: const Text('Check documentation'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget? _sessionAction(Record visit) {
@@ -1209,16 +1279,6 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       ),
     ] else if (loadedDay != null)
       const Text('No locations are registered for this office.'),
-    for (final visit in sessions)
-      Card(
-        child: ListTile(
-          title: Text(stages[visit['stage']]?.$1 ?? 'Unknown stage'),
-          subtitle: Text(
-            "${visit['day']} at ${_sessionTime(visit['time'])} Â· ${visit['mode']}"
-            " Â· ${locations.where((row) => row['location_id'] == visit['location_id']).firstOrNull?['label'] ?? 'Saved location'}",
-          ),
-          trailing: _sessionAction(visit),
-        ),
-      ),
+    for (final visit in sessions) _sessionCard(visit),
   ];
 }

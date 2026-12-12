@@ -23,6 +23,10 @@ class BillingFacts:
     revision: str
 
 
+class ClinicalDocumentationPending(ValueError):
+    """The encounter matches but a valid final clinician signature is missing."""
+
+
 def _has_final_signature(documentation):
     if not isinstance(documentation, dict) or documentation.get("final") is not True:
         return False
@@ -68,9 +72,10 @@ def read_billing_facts(encounter_ref, response):
         or not isinstance(encounter, dict)
         or encounter.get("id") != encounter_ref
         or encounter.get("status") != "finished"
-        or not _has_final_signature(payload.get("documentation_final"))
     ):
         raise ValueError("The charting system must supply finalized, signed billing facts.")
+    if not _has_final_signature(payload.get("documentation_final")):
+        raise ClinicalDocumentationPending("The charting system must supply finalized, signed billing facts.")
     if not _is_versioned_reference(encounter):
         raise ValueError("The charting response needs a versioned encounter reference.")
     if set(payload) - {"result", "encounter", "conditions", "documentation_final"}:

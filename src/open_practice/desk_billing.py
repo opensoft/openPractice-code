@@ -2,6 +2,7 @@
 
 import frappe
 
+from open_practice.documentation import documentation_hold
 from open_practice.mock_openchart import (
     DESK_ENCOUNTER_PREFIX, REGISTRY_FLU_PREFIX, desk_encounter_reference, registry_flu_encounter_reference,
 )
@@ -108,6 +109,27 @@ def _registry_mock_encounter(source):
     return encounter, refs[0]
 
 
+def _hold(source, encounter):
+    deadlines = frappe.conf.get("open_practice_test_filing_deadlines")
+    deadline = deadlines.get(source) if isinstance(deadlines, dict) else None
+    return documentation_hold(encounter, deadline)
+
+
+def documentation_ready(row, source, encounter):
+    """Keep wrap-up intact while withholding billing actions for an unsigned visit."""
+    hold = _hold(source, encounter)
+    if hold:
+        row.update(ready_for_billing=False, documentation_hold=hold)
+        return False
+    return True
+
+
+def _require_documentation(source, encounter):
+    # The chart may have changed since the user opened the desk.
+    if _hold(source, encounter):
+        raise ValueError("Verify signed clinical documentation before preparing charges.")
+
+
 def prepare_registry_mock_billing(source):
     """Use a scoped, locked booking and leave coverage and POS for biller review."""
     encounter, subscriber = _registry_mock_encounter(source)
@@ -117,6 +139,7 @@ def prepare_registry_mock_billing(source):
             raise ValueError("The existing case no longer matches the synthetic billing handoff.")
         frappe.get_doc(BILLING_CASE, case.name).check_permission("read")
         return case.name, False
+    _require_documentation(source, encounter)
     load_site_roster().get_subscriber(subscriber)
     case = frappe.get_doc(
         doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
@@ -157,6 +180,7 @@ def start_mock_billing(reference):
         frappe.get_doc(BILLING_CASE, case_name).check_permission("read")
         return case_name
 
+    _require_documentation(reference, encounter_ref)
     # These charges are part of the mock office-visit rehearsal. A biller must
     # review the case and verify synthetic coverage before submitting it.
     return frappe.get_doc(

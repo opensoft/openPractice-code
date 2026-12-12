@@ -8,8 +8,8 @@ from uuid import uuid4
 
 import frappe
 
-from open_practice.desk_billing import can_start_mock_billing, start_mock_billing
-from open_practice.mock_openchart import is_ready_demo_appointment
+from open_practice.desk_billing import can_start_mock_billing, documentation_ready, rehearsal_enabled, start_mock_billing
+from open_practice.mock_openchart import desk_encounter_reference, is_ready_demo_appointment
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
 from open_practice.openhr_adapter import FrappeClient, OpenHRAdapter, OpenHRError
 from open_practice.session_desk import (
@@ -252,9 +252,16 @@ def _appointments(rows):
     facilities = {row.name: _display_facility(row) for row in _all(FACILITY, FACILITY_FIELDS)}
     homes = {row.name: row for row in _all(HOME, ("living_arrangement", *ADDRESS))}
     appointments = [_display_appointment(row, patients, facilities, homes) for row in rows]
-    if can_start_mock_billing():
+    if rehearsal_enabled():
+        biller = can_start_mock_billing()
         for appointment in appointments:
-            if is_ready_demo_appointment(appointment):
+            if not is_ready_demo_appointment(appointment):
+                continue
+            if not biller:
+                appointment.update(ready_for_billing=False, billing_check_required=True)
+                continue
+            encounter = desk_encounter_reference({**appointment, "slot": appointment["time"]})
+            if documentation_ready(appointment, appointment["id"], encounter):
                 appointment["mock_billing_available"] = True
     return appointments
 

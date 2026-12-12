@@ -48,7 +48,7 @@ def collect_console(message, diagnostics):
         diagnostics.append(json.dumps(value))
 
 
-def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY, diagnostics=None):
+def staff_context(browser, user):
     context = browser.new_context(
         base_url=BASE, extra_http_headers={"X-Frappe-Site-Name": SITE},
         viewport={"width": 1440, "height": 1500},
@@ -59,6 +59,11 @@ def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=
     assert login.ok, "Could not establish the named synthetic Frappe session"
     session, = [cookie for cookie in context.cookies(BASE) if cookie["name"] == "sid"]
     assert session["secure"] and session["httpOnly"], "Unsafe browser registry session cookie."
+    return context
+
+
+def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY, diagnostics=None):
+    context = staff_context(browser, user)
     page = context.new_page()
     if diagnostics is not None:
         page.on("console", lambda message: collect_console(message, diagnostics))
@@ -1253,6 +1258,149 @@ def verify_frozen_claim_desk(page, case_id):
     print("PASS: Desk downloaded the frozen test 837P and retained both matching synthetic acknowledgments after reload")
 
 
+CLAIM_RESULTS = (
+    "/api/method/open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch.claim_results"
+)
+
+
+def open_mixed_batch(page, batch, *, reload=False):
+    if reload:
+        page.reload()
+    else:
+        page.goto("/app/openpractice-claim-batch/" + quote(batch, safe=""))
+    page.wait_for_function("""name => window.cur_frm?.doc?.name === name &&
+        cur_frm.doc.doctype === 'OpenPractice Claim Batch' && cur_frm.doc.docstatus === 1""", arg=batch)
+    return page.evaluate("""() => {
+        const doc = cur_frm.doc;
+        return [doc.file_sha256, doc.upload_file_sha256, doc.portal_reference, doc.file_ack, doc.claim_ack,
+            doc.portal_result, doc.claim_count];
+    }""")
+
+
+def check_mixed_dialog(page, batch, cases, target):
+    with page.expect_response(lambda reply: urlsplit(reply.url).path == CLAIM_RESULTS) as pending:
+        button(page, "277CA claim results").click()
+    response = pending.value
+    assert response.ok and response.request.method == "POST", (
+        f"Desk claim read returned HTTP {response.status} ({response.json().get('exc_type')})"
+    )
+    assert "no-store" in response.headers.get("cache-control", "").lower()
+    dialog = page.locator(".modal:visible").filter(has_text="277CA claim results")
+    expect(dialog.get_by_text("Accepted 24 · Rejected 1", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Acceptance confirms receipt for processing only. Payment is unconfirmed.")).to_be_visible()
+    rows = dialog.locator("section").filter(has=page.get_by_role("button", name=re.compile("^Open billing case ")))
+    expect(rows).to_have_count(25)
+    for index, case in enumerate(cases):
+        item = rows.nth(index)
+        expect(item.locator("strong")).to_have_text("Rejected" if case == cases[-1] else "Accepted")
+        expect(button(item, "Open billing case " + case)).to_be_visible()
+        if case == cases[-1]:
+            expect(item.locator("p")).to_have_count(0)
+        else:
+            number = "000017X" if case == cases[0] else "Unavailable"
+            expect(item.locator("p")).to_have_text("Payer claim number · " + number)
+
+    link = button(dialog, "Open billing case " + target)
+    link.focus()
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(BASE + "/app/openpractice-billing-case/" + quote(target, safe=""))
+    page.wait_for_function("""([name, batch]) => window.cur_frm?.doc?.name === name &&
+        cur_frm.doc.doctype === 'OpenPractice Billing Case' && cur_frm.doc.docstatus === 1 &&
+        cur_frm.doc.claim_batch === batch""", arg=[target, batch])
+    expect(page.get_by_text("Payer claim number · 000017X", exact=True)).to_have_count(0)
+
+
+def check_other_practice_batch(browser, batch):
+    outsider = staff_context(browser, OTHER_REGISTRAR)
+    try:
+        path = "/api/resource/OpenPractice%20Claim%20Batch"
+        listing = outsider.request.get(path, params={"filters": json.dumps({"name": batch})})
+        direct = outsider.request.get(path + "/" + quote(batch, safe=""))
+        assert listing.ok
+        assert (len(listing.json()["data"]), direct.status) == (0, 403), (
+            f"Other practice saw {len(listing.json()['data'])} matching batches and got HTTP {direct.status}"
+        )
+        assert not direct.json().get("data")
+        print("PASS: The other practice could neither list nor read the redacted frozen batch")
+    finally:
+        outsider.close()
+
+
+def verify_mixed_claim_desk(browser):
+    """Use the 25-case HTTP fixture again with the original roster removed."""
+    manager = HttpSession(BASE, SITE)
+    manager.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+    context = staff_context(browser, REGISTRAR)
+    reference = "SYNTHETIC-25-CLAIM-COLORADO"
+    try:
+        listing = context.request.get("/api/resource/OpenPractice%20Claim%20Batch", params={
+            "filters": json.dumps({"portal_reference": reference, "docstatus": 1}),
+        })
+        assert listing.ok, "The synthetic biller could not list the frozen batch."
+        saved, = listing.json()["data"]
+        batch = saved["name"]
+        check_other_practice_batch(browser, batch)
+        page = context.new_page()
+        original = open_mixed_batch(page, batch)
+        digest, upload, transmission, file_ack, claim_ack, summary, count = original
+        assert digest and digest == upload and transmission == reference
+        assert (file_ack, claim_ack, summary) == ("Accepted", "Rejected", "Rejected")
+        # Submission clears the draft child table. Use the original 837P as the independent case list.
+        with page.expect_download() as pending:
+            button(page, "Download test 837P").click()
+        download = pending.value
+        try:
+            assert download.suggested_filename == batch + "-TEST.837"
+            payload = download.path().read_bytes()
+        finally:
+            download.delete()
+        assert sha256(payload).hexdigest() == digest
+        segments = parse(payload.decode("ascii"))
+        assert segments[0][15] == "T"
+        cases = [row[1] for row in segments if row[0] == "CLM"]
+        assert len(cases) == len(set(cases)) == count == 25
+        check_mixed_dialog(page, batch, cases, cases[0])
+        assert open_mixed_batch(page, batch) == original
+        assert open_mixed_batch(page, batch, reload=True) == original
+        check_mixed_dialog(page, batch, cases, cases[-1])
+        print("PASS: Desk restored 24 accepted claims and one rejection and opened both exact cases by keyboard")
+    finally:
+        context.close()
+
+    run_audit_fixture(manager, "revoke-browser-billing-evidence")
+    try:
+        limited = staff_context(browser, REGISTRAR)
+        try:
+            page = limited.new_page()
+            assert open_mixed_batch(page, batch) == original
+            assert page.evaluate("() => frappe.session.user") == REGISTRAR
+            assert page.evaluate("() => frappe.user.has_role('OpenPractice Test Biller')")
+            assert not page.evaluate("() => frappe.user.has_role('OpenPractice Billing Evidence')")
+            # The document becomes available before the role-dependent refresh finishes.
+            page.wait_for_function("() => cur_frm.fields_dict.portal_reference.df.read_only === true")
+            expect(button(page, "277CA claim results")).to_have_count(0)
+            expect(page.get_by_text("Payer claim number · 000017X", exact=True)).to_have_count(0)
+            denied = limited.request.post(CLAIM_RESULTS, form={"name": batch},
+                                          headers={"X-Frappe-CSRF-Token": page.evaluate("() => frappe.csrf_token")})
+            assert denied.status == 403 and "no-store" in denied.headers.get("cache-control", "").lower()
+            assert denied.json().get("exc_type") == "PermissionError" and not denied.json().get("message")
+            assert "000017X" not in denied.text() and all(case not in denied.text() for case in cases)
+            print("PASS: Revoking Billing Evidence kept the batch readable and hid and denied the claim results")
+        finally:
+            limited.close()
+    finally:
+        run_audit_fixture(manager, "restore-browser-billing-evidence")
+
+    restored = staff_context(browser, REGISTRAR)
+    try:
+        page = restored.new_page()
+        assert open_mixed_batch(page, batch) == original
+        expect(button(page, "277CA claim results")).to_be_visible()
+        print("PASS: Restoring Billing Evidence returned the Desk results action for the same frozen batch")
+    finally:
+        restored.close()
+
+
 def verify_flu_billing_handoff(browser):
     def select_flu_patient(page):
         field(page, "Legal first name", "EXAMPLE")
@@ -1435,6 +1583,7 @@ def main():
         verify_duplicate_retirement_workflow(browser)
         verify_patient_lifecycle_workflow(browser)
         verify_flu_billing_handoff(browser)
+        verify_mixed_claim_desk(browser)
 
         context, page = open_staff(browser, SETUP_ONLY)
         expect(page.get_by_text("No patient registry access is assigned to this account.")).to_be_visible(timeout=30_000)

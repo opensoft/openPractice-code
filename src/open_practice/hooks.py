@@ -27,11 +27,15 @@ doc_events = {
 }
 
 permission_query_conditions = {
+    "OpenPractice Claim Batch": "open_practice.open_practice.doctype.openpractice_claim_batch"
+                                ".openpractice_claim_batch.registry_batch_permission_query",
     "OpenPractice Billing Case": "open_practice.desk_billing.registry_case_permission_query",
     "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
                                       ".openpractice_desk_appointment.legacy_permissions_query",
 }
 has_permission = {
+    "OpenPractice Claim Batch": "open_practice.open_practice.doctype.openpractice_claim_batch"
+                                ".openpractice_claim_batch.registry_batch_has_permission",
     "OpenPractice Billing Case": "open_practice.desk_billing.registry_case_has_permission",
     "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
                                       ".openpractice_desk_appointment.legacy_has_permission",

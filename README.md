@@ -155,6 +155,11 @@ bench --site test.localhost install-app open_practice
    billing and evidence access, including access to the frozen offices.
    Each read verifies the frozen file, upload reference, 999 and 277CA.
    The original reports stay restricted.
+   Desk checks every frozen office before listing or opening a registry
+   submission. With both roles, a biller can follow a released case link
+   after the original roster is removed. The visit must still match the
+   approved patient binding and the biller must retain office access.
+   Preparing or releasing another registry case requires a current mapping.
 
    The view matches each claim trace to the original billing case. An
    accepted case shows its [payer claim number](https://x12.org/resources/requests-for-interpretation/rfi-1808-835-and-277ca-tracking)

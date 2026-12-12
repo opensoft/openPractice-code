@@ -10,7 +10,7 @@ from open_practice.mock_openchart import (
 from open_practice.registry import lifecycle
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
-from open_practice.site import load_site_roster
+from open_practice.site import load_site_roster, registry_binding_fingerprint
 
 
 BILLING_CASE = "OpenPractice Billing Case"
@@ -51,7 +51,19 @@ def _can_read_billing_office(user, practice, office):
     return True
 
 
-def registry_case_has_permission(doc, user=None, permission_type=None):
+def _historical_case_read(doc, visit, user, ptype):
+    """Permit a direct read of a released case without reusing today's subscriber mapping."""
+    return (
+        ptype == "read" and doc.docstatus == 1 and doc.claim_batch
+        and frappe.conf.get("open_practice_practicelab") == 1
+        and frappe.conf.get("open_practice_novitas_test") == 1
+        and {"OpenPractice Test Biller", "OpenPractice Billing Evidence"}.issubset(frappe.get_roles(user))
+        and visit.registry_patient
+        and doc.registry_binding_sha256 == registry_binding_fingerprint(visit.registry_practice, visit.registry_patient)
+    )
+
+
+def registry_case_has_permission(doc, user=None, ptype=None):
     manual_session = getattr(doc, "charge_source", None) == "Manual" and doc.source_appointment
     if not manual_session and not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         return None
@@ -59,10 +71,14 @@ def registry_case_has_permission(doc, user=None, permission_type=None):
         return False
     user = user or frappe.session.user
     visit = frappe.db.get_value(
-        DESK_APPOINTMENT, doc.source_appointment, ("registry_practice", "registry_office"), as_dict=True,
+        DESK_APPOINTMENT, doc.source_appointment,
+        ("registry_practice", "registry_office", "registry_patient"), as_dict=True,
     )
-    if (not visit or not registry_mock_subscribers(visit.registry_practice, user)
+    if (not visit or not visit.registry_practice or not visit.registry_office
             or not _can_read_billing_office(user, visit.registry_practice, visit.registry_office)):
+        return False
+    if (not registry_mock_subscribers(visit.registry_practice, user)
+            and not _historical_case_read(doc, visit, user, ptype)):
         return False
     return None
 

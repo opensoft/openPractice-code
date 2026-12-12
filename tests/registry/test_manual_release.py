@@ -302,3 +302,51 @@ class ManualReleaseTests(TestCase):
             allowed.assert_called_once_with(ACTOR, "clinic", "office")
             allowed.return_value = True
             self.assertIsNone(desk.registry_case_has_permission(self.case))
+
+    def test_released_case_read_can_use_its_original_binding_after_roster_removal(self):
+        desk = import_module("open_practice.desk_billing")
+        self.site.conf.update(open_practice_practicelab=1, open_practice_novitas_test=1)
+        self.site.db.get_value.side_effect = None
+        visit = SimpleNamespace(registry_practice="clinic", registry_office="office", registry_patient="patient-a")
+        self.site.db.get_value.return_value = visit
+        self.case.update(
+            source_appointment="synthetic-visit", claim_batch=self.batch.name, docstatus=1,
+            registry_binding_sha256=self.batches.registry_binding_fingerprint("clinic", "patient-a"),
+        )
+        with patch.object(desk, "_can_read_billing_office", return_value=True) as scoped:
+            self.assertIsNone(desk.registry_case_has_permission(self.case, ptype="read"))
+            scoped.assert_called_once_with(ACTOR, "clinic", "office")
+            for attr, changed in (("registry_binding_sha256", "unrelated"), ("docstatus", 0), ("claim_batch", "")):
+                with patch.dict(self.case, {attr: changed}):
+                    self.assertFalse(desk.registry_case_has_permission(self.case, ptype="read"))
+            for action in ("submit", "write", "delete"):
+                self.assertFalse(desk.registry_case_has_permission(self.case, ptype=action))
+            with patch.dict(self.site.conf, open_practice_novitas_test=0):
+                self.assertFalse(desk.registry_case_has_permission(self.case, ptype="read"))
+            for role in sorted(self.roles):
+                self.roles.remove(role)
+                self.assertFalse(desk.registry_case_has_permission(self.case, ptype="read"))
+                self.roles.add(role)
+            scoped.return_value = False
+            self.assertFalse(desk.registry_case_has_permission(self.case, ptype="read"))
+
+    def test_redacted_batch_access_requires_every_sealed_office_for_the_requested_user(self):
+        scope = [["p", "a"], ["p", "b"]]
+        self.batch.update(phi_snapshot_ref="frozen", frozen_billing=json.dumps({"registry_scope": scope}))
+        self.site.db.get_value.side_effect = None
+        self.site.db.get_value.return_value = self.batches._scope_digest(scope)
+        permit = self.batches.registry_batch_has_permission
+        with patch.object(self.batches, "resolve_staff_actor") as staff:
+            self.assertIsNone(permit(self.batch, user="reviewer", ptype="read"))
+            self.assertEqual([c.args[0] for c in staff.call_args_list], ["reviewer", "reviewer"])
+            self.assertEqual([c.kwargs["office_id"] for c in staff.call_args_list], ["a", "b"])
+            staff.side_effect = [None, self.batches.RegistryAccessDenied()]
+            self.assertFalse(permit(self.batch, user="reviewer", ptype="read"))
+            staff.reset_mock(side_effect=True)
+            self.batch.frozen_billing = json.dumps({"registry_scope": [scope[0]]})
+            self.assertFalse(permit(self.batch, ptype="read"))
+            self.batch.frozen_billing = "{"
+            self.assertFalse(permit(self.batch, ptype="read"))
+            staff.assert_not_called()
+            self.batch.update(frozen_billing=None, phi_snapshot_ref=None)
+            self.assertFalse(permit(self.batch, ptype="read"))

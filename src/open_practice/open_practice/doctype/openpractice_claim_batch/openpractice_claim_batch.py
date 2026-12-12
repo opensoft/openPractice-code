@@ -233,7 +233,7 @@ def _scope_digest(scope):
     return sha256(json.dumps(scope, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _require_frozen_registry_access(batch):
+def _can_read_frozen_batch(batch, user, *, for_update=False):
     try:
         scope = json.loads(batch.frozen_billing).get("registry_scope")
         if scope is None:
@@ -252,12 +252,75 @@ def _require_frozen_registry_access(batch):
             if not practice or not office:
                 raise RegistryAccessDenied()
             resolve_staff_actor(
-                frappe.session.user, practice_id=practice, office_id=office,
-                capability="patient.read", for_update=True,
+                user, practice_id=practice, office_id=office,
+                capability="patient.read", for_update=for_update,
             )
     except (AttributeError, RegistryAccessDenied, TypeError, ValueError):
+        return False
+    return True
+
+
+def _require_frozen_registry_access(batch):
+    if not _can_read_frozen_batch(batch, frappe.session.user, for_update=True):
         frappe.flags.disable_traceback = True
         frappe.throw("The frozen submission is unavailable in your registry scope.", frappe.PermissionError)
+
+
+def registry_batch_has_permission(doc, user=None, ptype=None):
+    """Apply the frozen scope to plain Desk and REST reads as well as evidence actions."""
+    # During submit Frappe checks permission before before_submit freezes the pair.
+    if doc.docstatus != 1:
+        return None
+    if not doc.frozen_billing or not doc.phi_snapshot_ref:
+        if ptype in {"write", "submit"} and frappe.db.get_value(doc.doctype, doc.name, "docstatus") == 0:
+            return None
+        return False
+    if not _can_read_frozen_batch(doc, user or frappe.session.user):
+        return False
+    return None
+
+
+def _readable_offices(user):
+    practices = frappe.get_all("Registry Roster Binding", filters={"active": 1, "user": user}, pluck="practice")
+    if not practices:
+        return
+    for office in frappe.get_all("Registry Office", filters={"practice": ["in", practices], "active": 1},
+                                 fields=["name", "practice"]):
+        try:
+            resolve_staff_actor(user, practice_id=office.practice, office_id=office.name, capability="patient.read")
+        except RegistryAccessDenied:
+            continue
+        yield office.practice, office.name
+
+
+def registry_batch_permission_query(user=None):
+    """Filter before pagination. A multi-office submission requires every frozen grant."""
+    user = user or frappe.session.user
+    table = "`tabOpenPractice Claim Batch`"
+    scope = f"JSON_EXTRACT({table}.frozen_billing, '$.registry_scope')"
+    allowed = " OR ".join(
+        f"(BINARY offices.practice = {frappe.db.escape(practice)} AND BINARY offices.office = {frappe.db.escape(office)})"
+        for practice, office in _readable_offices(user)
+    ) or "0"
+    # Older releases predate the office seal. Use the same case-based fallback as direct reads.
+    legacy = frappe.db.sql("""
+        SELECT b.name, b.claim_count, b.frozen_billing, b.phi_snapshot_ref
+        FROM `tabOpenPractice Claim Batch` b
+        JOIN `tabOpenPractice Claim PHI Snapshot` s ON s.name=b.phi_snapshot_ref AND s.submission=b.name
+        WHERE b.docstatus=1 AND (COALESCE(s.registry_scope_sha256, '')=''
+            OR JSON_EXTRACT(b.frozen_billing, '$.registry_scope') IS NULL)
+    """, as_dict=True)
+    names = [frappe.db.escape(row.name) for row in legacy if _can_read_frozen_batch(row, user)]
+    older = f"{table}.name IN ({', '.join(names)})" if names else "0"
+    return f"""({table}.docstatus=0 OR {older} OR (
+        {table}.docstatus=1 AND JSON_TYPE({scope})='ARRAY'
+        AND EXISTS (SELECT 1 FROM `tabOpenPractice Claim PHI Snapshot` sealed
+                    WHERE sealed.name={table}.phi_snapshot_ref AND sealed.submission={table}.name
+                    AND sealed.registry_scope_sha256=SHA2(JSON_COMPACT({scope}), 256))
+        AND NOT EXISTS (SELECT 1 FROM JSON_TABLE({scope}, '$[*]' COLUMNS (
+            practice VARCHAR(140) PATH '$[0]', office VARCHAR(140) PATH '$[1]'
+        )) AS offices WHERE NOT COALESCE(({allowed}), 0))
+    ))"""
 
 
 def _check_approved_versions(batch, references):

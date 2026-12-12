@@ -1135,6 +1135,17 @@ if __name__ == PROBE_MODULE:
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
+        elif action in {"revoke-browser-billing-evidence", "restore-browser-billing-evidence"}:
+            # Target only the disposable registrar. Keep the Test Biller role so the batch stays readable.
+            user = frappe.get_doc("User", REGISTRAR)
+            role = "OpenPractice Billing Evidence"
+            if action == "revoke-browser-billing-evidence":
+                assert role in frappe.get_roles(REGISTRAR)
+                user.remove_roles(role)
+            else:
+                user.add_roles(role)
+            assert "OpenPractice Test Biller" in frappe.get_roles(REGISTRAR)
+            assert (role in frappe.get_roles(REGISTRAR)) == (action == "restore-browser-billing-evidence")
         elif action == "configure-browser-flu-billing":
             from open_practice.tests.test_billing import FLU_SETTINGS
 
@@ -3892,19 +3903,27 @@ def check_unsigned_documentation(frappe, registrar, scheduler, config_path, enco
 def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case):
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
 
+    def verify_access(allowed):
+        doc = frappe.get_doc(batch.doctype, batch.name)
+        assert bool(doc.has_permission("read")) == allowed
+        listed = frappe.get_list(batch.doctype, filters={"name": batch.name}, pluck="name")
+        assert listed == ([batch.name] if allowed else [])
+
     frozen = json.loads(batch.frozen_billing)
     assert frozen.pop("registry_scope") == [[scope["practice_id"], scope["office_id"]]]
     with patch.dict(frappe.flags, in_test=False):
+        verify_access(True)
         frappe.set_user(OTHER_REGISTRAR)
         try:
+            verify_access(False)
             assert "OpenPractice Billing Evidence" in frappe.get_roles()
             frappe.local.response = frappe._dict()
-            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+            with checks.assertRaises(frappe.PermissionError):
                 download_837p(batch.name)
             assert "filecontent" not in frappe.local.response
             outside = frappe.get_doc(batch.doctype, batch.name)
             outside.portal_reference = "SYNTHETIC-OUTSIDE-SCOPE"
-            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+            with checks.assertRaises(frappe.PermissionError):
                 outside.save()
             assert not frappe.db.get_value(batch.doctype, batch.name, "portal_reference")
             assert not frappe.db.exists(
@@ -3920,16 +3939,41 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
         for grant in active_grants:
             frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
         try:
-            with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+            verify_access(False)
+            with checks.assertRaises(frappe.PermissionError):
                 download_837p(batch.name)
         finally:
             for grant in active_grants:
                 frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
 
+        # Re-seal an isolated multi-office fixture. No user here holds both offices.
+        original = [[scope["practice_id"], scope["office_id"]]]
+        extra = original + [[PRACTICE_B, OFFICE_B]]
+        snapshot = "OpenPractice Claim PHI Snapshot"
+
+        def seal(offices):
+            digest = hashlib.sha256(json.dumps(offices, separators=(",", ":")).encode()).hexdigest()
+            frappe.db.set_value(snapshot, batch.phi_snapshot_ref, "registry_scope_sha256", digest)
+
+        try:
+            seal(extra)
+            verify_access(False)  # The frozen record and seal disagree.
+            changed = {**frozen, "registry_scope": extra}
+            frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", json.dumps(changed))
+            verify_access(False)
+            frappe.set_user(OTHER_REGISTRAR)
+            verify_access(False)
+        finally:
+            frappe.set_user(REGISTRAR)
+            seal(original)
+            frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", batch.frozen_billing)
+        verify_access(True)
+
         # Exercise records released before the frozen record stored explicit office scope.
         frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", json.dumps(frozen))
         try:
             with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
+                verify_access(True)
                 download_837p(batch.name)
                 assert frappe.local.response["filecontent"] == payload
                 # A legacy manual case can retain an approved registry binding without a booking.
@@ -3940,12 +3984,14 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
                 finally:
                     frappe.db.set_value(case.doctype, case.name, "source_appointment", case.source_appointment)
                 frappe.set_user(OTHER_REGISTRAR)
-                with checks.assertRaisesRegex(frappe.PermissionError, "unavailable in your registry scope"):
+                verify_access(False)
+                with checks.assertRaises(frappe.PermissionError):
                     download_837p(batch.name)
         finally:
             frappe.set_user(REGISTRAR)
             frappe.db.set_value(batch.doctype, batch.name, "frozen_billing", batch.frozen_billing)
     print("PASS: Frozen registry claims preserve office scope for reconstruction and upload evidence")
+    print("PASS: Desk list and document access agree for revoked, multi-office, changed seal and legacy submissions")
 
 
 def check_payer_identity_projection(registrar, scheduler, other_staff, sites_path, password):

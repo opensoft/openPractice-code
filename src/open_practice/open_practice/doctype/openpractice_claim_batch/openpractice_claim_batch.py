@@ -15,7 +15,7 @@ from open_practice.billing import coverage_digest, prepare_test_batch, registry_
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, compare_mock_diagnoses
-from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment
+from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment, correlate_with_claims
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.site import (
@@ -162,8 +162,8 @@ class OpenPracticeClaimBatch(Document):
             self.file_ack = self.claim_ack = "Not generated"
             self.portal_result = "Rejected"
             return
-        self.file_ack = evidence["999"]["status"] if "999" in evidence else "Pending"
-        self.claim_ack = evidence["277CA"]["status"] if "277CA" in evidence else "Pending"
+        self.file_ack = evidence["999"].status if "999" in evidence else "Pending"
+        self.claim_ack = evidence["277CA"].status if "277CA" in evidence else "Pending"
         if self.file_ack == "Rejected":
             self.claim_ack = "Not generated"
         if "Rejected" in (self.file_ack, self.claim_ack):
@@ -339,6 +339,11 @@ def _decode_x12_report(report_base64):
 
 
 def _recorded_acknowledgments(batch, outbound):
+    return _verified_reports(batch, outbound)[0]
+
+
+def _verified_reports(batch, outbound):
+    claims = ()
     records = frappe.db.get_values(
         _ACK_DOCTYPE, {"submission": batch.name},
         ["report_type", "portal_reference", "outbound_sha256", "report_sha256", "status", "scope", "report_base64"],
@@ -351,20 +356,51 @@ def _recorded_acknowledgments(batch, outbound):
                 or row.portal_reference != batch.portal_reference or row.outbound_sha256 != batch.file_sha256):
             frappe.throw(invalid_evidence)
         try:
-            report = correlate_acknowledgment(outbound, _decode_x12_report(row.report_base64))
+            report, individual = correlate_with_claims(outbound, _decode_x12_report(row.report_base64))
         except ValueError:
             frappe.throw(invalid_evidence)
         if (report.kind, report.report_sha256, report.status, report.scope) != (
             row.report_type, row.report_sha256, row.status, row.scope,
         ):
             frappe.throw(invalid_evidence)
-        row.note_code = report.note_code
-        results[row.report_type] = row
+        results[row.report_type] = report
+        if row.report_type == "277CA":
+            claims = individual
     if "TA1" in results and len(results) != 1:
         frappe.throw(invalid_evidence)
     if "277CA" in results and ("999" not in results or results["999"].status not in _ACCEPTED_FILE):
         frappe.throw(invalid_evidence)
-    return results
+    return results, claims
+
+
+@frappe.whitelist(methods=["POST"])
+def claim_results(name: str):
+    """Reconstruct per-case 277CA results from the two retained reports on every read."""
+    frappe.flags.claim_result_read = True
+    frappe.flags.disable_traceback = True
+    require_test_site()
+    frappe.only_for("OpenPractice Test Biller")
+    frappe.only_for("OpenPractice Billing Evidence")
+    batch = frappe.get_doc("OpenPractice Claim Batch", name, for_update=True)
+    try:
+        _submission(batch)
+    except RegistryAccessDenied:
+        frappe.throw("Select a recorded submission.", frappe.PermissionError)
+    evidence, claims = _verified_reports(batch, _audited_payload(batch))
+    report = evidence.get("277CA")
+    if not report:
+        frappe.throw("Record the matching 999 and 277CA first.")
+    if (batch.file_ack != evidence["999"].status or batch.claim_ack != report.status
+            or batch.portal_result != report.status or (report.scope == "claim" and len(claims) != batch.claim_count)):
+        frappe.throw("The batch summary differs from the recorded acknowledgments.")
+    rows = []
+    for item in claims:
+        case = frappe.get_doc("OpenPractice Billing Case", item.case)
+        case.check_permission("read")
+        if case.name != item.case or case.docstatus != 1 or case.claim_batch != batch.name:
+            frappe.throw("The billing case is unavailable for this submission.", frappe.PermissionError)
+        rows.append({"case": item.case, "status": item.status, "payer_control": item.payer_control})
+    return {"scope": report.scope, "claims": rows}
 
 
 @frappe.whitelist(methods=["POST"])

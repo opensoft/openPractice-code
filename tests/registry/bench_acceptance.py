@@ -3860,6 +3860,8 @@ def check_unsigned_documentation(frappe, registrar, scheduler, config_path, enco
         write_bench_site_config(config_path, json.dumps(config).encode("utf-8"))
         api_error(registrar, "prepare_mock_billing", selected, status=409, code="action_held")
         assert not frappe.db.exists("OpenPractice Billing Case", {"source_appointment": source})
+        # End this read-only snapshot before the HTTP worker commits the signed case.
+        frappe.db.rollback()
         held, = api_ok(registrar, "list_sessions", request)["sessions"]
         assert held["stage"] == "wrapped" and not held["ready_for_billing"]
         assert not held.get("can_prepare_mock_billing") and not held.get("billing_case_id")
@@ -4386,15 +4388,18 @@ def _check_submitted_diagnoses(frappe, staff, batch, name, original):
     from open_practice.mock_openchart import read_mock_response
     from open_practice.open_practice.doctype.openpractice_claim_batch import openpractice_claim_batch as claims
 
+    events = {"submission": batch.name, "performed_by": REGISTRAR, "file_sha256": batch.file_sha256}
+    before = frappe.db.count("OpenPractice Reconstruction Event", events)
     route = f"/api/method/{claims.__name__}.compare_submitted_diagnoses"
     status, response = staff.request("POST", route, {"name": name}, csrf=staff.csrf)
     check_status("compare the submitted case", status, 200)
     assert "no-store" in staff.last_headers.get("Cache-Control", "").lower()
     assert response["message"] == {"submitted": ["Z23"], "current": ["Z23"], "status": "unchanged"}
 
+    # The HTTPS read committed its own audit event outside this read-only snapshot.
+    frappe.db.rollback()
+    assert frappe.db.count("OpenPractice Reconstruction Event", events) == before + 1
     case = frappe.get_doc("OpenPractice Billing Case", name)
-    events = {"submission": batch.name, "performed_by": REGISTRAR, "file_sha256": batch.file_sha256}
-    before = frappe.db.count("OpenPractice Reconstruction Event", events)
     message = read_mock_response(case.chart_encounter_ref)
     diagnosis = message["payload"]["conditions"][0]
     diagnosis["version"] = 2
@@ -4408,7 +4413,7 @@ def _check_submitted_diagnoses(frappe, staff, batch, name, original):
             "submitted": ["Z23"], "current": [], "status": "no_billable_facts",
         }
     frappe.db.commit()
-    assert frappe.db.count("OpenPractice Reconstruction Event", events) == before + 2
+    assert frappe.db.count("OpenPractice Reconstruction Event", events) == before + 3
     frappe.set_user(OTHER_REGISTRAR)
     try:
         with TestCase().assertRaises(frappe.PermissionError):
@@ -4570,7 +4575,16 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
                 ))
             assert len(set(cases)) == 25
             with patch.dict(frappe.conf, config):
-                check_colorado_batch_release(frappe, config["open_practice_novitas_registry"], cases)
+                batch = check_colorado_batch_release(frappe, config["open_practice_novitas_registry"], cases)
+                frappe.db.commit()
+                audits = {"submission": batch, "performed_by": REGISTRAR}
+                count = frappe.db.count("OpenPractice Reconstruction Event", audits)
+                frappe.db.rollback()
+                check_mixed_claim_readback(biller, batch, cases, password)
+                assert frappe.db.count("OpenPractice Reconstruction Event", audits) == count + 2
+                assert not frappe.db.exists("OpenPractice Reconstruction Event", {
+                    "submission": batch, "performed_by": OTHER_REGISTRAR,
+                })
         finally:
             write_bench_site_config(config_path, original)
             roster_path.unlink()
@@ -4634,7 +4648,8 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     batch.portal_reference = reference
     batch.save()
     file_report = response_999(payload)
-    claim_report = response_277(payload, rejected={cases[-1]}, summary_counts=True)
+    claim_report = response_277(payload, rejected={cases[-1]}, summary_counts=True,
+                                payer_controls={cases[0]: "000017X"})
     file_ack = record_novitas_acknowledgment(batch.name, b64encode(file_report).decode("ascii"))
     assert (file_ack["kind"], file_ack["portal_result"]) == ("999", "Awaiting acknowledgments")
     contradictory = response_277(payload, summary_counts=True).replace(
@@ -4667,6 +4682,32 @@ def check_colorado_batch_release(frappe, registry_config, cases):
         "999": hashlib.sha256(file_report).hexdigest(), "277CA": hashlib.sha256(claim_report).hexdigest(),
     }
     print("PASS: The 25-claim batch refused contradictory 277CA quantities and retained the matching mixed report")
+    return batch.name
+
+
+def check_mixed_claim_readback(biller, batch, cases, password):
+    from open_practice.open_practice.doctype.openpractice_claim_batch import openpractice_claim_batch as claims
+
+    route = f"/api/method/{claims.__name__}.claim_results"
+    expected = {case: {"case": case, "status": "Accepted", "payer_control": None} for case in cases}
+    expected[cases[0]]["payer_control"] = "000017X"
+    expected[cases[-1]]["status"] = "Rejected"
+    reopened = HttpSession(biller.base_url, biller.site)
+    reopened.login(REGISTRAR, password)
+    for staff in (biller, reopened):
+        status, response = staff.request("POST", route, {"name": batch}, csrf=staff.csrf)
+        check_status("read claim outcomes", status, 200)
+        assert "no-store" in staff.last_headers.get("Cache-Control", "").lower()
+        result = response["message"]
+        assert set(result) == {"scope", "claims"} and result["scope"] == "claim"
+        assert len(result["claims"]) == 25 and {row["case"]: row for row in result["claims"]} == expected
+    outsider = HttpSession(biller.base_url, biller.site)
+    outsider.login(OTHER_REGISTRAR, password)
+    status, response = outsider.request("POST", route, {"name": batch}, csrf=outsider.csrf)
+    check_status("deny a biller outside the frozen practice", status, 403)
+    assert "no-store" in outsider.last_headers.get("Cache-Control", "").lower()
+    assert "000017X" not in json.dumps(response) and not response.get("message")
+    print("PASS: Two HTTPS sessions read 24 accepted and one rejected claim. Other-practice access was denied")
 
 
 def api_ok(session, operation, request, *, key=None):

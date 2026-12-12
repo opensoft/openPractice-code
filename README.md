@@ -148,6 +148,20 @@ bench --site test.localhost install-app open_practice
    `Accepted` once every submitted claim has a matching acceptance in the
    277CA. This is a front-end claim acknowledgment.
 
+   Any rejection marks the batch **Rejected**. Open **277CA claim results**
+   on the saved batch to see which cases passed and which need review.
+   A transaction or provider rejection is shown at its own level. Opening
+   a result sends nothing and records no payment. A biller needs both test
+   billing and evidence access, including access to the frozen offices.
+   Each read verifies the frozen file, upload reference, 999 and 277CA.
+   The original reports stay restricted.
+
+   The view matches each claim trace to the original billing case. An
+   accepted case shows its [payer claim number](https://x12.org/resources/requests-for-interpretation/rfi-1808-835-and-277ca-tracking)
+   from a single 2200D `REF*1K` with one to 50 letters or digits. Missing,
+   ambiguous or unsupported numbers display as **Unavailable**. Never substitute the
+   transmission reference or case name.
+
    If Novitas returns a TA1 interchange rejection, import the original TA1
    with the same action. Desk records the rejection code against the frozen
    export and shows **Not generated** for the 999 and 277CA. [Novitas TA1

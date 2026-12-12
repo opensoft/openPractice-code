@@ -299,8 +299,8 @@ class ClaimFollowUpTests(TestCase):
 
 @skipUnless(PATIENT and CLINICAL, "requires pinned patient-link and clinical schemas")
 class SharedBatchTests(TestCase):
-    def test_each_request_points_to_the_right_claim_and_the_right_submitted_diagnoses(self):
-        t = desk.ClinicalReleaseTests()
+    def setUp(self):
+        t = self.t = desk.ClinicalReleaseTests()
         t.setUp()
         self.addCleanup(t.doCleanups)
         h = t.h
@@ -330,7 +330,12 @@ class SharedBatchTests(TestCase):
         h.site.db.set_value.side_effect = link
         h.batch.billing_cases.append(desk.manual.Document(billing_case=second.name))
         h.release()
+        self.second = second
+        self.outbound = h.download()
         t.record()
+
+    def test_each_request_points_to_the_right_claim_and_the_right_submitted_diagnoses(self):
+        t, h, second = self.t, self.t.h, self.second
         before = t.frozen()
         t.withdraw()
         self.assertEqual(h.cases.review_clinical_change(second.name), {"status": "none"})
@@ -348,3 +353,82 @@ class SharedBatchTests(TestCase):
         self.assertEqual([(r["case"], r["action"], r["submitted"]) for r in rows],
                          [(DRAFT, "void", ["Z23"]), (second.name, "correct", ["E11.9", "I10"])])
         self.assertEqual(t.frozen(), before)
+
+    def mixed(self):
+        report = desk.response_277(self.outbound, summary_counts=True, rejected={self.second.name},
+                                   payer_controls={DRAFT: "000017X"})
+        return self.t.acknowledge(self.outbound, report=report)
+
+    def results(self):
+        return self.t.h.batches.claim_results(self.t.h.batch.name)
+
+    def test_reopen_mixed_batch_from_the_frozen_pair_and_original_reports_only(self):
+        h = self.t.h
+        before = self.t.frozen()
+        reports = self.mixed()
+        original = deepcopy(reports)
+        self.assertEqual(h.batch.portal_result, "Rejected")
+        self.t.restart()
+        h.site.db.get_values.return_value = list(reversed(deepcopy(reports)))
+        with patch.object(chart, "read_mock_response", side_effect=AssertionError("unexpected chart read")):
+            for _ in range(2):
+                results = self.results()
+                self.assertEqual(results, {"scope": "claim", "claims": [
+                    {"case": DRAFT, "status": "Accepted", "payer_control": "000017X"},
+                    {"case": self.second.name, "status": "Rejected", "payer_control": None},
+                ]})
+        self.assertTrue(h.site.flags.claim_result_read)
+        self.assertEqual([r["file_sha256"] for r in h.events[-2:]], [h.batch.file_sha256] * 2)
+        self.assertEqual(len(h.events), 3)
+        self.assertEqual(self.t.frozen(), before)
+        self.assertEqual(list(reversed(h.site.db.get_values.return_value)), original)
+
+    def test_277ca_requires_the_original_pair_transmission_and_both_reports(self):
+        h = self.t.h
+        saved = self.mixed()
+        for change in ({"portal_reference": "OTHER"}, {"upload_file_sha256": "0" * 64},
+                       {"claim_count": 3}, {"docstatus": 0}, {"claim_ack": "Accepted"}):
+            with self.subTest(change=change), patch.dict(h.batch, change):
+                with self.assertRaises((PermissionError, ValueError)):
+                    self.results()
+        for change in ({"report_base64": saved[0].report_base64}, {"report_sha256": "0" * 64},
+                       {"portal_reference": "OTHER"}, {"outbound_sha256": "1" * 64}, {"scope": "provider"}):
+            with self.subTest(change=change), patch.dict(saved[1], change), self.assertRaises(ValueError):
+                self.results()
+        for invalid in (saved[:1], saved[1:], saved + saved):
+            h.site.db.get_values.return_value = invalid
+            with self.assertRaises(ValueError):
+                self.results()
+        h.site.db.get_values.return_value = saved
+        with patch.dict(h.snapshot, frozen_phi="{}"), self.assertRaises(ValueError):
+            self.results()
+
+    def test_read_checks_both_roles_and_every_case_before_releasing_any_result(self):
+        h = self.t.h
+        self.mixed()
+        for role in list(h.roles):
+            h.roles.remove(role)
+            with self.assertRaises(PermissionError):
+                self.results()
+            h.roles.add(role)
+        with patch.object(type(self.second), "check_permission", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.results()
+        with patch.dict(self.second, claim_batch="BATCH-OTHER"), self.assertRaises(PermissionError):
+            self.results()
+        with patch.object(h.batches, "_require_frozen_registry_access", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.results()
+
+    def test_batch_rejection_displays_scope_without_blaming_the_individual_cases(self):
+        report = desk.response_277(self.outbound, provider_rejection=True, summary_counts=True)
+        self.t.acknowledge(self.outbound, report=report)
+        self.assertEqual(self.results(), {"scope": "provider", "claims": []})
+
+    def test_matching_999_alone_does_not_establish_claim_results(self):
+        with self.assertRaises(ValueError):
+            self.results()
+        saved = self.mixed()
+        self.t.h.site.db.get_values.return_value = saved[:1]
+        with self.assertRaises(ValueError):
+            self.results()

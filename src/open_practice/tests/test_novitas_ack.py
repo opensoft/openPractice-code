@@ -3,7 +3,7 @@ from unittest import TestCase
 
 from claimlab.x837p import parse
 from open_practice.billing import build_test_batch
-from open_practice.novitas_ack import correlate_acknowledgment
+from open_practice.novitas_ack import correlate_acknowledgment, correlate_with_claims
 from open_practice.tests.test_billing import FLU_SETTINGS, NOW, sample_flu_case
 
 
@@ -47,7 +47,7 @@ def response_ta1(outbound, *, status="R", code="024"):
 
 def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_rejection=False,
                  provider_status=True, provider_tax_id=None, summary_counts=False, service_rejected=(),
-                 delimiter="*", component=":", terminator="~"):
+                 delimiter="*", component=":", terminator="~", payer_controls=None):
     _, _, _, bht, *rows = parse(outbound.decode("ascii"))
     claims = [row[1] for row in rows if row[0] == "CLM"]
     rejected_count = len(claims) if receiver_rejection or provider_rejection else len(rejected)
@@ -80,11 +80,19 @@ def response_277(outbound, *, rejected=(), receiver_rejection=False, provider_re
                      ("TRN", "2", claim),
                      ("STC", component.join(("A7", "21") if claim in rejected else ("A2", "20")),
                       "20261126", "U" if claim in rejected else "WQ")]
+            if payer_controls and claim in payer_controls:
+                body.append(("REF", "1K", payer_controls[claim]))
             if claim in service_rejected:
                 body += [("SVC", component.join(("HC", "G0008")), "25", "0", "", "", "1"),
                          ("STC", component.join(("A7", "21")), "20261126", "U")]
     return wrap_report(outbound, body, version="005010X214", group="HN", delimiter=delimiter,
                        component=component, terminator=terminator)
+
+
+def rewrap(outbound, raw):
+    """Recount segments after editing synthetic 277CA loops."""
+    body = [row.strip().split("*") for row in raw.decode().strip().split("~")[2:-4]]
+    return wrap_report(outbound, body, version="005010X214", group="HN")
 
 
 class NovitasAcknowledgmentTest(TestCase):
@@ -268,6 +276,62 @@ class NovitasAcknowledgmentTest(TestCase):
                          "Rejected")
         with self.assertRaises(ValueError):
             correlate_acknowledgment(mixed, response_277(self.outbound))
+
+    def test_mixed_claims_use_traces_and_only_the_accepted_claims_own_payer_number(self):
+        first = sample_flu_case("60")
+        second = {**first, "name": "OPC-000000002"}
+        outbound = build_test_batch(FLU_SETTINGS, [first, second], control_number=121, now=NOW)
+        payload = response_277(outbound, rejected={second["name"]}, summary_counts=True,
+                               payer_controls={first["name"]: "000017X", second["name"]: "IGNORED123"},
+                               delimiter="|", component=">", terminator="!")
+        # One patient, two tracking loops in the reverse of submission order.
+        body = [seg.split("|") for seg in payload.decode().strip().split("!\r\n")[2:-3]]
+        traces = [i for i, row in enumerate(body) if row[:2] == ["TRN", "2"]]
+        _, start, other = traces
+        report = wrap_report(outbound, body[:start] + body[other:] + body[start:other - 2],
+                             version="005010X214", group="HN", delimiter="|", component=">", terminator="!")
+        summary, rows = correlate_with_claims(outbound, report)
+        self.assertEqual(summary, correlate_acknowledgment(outbound, report))
+        self.assertEqual(summary.status, "Rejected")
+        self.assertEqual([(r.case, r.status, r.payer_control) for r in rows], [
+            (first["name"], "Accepted", "000017X"), (second["name"], "Rejected", None),
+        ])
+        for value in (first["name"], second["name"], "000017X"):
+            self.assertNotIn(value, repr((summary, rows)))
+        self.assertNotIn("claims", vars(summary))
+
+    def test_no_control_inferred_from_a_trace_unrelated_loop_or_ambiguous_reference(self):
+        raw = response_277(self.outbound, payer_controls={self.claim_id: "000017X"})
+        segment = b"REF*1K*000017X~"
+        for change in (b"REF*D9*000017X~", b"REF*1K*~", b"REF*1K*<script>~", b"REF*1K*001^002~",
+                       b"REF*1K*000017X*OTHER~", b"REF*1K*000017X~REF*1K*000018X~",
+                       b"REF*1K*000017X~REF*1K*000017X~"):
+            with self.subTest(change=change):
+                report = raw.replace(segment, change)
+                _, (result,) = correlate_with_claims(self.outbound, rewrap(self.outbound, report))
+                self.assertIsNone(result.payer_control)
+        for anchor in (b"HL*4*", b"TRN*2*" + self.claim_id.encode()):
+            report = response_277(self.outbound).replace(anchor, segment + anchor)
+            _, (result,) = correlate_with_claims(self.outbound, rewrap(self.outbound, report))
+            self.assertIsNone(result.payer_control)
+
+    def test_ambiguous_payer_numbers_are_unavailable_without_losing_valid_statuses(self):
+        first = sample_flu_case("60")
+        second = dict(first, name="OPC-000000002")
+        outbound = build_test_batch(FLU_SETTINGS, [first, second], control_number=121, now=NOW)
+        raw = response_277(outbound, payer_controls={first["name"]: "123-456"})
+        repeated = response_277(outbound, payer_controls={first["name"]: "0017", second["name"]: "0017"})
+        for report in (repeated, raw.replace(b"^", b"-", 1), raw.replace(b"*T*:", b"*T*-").replace(b"A2:", b"A2-")):
+            summary, rows = correlate_with_claims(outbound, report)
+            self.assertEqual(summary.status, "Accepted")
+            self.assertEqual([row.payer_control for row in rows], [None, None])
+
+    def test_aggregate_rejections_and_file_reports_never_invent_individual_claim_outcomes(self):
+        for report in (response_ta1(self.outbound), response_999(self.outbound),
+                       response_277(self.outbound, receiver_rejection=True),
+                       response_277(self.outbound, provider_rejection=True)):
+            self.assertEqual(correlate_with_claims(self.outbound, report),
+                             (correlate_acknowledgment(self.outbound, report), ()))
 
     def test_277ca_requires_claim_counts_to_agree_at_receiver_and_provider_levels(self):
         report = response_277(self.outbound, summary_counts=True)

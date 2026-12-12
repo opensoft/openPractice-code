@@ -131,13 +131,14 @@ class ClinicalReleaseTests(TestCase):
         with self.assertRaises(PermissionError):
             self.review(self.review()["id"], "void")
 
-    def acknowledge(self, payload):
+    def acknowledge(self, payload, *, report=None):
         h = self.h
+        get_doc = h.site.get_doc
         saved = []
         def create(kind=None, name=None, **values):
             if values.get("doctype") == "OpenPractice Claim Acknowledgment":
                 return manual.Document(insert=lambda **_: saved.append(manual.Document(values)))
-            return h.get_doc(kind, name, **values)
+            return get_doc(kind, name, **values)
 
         def save():
             h.batch.previous = manual.Document(h.batch)
@@ -148,11 +149,12 @@ class ClinicalReleaseTests(TestCase):
                                        lambda _, p: self.assertIn(p, ("read", "write"))))
         h.site.get_doc = create
         h.site.db.get_values.return_value = saved
-        for report in [response_999(payload, transaction=True), response_277(payload, summary_counts=True)]:
-            h.batches.record_novitas_acknowledgment(h.batch.name, b64encode(report).decode())
+        for raw in [response_999(payload, transaction=True), report or response_277(payload, summary_counts=True)]:
+            h.batches.record_novitas_acknowledgment(h.batch.name, b64encode(raw).decode())
         self.assertEqual([r.report_type for r in saved], ["999", "277CA"])
         self.assertTrue(all(r.outbound_sha256 == h.batch.file_sha256 for r in saved))
-        self.assertEqual(h.batch.portal_result, "Accepted")
+        if report is None:
+            self.assertEqual(h.batch.portal_result, "Accepted")
         return saved
 
     def test_submitted_withdrawal_preserves_pair_and_both_reports_through_a_staff_choice(self):

@@ -242,6 +242,7 @@ function claimHarness(rows, overrides = {}) {
         doc, is_dirty: () => state.dirty || false, set_df_property() {},
         add_custom_button(label, click) {
             if (label === "Claim follow-up") state.open = click;
+            if (label === "277CA claim results") state.results = click;
         },
     };
     const wrapper = {0: {appendChild() {}}, empty() { state.nodes = []; }};
@@ -257,7 +258,7 @@ function claimHarness(rows, overrides = {}) {
             hide() { state.visible = false; this.onhide(); }
         }},
         async call({method, args, freeze}) {
-            assert.match(method, /\.claim_follow_ups$/);
+            assert.match(method, overrides.claim_ack ? /\.claim_results$/ : /\.claim_follow_ups$/);
             assert.equal(freeze, true);
             state.calls.push({...args});
             if (state.afterCall) state.afterCall();
@@ -317,4 +318,50 @@ test("empty follow-up queue makes no transmission or status update", async () =>
     assert.match(state.notice, /no follow-up/);
     assert.equal(state.calls.length, 1);
     assert.equal(state.visible, undefined);
+});
+
+const acknowledged = {file_ack: "Accepted", claim_ack: "Rejected", frozen_billing: "{}"};
+
+test("277CA read requires both roles and saved evidence, independently of chart access", () => {
+    for (const change of [{docstatus: 0}, {file_ack: "Rejected"}, {claim_ack: "Not generated"},
+        {omit: "OpenPractice Test Biller"}, {omit: "OpenPractice Billing Evidence"},
+        {claim_ack: "Pending"}, {portal_reference: null}, {upload_file_sha256: "other"}]) {
+        assert.equal(claimHarness({}, {...acknowledged, ...change}).results, undefined);
+    }
+});
+
+test("277CA shows separate counts and links from a mixed batch with no write or unsafe markup", async () => {
+    const state = claimHarness({scope: "claim", claims: [
+        {status: "Accepted", case: "A", payer_control: "000017X"},
+        {status: "Rejected", case: "B", payer_control: "wrong"},
+        {status: "Accepted", case: "C", payer_control: null},
+        {status: "Accepted", case: "D", payer_control: "<sample>"},
+    ]}, {...acknowledged, file_ack: "Accepted with errors"});
+    await state.results();
+    assert.deepEqual(state.calls, [{name: "BATCH-1"}]);
+    const text = state.nodes.map(n => n.textContent).join(" ");
+    assert.match(text, /Accepted 3 · Rejected 1.*000017X.*case A.*Rejected.*case B.*Unavailable.*<sample>/);
+    assert.doesNotMatch(text, /wrong/);
+    state.nodes.filter(n => n.tag === "button")[1].onclick();
+    assert.deepEqual(state.path, ["Form", "OpenPractice Billing Case", "B"]);
+    assert.equal(state.nodes.length, 0);
+});
+
+test("277CA reports whole transaction or provider rejection without individual case links", async () => {
+    for (const scope of ["provider", "transaction"]) {
+        const state = claimHarness({scope, claims: []}, acknowledged);
+        await state.results();
+        assert.match(state.nodes[0].textContent, new RegExp(scope + ".*no individual"));
+        assert.equal(state.nodes.filter(n => n.tag === "button").length, 0);
+    }
+});
+
+test("277CA response stays hidden when the caller loses the batch during the read", async () => {
+    for (const change of [{dirty: true}, {route: "BATCH-2"}, {roles: false}]) {
+        const state = claimHarness({scope: "claim", claims: [{case: "A", status: "Accepted"}]}, acknowledged);
+        state.afterCall = () => Object.assign(state, change);
+        await state.results();
+        assert.equal(state.visible, undefined);
+        assert.equal(state.nodes.length, 0);
+    }
 });

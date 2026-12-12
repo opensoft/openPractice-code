@@ -1470,5 +1470,6 @@ def prevent_cache(request, response):
         or request.path.rstrip("/").endswith(".compare_submitted_diagnoses")
         or getattr(frappe.flags, "submitted_diagnosis_read", False)
         or getattr(frappe.flags, "clinical_change_read", False)
+        or getattr(frappe.flags, "claim_result_read", False)
     ):
         response.headers["Cache-Control"] = "no-store"

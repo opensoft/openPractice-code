@@ -1,7 +1,8 @@
 """Correlate raw Colorado test acknowledgments with a frozen 837P."""
 
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import takewhile
 
@@ -22,6 +23,14 @@ class Acknowledgment:
     scope: str
     report_sha256: str
     note_code: str | None = None
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    """Restricted 2200D evidence, ordered by the original 837P."""
+    case: str = field(repr=False)
+    status: str
+    payer_control: str | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -215,7 +224,7 @@ def _claim_status(outbound, report):
     receiver_rejected = _action(receiver, report.component) == "Rejected"
     if receiver_rejected and not providers and not patients:
         _check_claim_counts(receiver, {"90": 0, "AA": len(expected)})
-        return "Rejected", "transaction"
+        return "Rejected", "transaction", ()
 
     if len(providers) != 1:
         raise ValueError("The 277CA billing provider loop is missing or ambiguous.")
@@ -228,19 +237,28 @@ def _claim_status(outbound, report):
     if receiver_rejected or provider_rejected:
         if patients or not provider_rejected:
             raise ValueError("The 277CA rejection conflicts with lower-level results.")
+        claims = {}
         rejected = len(expected)
         scope = "transaction" if receiver_rejected else "provider"
     else:
         claims = _claim_results(patients, report.component)
         if claims.keys() != set(expected):
             raise ValueError("The 277CA claim traces do not match the complete frozen submission.")
-        rejected = sum(status == "Rejected" for status in claims.values())
+        rejected = sum(row.status == "Rejected" for row in claims.values())
         scope = "claim"
 
     accepted = len(expected) - rejected
     _check_claim_counts(receiver, {"90": accepted, "AA": rejected})
     _check_claim_counts(provider, {"QA": accepted, "QC": rejected})
-    return ("Rejected" if rejected else "Accepted"), scope
+    if not claims:
+        return "Rejected", scope, ()
+    # A number repeated across cases cannot unambiguously identify one original.
+    controls = Counter(row.payer_control for row in claims.values() if row.payer_control)
+    ordered = tuple(
+        row if not row.payer_control or controls[row.payer_control] == 1 else ClaimResult(row.case, row.status, None)
+        for row in (claims[key] for key in expected)
+    )
+    return ("Rejected" if rejected else "Accepted"), scope, ordered
 
 
 def _claim_results(patients, component):
@@ -273,11 +291,32 @@ def _record_claim(claims, trace, details, component, *, service_line):
     # Loop 2220D identifies a service-line rejection that caused the claim to reject.
     if service_line and status == "Accepted":
         raise ValueError("The 277CA service-line rejection conflicts with claim acceptance.")
-    claims[trace[2]] = status
+    control = _payer_control(details) if status == "Accepted" else None
+    claims[trace[2]] = ClaimResult(trace[2], status, control)
+
+
+def _payer_control(details):
+    # Restrict display to simple alphanumeric values so no interchange separator
+    # can become part of a number. Other formats stay in the original report.
+    # X214 loop 2200D only. Never substitute a TRN, intermediary ID or line reference.
+    refs = [(i, row) for i, row in enumerate(details) if row[:2] == ["REF", "1K"]]
+    if len(refs) != 1:
+        return None
+    position, row = refs[0]
+    if (len(row) != 3 or not re.fullmatch(r"[A-Za-z0-9]{1,50}", row[2])
+            or not any(seg[0] == "STC" for seg in details[:position])
+            or any(seg[0] == "STC" for seg in details[position + 1:])):
+        return None
+    return row[2]
 
 
 def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowledgment:
     """Match one returned interchange without exposing subscriber or claim identifiers."""
+    return correlate_with_claims(outbound_837p, raw_report)[0]
+
+
+def correlate_with_claims(outbound_837p: bytes, raw_report: bytes) -> tuple[Acknowledgment, tuple[ClaimResult, ...]]:
+    """Only the authorized evidence reader needs the individual results."""
     if not raw_report or len(raw_report) > MAX_REPORT_BYTES:
         raise ValueError("The X12 report is empty or too large.")
     outbound_isa, outbound_contents, outbound_iea = _read_interchange(outbound_837p)
@@ -287,14 +326,14 @@ def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowl
     digest = sha256(raw_report).hexdigest()
     report_isa, contents, iea = _read_interchange(raw_report)
     if contents[0][0] == "TA1":
-        return _ta1_status(outbound_isa, report_isa, contents, iea, digest)
+        return _ta1_status(outbound_isa, report_isa, contents, iea, digest), ()
     report = _read_transaction(report_isa, contents, iea)
     if (report.usage != "T" or report.parties != outbound.parties[::-1]
             or [report_isa[6], report_isa[8]] != [outbound_isa[8], outbound_isa[6]]):
         raise ValueError("The X12 evidence does not match the Colorado test trading partners.")
     if report.kind == "999":
-        return Acknowledgment("999", _file_status(outbound, report), "group", digest)
+        return Acknowledgment("999", _file_status(outbound, report), "group", digest), ()
     if report.kind == "277":
-        status, scope = _claim_status(outbound, report)
-        return Acknowledgment("277CA", status, scope, digest)
+        status, scope, claims = _claim_status(outbound, report)
+        return Acknowledgment("277CA", status, scope, digest), claims
     raise ValueError("Supply a rejected TA1, a 999 or a 277CA acknowledgment.")

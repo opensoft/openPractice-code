@@ -84,7 +84,15 @@ def field(page, label, value):
     target.click()
     expect(target).to_be_focused()
     expect(target).to_have_attribute("autocomplete", "off")
-    target.fill(value)
+    # Flutter can replace the focused input while attaching the keyboard.
+    target.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    expect(target).to_be_focused()
+    expect(target).to_have_attribute("autocomplete", "off")
+    target.press("ControlOrMeta+a")
+    if value:
+        target.press_sequentially(value, delay=15)
+    else:
+        target.press("Backspace")
     expect(target).to_have_value(value)
 
 

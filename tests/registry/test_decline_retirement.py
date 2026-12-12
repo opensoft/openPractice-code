@@ -16,7 +16,7 @@ from open_practice.registry.transport import ApiFault
 # Submodules imported against the fake bench must not shadow later test imports.
 with patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock(), "frappe.utils": Mock()}):
     from open_practice.registry.api import v1
-    from open_practice.registry import duplicate_retirement as retirement
+    from open_practice.registry import duplicate_retirement as retirement, fact_commands
 
 
 PRACTICE = "synthetic-practice"
@@ -170,6 +170,32 @@ class DeclineRetirementTest(TestCase):
         self.assertTrue(v1._read_review(TARGET, PRACTICE, "cancelled")["can_decide"])
         rows.append(("a", "2026-03-13", "18:01"))
         self.assertEqual(v1._read_review(TARGET, PRACTICE, "new")["blocker"], "future_appointment")
+
+    def test_retirement_after_booking_hold_records_and_replays_the_same_receipt(self):
+        rows = [("a", "2026-03-13", "19:10")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "before")["blocker"], "future_appointment")
+        rows.clear()
+        fresh = v1._read_review(TARGET, PRACTICE, "after")
+        command = {**self.action, "practice_id": PRACTICE, "review_id": "review",
+                   "review_revision": fresh["review_revision"], "comparison": fresh["comparison"],
+                   "confirmed_comparison": True}
+        self.handoff.return_value = "handoff"
+        self.site.db.set_value.side_effect = lambda table, key, changes: (
+            self.patients[key].update(changes) if table == "Registry Patient Role" else self.save(table, key, changes)
+        )
+        with patch.object(fact_commands, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-03-14T00:00:00+00:00")
+            receipt = retirement.retire(command, PRACTICE, "sign", tokens=self.tokens)
+        self.assertEqual(receipt["status"], "approved")
+        self.assertFalse(receipt["duplicate_active"])
+        self.assertEqual(receipt["gateway_handoff_id"], "handoff")
+        self.assertFalse(self.patients["a"]["active"])
+        self.assertTrue(self.patients["b"]["active"])
+        self.assertEqual(self.events["retire_duplicate"]["receipt"], receipt)
+        self.assertEqual(retirement.retire(command, PRACTICE, "retry", tokens=self.tokens), receipt)
+        self.handoff.assert_called_once()
+        self.assertEqual(self.site.db.set_value.call_count, 2)
 
     def test_repeated_hour_protects_the_later_possible_start(self):
         self._desk_bookings([("a", "2026-11-01", "01:10")])

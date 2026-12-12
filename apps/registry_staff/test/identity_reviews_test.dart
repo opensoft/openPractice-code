@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -37,7 +38,7 @@ http.Response reply(Record result) => http.Response(
 
 Future<void> openWorkspace(
   WidgetTester tester,
-  http.Response Function(String, Record) dispatch, {
+  FutureOr<http.Response> Function(String, Record) dispatch, {
   bool canReviewIdentity = true,
   bool canRetire = true,
   bool manager = false,
@@ -91,6 +92,138 @@ Future<void> tap(WidgetTester tester, String text) async {
 }
 
 void main() {
+  for (final (operation, status) in [
+    ('list_identity_reviews', 401),
+    ('read_review', 403),
+    ('decide_review', 401),
+    ('list_active_identity_links', 403),
+    ('open_review', 403),
+    ('open_review', 200),
+    ('open_review', 401),
+  ]) {
+    testWidgets(
+      'HTTP $status from $operation respects the current review route',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        var waiting = false;
+        var calls = 0;
+        final nested =
+            operation == 'list_active_identity_links' ||
+            operation == 'open_review';
+        const duplicate = {
+          'kind': 'duplicate_retirement',
+          'review_id': 'synthetic-disputed',
+        };
+        await openWorkspace(tester, (method, request) {
+          calls++;
+          if (method == operation && !waiting) {
+            waiting = true;
+            return pending.future;
+          }
+          return switch (method) {
+            'list_identity_reviews' => reply({
+              'items': [link],
+            }),
+            'list_duplicate_reviews' => reply({
+              'items': [duplicate],
+            }),
+            'read_review' => reply({
+              ...(nested ? duplicate : link),
+              'review_revision': 'synthetic-revision',
+              'parties': parties,
+              'duplicate': {...parties.first, 'patient_id': 'duplicate-id'},
+              'staying': {...parties.last, 'patient_id': 'staying-id'},
+              'effective_on': '2026-01-04',
+              'source_ref': 'synthetic-evidence',
+              'comparison': 'synthetic-proof',
+              'can_decide': true,
+            }),
+            'decide_review' => reply({...duplicate, 'status': 'rejected'}),
+            'list_active_identity_links' => reply({
+              'items': [
+                {'edge_id': 'edge', 'edge_revision': 'v1', 'parties': parties},
+              ],
+            }),
+            'list_duplicate_work' => reply({
+              'items': [
+                {
+                  'work_id': 'replacement-work',
+                  'reason_code': 'future_appointment',
+                },
+              ],
+            }),
+            _ => throw StateError(method),
+          };
+        });
+
+        Future<void> begin(String label) async {
+          final target = find.text(label).last;
+          await tester.ensureVisible(target);
+          await tester.tap(target);
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+        }
+
+        await begin(
+          nested ? 'Duplicate retirement reviews' : 'Identity reviews',
+        );
+        if (!waiting) await begin('Compare records');
+        if (operation == 'decide_review') {
+          await tap(tester, 'I verified the matching identity evidence');
+          await begin('Approve link');
+        }
+        if (nested) {
+          await tap(tester, 'Decline retirement');
+          await begin('Review active links');
+          if (operation == 'open_review') {
+            await tap(tester, 'Propose ending');
+            await tap(tester, 'Ending reason');
+            await tap(tester, 'Link was mistaken');
+            await tester.enterText(
+              find.byType(TextField).last,
+              'verified-distinct',
+            );
+            await tester.pumpAndSettle();
+            await begin('Submit identity review');
+          }
+        }
+        expect(waiting, isTrue);
+        final nav = tester.state<NavigatorState>(find.byType(Navigator).first);
+        if (status == 200) {
+          await tester.binding.handlePopRoute();
+          pending.complete(reply({'review_id': 'ending'}));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          expect(find.text('Propose ending'), findsOneWidget);
+          return;
+        }
+        if (operation == 'open_review' && status == 401) {
+          final before = calls;
+          pending.complete(http.Response('private-response', status));
+          await tester.pumpAndSettle();
+          expect(calls, before);
+          expect(nav.canPop(), isFalse);
+          expect(find.text('Return home to sign in'), findsOneWidget);
+          return;
+        }
+        for (var i = 0; i < 4 && nav.canPop(); i++) {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        }
+        expect(nav.canPop(), isFalse);
+        await tap(tester, 'Duplicate record work');
+        expect(find.textContaining('replacement-work'), findsOneWidget);
+        pending.complete(http.Response('private-response', status));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Return home to sign in'), findsOneWidget);
+        expect(find.textContaining('replacement-work'), findsNothing);
+        expect(find.textContaining('private-response'), findsNothing);
+        expect(nav.canPop(), isFalse);
+      },
+    );
+  }
+
   testWidgets('duplicate work is read-only, scoped and paginated', (
     tester,
   ) async {

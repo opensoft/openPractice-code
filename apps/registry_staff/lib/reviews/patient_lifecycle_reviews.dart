@@ -65,6 +65,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
     bool removal = false,
   }) async {
     if (busy || accessLost) return;
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -72,6 +73,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) notifyAccessLost();
       if (!mounted) return;
       setState(() {
         error = failure.message;
@@ -83,7 +85,6 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
           selected = null;
         }
       });
-      if (failure.accessLost) widget.onAccessLost();
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -169,6 +170,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
     }
     final key = removalKey ??= newRequestKey();
     _run(() async {
+      widget.onPatientChanged();
       final result = await widget.api.call('hard_delete_patient', {
         'practice_id': _practice,
         'review_id': review['review_id'],
@@ -188,11 +190,11 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
         confirmed = false;
         uncertain = false;
       });
-      widget.onPatientChanged();
     }, removal: true);
   }
 
   void _decide(Record review, String decision) => _run(() async {
+    if (decision == 'approve') widget.onPatientChanged();
     final result = await widget.api.call('decide_review', {
       ..._target(review),
       'review_revision': review['review_revision'],
@@ -209,7 +211,6 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
           ? 'Lifecycle change approved. Related roles were sent for review.'
           : 'Lifecycle change approved.';
     });
-    if (decision == 'approve') widget.onPatientChanged();
   });
 
   void _openPatient(String patientId) {
@@ -225,6 +226,11 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
             if (!mounted) return;
             setState(_clearAccess);
             closeRoutesAfterLateDenial(context, source);
+          },
+          onRecordWriteStarted: ({required affectsIdentity}) {
+            if (!mounted) return;
+            setState(() => selected = null);
+            widget.onPatientChanged();
           },
           onPatientChanged: (_) {},
         ),

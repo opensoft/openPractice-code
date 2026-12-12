@@ -80,6 +80,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   @override
   void initState() {
     super.initState();
+    final api = widget.api;
+    api.lateAccessLoss.then((failure) {
+      if (mounted && identical(widget.api, api)) _endSession(failure);
+    });
     _startup();
   }
 
@@ -202,6 +206,20 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
+  // The workspace outlives comparisons and dialogs. A delayed denial also
+  // invalidates a replacement screen opened after the user went Back.
+  void _endSession(RegistryFailure failure) {
+    if (!mounted) return;
+    setState(() {
+      _clearSession();
+      error = failure.message;
+    });
+    final home = ModalRoute.of(context);
+    if (home != null && home.isActive) {
+      Navigator.of(context).popUntil((route) => route == home);
+    }
+  }
+
   void _openIdentityPage(IdentityPage page, {String? patientId}) {
     final office = scope!;
     Navigator.of(context).push<void>(
@@ -212,9 +230,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           page: page,
           patientId: patientId,
           canComparePairs: office['can_review_identity'] == true,
-          onAccessLost: () {
-            if (mounted) setState(_clearSession);
-          },
+          onAccessLost: _endSession,
+          onIdentityChanged: _invalidatePatient,
         ),
       ),
     );
@@ -245,9 +262,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       api: widget.api,
       practiceId: scope!['practice_id'] as String,
       picks: identityPicks,
-      onAccessLost: () {
-        if (mounted) setState(_clearSession);
-      },
+      onAccessLost: _endSession,
     );
     if (!mounted || saved == null) return;
     setState(() {
@@ -276,6 +291,15 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     closeRoutesAfterLateDenial(context, source);
   }
 
+  void _invalidatePatient() {
+    if (!mounted) return;
+    setState(() {
+      _resetPatient();
+      identityPicks = [];
+      identityNotice = null;
+    });
+  }
+
   void _openLifecycleReviews() {
     final office = scope!;
     Navigator.of(context).push(
@@ -283,14 +307,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         builder: (source) => PatientLifecycleReviews(
           api: widget.api,
           office: office,
-          onPatientChanged: () {
-            if (!mounted) return;
-            setState(() {
-              _resetPatient();
-              identityPicks = [];
-              identityNotice = null;
-            });
-          },
+          onPatientChanged: _invalidatePatient,
           onAccessLost: () => _recordAccessLost(source),
         ),
       ),
@@ -298,7 +315,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   void _openPatientRecord() {
-    final practiceId = scope!['practice_id'] as String;
+    final office = scope!;
+    final practiceId = office['practice_id'] as String;
     final patientId = selected!['patient_id'] as String;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -307,19 +325,27 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           practiceId: practiceId,
           patientId: patientId,
           onAccessLost: () => _recordAccessLost(source),
-          onRecordWriteStarted: () {
-            if (!mounted || selected?['patient_id'] != patientId) return;
+          onRecordWriteStarted: ({required affectsIdentity}) {
+            if (!mounted || !identical(scope, office)) return;
             setState(() {
-              _clearSearch();
+              if (affectsIdentity) {
+                _resetPatient();
+              } else {
+                _clearSearch();
+              }
               identityPicks = [];
               identityNotice = null;
             });
           },
           onPatientChanged: (record) {
-            if (!mounted || selected?['patient_id'] != patientId) return;
+            if (!mounted ||
+                !identical(scope, office) ||
+                !source.mounted ||
+                ModalRoute.of(source)?.isCurrent != true)
+              return;
             setState(() {
               selected = {
-                ...selected!,
+                'patient_id': patientId,
                 'legal_name': record['legal_name'],
                 'birth_date': record['birth_date'],
                 if (record.containsKey('active')) 'active': record['active'],
@@ -619,6 +645,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   Future<void> _loadSessions() async {
+    if (!mounted || accessLost || scope == null || selected == null) return;
     final value = day.text.trim();
     if (!_date(value)) {
       setState(() => error = 'Enter the session date in YYYY-MM-DD format.');

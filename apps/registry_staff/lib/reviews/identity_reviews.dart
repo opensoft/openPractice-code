@@ -43,6 +43,7 @@ class IdentityReviews extends StatefulWidget {
     required this.page,
     required this.onAccessLost,
     this.patientId,
+    required this.onIdentityChanged,
     this.canComparePairs = true,
     super.key,
   });
@@ -50,8 +51,9 @@ class IdentityReviews extends StatefulWidget {
   final RegistryApi api;
   final String practiceId;
   final IdentityPage page;
-  final VoidCallback onAccessLost;
+  final ValueChanged<RegistryFailure> onAccessLost;
   final String? patientId;
+  final VoidCallback onIdentityChanged;
   final bool canComparePairs;
 
   @override
@@ -64,7 +66,6 @@ class _IdentityReviewsState extends State<IdentityReviews> {
   String? error;
   String? notice;
   bool busy = true;
-  bool accessLost = false;
 
   @override
   void initState() {
@@ -72,17 +73,8 @@ class _IdentityReviewsState extends State<IdentityReviews> {
     _load();
   }
 
-  void _clear() {
-    if (!mounted) return;
-    setState(() {
-      accessLost = true;
-      items = [];
-      next = null;
-    });
-    widget.onAccessLost();
-  }
-
   Future<void> _load({String? after}) async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -99,6 +91,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
         next = result['next_cursor'] as String?;
       });
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) return notifyAccessLost(failure);
       if (!mounted) return;
       setState(() {
         // A cursor can expire or lose its scope while the user still has access.
@@ -110,7 +103,6 @@ class _IdentityReviewsState extends State<IdentityReviews> {
           error = failure.message;
         }
       });
-      if (failure.accessLost) _clear();
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -124,7 +116,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
         practiceId: widget.practiceId,
         picks: _rows(item, 'parties'),
         edge: item,
-        onAccessLost: _clear,
+        onAccessLost: widget.onAccessLost,
       );
       if (mounted && saved != null)
         setState(() => notice = identityReviewReceipt(saved));
@@ -139,12 +131,13 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                 : item['kind'] as String,
             reviewId: item['review_id'] as String,
             canReviewLinks: widget.canComparePairs,
-            onAccessLost: _clear,
+            onAccessLost: widget.onAccessLost,
+            onIdentityChanged: widget.onIdentityChanged,
           ),
         ),
       );
     }
-    if (mounted && !accessLost) await _load();
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) await _load();
   }
 
   String _title(Record item) => switch (widget.page) {
@@ -201,7 +194,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
               const Text(
                 'These reasons were recorded when the work opened. Check the current records before acting.',
               ),
-            if (!busy && !accessLost && error == null && items.isEmpty)
+            if (!busy && error == null && items.isEmpty)
               Text(switch (widget.page) {
                 IdentityPage.links => 'No active links in scope.',
                 IdentityPage.duplicateWork =>
@@ -249,7 +242,7 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                   ),
                 ),
               ),
-            if (!accessLost && error != null)
+            if (error != null)
               TextButton(
                 onPressed: busy ? null : _load,
                 child: Text(
@@ -278,6 +271,7 @@ class _IdentityComparison extends StatefulWidget {
     required this.reviewId,
     required this.onAccessLost,
     this.pairId,
+    required this.onIdentityChanged,
     this.canReviewLinks = false,
   });
 
@@ -287,7 +281,8 @@ class _IdentityComparison extends StatefulWidget {
   final String reviewId;
   final String? pairId;
   final bool canReviewLinks;
-  final VoidCallback onAccessLost;
+  final ValueChanged<RegistryFailure> onAccessLost;
+  final VoidCallback onIdentityChanged;
 
   @override
   State<_IdentityComparison> createState() => _IdentityComparisonState();
@@ -300,7 +295,6 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   bool busy = true;
   bool confirmed = false;
   bool returnChargeWork = false;
-  bool accessLost = false;
   final evidence = TextEditingController();
   var retirementKey = newRequestKey();
 
@@ -329,6 +323,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -336,13 +331,13 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) return notifyAccessLost(failure);
       if (!mounted) return;
       setState(() {
         details = null;
         confirmed = false;
         returnChargeWork = false;
         evidence.clear();
-        accessLost = failure.accessLost;
         error = switch (failure.code) {
           'stale_revision' || 'refresh_search' || 'incomplete_disposition' =>
             'The review changed. Reload the comparison before deciding.',
@@ -356,7 +351,6 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
                 : failure.message,
         };
       });
-      if (failure.accessLost) widget.onAccessLost();
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -376,6 +370,9 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
 
   Future<void> _decide(String decision) => _run(() async {
     final reviewed = details!;
+    // The reviewed roles or links can change even if the caller goes Back.
+    if (decision == 'approve' || decision == 'release')
+      widget.onIdentityChanged();
     final result = retirement && decision == 'approve'
         ? await _approveRetirement(reviewed)
         : await _decideIdentity(reviewed, decision);
@@ -434,17 +431,6 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     });
   }
 
-  void _clearComparison() {
-    if (mounted) {
-      setState(() {
-        details = null;
-        receipt = null;
-        accessLost = true;
-      });
-    }
-    widget.onAccessLost();
-  }
-
   void _reviewLinks(Record row) {
     Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -453,7 +439,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           practiceId: widget.practiceId,
           page: IdentityPage.links,
           patientId: (row['duplicate'] as Record)['patient_id'] as String,
-          onAccessLost: _clearComparison,
+          onAccessLost: widget.onAccessLost,
+          onIdentityChanged: widget.onIdentityChanged,
         ),
       ),
     );
@@ -468,11 +455,12 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           kind: _split,
           reviewId: widget.reviewId,
           pairId: pair['pair_id'] as String,
-          onAccessLost: _clearComparison,
+          onAccessLost: widget.onAccessLost,
+          onIdentityChanged: widget.onIdentityChanged,
         ),
       ),
     );
-    if (mounted && !accessLost) await _load();
+    if (mounted && ModalRoute.of(context)?.isCurrent == true) await _load();
   }
 
   List<Widget> _pairItems(Record row) => [
@@ -660,7 +648,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           children: [
             if (busy) const LinearProgressIndicator(),
             if (error != null) Text(error!, semanticsLabel: 'Error: $error'),
-            if (error != null && !accessLost)
+            if (error != null)
               TextButton(
                 onPressed: busy ? null : _load,
                 child: const Text('Reload comparison'),
@@ -751,7 +739,7 @@ Future<Record?> openIdentityProposal(
   required RegistryApi api,
   required String practiceId,
   required List<Record> picks,
-  required VoidCallback onAccessLost,
+  required ValueChanged<RegistryFailure> onAccessLost,
   Record? edge,
 }) => showDialog<Record>(
   context: context,
@@ -778,7 +766,7 @@ class _IdentityProposal extends StatefulWidget {
   final String practiceId;
   final List<Record> picks;
   final Record? edge;
-  final VoidCallback onAccessLost;
+  final ValueChanged<RegistryFailure> onAccessLost;
 
   @override
   State<_IdentityProposal> createState() => _IdentityProposalState();
@@ -798,6 +786,7 @@ class _IdentityProposalState extends State<_IdentityProposal> {
   }
 
   Future<void> _submit() async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -820,14 +809,12 @@ class _IdentityProposalState extends State<_IdentityProposal> {
           'source_ref': evidence.text.trim(),
         },
       }, idempotencyKey: requestKey);
-      if (mounted) Navigator.of(context).pop(result);
-    } on RegistryFailure catch (failure) {
-      if (!mounted) return;
-      if (failure.accessLost) {
-        widget.onAccessLost();
-        Navigator.of(context).pop();
-        return;
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(result);
       }
+    } on RegistryFailure catch (failure) {
+      if (failure.accessLost) return notifyAccessLost(failure);
+      if (!mounted) return;
       setState(() {
         busy = false;
         error = switch (failure.code) {

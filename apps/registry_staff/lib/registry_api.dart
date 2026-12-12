@@ -31,6 +31,20 @@ class RegistryApi {
   final String _csrf;
   final Duration timeout;
 
+  // A fresh sign-in creates a new client. Once access is lost, even an
+  // earlier request that succeeds must not restore this session's data.
+  bool _ended = false;
+  final _lateAccessLoss = Completer<RegistryFailure>();
+
+  // A timed-out caller has stopped listening, but the server can still
+  // revoke this session. Notify the workspace once if that happens.
+  Future<RegistryFailure> get lateAccessLoss => _lateAccessLoss.future;
+
+  static const _accessEnded = RegistryFailure(
+    'Your session or registry access ended.',
+    accessLost: true,
+  );
+
   RegistryApi(
     this._client,
     this._csrf, {
@@ -45,6 +59,7 @@ class RegistryApi {
     if (!RegExp(r'^[a-z_]+$').hasMatch(operation)) {
       throw ArgumentError('Invalid registry operation.');
     }
+    if (_ended) throw _accessEnded;
     if (_csrf.isEmpty) {
       throw const RegistryFailure(
         'Sign in to open the Patient Registry.',
@@ -52,6 +67,7 @@ class RegistryApi {
       );
     }
     final http.Response response;
+    var timedOut = false;
     try {
       response = await _client
           .post(
@@ -64,22 +80,29 @@ class RegistryApi {
             },
             body: jsonEncode({'request': request}),
           )
+          .then((reply) {
+            if (reply.statusCode == 401 || reply.statusCode == 403) {
+              _ended = true;
+              if (timedOut && !_lateAccessLoss.isCompleted) {
+                _lateAccessLoss.complete(_accessEnded);
+              }
+            }
+            return reply;
+          })
           .timeout(timeout);
     } on TimeoutException {
+      timedOut = true;
+      if (_ended) throw _accessEnded;
       throw const RegistryFailure(
         'The request timed out. Check the saved result before retrying.',
       );
     } on http.ClientException {
+      if (_ended) throw _accessEnded;
       throw const RegistryFailure(
         'The registry is unavailable. Check the saved result before retrying.',
       );
     }
-    if (response.statusCode == 401 || response.statusCode == 403) {
-      throw const RegistryFailure(
-        'Your session or registry access ended.',
-        accessLost: true,
-      );
-    }
+    if (_ended) throw _accessEnded;
     Object? decoded;
     try {
       decoded = jsonDecode(utf8.decode(response.bodyBytes));

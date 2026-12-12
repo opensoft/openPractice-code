@@ -13,7 +13,9 @@ const practice = 'synthetic-practice';
 const office = 'synthetic-office';
 const patient = 'synthetic-patient';
 
-RegistryApi testApi(http.Response Function(String, Record, String?) respond) {
+RegistryApi testApi(
+  FutureOr<http.Response> Function(String, Record, String?) respond,
+) {
   return RegistryApi(
     MockClient((request) async {
       final payload = (jsonDecode(request.body) as Record)['request'] as Record;
@@ -149,7 +151,484 @@ http.Response queueResponse(String method) => switch (method) {
   _ => throw StateError('Unexpected request $method'),
 };
 
+http.Response patientSearch(String method, {bool scheduling = false}) {
+  switch (method) {
+    case 'staff_contexts':
+      return ok({
+        'contexts': [
+          {
+            'practice_id': practice,
+            'practice_label': 'Synthetic Practice',
+            'office_id': office,
+            'office_label': 'Synthetic Office',
+            'can_schedule': scheduling,
+            'can_retire_duplicates': true,
+            'can_read': true,
+            'can_register': true,
+            'can_review_identity': true,
+            'can_review_patient_lifecycle': true,
+          },
+        ],
+      });
+    case 'search_candidates':
+      return ok({
+        'items': [
+          {
+            'patient_id': patient,
+            'legal_name': {'single': 'Synthetic Patient'},
+            'identity_selection_key': 'picked',
+            'identity_selection': 'proof',
+          },
+        ],
+        'match_check': 'stale-if-applied',
+      });
+    default:
+      return queueResponse(method);
+  }
+}
+
+Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
+  tester.view.physicalSize = const Size(1280, 1850);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: RegistryWorkspace(api: api, goHome: () {}),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.enterText(dateField('Legal first name'), 'Synthetic');
+  await tester.enterText(dateField('Legal last name'), 'Patient');
+  await tester.enterText(dateField('Birth date (YYYY-MM-DD)'), '1990-01-01');
+  await tap(tester, 'Search patients');
+  await tap(tester, 'Select patient');
+}
+
 void main() {
+  for (final duringRead in [true, false]) {
+    testWidgets(
+      'retirement dialog handles Back during ${duringRead ? "read" : "submit"}',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        var reads = 0;
+        var writes = 0;
+        final api = testApi((method, _, _) {
+          if (method == 'read_patient') {
+            if (++reads > 1)
+              return duringRead
+                  ? pending.future
+                  : ok({'patient_id': 'keep', 'revision': 'v2'});
+            return ok({
+              ...patientRecord(true, ['propose_duplicate_retirement']),
+              'identity_group': {
+                'members': [
+                  {
+                    'role_kind': 'patient',
+                    'active': true,
+                    'patient_id': 'keep',
+                    'legal_name': {'single': 'Synthetic Kept'},
+                  },
+                ],
+              },
+            });
+          }
+          if (method == 'open_review') {
+            writes++;
+            return pending.future;
+          }
+          return patientSearch(method);
+        });
+        await searchAndPick(tester, api);
+        await tap(tester, 'Open patient record');
+        // The record's progress indicator keeps animating under the dialog.
+        Future<void> advanceDialog() async {
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+        }
+
+        await tester.tap(find.text('Propose duplicate retirement'));
+        await advanceDialog();
+        await tester.tap(find.text('Record to keep'));
+        await advanceDialog();
+        await tester.tap(find.textContaining('Synthetic Kept').last);
+        await advanceDialog();
+        await tester.enterText(
+          dateField('Effective date (YYYY-MM-DD)'),
+          '2026-01-03',
+        );
+        await advanceDialog();
+        await tester.tap(find.text('Submit retirement review'));
+        await tester.pump();
+        expect(reads, 2);
+        await tester.binding.handlePopRoute();
+        if (duringRead) {
+          pending.complete(ok({'patient_id': 'keep', 'revision': 'v2'}));
+        } else {
+          await tester.pumpAndSettle();
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+          await tap(tester, 'Patient lifecycle reviews');
+          pending.complete(refused('permission_denied', status: 403));
+        }
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(writes, duringRead ? 0 : 1);
+        if (duringRead) {
+          expect(find.text('Propose duplicate retirement'), findsOneWidget);
+          expect(find.text('Submit retirement review'), findsNothing);
+        } else {
+          expect(find.text('Return home to sign in'), findsOneWidget);
+          expect(find.text('Review removal'), findsNothing);
+        }
+      },
+    );
+  }
+
+  testWidgets(
+    'late review denial during booking does not reload a cleared office',
+    (tester) async {
+      final review = Completer<http.Response>();
+      final booking = Completer<http.Response>();
+      var loads = 0;
+      var bookings = 0;
+      final api = testApi((method, _, _) {
+        switch (method) {
+          case 'list_identity_reviews':
+            return review.future;
+          case 'list_sessions':
+            loads++;
+            return ok({
+              'locations': [
+                {'location_id': 'room', 'label': 'Synthetic Room'},
+              ],
+              'sessions': [],
+            });
+          case 'book_session':
+            bookings++;
+            return booking.future;
+          default:
+            return patientSearch(method, scheduling: true);
+        }
+      });
+      await searchAndPick(tester, api);
+      await tester.tap(find.text('Identity reviews'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.enterText(dateField('Start time (HH:MM)'), '09:10');
+      await tester.tap(find.text('Book session'));
+      await tester.pump();
+      expect(bookings, 1);
+      review.complete(refused('permission_denied', status: 403));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.textContaining('timed out'), findsNothing);
+      expect(find.text('Return home to sign in'), findsOneWidget);
+      booking.complete(ok({}));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Return home to sign in'), findsOneWidget);
+      expect(find.text('Open patient record'), findsNothing);
+      expect(loads, 1);
+    },
+  );
+
+  for (final removing in [true, false]) {
+    testWidgets(
+      'pending ${removing ? "removal" : "lifecycle approval"} clears the patient before Back',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        var writes = 0;
+        final api = testApi((method, _, _) {
+          if (method == (removing ? 'hard_delete_patient' : 'decide_review')) {
+            writes++;
+            return pending.future;
+          }
+          if (method == 'list_patient_lifecycle_reviews' && !removing) {
+            return ok({
+              'items': [
+                {
+                  'kind': 'patient_lifecycle',
+                  'review_id': 'review',
+                  'status': 'pending',
+                  'route': 'independent',
+                },
+              ],
+            });
+          }
+          if (method == 'read_review')
+            return ok({
+              ...comparison(1),
+              'can_decide': true,
+              'proposed_action': {
+                'operation': 'deactivate_patient',
+                'effective_on': '2026-01-01',
+                'reason_code': 'left_practice',
+              },
+            });
+          return patientSearch(method);
+        });
+        await searchAndPick(tester, api);
+        await tap(tester, 'Patient lifecycle reviews');
+        await tap(
+          tester,
+          removing ? 'Review removal' : 'Review lifecycle change',
+        );
+        if (removing)
+          await tap(tester, 'I reviewed the removal and retained records');
+        final commit = find.text(
+          removing ? 'Remove patient role' : 'Approve lifecycle change',
+        );
+        await tester.ensureVisible(commit);
+        await tester.tap(commit);
+        await tester.pump();
+        expect(writes, 1);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.text('Open patient record'), findsNothing);
+        expect(find.text('Register a different patient'), findsNothing);
+        pending.complete(ok({}));
+        await tester.pumpAndSettle();
+        expect(find.text('Synthetic Patient'), findsNothing);
+      },
+    );
+  }
+
+  testWidgets(
+    'approving retirement retires the selected duplicate before Back',
+    (tester) async {
+      final pending = Completer<http.Response>();
+      var writes = 0;
+      const item = {'kind': 'duplicate_retirement', 'review_id': 'review'};
+      final api = testApi((method, request, _) {
+        switch (method) {
+          case 'list_sessions':
+            return ok({
+              'locations': [
+                {'location_id': 'room', 'label': 'Synthetic Room'},
+              ],
+              'sessions': [],
+            });
+          case 'list_duplicate_reviews':
+            return ok({
+              'items': [item],
+            });
+          case 'read_review':
+            return ok({
+              ...item,
+              'can_decide': true,
+              'comparison': 'compare',
+              'review_revision': 'r1',
+              'effective_on': DateTime.now().toIso8601String().split('T').first,
+              'duplicate': {
+                'patient_id': patient,
+                'revision': 'p1',
+                'legal_name': {'single': 'Synthetic Patient'},
+              },
+              'staying': {
+                'patient_id': 'keep',
+                'revision': 'p2',
+                'legal_name': {'single': 'Synthetic Kept'},
+              },
+            });
+          case 'retire_duplicate':
+            expect(request['duplicate_patient_id'], patient);
+            writes++;
+            return pending.future;
+          default:
+            return patientSearch(method, scheduling: true);
+        }
+      });
+      await searchAndPick(tester, api);
+      await tap(tester, 'Select patient for review');
+      expect(find.text('Book session'), findsOneWidget);
+      expect(find.text('Register a different patient'), findsOneWidget);
+      await tap(tester, 'Duplicate retirement reviews');
+      await tap(tester, 'Compare records');
+      await tap(tester, 'I compared the records and confirmed which one stays');
+      await tester.tap(find.text('Approve retirement'));
+      await tester.pump();
+      expect(writes, 1);
+      for (var i = 0; i < 2; i++) {
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+      }
+      void checkCleared() {
+        expect(find.text('Book session'), findsNothing);
+        expect(find.text('Register a different patient'), findsNothing);
+        expect(find.text('Remove selection'), findsNothing);
+        expect(find.text('Open patient record'), findsNothing);
+      }
+
+      checkCleared();
+      pending.complete(ok({'status': 'approved'}));
+      await tester.pumpAndSettle();
+      checkCleared();
+    },
+  );
+
+  testWidgets('a denial during the exit animation closes the replacement', (
+    tester,
+  ) async {
+    final pending = Completer<http.Response>();
+    final api = testApi((method, _, _) {
+      if (method == 'read_patient') return pending.future;
+      return patientSearch(method);
+    });
+    await searchAndPick(tester, api);
+    await tester.tap(find.text('Open patient record'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.binding.handlePopRoute();
+    final navigator = tester.state<NavigatorState>(
+      find.byType(Navigator).first,
+    );
+    navigator.push(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('Synthetic replacement')),
+      ),
+    );
+    await tester.pump();
+    pending.complete(refused('permission_denied', status: 403));
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic replacement'), findsNothing);
+    expect(find.text('Return home to sign in'), findsOneWidget);
+  });
+
+  for (final expired in [false, true]) {
+    testWidgets(
+      'lifecycle queue denial closes its replacement after timeout $expired',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        var loads = 0;
+        final api = testApi((method, _, _) {
+          if (method == 'list_patient_lifecycle_reviews' && ++loads == 1)
+            return pending.future;
+          return queueResponse(method);
+        });
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RegistryWorkspace(api: api, goHome: () {}),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Patient lifecycle reviews'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(loads, 1);
+        if (expired) {
+          await tester.pump(const Duration(seconds: 21));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('timed out'), findsOneWidget);
+        }
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tap(tester, 'Patient lifecycle reviews');
+        expect(find.text('Review removal'), findsOneWidget);
+        pending.complete(refused('permission_denied', status: 401));
+        await tester.pumpAndSettle();
+        expect(find.text('Return home to sign in'), findsOneWidget);
+        expect(find.text('Review removal'), findsNothing);
+        await expectLater(
+          api.call('list_patient_lifecycle_reviews', {}),
+          throwsA(
+            isA<RegistryFailure>().having(
+              (failure) => failure.accessLost,
+              'access lost',
+              true,
+            ),
+          ),
+        );
+        expect(loads, 2);
+      },
+    );
+  }
+
+  for (final route in ['patient', 'lifecycle', 'decline']) {
+    testWidgets(
+      'correction via $route handles the previous match before Back',
+      (tester) async {
+        final pending = Completer<http.Response>();
+        final applying = route != 'decline';
+        final fromReview = route == 'lifecycle';
+        var writes = 0;
+        final api = testApi((method, payload, _) {
+          switch (method) {
+            case 'read_review':
+              return ok({...comparison(1), 'blocker': 'linked_activity'});
+            case 'read_patient':
+              return ok({
+                ...patientRecord(true, ['ehr_correction']),
+                'ehr_corrections': [
+                  {
+                    'work_id': 'item',
+                    'link_state': 'active',
+                    'comparison': 'ticket',
+                    'fields': ['birth_date'],
+                    'tier': 2,
+                    'source': 'intake_submission',
+                    'ehr_issuer': 'chart-test',
+                    'can_apply': true,
+                    'age_seconds': 120,
+                    'current': {'birth_date': '1990-01-01'},
+                    'proposed': {'birth_date': '1990-01-02'},
+                  },
+                ],
+              });
+            case 'decide_ehr_correction':
+              expect(payload['outcome'], applying ? 'applied' : 'declined');
+              writes++;
+              return pending.future;
+            default:
+              return patientSearch(method);
+          }
+        });
+        await searchAndPick(tester, api);
+        expect(find.text('Register a different patient'), findsOneWidget);
+        await tap(tester, 'Select patient for review');
+        if (fromReview) {
+          await tap(tester, 'Patient lifecycle reviews');
+          await tap(tester, 'Review removal');
+        }
+        await tap(tester, 'Open patient record');
+        if (applying) {
+          await tap(tester, 'Apply correction');
+        } else {
+          await tap(tester, 'Decline');
+          await tap(tester, 'Reason for declining');
+          await tester.tap(find.text('Insufficient evidence').last);
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(
+          find.text(applying ? 'Confirm update' : 'Confirm decline'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(writes, 1);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        if (fromReview) {
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+        }
+        void checkMatch() {
+          final visible = applying ? findsNothing : findsOneWidget;
+          expect(find.text('Register a different patient'), visible);
+          expect(find.text('Remove selection'), visible);
+          expect(find.text('Open patient record'), visible);
+          if (applying) expect(find.text('Synthetic Patient'), findsNothing);
+        }
+
+        checkMatch();
+        pending.complete(ok({'outcome': applying ? 'applied' : 'declined'}));
+        await tester.pumpAndSettle();
+        checkMatch();
+      },
+    );
+  }
+
   testWidgets(
     'late record denial reaches the workspace after leaving reviews',
     (tester) async {

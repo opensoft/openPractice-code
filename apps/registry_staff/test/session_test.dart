@@ -1,9 +1,42 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:registry_staff/registry_api.dart';
 
 void main() {
+  test(
+    'a denied API session drops pending results and prevents more requests',
+    () async {
+      final pending = Completer<http.Response>();
+      final started = Completer<void>();
+      var calls = 0;
+      final api = RegistryApi(
+        MockClient((request) async {
+          calls++;
+          if (calls == 1) {
+            started.complete();
+            return pending.future;
+          }
+          return http.Response('private-response', 401);
+        }),
+        'synthetic-csrf',
+      );
+      final denied = throwsA(
+        isA<RegistryFailure>().having((e) => e.accessLost, 'access lost', true),
+      );
+      final search = api.call('search_candidates', {});
+      await started.future;
+      await expectLater(api.call('list_identity_reviews', {}), denied);
+      pending.complete(
+        http.Response('{"message":{"status":"ok","result":{"items":[]}}}', 200),
+      );
+      await expectLater(search, denied);
+      await expectLater(api.call('list_sessions', {}), denied);
+      expect(calls, 2);
+    },
+  );
   test(
     'uses a same-origin POST body with CSRF and keeps identifiers out of URLs',
     () async {

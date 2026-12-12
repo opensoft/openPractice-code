@@ -94,7 +94,8 @@ const guarantorContactFields = [
 
 /// A denial arriving after Back also invalidates any replacement screen.
 void closeRoutesAfterLateDenial(BuildContext owner, BuildContext source) {
-  if (source.mounted || !owner.mounted) return;
+  if (!owner.mounted) return;
+  if (source.mounted && ModalRoute.of(source)?.isActive == true) return;
   final parent = ModalRoute.of(owner);
   if (parent != null && parent.isActive) {
     Navigator.of(owner).popUntil((route) => route == parent);
@@ -117,7 +118,7 @@ class PatientRecord extends StatefulWidget {
   final String patientId;
   final VoidCallback onAccessLost;
   final ValueChanged<Record> onPatientChanged;
-  final VoidCallback? onRecordWriteStarted;
+  final void Function({required bool affectsIdentity})? onRecordWriteStarted;
 
   @override
   State<PatientRecord> createState() => _PatientRecordState();
@@ -163,6 +164,22 @@ class _PatientRecordState extends State<PatientRecord> {
     super.dispose();
   }
 
+  void _clearAccess() {
+    accessLost = true;
+    subscriberEvidence = null;
+    guarantorEvidence = null;
+    record = null;
+    guarantorDetails = null;
+    guarantorInstructions = null;
+    showPatientCommunication = false;
+    heldContacts = null;
+    editor = null;
+    pendingIntent = null;
+    pendingKey = null;
+    savedMessage = null;
+    date.clear();
+  }
+
   Future<void> _operate(
     Future<void> Function() action, {
     String? Function(RegistryFailure)? explain,
@@ -181,21 +198,7 @@ class _PatientRecordState extends State<PatientRecord> {
       setState(() {
         error = explain?.call(failure) ?? failure.message;
         stale = failure.code == 'stale_revision' || stale;
-        if (failure.accessLost) {
-          accessLost = true;
-          subscriberEvidence = null;
-          guarantorEvidence = null;
-          record = null;
-          guarantorDetails = null;
-          guarantorInstructions = null;
-          showPatientCommunication = false;
-          heldContacts = null;
-          editor = null;
-          pendingIntent = null;
-          pendingKey = null;
-          savedMessage = null;
-          date.clear();
-        }
+        if (failure.accessLost) _clearAccess();
       });
     } finally {
       if (mounted) setState(() => busy = false);
@@ -298,7 +301,11 @@ class _PatientRecordState extends State<PatientRecord> {
       () async {
         // Back navigation can dispose this route before the write returns.
         // Retire the search proof even if the outcome remains unknown.
-        if (kind == null) widget.onRecordWriteStarted?.call();
+        if (kind == null) {
+          widget.onRecordWriteStarted?.call(
+            affectsIdentity: lifecycleChange || method == 'update_patient',
+          );
+        }
         final result = await widget.api.call(
           kind == null ? method : 'open_review',
           request,
@@ -1317,12 +1324,25 @@ class _PatientRecordState extends State<PatientRecord> {
     Record duplicate,
     List<Record> stayingOptions,
   ) => _operate(() async {
+    final notifyAccessLost = widget.onAccessLost;
     final saved = await openDuplicateRetirementProposal(
       context,
       api: widget.api,
       practiceId: widget.practiceId,
       duplicate: duplicate,
       stayingOptions: stayingOptions,
+      onLateAccessLost: (failure) {
+        notifyAccessLost();
+        if (!mounted) return;
+        setState(() {
+          _clearAccess();
+          error = failure.message;
+        });
+        final route = ModalRoute.of(context);
+        if (route != null && route.isActive) {
+          Navigator.of(context).popUntil((entry) => entry == route);
+        }
+      },
     );
     if (mounted && saved != null) {
       final id = saved['review_id'] as String;
@@ -1338,6 +1358,9 @@ class _PatientRecordState extends State<PatientRecord> {
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
     await _operate(() async {
       setState(() => savedMessage = null);
+      if (decision['outcome'] == 'applied') {
+        widget.onRecordWriteStarted?.call(affectsIdentity: true);
+      }
       final result = await widget.api.call('decide_ehr_correction', {
         ..._subject,
         ...decision,

@@ -38,6 +38,7 @@ Future<Record?> openDuplicateRetirementProposal(
   required String practiceId,
   required Record duplicate,
   required List<Record> stayingOptions,
+  required ValueChanged<RegistryFailure> onLateAccessLost,
 }) async {
   final result = await showDialog<Object>(
     context: context,
@@ -47,6 +48,7 @@ Future<Record?> openDuplicateRetirementProposal(
       practiceId: practiceId,
       duplicate: duplicate,
       stayingOptions: stayingOptions,
+      onLateAccessLost: onLateAccessLost,
     ),
   );
   if (result is RegistryFailure) throw result;
@@ -59,12 +61,14 @@ class _RetirementProposal extends StatefulWidget {
     required this.practiceId,
     required this.duplicate,
     required this.stayingOptions,
+    required this.onLateAccessLost,
   });
 
   final RegistryApi api;
   final String practiceId;
   final Record duplicate;
   final List<Record> stayingOptions;
+  final ValueChanged<RegistryFailure> onLateAccessLost;
 
   @override
   State<_RetirementProposal> createState() => _RetirementProposalState();
@@ -83,7 +87,10 @@ class _RetirementProposalState extends State<_RetirementProposal> {
     super.dispose();
   }
 
+  bool get _current => mounted && ModalRoute.of(context)?.isCurrent == true;
+
   Future<void> _submit() async {
+    final notifyLateDenial = widget.onLateAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -93,7 +100,8 @@ class _RetirementProposalState extends State<_RetirementProposal> {
         'practice_id': widget.practiceId,
         'patient_id': stayingId,
       });
-      if (!mounted) return;
+      // A dismissed dialog stays mounted during its exit animation.
+      if (!_current) return;
       final review = await widget.api.call('open_review', {
         'practice_id': widget.practiceId,
         'kind': 'duplicate_retirement',
@@ -105,9 +113,12 @@ class _RetirementProposalState extends State<_RetirementProposal> {
           'effective_on': date.text.trim(),
         },
       }, idempotencyKey: requestKey);
-      if (mounted) Navigator.of(context).pop(review);
+      if (_current) Navigator.of(context).pop(review);
     } on RegistryFailure catch (failure) {
-      if (!mounted) return;
+      if (!_current) {
+        if (failure.accessLost) notifyLateDenial(failure);
+        return;
+      }
       if (failure.accessLost) {
         Navigator.of(context).pop(failure);
         return;

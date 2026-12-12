@@ -1,0 +1,1 @@
+"""Registry Staff Grant DocType."""

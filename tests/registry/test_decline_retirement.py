@@ -1,0 +1,368 @@
+"""PR-15. Declining a duplicate never grants permission to change identity."""
+
+from dataclasses import replace
+from datetime import datetime
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import open_practice.registry as registry
+from open_practice.registry.authority import AuthorityMember
+from open_practice.registry.context import RegistryActor
+from open_practice.registry.dependencies import RetirementEvidence
+from open_practice.registry.tokens import RegistryTokens
+from open_practice.registry.transport import ApiFault
+
+# Submodules imported against the fake bench must not shadow later test imports.
+with patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock(), "frappe.utils": Mock()}):
+    from open_practice.registry.api import v1
+    from open_practice.registry import duplicate_retirement as retirement, fact_commands
+
+
+PRACTICE = "synthetic-practice"
+ACTOR = RegistryActor("reviewer", "reviewer-party", "registrar", PRACTICE, None)
+TARGET = {"kind": "duplicate_retirement", "practice_id": PRACTICE, "review_id": "review"}
+
+
+class DeclineRetirementTest(TestCase):
+    def override(self, module, attr, **kwargs):
+        change = patch.object(module, attr, **kwargs)
+        self.addCleanup(change.stop)
+        return change.start()
+
+    def setUp(self):
+        self.site = Mock()
+        self.site.session.sid = "reviewer-session"
+        self.override(retirement, "frappe", new=self.site)
+        self.tokens = RegistryTokens(b"r" * 32)
+        self.override(v1, "_handle_key", return_value=self.tokens)
+        self.actor = self.override(retirement, "_actor", return_value=ACTOR)
+        self.roster = [
+            AuthorityMember(role, role + "-party", "human", ("registrar",), act_role="registrar")
+            for role in ("proposer", "linker", "reviewer")
+        ]
+        self.override(retirement.reviews, "authority_roster", return_value=self.roster)
+        self.readable = self.override(retirement.reviews, "readable_roster", return_value={
+            "proposer", "linker", "reviewer",
+        })
+        self.override(retirement.same_person, "protected_members", side_effect=lambda practice, party: {party})
+        self.override(retirement.same_person, "members", return_value={"party-a", "party-b"})
+        self.override(retirement.reviews, "work_now", return_value=datetime(2026, 3, 14, 0, 0))
+        bench = patch.dict("sys.modules", {"frappe": self.site, "frappe.utils": Mock()})
+        bench.start()
+        self.addCleanup(bench.stop)
+        self.override(retirement, "retirement_evidence", return_value=RetirementEvidence(ehr_state="none"))
+        self.site.db.get_value.side_effect = lambda table, *args, **kw: (
+            "America/Denver" if table == "Registry Practice" else self.site.db.get_value.return_value
+        )
+        self.site.db.get_value.return_value = "open"
+        self.checkpoint = self.override(retirement.audit, "record_held_work")
+        self.parallel = []
+        self.site.db.get_values.side_effect = lambda table, *args, **kw: {
+            retirement.REVIEW: [(row.name, row.party_a, row.party_b, row.proposer_roster) for row in self.parallel],
+            retirement.WORK: [("work", "a", "b"), ("reverse", "b", "a")],
+            retirement.desk.APPOINTMENT: [],
+            retirement.same_person.EDGE: [("edge", "linker", "link-v1")],
+            "Registry Roster Binding": [("linker-party",)],
+        }[table]
+        self.patients = {
+            key: dict(patient_id=key, revision=key + "-v1", office_id="office", party_id="party-" + key,
+                      active=True, legal_name={"single": "Synthetic " + key}, birth_date="1980-01-01")
+            for key in ("a", "b")
+        }
+        self.get_patient = self.override(
+            retirement.patients, "get_patient", side_effect=lambda practice, key: self.patients[key],
+        )
+        self.action = dict(duplicate_patient_id="a", staying_patient_id="b", effective_on="2026-03-13",
+                           expected_duplicate_revision="a-v1", expected_staying_revision="b-v1")
+        self.review = SimpleNamespace(
+            name="review", revision="pending", practice=PRACTICE, state="pending", proposer_roster="proposer",
+            owner_roster="reviewer", decider_roster=None, route="independent",
+            party_a="party-a", party_b="party-b", proposal_event="proposal", due_at=retirement.reviews.review_due(),
+            intent_digest=self.tokens.fingerprint("duplicate-retirement-proposal", self.action),
+        )
+        self.load = self.override(retirement.identity_reviews, "_load", return_value=self.review)
+        self.override(retirement.identity_reviews, "frappe", new=self.site)
+        basis = retirement._current(PRACTICE, *self.patients.values(), self.action, self.tokens)[0]
+        self.events = {"proposal": {"action": self.action, "basis": basis, "relationship_work": "work"}}
+        self.override(retirement.audit, "read_event_after", side_effect=lambda p, key, **kw: self.events[key])
+        self.audit = self.override(retirement.audit, "record_event", side_effect=self.record)
+        self.handoff = self.override(retirement.gateway_handoff, "record_retirement")
+        self.site.db.set_value.side_effect = self.save
+        self.detail = v1._read_review(TARGET, PRACTICE, "read")
+        self.assertTrue(self.detail["can_decide"])
+        self.payload = dict(TARGET, decision="reject", review_revision="pending", comparison=self.detail["comparison"])
+
+    def record(self, actor, *, action, **kwargs):
+        self.events[action] = kwargs.get("after")
+        return action
+
+    def save(self, table, key, changes):
+        if table == retirement.WORK:
+            self.assertIn(key, ("work", "reverse"))
+            self.assertEqual(changes, {"state": "resolved"})
+            return
+        if table == retirement.REVIEW and key != self.review.name:
+            row, = [row for row in self.parallel if row.name == key]
+            self.assertEqual(set(changes), {"state", "revision", "decision_event", "owner_roster", "route"})
+            vars(row).update(changes)
+            return
+        self.assertEqual((table, key), (retirement.REVIEW, "review"))
+        vars(self.review).update(changes)
+
+    def decide(self, **changes):
+        return v1._decide_review({**self.payload, **changes}, PRACTICE, "decline")
+
+    def _desk_bookings(self, rows):
+        original = self.site.db.get_values.side_effect
+
+        def query(table, filters, fields, **options):
+            if table != retirement.desk.APPOINTMENT:
+                return original(table, filters, fields, **options)
+            self.assertTrue(options["for_update"])
+            self.assertEqual(filters["registry_practice"], PRACTICE)
+            self.assertEqual(filters["registry_patient"], "a")
+            day = filters["day"]
+            matching = []
+            for patient, date, slot in rows:
+                if patient != filters["registry_patient"]:
+                    continue
+                if isinstance(day, list):
+                    self.assertEqual(day[0], ">")
+                    if date <= day[1]:
+                        continue
+                elif date != day:
+                    continue
+                matching.append((slot if fields == "slot" else "visit",))
+            return matching
+
+        self.site.db.get_values.side_effect = query
+
+    def test_booking_later_today_blocks_signature_until_rebooked(self):
+        # The reviewer compared the pair in setUp. Scheduling then booked the duplicate.
+        rows = [("a", "2026-03-13", "19:10-06:00")]
+        self._desk_bookings(rows)
+        blocked = v1._read_review(TARGET, PRACTICE, "later-today")
+        self.assertEqual(blocked["blocker"], "future_appointment")
+        self.assertFalse(blocked["can_decide"])
+        self.assertIsNone(blocked["comparison"])
+        work = self.override(retirement.effects, "record_duplicate_work", return_value="booking-work")
+        result = retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": "review",
+                                    "review_revision": "pending", "comparison": self.detail["comparison"],
+                                    "confirmed_comparison": True}, PRACTICE, "sign", tokens=self.tokens)
+        self.assertEqual(result, retirement.RetirementHold("future_appointment", "booking-work"))
+        self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+        self.assertTrue(all(row["active"] for row in self.patients.values()))
+
+        # The scheduling owner supplies a refreshed view after rebooking on the staying record.
+        rows[:] = [("b", "2026-03-13", "19:10")]
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "rebooked")["can_decide"])
+        retirement.retirement_evidence.return_value = RetirementEvidence(ehr_state="none", uncharged_visit=True)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "other-work")["blocker"], "uncharged_visit")
+
+    def test_only_a_future_slot_blocks_after_cancellation(self):
+        rows = [("a", "2026-03-13", "17:10"), ("a", "2026-03-20", "09:10")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "next-week")["blocker"], "future_appointment")
+        rows.pop()
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "cancelled")["can_decide"])
+        rows.append(("a", "2026-03-13", "18:01"))
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "new")["blocker"], "future_appointment")
+
+    def test_retirement_after_booking_hold_records_and_replays_the_same_receipt(self):
+        rows = [("a", "2026-03-13", "19:10")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "before")["blocker"], "future_appointment")
+        rows.clear()
+        fresh = v1._read_review(TARGET, PRACTICE, "after")
+        command = {**self.action, "practice_id": PRACTICE, "review_id": "review",
+                   "review_revision": fresh["review_revision"], "comparison": fresh["comparison"],
+                   "confirmed_comparison": True}
+        self.handoff.return_value = "handoff"
+        self.site.db.set_value.side_effect = lambda table, key, changes: (
+            self.patients[key].update(changes) if table == "Registry Patient Role" else self.save(table, key, changes)
+        )
+        with patch.object(fact_commands, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-03-14T00:00:00+00:00")
+            receipt = retirement.retire(command, PRACTICE, "sign", tokens=self.tokens)
+        self.assertEqual(receipt["status"], "approved")
+        self.assertFalse(receipt["duplicate_active"])
+        self.assertEqual(receipt["gateway_handoff_id"], "handoff")
+        self.assertFalse(self.patients["a"]["active"])
+        self.assertTrue(self.patients["b"]["active"])
+        self.assertEqual(self.events["retire_duplicate"]["receipt"], receipt)
+        self.assertEqual(retirement.retire(command, PRACTICE, "retry", tokens=self.tokens), receipt)
+        self.handoff.assert_called_once()
+        self.assertEqual(self.site.db.set_value.call_count, 2)
+
+    def test_repeated_hour_protects_the_later_possible_start(self):
+        self._desk_bookings([("a", "2026-11-01", "01:10")])
+        # 01:30 MDT precedes the second 01:10. At 01:30 MST both occurrences have passed.
+        retirement.reviews.work_now.return_value = datetime(2026, 11, 1, 7, 30)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "first")["blocker"], "future_appointment")
+        retirement.reviews.work_now.return_value = datetime(2026, 11, 1, 8, 30)
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "second")["can_decide"])
+
+    def test_a_missing_or_unreadable_local_minute_does_not_clear_the_booking(self):
+        rows = [("a", "2026-03-13", "invalid")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "invalid")["blocker"], "future_appointment")
+        # Denver skips 02:30 during the spring transition. It cannot be treated as past at 01:45.
+        rows[:] = [("a", "2026-03-08", "02:30")]
+        retirement.reviews.work_now.return_value = datetime(2026, 3, 8, 8, 45)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "gap")["blocker"], "future_appointment")
+
+    def test_decline_is_final_attributed_and_replay_safe(self):
+        self.assertNotEqual(self.detail["duplicate"]["legal_name"], self.detail["staying"]["legal_name"])
+        result = self.decide()
+        self.assertEqual((result["status"], self.review.state, self.review.decider_roster),
+                         ("rejected", "rejected", "reviewer"))
+        self.assertEqual(self.audit.call_args.args[0], ACTOR)
+        self.assertEqual(self.audit.call_args.kwargs["action"], "decline_duplicate_retirement")
+        self.assertEqual(self.decide(), result)
+        self.assertEqual(self.audit.call_count, 2)  # One comparison and one refusal.
+        self.assertFalse(v1._read_review(TARGET, PRACTICE, "reload")["can_decide"])
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": "review",
+                               "review_revision": "pending", "comparison": self.detail["comparison"],
+                               "confirmed_comparison": True}, PRACTICE, "late", tokens=self.tokens)
+        self.assertEqual(self.site.db.set_value.call_count, 3)
+        self.checkpoint.assert_called_once_with(
+            ACTOR, [(retirement.WORK, "work"), (retirement.WORK, "reverse")], request_id="decline",
+        )
+        self.handoff.assert_not_called()
+        self.assertTrue(all(row["active"] for row in self.patients.values()))
+
+    def test_resolved_work_blocks_parallel_retirement_even_with_a_valid_comparison(self):
+        self.site.db.get_value.return_value = "resolved"
+        detail = v1._read_review(TARGET, PRACTICE, "reload")
+        self.assertTrue(detail["stale_proposal"])
+        self.assertFalse(detail["can_decide"])
+        self.assertIsNone(detail["comparison"])
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            self.decide()
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": "review",
+                               "review_revision": "pending", "comparison": self.detail["comparison"],
+                               "confirmed_comparison": True}, PRACTICE, "late", tokens=self.tokens)
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+
+    def test_old_approval_after_a_patient_change_does_not_create_a_second_hold(self):
+        self.site.db.get_value.return_value = "resolved"
+        self.patients["a"]["revision"] = "changed"
+        work = self.override(retirement.effects, "record_duplicate_work")
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": "review",
+                               "review_revision": "pending", "comparison": self.detail["comparison"],
+                               "confirmed_comparison": True}, PRACTICE, "late", tokens=self.tokens)
+        work.assert_not_called()
+        self.site.db.set_value.assert_not_called()
+
+    def test_decline_supersedes_parallel_requests_before_queue_projection(self):
+        self.parallel = [SimpleNamespace(**{**vars(self.review), "name": f"old-{i:02d}"}) for i in range(29)]
+        for row in self.parallel[::2]:
+            row.party_a, row.party_b = row.party_b, row.party_a
+        fresh = SimpleNamespace(**{**vars(self.review), "name": "fresh"})
+        self.decide()
+        event = self.events["decline_duplicate_retirement"]
+        self.assertEqual(event["superseded_reviews"], [row.name for row in self.parallel])
+        for row in self.parallel:
+            self.assertEqual((row.state, row.decider_roster, row.decision_event),
+                             ("superseded", None, self.review.decision_event))
+            self.assertNotEqual(row.revision, "pending")
+
+        def queue(doctype, filters, **kwargs):
+            self.assertEqual(filters, {"practice": PRACTICE, "kind": retirement.KIND, "state": "pending"})
+            return [row for row in [*self.parallel, fresh] if row.state == filters["state"]], None
+
+        self.load.return_value = fresh
+        self.override(retirement.owner_links, "page", side_effect=queue)
+        proposal = self.override(retirement, "_read_proposal", return_value=self.events["proposal"])
+        self.get_patient.reset_mock()
+        result = retirement.list_reviews({"practice_id": PRACTICE}, PRACTICE, "queue", tokens=self.tokens)
+        self.assertEqual([row["review_id"] for row in result["items"]], ["fresh"])
+        self.assertIsNone(result["next_cursor"])
+        proposal.assert_called_once_with(fresh, self.tokens)
+        self.assertEqual(self.get_patient.call_count, 2)
+
+    def test_supersession_keeps_the_reassigned_reviewer_without_a_second_decision(self):
+        former = replace(ACTOR, roster_id="z-former", party_id="z-former-party")
+        self.roster.append(AuthorityMember("z-former", "z-former-party", "human", ("registrar",),
+                                           act_role="registrar"))
+        self.readable.return_value.add("z-former")
+        other = SimpleNamespace(**{**vars(self.review), "name": "sibling", "owner_roster": "z-former"})
+        self.parallel = [other]
+        self.load.return_value = other
+        self.actor.return_value = former
+        target = dict(TARGET, review_id=other.name)
+        with self.assertRaisesRegex(ApiFault, "not_found"):
+            v1._read_review(target, PRACTICE, "rerouted")
+        self.actor.return_value = ACTOR
+        before = v1._read_review(target, PRACTICE, "new-reviewer")
+        self.assertTrue(before["can_decide"])
+        self.load.return_value = self.review
+        self.decide()
+        self.load.return_value = other
+        self.actor.return_value = former
+        with self.assertRaisesRegex(ApiFault, "not_found"):
+            v1._read_review(target, PRACTICE, "former-reviewer")
+        self.actor.return_value = ACTOR
+        stale = v1._read_review(target, PRACTICE, "current-reviewer")
+        self.assertEqual(stale["status"], "superseded")
+        self.assertFalse(stale["can_decide"])
+        self.assertIsNone(other.decider_roster)
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": other.name,
+                               "review_revision": before["review_revision"], "comparison": before["comparison"],
+                               "confirmed_comparison": True}, PRACTICE, "late", tokens=self.tokens)
+
+    def test_other_proposers_use_their_own_route_even_if_one_lost_access(self):
+        for proposer in ("reviewer", "departed"):
+            self.parallel.append(SimpleNamespace(**{
+                **vars(self.review), "name": proposer + "-request", "proposer_roster": proposer,
+                "owner_roster": "old-assignee",
+            }))
+        self.decide()
+        other, departed = self.parallel
+        self.assertEqual((other.owner_roster, other.route), ("proposer", "independent"))
+        self.assertEqual((departed.owner_roster, departed.route), ("departed", "awaiting_independent_reviewer"))
+        self.assertTrue(all(row.state == "superseded" and not row.decider_roster for row in self.parallel))
+
+    def test_decline_cannot_approve_or_end_an_edge(self):
+        for fields in ({"decision": "approve"}, {"edge_id": "edge"}, {"reason_code": "mistaken"},
+                       {"decider_roster": "reviewer"}, {"confirmed_comparison": True}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ApiFault, "invalid_request"):
+                self.decide(**fields)
+        self.site.db.set_value.assert_not_called()
+
+    def test_decline_checks_the_named_reviewer_and_both_read_grants(self):
+        for role in ("proposer", "linker"):
+            self.actor.return_value = replace(ACTOR, roster_id=role, party_id=role + "-party")
+            with self.subTest(role=role), self.assertRaises(ApiFault):
+                self.decide()
+        self.actor.return_value = ACTOR
+        self.readable.return_value = {"proposer", "linker"}
+        with self.assertRaisesRegex(ApiFault, "not_found"):
+            self.decide()
+        self.site.db.set_value.assert_not_called()
+
+    def test_decline_checks_session_revision_and_current_patient_basis(self):
+        self.site.session.sid = "other-session"
+        with self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self.decide()
+        self.site.session.sid = "reviewer-session"
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            self.decide(review_revision="old")
+        self.patients["b"]["revision"] = "changed"
+        with self.assertRaisesRegex(ApiFault, "stale_revision"):
+            self.decide()
+        self.site.db.set_value.assert_not_called()
+
+    def test_refusal_fails_closed_when_audit_is_unavailable(self):
+        self.audit.side_effect = retirement.audit.AuditUnavailable("offline")
+        with self.assertRaises(retirement.audit.AuditUnavailable):
+            self.decide()
+        self.site.db.set_value.assert_not_called()

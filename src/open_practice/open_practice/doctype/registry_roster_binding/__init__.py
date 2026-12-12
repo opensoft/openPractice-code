@@ -1,0 +1,1 @@
+"""Registry Roster Binding DocType."""

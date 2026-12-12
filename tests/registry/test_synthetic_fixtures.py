@@ -1,0 +1,118 @@
+"""Validate the manifest consumed by the standalone registry bench."""
+
+import copy
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote_plus
+
+import bench_acceptance as bench
+from bench_acceptance import (
+    BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY, BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_PREFERRED,
+    BROWSER_PATIENT_REVISED_EMAIL, FIXTURE_MANIFEST_PATH, check_diagnostic_text, load_fixture_manifest,
+)
+
+
+class SyntheticFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest = json.loads(FIXTURE_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+    def test_repository_manifest_passes(self):
+        self.assertEqual(load_fixture_manifest(FIXTURE_MANIFEST_PATH), self.manifest)
+
+    def test_rejects_invalid_scope_dates_audit_and_dependency_values(self):
+        invalid = (
+            (("practices", 0, "user"), "synthetic.registrar@example.com", "reserved registry.test"),
+            (("practices", 0, "practice"), "unmarked-practice", "opaque synthetic IDs"),
+            (("practices", 1, "roster_binding"), self.manifest["practices"][0]["roster_binding"], "distinct"),
+            (("practices", 0, "access_token"), "unused-fixture-value", "unexpected fields"),
+            (("dates", "birth_date"), "1990-02-31", "valid ISO dates"),
+            (("dates", "corrected_birth_date"), "1990-01-14", "chronological order"),
+            (("audit", "patient_name"), "Unmarked Patient", "synthetic display names"),
+            (("dependencies", "openhr_site"), "https://test.example.com", "opaque synthetic IDs"),
+            (("dependencies", "lifetime_overrides", "seed-unknown-lifetime"), {"audit_hold": "absent"},
+             "lifetime cases"),
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "invalid.json"
+            for field_path, value, message in invalid:
+                with self.subTest(field=field_path):
+                    manifest = copy.deepcopy(self.manifest)
+                    parent = manifest
+                    for key in field_path[:-1]:
+                        parent = parent[key]
+                    parent[field_path[-1]] = value
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, message):
+                        load_fixture_manifest(path)
+
+    def test_browser_patient_fields_carry_their_own_markers(self):
+        for field in ("GIVEN", "FAMILY", "PREFERRED"):
+            value = getattr(bench, "BROWSER_PATIENT_" + field)
+            self.assertTrue(value.startswith("Synthetic "), field)
+        for field in ("EMAIL", "REVISED_EMAIL"):
+            value = getattr(bench, "BROWSER_PATIENT_" + field)
+            self.assertTrue(value.startswith("synthetic.") and value.endswith("@registry.test"), field)
+
+    def test_browser_preflight_refuses_unmarked_and_reused_values_without_echo(self):
+        invalid = {
+            "GIVEN": "Unmarked", "FAMILY": "Unmarked", "PREFERRED": "Unmarked",
+            "EMAIL": "synthetic.fixture@example.invalid", "REVISED_EMAIL": BROWSER_PATIENT_EMAIL,
+            "ORIGINAL_MEMBER_ID": "UNMARKED", "MEMBER_ID": "SYNTHETIC-",
+            "CONFLICT_MEMBER_ID": bench.BROWSER_PATIENT_MEMBER_ID,
+        }
+        for field, value in invalid.items():
+            with self.subTest(field=field), patch.object(bench, "BROWSER_PATIENT_" + field, value):
+                with self.assertRaises(ValueError) as failure:
+                    bench.check_browser_patient_fixture()
+                self.assertTrue(value not in str(failure.exception), field)
+
+    def test_rejects_duplicate_json_fields(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.json"
+            path.write_text('{"practices": [], "practices": []}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate fields"):
+                load_fixture_manifest(path)
+
+
+class DiagnosticFixtureTests(unittest.TestCase):
+    def test_accepts_status_and_endpoint_without_patient_data(self):
+        check_diagnostic_text(
+            "proxy", "POST /api/method/open_practice.registry.api.v1.register_patient 200", "synthetic-patient-id",
+        )
+
+    def test_rejects_raw_and_encoded_values_without_printing_them(self):
+        patient_id = "synthetic-patient-id"
+        password = "synthetic+test!password"
+        root_password = "synthetic+root!password"
+        audit_key = "synthetic-audit-key"
+        examples = (
+            ("email address", BROWSER_PATIENT_EMAIL),
+            ("patient ID", patient_id),
+            ("test password", password),
+            ("database root password", root_password),
+            ("audit key", audit_key),
+        )
+        with patch.dict(os.environ, {
+            "REGISTRY_TEST_PASSWORD": password, "REGISTRY_DB_ROOT_PASSWORD": root_password,
+        }):
+            for category, value in examples:
+                for logged in (value.upper(), quote_plus(value)):
+                    with self.subTest(category=category):
+                        with self.assertRaises(AssertionError) as error:
+                            check_diagnostic_text("proxy", f"received {logged}", patient_id, audit_key=audit_key)
+                        self.assertEqual(str(error.exception), f"proxy exposed a synthetic {category}")
+
+    def test_rejects_split_name_fields_and_revised_contact_values(self):
+        for field, value, category in (
+            ("given", [BROWSER_PATIENT_GIVEN], "given name"),
+            ("family", BROWSER_PATIENT_FAMILY, "family name"),
+            ("preferred_name", BROWSER_PATIENT_PREFERRED, "preferred name"),
+            ("address", BROWSER_PATIENT_REVISED_EMAIL, "revised email address"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(AssertionError, f"console exposed a synthetic {category}$"):
+                    check_diagnostic_text("console", json.dumps({field: value}), "synthetic-patient-id")

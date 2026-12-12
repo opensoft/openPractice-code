@@ -1,0 +1,1 @@
+"""Registry Patient Role storage."""

@@ -1,0 +1,154 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+
+typedef Record = Map<String, dynamic>;
+
+String newRequestKey() {
+  final random = Random.secure();
+  return List.generate(24, (_) => random.nextInt(16).toRadixString(16)).join();
+}
+
+class RegistryFailure implements Exception {
+  final String message;
+  final bool accessLost;
+  final String? code;
+  final String? workId;
+
+  const RegistryFailure(
+    this.message, {
+    this.accessLost = false,
+    this.code,
+    this.workId,
+  });
+}
+
+/// Same-origin registry access. Session credentials and results are held in memory.
+class RegistryApi {
+  final http.Client _client;
+  final String _csrf;
+  final Duration timeout;
+
+  // A fresh sign-in creates a new client. Once access is lost, even an
+  // earlier request that succeeds must not restore this session's data.
+  bool _ended = false;
+  final _lateAccessLoss = Completer<RegistryFailure>();
+
+  // A timed-out caller has stopped listening, but the server can still
+  // revoke this session. Notify the workspace once if that happens.
+  Future<RegistryFailure> get lateAccessLoss => _lateAccessLoss.future;
+
+  static const _accessEnded = RegistryFailure(
+    'Your session or registry access ended.',
+    accessLost: true,
+  );
+
+  RegistryApi(
+    this._client,
+    this._csrf, {
+    this.timeout = const Duration(seconds: 20),
+  });
+
+  Future<Map<String, dynamic>> call(
+    String operation,
+    Map<String, dynamic> request, {
+    String? idempotencyKey,
+  }) async {
+    if (!RegExp(r'^[a-z_]+$').hasMatch(operation)) {
+      throw ArgumentError('Invalid registry operation.');
+    }
+    if (_ended) throw _accessEnded;
+    if (_csrf.isEmpty) {
+      throw const RegistryFailure(
+        'Sign in to open the Patient Registry.',
+        accessLost: true,
+      );
+    }
+    final http.Response response;
+    var timedOut = false;
+    try {
+      response = await _client
+          .post(
+            Uri(path: '/api/method/open_practice.registry.api.v1.$operation'),
+            headers: {
+              'content-type': 'application/json',
+              'x-frappe-csrf-token': _csrf,
+              'cache-control': 'no-store',
+              if (idempotencyKey != null) 'idempotency-key': idempotencyKey,
+            },
+            body: jsonEncode({'request': request}),
+          )
+          .then((reply) {
+            if (reply.statusCode == 401 || reply.statusCode == 403) {
+              _ended = true;
+              if (timedOut && !_lateAccessLoss.isCompleted) {
+                _lateAccessLoss.complete(_accessEnded);
+              }
+            }
+            return reply;
+          })
+          .timeout(timeout);
+    } on TimeoutException {
+      timedOut = true;
+      if (_ended) throw _accessEnded;
+      throw const RegistryFailure(
+        'The request timed out. Check the saved result before retrying.',
+      );
+    } on http.ClientException {
+      if (_ended) throw _accessEnded;
+      throw const RegistryFailure(
+        'The registry is unavailable. Check the saved result before retrying.',
+      );
+    }
+    if (_ended) throw _accessEnded;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      throw const RegistryFailure('The registry is unavailable. Try again.');
+    }
+    final message = decoded is Map ? decoded['message'] : null;
+    final result = message is Map ? message['result'] : null;
+    if (response.statusCode == 200 &&
+        message is Map &&
+        message['status'] == 'ok' &&
+        result is Map<String, dynamic>) {
+      return result;
+    }
+    final rawCode = message is Map ? message['code'] : null;
+    final code = rawCode is String ? rawCode : null;
+    final workId = message is Map ? message['work_id'] : null;
+    throw RegistryFailure(
+      switch (code) {
+        'invalid_request' => 'Check the required fields and try again.',
+        'refresh_search' =>
+          'Patient matches changed. Search again before registering.',
+        'not_found' => 'The selected record is unavailable in this office.',
+        'location_exists' =>
+          'This facility is already registered. Edit its agreement below.',
+        'session_conflict' when operation == 'book_session' =>
+          'Load sessions for this date. Review matching sessions before booking again.',
+        'session_conflict' =>
+          'This session has moved on. Load sessions to see its current status.',
+        'patient_inactive' =>
+          'The patient record was inactive on the session date.',
+        'chart_confirmation_required' =>
+          'Confirm chart completion before wrapping up.',
+        'stale_revision' =>
+          'The record changed. Reload it before editing again.',
+        'coverage_overlap' =>
+          'Coverage with this priority already overlaps these dates.',
+        'action_held' => 'The registry held this action for review.',
+        'linked_patient_role' =>
+          'A linked party already has a patient role. The registry opened work to review the link.',
+        'outcome_indeterminate' =>
+          'The result is pending verification. Check the saved result before retrying.',
+        _ => 'The registry could not complete this request. Try again.',
+      },
+      code: code,
+      workId: workId is String ? workId : null,
+    );
+  }
+}

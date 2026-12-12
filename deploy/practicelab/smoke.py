@@ -2,14 +2,22 @@
 
 import os
 import re
+import subprocess
 
 from playwright.sync_api import expect, sync_playwright
+
+from openhr_staffing_fixture import ATTENDANCE_EXCEPTION, DAY, OUTAGE, RECEIPT
 
 
 BASE = os.environ["PRACTICELAB_URL"].rstrip("/")
 EMAIL = os.environ["PRACTICELAB_SMOKE_USER"]
 PASSWORD = os.environ["PRACTICELAB_SMOKE_PASSWORD"]
 API = "/api/method/open_practice.frappe_session_desk.request"
+BOOK_APPOINTMENT_LABEL = "Book appointment"
+SELECTED_APPOINTMENT_SELECTOR = ".appointment[aria-pressed=true]"
+PUBLISHED_ROSTER_COVERED_TEXT = "Published roster · Meets demand"
+PROCEDURE_SUMMARY = "09:00–09:30 · Peak 2 procedure-qualified RNs · 20 RN-minutes"
+ATTENDANCE_REVIEW = "1 attendance exception needs review"
 
 
 def sign_in(page, user):
@@ -47,7 +55,7 @@ def check_desk_workspace(browser, appointment_reference):
 
 
 def check_staffing_demand(page):
-    day = "2027-01-12"
+    day = DAY
     view_day = page.get_by_label("Schedule date")
     view_day.fill(day)
     staffing = page.get_by_role("region", name="Staffing demand")
@@ -60,22 +68,117 @@ def check_staffing_demand(page):
         booking.get_by_label("Visit type", exact=True).select_option("procedure-rn-10")
         booking.get_by_label("Location", exact=True).select_option("clinic")
         booking.get_by_label("Time", exact=True).fill("09:10")
-        booking.get_by_role("button", name="Book appointment").click()
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
         expect(booking).to_be_hidden()
-        booking_ids.append(page.locator(".appointment[aria-pressed=true]").get_attribute("data-appointment"))
+        booking_ids.append(page.locator(SELECTED_APPOINTMENT_SELECTOR).get_attribute("data-appointment"))
     expected = "09:10–09:20 · 2 procedure-qualified RNs · 20 RN-minutes"
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
     page.reload()
     view_day.fill(day)
     expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
-    response = page.request.get(BASE + API, params={"route": f"/api/staffing/{day}"})
+    expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
+    read_staffing_coverage(page, booking_ids)
+    print("Passed saved procedures with 2 qualified RNs from 09:10 to 09:20 and a 2-RN peak and 20 RN-minutes in the 09:00 to 09:30 bucket.")
+
+    if os.environ.get("PRACTICELAB_SMOKE_STAFFING_OUTAGE") == "1":
+        check_staffing_outage(page, staffing, view_day, expected, booking_ids)
+
+
+def read_staffing_coverage(page, booking_ids):
+    response = page.request.get(BASE + API, params={"route": f"/api/staffing/{DAY}"})
     assert response.ok
+    assert ATTENDANCE_EXCEPTION not in response.text()
     [clinic] = response.json()["message"]
     [interval] = clinic["demand"]
     assert clinic["location"] == "clinic" and len(set(booking_ids)) == 2
     assert interval["booking_ids"] == sorted(booking_ids)
     assert interval["headcount"] == 2 and interval["staff_minutes"] == 20
-    print("Passed booking two saved procedures and reading 2 qualified RNs from 09:10 to 09:20, for 20 RN-minutes.")
+    [bucket] = clinic["half_hour_demand"]
+    assert (bucket["starts_at"][11:16], bucket["ends_at"][11:16]) == ("09:00", "09:30")
+    assert (bucket["role"], bucket["qualification"], bucket["peak_headcount"], bucket["staff_minutes"]) == (
+        "RN", "procedure-qualified", 2, 20,
+    )
+    return clinic["coverage"]
+
+
+def check_staffing_outage(page, staffing, view_day, expected, booking_ids):
+    expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_be_visible()
+    expect(staffing.get_by_text("09:10–09:12:30 · 1 procedure-qualified RN · 2.5 RN-minutes", exact=True)).to_be_visible()
+    covered = read_staffing_coverage(page, booking_ids)
+    assert covered["published"] == [] and covered["revised"] == []
+    assert covered["unresolved_attendance_exceptions"] == 1
+    [gap] = covered["approved"]
+    assert (gap["starts_at"], gap["ends_at"], gap["staff_minutes"]) == (
+        f"{DAY}T09:10-07:00", f"{DAY}T09:12:30-07:00", 2.5,
+    )
+    assert gap["booking_ids"] == sorted(booking_ids)
+
+    subprocess.run(["docker", "exec", "practice", "rm", "-f", RECEIPT], check=True)
+    subprocess.run(["docker", "exec", "practice", "touch", OUTAGE], check=True)
+    try:
+        page.reload()
+        view_day.fill(DAY)
+        expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+        expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
+        expect(staffing.get_by_text("Roster coverage unavailable", exact=True)).to_be_visible()
+        expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_have_count(0)
+        expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_have_count(0)
+        assert read_staffing_coverage(page, booking_ids) is None
+        subprocess.run(["docker", "exec", "practice", "test", "-f", RECEIPT], check=True)
+
+        page.get_by_role("button", name="New appointment").click()
+        booking = page.get_by_role("dialog", name="New appointment")
+        booking.get_by_label("Patient", exact=True).select_option("demo-01")
+        booking.get_by_label("Visit type", exact=True).select_option("standard")
+        booking.get_by_label("Location", exact=True).select_option("clinic")
+        booking.get_by_label("Time", exact=True).fill("09:25")
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
+        expect(booking).to_be_hidden()
+        expect(page.locator("#notice")).to_have_text("Appointment booked.")
+        reference = page.locator(SELECTED_APPOINTMENT_SELECTOR).get_attribute("data-appointment")
+        response = page.request.get(BASE + API, params={"route": "/api/appointments"})
+        assert response.ok
+        saved = next(row for row in response.json()["message"] if row["id"] == reference)
+        assert saved["day"] == DAY and saved["time"] == "09:25" and saved["visit_type"] == "standard"
+        assert read_staffing_coverage(page, booking_ids) is None
+    finally:
+        subprocess.run(["docker", "exec", "practice", "rm", "-f", OUTAGE], check=True)
+
+    page.reload()
+    view_day.fill(DAY)
+    expect(staffing.get_by_text(expected, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PROCEDURE_SUMMARY, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(PUBLISHED_ROSTER_COVERED_TEXT, exact=True)).to_be_visible()
+    expect(staffing.get_by_text(ATTENDANCE_REVIEW, exact=True)).to_be_visible()
+    assert read_staffing_coverage(page, booking_ids) == covered
+    print("Passed saved-booking demand, appointment booking and roster readback through an openHR HTTP 503 and recovery.")
+    print("Passed separate display of the approved 2 RN-minute shortfall and 1 unresolved attendance exception.")
+
+
+def check_staffing_clock_change(page):
+    page.get_by_label("Schedule date").fill("2027-11-07")
+    staffing = page.get_by_role("region", name="Staffing demand")
+    for slot, summary in (
+        ("01:10", "01:10 UTC-06:00–01:20 UTC-06:00 · 1 procedure-qualified RN · 10 RN-minutes"),
+        ("01:55", "01:55 UTC-06:00–01:05 UTC-07:00 · 1 procedure-qualified RN · 10 RN-minutes"),
+    ):
+        page.get_by_role("button", name="New appointment").click()
+        booking = page.get_by_role("dialog", name="New appointment")
+        booking.get_by_label("Patient", exact=True).select_option("demo-02")
+        booking.get_by_label("Visit type", exact=True).select_option("procedure-rn-10")
+        booking.get_by_label("Location", exact=True).select_option("clinic")
+        booking.get_by_label("Time", exact=True).fill(slot)
+        booking.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
+        expect(booking).to_be_hidden()
+        expect(staffing.get_by_text(summary, exact=True)).to_be_visible()
+
+    for summary in (
+        "01:30 UTC-06:00–01:00 UTC-07:00 · Peak 1 procedure-qualified RN · 5 RN-minutes",
+        "01:00 UTC-07:00–01:30 UTC-07:00 · Peak 1 procedure-qualified RN · 5 RN-minutes",
+    ):
+        expect(staffing.get_by_text(summary, exact=True)).to_be_visible()
+    print("Passed staffing display through the fall clock change, including both UTC offsets.")
 
 
 def main():
@@ -93,9 +196,9 @@ def main():
         page.get_by_role("button", name="New appointment").click()
         page.locator('#booking-form [name="patient"]').select_option("demo-01")
         page.locator('#booking-form [name="location"]').select_option("clinic")
-        page.get_by_role("button", name="Book appointment").click()
+        page.get_by_role("button", name=BOOK_APPOINTMENT_LABEL).click()
         expect(page.locator("#notice")).to_have_text("Appointment booked.")
-        appointment = page.locator(".appointment[aria-pressed=true]")
+        appointment = page.locator(SELECTED_APPOINTMENT_SELECTOR)
         reference = appointment.get_attribute("data-appointment")
 
         for action in ("Register arrival", "Mark patient ready", "Start session", "End session"):
@@ -122,6 +225,7 @@ def main():
             expect(page.get_by_role("button", name="Open test billing case")).to_have_count(0)
             check_desk_workspace(browser, reference)
         check_staffing_demand(page)
+        check_staffing_clock_change(page)
         browser.close()
 
 

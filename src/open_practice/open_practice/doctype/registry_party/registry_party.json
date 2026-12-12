@@ -1,0 +1,55 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Party",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "kind",
+    "legal_name_json",
+    "legal_name_key",
+    "birth_date"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "kind",
+      "fieldtype": "Select",
+      "label": "Party Kind",
+      "options": "person\norganization",
+      "reqd": 1
+    },
+    {
+      "fieldname": "legal_name_json",
+      "fieldtype": "Text",
+      "label": "Legal Name",
+      "reqd": 1
+    },
+    {
+      "fieldname": "legal_name_key",
+      "fieldtype": "Data",
+      "label": "Exact Name Key",
+      "length": 64,
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "birth_date",
+      "fieldtype": "Date",
+      "label": "Birth Date",
+      "search_index": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

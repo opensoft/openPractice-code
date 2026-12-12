@@ -5,7 +5,10 @@
   "engine": "InnoDB",
   "field_order": [
     "submission",
-    "frozen_phi"
+    "frozen_phi",
+    "coverage_versions",
+    "manual_provenance",
+    "registry_scope_sha256"
   ],
   "fields": [
     {
@@ -22,6 +25,27 @@
       "fieldtype": "Long Text",
       "reqd": 1,
       "read_only": 1
+    },
+    {
+      "fieldname": "coverage_versions",
+      "label": "Restricted coverage version references by claim",
+      "fieldtype": "Long Text",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_provenance",
+      "label": "Restricted manual charge provenance by claim",
+      "fieldtype": "Long Text",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "registry_scope_sha256",
+      "label": "Frozen registry scope digest",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "no_copy": 1
     }
   ],
   "permissions": []

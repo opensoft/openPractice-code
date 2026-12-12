@@ -1,0 +1,67 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Practice",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "active",
+    "time_zone",
+    "setup_source",
+    "setup_source_revision",
+    "organization_party",
+    "primary_office",
+    "first_owner_link"
+  ],
+  "fields": [
+    {
+      "fieldname": "active",
+      "fieldtype": "Check",
+      "label": "Active",
+      "default": "1"
+    },
+    {
+      "fieldname": "time_zone",
+      "fieldtype": "Data",
+      "label": "Time Zone"
+    },
+    {
+      "fieldname": "setup_source",
+      "fieldtype": "Link",
+      "label": "Source Practice Setup",
+      "options": "OpenPractice Practice Setup",
+      "unique": 1,
+      "read_only": 1
+    },
+    {
+      "fieldname": "setup_source_revision",
+      "fieldtype": "Data",
+      "label": "Source Setup Revision",
+      "read_only": 1
+    },
+    {
+      "fieldname": "organization_party",
+      "fieldtype": "Link",
+      "label": "Organization Party",
+      "options": "Registry Party",
+      "read_only": 1
+    },
+    {
+      "fieldname": "primary_office",
+      "fieldtype": "Link",
+      "label": "Primary Office",
+      "options": "Registry Office",
+      "read_only": 1
+    },
+    {
+      "fieldname": "first_owner_link",
+      "fieldtype": "Link",
+      "label": "First Recorded Owner Link",
+      "options": "Registry Owner Link",
+      "read_only": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

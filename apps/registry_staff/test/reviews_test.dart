@@ -1,0 +1,383 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:registry_staff/registry_api.dart';
+import 'package:registry_staff/workspace.dart';
+
+const scope = {
+  'practice_id': 'synthetic-practice',
+  'practice_label': 'Synthetic Practice',
+  'office_id': 'synthetic-office',
+  'office_label': 'Synthetic Office',
+  'can_search': false,
+};
+
+Future<void> openOffice(
+  WidgetTester tester,
+  Record flags,
+  Record Function(String, Record) dispatch,
+) async {
+  final api = RegistryApi(
+    MockClient((request) async {
+      final operation = request.url.path.split('.').last;
+      final payload = (jsonDecode(request.body) as Record)['request'] as Record;
+      final result = operation == 'staff_contexts'
+          ? {
+              'contexts': [
+                {...scope, ...flags},
+              ],
+            }
+          : dispatch(operation, payload);
+      return http.Response(
+        jsonEncode({
+          'message': {'status': 'ok', 'result': result},
+        }),
+        200,
+      );
+    }),
+    'synthetic-csrf',
+  );
+  await tester.pumpWidget(
+    MaterialApp(
+      home: RegistryWorkspace(api: api, goHome: () {}),
+    ),
+  );
+  await tester.pumpAndSettle();
+  expect(find.text('Find a patient'), findsNothing);
+}
+
+void main() {
+  testWidgets(
+    'opens masked coverage evidence and signs only the selected review',
+    (tester) async {
+      var signed = false;
+      await openOffice(tester, {'can_review_coverage': true}, (
+        operation,
+        payload,
+      ) {
+        expect(payload['practice_id'], 'synthetic-practice');
+        switch (operation) {
+          case 'list_coverage_reviews':
+            expect(payload['office_id'], 'synthetic-office');
+            return {
+              'items': signed
+                  ? []
+                  : [
+                      {
+                        'review_id': 'synthetic-review',
+                        'route': 'independent',
+                        'can_decide': true,
+                      },
+                    ],
+            };
+          case 'read_review':
+            expect(payload['review_id'], 'synthetic-review');
+            return {
+              'review_id': 'synthetic-review',
+              'review_revision': 'synthetic-revision',
+              'status': 'pending',
+              'route': 'independent',
+              'can_decide': true,
+              'proposed_action': {
+                'action': 'revise',
+                'effective_on': '2026-06-01',
+                'values': {'priority': 'primary', 'member_id_suffix': '0199'},
+              },
+            };
+          case 'decide_review':
+            expect(payload, {
+              'practice_id': 'synthetic-practice',
+              'review_id': 'synthetic-review',
+              'review_revision': 'synthetic-revision',
+              'decision': 'approve',
+            });
+            signed = true;
+            return {'status': 'approved'};
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      await tester.tap(find.text('Coverage reviews'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('View coverage review'));
+      await tester.pumpAndSettle();
+      expect(find.text('Member ID ending in 0199'), findsOneWidget);
+      await tester.tap(find.text('Approve coverage change'));
+      await tester.pumpAndSettle();
+      expect(signed, isTrue);
+      expect(find.text('No open coverage reviews.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'the proposer can view the case while the independent decision stays unavailable',
+    (tester) async {
+      await openOffice(tester, {'can_review_coverage': true}, (
+        operation,
+        payload,
+      ) {
+        switch (operation) {
+          case 'list_coverage_reviews':
+            return {
+              'items': [
+                {
+                  'review_id': 'synthetic-own-case',
+                  'route': 'independent',
+                  'can_decide': false,
+                },
+              ],
+            };
+          case 'read_review':
+            return {
+              'review_id': 'synthetic-own-case',
+              'status': 'pending',
+              'route': 'independent',
+              'can_decide': false,
+              'proposed_action': {
+                'action': 'revise',
+                'effective_on': '2026-06-01',
+              },
+            };
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      await tester.tap(find.text('Coverage reviews'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('View coverage review'));
+      await tester.pumpAndSettle();
+      expect(find.text('Independent review'), findsOneWidget);
+      expect(find.text('Approve coverage change'), findsNothing);
+      expect(find.text('Reject coverage change'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'outside accountant can acknowledge a notice without patient search or coverage access',
+    (tester) async {
+      var acknowledged = false;
+      await openOffice(tester, {'can_acknowledge_review': true}, (
+        operation,
+        payload,
+      ) {
+        expect(payload['practice_id'], 'synthetic-practice');
+        expect(payload['office_id'], 'synthetic-office');
+        switch (operation) {
+          case 'list_review_notices':
+            return {
+              'items': acknowledged
+                  ? []
+                  : [
+                      {
+                        'notice_id': 'synthetic-notice',
+                        'roster': [
+                          {
+                            'roster_id': 'synthetic-roster',
+                            'roles': ['front_desk'],
+                          },
+                        ],
+                      },
+                    ],
+            };
+          case 'acknowledge_review_notice':
+            expect(payload['notice_id'], 'synthetic-notice');
+            acknowledged = true;
+            return {'status': 'acknowledged'};
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      expect(find.text('Coverage reviews'), findsNothing);
+      await tester.tap(find.text('Accountant notices'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('front_desk'), findsOneWidget);
+      await tester.tap(find.text('Acknowledge notice'));
+      await tester.pumpAndSettle();
+      expect(acknowledged, isTrue);
+      expect(find.text('No open accountant notices.'), findsOneWidget);
+    },
+  );
+
+  testWidgets('practice manager records an owner under the practice scope', (
+    tester,
+  ) async {
+    var saved = false;
+    await openOffice(tester, {'can_manage_owners': true}, (operation, payload) {
+      expect(payload['practice_id'], 'synthetic-practice');
+      expect(payload.containsKey('office_id'), isFalse);
+      switch (operation) {
+        case 'list_owner_links':
+          return {
+            'items': saved
+                ? [
+                    {
+                      'owner_link_id': 'synthetic-owner-link',
+                      'owner_party_id': 'synthetic-owner-party',
+                      'effective_on': '2025-01-10',
+                      'revision': 'synthetic-owner-link',
+                      'first_record': true,
+                    },
+                  ]
+                : [],
+          };
+        case 'change_owner_link':
+          expect(payload['action'], 'record');
+          expect(payload['owner_party_id'], 'synthetic-owner-party');
+          expect(payload['effective_on'], '2025-01-10');
+          expect(payload['source_ref'], 'synthetic-owner-proof');
+          saved = true;
+          return {};
+        default:
+          throw StateError('Unexpected operation: $operation');
+      }
+    });
+    await tester.tap(find.text('Practice owners'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Record owner'));
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), 'synthetic-owner-party');
+    await tester.enterText(fields.at(1), '2025-01-10');
+    await tester.enterText(fields.at(2), 'synthetic-owner-proof');
+    await tester.tap(find.text('Save owner record'));
+    await tester.pumpAndSettle();
+    expect(saved, isTrue);
+    expect(find.textContaining('2025-01-10'), findsOneWidget);
+  });
+
+  for (final canDecide in [false, true]) {
+    testWidgets('owner review uses current decision eligibility: $canDecide', (
+      tester,
+    ) async {
+      var decided = false;
+      await openOffice(tester, {'can_review_owners': true}, (
+        operation,
+        payload,
+      ) {
+        expect(payload['practice_id'], 'synthetic-practice');
+        expect(payload.containsKey('office_id'), isFalse);
+        switch (operation) {
+          case 'list_owner_link_reviews':
+            return {
+              'items': decided
+                  ? []
+                  : [
+                      {
+                        'review_id': 'synthetic-owner-review',
+                        'route': 'independent',
+                      },
+                    ],
+            };
+          case 'read_owner_link_review':
+            return {
+              'review_id': 'synthetic-owner-review',
+              'review_revision': 'synthetic-owner-revision',
+              'route': 'independent',
+              'can_decide': canDecide,
+              'proposal': {'action': 'change', 'effective_on': '2025-02-01'},
+            };
+          case 'decide_owner_link_review':
+            expect(payload['decision'], 'approve');
+            expect(payload['review_revision'], 'synthetic-owner-revision');
+            decided = true;
+            return {'status': 'approved'};
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      expect(find.text('Practice owners'), findsNothing);
+      await tester.tap(find.text('Owner reviews'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('View owner review'));
+      await tester.pumpAndSettle();
+      final approve = find.text('Approve owner review');
+      if (canDecide) {
+        await tester.tap(approve);
+        await tester.pumpAndSettle();
+        expect(decided, isTrue);
+        expect(find.text('No open owner reviews.'), findsOneWidget);
+      } else {
+        expect(approve, findsNothing);
+        expect(find.text('Reject owner review'), findsNothing);
+      }
+    });
+  }
+
+  testWidgets(
+    'outside accountant sees the undelivered status without contact data',
+    (tester) async {
+      await openOffice(tester, {'can_read_owner_notice_work': true}, (
+        operation,
+        payload,
+      ) {
+        expect(operation, 'list_owner_notice_work');
+        expect(payload, {'practice_id': 'synthetic-practice'});
+        return {
+          'items': [
+            {
+              'work_id': 'synthetic-work',
+              'review_id': 'synthetic-review',
+              'status': 'delivery_indeterminate',
+              'destination': 'synthetic-protected-destination',
+            },
+          ],
+        };
+      });
+      expect(find.text('Practice owners'), findsNothing);
+      expect(find.text('Owner reviews'), findsNothing);
+      await tester.tap(find.text('Owner notice work'));
+      await tester.pumpAndSettle();
+      expect(find.text('Delivery needs confirmation'), findsOneWidget);
+      expect(
+        find.textContaining('synthetic-protected-destination'),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets('overdue owner work is read-only and hides contact values', (
+    tester,
+  ) async {
+    await openOffice(tester, {'can_read_owner_escalations': true}, (
+      operation,
+      payload,
+    ) {
+      expect(operation, 'list_owner_escalations');
+      expect(payload, {'practice_id': 'synthetic-practice'});
+      return {
+        'items': [
+          {
+            'kind': 'owner_review',
+            'work_id': 'synthetic-review',
+            'owner_roster': 'synthetic-assigned-reviewer',
+            'status': 'pending',
+            'due_at': '2025-01-01T12:00:00Z',
+          },
+          {
+            'kind': 'owner_delivery',
+            'work_id': 'synthetic-owner-work',
+            'owner_roster': 'synthetic-decider',
+            'status': 'delivery_indeterminate',
+            'due_at': '2025-01-02T12:00:00Z',
+            'destination': 'synthetic-restricted-details',
+          },
+        ],
+      };
+    });
+    expect(find.text('Owner reviews'), findsNothing);
+    await tester.tap(find.text('Overdue owner work'));
+    await tester.pumpAndSettle();
+    expect(find.text('Owner review'), findsOneWidget);
+    expect(find.text('Delivery needs confirmation'), findsOneWidget);
+    expect(
+      find.textContaining('Assigned to synthetic-assigned-reviewer'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('synthetic-restricted-details'), findsNothing);
+    expect(find.text('Approve owner review'), findsNothing);
+    expect(find.text('Reject owner review'), findsNothing);
+  });
+}

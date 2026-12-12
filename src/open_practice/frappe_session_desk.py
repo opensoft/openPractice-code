@@ -2,23 +2,25 @@
 
 import json
 import re
-from datetime import date, time, timedelta
+from datetime import date, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
 import frappe
 
-from open_practice.desk_billing import can_start_mock_billing, start_mock_billing
-from open_practice.mock_openchart import is_ready_demo_appointment
+from open_practice.desk_billing import can_start_mock_billing, documentation_ready, rehearsal_enabled, start_mock_billing
+from open_practice.mock_openchart import desk_encounter_reference, is_ready_demo_appointment
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
 from open_practice.openhr_adapter import FrappeClient, OpenHRAdapter, OpenHRError
 from open_practice.session_desk import (
     ADDRESS_FIELDS, CONTRACT_STATUSES, FACILITY_NAME_LIMIT, FACILITY_TYPES, HOSPITAL_SETTINGS,
     INSURANCE_FIELDS, LIVING_ARRANGEMENTS, NPI_SEARCH_FIELDS, PATIENT_FIELDS, PATIENT_REFERENCE,
     SITE_FIELDS, STAGES, TransitionConflict, _address_values, _appointment, _event, _facility,
-    _insurance_values, _location_reference, _location_text, _patient_values, _site_values,
+    _insurance_values, _location_reference, _location_text, _patient_values, _site_values, local_booking_minute,
 )
-from open_practice.session_desk_staffing import STANDARD_VISIT, STAFFING_ROUTE, staffing_date, staffing_report, visit_type
+from open_practice.session_desk_staffing import (
+    STANDARD_VISIT, STAFFING_ROUTE, capture_staffing_windows, staffing_date, staffing_report, visit_type,
+)
 
 
 ROLE = "OpenPractice Scheduler"
@@ -33,6 +35,7 @@ FACILITY_FIELDS = (
     "contract_pharmacy_reference", *SITE_FIELDS,
 )
 APPOINTMENT_FIELDS = ("patient", "location", "mode", "visit_type", "day", "slot", "group_name", "roster", "events")
+LEGACY_APPOINTMENT = {"registry_practice": ["is", "not set"]}
 
 
 def enabled():
@@ -92,8 +95,8 @@ def _insert(doctype, reference, **fields):
     )
 
 
-def _one(doctype, reference, fields):
-    return frappe.db.get_value(doctype, reference, ("name", *fields), as_dict=True)
+def _one(doctype, reference, fields, *, for_update=False):
+    return frappe.db.get_value(doctype, reference, ("name", *fields), as_dict=True, for_update=for_update)
 
 
 def _all(doctype, fields, **kwargs):
@@ -252,22 +255,42 @@ def _appointments(rows):
     facilities = {row.name: _display_facility(row) for row in _all(FACILITY, FACILITY_FIELDS)}
     homes = {row.name: row for row in _all(HOME, ("living_arrangement", *ADDRESS))}
     appointments = [_display_appointment(row, patients, facilities, homes) for row in rows]
-    if can_start_mock_billing():
+    if rehearsal_enabled():
+        biller = can_start_mock_billing()
         for appointment in appointments:
-            if is_ready_demo_appointment(appointment):
+            if not is_ready_demo_appointment(appointment):
+                continue
+            if not biller:
+                appointment.update(ready_for_billing=False, billing_check_required=True)
+                continue
+            encounter = desk_encounter_reference({**appointment, "slot": appointment["time"]})
+            if documentation_ready(appointment, appointment["id"], encounter):
                 appointment["mock_billing_available"] = True
     return appointments
 
 
-def _book(values):
+def session_date(value):
+    if date.fromisoformat(value).isoformat() != value:
+        raise ValueError("Enter a valid appointment date.")
+    return value
+
+
+def session_slot(values):
     location, mode, day, slot = (values.get(key) for key in ("location", "mode", "day", "time"))
     if not isinstance(location, str) or not location or mode not in ("in-person", "telemedicine"):
         raise ValueError("Choose a location and visit mode.")
     try:
-        if date.fromisoformat(day).isoformat() != day or time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
+        session_date(day)
+        minute = local_booking_minute(slot)
+        if not minute or minute != slot:
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Enter a valid appointment date and time.") from None
+    return location, mode, day, slot
+
+
+def _book(values):
+    location, mode, day, slot = session_slot(values)
     visit = visit_type(values)
     group = values.get("group")
     patient = None
@@ -296,22 +319,45 @@ def _book(values):
         "patient": patient, "location": location, "mode": mode, "day": day, "slot": slot,
         "group_name": group_name, "roster": json.dumps(members), "visit_type": visit,
     }
-    existing = _one(APPOINTMENT, reference, APPOINTMENT_FIELDS)
-    if existing:
-        existing.visit_type = existing.visit_type or STANDARD_VISIT
-        if any((str(existing[key]) if key == "day" else existing[key] or None) != value
-               for key, value in booking.items()):
-            raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
+    reference = save_session_booking(reference, booking)
+    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS, for_update=True)
+    return _appointments([row])[0]
+
+
+def save_session_booking(reference, booking):
+    scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
+             if "registry_practice" in booking else LEGACY_APPOINTMENT)
+    fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient")
+    # Preflight can establish a snapshot before the practice or clinic lock.
+    # Read the winner's committed appointment when a concurrent retry resumes.
+    if reference.startswith("group-"):
+        existing = _one(APPOINTMENT, {"name": reference, **scope}, fields, for_update=True)
     else:
-        event = {**_event("scheduled"), "recorded_by": frappe.session.user}
-        _insert(APPOINTMENT, reference, **booking, events=json.dumps([event]))
-    return _appointments([_one(APPOINTMENT, reference, APPOINTMENT_FIELDS)])[0]
+        patient_key = "registry_patient" if "registry_practice" in booking else "patient"
+        filters = {**scope, **{key: booking[key] for key in (patient_key, "location", "mode", "day")},
+                   "slot": ["like", f"{booking['slot']}%"]}
+        candidates = frappe.db.get_values(APPOINTMENT, filters, ("name", "slot"), as_dict=True, for_update=True)
+        matches = [row.name for row in candidates if local_booking_minute(row.slot) == booking["slot"]]
+        if len(matches) > 1:
+            raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
+        existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields, for_update=True) if matches else None
+    if existing:
+        saved = {key: existing[key] or None for key in booking}
+        saved.update(day=str(existing.day), slot=local_booking_minute(existing.slot),
+                     visit_type=existing.visit_type or STANDARD_VISIT)
+        if saved != booking:
+            raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
+        return existing.name
+    event = {**_event("scheduled"), "recorded_by": frappe.session.user}
+    windows, first_day, last_day = capture_staffing_windows(
+        booking.get("visit_type") or STANDARD_VISIT, booking["day"], booking["slot"],
+    )
+    _insert(APPOINTMENT, reference, **booking, staffing_windows=windows, staffing_first_day=first_day,
+            staffing_last_day=last_day, events=json.dumps([event]))
+    return reference
 
 
-def _advance(reference, values):
-    row = _one(APPOINTMENT, reference, APPOINTMENT_FIELDS)
-    if not row:
-        raise KeyError("Appointment not found.")
+def advance_session_row(row, values):
     events = json.loads(row.events)
     stage = events[-1]["stage"]
     if values.get("stage") != stage or stage == "wrapped":
@@ -321,7 +367,14 @@ def _advance(reference, values):
     event = _event(STAGES[STAGES.index(stage) + 1])
     events.append({**event, "recorded_by": frappe.session.user})
     row.events = json.dumps(events)
-    frappe.db.set_value(APPOINTMENT, reference, {"events": row.events, "stage": event["stage"]})
+    frappe.db.set_value(APPOINTMENT, row.name, {"events": row.events, "stage": event["stage"]})
+
+
+def _advance(reference, values):
+    row = _one(APPOINTMENT, {"name": reference, **LEGACY_APPOINTMENT}, APPOINTMENT_FIELDS)
+    if not row:
+        raise KeyError("Appointment not found.")
+    advance_session_row(row, values)
     return _appointments([row])[0]
 
 
@@ -344,6 +397,24 @@ def _openhr_staffing(location, day):
         return None
 
 
+def _staffing_bookings(day):
+    fields = ("location", "day", "slot", "visit_type", "staffing_windows")
+    rows = _all(APPOINTMENT, fields, filters={
+        **LEGACY_APPOINTMENT, "staffing_first_day": ["<=", day], "staffing_last_day": [">=", day],
+    })
+    without_dates = {**LEGACY_APPOINTMENT, "staffing_first_day": ["is", "not set"]}
+    # Read earlier saved snapshots until they have report dates. They may include
+    # windows outside the original, fixed visit-type definitions.
+    rows.extend(_all(APPOINTMENT, fields, filters={
+        **without_dates, "staffing_windows": ["not in", ["", "[]"]],
+    }))
+    rows.extend(_all(APPOINTMENT, fields, filters={
+        **without_dates, "staffing_windows": ["is", "not set"],
+        "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
+    }))
+    return rows
+
+
 def _read(route):
     if route == "/api/facility-types":
         return {
@@ -357,20 +428,18 @@ def _read(route):
     if route == "/api/patients":
         return [_display_patient(row) for row in _all(PATIENT, PATIENT_FIELDS, order_by="last_name asc, first_name asc")]
     if route == "/api/appointments":
-        return _appointments(_all(APPOINTMENT, APPOINTMENT_FIELDS, order_by="day asc, slot asc, creation asc"))
+        return _appointments(_all(APPOINTMENT, APPOINTMENT_FIELDS, filters=LEGACY_APPOINTMENT,
+                                  order_by="day asc, slot asc, creation asc"))
     if match := re.fullmatch(STAFFING_ROUTE, route):
         day = staffing_date(match[1])
-        rows = _all(APPOINTMENT, ("location", "day", "slot", "visit_type"), filters={
-            "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
-        })
-        return staffing_report(rows, day, _openhr_staffing)
+        return staffing_report(_staffing_bookings(day), day, _openhr_staffing)
     if match := re.fullmatch(rf"/api/facilities/npi/({NPI_PATTERN})", route):
         return lookup_facility(match[1])
     if match := re.fullmatch(rf"/api/patients/{PATIENT_REFERENCE}/homes", route):
         rows = _all(HOME, ADDRESS, filters={"patient": match[1]}, order_by="street_address asc")
         return [{"reference": row.pop("name"), **row} for row in rows]
     if match := re.fullmatch(rf"/api/appointments/({APPOINTMENT_REFERENCE})/patients", route):
-        row = _one(APPOINTMENT, match[1], ("patient", "roster"))
+        row = _one(APPOINTMENT, {"name": match[1], **LEGACY_APPOINTMENT}, ("patient", "roster"))
         if not row:
             raise KeyError("Appointment not found.")
         members = json.loads(row.roster) if not row.patient else (row.patient,)

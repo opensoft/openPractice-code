@@ -1,0 +1,88 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Pair Protection",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "split_review",
+    "party_a",
+    "party_b",
+    "state",
+    "charge_state",
+    "signer",
+    "decision_event",
+    "decision_digest"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "split_review",
+      "label": "Split Review",
+      "fieldtype": "Link",
+      "options": "Registry Split Review",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_a",
+      "label": "First Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_b",
+      "label": "Second Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "label": "State",
+      "fieldtype": "Select",
+      "options": "open\nretained\nreleased",
+      "reqd": 1
+    },
+    {
+      "fieldname": "charge_state",
+      "label": "Charge Protection",
+      "fieldtype": "Select",
+      "options": "held\nreleased",
+      "default": "held"
+    },
+    {
+      "fieldname": "signer",
+      "label": "Independent Decision Signer",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "decision_event",
+      "label": "Protected Decision",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
+    },
+    {
+      "fieldname": "decision_digest",
+      "label": "Decision Digest",
+      "fieldtype": "Data",
+      "length": 64
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

@@ -29,7 +29,7 @@ def configure_openhr():
     })
     if not frappe.db.exists("Company", company.company_name):
         company.insert()
-    connector_email = "qa-company-connector@example.invalid"
+    connector_email = "qa-company-connector@example.org"
     if frappe.db.exists("User", connector_email):
         return
     frappe.get_doc({
@@ -61,7 +61,7 @@ def configure_practicelab():
     if frappe.conf.get("open_practice_practicelab") != 1:
         raise frappe.PermissionError
     for alias in ("solo", "group", "lost"):
-        email = f"onboarding-{alias}@example.invalid"
+        email = f"onboarding-{alias}@example.org"
         if frappe.db.exists("User", email):
             continue
         frappe.get_doc({

@@ -125,11 +125,15 @@ def check_history(changes, link_id, legacy, candidate, pending):
             if message["message_type"] == WITHDRAW:
                 _change(message)
             key = changes.route.practice_id, message["issuer"], message["message_id"]
-            try:
-                digest = changes.links.tokens.fingerprint("clinical_delivery", message)
-            except (TypeError, ValueError):
-                raise EhrRefusal() from None
-            prior = changes.store.acceptance(key)
-            if (prior and prior["digest"] != digest) or seen.setdefault(key, digest) != digest:
+            # A read may include exact fractional quantities. Compare decoded
+            # values in memory without reserializing them or rounding to floats.
+            if seen.setdefault(key, message) != message:
                 raise EhrRefusal()
+            prior = changes.store.acceptance(key)
+            if prior:
+                # Only changes have acceptance receipts in the 1.0 journal.
+                if message["message_type"] not in (WITHDRAW, CORRECT):
+                    raise EhrRefusal()
+                if changes.links.tokens.fingerprint("clinical_delivery", message) != prior["digest"]:
+                    raise EhrRefusal()
         return frozenset(refs)

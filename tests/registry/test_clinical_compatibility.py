@@ -292,3 +292,15 @@ class HistoricalFactTests(TestCase):
             with self.assertRaises(EhrRefusal):
                 self.inspect(changed)
         self.assertEqual(len(v.work()), 1)
+
+    def test_fractional_procedure_quantity_is_valid_and_compared_exactly(self):
+        response = self.facts()
+        response["payload"]["procedures"][0]["quantity"] = 1.5
+        self.assertTrue(self.legacy.is_valid(response))
+        self.assertEqual(self.inspect(response, response), self.inspect(self.facts()))
+        wire = json.dumps(response).encode()
+        different = wire.replace(b'"quantity": 1.5', b'"quantity": 1.50000000000000001')
+        self.assertNotEqual(wire, different)
+        with self.assertRaises(EhrRefusal):
+            check_history(self.visit.changes, self.visit.key, self.legacy, self.candidate, (wire, different))
+        self.visit.assert_clean()

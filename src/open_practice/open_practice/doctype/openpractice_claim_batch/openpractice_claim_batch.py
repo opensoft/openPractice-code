@@ -197,39 +197,65 @@ def _next_interchange_control(settings):
     return control
 
 
-def _legacy_registry_scope(batch):
-    # Older submissions have the released case links, but no scope in the frozen record.
-    cases = frappe.get_all(
-        "OpenPractice Billing Case", filters={"claim_batch": batch.name},
-        fields=["source_appointment", "registry_binding_sha256", "chart_encounter_ref"],
-    )
+def _legacy_scope_rows(names):
+    """Read the oldest submissions together. Keep the lookup local to this permission check."""
+    cases = defaultdict(list)
+    appointments = set()
+    manual = set()
+    for case in frappe.get_all(
+        "OpenPractice Billing Case", filters={"claim_batch": ["in", names]},
+        fields=["claim_batch", "source_appointment", "registry_binding_sha256", "chart_encounter_ref"],
+    ):
+        cases[case.claim_batch].append(case)
+        if case.source_appointment:
+            appointments.add(case.source_appointment)
+        elif case.registry_binding_sha256:
+            manual.add(case.registry_binding_sha256)
+
+    bookings = {}
+    if appointments:
+        bookings = {row.name: row for row in frappe.get_all(
+            DESK_APPOINTMENT, filters={"name": ["in", sorted(appointments)]},
+            fields=["name", "registry_practice", "registry_office", "registry_patient"],
+        )}
+    # A manual submission without a booking has only its original exact role digest.
+    offices = {}
+    if manual:
+        for role in frappe.get_all("Registry Patient Role", fields=["name", "practice", "office"]):
+            fingerprint = registry_binding_fingerprint(role.practice, role.name)
+            if fingerprint in manual:
+                offices[fingerprint] = (role.practice, role.office)
+    return cases, bookings, offices
+
+
+def _legacy_registry_scope(batch, lookup=None):
+    cases_by_batch, bookings, offices = lookup or _legacy_scope_rows([batch.name])
+    cases = cases_by_batch.get(batch.name)
     if not cases or len(cases) != batch.claim_count:
         raise RegistryAccessDenied()
     scopes = set()
-    unresolved = set()
     for case in cases:
-        booking = frappe.db.get_value(
-            DESK_APPOINTMENT, case.source_appointment, ["registry_practice", "registry_office", "registry_patient"],
-        ) if case.source_appointment else None
-        if booking and all(booking[:2]):
-            practice, office, patient = booking
-            if case.registry_binding_sha256 and (
-                not patient or registry_binding_fingerprint(practice, patient) != case.registry_binding_sha256
-            ):
+        binding = case.registry_binding_sha256
+        if case.source_appointment:
+            # An incomplete or removed booking cannot be replaced with a current office grant.
+            booking = bookings.get(case.source_appointment)
+            if not booking:
                 raise RegistryAccessDenied()
-            scopes.add((practice, office))
-        elif case.registry_binding_sha256:
-            unresolved.add(case.registry_binding_sha256)
-        elif (case.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
-            raise RegistryAccessDenied()
-    if unresolved:
-        # Legacy manual cases may have a verified registry binding and no booking.
-        for row in frappe.get_all("Registry Patient Role", fields=["name", "practice", "office"]):
-            fingerprint = registry_binding_fingerprint(row.practice, row.name)
-            if fingerprint in unresolved:
-                scopes.add((row.practice, row.office))
-                unresolved.remove(fingerprint)
-        if unresolved:
+            practice, office = booking.registry_practice, booking.registry_office
+            patient = booking.registry_patient
+            if practice and office and patient:
+                if binding and registry_binding_fingerprint(practice, patient) != binding:
+                    raise RegistryAccessDenied()
+                scopes.add((practice, office))
+                continue
+            if binding or practice or office or patient:
+                raise RegistryAccessDenied()
+        elif binding:
+            if binding not in offices:
+                raise RegistryAccessDenied()
+            scopes.add(offices[binding])
+            continue
+        if (case.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
             raise RegistryAccessDenied()
     return sorted(scopes)
 
@@ -238,33 +264,42 @@ def _scope_digest(scope):
     return sha256(json.dumps(scope, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _verified_offices(batch, snapshot_name, submission, sealed, legacy_lookup=None):
+    if not batch.phi_snapshot_ref or snapshot_name != batch.phi_snapshot_ref or submission != batch.name:
+        raise RegistryAccessDenied()
+    frozen = json.loads(batch.frozen_billing)
+    if not isinstance(frozen, dict):
+        raise RegistryAccessDenied()
+    scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch, legacy_lookup)
+    if not isinstance(scope, list) or (sealed and sealed != _scope_digest(scope)):
+        raise RegistryAccessDenied()
+    # A complete legacy list lookup has already checked every case binding.
+    # An explicit empty scope still needs an independent check.
+    recovered = legacy_lookup is not None and "registry_scope" not in frozen
+    if not recovered and not sealed and not scope and frappe.db.exists("OpenPractice Billing Case", {
+        "claim_batch": batch.name, "registry_binding_sha256": ["is", "set"],
+    }):
+        raise RegistryAccessDenied()
+    for pair in scope:
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                or not all(isinstance(value, str) and value for value in pair)):
+            raise RegistryAccessDenied()
+        yield tuple(pair)
+
+
 def _can_read_frozen_batch(batch, user, *, for_update=False):
     try:
-        frozen = json.loads(batch.frozen_billing)
-        if not isinstance(frozen, dict) or not batch.phi_snapshot_ref:
+        if not batch.phi_snapshot_ref:
             return False
         snapshot = frappe.db.get_value(
             "OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref,
             ["name", "submission", "registry_scope_sha256"], as_dict=True,
         )
-        if not snapshot or snapshot.name != batch.phi_snapshot_ref or snapshot.submission != batch.name:
+        if not snapshot:
             return False
-        scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch)
-        if not isinstance(scope, list):
-            return False
-        sealed = snapshot.registry_scope_sha256
-        if sealed and sealed != _scope_digest(scope):
-            raise RegistryAccessDenied()
-        if not sealed and not scope and frappe.db.exists("OpenPractice Billing Case", {
-            "claim_batch": batch.name, "registry_binding_sha256": ["is", "set"],
-        }):
-            raise RegistryAccessDenied()
-        for pair in scope:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                return False
-            practice, office = pair
-            if not practice or not office:
-                return False
+        for practice, office in _verified_offices(
+            batch, snapshot.name, snapshot.submission, snapshot.registry_scope_sha256,
+        ):
             resolve_staff_actor(
                 user, practice_id=practice, office_id=office,
                 capability="patient.read", for_update=for_update,
@@ -312,20 +347,32 @@ def registry_batch_permission_query(user=None):
     user = user or frappe.session.user
     table = "`tabOpenPractice Claim Batch`"
     scope = f"JSON_EXTRACT({table}.frozen_billing, '$.registry_scope')"
+    readable = set(_readable_offices(user))
     allowed = " OR ".join(
         f"(BINARY offices.practice = {frappe.db.escape(practice)} AND BINARY offices.office = {frappe.db.escape(office)})"
-        for practice, office in _readable_offices(user)
+        for practice, office in sorted(readable)
     ) or "0"
     # Only the earliest releases need to recover offices from cases. A frozen scope
     # without a digest can still be checked set-wise, before counting and pagination.
     legacy = frappe.db.sql("""
-        SELECT b.name, b.claim_count, b.frozen_billing, b.phi_snapshot_ref
+        SELECT b.name, b.claim_count, b.frozen_billing, b.phi_snapshot_ref,
+               s.name AS snapshot_name, s.submission, s.registry_scope_sha256
         FROM `tabOpenPractice Claim Batch` b
         JOIN `tabOpenPractice Claim PHI Snapshot` s ON s.name=b.phi_snapshot_ref AND s.submission=b.name
         WHERE b.docstatus=1 AND JSON_TYPE(b.frozen_billing)='OBJECT'
             AND JSON_CONTAINS_PATH(b.frozen_billing, 'one', '$.registry_scope')=0
     """, as_dict=True)
-    names = [frappe.db.escape(row.name) for row in legacy if _can_read_frozen_batch(row, user)]
+    lookup = _legacy_scope_rows([row.name for row in legacy]) if legacy else None
+    names = []
+    for row in legacy:
+        try:
+            offices = _verified_offices(
+                row, row.snapshot_name, row.submission, row.registry_scope_sha256, lookup,
+            )
+            if all(pair in readable for pair in offices):
+                names.append(frappe.db.escape(row.name))
+        except (AttributeError, RegistryAccessDenied, TypeError, ValueError):
+            continue
     older = f"{table}.name IN ({', '.join(names)})" if names else "0"
     return f"""({table}.docstatus=0 OR {older} OR (
         {table}.docstatus=1 AND JSON_TYPE({scope})='ARRAY'

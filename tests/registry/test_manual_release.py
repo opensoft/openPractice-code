@@ -326,18 +326,104 @@ class ManualReleaseTests(TestCase):
 
     def test_legacy_scope_requires_booking_to_match_the_approved_binding(self):
         self.batch.claim_count = 1
-        self.case.update(source_appointment="visit",
+        self.case.update(claim_batch=self.batch.name, source_appointment="visit",
                          registry_binding_sha256=self.batches.registry_binding_fingerprint("clinic", "original"))
-        self.site.get_all = Mock(return_value=[self.case])
-        self.site.db.get_value.side_effect = None
-        self.site.db.get_value.return_value = ("clinic", "office", "original")
+        booking = Document(name="visit", registry_practice="clinic", registry_office="office",
+                           registry_patient="original")
+        rows = {
+            "OpenPractice Billing Case": [self.case],
+            self.batches.DESK_APPOINTMENT: [booking],
+            "Registry Patient Role": [Document(name="original", practice="clinic", office="different")],
+        }
+        self.site.get_all = lambda kind, **kw: rows[kind]
         self.assertEqual(self.batches._legacy_registry_scope(self.batch), [("clinic", "office")])
+        binding = self.case.registry_binding_sha256
+        self.case.update(registry_binding_sha256=None, chart_encounter_ref=self.batches.REGISTRY_FLU_PREFIX + "case")
+        booking.registry_patient = None
+        with self.assertRaises(self.batches.RegistryAccessDenied):
+            self.batches._legacy_registry_scope(self.batch)
+        self.case.registry_binding_sha256 = binding
         for redirected in (("clinic", "other", "changed"), ("other-clinic", "office", "original"),
-                           ("clinic", "office", None)):
+                           ("clinic", "office", None), ("clinic", None, "original"), None):
             with self.subTest(redirected=redirected):
-                self.site.db.get_value.return_value = redirected
+                if redirected:
+                    booking.registry_practice, booking.registry_office, booking.registry_patient = redirected
+                else:
+                    rows[self.batches.DESK_APPOINTMENT].clear()
                 with self.assertRaises(self.batches.RegistryAccessDenied):
                     self.batches._legacy_registry_scope(self.batch)
+
+    def test_complete_legacy_case_reads_avoid_a_second_binding_probe(self):
+        legacy = [Document(name=f"legacy-{i}", claim_count=1, frozen_billing="{}",
+                           phi_snapshot_ref=f"snap-{i}", snapshot_name=f"snap-{i}", submission=f"legacy-{i}")
+                  for i in range(20)]
+        cases = [Document(claim_batch=row.name) for row in legacy]
+        cases[-1].registry_binding_sha256 = "unresolved"
+        self.site.db.sql.return_value = legacy
+        self.site.db.escape.side_effect = lambda name: f"'{name}'"
+        self.site.get_all = Mock(side_effect=lambda kind, **kw: cases if kind == "OpenPractice Billing Case" else [])
+        with patch.object(self.batches, "_readable_offices", return_value=[]):
+            query = self.batches.registry_batch_permission_query("reader")
+        for row in legacy[:-1]:
+            self.assertIn(f"'{row.name}'", query)
+        self.assertNotIn("'legacy-19'", query)
+        self.site.db.exists.assert_not_called()
+
+    def test_legacy_list_groups_reads_and_requires_each_original_office(self):
+        bindings = self.batches.registry_binding_fingerprint
+        visits, cases, roles = [], [], []
+        batches = [Document(name=f"batch-{i}", claim_count=11, phi_snapshot_ref=f"snapshot-{i}",
+                            frozen_billing="{}") for i in range(20)]
+        for i, batch in enumerate(batches):
+            batch.update(snapshot_name=batch.phi_snapshot_ref, submission=batch.name)
+            roles.append(Document(name=f"role-{i}", practice="other", office="east"))
+            cases.append(Document(claim_batch=batch.name, registry_binding_sha256=bindings("other", f"role-{i}")))
+            for j in range(10):
+                visit = f"visit-{i}-{j}"
+                visits.append(Document(name=visit, registry_practice="clinic", registry_office="west",
+                                       registry_patient=f"patient-{j}"))
+                cases.append(Document(claim_batch=batch.name, source_appointment=visit,
+                                      registry_binding_sha256=bindings("clinic", f"patient-{j}")))
+        # Each bad submission must be denied without changing the others.
+        batches[0].claim_count += 1
+        batches[1].submission = "wrong"
+        roles[2].office = "west"
+        visits[30].registry_patient = "redirected"
+        roles[4].name = "reassigned"
+        visits[50].registry_office = "east"
+        visits[60].registry_patient = None
+        cases[6 * 11 + 1].registry_binding_sha256 = None
+        batches[7].snapshot_name = "wrong"
+        batches[8].registry_scope_sha256 = "wrong"
+        batches[9].registry_scope_sha256 = self.batches._scope_digest([("clinic", "west"), ("other", "east")])
+        tables = {"OpenPractice Billing Case": cases, self.batches.DESK_APPOINTMENT: visits,
+                  "Registry Patient Role": roles}
+
+        def read(kind, **kwargs):
+            if kind == "OpenPractice Billing Case":
+                self.assertEqual(set(kwargs["filters"]["claim_batch"][1]), {batch.name for batch in batches})
+            if kind == self.batches.DESK_APPOINTMENT:
+                self.assertEqual(set(kwargs["filters"]["name"][1]), {row.name for row in visits})
+            return tables[kind]
+
+        self.site.get_all = Mock(side_effect=read)
+        self.site.db.sql.return_value = batches
+        self.site.db.escape.side_effect = lambda text: f"'{text}'"
+        grants = [("clinic", "west"), ("other", "east")]
+        with patch.object(self.batches, "_readable_offices", return_value=grants) as offices, \
+                patch.object(self.batches, "resolve_staff_actor") as resolve:
+            query = self.batches.registry_batch_permission_query("reader")
+            for i, batch in enumerate(batches):
+                self.assertEqual(f"'{batch.name}'" in query, i >= 9)
+            offices.assert_called_once_with("reader")
+            resolve.assert_not_called()
+            self.site.db.get_value.assert_not_called()
+            self.assertCountEqual([entry.args[0] for entry in self.site.get_all.call_args_list], list(tables))
+            # No permission or patient lookup may survive the request.
+            roles[10].office = "west"
+            self.assertNotIn("'batch-10'", self.batches.registry_batch_permission_query("reader"))
+            grants.pop()
+            self.assertNotIn("'batch-9'", self.batches.registry_batch_permission_query("reader"))
 
     def test_partial_roster_change_requires_original_office_and_historical_evidence(self):
         desk = import_module("open_practice.desk_billing")

@@ -103,28 +103,54 @@ class BillingHold:
     """Return a generic refusal after the registry commits any new reconciliation work."""
 
 
-def _persisted_holds(practice, patient_id, day, encounter):
-    # A missing upstream charge or an expired deadline cannot clear an existing decision.
-    # A void/rebill follows its original encounter even if the corrected service date changed.
+def _holds_for_day(practice, patients, day):
+    """Yield each protected patient, an encounter restriction if any, and the work ID."""
+    ids = sorted(patients)
+    slots = ", ".join(["%s"] * len(ids))
     rows = frappe.db.sql(
-        """SELECT name, kind, patient_a, patient_b, audit_event
+        f"""SELECT name, kind, patient_a, patient_b, audit_event
              FROM `tabRegistry Charge Reconciliation`
             WHERE practice = %s AND state = 'held'
-              AND (patient_a = %s OR patient_b = %s)
+              AND (patient_a IN ({slots}) OR patient_b IN ({slots}))
               AND (service_on = %s OR kind = 'void_rebill')
             FOR UPDATE""",
-        (practice, patient_id, patient_id, day), as_dict=True,
+        (practice, *ids, *ids, day), as_dict=True,
     )
     for row in rows:
+        pair = {row.patient_a, row.patient_b}
         if row.kind != "void_rebill":
-            yield row.name
+            for patient in pair & patients:
+                yield patient, None, row.name
             continue
+        # A void/rebill follows its original encounter across corrected service dates.
         held = audit.read_event_after(
             practice, row.audit_event, action="hold_charge_for_reconciliation",
             subjects=[row.name, row.patient_a, row.patient_b],
         )
-        if held["target_patient"] == patient_id and held["encounter_ref"] == encounter:
-            yield row.name
+        target = held["target_patient"]
+        if target in pair and target in patients:
+            yield target, held["encounter_ref"], row.name
+
+
+def _persisted_holds(practice, patient_id, day, encounter):
+    for _, specific, work in _holds_for_day(practice, {patient_id}, day):
+        if specific is None or specific == encounter:
+            yield work
+
+
+def preview_holds(practice, checks):
+    """Group read-only checks by service day. Preparation still checks each case under lock."""
+    by_day = {}
+    for patient, day, encounter in checks:
+        by_day.setdefault(day, set()).add((patient, encounter))
+    held = set()
+    for day, visits in by_day.items():
+        patients = {patient for patient, _ in visits}
+        protected = {(patient, specific) for patient, specific, _ in _holds_for_day(practice, patients, day)}
+        for patient, encounter in visits:
+            if (patient, None) in protected or (patient, encounter) in protected:
+                held.add((patient, day, encounter))
+    return held
 
 
 def billing_held(practice, patient_id, day, encounter, *, preview=False, actor=None, request_id=None):

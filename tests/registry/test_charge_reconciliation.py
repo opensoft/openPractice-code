@@ -178,6 +178,35 @@ class ChargeReconciliationTest(TestCase):
         self.assertEqual(self._fact("second", encounter_ref="new-encounter"), original)
         self.assertEqual(self._fact("another-day", service_on="2026-03-18"), CLEAR)
 
+    def test_bulk_preview_matches_individual_holds_without_writes(self):
+        self.patients["role-b"].update(active=False, deactivation_reason="duplicate")
+        self._held(self._fact("corrected", encounter_ref="original", event="corrected"))
+        day = "2026-03-18"
+        self.db.executemany(
+            """INSERT INTO `tabRegistry Charge Reconciliation`
+                (name, practice, kind, patient_a, patient_b, service_on, state) VALUES (?,?,?,?,?,?,?)""",
+            [("active", "clinic", "same_date", "patient-2", "patient-3", day, "held"),
+             ("other", "elsewhere", "same_date", "patient-4", "patient-5", day, "held"),
+             ("released", "clinic", "same_date", "patient-6", "patient-7", day, "released"),
+             ("yesterday", "clinic", "same_date", "patient-8", "patient-9", DAY, "held")],
+        )
+        checks = [("role-a", day, "original"), ("role-a", day, "different"), ("role-b", day, "original")]
+        checks.extend((f"patient-{i}", day, f"visit-{i}") for i in range(97))
+        expected = {item for item in checks if self.charges.billing_held("clinic", *item, preview=True)}
+        self.assertEqual(expected, {checks[0], checks[5], checks[6]})
+        sql = self.charges.frappe.db.sql
+        sql.reset_mock()
+        self.audit.read_event_after.reset_mock()
+        changes = self.db.total_changes
+        self.assertEqual(self.charges.preview_holds("clinic", []), set())
+        sql.assert_not_called()
+        self.assertEqual(self.charges.preview_holds("clinic", checks), expected)
+        self.assertEqual(sql.call_count, 1)
+        self.assertEqual(self.audit.read_event_after.call_count, 1)
+        self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.charges.preview_holds("clinic", [*checks, ("patient-8", DAY, "prior")]),
+                         expected | {("patient-8", DAY, "prior")})
+
     def test_void_rebill_follows_the_encounter_across_a_new_reference_and_service_date(self):
         self.patients["role-b"].update(active=False, deactivation_reason="duplicate")
         held = self._fact("correction", encounter_ref="original", event="corrected")

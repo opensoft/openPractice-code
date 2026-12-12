@@ -58,6 +58,8 @@ class SignedHandoffTest(TestCase):
         self.enterContext(patch.object(sessions.lifecycle, "allows_activity", return_value=True))
         self.enterContext(patch.object(desk_billing, "resolve_staff_actor"))
         self.roster = self.enterContext(patch.object(desk_billing, "load_site_roster"))
+        self.enterContext(patch.object(sessions.charge_reconciliation, "frappe", self.site))
+        self.site.db.sql.return_value = []
         self.check_charge = self.enterContext(patch.object(
             sessions.charge_reconciliation, "billing_held", return_value=False,
         ))
@@ -121,10 +123,39 @@ class SignedHandoffTest(TestCase):
         self.site.get_doc.assert_not_called()
         self.roster.assert_not_called()
 
+    def test_wrapped_visits_share_a_hold_read_after_documentation_checks(self):
+        ids = {f"synthetic-{i}": f"patient-{i}" for i in range(100)}
+        self.site.conf["open_practice_novitas_registry"]["subscribers"] = ids
+        rows = [dict(stage="wrapped", mode="in-person", day=self.visit.day, time="09:10",
+                     patient_id=pid, appointment_id=f"visit-{i}") for i, pid in enumerate(ids.values())]
+        rows[-1]["mode"] = "telemedicine"
+        rows[-2]["stage"] = "available"
+        self.site.db.sql.return_value = [SimpleNamespace(
+            name="held", patient_a="patient-2", patient_b="patient-3", kind="same_date", service_on=self.visit.day,
+        )]
+
+        def path(visit, day, time, subscriber, case):
+            return None, visit, ({"status": "unsigned"} if visit == "visit-0" else None)
+
+        with patch.object(sessions, "registry_billing_path", side_effect=path):
+            sessions._apply_billing_status(rows, "clinic", "office")
+        self.assertEqual(self.site.db.sql.call_count, 1)
+        query, args = self.site.db.sql.call_args.args
+        self.assertIn("FOR UPDATE", query)
+        self.assertTrue({"clinic", self.visit.day, "patient-1", "patient-97"} <= set(args))
+        self.assertTrue({"patient-0", "patient-98", "patient-99"}.isdisjoint(args))
+        self.assertEqual(rows[0]["documentation_hold"], {"status": "unsigned"})
+        self.assertEqual([i for i, row in enumerate(rows) if row.get("billing_check_required")], [2, 3])
+        self.assertEqual(sum(bool(row.get("can_prepare_mock_billing")) for row in rows), 95)
+        self.check_charge.assert_not_called()
+
     def test_same_day_hold_blocks_stale_preparation_and_hides_billing_action(self):
         self.site.conf["open_practice_mock_unsigned_encounters"].clear()
         self.assertTrue(self.wrap()["can_prepare_mock_billing"])
         self.check_charge.return_value = True
+        self.site.db.sql.return_value = [SimpleNamespace(
+            name="held", patient_a="patient", patient_b="other", kind="same_date", service_on=self.visit.day,
+        )]
         result = sessions.prepare_mock_billing(self.selected, "clinic", "new-hold")
         self.assertIsInstance(result, sessions.charge_reconciliation.BillingHold)
         self.assertIsNone(self.case)

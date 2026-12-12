@@ -236,6 +236,7 @@ def _apply_billing_status(sessions, practice, office):
                 "manual_visit_ref", "subscriber_ref", "service_date", "registry_binding_sha256"],
     )
     by_appointment = {case.source_appointment: case for case in cases}
+    pending = []
     for row in eligible:
         visit = row["appointment_id"]
         case = by_appointment.get(visit)
@@ -256,13 +257,18 @@ def _apply_billing_status(sessions, practice, office):
             if hold:
                 row.update(ready_for_billing=False, documentation_hold=hold)
                 continue
-            if charge_reconciliation.billing_held(
-                practice, row["patient_id"], row["day"], encounter or visit, preview=True,
-            ):
-                row.update(ready_for_billing=False, billing_check_required=True)
-                continue
-            if reason:
-                row.update(manual_billing=True)
+            check = (row["patient_id"], str(row["day"]), encounter or visit)
+            pending.append((row, case, reason, check))
+            continue
+        row.update(can_prepare_mock_billing=True, billing_case_id=case.name)
+
+    held = charge_reconciliation.preview_holds(practice, (entry[3] for entry in pending))
+    for row, case, reason, check in pending:
+        if check in held:
+            row.update(ready_for_billing=False, billing_check_required=True)
+            continue
+        if reason:
+            row.update(manual_billing=True)
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name if case else None)
 
 

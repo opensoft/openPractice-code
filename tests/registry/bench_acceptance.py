@@ -4314,6 +4314,9 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 check_status("foreign biller cannot open case", other_staff.request("GET", raw_case)[0], (403, 404))
                 raw_list = raw_case.rsplit("/", 1)[0]
                 filters = quote(json.dumps([["name", "=", receipt["billing_case_id"]]]))
+                status, own_listing = registrar.request("GET", raw_list + "?filters=" + filters)
+                check_status("named biller case list", status, 200)
+                assert [row["name"] for row in own_listing["data"]] == [receipt["billing_case_id"]]
                 status, listing = other_staff.request("GET", raw_list + "?filters=" + filters)
                 check_status("foreign biller case list", status, 200)
                 assert listing.get("data") == []

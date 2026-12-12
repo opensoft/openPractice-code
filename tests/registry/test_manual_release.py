@@ -1,10 +1,12 @@
 """Synthetic Frappe document lifecycle, with real case, batch and reconstruction controllers."""
 
+from contextlib import closing
 from copy import deepcopy
 from hashlib import sha256
 from importlib import import_module
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
@@ -290,6 +292,28 @@ class ManualReleaseTests(TestCase):
         self.case.docstatus = 0
         with self.assertRaises(ValueError):
             self.case.validate()
+
+    def test_billing_list_filter_preserves_legacy_rows_without_exposing_linked_cases(self):
+        desk = import_module("open_practice.desk_billing")
+        self.site.conf.pop("open_practice_novitas_registry", None)
+        condition = desk.registry_case_permission_query(ACTOR)
+        # Frappe 16 can bind list filters after adding the permission clause.
+        sql = "SELECT name FROM `tabOpenPractice Billing Case` WHERE name != %(excluded)s AND " + condition
+        statement = sql % {"excluded": "?"}
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("""CREATE TABLE `tabOpenPractice Billing Case` (
+                name TEXT, registry_binding_sha256 TEXT, chart_encounter_ref TEXT,
+                charge_source TEXT, source_appointment TEXT)""")
+            db.executemany("INSERT INTO `tabOpenPractice Billing Case` VALUES (?, ?, ?, ?, ?)", [
+                ("standalone", None, None, None, None),
+                ("legacy", "", "ordinary", "Imported", "old-visit"),
+                ("other", "", "ignored", None, None),
+                ("bound", "a" * 64, "ordinary", None, None),
+                ("linked", "", desk.REGISTRY_FLU_PREFIX + "case", None, None),
+                ("prefix-only", None, desk.REGISTRY_FLU_PREFIX, None, None),
+                ("manual", "", None, "Manual", "visit"),
+            ])
+            self.assertCountEqual(db.execute(statement, ("other",)), [("standalone",), ("legacy",)])
 
     def test_office_access_is_checked_for_a_manual_case_even_without_a_chart(self):
         desk = import_module("open_practice.desk_billing")

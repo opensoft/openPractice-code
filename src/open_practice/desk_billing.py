@@ -130,8 +130,10 @@ def registry_case_permission_query(user=None):
     user = user or frappe.session.user
     table = "`tabOpenPractice Billing Case`"
     binding = f"COALESCE({table}.registry_binding_sha256, '')"
+    # A literal LIKE wildcard collides with Frappe 16 list parameter binding.
     legacy = (
-        f"({binding} = '' AND COALESCE({table}.chart_encounter_ref, '') NOT LIKE '{REGISTRY_FLU_PREFIX}%' "
+        f"({binding} = '' AND "
+        f"SUBSTR(COALESCE({table}.chart_encounter_ref, ''), 1, {len(REGISTRY_FLU_PREFIX)}) != '{REGISTRY_FLU_PREFIX}' "
         f"AND (COALESCE({table}.charge_source, '') != 'Manual' OR COALESCE({table}.source_appointment, '') = ''))"
     )
     config = frappe.conf.get("open_practice_novitas_registry")

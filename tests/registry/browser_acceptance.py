@@ -562,7 +562,7 @@ def verify_guarantor_contact_review(browser):
         click_method(page, "Open patient record", "read_patient")
         instructions = click_method(page, "View guarantor communication instructions", "read_guarantor_communication")
         assert instructions["communication_instructions"][0]["values"]["restrictions"] == ["no_home_mail"]
-        expect(page.get_by_text("guarantor-updated@registry.test", exact=True)).to_be_visible()
+        expect(page.get_by_text("synthetic.guarantor-updated@registry.test", exact=True)).to_be_visible()
         button(page, "Record guarantor instruction").click()
         page.get_by_role("checkbox", name="No voicemail").click()
         field(page, "Instruction source reference", "synthetic-browser-guarantor-consent")

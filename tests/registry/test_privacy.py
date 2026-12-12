@@ -8,9 +8,9 @@ from open_practice.registry.transport import ApiFault
 
 HOME = {"use": "home", "lines": ["10 Synthetic Home Street"], "city": "Denver", "region": "CO",
         "country": "US", "preferred": True, "postal_code": "80202"}
-ALT = {**HOME, "use": "mailing", "lines": ["PO Box 100"]}
+ALT = {**HOME, "use": "mailing", "lines": ["Synthetic PO Box 100"]}
 PHONE = {"use": "mobile", "number": "555-010-0100", "preferred": True}
-EMAIL = {"address": "contact@registry.test"}
+EMAIL = {"address": "synthetic.contact@registry.test"}
 DAY = "2026-01-02"
 
 

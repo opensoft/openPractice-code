@@ -106,7 +106,7 @@ class ExplicitLinkTests(TestCase):
         self.assertEqual(self.peer.patients[linked.ehr_patient[2]]["name"], view["practice"]["name"])
 
     def test_equal_name_after_normalization_still_needs_a_signer(self):
-        self.peer.patients["OC-1"]["name"] = "  ＡNA     Mari\u0301a   EXAMPLE "
+        self.peer.patients["OC-1"]["name"] = "  synthetic-ＡNA     SYNTHETIC-Mari\u0301a   Synthetic-EXAMPLE "
         view = self.preview()
         self.assertNotEqual(view["practice"], view["ehr"])
         self.assertEqual(self.peer.requests, [])
@@ -114,12 +114,12 @@ class ExplicitLinkTests(TestCase):
 
     def test_single_name_and_patient_reported_text_use_the_wire_projection(self):
         self.trial.patients["patient-1"].update(
-            legal_name={"single": "River"}, pronouns="they", gender_identity="Example",
+            legal_name={"single": "Synthetic-River"}, pronouns="they", gender_identity="Example",
         )
-        self.peer.patients["OC-1"]["name"] = "River"
+        self.peer.patients["OC-1"]["name"] = "Synthetic-River"
         self.assertEqual(self.confirm(self.preview())["status"], "active")
         snapshot = self.peer.requests[0]["payload"]["snapshot"]
-        self.assertEqual(snapshot["legal_name"], {"given": ["River"]})
+        self.assertEqual(snapshot["legal_name"], {"given": ["Synthetic-River"]})
         self.assertEqual(snapshot["pronouns"], {"text": "they"})
         self.assertEqual(snapshot["gender_identity"], {"text": "Example"})
 

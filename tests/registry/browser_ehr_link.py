@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
-from ehr_link_fixture import LinkTrial
+from ehr_link_fixture import LinkTrial, synthetic_legal_name
 from ehr_correction_fixture import CorrectionTrial
 from ehr_publication_fixture import PublicationChart, PublicationTrial
 from open_practice.registry.transport import ApiFault, request_payload
@@ -74,6 +74,8 @@ def exercise(browser, trial, width):
     def button(label):
         return page.get_by_role("button", name=label, exact=True)
 
+    original = "Synthetic-Ana Synthetic-María Synthetic-Example"
+
     def compare():
         target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
         target.click()
@@ -82,7 +84,7 @@ def exercise(browser, trial, width):
         expect(target).to_have_value("OC-1")
         button("Compare records").click()
         expect(button("Confirm link")).to_be_disabled()
-        for field in ("Ana María Example", "1990-04-07", "female"):
+        for field in (original, "1990-04-07", "female"):
             values = page.get_by_text(field, exact=True)
             expect(values).to_have_count(2)
             left, right = (values.nth(i).bounding_box() for i in (0, 1))
@@ -102,7 +104,7 @@ def exercise(browser, trial, width):
     compare()
     sign()
     expect(page.get_by_text("Patient linked", exact=True)).to_be_visible()
-    expect(page.get_by_text("Ana María Example", exact=True)).to_have_count(0)
+    expect(page.get_by_text(original, exact=True)).to_have_count(0)
     trial.reopen()
     row, = trial.links.rows()
     assert len(trial.chart.requests) == 1 and row["actor"] == trial.grant.roster_id
@@ -148,11 +150,11 @@ def exercise_delivery(browser, trial, width):
     page.reload()
     expect(page.get_by_role("group", name=re.compile("^Date of birth needs review"))).to_be_visible()
     button("Review date of birth").click()
-    expect(page.get_by_text("Confirm that Ana", exact=False).first).to_be_visible()
+    expect(page.get_by_text("Confirm that Synthetic-Ana Synthetic-María Synthetic-Example", exact=False).first).to_be_visible()
     button("Cancel").click()
     assert len(trial.links.queue()) == 3
     button("Review date of birth").click()
-    trial.edit({"preferred_name": "Updated"})
+    trial.edit({"preferred_name": "Synthetic Updated"})
     button("Send for review").click()
     expect(button("Reload patient record")).to_be_visible()
     expect(button("Review date of birth")).to_have_count(0)
@@ -178,7 +180,8 @@ def exercise_corrections(browser, trial, width):
     chart = trial.chart
     key = trial.link(chart)
     access = chart.access("patient-1")
-    name = {"given": ["Ana", "María"], "family": "Corrected"}
+    name = synthetic_legal_name(corrected=True)
+    corrected = "Synthetic-Ana Synthetic-María Synthetic-Corrected"
     message = chart.request(key, {"legal_name": name})
     assert trial.corrections().receive(message, access=access)["payload"]["result"] == "received"
     errors = []
@@ -191,26 +194,27 @@ def exercise_corrections(browser, trial, width):
     def button(label):
         return page.get_by_role("button", name=label, exact=True)
 
-    expect(page.get_by_role("group", name=re.compile("Correction request.*Ana María Corrected"))).to_be_visible()
+    expect(page.get_by_role("group", name=re.compile("Correction request.*" + re.escape(corrected)))).to_be_visible()
     button("Apply correction").click()
     button("Cancel").click()
     assert not trial.links.queue() and not trial.links.resolutions()
     button("Apply correction").click()
-    trial.move("Changed before approval")
+    trial.move("Synthetic Changed before approval")
     button("Confirm update").click()
     expect(button("Reload patient record")).to_be_visible()
     assert not trial.links.resolutions()
     button("Reload patient record").click()
     button("Apply correction").click()
     button("Confirm update").click()
-    expect(page.get_by_role("heading", name="Ana María Corrected", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name=corrected, exact=True)).to_be_visible()
     assert [r["state"] for r in trial.links.items()] == ["applied"]
     assert trial.publisher().drain(limit=5) == ["applied", "applied"]
     assert chart.applied[key]["legal_name"] == name
+    assert chart.updates[-1]["payload"]["snapshot"]["legal_name"] == name
     assert chart.updates[-1]["payload"]["correction_request_id"] == message["payload"]["request_id"]
     trial.reopen()
     page.reload()
-    expect(page.get_by_role("heading", name="Ana María Corrected", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name=corrected, exact=True)).to_be_visible()
     expect(button("Apply correction")).to_have_count(0)
 
     dob = chart.request(key, {"birth_date": "1991-07-17"}, source="intake_submission")

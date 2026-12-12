@@ -192,8 +192,8 @@ void main() {
     );
     await tester.pumpAndSettle();
     for (final (label, value) in [
-      ('Legal first name', 'Synthetic'),
-      ('Legal last name', 'Patient'),
+      ('Legal first name', 'Synthetic-June'),
+      ('Legal last name', 'Synthetic-Patient'),
       ('Birth date (YYYY-MM-DD)', '1990-12-12'),
     ]) {
       await tester.enterText(
@@ -359,7 +359,7 @@ void main() {
                     'fact_kind': 'email',
                     'active': true,
                     'effective_on': '2026-01-01',
-                    'values': {'address': 'previous@registry.test'},
+                    'values': {'address': 'synthetic.previous@registry.test'},
                   },
                 ],
                 'addresses': [],
@@ -392,8 +392,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       for (final (label, value) in [
-        ('Legal first name', 'Synthetic'),
-        ('Legal last name', 'Linked'),
+        ('Legal first name', 'Synthetic-June'),
+        ('Legal last name', 'Synthetic-Linked'),
         ('Birth date (YYYY-MM-DD)', '1990-12-12'),
       ]) {
         await tester.enterText(
@@ -425,7 +425,7 @@ void main() {
       await tester.tap(find.text('Revise email'));
       await tester.pumpAndSettle();
       for (final (label, value) in [
-        ('Email address', 'revised@registry.test'),
+        ('Email address', 'synthetic.revised@registry.test'),
         ('Effective from (YYYY-MM-DD)', '2026-03-01'),
       ]) {
         final field = find.byWidgetPredicate(
@@ -475,8 +475,8 @@ void main() {
               'patient_id': 'synthetic-patient',
               'revision': revision,
               'legal_name': {
-                'given': ['Synthetic'],
-                'family': 'Patient',
+                'given': ['Synthetic-June'],
+                'family': 'Synthetic-Patient',
               },
               'birth_date': '1990-12-12',
               'administrative_sex': 'unknown',
@@ -496,8 +496,8 @@ void main() {
                     'values': {
                       'address':
                           revision == 'contact-revision' && asOf != '2026-02-01'
-                          ? 'new@registry.test'
-                          : 'old@registry.test',
+                          ? 'synthetic.new@registry.test'
+                          : 'synthetic.old@registry.test',
                     },
                   },
                 ],
@@ -521,7 +521,7 @@ void main() {
             expect(body['fact_id'], 'synthetic-email');
             expect(body['action'], 'revise');
             expect(body['effective_on'], '2026-03-01');
-            expect(body['values'], {'address': 'new@registry.test'});
+            expect(body['values'], {'address': 'synthetic.new@registry.test'});
             revision = 'contact-revision';
             result = {'revision': revision};
           default:
@@ -577,15 +577,15 @@ void main() {
     expect(find.text('Synthetic Preferred'), findsOneWidget);
 
     await tap('Revise email');
-    await enter('Email address', 'new@registry.test');
+    await enter('Email address', 'synthetic.new@registry.test');
     await enter('Effective from (YYYY-MM-DD)', '2026-03-01');
     await tap('Save contact');
-    expect(find.text('new@registry.test'), findsOneWidget);
+    expect(find.text('synthetic.new@registry.test'), findsOneWidget);
 
     await enter('As-of date (YYYY-MM-DD)', '2026-02-01');
     await tap('View date');
-    expect(find.text('old@registry.test'), findsOneWidget);
-    expect(find.text('new@registry.test'), findsNothing);
+    expect(find.text('synthetic.old@registry.test'), findsOneWidget);
+    expect(find.text('synthetic.new@registry.test'), findsNothing);
     expect(find.text('Revise email'), findsNothing);
     expect(commands.length, 2);
     expect(keys.every((key) => key != null && key.isNotEmpty), isTrue);
@@ -836,8 +836,8 @@ void main() {
                       'patient_id': 'old-patient',
                       'active': false,
                       'legal_name': {
-                        'given': ['Synthetic'],
-                        'family': 'Patient',
+                        'given': ['Synthetic-June'],
+                        'family': 'Synthetic-Patient',
                       },
                     },
                 ],
@@ -845,8 +845,8 @@ void main() {
                   'guarantors': [
                     {
                       'legal_name': {
-                        'given': ['Synthetic'],
-                        'family': 'Patient',
+                        'given': ['Synthetic-June'],
+                        'family': 'Synthetic-Patient',
                       },
                       'birth_date': '1990-12-12',
                       'role_kinds': ['guarantor'],
@@ -887,8 +887,8 @@ void main() {
         );
         await tester.pumpAndSettle();
         for (final (label, value) in [
-          ('Legal first name', 'Synthetic'),
-          ('Legal last name', 'Patient'),
+          ('Legal first name', 'Synthetic-June'),
+          ('Legal last name', 'Synthetic-Patient'),
           ('Birth date (YYYY-MM-DD)', '1990-12-12'),
         ]) {
           await tester.enterText(

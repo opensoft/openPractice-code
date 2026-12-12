@@ -16,11 +16,12 @@ from open_practice.ehr_contract import EhrRefusal
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.ehr_review import REVIEW_CAPABILITY
 from open_practice.registry.transport import ApiFault
+from ehr_link_fixture import synthetic_legal_name
 from ehr_correction_fixture import CorrectionChart, CorrectionJournal, CorrectionTrial
 
 
 SCHEMA = os.getenv("RATIFIED_PATIENT_LINK_SCHEMA")
-NAME = {"given": ["Ana", "María"], "family": "Corrected"}
+NAME = synthetic_legal_name(corrected=True)
 DOB = "1990-04-08"
 PATIENT = "patient-1"
 
@@ -65,6 +66,32 @@ class CorrectionTests(TestCase):
         self.assertEqual(self.t.deliver_last(), "identity_review")
         return self.chart.compare(self.key)
 
+    def test_registry_and_peer_use_marked_synthetic_correction_fields(self):
+        original = self.read()[0]["legal_name"]
+        snapshot = self.chart.requests[0]["payload"]["snapshot"]
+        self.assertTrue(snapshot["legal_name"] == original)
+        self.assertTrue(self.chart.patients["OC-1"]["name"] == " ".join(
+            [*original["given"], original["family"]]
+        ))
+        self.submit()
+        self.restart()
+        item = self.pending()
+        current = item["current"]["legal_name"]
+        proposed = item["proposed"]["legal_name"]
+        self.assertTrue(current == original and proposed == NAME)
+        self.assertTrue(len(current["given"]) == 2 and current["given"] == proposed["given"])
+        self.assertTrue(current["family"] != proposed["family"])
+        for label, identity in (("current", current), ("requested", proposed)):
+            with self.subTest(source=label):
+                self.assertTrue(all(part.startswith("Synthetic-") for part in [
+                    *identity["given"], identity["family"],
+                ]))
+        alternative = snapshot["confidential_communication"]
+        lines = alternative["alternate_address"]["lines"]
+        self.assertTrue(lines and all("Synthetic" in line for line in lines))
+        telecom = alternative["alternate_telecom"]
+        self.assertTrue(telecom and all(t["value"].startswith("synthetic.") for t in telecom))
+
     def test_staff_misspelling_is_only_received_until_explicit_approval(self):
         before = self.read()
         chart = deepcopy(self.chart.patients)
@@ -80,7 +107,7 @@ class CorrectionTests(TestCase):
         self.assertEqual(self.submit(), ack)
         item = self.pending()
         self.assertEqual((item["age_seconds"], item["tier"], item["source"]), (0, 2, "ehr_staff_edit"))
-        self.assertEqual(item["current"]["legal_name"]["family"], "Example")
+        self.assertEqual(item["current"]["legal_name"]["family"], "Synthetic-Example")
         self.assertEqual(item["proposed"], {"legal_name": NAME})
         self.assertNotIn("birth_date", item["current"])
         self.assertNotIn("never-send", str(item))
@@ -145,7 +172,7 @@ class CorrectionTests(TestCase):
         self.restart()
         for original in (self.request, {**self.request, "message_id": str(uuid4())}):
             change = deepcopy(original)
-            change["payload"]["proposed"]["legal_name"]["family"] = "Different"
+            change["payload"]["proposed"]["legal_name"]["family"] = "Synthetic-Different"
             with self.assertRaises(EhrRefusal):
                 self.submit(change)
         self.assertEqual(self.pending()["age_seconds"], 4800)
@@ -218,7 +245,7 @@ class CorrectionTests(TestCase):
         item, = self.t.links.items()
         self.assertEqual((item["state"], item["reason"]), ("closed_unapplied", reason))
         self.assertFalse(self.t.links.resolutions())
-        self.assertEqual(self.read()[0]["legal_name"]["family"], "Example")
+        self.assertEqual(self.read()[0]["legal_name"]["family"], "Synthetic-Example")
 
     def test_supersession_during_review_closes_unapplied(self):
         self.hold()
@@ -248,11 +275,11 @@ class CorrectionTests(TestCase):
                     {"comparison": "not-a-ticket"}, {"decline_reason": "insufficient_evidence"}):
             with self.assertRaises((ApiFault, RegistryAccessDenied)):
                 self.service.decide({**decision, **bad})
-        self.t.move("Different home")
+        self.t.move("Synthetic Different home")
         with self.assertRaises(ApiFault):
             self.service.decide(decision)
         self.assertFalse(self.t.links.resolutions())
-        self.assertEqual(self.read()[0]["legal_name"]["family"], "Example")
+        self.assertEqual(self.read()[0]["legal_name"]["family"], "Synthetic-Example")
 
     def test_missing_authority_and_unassigned_rosters_cannot_view_or_decide(self):
         self.submit()
@@ -347,13 +374,13 @@ class CorrectionTests(TestCase):
         self.submit()
         decision = self.decision()
         patient, version = self.read()
-        self.t.save({**patient, "legal_name": {"single": "Different"}})
+        self.t.save({**patient, "legal_name": {"single": "Synthetic-Different"}})
         self.assertEqual(self.read()[0]["revision"], patient["revision"])
         self.assertEqual(self.read()[1], version)
         with self.assertRaises(ApiFault):
             self.service.decide(decision)
-        self.assertEqual(self.read()[0]["legal_name"], {"single": "Different"})
-        self.assertEqual(self.pending()["current"]["legal_name"], {"single": "Different"})
+        self.assertEqual(self.read()[0]["legal_name"], {"single": "Synthetic-Different"})
+        self.assertEqual(self.pending()["current"]["legal_name"], {"single": "Synthetic-Different"})
         self.assertFalse(self.t.links.resolutions())
 
     def test_a_linked_party_cannot_decide_their_own_correction(self):
@@ -434,17 +461,17 @@ class CorrectionTests(TestCase):
         self.assertFalse(self.t.links.queue())
 
     def test_one_name_and_coded_audit_use_the_normal_patient_and_party_update(self):
-        self.submit(self.chart.request(self.key, {"legal_name": {"family": "Mononym"}}))
-        self.assertEqual(self.pending()["proposed"]["legal_name"], {"single": "Mononym"})
+        self.submit(self.chart.request(self.key, {"legal_name": {"family": "Synthetic-Mononym"}}))
+        self.assertEqual(self.pending()["proposed"]["legal_name"], {"single": "Synthetic-Mononym"})
         self.decide()
         item, = self.t.links.items()
         audit = json.loads(self.t.tokens.cipher.decrypt(item["audit"]))
-        self.assertEqual(audit["before"]["legal_name"]["family"], "Example")
-        self.assertEqual(audit["after"]["legal_name"], {"single": "Mononym"})
+        self.assertEqual(audit["before"]["legal_name"]["family"], "Synthetic-Example")
+        self.assertEqual(audit["after"]["legal_name"], {"single": "Synthetic-Mononym"})
         self.assertEqual(audit["reason"], "verified_correction")
         self.assertNotIn("Mononym", str(item))
         self.assertEqual(self.t.deliver_last(), "applied")
-        self.assertEqual(self.chart.applied[self.key]["legal_name"], {"given": ["Mononym"]})
+        self.assertEqual(self.chart.applied[self.key]["legal_name"], {"given": ["Synthetic-Mononym"]})
 
     def test_receipt_write_failure_cannot_leave_orphan_work(self):
         with patch.object(self.t.links, "remember", side_effect=OSError()):

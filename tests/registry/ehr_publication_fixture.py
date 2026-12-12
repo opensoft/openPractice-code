@@ -398,19 +398,19 @@ class PublicationTrial(LinkTrial):
         for kind, values, start, end in (
             ("postal_address", self.address("1 Synthetic Way"), "2026-01-01", None),
             ("phone", {"use": "mobile", "number": "303-555-0100", "preferred": True}, "2026-01-01", None),
-            ("email", {"address": "person@example.invalid"}, "2026-01-01", None),
-            ("email", {"address": "never-send@example.invalid"}, "2025-12-01", "2026-01-31"),
-            ("email", {"address": "future-never-send@example.invalid"}, "2026-02-15", None),
+            ("email", {"address": "synthetic.person@example.invalid"}, "2026-01-01", None),
+            ("email", {"address": "synthetic.never-send@example.invalid"}, "2025-12-01", "2026-01-31"),
+            ("email", {"address": "synthetic.future-never-send@example.invalid"}, "2026-02-15", None),
         ):
             self.append(self.patients["patient-1"], new_version(
                 [], kind, kind + start, start, end, active=True, values=contacts.parse_values(kind, values),
             ))
         self.directive("party-1", ["no_home_mail", "no_voicemail"], {
-            "postal_address": self.address("PO Box 123", "mailing"),
-            "email": {"address": "alternate@example.invalid"},
+            "postal_address": self.address("Synthetic PO Box 123", "mailing"),
+            "email": {"address": "synthetic.alternate@example.invalid"},
         })
         self.directive("party-1", ["no_email"], {}, exempt=True)
-        self.directive("linked-party", ["no_text_messages"], {"email": {"address": "never-send@example.invalid"}})
+        self.directive("linked-party", ["no_text_messages"], {"email": {"address": "synthetic.never-send@example.invalid"}})
 
     def reopen(self):
         self.close()

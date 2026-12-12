@@ -61,22 +61,22 @@ class PublicationTests(TestCase):
         self.assertEqual(snapshot["pronouns"], {"text": "she"})
         self.assertEqual(snapshot["gender_identity"], {"text": "Synthetic"})
         self.assertEqual(snapshot["administrative_status"], "active")
-        self.assertEqual(snapshot["legal_name"]["family"], "Example")
+        self.assertEqual(snapshot["legal_name"]["family"], "Synthetic-Example")
         self.assertNotIn("never-send", str(payload))
         self.assertFalse({"coverage", "coverages", "guarantor", "balance", "notes"} & snapshot.keys())
 
     def test_link_and_updates_use_current_patient_instructions_and_only_inherit_restrictions(self):
         first = self.peer.requests[0]["payload"]["snapshot"]
         self.assertNotIn("never-send", str(first))
-        self.trial.edit({"preferred_name": "Annie"})
+        self.trial.edit({"preferred_name": "Synthetic Annie"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         policy = self.peer.applied[self.key]["confidential_communication"]
         self.assertEqual(policy, first["confidential_communication"])
         self.assertEqual(policy["restrictions"], ["no_home_mail", "no_text_messages", "no_voicemail"])
-        self.assertEqual(policy["alternate_address"]["lines"], ["PO Box 123"])
-        self.assertEqual(policy["alternate_telecom"], [{"system": "email", "value": "alternate@example.invalid"}])
-        self.assertEqual(self.peer.destination(self.key, "postal_mail")["lines"], ["PO Box 123"])
-        self.assertEqual(self.peer.destination(self.key, "email")["address"], "alternate@example.invalid")
+        self.assertEqual(policy["alternate_address"]["lines"], ["Synthetic PO Box 123"])
+        self.assertEqual(policy["alternate_telecom"], [{"system": "email", "value": "synthetic.alternate@example.invalid"}])
+        self.assertEqual(self.peer.destination(self.key, "postal_mail")["lines"], ["Synthetic PO Box 123"])
+        self.assertEqual(self.peer.destination(self.key, "email")["address"], "synthetic.alternate@example.invalid")
         self.assertIsNone(self.peer.destination(self.key, "voicemail"))
         self.assertIsNone(self.peer.destination(self.key, "text_message"))
 
@@ -103,14 +103,14 @@ class PublicationTests(TestCase):
 
         previous = self.trial.patient("practice", "patient-1")
         with patch.object(store, "enqueue_update", fail_second), self.assertRaises(RuntimeError):
-            self.trial.edit({"preferred_name": "Unsaved"})
+            self.trial.edit({"preferred_name": "Synthetic Unsaved"})
         self.trial.reopen()
         self.assertEqual(self.trial.patient("practice", "patient-1"), previous)
         self.assertEqual(self.trial.links.queue(), [])
 
     def test_offline_peer_is_never_called_by_edit_and_lost_reply_reuses_the_exact_message(self):
         with patch.object(self.peer, "access", side_effect=AssertionError("No inline peer access")):
-            self.trial.edit({"preferred_name": "First"})
+            self.trial.edit({"preferred_name": "Synthetic First"})
         key = self.trial.links.queue()[0]["message_id"]
         process = self.peer.publish
 
@@ -123,28 +123,28 @@ class PublicationTests(TestCase):
         self.trial.reopen()
         self.assertEqual(self.trial.publisher().deliver(key), "duplicate")
         self.assertEqual(self.peer.updates[0], self.peer.updates[1])
-        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "First")
+        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Synthetic First")
         self.assertEqual(len(self.trial.links.acks()), 1)
 
     def test_version_eight_before_seven_and_republication_ignore_provenance(self):
         for version in range(2, 9):
-            self.trial.edit({"preferred_name": f"Name {version}"})
+            self.trial.edit({"preferred_name": f"Synthetic Name {version}"})
         seven, eight = self.trial.links.queue()[-2:]
         self.assertEqual(self.pub.deliver(eight["message_id"]), "applied")
         self.assertEqual(self.pub.deliver(seven["message_id"]), "stale")
-        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Name 8")
+        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Synthetic Name 8")
         message = deepcopy(self.peer.updates[0])
         message["message_id"] = str(uuid4())
         message["payload"]["provenance"]["reason"] = "republish_after_review"
         self.assertEqual(self.peer.publish(message)["payload"]["result"], "duplicate")
         message["message_id"] = str(uuid4())
-        message["payload"]["snapshot"]["preferred_name"] = "Different"
+        message["payload"]["snapshot"]["preferred_name"] = "Synthetic Different"
         self.assertEqual(self.peer.publish(message)["payload"]["reject_reason"], "version_content_conflict")
-        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Name 8")
+        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Synthetic Name 8")
         self.assertEqual([r["result"] for r in self.trial.links.acks()], ["applied", "stale"])
 
     def test_retry_budget_creates_one_roster_owned_work_item_and_no_health_data_in_alerts(self):
-        self.trial.edit({"preferred_name": "Sensitive example"})
+        self.trial.edit({"preferred_name": "Synthetic Sensitive example"})
         key = self.trial.links.queue()[0]["message_id"]
         with patch.object(self.peer, "publish", side_effect=TimeoutError("never-send")) as worker:
             self.assertEqual([self.pub.deliver(key) for _ in range(4)], ["pending", "pending", "work", "skipped"])
@@ -157,12 +157,12 @@ class PublicationTests(TestCase):
         self.assertNotIn("never-send", str(alerts))
 
     def test_an_edit_can_commit_while_the_receiver_is_unresponsive(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         key = self.trial.links.queue()[0]["message_id"]
 
         def slow_receiver(message):
             self.assertFalse(self.trial.links.db.in_transaction)
-            self.trial.edit({"preferred_name": "Second"})
+            self.trial.edit({"preferred_name": "Synthetic Second"})
             raise TimeoutError()
 
         with patch.object(self.peer, "publish", slow_receiver):
@@ -170,11 +170,11 @@ class PublicationTests(TestCase):
         self.assertEqual([r["version"] for r in self.trial.links.queue()], [2, 3])
         self.assertEqual(self.trial.deliver_last(), "applied")
         self.assertEqual(self.pub.deliver(key), "stale")
-        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Second")
+        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Synthetic Second")
 
     def test_revocation_suppresses_both_queued_messages_and_failed_retries(self):
-        self.trial.edit({"preferred_name": "First"})
-        self.trial.edit({"preferred_name": "Next"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
+        self.trial.edit({"preferred_name": "Synthetic Next"})
         first, second = self.trial.links.queue()
         with patch.object(self.peer, "publish", side_effect=TimeoutError()):
             self.assertEqual(self.pub.deliver(first["message_id"]), "pending")
@@ -182,7 +182,7 @@ class PublicationTests(TestCase):
         self.trial.reopen()
         for row in (first, second):
             self.assertEqual(self.trial.publisher().deliver(row["message_id"]), "skipped")
-        self.trial.edit({"preferred_name": "Newest"})
+        self.trial.edit({"preferred_name": "Synthetic Newest"})
         self.assertEqual([row["state"] for row in self.trial.links.queue()], ["suppressed", "suppressed"])
         self.assertFalse(self.peer.updates)
 
@@ -200,7 +200,7 @@ class PublicationTests(TestCase):
         self.assertEqual(self.trial.links.queue()[0]["state"], "suppressed")
 
     def test_an_expired_worker_lease_reuses_the_original_envelope_after_restart(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         key = self.trial.links.queue()[0]["message_id"]
         reserved, _, _ = self.pub._reserve(key)
         self.assertEqual(self.pub.deliver(key), "skipped")
@@ -223,7 +223,7 @@ class PublicationTests(TestCase):
         self.assertEqual(len(self.trial.links.acks()), 1)
 
     def test_acknowledgments_are_bound_to_dispatch_subject_version_and_content(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         access = self.peer.access("patient-1")
         ack = self.peer.publish(self.peer.updates[0])
@@ -248,7 +248,7 @@ class PublicationTests(TestCase):
         self.assertEqual(self.trial.links.entry(self.key)["state"], "identity_review")
         self.assertEqual(self.trial.links.acks()[0]["reason"], "date_of_birth_change_held")
         self.assertEqual(self.pub.patient_alerts("patient-1")[0]["result"], "identity_review")
-        self.trial.edit({"preferred_name": "Not yet published"})
+        self.trial.edit({"preferred_name": "Synthetic Not yet published"})
         self.assertEqual(self.trial.patient("practice", "patient-1")[1], 3)
         self.assertEqual(self.peer.applied[self.key]["birth_date"], "1990-04-07")
         self.assertEqual(len(self.trial.links.queue()), 1)
@@ -269,7 +269,7 @@ class PublicationTests(TestCase):
         self.assertEqual(self.pub.patient_alerts("patient-1")[0]["result"], "blocked")
         self.assertEqual(self.trial.load({"patient_id": "patient-1"})[-1]["values"]["use"], "work")
         self.assertFalse(self.peer.updates)
-        self.trial.move("Corrected", use="mailing")
+        self.trial.move("Synthetic Corrected", use="mailing")
         self.assertEqual(self.trial.deliver_last(), "applied")
         self.assertEqual(self.peer.applied[self.key]["address"][0]["use"], "mailing")
 
@@ -278,7 +278,7 @@ class PublicationTests(TestCase):
         self.trial.links.db.execute("UPDATE updates SET sealed=?", (b"incorrect",))
         self.assertEqual(self.trial.deliver_last(), "skipped")
         self.assertEqual(self.pub.patient_alerts("patient-1")[0]["result"], "work")
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         bad = replace(self.peer.access("patient-1"), digest="0" * 64)
         with patch.object(self.peer, "access", return_value=bad):
             self.assertEqual(self.trial.deliver_last(), "pending")
@@ -288,7 +288,7 @@ class PublicationTests(TestCase):
         original = self.trial.grant
 
         def write(patient):
-            self.trial.save({**patient, "preferred_name": "Denied"})
+            self.trial.save({**patient, "preferred_name": "Synthetic Denied"})
             self.trial.grant = replace(original, active=False)
 
         with self.assertRaises(RegistryAccessDenied):
@@ -311,7 +311,7 @@ class PublicationTests(TestCase):
             Publications(links, max_attempts=1, owner_roster="staff")
 
     def test_stale_and_conflicting_birth_dates_cannot_open_a_hold(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         message = deepcopy(self.peer.updates[0])
         message["payload"]["snapshot"]["birth_date"] = "1990-04-08"
@@ -343,12 +343,12 @@ class PublicationTests(TestCase):
         self.assertNotIn(self.key, self.peer.holds)
         self.assertIsNone(self.peer.destination(self.key, "email"))
         self.assertIsNone(self.peer.destination(self.key, "voicemail"))
-        self.assertEqual(self.peer.destination(self.key, "postal_mail")["lines"], ["PO Box 123"])
+        self.assertEqual(self.peer.destination(self.key, "postal_mail")["lines"], ["Synthetic PO Box 123"])
 
     def test_alternate_conflict_blocks_delivery_including_pending_older_snapshot(self):
-        self.trial.move("New Home")
+        self.trial.move("Synthetic New Home")
         self.pub.edit("patient-1", "patient.communication.update", lambda p: self.trial.directive(
-            p["party_id"], ["no_home_mail"], {"email": {"address": "different@example.invalid"}},
+            p["party_id"], ["no_home_mail"], {"email": {"address": "synthetic.different@example.invalid"}},
         ))
         self.trial.reopen()
         self.assertEqual([job["state"] for job in self.trial.links.queue()], ["suppressed", "blocked"])
@@ -359,7 +359,7 @@ class PublicationTests(TestCase):
     def test_worker_discovers_only_its_route_and_retries_once_per_batch_after_restart(self):
         other = PublicationChart("chart-second", SCHEMA)
         self.trial.link(other)
-        self.trial.move("New home")
+        self.trial.move("Synthetic New home")
         self.trial.edit({"preferred_language": "en"})
         self.trial.reopen()
         worker = self.trial.publisher()
@@ -377,12 +377,12 @@ class PublicationTests(TestCase):
         self.assertEqual([job["state"] for job in self.trial.links.queue()], ["acknowledged"] * 4)
 
     def test_a_valid_ack_for_a_previous_job_cannot_report_success_for_the_next_job(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         unrelated = self.peer.publish(self.peer.updates[0])
-        self.trial.edit({"preferred_name": "Second"})
+        self.trial.edit({"preferred_name": "Synthetic Second"})
         with patch.object(self.peer, "publish", return_value=unrelated):
             self.assertEqual(self.trial.deliver_last(), "pending")
         self.assertEqual(len(self.trial.links.acks()), 1)
         self.assertEqual(self.trial.deliver_last(), "applied")
-        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Second")
+        self.assertEqual(self.peer.applied[self.key]["preferred_name"], "Synthetic Second")

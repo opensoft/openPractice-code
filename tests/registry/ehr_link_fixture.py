@@ -20,6 +20,14 @@ from open_practice.registry.tokens import RegistryTokens
 from open_practice.registry.transport import ApiFault
 
 
+def synthetic_legal_name(*, corrected=False):
+    """Keep both given names when the EHR requests a family-name correction."""
+    return {
+        "given": ["Synthetic-Ana", "Synthetic-María"],
+        "family": "Synthetic-Corrected" if corrected else "Synthetic-Example",
+    }
+
+
 class LinkJournal:
     """One isolated practice. Keep cross-references, confirmation and coded outcomes only."""
 
@@ -214,7 +222,7 @@ class ChartDouble:
         self.schema = schema
         self.patients = {"OC-1": {
             "issuer": issuer, "namespace": "openchart", "id": "OC-1", "revision": "rev-1",
-            "name": "Ana María Example", "birth_date": "1990-04-07", "administrative_sex": "female",
+            "name": "Synthetic-Ana Synthetic-María Synthetic-Example", "birth_date": "1990-04-07", "administrative_sex": "female",
         }}
         self.requests = []
         self.replies = {}
@@ -315,14 +323,14 @@ class LinkTrial:
         self.path = folder / "synthetic.sqlite"
         self.links = LinkJournal(self.path)
         self.tokens = RegistryTokens(token_bytes(32))
-        self.user = "registrar@example.invalid"
+        self.user = "synthetic.registrar@example.invalid"
         self.grant = RegistryGrant(
             self.user, "registrar-1", "staff-1", "practice", "registrar", "human",
             frozenset({"patient.read", LINK_CAPABILITY}), frozenset({"office"}), True,
         )
         self.patients = {"patient-1": {
             "patient_id": "patient-1", "office_id": "office", "practice_id": "practice",
-            "legal_name": {"given": ["Ana", "María"], "family": "Example"},
+            "legal_name": synthetic_legal_name(),
             "birth_date": "1990-04-07", "administrative_sex": "female", "active": True,
             "revision": "revision-a", "guarantor": {"party_id": "never-send"},
             "coverages": [{"plan": "private"}], "notes": "never-send",

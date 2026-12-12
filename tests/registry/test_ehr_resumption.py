@@ -61,7 +61,7 @@ class ResumptionTests(TestCase):
                 "review_id": alert["review_id"], "demographic_version": alert["version"]}
 
     def test_confirm_three_republishes_four_once_and_a_second_birth_date_opens_new_review(self):
-        self.trial.edit({"preferred_name": "First"})
+        self.trial.edit({"preferred_name": "Synthetic First"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         ticket = self.hold()
         self.trial.edit({"birth_date": "1990-04-09"})
@@ -89,7 +89,7 @@ class ResumptionTests(TestCase):
 
     def two_in_flight(self, *, same_date=False):
         for version in range(2, 5):
-            self.trial.edit({"preferred_name": f"Version {version}"})
+            self.trial.edit({"preferred_name": f"Synthetic Version {version}"})
             self.assertEqual(self.trial.deliver_last(), "applied")
         self.trial.edit({"birth_date": "1990-04-08"})
         answers = []
@@ -104,7 +104,7 @@ class ResumptionTests(TestCase):
 
             def newer(patient):
                 self.trial.directive(patient["party_id"], ["no_email"], {})
-                self.trial.save({**patient, "preferred_name": "Six",
+                self.trial.save({**patient, "preferred_name": "Synthetic Six",
                                  "birth_date": "1990-04-08" if same_date else "1990-04-09"})
 
             self.pub.edit("patient-1", "patient.update", newer)
@@ -119,7 +119,7 @@ class ResumptionTests(TestCase):
         ticket = self.two_in_flight()
         notice = self.chart.decide(ticket, "confirm")
         self.assertEqual(notice["payload"]["applied_version"], 5)
-        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Version 4")
+        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Synthetic Version 4")
         self.assertIsNone(self.chart.destination(self.key, "email"))
         self.receive(notice)
         self.assertEqual(self.pub.drain(limit=5), ["identity_review"])
@@ -132,7 +132,7 @@ class ResumptionTests(TestCase):
         notice = self.chart.decide(self.chart.compare(self.key), "confirm")
         self.receive(notice)
         self.assertEqual(self.chart.versions[self.key], 6)
-        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Six")
+        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Synthetic Six")
         self.assertIsNotNone(LinkedVisit(self.trial, self.key).active_billing_session())
         self.assertEqual(self.pub.patient_alerts("patient-1"), [])
         self.assertEqual(self.pub.drain(limit=5), [])
@@ -142,7 +142,7 @@ class ResumptionTests(TestCase):
         self.receive(self.chart.decide(ticket, "confirm"))
         self.assertEqual(self.chart.versions[self.key], 5)
         self.assertEqual(self.pub.drain(limit=5), ["applied"])
-        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Six")
+        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Synthetic Six")
 
     def test_no_applied_version_republishes_same_version_under_a_new_id(self):
         ticket = self.hold()
@@ -160,14 +160,14 @@ class ResumptionTests(TestCase):
 
     def test_initial_review_also_catches_up_after_a_local_edit(self):
         other = PublicationChart("second-ehr", SCHEMA)
-        other.patients["OC-1"]["name"] = "Different Name"
+        other.patients["OC-1"]["name"] = "Synthetic Different Name"
         key = self.trial.link(other)
-        self.trial.edit({"preferred_name": "Since comparison"})
+        self.trial.edit({"preferred_name": "Synthetic Since comparison"})
         pub = self.trial.publisher(other)
         notice = other.resolve(key, "confirmed")
         pub.reviews.receive(notice, access=other.access("patient-1"))
         self.assertEqual(pub.drain(limit=2), ["applied"])
-        self.assertEqual(other.applied[key]["preferred_name"], "Since comparison")
+        self.assertEqual(other.applied[key]["preferred_name"], "Synthetic Since comparison")
         self.assertEqual(other.updates[0]["payload"]["provenance"]["reason"], "republish_after_review")
         self.assertEqual(self.pub.drain(limit=2), ["applied"])
 
@@ -182,7 +182,7 @@ class ResumptionTests(TestCase):
         })
         with self.assertRaises(EhrRefusal):
             self.receive(late)
-        self.trial.edit({"preferred_name": "Changed"})
+        self.trial.edit({"preferred_name": "Synthetic Changed"})
         self.trial.edit({"birth_date": "1990-04-08"})
         self.assertIsNone(self.trial.links.active(self.key))
         self.assertEqual(self.pub.drain(limit=10), [])
@@ -191,11 +191,11 @@ class ResumptionTests(TestCase):
 
     def test_authorized_correction_publishes_only_latest_and_closes_staff_work(self):
         notice = self.rejected()
-        self.trial.edit({"preferred_name": "Updated"})
+        self.trial.edit({"preferred_name": "Synthetic Updated"})
         self.trial.edit({"birth_date": "1990-04-07"})
         self.receive(notice)
         self.assertEqual(self.pub.drain(limit=5), ["applied"])
-        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Updated")
+        self.assertEqual(self.chart.applied[self.key]["preferred_name"], "Synthetic Updated")
         self.assertEqual(self.chart.versions[self.key], 4)
         self.assertEqual(self.chart.updates[-1]["payload"]["provenance"]["reason"], "staff_correction")
         self.assertEqual(self.pub.patient_alerts("patient-1"), [])
@@ -231,7 +231,7 @@ class ResumptionTests(TestCase):
                 self.pub.reviews.reassert({**request, key: str(uuid4())})
         with self.assertRaises(ApiFault):
             self.pub.reviews.reassert({**request, "birth_date": "1990-04-07"})
-        self.trial.move("Other Home")
+        self.trial.move("Synthetic Other Home")
         with self.assertRaises(ApiFault):
             self.pub.reviews.reassert(request)
         self.assertEqual(len(self.trial.links.queue()), 1)
@@ -239,7 +239,7 @@ class ResumptionTests(TestCase):
 
     def test_false_version_subject_review_or_sender_cannot_resume(self):
         ticket = self.hold()
-        self.trial.edit({"preferred_name": "Never dispatched"})
+        self.trial.edit({"preferred_name": "Synthetic Never dispatched"})
         notice = self.chart.decide(ticket, "confirm")
         for key, bad in (("review_id", str(uuid4())), ("applied_version", 1),
                          ("applied_version", 3), ("applied_version", 2.0)):
@@ -260,7 +260,7 @@ class ResumptionTests(TestCase):
 
     def test_failure_between_decision_and_queue_rolls_back_both_and_receipt(self):
         ticket = self.hold()
-        self.trial.move("New address")
+        self.trial.move("Synthetic New address")
         notice = self.chart.decide(ticket, "confirm")
         with patch.object(self.trial.links, "enqueue_update", side_effect=OSError()):
             with self.assertRaises(OSError):
@@ -270,7 +270,7 @@ class ResumptionTests(TestCase):
         self.assertEqual(len(self.trial.links.events()), 1)
         self.receive(notice)
         self.assertEqual(self.pub.drain(limit=3), ["applied"])
-        self.assertEqual(self.chart.applied[self.key]["address"][0]["lines"], ["New address"])
+        self.assertEqual(self.chart.applied[self.key]["address"][0]["lines"], ["Synthetic New address"])
 
     def test_rejection_must_name_exact_held_versions_for_this_review(self):
         self.two_in_flight()
@@ -286,7 +286,7 @@ class ResumptionTests(TestCase):
 
     def test_confirmation_and_terminal_transition_race_across_connections(self):
         ticket = self.hold()
-        self.trial.edit({"preferred_name": "Updated"})
+        self.trial.edit({"preferred_name": "Synthetic Updated"})
         notice = self.chart.decide(ticket, "confirm")
         start = Barrier(2, timeout=8)
 
@@ -315,7 +315,7 @@ class ResumptionTests(TestCase):
 
     def test_revocation_between_confirmation_and_dispatch_cancels_republication(self):
         ticket = self.hold()
-        self.trial.move("Latest")
+        self.trial.move("Synthetic Latest")
         notice = self.chart.decide(ticket, "confirm")
         self.receive(notice)
         self.assertEqual(self.trial.links.queue()[-1]["state"], "pending")
@@ -347,7 +347,7 @@ class ResumptionTests(TestCase):
     def test_confirmation_with_new_message_id_is_obsolete_and_late_ack_cannot_reopen(self):
         ticket = self.hold()
         delayed = self.chart.publish(self.chart.updates[0])
-        self.trial.move("Different")
+        self.trial.move("Synthetic Different")
         notice = self.chart.decide(ticket, "confirm")
         self.receive(notice)
         self.restart()
@@ -361,7 +361,7 @@ class ResumptionTests(TestCase):
 
     def test_superseded_while_held_does_not_advance_or_republish(self):
         ticket = self.hold()
-        self.trial.edit({"preferred_name": "Pending"})
+        self.trial.edit({"preferred_name": "Synthetic Pending"})
         notice = self.chart.decide(ticket, "confirm")
         self.trial.links.db.execute("UPDATE links SET state='superseded' WHERE link_id=?", (self.key,))
         self.assertEqual(self.receive(notice)["payload"]["reject_reason"], "link_superseded")
@@ -406,14 +406,14 @@ class ResumptionTests(TestCase):
 
     def test_projection_must_match_the_version_shown_to_staff(self):
         self.rejected()
-        self.trial.move("New address")
+        self.trial.move("Synthetic New address")
         with self.assertRaises(ApiFault) as exc:
             self.pub.patient_alerts("patient-1", expected_version=2)
         self.assertEqual(exc.exception.code, "stale_revision")
 
     def test_failed_receipt_commit_rolls_back_decision_and_inserted_message(self):
         ticket = self.hold()
-        self.trial.move("Changed")
+        self.trial.move("Synthetic Changed")
         notice = self.chart.decide(ticket, "confirm")
         with patch.object(self.trial.links, "remember", side_effect=OSError()):
             with self.assertRaises(OSError):
@@ -426,7 +426,7 @@ class ResumptionTests(TestCase):
 
     def test_earlier_worker_lease_is_cancelled_when_the_current_snapshot_is_republished(self):
         self.trial.edit({"birth_date": "1990-04-08"})
-        self.trial.move("During review")
+        self.trial.move("Synthetic During review")
         one, two = self.trial.links.queue()
         self.assertIsNotNone(self.pub._reserve(two["message_id"]))
         self.assertEqual(self.pub.deliver(one["message_id"]), "identity_review")
@@ -434,4 +434,4 @@ class ResumptionTests(TestCase):
         self.assertEqual(self.trial.links.queue()[1]["state"], "suppressed")
         self.assertEqual(self.pub.deliver(two["message_id"]), "skipped")
         self.assertEqual(self.pub.drain(limit=5), ["applied"])
-        self.assertEqual(self.chart.applied[self.key]["address"][0]["lines"], ["During review"])
+        self.assertEqual(self.chart.applied[self.key]["address"][0]["lines"], ["Synthetic During review"])

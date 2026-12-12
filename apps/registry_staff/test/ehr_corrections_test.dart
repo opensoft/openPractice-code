@@ -16,11 +16,11 @@ void main() {
     'overdue': true,
     'age_seconds': 90001,
     'current': {
-      'legal_name': {'single': 'Example'},
+      'legal_name': {'single': 'Synthetic-Example'},
       'birth_date': '1990-04-07',
     },
     'proposed': {
-      'legal_name': {'single': 'Corrected'},
+      'legal_name': {'single': 'Synthetic-Corrected'},
       'birth_date': '1990-04-08',
     },
   };
@@ -73,8 +73,8 @@ void main() {
     'confirm and cancel are explicit and the decision contains only references',
     (tester) async {
       await render(tester);
-      expect(find.text('Current · Example'), findsOneWidget);
-      expect(find.text('Requested · Corrected'), findsOneWidget);
+      expect(find.text('Current · Synthetic-Example'), findsOneWidget);
+      expect(find.text('Requested · Synthetic-Corrected'), findsOneWidget);
       await tester.tap(find.text('Apply correction'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Requested · 1990-04-08'), findsNWidgets(2));

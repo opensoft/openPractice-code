@@ -1241,7 +1241,7 @@ if __name__ == PROBE_MODULE:
             privacy.change(identity, action="create", effective_on="2025-01-01", effective_through=None,
                            fact_id=None, values={"restrictions": ["no_email", "no_home_mail"],
                                                 "alternate_channels": {"postal_address": {
-                                                    "use": "mailing", "lines": ["PO Box 345"], "city": "Denver",
+                                                    "use": "mailing", "lines": ["Synthetic PO Box 345"], "city": "Denver",
                                                     "region": "CO", "postal_code": "80202",
                                                     "country": "US", "preferred": True,
                                                 }},
@@ -1273,7 +1273,7 @@ if __name__ == PROBE_MODULE:
                 assert "mistake_description" not in value
                 if row.status == "ready_for_delivery":
                     assert value["channel"] == "postal_mail"
-                    assert value["destination"]["lines"] == ["PO Box 345"]
+                    assert value["destination"]["lines"] == ["Synthetic PO Box 345"]
                 else:
                     assert "channel" not in value and "destination" not in value
             audit.verify_practice(practice)
@@ -1408,7 +1408,7 @@ if __name__ == PROBE_MODULE:
                 insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=site_office,
                                party=party, active=1, administrative_sex="unknown", revision_token="synthetic-initial")
             insert_fixture(frappe, "Registry Guarantor Account", SAFE_GUARANTOR + "-account", practice=practice,
-                           party=SAFE_GUARANTOR, contact_kind="email", contact_value="linked-guarantor@registry.test")
+                           party=SAFE_GUARANTOR, contact_kind="email", contact_value="synthetic.linked-guarantor@registry.test")
             insert_fixture(frappe, "Registry Guarantor Assignment", SAFE_GUARANTOR + "-assignment",
                            practice=practice, patient=SAFE_CHILD, guarantor_party=SAFE_GUARANTOR,
                            relationship="parent", account_ref=SAFE_GUARANTOR + "-account", effective_on="2025-01-01")
@@ -1450,7 +1450,7 @@ if __name__ == PROBE_MODULE:
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             values = {"restrictions": ["no_home_mail", "no_email"], "source_ref": "synthetic-roster-direction",
                       "alternate_channels": {"postal_address": {
-                          "use": "mailing", "lines": ["PO Box 451"], "city": "Denver",
+                          "use": "mailing", "lines": ["Synthetic PO Box 451"], "city": "Denver",
                           "region": "CO", "postal_code": "80202", "country": "US", "preferred": True,
                       }}}
             insert_fixture(frappe, "Registry Communication Version", LINKED_POLICY, practice=practice,
@@ -2172,7 +2172,7 @@ if __name__ == PROBE_MODULE:
             versions = frappe.get_all("Registry Communication Version", filters={"practice": practice, "party": GUARANTOR},
                                       fields=["fact_id", "effective_on", "values_json"])
             assert len(versions) == 5
-            assert sum("PO Box 100" in row.values_json for row in versions) == 1
+            assert sum("Synthetic PO Box 100" in row.values_json for row in versions) == 1
             holds = frappe.get_all("Registry Contact Hold", filters={"practice": practice, "patient": GUARANTOR_CHILD},
                                    fields=["owner_roster", "recipient_party", "state"])
             assert len(holds) == 3
@@ -2221,7 +2221,7 @@ if __name__ == PROBE_MODULE:
             assigned = frappe.get_doc("Registry Guarantor Assignment", {"practice": practice, "patient": patient_id})
             account = frappe.get_doc("Registry Guarantor Account", assigned.account_ref)
             assert account.party == assigned.guarantor_party
-            assert account.contact_kind == "email" and account.contact_value == "parent@registry.test"
+            assert account.contact_kind == "email" and account.contact_value == "synthetic.parent@registry.test"
             assert frappe.db.count("Registry Guarantor Account", {"practice": practice, "party": account.party}) == 1
             originals = frappe.get_all("Registry Guarantor Assignment", filters={
                 "practice": practice, "guarantor_party": account.party, "patient": ["!=", patient_id],
@@ -2255,7 +2255,7 @@ if __name__ == PROBE_MODULE:
             assert parent.effective_through is None
             account = frappe.get_doc("Registry Guarantor Account", parent.account_ref)
             assert (account.party, account.contact_kind, account.contact_value) == (
-                parent.guarantor_party, "email", "parent@registry.test",
+                parent.guarantor_party, "email", "synthetic.parent@registry.test",
             )
             assert frappe.db.get_value("Registry Guarantor Account", self_signed.account_ref, "party") == (
                 self_signed.guarantor_party
@@ -6030,7 +6030,7 @@ def check_linked_safeguards(registrar, reviewer, limited, manager, password):
     email = {**child, "role": "guarantor", "channel": "email", "contact_ref": "synthetic-linked-guarantor-email"}
     assert api_ok(registrar, "resolve_contact_delivery", post)["destination"] == home
     assert api_ok(registrar, "resolve_contact_delivery", email)["destination"]["address"] == (
-        "linked-guarantor@registry.test"
+        "synthetic.linked-guarantor@registry.test"
     )
     run_audit_fixture(manager, "seed-linked-roster-policy")
     mail_hold = api_ok(registrar, "resolve_contact_delivery", post)
@@ -6042,7 +6042,7 @@ def check_linked_safeguards(registrar, reviewer, limited, manager, password):
     ] == []
     review_contact = {**patient, "work_id": mail_hold["work_id"], "channel": "postal_mail"}
     api_error(registrar, "review_contact_hold", review_contact, status=409, code="action_held")
-    own_alternate = {**home, "use": "mailing", "lines": ["PO Box 452"]}
+    own_alternate = {**home, "use": "mailing", "lines": ["Synthetic PO Box 452"]}
     local = api_ok(registrar, "change_patient_fact", fact_request(
         patient, contact["revision"], "communication_instruction", "2025-01-01",
         values={"restrictions": ["no_home_mail"], "source_ref": "synthetic-local-direction",
@@ -6215,7 +6215,7 @@ def check_split_disposition(registrar, staff, ending_signer, limited, manager, s
     stale_comparison = api_ok(registrar, "read_review", second_pair)
     assert held_contact in first_comparison["affected_work"]["contact_work"]
     assert first_comparison["restriction_codes"][SAFE_STAFF_PARTY] == ["no_email", "no_home_mail"]
-    assert "PO Box 451" not in json.dumps(first_comparison)
+    assert "Synthetic PO Box 451" not in json.dumps(first_comparison)
     api_error(limited, "read_review", first_pair, status=404, code="not_found")
 
     def release_request(target, compared, evidence):
@@ -6427,7 +6427,7 @@ def check_confidential_communication(registrar, read_only, manager, patient_id):
     child = {**patient, "patient_id": GUARANTOR_CHILD}
     home = {"use": "home", "lines": ["10 Synthetic Home Street"], "city": "Denver",
             "region": "CO", "postal_code": "80202", "country": "US", "preferred": True}
-    alternate = {**home, "use": "mailing", "lines": ["PO Box 100"]}
+    alternate = {**home, "use": "mailing", "lines": ["Synthetic PO Box 100"]}
     for selection in (patient, child):
         current = api_ok(registrar, "read_patient", selection)
         api_ok(registrar, "change_patient_fact", fact_request(
@@ -6469,7 +6469,7 @@ def check_confidential_communication(registrar, read_only, manager, patient_id):
     conflict = fact_request(
         patient, created["revision"], "communication_instruction", "2025-02-02",
         values={"restrictions": ["no_home_mail"],
-                "alternate_channels": {"postal_address": {**alternate, "lines": ["PO Box 101"]}},
+                "alternate_channels": {"postal_address": {**alternate, "lines": ["Synthetic PO Box 101"]}},
                 "source_ref": "synthetic-person-second-instruction"},
     )
     added = api_ok(registrar, "change_patient_fact", conflict, key="synthetic-competing-address")
@@ -6533,7 +6533,7 @@ def check_guarantor_contact_review(registrar, read_only, manager, expired_assign
     current = api_ok(registrar, "read_patient", subject)
     values = {
         "restrictions": ["no_home_mail"], "source_ref": "synthetic-guarantor-consent",
-        "alternate_channels": {"email": {"address": "guarantor-approved@registry.test"}},
+        "alternate_channels": {"email": {"address": "synthetic.guarantor-approved@registry.test"}},
     }
     request = fact_request(subject, current["revision"], "communication_instruction", "2025-01-01",
                            relationship_id=assignment, values=values)
@@ -6552,7 +6552,7 @@ def check_guarantor_contact_review(registrar, read_only, manager, expired_assign
     assert api_ok(registrar, "read_patient", {**subject, "include_communication": True})[
         "communication_instructions"
     ] == []
-    changed_values = {**values, "alternate_channels": {"email": {"address": "guarantor-updated@registry.test"}}}
+    changed_values = {**values, "alternate_channels": {"email": {"address": "synthetic.guarantor-updated@registry.test"}}}
     revision = fact_request(subject, recorded["revision"], "communication_instruction", "2025-01-02",
                             action="revise", fact_id=recorded["fact"]["fact_id"], relationship_id=assignment,
                             expected_version_id=recorded["fact"]["version_id"], values=changed_values)
@@ -6703,7 +6703,7 @@ def check_own_guarantor_review(proposer, reviewer, accountant, manager):
     change = fact_request(scope, before["revision"], "guarantor_assignment", "2025-01-01", values={
         "relationship": "parent", "new_guarantor": {
             "legal_name": {"single": "Synthetic Reviewed Parent"},
-            "contact": {"kind": "email", "address": "reviewed-parent@registry.test"},
+            "contact": {"kind": "email", "address": "synthetic.reviewed-parent@registry.test"},
         },
     })
     api_error(proposer, "change_patient_fact", change, status=409, code="action_held", key="direct-own-guarantor")
@@ -6722,7 +6722,7 @@ def check_own_guarantor_review(proposer, reviewer, accountant, manager):
     case = {"practice_id": practice, "kind": "guarantor_change", "review_id": opened["review_id"]}
     readback = api_ok(reviewer, "read_review", case)
     assert readback["can_decide"] and readback["proposed_action"]["values"]["relationship"] == "parent"
-    assert "reviewed-parent@registry.test" not in json.dumps(readback)
+    assert "synthetic.reviewed-parent@registry.test" not in json.dumps(readback)
     api_error(proposer, "read_review", {key: value for key, value in case.items() if key != "kind"},
               status=404, code="not_found")
     decision = {**case, "review_revision": opened["review_revision"], "decision": "approve"}
@@ -6873,7 +6873,7 @@ def check_guarantor_assignment(registrar, read_only, manager, sites_path):
     proposed = fact_request(selection, patient["revision"], "guarantor_assignment", "2025-01-01",
         values={"relationship": "parent", "new_guarantor": {
             "legal_name": {"single": "Synthetic Assignment Parent"},
-            "contact": {"kind": "email", "address": "parent@registry.test"},
+            "contact": {"kind": "email", "address": "synthetic.parent@registry.test"},
         }})
     api_error(read_only, "change_patient_fact", proposed, status=403, code="permission_denied",
               key="synthetic-assign-unauthorized")
@@ -6980,7 +6980,7 @@ def check_existing_guarantor_assignment(registrar, verifier, manager):
     api_error(verifier, "verify_guarantor_assignment", {
         **review, "legal_name": {"single": "Synthetic Different Person"},
     }, status=409, code="action_held", key="synthetic-guarantor-wrong-identity")
-    review["contact"] = {"kind": "email", "address": "verified-but-existing@registry.test"}
+    review["contact"] = {"kind": "email", "address": "synthetic.verified-but-existing@registry.test"}
     verification = api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification")
     assert api_ok(verifier, "verify_guarantor_assignment", review, key="synthetic-known-guarantor-verification") == verification
     api_error(registrar, "verify_guarantor_assignment", review, status=403, code="permission_denied",
@@ -7876,8 +7876,8 @@ def check_office_registration_boundary(office_staff):
 
 
 OWNER_CORRECTION_MAIL = {
-    OWNER_CORRECTION_PARTY: "corrected-owner@registry.test",
-    OWNER_OTHER_PARTY: "continuing-owner@registry.test",
+    OWNER_CORRECTION_PARTY: "synthetic.corrected-owner@registry.test",
+    OWNER_OTHER_PARTY: "synthetic.continuing-owner@registry.test",
 }
 
 
@@ -8019,7 +8019,7 @@ def assert_owner_notice_delivery(frappe, review_id):
 
     original_policy, = privacy.project(practice, AUTHORITY_PARTY, "2025-01-31")[0]
     values = original_policy["values"]
-    values["alternate_channels"]["postal_address"]["lines"] = ["PO Box 678"]
+    values["alternate_channels"]["postal_address"]["lines"] = ["Synthetic PO Box 678"]
     privacy.change({"practice_id": practice, "party_id": AUTHORITY_PARTY}, action="revise",
                    effective_on="2025-02-01", effective_through=None,
                    fact_id=original_policy["fact_id"], values=values)
@@ -8032,7 +8032,7 @@ def assert_owner_notice_delivery(frappe, review_id):
         actor = authorizer()
         reads += 1
         if reads == 2:
-            values["alternate_channels"]["postal_address"]["lines"] = ["PO Box 789"]
+            values["alternate_channels"]["postal_address"]["lines"] = ["Synthetic PO Box 789"]
             privacy.change({"practice_id": practice, "party_id": AUTHORITY_PARTY}, action="revise",
                            effective_on="2025-03-01", effective_through=None,
                            fact_id=original_policy["fact_id"], values=values)
@@ -8044,7 +8044,7 @@ def assert_owner_notice_delivery(frappe, review_id):
     assert dispatch(other, "delivered")["status"] == "delivered"
     parcel, = sent
     assert parcel.template == "owner_link_corrected" and parcel.channel == "postal_mail"
-    assert parcel.destination["lines"] == ["PO Box 789"]
+    assert parcel.destination["lines"] == ["Synthetic PO Box 789"]
     assert parcel.work_id == other.name
     receipt = frappe.get_doc("Registry Owner Notice Work", other.name)
     evidence = audit.read_event_after(

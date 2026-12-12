@@ -71,8 +71,17 @@ def _practice_details(fields):
 
 
 def _draft(*, lock=False):
-    name = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user}, for_update=lock)
-    return frappe.get_doc(DOCTYPE, name, for_update=lock) if name else None
+    # Locking a missing admin can deadlock simultaneous inserts in the same InnoDB gap.
+    # Unique indexes on practice_admin and signup_domain arbitrate the first save.
+    name = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user})
+    return _owned_draft(name, lock=lock) if name else None
+
+
+def _owned_draft(name, *, lock):
+    draft = frappe.get_doc(DOCTYPE, name, for_update=lock)
+    if draft.practice_admin != frappe.session.user:
+        raise frappe.PermissionError
+    return draft
 
 
 def _show(draft):
@@ -234,7 +243,9 @@ def connect_company(mode, company_id=None, confirmed=False):
 
     if draft.create_submitted:
         # A retry can have finished reconciliation during the original HTTP call.
-        current = _draft(lock=True)
+        current = _owned_draft(draft.name, lock=True)
+        if current.request_id != draft.request_id:
+            raise frappe.PermissionError
         if current.openhr_company:
             return _show(current)
         current.openhr_company = draft.openhr_company

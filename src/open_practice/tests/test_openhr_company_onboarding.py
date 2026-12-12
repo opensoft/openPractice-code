@@ -1,7 +1,9 @@
 """Connector checks that do not need a running Frappe site."""
 
 import json
+import runpy
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -78,3 +80,72 @@ class CompanyConnectorTest(unittest.TestCase):
         self.connector._request = Mock(return_value={"name": COMPANY, "is_group": 0})
         self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
         self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+
+
+class PracticeDraftTest(unittest.TestCase):
+    def setUp(self):
+        self.frappe = Mock()
+        self.frappe.whitelist.side_effect = lambda **_: lambda fn: fn
+        self.frappe.session.user = "admin@example.invalid"
+        self.frappe.PermissionError = PermissionError
+        modules = {
+            "frappe": self.frappe, "frappe.utils": Mock(),
+            "open_practice.frappe_session_desk": Mock(),
+        }
+        with patch.dict("sys.modules", modules):
+            source = Path(__file__).parents[1] / "frappe_practice_onboarding.py"
+            self.draft = runpy.run_path(str(source))["_draft"]
+
+    def test_first_save_does_not_lock_an_empty_admin_index_range(self):
+        self.frappe.db.get_value.return_value = None
+        self.assertIsNone(self.draft(lock=True))
+        self.frappe.db.get_value.assert_called_once_with(
+            "OpenPractice Practice Setup", {"practice_admin": self.frappe.session.user},
+        )
+        self.frappe.get_doc.assert_not_called()
+
+    def test_mutation_locks_the_existing_practice_by_primary_key(self):
+        self.frappe.db.get_value.return_value = "practice-a"
+        practice = self.frappe.get_doc.return_value
+        practice.practice_admin = self.frappe.session.user
+        self.assertIs(self.draft(lock=True), practice)
+        self.frappe.get_doc.assert_called_once_with("OpenPractice Practice Setup", "practice-a", for_update=True)
+
+    def test_reassigned_practice_is_refused_after_the_lock(self):
+        self.frappe.db.get_value.return_value = "practice-a"
+        self.frappe.get_doc.return_value.practice_admin = "other@example.invalid"
+        with self.assertRaises(PermissionError):
+            self.draft(lock=True)
+
+    def test_company_response_is_bound_to_the_original_practice_and_request(self):
+        runtime = self.draft.__globals__
+        self.frappe.get_roles.return_value = [runtime["ROLE"]]
+        connector = Mock(site="openhr.example.invalid")
+        runtime["_connector"] = lambda: connector
+        for owner_changed, replacement, request_changed in (
+            (True, None, False), (True, "practice-b", False), (False, "practice-a", True),
+        ):
+            with self.subTest(owner_changed=owner_changed, replacement=replacement, request_changed=request_changed):
+                user = self.frappe.session.user
+                original = Mock(practice_admin=user, request_id=REQUEST_ID, create_submitted=1,
+                                openhr_company=None, openhr_site=connector.site)
+                original.name = "practice-a"
+                current = Mock(practice_admin="other@example.invalid" if owner_changed else user,
+                               request_id="different" if request_changed else REQUEST_ID, openhr_company=None)
+                other = Mock(practice_admin=user, openhr_company=None)
+                self.frappe.db.get_value.return_value = original.name
+                self.frappe.get_doc.side_effect = None
+                self.frappe.get_doc.return_value = original
+
+                def respond(*args, **kwargs):
+                    self.frappe.db.get_value.return_value = replacement
+                    self.frappe.get_doc.side_effect = lambda _, name, **kw: current if name == original.name else other
+                    return COMPANY
+
+                connector.create_or_recover.side_effect = respond
+                with self.assertRaises(PermissionError):
+                    runtime["connect_company"]("Create Company")
+                self.frappe.get_doc.assert_called_with("OpenPractice Practice Setup", original.name, for_update=True)
+                for record in (current, other):
+                    record.save.assert_not_called()
+                    self.assertIsNone(record.openhr_company)

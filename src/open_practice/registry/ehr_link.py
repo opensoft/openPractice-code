@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from open_practice.ehr_contract import VERSION, EhrRefusal, load_validator, require_version
+from open_practice.ehr_contract import VERSION, EhrRefusal, call_peer, load_validator, require_version
 
 from .context import RegistryAccessDenied, authorize_registry_action
 from .patients import DEMOGRAPHICS, parse_registration
@@ -143,7 +143,7 @@ class PatientLinks:
         return actor
 
     def _admit(self, patient_id):
-        access = self.peer.access(patient_id)
+        access = call_peer(self.peer.access, patient_id)
         validator = self._admit_channel(access)
         if access.subject != patient_id:
             raise EhrRefusal("unauthorized")
@@ -169,7 +169,7 @@ class PatientLinks:
             raise EhrRefusal()
         snapshot = self.snapshot(patient)
         target = selection.get("ehr_patient_id")
-        chart = self.peer.demographics(patient_id, target) if target else None
+        chart = call_peer(self.peer.demographics, patient_id, target) if target else None
         if target and (not isinstance(chart, dict) or chart.get("id") != target
                        or chart.get("issuer") != self.route.ehr_issuer or chart.get("namespace") != "openchart"
                        or not chart.get("revision") or not chart.get("name")
@@ -246,7 +246,7 @@ class PatientLinks:
             self.journal.approve(sent, actor, ticket["fingerprint"])
 
         # The peer checks the displayed revision atomically with the link.
-        reply = self.peer.exchange(deepcopy(sent), if_match=chart["revision"] if chart else None)
+        reply = call_peer(self.peer.exchange, deepcopy(sent), if_match=chart["revision"] if chart else None)
         self._admit(patient_id)
         state = _result(validator, self.route, sent, reply)
         with self.journal.transaction():

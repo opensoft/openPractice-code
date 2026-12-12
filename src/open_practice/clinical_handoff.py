@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from open_practice.charting import CONTRACT, ClinicalDocumentationPending, has_final_signature
 from open_practice.ehr_contract import (
-    VERSION, EhrRefusal as ClinicalRefusal, load_validator, require_version,
+    VERSION, EhrRefusal as ClinicalRefusal, call_peer, load_validator, require_version,
 )
 
 
@@ -52,7 +52,7 @@ class BillingSession:
 
 
 def _require_access(peer, link):
-    session = peer.active_billing_session()
+    session = call_peer(peer.active_billing_session)
     if (not isinstance(session, BillingSession) or session.purpose != "billing"
             or session.link != link or session.issuer != link.ehr_patient[0]
             or link.practice_patient[1] != "openpractice"):
@@ -88,16 +88,16 @@ def read_final_visit(peer, link, encounter_ref, schema_path):
     """Check access at each operation and again after the read to catch a revoked link."""
     _require_access(peer, link)
     validator = load_validator(schema_path, SCHEMA_SHA256)
-    capability = _receive(peer.capability(), "capability.result", link, validator)
+    capability = _receive(call_peer(peer.capability), "capability.result", link, validator)
     if not capability["billable_facts_supported"]:
         raise CapabilityUnavailable("The linked chart does not supply billable facts.")
 
     _require_access(peer, link)
-    notification = _receive(peer.final_notification(), "encounter.documentation_final", link, validator)
+    notification = _receive(call_peer(peer.final_notification), "encounter.documentation_final", link, validator)
     version = _pointer(notification, encounter_ref)
 
     _require_access(peer, link)
-    message = peer.read_facts(encounter_ref, purpose="billing")
+    message = call_peer(peer.read_facts, encounter_ref, purpose="billing")
     _require_access(peer, link)
     payload = _receive(message, "facts.result", link, validator)
     if payload == {"result": "no_billable_facts"}:

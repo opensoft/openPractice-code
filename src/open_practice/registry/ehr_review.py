@@ -162,12 +162,15 @@ class LinkReviews:
             raise EhrRefusal()
         validator = self.links._admit_channel(access)
         _validate(validator, message, message["message_type"])
+        return validator, self._bound_link(message, access)
+
+    def _bound_link(self, message, access):
         row = self._row(message["link_id"])
-        if (access.subject != row["patient"] or message["issuer"] != row["ehr_issuer"]
-                or message["subject"] != _subject(row)):
+        if (access.subject != row["patient"] or message.get("issuer") != row["ehr_issuer"]
+                or message.get("subject") != _subject(row)):
             raise EhrRefusal("unauthorized")
         self.links._admit(row["patient"])
-        return validator, row
+        return row
 
     def receive(self, message, *, access):
         """One atomic transition and receipt, including after a dropped response."""

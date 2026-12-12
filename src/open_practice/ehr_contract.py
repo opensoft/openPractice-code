@@ -3,18 +3,54 @@
 from functools import lru_cache
 from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import re
 
 VERSION = "1.0"
+_REFUSALS = frozenset({
+    "schema_invalid", "unsupported_major_version", "version_content_conflict",
+    "link_revoked", "link_superseded", "link_unknown", "unauthorized", "permission_denied",
+})
+_LOG = logging.getLogger(__name__)
 
 
 class EhrRefusal(ValueError):
     """Messages and validation details must stay out of errors."""
 
     def __init__(self, code="schema_invalid"):
-        self.code = code
-        super().__init__(code)
+        self.code = code if type(code) is str and code in _REFUSALS else "schema_invalid"
+        super().__init__(self.code)
+
+
+def call_peer(method, *args, **kwargs):
+    """Preserve timeout and retry behavior without carrying peer text into a traceback."""
+    try:
+        return method(*args, **kwargs)
+    except TimeoutError:
+        failure = TimeoutError("EHR request timed out.")
+    except OSError:
+        failure = OSError("EHR request failed.")
+    except (json.JSONDecodeError, UnicodeError):
+        failure = EhrRefusal()
+    # Raise outside the handler. Even the exception context must not include the response.
+    raise failure
+
+
+def require_uuid(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value,
+    ):
+        raise EhrRefusal()
+
+
+def log_rejection(message_id, link_id, reason):
+    """The transport authenticates the route before reporting a rejection."""
+    require_uuid(message_id)
+    require_uuid(link_id)
+    _LOG.warning(json.dumps({
+        "message_id": message_id, "link_id": link_id, "reject_reason": EhrRefusal(reason).code,
+    }))
 
 
 def require_version(version):

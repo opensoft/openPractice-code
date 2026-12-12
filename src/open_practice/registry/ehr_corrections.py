@@ -6,10 +6,10 @@ from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 
-from open_practice.ehr_contract import EhrRefusal, load_validator
+from open_practice.ehr_contract import EhrRefusal, load_validator, log_rejection, require_uuid
 from . import patients, same_person
 from .context import RegistryAccessDenied
-from .ehr_link import DIGEST, _validate
+from .ehr_link import CONTRACT, DIGEST, _validate
 from .ehr_review import CORRECTION, REVIEW_CAPABILITY, TERMINAL, _message
 from .tokens import canonical_json
 from .transport import ApiFault, closed_fields, opaque_id
@@ -62,7 +62,22 @@ class Corrections:
 
     def receive(self, message, *, access):
         with self.journal.transaction():
-            validator, row = self.publisher.reviews._incoming(message, access, (REQUEST,))
+            validator = self.links._admit_channel(access)
+            if (not isinstance(message, dict) or message.get("contract") != CONTRACT
+                    or message.get("message_type") != REQUEST or not isinstance(message.get("payload"), dict)):
+                raise EhrRefusal()
+            # Even a refusal needs a trusted return route and usable correlation IDs.
+            require_uuid(message.get("message_id"))
+            require_uuid(message.get("link_id"))
+            require_uuid(message["payload"].get("request_id"))
+            failure = None
+            try:
+                _validate(validator, message, REQUEST)
+            except EhrRefusal as error:
+                failure = error.code
+            row = self.publisher.reviews._bound_link(message, access)
+            if failure:
+                return self._reject(validator, row, message, failure)
             digest = self.tokens.fingerprint("ehr_review", message)
             previous = self.journal.replay(message, digest)
             if previous:
@@ -77,7 +92,7 @@ class Corrections:
                 try:
                     _proposal(body)
                 except EhrRefusal:
-                    response.update(result="rejected", reject_reason="schema_invalid")
+                    return self._reject(validator, row, message, "schema_invalid")
                 else:
                     self._record(row, message)
             ack = _message(row, ACK, response, correlation=message["message_id"])
@@ -85,6 +100,16 @@ class Corrections:
             self.links._admit(row["patient"])
             self.journal.remember(message, digest, ack)
             return ack
+
+    def _reject(self, validator, row, message, reason):
+        # Build the subject from the saved link. Never persist an invalid request or echo its proposal.
+        ack = _message(row, ACK, {
+            "request_id": message["payload"]["request_id"], "result": "rejected", "reject_reason": reason,
+        }, correlation=message["message_id"])
+        _validate(validator, ack, ACK)
+        self.links._admit(row["patient"])
+        log_rejection(message["message_id"], row["link_id"], reason)
+        return ack
 
     def _record(self, row, message):
         body = message["payload"]

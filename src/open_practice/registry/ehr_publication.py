@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
 
-from open_practice.ehr_contract import EhrRefusal, load_validator
+from open_practice.ehr_contract import EhrRefusal, call_peer, load_validator
 from .context import RegistryAccessDenied
 from .ehr_link import DIGEST, _validate
 from .ehr_review import TERMINAL, _message, _subject
@@ -186,7 +186,7 @@ class Publications:
             return "skipped"
         sent, attempt, patient = reserved
         try:
-            access = self.links.peer.access(patient)
+            access = call_peer(self.links.peer.access, patient)
             self.links._admit_channel(access)
             if access.subject != patient:
                 raise EhrRefusal("unauthorized")
@@ -197,7 +197,7 @@ class Publications:
                     return "skipped"
                 if not self.store.dispatched(message_id):
                     self.store.record_dispatch(sent)
-            reply = self.links.peer.publish(sent)
+            reply = call_peer(self.links.peer.publish, sent)
             if not isinstance(reply, dict) or reply.get("correlation_id") != message_id:
                 raise EhrRefusal()
             return self.acknowledge(reply, access=access)

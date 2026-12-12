@@ -300,6 +300,25 @@ originating EHR receives the request ID. A decline leaves the patient unchanged.
 This test uses the SQLite journal, a synthetic EHR and an in-process staff
 assignment. The Frappe inbox, delivery worker and live EHR remain unverified.
 
+#### Check EHR version admission and rejection privacy
+
+With both pinned 1.0 schemas configured, run
+`python -m unittest discover -s tests/registry -p test_ehr_boundary.py`.
+Use the patient-link setup above and the clinical-facts path below.
+
+The isolated registry and clinical reader both require a matching contract,
+version and schema digest for the authenticated peer. For a malformed
+correction, a trusted link with usable identifiers gets a rejected
+`correction.ack`. The acknowledgment uses the saved subject, the original
+message and request references, and a coded reason. The diagnostic contains
+only the message ID, link ID and reason. An invalid proposal creates no work
+and is never saved. If the return route cannot be verified, there is no
+acknowledgment. Transport timeouts remain retryable without exposing peer text.
+
+The shared-site test denies access to Frappe database methods during synthetic
+contract calls. This checks the local adapters. A real shared Frappe deployment
+and the openChart peer still require separate verification.
+
 #### Exercise the signed-visit contract locally
 
 The existing standalone fixtures work without an EHR. For the isolated EB-13

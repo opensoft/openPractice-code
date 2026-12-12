@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -149,6 +150,39 @@ http.Response queueResponse(String method) => switch (method) {
 };
 
 void main() {
+  testWidgets(
+    'late record denial reaches the workspace after leaving reviews',
+    (tester) async {
+      final read = Completer<http.Response>();
+      final api = RegistryApi(
+        MockClient((request) async {
+          final method = request.url.path.split('.').last;
+          if (method == 'read_patient') return read.future;
+          if (method == 'read_review') {
+            return ok({...comparison(1), 'blocker': 'linked_activity'});
+          }
+          return queueResponse(method);
+        }),
+        'synthetic-csrf',
+      );
+      await openReviews(tester, api);
+      await tester.ensureVisible(find.text('Open patient record'));
+      await tester.tap(find.text('Open patient record'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Patient record'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Patient lifecycle reviews'), findsOneWidget);
+      read.complete(refused('permission_denied', status: 403));
+      await tester.pumpAndSettle();
+      expect(find.text('Return home to sign in'), findsOneWidget);
+      expect(find.text('Patient lifecycle reviews'), findsNothing);
+    },
+  );
+
   testWidgets('deactivates and reactivates the role on explicit dates', (
     tester,
   ) async {

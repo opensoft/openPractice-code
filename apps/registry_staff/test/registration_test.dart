@@ -326,170 +326,230 @@ void main() {
     (tester) => verifyBilling(tester, manual: true),
   );
 
-  testWidgets(
-    'shows a linked identity once and clears matches when leaving during a save',
-    (tester) async {
-      final saving = Completer<void>();
-      final respond = Completer<void>();
-      final patient = {
-        'party_id': 'synthetic-patient-party',
-        'patient_id': 'synthetic-patient',
-        'role_kind': 'patient',
-        'legal_name': {'single': 'Synthetic Linked Patient'},
-        'active': true,
-      };
-      final guarantor = {
-        'party_id': 'synthetic-guarantor-party',
-        'role_kind': 'guarantor',
-        'legal_name': {'single': 'Synthetic Linked Guarantor'},
-      };
-      final group = {
-        'group_id': 'synthetic-group',
-        'members': [patient, guarantor],
-      };
-      final api = RegistryApi(
-        MockClient((request) async {
-          if (request.url.path.endsWith('.change_patient_fact')) {
-            saving.complete();
-            await respond.future;
-          }
-          final result = switch (request.url.path.split('.').last) {
-            'staff_contexts' => {
-              'contexts': [
-                {
-                  'practice_id': 'synthetic-practice',
-                  'office_id': 'synthetic-office',
-                  'office_label': 'Synthetic Office',
-                  'practice_label': 'Synthetic Practice',
-                  'can_read': true,
-                  'can_register': true,
-                  'can_verify_identity': true,
-                },
-              ],
-            },
-            'search_candidates' => {
-              'items': [
-                {...patient, 'identity_group': group},
-              ],
-              'guarantors': [
-                {
-                  'party_id': guarantor['party_id'],
-                  'legal_name': guarantor['legal_name'],
-                  'role_kinds': ['guarantor'],
-                  'candidate_token': 'synthetic-guarantor',
-                  'birth_date': null,
-                  'identity_group': group,
-                },
-              ],
-              'match_check': 'synthetic-match',
-            },
-            'read_patient' => {
-              ...patient,
-              'birth_date': '1990-12-12',
-              'revision': 'synthetic-revision',
-              'facts_as_of': '2026-12-10',
-              'staff_actions': ['contact_update'],
-              'administrative_sex': 'unknown',
-              'guarantor': {'relationship': 'self'},
-              'contacts': {
-                'phones': [],
-                'emails': [
-                  {
-                    'fact_id': 'synthetic-email',
-                    'fact_kind': 'email',
-                    'active': true,
-                    'effective_on': '2026-01-01',
-                    'values': {'address': 'synthetic.previous@registry.test'},
-                  },
-                ],
-                'addresses': [],
+  Future<void> verifyContactSave(
+    WidgetTester tester, {
+    int? denial,
+    bool leaveEarly = true,
+    bool reopen = false,
+  }) async {
+    final saving = Completer<void>();
+    final respond = Completer<void>();
+    final patient = {
+      'party_id': 'synthetic-patient-party',
+      'patient_id': 'synthetic-patient',
+      'role_kind': 'patient',
+      'legal_name': {'single': 'Synthetic Linked Patient'},
+      'active': true,
+    };
+    final guarantor = {
+      'party_id': 'synthetic-guarantor-party',
+      'role_kind': 'guarantor',
+      'legal_name': {'single': 'Synthetic Linked Guarantor'},
+    };
+    final group = {
+      'group_id': 'synthetic-group',
+      'members': [patient, guarantor],
+    };
+    final api = RegistryApi(
+      MockClient((request) async {
+        if (request.url.path.endsWith('.change_patient_fact')) {
+          saving.complete();
+          await respond.future;
+          if (denial != null) return http.Response('denied', denial);
+        }
+        final result = switch (request.url.path.split('.').last) {
+          'staff_contexts' => {
+            'contexts': [
+              {
+                'practice_id': 'synthetic-practice',
+                'office_id': 'synthetic-office',
+                'office_label': 'Synthetic Office',
+                'practice_label': 'Synthetic Practice',
+                'can_read': true,
+                'can_register': true,
+                'can_verify_identity': true,
               },
-              'coverages': [],
+            ],
+          },
+          'search_candidates' => {
+            'items': [
+              {...patient, 'identity_group': group},
+            ],
+            'guarantors': [
+              {
+                'party_id': guarantor['party_id'],
+                'legal_name': guarantor['legal_name'],
+                'role_kinds': ['guarantor'],
+                'candidate_token': 'synthetic-guarantor',
+                'birth_date': null,
+                'identity_group': group,
+              },
+            ],
+            'match_check': 'synthetic-match',
+          },
+          'read_patient' => {
+            ...patient,
+            'birth_date': '1990-12-12',
+            'revision': 'synthetic-revision',
+            'facts_as_of': '2026-12-10',
+            'staff_actions': ['contact_update'],
+            'administrative_sex': 'unknown',
+            'guarantor': {'relationship': 'self'},
+            'contacts': {
+              'phones': [],
+              'emails': [
+                {
+                  'fact_id': 'synthetic-email',
+                  'fact_kind': 'email',
+                  'active': true,
+                  'effective_on': '2026-01-01',
+                  'values': {'address': 'synthetic.previous@registry.test'},
+                },
+              ],
+              'addresses': [],
             },
-            'change_patient_fact' => {
-              'patient_id': 'synthetic-patient',
-              'revision': 'changed-contact',
-            },
-            _ => throw StateError('Unexpected request'),
-          };
-          return http.Response(
-            jsonEncode({
-              'message': {'status': 'ok', 'result': result},
-            }),
-            200,
-          );
-        }),
-        'synthetic-csrf',
-      );
-      tester.view.physicalSize = const Size(1200, 1500);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: RegistryWorkspace(api: api, goHome: () {}),
-        ),
-      );
-      await tester.pumpAndSettle();
-      for (final (label, value) in [
-        ('Legal first name', 'Synthetic-June'),
-        ('Legal last name', 'Synthetic-Linked'),
-        ('Birth date (YYYY-MM-DD)', '1990-12-12'),
-      ]) {
-        await tester.enterText(
-          find.byWidgetPredicate(
-            (widget) =>
-                widget is TextField && widget.decoration?.labelText == label,
-          ),
-          value,
+            'coverages': [
+              {
+                'effective_on': '2026-01-01',
+                'values': {
+                  'priority': 'primary',
+                  'member_id': 'SyntheticMember23',
+                  'subscriber': 'self',
+                },
+              },
+            ],
+          },
+          'change_patient_fact' => {
+            'patient_id': 'synthetic-patient',
+            'revision': 'changed-contact',
+          },
+          _ => throw StateError('Unexpected request'),
+        };
+        return http.Response(
+          jsonEncode({
+            'message': {'status': 'ok', 'result': result},
+          }),
+          200,
         );
-      }
-      await tester.tap(find.text('Search patients'));
-      await tester.pumpAndSettle();
-      expect(find.text('Linked records'), findsOneWidget);
-      expect(find.text('Synthetic Linked Patient'), findsOneWidget);
-      expect(find.text('Synthetic Linked Guarantor'), findsOneWidget);
-      expect(find.text('Patient record'), findsOneWidget);
-      expect(find.text('Verify identity'), findsOneWidget);
-      expect(
-        find.textContaining('Birth date on file unavailable'),
-        findsOneWidget,
-      );
-      expect(find.text('Register a different patient'), findsOneWidget);
-      await tester.tap(find.text('Synthetic Linked Patient'));
-      await tester.pumpAndSettle();
-      expect(find.text('Open patient record'), findsOneWidget);
-      await tester.tap(find.text('Open patient record'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Revise email'));
-      await tester.tap(find.text('Revise email'));
-      await tester.pumpAndSettle();
-      for (final (label, value) in [
-        ('Email address', 'synthetic.revised@registry.test'),
-        ('Effective from (YYYY-MM-DD)', '2026-03-01'),
-      ]) {
-        final field = find.byWidgetPredicate(
+      }),
+      'synthetic-csrf',
+    );
+    tester.view.physicalSize = const Size(1200, 1500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final (label, value) in [
+      ('Legal first name', 'Synthetic-June'),
+      ('Legal last name', 'Synthetic-Linked'),
+      ('Birth date (YYYY-MM-DD)', '1990-12-12'),
+    ]) {
+      await tester.enterText(
+        find.byWidgetPredicate(
           (widget) =>
               widget is TextField && widget.decoration?.labelText == label,
-        );
-        await tester.ensureVisible(field);
-        await tester.enterText(field, value);
-      }
-      await tester.ensureVisible(find.text('Save contact'));
-      await tester.tap(find.text('Save contact'));
-      await tester.pump();
-      expect(saving.isCompleted, isTrue);
+        ),
+        value,
+      );
+    }
+    await tester.tap(find.text('Search patients'));
+    await tester.pumpAndSettle();
+    expect(find.text('Linked records'), findsOneWidget);
+    expect(find.text('Synthetic Linked Patient'), findsOneWidget);
+    expect(find.text('Synthetic Linked Guarantor'), findsOneWidget);
+    expect(find.text('Patient record'), findsOneWidget);
+    expect(find.text('Verify identity'), findsOneWidget);
+    expect(
+      find.textContaining('Birth date on file unavailable'),
+      findsOneWidget,
+    );
+    expect(find.text('Register a different patient'), findsOneWidget);
+    await tester.tap(find.text('Synthetic Linked Patient'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open patient record'), findsOneWidget);
+    await tester.tap(find.text('Open patient record'));
+    await tester.pumpAndSettle();
+    expect(find.text('synthetic.previous@registry.test'), findsOneWidget);
+    expect(find.text('Member ID: SyntheticMember23'), findsOneWidget);
+    await tester.ensureVisible(find.text('Revise email'));
+    await tester.tap(find.text('Revise email'));
+    await tester.pumpAndSettle();
+    for (final (label, value) in [
+      ('Email address', 'synthetic.revised@registry.test'),
+      ('Effective from (YYYY-MM-DD)', '2026-03-01'),
+    ]) {
+      final field = find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.decoration?.labelText == label,
+      );
+      await tester.ensureVisible(field);
+      await tester.enterText(field, value);
+    }
+    await tester.ensureVisible(find.text('Save contact'));
+    await tester.tap(find.text('Save contact'));
+    await tester.pump();
+    expect(saving.isCompleted, isTrue);
+    if (leaveEarly) {
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(find.text('Register a different patient'), findsNothing);
-      respond.complete();
+    }
+    if (reopen) {
+      await tester.tap(find.text('Open patient record'));
       await tester.pumpAndSettle();
-      expect(find.text('Synthetic Linked Patient'), findsOneWidget);
-      expect(find.text('Register a different patient'), findsNothing);
-      expect(find.text('Register patient'), findsNothing);
-      expect(find.text('Register this guarantor'), findsNothing);
-      expect(find.text('Verify identity'), findsNothing);
-    },
+      expect(find.text('Member ID: SyntheticMember23'), findsOneWidget);
+    }
+    respond.complete();
+    await tester.pumpAndSettle();
+    if (denial != null) {
+      if (!leaveEarly) {
+        expect(
+          find.text('Your session or registry access ended.'),
+          findsOneWidget,
+        );
+        expect(find.text('Save contact'), findsNothing);
+        expect(find.textContaining('@registry.test'), findsNothing);
+        expect(find.textContaining('SyntheticMember23'), findsNothing);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+      }
+      expect(find.textContaining('SyntheticMember23'), findsNothing);
+      expect(find.text('Synthetic Linked Patient'), findsNothing);
+      expect(find.text('Return home to sign in'), findsOneWidget);
+      expect(find.text('Open patient record'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      return;
+    }
+    expect(find.text('Synthetic Linked Patient'), findsOneWidget);
+    expect(find.text('Register a different patient'), findsNothing);
+    expect(find.text('Register patient'), findsNothing);
+    expect(find.text('Register this guarantor'), findsNothing);
+    expect(find.text('Verify identity'), findsNothing);
+  }
+
+  testWidgets(
+    'shows a linked identity once and clears matches when leaving during a save',
+    (tester) => verifyContactSave(tester),
+  );
+  for (final status in [401, 403]) {
+    testWidgets(
+      'clears the open record and contact edit on HTTP $status',
+      (tester) => verifyContactSave(tester, denial: status, leaveEarly: false),
+    );
+    testWidgets(
+      'clears the workspace on HTTP $status after leaving during a save',
+      (tester) => verifyContactSave(tester, denial: status),
+    );
+  }
+
+  testWidgets(
+    'closes a reopened record when the earlier save loses access',
+    (tester) => verifyContactSave(tester, denial: 403, reopen: true),
   );
 
   testWidgets('revises a patient and shows the earlier dated email', (

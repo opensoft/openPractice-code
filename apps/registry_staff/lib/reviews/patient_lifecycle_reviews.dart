@@ -213,16 +213,18 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
   });
 
   void _openPatient(String patientId) {
+    final notifyAccessLost = widget.onAccessLost;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => PatientRecord(
+        builder: (source) => PatientRecord(
           api: widget.api,
           practiceId: _practice,
           patientId: patientId,
           onAccessLost: () {
+            notifyAccessLost();
             if (!mounted) return;
             setState(_clearAccess);
-            widget.onAccessLost();
+            closeRoutesAfterLateDenial(context, source);
           },
           onPatientChanged: (_) {},
         ),

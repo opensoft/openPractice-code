@@ -92,6 +92,15 @@ const guarantorContactFields = [
   FieldSpec('contact', 'Guarantor email or phone'),
 ];
 
+/// A denial arriving after Back also invalidates any replacement screen.
+void closeRoutesAfterLateDenial(BuildContext owner, BuildContext source) {
+  if (source.mounted || !owner.mounted) return;
+  final parent = ModalRoute.of(owner);
+  if (parent != null && parent.isActive) {
+    Navigator.of(owner).popUntil((route) => route == parent);
+  }
+}
+
 class PatientRecord extends StatefulWidget {
   const PatientRecord({
     required this.api,
@@ -158,6 +167,8 @@ class _PatientRecordState extends State<PatientRecord> {
     Future<void> Function() action, {
     String? Function(RegistryFailure)? explain,
   }) async {
+    // Back can dispose this record before the server revokes our access.
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -165,6 +176,7 @@ class _PatientRecordState extends State<PatientRecord> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) notifyAccessLost();
       if (!mounted) return;
       setState(() {
         error = explain?.call(failure) ?? failure.message;
@@ -185,7 +197,6 @@ class _PatientRecordState extends State<PatientRecord> {
           date.clear();
         }
       });
-      if (failure.accessLost) widget.onAccessLost();
     } finally {
       if (mounted) setState(() => busy = false);
     }

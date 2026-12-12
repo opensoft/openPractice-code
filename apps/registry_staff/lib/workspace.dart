@@ -270,11 +270,17 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
+  void _recordAccessLost(BuildContext source) {
+    if (!mounted) return;
+    setState(_clearSession);
+    closeRoutesAfterLateDenial(context, source);
+  }
+
   void _openLifecycleReviews() {
     final office = scope!;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => PatientLifecycleReviews(
+        builder: (source) => PatientLifecycleReviews(
           api: widget.api,
           office: office,
           onPatientChanged: () {
@@ -285,9 +291,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
               identityNotice = null;
             });
           },
-          onAccessLost: () {
-            if (mounted) setState(_clearSession);
-          },
+          onAccessLost: () => _recordAccessLost(source),
         ),
       ),
     );
@@ -298,11 +302,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final patientId = selected!['patient_id'] as String;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => PatientRecord(
+        builder: (source) => PatientRecord(
           api: widget.api,
           practiceId: practiceId,
           patientId: patientId,
-          onAccessLost: () => setState(_clearSession),
+          onAccessLost: () => _recordAccessLost(source),
           onRecordWriteStarted: () {
             if (!mounted || selected?['patient_id'] != patientId) return;
             setState(() {

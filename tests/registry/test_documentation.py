@@ -3,14 +3,15 @@
 from datetime import datetime, timezone
 from importlib import import_module
 import json
+import os
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 import open_practice
 import open_practice.registry as registry
 from open_practice import documentation
-from open_practice.mock_openchart import desk_encounter_reference, registry_flu_encounter_reference
+from open_practice.mock_openchart import MockClinicalPeer, desk_encounter_reference, registry_flu_encounter_reference
 from open_practice.registry.transport import ApiFault
 
 
@@ -180,3 +181,31 @@ class SignedHandoffTest(TestCase):
         self.site.get_roles.return_value = ["OpenPractice Test Biller"]
         ready, = sessions.desk._appointments([row])
         self.assertTrue(ready["ready_for_billing"] and ready["mock_billing_available"])
+
+    @skipUnless(os.getenv("RATIFIED_CLINICAL_FACTS_SCHEMA"), "requires the ratified clinical-facts schema")
+    def test_registry_rechecks_chart_capability_and_link_before_inserting(self):
+        options = {"schema_path": os.environ["RATIFIED_CLINICAL_FACTS_SCHEMA"], "billable_facts_supported": False}
+        self.site.conf["open_practice_mock_clinical_facts"] = options
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("chart read")):
+            self.assertEqual(self.wrap()["documentation_hold"]["status"], "unsupported")
+            with self.assertRaises(ApiFault) as denied:
+                sessions.prepare_mock_billing(self.selected, "clinic", "unsupported")
+            self.assertEqual((denied.exception.status, denied.exception.code), (409, "action_held"))
+            options["billable_facts_supported"] = True
+            self.assertEqual(self.reload_visit()["documentation_hold"]["status"], "unsigned")
+            self.site.get_doc.assert_not_called()
+
+        self.site.conf["open_practice_mock_unsigned_encounters"] = []
+        self.assertTrue(self.reload_visit()["can_prepare_mock_billing"])
+        link = MockClinicalPeer(self.encounter, True).active_billing_session().link
+        self.site.conf["open_practice_mock_inactive_links"] = [link.link_id]
+        with self.assertRaises(ApiFault) as held:
+            sessions.prepare_mock_billing(self.selected, "clinic", "revoked")
+        self.assertEqual(held.exception.code, "action_held")
+        self.site.get_doc.assert_not_called()
+        self.site.conf["open_practice_mock_inactive_links"] = []
+        case = sessions.prepare_mock_billing(self.selected, "clinic", "signed")
+        self.assertEqual(sessions.prepare_mock_billing(self.selected, "clinic", "retry"), case)
+        self.case.insert.assert_called_once_with()
+        self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
+        self.assertNotIn("documentation_hold", self.reload_visit())

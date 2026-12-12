@@ -1,11 +1,17 @@
 """Synthetic implementation of the openChart billing facts read."""
 
+import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
 from open_practice.charting import CONTRACT, ICD_10_CM, ClinicalDocumentationPending, read_billing_facts
+from open_practice.clinical_handoff import (
+    SCHEMA_SHA256, BillingSession, ClinicalLink, ClinicalRefusal, read_final_visit,
+)
 
 
 ISSUER = "openchart-test"
@@ -45,7 +51,7 @@ def registry_flu_encounter_reference(appointment, day, slot, subscriber):
     return f"{REGISTRY_FLU_PREFIX}{member[1]}-{start:%Y%m%dT%H%M}-{visit[1]}"
 
 
-def _first_mock_response(encounter_ref):
+def _fixture_visit(encounter_ref):
     reference = encounter_ref or ""
     match = DESK_ENCOUNTER.fullmatch(reference) or REGISTRY_FLU_ENCOUNTER.fullmatch(reference)
     if match:
@@ -62,12 +68,19 @@ def _first_mock_response(encounter_ref):
         number = match.group(1)
         start_at = "2026-11-20T10:00:00-07:00"
         signed_at = "2026-11-20T11:00:00-07:00"
-    diagnoses = ("Z23",) if encounter_ref.startswith(FLU_ENCOUNTER_PREFIX) else ("E11.9", "I10")
+    return number, start_at, signed_at
+
+
+def _envelope(encounter_ref, kind):
+    number, _, signed_at = _fixture_visit(encounter_ref)
+    identity = f"{ISSUER}:{encounter_ref}:1"
+    if kind != "facts.result":
+        identity += ":" + kind
     return {
         "contract": CONTRACT,
         "contract_version": "1.0",
-        "message_id": str(uuid5(NAMESPACE_URL, f"{ISSUER}:{encounter_ref}:1")),
-        "message_type": "facts.result",
+        "message_id": str(uuid5(NAMESPACE_URL, identity)),
+        "message_type": kind,
         "issued_at": (datetime.fromisoformat(signed_at) + timedelta(hours=1)).isoformat(),
         "issuer": ISSUER,
         "link_id": str(uuid5(NAMESPACE_URL, f"{ISSUER}:billing-link:{number}")),
@@ -75,6 +88,14 @@ def _first_mock_response(encounter_ref):
             "openpractice_patient": {"issuer": "openpractice-test", "namespace": "openpractice", "value": f"BILLING-TEST-{number}"},
             "ehr_patient": {"issuer": ISSUER, "namespace": "openchart", "value": f"OC-PATIENT-{number}"},
         },
+    }
+
+
+def _first_mock_response(encounter_ref):
+    _, start_at, signed_at = _fixture_visit(encounter_ref)
+    diagnoses = ("Z23",) if encounter_ref.startswith(FLU_ENCOUNTER_PREFIX) else ("E11.9", "I10")
+    return {
+        **_envelope(encounter_ref, "facts.result"),
         "payload": {
             "result": "facts",
             "encounter": {
@@ -103,17 +124,24 @@ def _first_mock_response(encounter_ref):
     }
 
 
-def _unsigned_fixture(encounter_ref):
+def _test_config():
     # The portable exporter also runs outside Frappe, with the original signed fixtures.
     try:
         import frappe
     except ModuleNotFoundError as error:
         if error.name != "frappe":
             raise
-        return False
+        return {}
 
     config = getattr(frappe, "conf", None)
-    if not config or config.get("open_practice_novitas_test") != 1:
+    if not config:
+        return {}
+    return config
+
+
+def _unsigned_fixture(encounter_ref):
+    config = _test_config()
+    if config.get("open_practice_novitas_test") != 1:
         return False
     pending = config.get("open_practice_mock_unsigned_encounters", [])
     if not isinstance(pending, list) or not all(isinstance(ref, str) and ref for ref in pending):
@@ -126,7 +154,111 @@ def read_mock_response(encounter_ref):
     if _unsigned_fixture(encounter_ref):
         response["payload"]["documentation_final"] = {"final": False}
         response["payload"].pop("conditions")
+    elif ("open_practice_mock_clinical_facts" in _test_config()
+          and encounter_ref.startswith(FLU_ENCOUNTER_PREFIX)):
+        response["payload"]["procedures"] = [_procedure(encounter_ref)]
     return response
+
+
+def _procedure(encounter_ref):
+    """Fixed service in the synthetic flu fixture. No coding inferred from a diagnosis."""
+    _, start, _ = _fixture_visit(encounter_ref)
+    return {
+        "id": encounter_ref + "-PX-1", "version": 1, "encounter_ref": encounter_ref,
+        "code": {"system": "urn:openpractice:test:hcpcs", "code": "G0008"},
+        "quantity": 1, "performed": start, "performer_ref": "OC-TEST-CLINICIAN",
+    }
+
+
+def _linked_patient(encounter_ref):
+    number, _, _ = _fixture_visit(encounter_ref)
+    return ClinicalLink(
+        str(uuid5(NAMESPACE_URL, f"{ISSUER}:billing-link:{number}")),
+        ("openpractice-test", "openpractice", "BILLING-TEST-" + number),
+        (ISSUER, "openchart", "OC-PATIENT-" + number),
+    )
+
+
+class MockClinicalPeer:
+    """In-process fixture for the three clinical messages. No network credentials."""
+
+    def __init__(self, encounter_ref, supported):
+        self.encounter_ref = encounter_ref
+        self.supported = supported
+
+    def active_billing_session(self):
+        link = _linked_patient(self.encounter_ref)
+        config = _test_config()
+        inactive = config.get("open_practice_mock_inactive_links", [])
+        if not isinstance(inactive, list) or any(not isinstance(key, str) or not key for key in inactive):
+            raise ClinicalRefusal()
+        if link.link_id in inactive:
+            return None
+        return BillingSession(ISSUER, link, "billing", CONTRACT, "1.0", SCHEMA_SHA256)
+
+    def capability(self):
+        return {
+            **_envelope(self.encounter_ref, "capability.result"),
+            "payload": {"billable_facts_supported": self.supported},
+        }
+
+    def final_notification(self):
+        if not self.active_billing_session() or not self.supported:
+            raise ClinicalRefusal("permission_denied")
+        if _unsigned_fixture(self.encounter_ref):
+            raise ClinicalDocumentationPending("Waiting for signed clinical documentation.")
+        return {
+            **_envelope(self.encounter_ref, "encounter.documentation_final"),
+            "payload": {"resource_refs": [
+                {"resource_type": "Encounter", "id": self.encounter_ref, "version": 1},
+            ]},
+        }
+
+    def read_facts(self, encounter_ref, *, purpose):
+        if purpose != "billing" or encounter_ref != self.encounter_ref or not self.active_billing_session():
+            raise ClinicalRefusal("permission_denied")
+        if not self.supported:
+            return {**_envelope(encounter_ref, "facts.result"), "payload": {"result": "no_billable_facts"}}
+        return read_mock_response(encounter_ref)
+
+
+def _current_read(encounter_ref):
+    config = _test_config()
+    key = "open_practice_mock_clinical_facts"
+    if key not in config:
+        # Existing portable files contain local synthetic inputs, with no peer or wire traffic.
+        if "open_practice_mock_inactive_links" in config:
+            raise ClinicalRefusal()
+        response = read_mock_response(encounter_ref)
+        if isinstance(response, dict) and isinstance(response.get("payload"), dict) and "procedures" in response["payload"]:
+            raise ClinicalRefusal()
+        return response
+    options = config[key]
+    if (config.get("open_practice_novitas_test") != 1 or not isinstance(options, dict)
+            or set(options) != {"schema_path", "billable_facts_supported"}
+            or not isinstance(options["schema_path"], str)
+            or type(options["billable_facts_supported"]) is not bool):
+        raise ClinicalRefusal()
+    peer = MockClinicalPeer(encounter_ref, options["billable_facts_supported"])
+    response = read_final_visit(peer, _linked_patient(encounter_ref), encounter_ref, options["schema_path"])
+    payload = response["payload"]
+    if (payload["result"] == "facts" and encounter_ref.startswith(FLU_ENCOUNTER_PREFIX)
+            and "procedures" not in payload):
+        raise ClinicalRefusal()
+    return response
+
+
+def _include_procedure(facts, procedure):
+    # Never let approval of a diagnosis-only draft authorize a new procedure (or vice versa).
+    encoded = json.dumps([facts.revision, procedure], sort_keys=True, separators=(",", ":")).encode()
+    return replace(facts, revision=sha256(encoded).hexdigest(),
+                   procedures=((procedure["code"]["code"], procedure["quantity"]),))
+
+
+def _approved_revisions(encounter_ref, original):
+    yield original.revision
+    if encounter_ref.startswith(FLU_ENCOUNTER_PREFIX):
+        yield _include_procedure(original, _procedure(encounter_ref)).revision
 
 
 def _matches_handoff(response, original):
@@ -152,8 +284,16 @@ def _valid_mock_revision(original, latest):
 
 def _verified_mock_facts(encounter_ref, response, original):
     """This mock has one known clinician and a closed diagnosis-only read profile."""
-    facts = read_billing_facts(encounter_ref, response)
     payload = response["payload"]
+    if "procedures" in payload:
+        if not encounter_ref.startswith(FLU_ENCOUNTER_PREFIX) or payload["procedures"] != [_procedure(encounter_ref)]:
+            raise ClinicalRefusal()
+        diagnosis_payload = {key: value for key, value in payload.items() if key != "procedures"}
+        facts = read_billing_facts(encounter_ref, {**response, "payload": diagnosis_payload})
+        procedure, = payload["procedures"]
+        facts = _include_procedure(facts, procedure)
+    else:
+        facts = read_billing_facts(encounter_ref, response)
     signed = payload["documentation_final"]
     if signed["signer_ref"] != original["documentation_final"]["signer_ref"]:
         raise ClinicalDocumentationPending("The mock chart requires a known clinician signer.")
@@ -174,10 +314,11 @@ def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
         # asking for the current facts. The submitted codes always come from the 837P.
         first = _first_mock_response(encounter_ref)
         approved = read_billing_facts(encounter_ref, first)
-        if (approved.subscriber_ref != subscriber_ref or approved.revision != revision
+        if (approved.subscriber_ref != subscriber_ref
+                or revision not in _approved_revisions(encounter_ref, approved)
                 or list(approved.diagnoses) != submitted):
             return unavailable
-        fresh = read_mock_response(encounter_ref)
+        fresh = _current_read(encounter_ref)
         if not _matches_handoff(fresh, first):
             return unavailable
         payload = fresh["payload"]
@@ -193,7 +334,7 @@ def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
 
 
 def read_mock_billing_facts(encounter_ref):
-    response = read_mock_response(encounter_ref)
+    response = _current_read(encounter_ref)
     expected = _first_mock_response(encounter_ref)
     if not _matches_handoff(response, expected):
         raise ValueError("The charting response does not match the linked encounter.")

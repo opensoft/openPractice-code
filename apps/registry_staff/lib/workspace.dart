@@ -763,12 +763,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              hold['status'] == 'unsigned'
-                  ? 'Waiting on clinical documentation'
-                  : 'Chart verification unavailable',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
+            Text(switch (hold['status']) {
+              'unsigned' => 'Waiting on clinical documentation',
+              'unsupported' => 'Linked chart does not supply billing details',
+              _ => 'Chart verification unavailable',
+            }, style: Theme.of(context).textTheme.titleMedium),
             Text(details),
             const SizedBox(height: 8),
             FilingClock(

@@ -160,6 +160,9 @@ def case_to_claim(case, *, today, roster=None, registry_identity=None):
     elif pos not in ("", "11"):
         raise ValueError("Use place of service 11 for the mock office encounter.")
 
+    if facts.procedures and tuple((line["cpt"], int(line["units"])) for line in lines) != facts.procedures:
+        raise ValueError("Review service lines against the charted procedures.")
+
     claim = {"id": _field(case, "name", r"[A-Z0-9-]{1,17}"), "pos": pos or "11", "diagnoses": diagnoses, "lines": lines}
     if facility := _service_facility(case):
         claim["service_facility"] = facility

@@ -66,7 +66,7 @@ void main() {
     const visitId = 'synthetic-flu-visit';
     const caseId = 'OPC-000000001';
     var stage = 'ended';
-    var unsigned = true;
+    String? hold = 'unsigned';
     var wrapRequests = 0;
     var sessionReads = 0;
     String? savedCase;
@@ -114,10 +114,11 @@ void main() {
                   'mode': 'in-person',
                   'day': '2026-11-21',
                   'time': '09:10+00:00',
-                  'can_prepare_mock_billing': stage == 'wrapped' && !unsigned,
-                  if (stage == 'wrapped' && unsigned)
+                  'can_prepare_mock_billing':
+                      stage == 'wrapped' && hold == null,
+                  if (stage == 'wrapped' && hold != null)
                     'documentation_hold': {
-                      'status': 'unsigned',
+                      'status': hold,
                       'deadline_at': '2026-12-01T10:00:00Z',
                       'remaining_seconds': 62,
                     },
@@ -240,7 +241,16 @@ void main() {
     await tester.tap(recheck);
     await tester.pumpAndSettle();
     expect(find.text('Waiting on clinical documentation'), findsOneWidget);
-    unsigned = false;
+    hold = 'unsupported';
+    await tester.tap(recheck);
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Linked chart does not supply billing details'),
+      findsOneWidget,
+    );
+    expect(find.text('Prepare flu test claim'), findsNothing);
+    expect(savedCase, isNull);
+    hold = null;
     await tester.tap(recheck);
     await tester.pumpAndSettle();
     expect(find.text('Waiting on clinical documentation'), findsNothing);

@@ -5,6 +5,7 @@ from math import ceil
 import re
 
 from open_practice.charting import ClinicalDocumentationPending
+from open_practice.clinical_handoff import CapabilityUnavailable
 from open_practice.mock_openchart import read_mock_billing_facts
 
 
@@ -23,6 +24,8 @@ def documentation_hold(encounter, deadline, *, now=None):
     """Project only the hold and server-relative filing clock. A timeout cannot clear a hold."""
     try:
         read_mock_billing_facts(encounter)
+    except CapabilityUnavailable:
+        status = "unsupported"
     except ClinicalDocumentationPending:
         status = "unsigned"
     except (ValueError, OSError):

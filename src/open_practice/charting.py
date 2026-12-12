@@ -21,13 +21,14 @@ class BillingFacts:
     service_date: date
     diagnoses: tuple[str, ...]
     revision: str
+    procedures: tuple[tuple[str, int], ...] = ()
 
 
 class ClinicalDocumentationPending(ValueError):
     """The encounter matches but a valid final clinician signature is missing."""
 
 
-def _has_final_signature(documentation):
+def has_final_signature(documentation):
     if not isinstance(documentation, dict) or documentation.get("final") is not True:
         return False
     signer = documentation.get("signer_ref")
@@ -74,7 +75,7 @@ def read_billing_facts(encounter_ref, response):
         or encounter.get("status") != "finished"
     ):
         raise ValueError("The charting system must supply finalized, signed billing facts.")
-    if not _has_final_signature(payload.get("documentation_final")):
+    if not has_final_signature(payload.get("documentation_final")):
         raise ClinicalDocumentationPending("The charting system must supply finalized, signed billing facts.")
     if not _is_versioned_reference(encounter):
         raise ValueError("The charting response needs a versioned encounter reference.")

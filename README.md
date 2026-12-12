@@ -174,6 +174,43 @@ payer-supplied timestamps with seconds and a UTC offset, such as
 deadlines display as unavailable. The countdown never releases a hold or sets a
 filing policy. Remove the fixture reference to simulate a newly signed chart.
 
+#### Exercise the signed-visit contract locally
+
+The existing standalone fixtures work without an EHR. For the isolated EB-13
+rehearsal, use the clinical-facts 1.0 schema from
+`openPractice-spec/openspec/changes/define-mvp-practice-foundation/contracts/`
+at `fb20b27`. Set `RATIFIED_CLINICAL_FACTS_SCHEMA` to the absolute path of
+`openpractice-ehr-clinical-facts-1.0.schema.json`. With the test dependencies
+installed and `src` on `PYTHONPATH`, run the following from the code checkout.
+
+```sh
+python -m unittest open_practice.tests.test_clinical_handoff
+python -m unittest discover -s tests/registry -p test_documentation.py
+```
+
+For a disposable Novitas test site with the schema mounted read-only and the
+test dependencies available, set the following in the site configuration.
+
+```json
+{
+  "open_practice_mock_clinical_facts": {
+    "schema_path": "/fixtures/openpractice-ehr-clinical-facts-1.0.schema.json",
+    "billable_facts_supported": false
+  }
+}
+```
+
+With `false`, the desk reports that the linked chart cannot supply billing details.
+No chart read or automatic charge follows. Set the flag to `true` only to exercise
+the simulated signed-visit path. The mock supplies the billing session, capability,
+a single Encounter pointer and fresh facts. The flu fixture supplies one synthetic
+G0008 procedure and Z23. Switching between a static diagnosis-only fixture and a
+procedure-bearing response requires reviewing the draft again. Frozen claims retain
+their original bytes. To simulate a revoked link, put its synthetic link ID in
+`open_practice_mock_inactive_links`. Invalid configuration, missing schema bytes
+or a different digest stop the configured exchange. This test has no live
+openChart connection, authentication service or manual charge entry.
+
 The charting system owns the visit, clinical intake and signed diagnosis.
 openChart is the preferred integration and the example in this test slice.
 Other charting systems can supply billing facts through an adapter. The

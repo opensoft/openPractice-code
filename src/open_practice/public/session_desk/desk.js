@@ -108,6 +108,7 @@ function stageLabel(stage, mode) {
 function sessionStatus(appointment) {
   if (appointment.billing_check_required) return "Wrapped up";
   if (!appointment.documentation_hold) return stageLabel(appointment.stage, appointment.mode);
+  if (appointment.documentation_hold.status === "unsupported") return "Linked chart does not supply billing details";
   return appointment.documentation_hold.status === "unsigned"
     ? "Waiting on clinical documentation" : "Chart verification unavailable";
 }
@@ -143,6 +144,9 @@ function showFilingClock(hold) {
 
 function actionFor(appointment) {
   if (appointment.billing_check_required) return [null, "Billing readiness requires a biller to check the chart."];
+  if (appointment.documentation_hold?.status === "unsupported") {
+    return [null, "Check with the billing team before preparing charges."];
+  }
   if (appointment.documentation_hold) return [null, "Billing is on hold until the signed chart can be verified."];
   const telemedicine = appointment.mode === "telemedicine";
   const inHome = appointment.location_kind === "home";

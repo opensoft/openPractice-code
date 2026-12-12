@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import UUID
 
 APP_SECRET = "openpractice-qbo-sandbox-app"
 GRANT_SECRET = "openpractice-qbo-sandbox-grant"
@@ -84,30 +85,76 @@ def _exchange(client_id, client_secret, refresh_token):
     return access, refreshed
 
 
+def _azure_account(cli_python, *arguments):
+    try:
+        result = subprocess.run(
+            [str(cli_python.resolve()), "-m", "azure.cli", "account", *arguments, "--only-show-errors"],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=45,
+            check=True,
+            shell=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SandboxOAuthError("Verify the Azure CLI Python and its sign-in for the QA subscription.") from None
+    return result.stdout.strip()
+
+
+def _resolve_subscription(cli_python, selector):
+    # Match locally so the supplied subscription value never becomes a CLI argument.
+    listing = _azure_account(cli_python, "list", "--query", "[].{id:id,name:name}", "--output", "json")
+    try:
+        accounts = [(str(UUID(account["id"])), account["name"].casefold()) for account in json.loads(listing)]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise SandboxOAuthError("Azure CLI did not return a readable subscription list.") from None
+
+    try:
+        requested_id = str(UUID(selector))
+    except ValueError:
+        matches = [subscription_id for subscription_id, name in accounts if name == selector.casefold()]
+    else:
+        matches = [subscription_id for subscription_id, _ in accounts if subscription_id == requested_id]
+    if len(matches) != 1:
+        raise SandboxOAuthError("Provide the ID of an enabled QA subscription available to this Azure CLI sign-in.")
+    subscription_id = matches[0]
+
+    # The CLI also resolves IDs against cached display names, including accounts
+    # omitted from the enabled listing. Confirm the selected account before requesting a token.
+    try:
+        selected = json.loads(_azure_account(
+            cli_python, "show", "--subscription", subscription_id,
+            "--query", "{id:id,state:state,tenant:tenantId}", "--output", "json",
+        ))
+        tenant_id = str(UUID(selected["tenant"]))
+        if str(UUID(selected["id"])) == subscription_id and selected["state"] == "Enabled":
+            return subscription_id, tenant_id
+    except (SandboxOAuthError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    raise SandboxOAuthError("Azure CLI could not confirm a unique, enabled QA subscription.")
+
+
 class SandboxVault:
     def __init__(self, vault_name, subscription, cli_python):
         if not re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", vault_name):
             raise SandboxOAuthError("Provide a valid Azure Key Vault name.")
         self._origin = f"https://{vault_name}.vault.azure.net"
-        cli_python = cli_python.resolve()
+        subscription_id, tenant_id = _resolve_subscription(cli_python, subscription)
+        response = _azure_account(
+            cli_python, "get-access-token", "--subscription", subscription_id,
+            "--resource", "https://vault.azure.net",
+            "--query", "{subscription:subscription,tenant:tenant,accessToken:accessToken}", "--output", "json",
+        )
         try:
-            result = subprocess.run(
-                [str(cli_python), "-m", "azure.cli", "account", "get-access-token",
-                 "--subscription", subscription, "--resource", "https://vault.azure.net",
-                 "--query", "accessToken", "--output", "tsv", "--only-show-errors"],
-                capture_output=True,
-                encoding="utf-8",
-                timeout=45,
-                check=True,
-                shell=False,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
-            raise SandboxOAuthError(
-                "Could not get a Key Vault token. Verify the Azure CLI Python and its sign-in for the QA subscription."
-            ) from None
-        self._token = result.stdout.strip()
-        if not TOKEN.fullmatch(self._token):
+            account_token = json.loads(response)
+            account = (str(UUID(account_token["subscription"])), str(UUID(account_token["tenant"])))
+            token = account_token["accessToken"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise SandboxOAuthError("Azure CLI did not return a usable Key Vault token.") from None
+        if account != (subscription_id, tenant_id):
+            raise SandboxOAuthError("Azure CLI returned a token for a different subscription or tenant.")
+        if not isinstance(token, str) or not TOKEN.fullmatch(token):
             raise SandboxOAuthError("Azure CLI did not return a usable Key Vault token.")
+        self._token = token
         self._opener = build_opener(_NoRedirect)
 
     def _request(self, name, method, data=None):

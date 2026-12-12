@@ -4,9 +4,12 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import open_practice
+import open_practice.registry as registry
 from open_practice.registry.authority import AuthorityMember, route_own_review
 
-with patch.dict("sys.modules", {"frappe": Mock()}):
+# Restore package attributes too. Otherwise coverage can keep a different ApiFault class.
+with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock()}):
     from open_practice.registry import reviews
 
 

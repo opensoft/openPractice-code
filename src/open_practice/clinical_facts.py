@@ -18,12 +18,41 @@ from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predece
 class _ReceivedHistory(History):
     """Complete missing notification lineage only from an authenticated anchor."""
 
+    def _check_edge(self, key, prior):
+        conflict = self.db.execute("""SELECT 1 FROM pending_edges WHERE scope=?
+                                      AND ((ref=? AND previous<>?) OR (previous=? AND ref<>?))""",
+                                   (self.scope, key, prior, prior, key)).fetchone()
+        if conflict:
+            raise Refused("invalid_predecessor")
+
     def apply_notice(self, new, old):
         key, prior = _hash(identity(new)), _hash(identity(old))
+        self._check_edge(key, prior)
         if self._get(key) is None and self._has_successor(key):
             self._backfill(new, key, prior)
+        elif self._get(key) is None and self._get(prior) is None:
+            if self._has_successor(prior):
+                raise Refused("invalid_predecessor")
+            # Keep an unverified edge separate from received facts. Never
+            # manufacture an encounter association from a notification.
+            self.db.execute("INSERT OR IGNORE INTO pending_edges VALUES(?,?,?)", (self.scope, key, prior))
+            return False
         else:
             self.correct(new, old)
+        self.db.execute("DELETE FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key))
+        return True
+
+    def observe(self, ref, encounter, content, previous, *, guarded=False):
+        key = _hash(identity(ref))
+        if self.db.execute("SELECT 1 FROM pending_edges WHERE scope=? AND previous=?",
+                           (self.scope, key)).fetchone():
+            return False
+        if previous:
+            self._check_edge(key, _hash(identity(previous)))
+        elif ref["resource_type"] != "Encounter" and self.db.execute(
+                "SELECT 1 FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key)).fetchone():
+            raise Refused("missing_predecessor")
+        return super().observe(ref, encounter, content, previous, guarded=guarded)
 
     def _backfill(self, new, key, prior):
         # A later signed row can name an intermediate version we never read.
@@ -56,6 +85,11 @@ class Receiver:
                     scope TEXT, revision TEXT, ref TEXT,
                     PRIMARY KEY(scope,revision,ref));
                 CREATE INDEX IF NOT EXISTS by_fact ON evidence(scope,ref);
+                CREATE TABLE IF NOT EXISTS pending_edges(
+                    scope TEXT, ref TEXT, previous TEXT,
+                    PRIMARY KEY(scope,ref), UNIQUE(scope,previous));
+                CREATE TABLE IF NOT EXISTS pending_deliveries(
+                    issuer TEXT, event TEXT, content TEXT, PRIMARY KEY(issuer,event));
                 CREATE TABLE IF NOT EXISTS receipts(
                     issuer TEXT, event TEXT, content TEXT, outcome TEXT, accepted TEXT,
                     PRIMARY KEY(issuer,event));
@@ -117,7 +151,7 @@ class Receiver:
             return None
         refs = facts(payload, encounter)
         scope = self.peer.scope
-        history = History(db, scope)
+        history = _ReceivedHistory(db, scope)
         blocked = False
         for ref, content, previous in snapshot_rows(payload):
             key = _hash(identity(ref))
@@ -208,19 +242,6 @@ class Receiver:
             payload["retraction_reason"] = "withdrawn" if unknown else reason
         event = str(UUID(message["message_id"]))
         message["message_id"] = event
-        try:
-            return self._accept(message, unknown)
-        except Refused as error:
-            if kind != CORRECT or str(error) != "unknown_predecessor":
-                raise
-            # All effects, including any earlier rows of this batch, rolled
-            # back. A signed retry instruction is not an acceptance receipt.
-            peer.require(kind)
-            return peer.pack("receipt/" + event, {"action": "read_corrected_facts", "retry": True, "count": 0})
-
-    def _accept(self, message, unknown):
-        peer = self.peer
-        kind, payload, event = message["message_type"], message["payload"], message["message_id"]
         issuer = _hash([peer.tenant, peer.chart])
         content = _hash([peer.scope, message])
         with self._transaction() as db:
@@ -232,24 +253,41 @@ class Receiver:
                     raise Refused("event_conflict")
                 outcome = json.loads(previous[1])
             else:
-                now = datetime.now(timezone.utc)
-                outcome = self._apply(db, kind, payload)
-                if unknown:
-                    db.execute("""INSERT INTO reason_counts VALUES(?,?,1)
-                                  ON CONFLICT(tenant,day) DO UPDATE SET total=total+1""",
-                               (_hash(peer.tenant), now.date().isoformat()))
-                db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
-                           (issuer, event, content, json.dumps(outcome), now.isoformat()))
+                outcome = self._first_delivery(db, issuer, message, content, unknown)
             peer.require(kind)
             return peer.pack("receipt/" + event, outcome)
+
+    def _first_delivery(self, db, issuer, message, content, unknown):
+        event = message["message_id"]
+        waiting = db.execute("SELECT content FROM pending_deliveries WHERE issuer=? AND event=?",
+                             (issuer, event)).fetchone()
+        if waiting and waiting[0] != content:
+            raise Refused("event_conflict")
+        outcome = self._apply(db, message["message_type"], message["payload"])
+        if outcome.get("retry"):
+            db.execute("INSERT OR IGNORE INTO pending_deliveries VALUES(?,?,?)", (issuer, event, content))
+            return outcome
+        now = datetime.now(timezone.utc)
+        if unknown:
+            db.execute("""INSERT INTO reason_counts VALUES(?,?,1)
+                          ON CONFLICT(tenant,day) DO UPDATE SET total=total+1""",
+                       (_hash(self.peer.tenant), now.date().isoformat()))
+        db.execute("DELETE FROM pending_deliveries WHERE issuer=? AND event=?", (issuer, event))
+        db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
+                   (issuer, event, content, json.dumps(outcome), now.isoformat()))
+        return outcome
 
     def _apply(self, db, kind, payload):
         refs, old = payload["resource_refs"], payload.get("supersedes", [])
         if kind == CORRECT:
             predecessors(refs, old)
             index = {identity(ref)[:2]: ref for ref in refs}
-            for ref in old:
-                _ReceivedHistory(db, self.peer.scope).apply_notice(index[identity(ref)[:2]], ref)
+            history = _ReceivedHistory(db, self.peer.scope)
+            # Commit all holds and outstanding edges together. Never stop at
+            # the first missing predecessor or acknowledge a partial batch.
+            verified = [history.apply_notice(index[identity(ref)[:2]], ref) for ref in old]
+            if not all(verified):
+                return {"action": "read_corrected_facts", "retry": True, "count": 0}
             return {"action": "read_corrected_facts", "count": len(old)}
         if kind == FINAL:
             if old:

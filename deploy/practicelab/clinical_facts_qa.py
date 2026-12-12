@@ -653,6 +653,37 @@ class Interoperability(unittest.TestCase):
         with self.assertRaises(Refused):
             self.post(conflicting_packet)
 
+    def test_mixed_batch_holds_prior_review_until_signed_reconciliation(self):
+        template = deepcopy(self.payload)
+        for version in PINS:
+            for reverse in (False, True):
+                self.payload = deepcopy(template)
+                self.config["link"] = str(uuid4())
+                self.connect(version)
+                visit = self.visit()
+                row = dict(self.payload["procedures"][0], id="NEW")
+                self.payload["procedures"].append(row)
+                prior = pointer("Procedure", row)
+                self.deliver(self.chart.notify(FINAL, [prior], encounter=ENC))
+                old = [self.encounter, prior]
+                if reverse:
+                    old.reverse()
+                new = [dict(ref, version=2) for ref in old]
+                row.update(version=2, supersedes=prior)
+                self.payload["encounter"]["version"] = 2
+                packet = self.chart.notify(CORRECT, new, old=old, encounter=ENC)
+                pending = self.deliver(packet)
+                self.assertTrue(pending["retry"])
+                self.assertEqual(self.deliver(packet), pending)
+                self.assertEqual(self.practice.review_action(visit.revision), "hold_for_review")
+                self.assertFalse(any(self.practice.eligible(ref) for ref in old + new))
+                self.assertIsNotNone(self.visit())
+                result = self.deliver(packet)
+                self.assertEqual(result["count"], 2)
+                self.assertEqual(self.deliver(packet), result)
+                self.assertTrue(all(self.practice.eligible(ref) for ref in new))
+                self.assertFalse(any(self.practice.eligible(ref) for ref in old))
+
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):
             self.assertEqual(parse("1.25"), 1.25)

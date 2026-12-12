@@ -4068,7 +4068,8 @@ def check_frozen_claim_pages(frappe, scope, active_grants):
             page = frappe.get_list(kind, filters=filters, pluck="name", order_by="name asc",
                                    limit_start=start, limit_page_length=2)
             assert page == expected[start:start + 2], (user, start, page)
-        total, = frappe.get_list(kind, filters=filters, fields=["count(name) as total"], order_by="")
+        count_field = {"COUNT": "name", "as": "total"} if frappe.__version__.startswith("16.") else "count(name) as total"
+        total, = frappe.get_list(kind, filters=filters, fields=[count_field], order_by="")
         assert total.total == len(expected)
         for name in names:
             assert bool(frappe.get_doc(kind, name).has_permission("read")) == (name in expected), name

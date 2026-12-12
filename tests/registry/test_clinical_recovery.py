@@ -19,6 +19,7 @@ from open_practice.registry.transport import ApiFault
 import test_clinical_changes as linked
 import test_recovery as registry
 from test_recovery import audit, recovery
+from clinical_changes_fixture import ClinicalJournal
 from clinical_recovery_fixture import checkpoint, restore, resume_source
 
 
@@ -132,9 +133,14 @@ class ClinicalRecoveryTests(TestCase):
                           "UPDATE facts SET guard=CASE WHEN kind='Condition' THEN guard ELSE NULL END",
                           "DELETE FROM work", "DELETE FROM effects", "DELETE FROM provenance"):
             clone.execute("SAVEPOINT fault")
-            clone.execute(statement)
-            if statement.startswith("UPDATE facts SET guard=CASE"):
-                clone.execute("UPDATE facts SET guard=? WHERE kind='Condition'", (event,))
+            self.assertGreater(clone.execute(statement).rowcount, 0)
+            if statement.startswith("UPDATE facts"):
+                self.assertFalse(clone.execute("SELECT 1 FROM facts WHERE guard IS NOT NULL").fetchall())
+                if "CASE" in statement:
+                    changed = clone.execute("UPDATE facts SET guard=? WHERE kind='Condition'", (event,))
+                    self.assertEqual(changed.rowcount, 1)
+            else:
+                self.assertFalse(clone.execute(statement.replace("DELETE", "SELECT 1")).fetchall())
             self.assertEqual(clone.execute("SELECT outcome FROM clinical_events").fetchall(), [(event,)])
             modified.append(Fernet(self.key).encrypt(clone.serialize()))
             clone.execute("ROLLBACK TO fault")
@@ -157,8 +163,8 @@ class ClinicalRecoveryTests(TestCase):
         trail = audit._anchor_path(self.practice).read_bytes()
         records = repr(self.site.records).encode()
         for protected in (linked.REF, linked.SUBSCRIBER, self.v.key, self.v.notice["message_id"], "G0008", "EXAMPLE"):
-            self.assertTrue(protected.encode() not in image + trail + records)
-        self.assertNotIn(b"SQLite format", image)
+            self.assertTrue(protected.encode() not in trail + records)
+        self.assertTrue(Fernet(self.key).decrypt(image) == self.v.db.db.serialize())
         self.assertNotIn(b"clinical_events", trail)
 
     def test_missing_or_rolled_back_independent_record_blocks_every_copy(self):
@@ -186,6 +192,8 @@ class ClinicalRecoveryTests(TestCase):
         with patch.object(audit, "_append_checkpoint", side_effect=OSError):
             with self.assertRaises(audit.AuditOutcomeIndeterminate):
                 self.save()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.v.receive()
         self.isolate()
         with self.assertRaises(recovery.RecoveryUnavailable):
             self.reopen(original, head)
@@ -193,6 +201,15 @@ class ClinicalRecoveryTests(TestCase):
     def test_only_offline_trusted_source_can_seal_and_quarantined_copy_can_restore(self):
         self.v.stage()
         original = self.head()
+        for channel in ("request", "job"):
+            with patch.object(self.site.local, channel, object(), create=True):
+                with self.assertRaises(recovery.RecoveryUnavailable):
+                    self.save()
+        self.site.conf["registry_recovery_quarantine"] = 1
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            self.save()
+        self.assertEqual(self.head(), original)
+        self.site.conf["registry_recovery_quarantine"] = 0
         image, head = self.save()
         with self.assertRaises(recovery.RecoveryUnavailable):
             self.reopen(image, head)
@@ -203,13 +220,7 @@ class ClinicalRecoveryTests(TestCase):
         with self.assertRaises(recovery.RecoveryUnavailable):
             self.resume(head)
         operator["active"] = 1
-        for channel in ("request", "job"):
-            with patch.object(self.site.local, channel, object(), create=True):
-                with self.assertRaises(recovery.RecoveryUnavailable):
-                    self.save()
         self.site.conf["registry_recovery_quarantine"] = 1
-        with self.assertRaises(recovery.RecoveryUnavailable):
-            self.save()
         for channel in ("request", "job"):
             with patch.object(self.site.local, channel, object(), create=True):
                 with self.assertRaises(recovery.RecoveryUnavailable):
@@ -264,3 +275,28 @@ class ClinicalRecoveryTests(TestCase):
         with self.assertRaises(recovery.RecoveryUnavailable):
             self.save()
         self.assertEqual(self.head(), initial)
+
+    def test_a_different_sealed_source_cannot_resume_this_journal(self):
+        self.v.stage()
+        _, own = self.save()
+        second = self.registry.practice
+        operator = "other-operator"
+        self.site.records["Registry Practice", second] = {"name": second}
+        self.site.records["Registry Roster Binding", operator] = {
+            "name": operator, "practice": second, "party_id": "another-staff-id",
+            "active": 1, "actor_kind": "human",
+        }
+        other = ClinicalJournal(":memory:", self.tokens, {})
+        self.addCleanup(other.db.close)
+        other.db.execute("INSERT INTO staff VALUES (?,?,?,1)", (second, "office", operator))
+        seq, digest = audit.verified_checkpoint(second)
+        initial = {"expected_sequence": seq, "expected_digest": digest}
+        _, theirs = checkpoint(other, second, operator, initial, self.key)
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            resume_source(self.v.db, second, operator, theirs)
+        with self.assertRaises(recovery.RecoveryUnavailable):
+            resume_source(other, self.practice, self.operator, own)
+        self.assertEqual(self.head(), own)
+        self.assertEqual(audit.verified_checkpoint(second), (theirs["expected_sequence"], theirs["expected_digest"]))
+        for journal in (other, self.v.db):
+            self.assertEqual(journal.db.execute("PRAGMA query_only").fetchone()[0], 1)

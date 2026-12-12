@@ -58,7 +58,7 @@ def checkpoint(journal, practice, operator, expected, key):
             if {row[0] for row in practices} != {practice}:
                 raise recovery.RecoveryUnavailable("Unexpected journal scope.")
             image = Fernet(key).encrypt(journal.db.serialize())
-            audit._append_event(
+            event_id = audit._append_event(
                 actor, _ACTION, uuid4().hex, [], None, {}, source="site_operator",
                 proof={"archive": _binding(journal.tokens, practice, image)},
             )
@@ -66,7 +66,11 @@ def checkpoint(journal, practice, operator, expected, key):
             journal.db.execute("PRAGMA query_only=ON")
             audit.commit_and_anchor(practice)
             sequence, digest = audit.verified_checkpoint(practice)
-            return image, {"expected_sequence": sequence, "expected_digest": digest}
+            coordinate = {"expected_sequence": sequence, "expected_digest": digest}
+            if _archive_event(practice, coordinate)["event_id"] != event_id:
+                raise recovery.RecoveryUnavailable("Archive confirmation changed before publication.")
+            journal.archive_seal = (journal.db, practice, event_id)
+            return image, coordinate
     finally:
         audit.frappe.db.rollback()
 
@@ -77,10 +81,13 @@ def resume_source(journal, practice, operator, expected):
         actor = _operator(practice, operator, expected)
         if not journal.db.execute("PRAGMA query_only").fetchone()[0]:
             raise recovery.RecoveryUnavailable("Expected a sealed source.")
-        _archive_event(practice, expected)
+        event = _archive_event(practice, expected)
+        if getattr(journal, "archive_seal", None) != (journal.db, practice, event["event_id"]):
+            raise recovery.RecoveryUnavailable("The checkpoint belongs to a different source.")
         audit._append_event(actor, "synthetic_clinical_resume", uuid4().hex, [], None, {}, source="site_operator")
         audit.commit_and_anchor(practice)
         journal.db.execute("PRAGMA query_only=OFF")
+        del journal.archive_seal
     finally:
         audit.frappe.db.rollback()
 

@@ -42,8 +42,18 @@ jobs:
           path: .ci/registry-thread-draft
           sparse-checkout: openspec/changes/define-revenue-cycle-core/contracts
           persist-credentials: false
+      - name: Check out clinical-facts 2.0 for offline compatibility tests only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 8af7ede49fd2360e06f77b43fd52ec71b9b8b88e
+          path: .ci/registry-compatibility
+          sparse-checkout: openspec/changes/define-mvp-practice-foundation/contracts
+          persist-credentials: false
       - name: Run portable unit checks
         env:
+          TEST_CLINICAL_FACTS_V2_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-compatibility/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-2.0.schema.json
           OPENPRACTICE_TEST_THREAD_SCHEMA: >-
             ${{ github.workspace }}/.ci/registry-thread-draft/openspec/changes/define-revenue-cycle-core/contracts/openpractice-thread-1.0.schema.json
         run: |

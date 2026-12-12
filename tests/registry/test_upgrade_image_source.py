@@ -1,8 +1,9 @@
 from io import BytesIO
 import tarfile
 from unittest import TestCase
+from unittest.mock import patch
 
-from deploy.registry.verify_image_source import verify_packaged_source
+from deploy.registry.verify_image_source import source_archive, verify_packaged_source
 
 
 def archive(files):
@@ -19,6 +20,42 @@ def archive(files):
                 stream.addfile(member, BytesIO(content))
     buffer.seek(0)
     return buffer
+
+
+class UpgradeArchiveTest(TestCase):
+    revision = "606466c36947509fe1b96d357788ad969f83a2f3"
+    image = (
+        "acropensoftxfactoryqa.azurecr.io/apps/open-practice@"
+        "sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c"
+    )
+
+    def test_published_source_selects_the_exact_windows_archive(self):
+        with patch("deploy.registry.verify_image_source.subprocess.check_output", return_value=b"tar") as git:
+            self.assertEqual(source_archive(self.revision, self.image), b"tar")
+        git.assert_called_once_with([
+            "git", "-c", "core.autocrlf=true", "-c", "core.eol=crlf",
+            "archive", "--format=tar", self.revision, "--", "pyproject.toml", "src/open_practice", "src/claimlab",
+        ])
+
+    def test_other_digests_revisions_and_local_builds_keep_their_own_checkout_format(self):
+        for revision, ref in (
+            (self.revision, None),
+            (self.revision, self.image[:-1] + "0"),
+            ("a" * 40, self.image),
+        ):
+            with self.subTest(revision=revision, ref=ref), patch(
+                "deploy.registry.verify_image_source.subprocess.check_output"
+            ) as git:
+                source_archive(revision, ref)
+                git.assert_called_once_with([
+                    "git", "archive", "--format=tar", revision, "--",
+                    "pyproject.toml", "src/open_practice", "src/claimlab",
+                ])
+
+    def test_differing_newlines_are_still_a_byte_mismatch(self):
+        path = "src/open_practice/app.py"
+        with self.assertRaisesRegex(ValueError, "differs from the Git revision"):
+            verify_packaged_source(archive([(path, b"a\r\nb\r\n")]), archive([(path, b"a\r\nb\n")]))
 
 
 class UpgradeImageSourceTest(TestCase):

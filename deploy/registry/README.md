@@ -47,4 +47,12 @@ REGISTRY_UPGRADE_FROM="$source_commit" \
   bash deploy/registry/run-bench-tests.sh
 ```
 
+The published PracticeLab source at `606466c36947509fe1b96d357788ad969f83a2f3`
+and `acropensoftxfactoryqa.azurecr.io/apps/open-practice@sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c`
+uses the Windows Git archive format. For this exact pair, the verifier sets
+`core.autocrlf=true` and `core.eol=crlf` for the archive command only.
+The target, locally rebuilt sources and other published images keep the
+checkout's archive settings. File hashes always cover the original image
+bytes. A single changed line ending still fails verification.
+
 The runner checks both local repository digests and the locked platform before creating containers. It runs and records the corresponding image IDs. Before signup or migration, it compares the source image's tracked app files with `REGISTRY_UPGRADE_FROM` and the target image's tracked app files with the checkout's exact commit. This compares `pyproject.toml`, `src/open_practice`, and `src/claimlab`. The verifier rejects untracked package files and allows regular generated staff browser assets in their build directory. The image digests identify the complete images, including those generated assets. Omit `REGISTRY_UPGRADE_TARGET_IMAGE` to test a published source against a locally built candidate. A disposable run supplies artifact compatibility evidence for T045. T049 requires the approved hosted site's signup, setup, upgrade and access results.

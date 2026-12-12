@@ -16,6 +16,24 @@ BROWSER_ASSET_PREFIX = "src/open_practice/public/registry_staff/"
 PYTHON_SOURCE_SUFFIXES = {".py", ".pyc", ".pyo", ".pyd", ".so", ".pth"}
 
 
+# This published PracticeLab image was built from a Windows Git export.
+# Select its original archive format before hashing. Never rewrite packaged bytes.
+WINDOWS_SOURCE = (
+    "606466c36947509fe1b96d357788ad969f83a2f3",
+    "acropensoftxfactoryqa.azurecr.io/apps/open-practice@"
+    "sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c",
+)
+
+
+def source_archive(revision, source_image=None):
+    options = []
+    if (revision, source_image) == WINDOWS_SOURCE:
+        options = ["-c", "core.autocrlf=true", "-c", "core.eol=crlf"]
+    return subprocess.check_output([
+        "git", *options, "archive", "--format=tar", revision, "--", "pyproject.toml", *PACKAGE_TREES,
+    ])
+
+
 def verify_packaged_source(expected_archive, packaged_archive):
     with tarfile.open(fileobj=expected_archive, mode="r:") as source:
         expected = {
@@ -50,12 +68,12 @@ def verify_packaged_source(expected_archive, packaged_archive):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("revision", help="full Git commit SHA to compare with the packaged tar stream on stdin")
-    revision = parser.parse_args().revision
+    parser.add_argument("--source-image", help="verified repository digest of the published upgrade source")
+    args = parser.parse_args()
+    revision = args.revision
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         parser.error("The source revision must be a full Git commit SHA.")
-    raw = subprocess.check_output(
-        ["git", "archive", "--format=tar", revision, "--", "pyproject.toml", *PACKAGE_TREES],
-    )
+    raw = source_archive(revision, args.source_image)
     try:
         count = verify_packaged_source(io.BytesIO(raw), sys.stdin.buffer)
     except (ValueError, tarfile.TarError) as error:

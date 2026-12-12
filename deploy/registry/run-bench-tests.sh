@@ -88,8 +88,12 @@ published_image_id() {
 
 verify_upgrade_image_source() {
   local container=$1 revision=$2
+  local -a source_options=()
+  if [[ -n ${3:-} ]]; then
+    source_options=(--source-image "$3")
+  fi
   docker cp "$container:$bench_path/apps/open_practice/." - |
-    python3 -B deploy/registry/verify_image_source.py "$revision"
+    python3 -B deploy/registry/verify_image_source.py "$revision" "${source_options[@]}"
 }
 
 source_image_id=
@@ -278,7 +282,7 @@ if [[ -n $upgrade_revision ]]; then
   }
 
   start_upgrade_container "$source_image_id"
-  verify_upgrade_image_source "$upgrade_container" "$upgrade_revision"
+  verify_upgrade_image_source "$upgrade_container" "$upgrade_revision" "$published_source"
   docker exec "$upgrade_container" bash -euc '
     site=$1
     bench set-config -g db_host db

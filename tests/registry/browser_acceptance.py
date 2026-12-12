@@ -13,13 +13,13 @@ from open_practice.tests.test_novitas_ack import response_277, response_999
 
 from bench_acceptance import (
     AUTHORITY_GUARANTOR_REVIEWER, AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF,
-    BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
+    BOOKED_DUPLICATE, BOOKED_STAYING, BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
     BROWSER_PATIENT_BIRTH_DATE, BROWSER_PATIENT_CONFLICT_MEMBER_ID, BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY,
     BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_NAME, BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
     BROWSER_PATIENT_PREFERRED, BROWSER_PATIENT_REVISED_EMAIL,
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
-    OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
+    OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, PRACTICE_B, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
     SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, check_diagnostic_text, fact_request,
     require_tls_origin, run_audit_fixture,
 )
@@ -913,6 +913,101 @@ def verify_identity_review_workflow(browser):
     print("Registry staff browser passed named link, ending, and independent split comparison decisions.")
 
 
+def verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, manager, scope, comparison):
+    """PR-15-L364. Keep the competing booking in place through both reloads."""
+    pair = (BOOKED_DUPLICATE, BOOKED_STAYING)
+    link = {**scope, "kind": "same_person_link"}
+    linked = api_ok(registrar, "open_review", {**link, "proposed_action": {
+        "party_ids": [patient + "-party" for patient in pair],
+        "source_ref": "synthetic-booked-comparison-evidence",
+    }}, key="synthetic-link-booked-duplicate")
+    target = {**link, "review_id": linked["review_id"]}
+    compared = api_ok(link_signer, "read_review", target)
+    api_ok(link_signer, "decide_review", {
+        **target, "review_revision": compared["review_revision"], "comparison": compared["comparison"],
+        "decision": "approve", "confirmed_evidence": True,
+    })
+
+    def patients():
+        return [api_ok(registrar, "read_patient", {**scope, "patient_id": patient}) for patient in pair]
+
+    original = patients()
+    assert all(item["active"] for item in original)
+    draft = {**scope, "kind": "duplicate_retirement", "proposed_action": {
+        "duplicate_patient_id": BOOKED_DUPLICATE, "staying_patient_id": BOOKED_STAYING,
+        "expected_duplicate_revision": original[0]["revision"], "expected_staying_revision": original[1]["revision"],
+        "effective_on": "2025-06-02",
+    }}
+    opened = api_ok(registrar, "open_review", draft, key="synthetic-booked-duplicate-proposal")
+    reviewer.reload()
+    select_office(reviewer)
+    current = comparison(reviewer, opened["review_id"])
+    assert current["can_decide"] and current["comparison"]
+    reviewer.get_by_role("checkbox", name="I compared the records and confirmed which one stays").click()
+
+    office, = [item for item in api_ok(registrar, "staff_contexts", {})["contexts"]
+               if item["practice_id"] == scope["practice_id"] and item["office_label"] == SCOPE_OFFICE]
+    day = {**scope, "office_id": office["office_id"], "day": "2099-02-09"}
+    location = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
+    booking = api_ok(registrar, "book_session", {
+        **day, "patient_id": BOOKED_DUPLICATE, "location_id": location, "time": "09:10", "mode": "in-person",
+    }, key="synthetic-booked-duplicate-visit")
+    held = click_method(reviewer, "Approve retirement", "retire_duplicate", conflict="future_appointment")
+    work = held["work_id"]
+    assert work and work != current["relationship_work_id"]
+    expect(reviewer.get_by_text(re.compile(f"Work reference {work}"))).to_be_visible()
+    refreshed = click_method(reviewer, "Reload comparison", "read_review")
+    assert refreshed["blocker"] == "future_appointment" and refreshed["stale_proposal"]
+    assert not refreshed["can_decide"] and refreshed["comparison"] is None
+    expect(reviewer.get_by_text(re.compile("future appointment"))).to_be_visible()
+    expect(button(reviewer, "Approve retirement")).to_have_count(0)
+    expect(button(reviewer, "Decline retirement")).to_have_count(0)
+
+    retry = api_error(registrar, "open_review", draft, status=409, code="future_appointment",
+                      key="synthetic-booked-duplicate-retry")
+    assert retry["work_id"] == work
+    verify_duplicate_work_queue(proposer, registrar, scope, work)
+    assert api_ok(registrar, "list_sessions", day)["sessions"] == [booking]
+    assert booking["patient_id"] == BOOKED_DUPLICATE and booking["time"] == "09:10"
+    for before, after in zip(original, patients(), strict=True):
+        assert after["active"] and after["revision"] == before["revision"] and after["party_id"] == before["party_id"]
+    run_audit_fixture(manager, "inspect-booked-duplicate-hold", patient_id=work)
+    print("PASS: Future booking blocked the pending signature, survived reload and kept one owned work item")
+
+
+def verify_duplicate_work_queue(proposer, registrar, scope, work):
+    proposer.set_viewport_size({"width": 1440, "height": 4200})
+    snapshots = []
+    for _ in range(2):
+        proposer.reload()
+        select_office(proposer)
+        result = click_method(proposer, "Duplicate record work", "list_duplicate_work")
+        items = list(result["items"])
+        cursors = set()
+        while result["next_cursor"]:
+            assert result["next_cursor"] not in cursors
+            cursors.add(result["next_cursor"])
+            result = click_method(proposer, "Load more", "list_duplicate_work")
+            items.extend(result["items"])
+        row, = [entry for entry in items if entry["work_id"] == work]
+        assert all(set(item) == {"work_id", "kind", "reason_code", "owner_roster", "status", "past_due", "due_at"}
+                   for item in items)
+        assert row["kind"] == "retirement_hold" and row["reason_code"] == "future_appointment"
+        assert row["owner_roster"] == "synthetic-registered-practice-roster" and row["status"] == "open"
+        assert row["due_at"] and not row["past_due"]
+        expect(proposer.get_by_text(f"Work reference {work}", exact=True)).to_be_visible()
+        expect(proposer.get_by_text(re.compile("future appointment")).first).to_be_visible()
+        expect(button(proposer, "Compare records")).to_have_count(0)
+        assert_no_browser_storage(proposer)
+        snapshots.append(row)
+    assert snapshots[0] == snapshots[1]
+    api_error(registrar, "list_duplicate_work", {"practice_id": PRACTICE_B}, status=403, code="permission_denied")
+    outsider = HttpSession(BASE, SITE)
+    outsider.login(OTHER_REGISTRAR, os.environ["REGISTRY_TEST_PASSWORD"])
+    api_error(outsider, "list_duplicate_work", scope, status=403, code="permission_denied")
+    print("PASS: Duplicate work omitted patient details, two reloads agreed and other practice access was refused")
+
+
 def verify_duplicate_retirement_workflow(browser):
     password = os.environ["REGISTRY_TEST_PASSWORD"]
     manager = HttpSession(BASE, SITE)
@@ -987,6 +1082,7 @@ def verify_duplicate_retirement_workflow(browser):
         assert staying["active"] and staying["party_id"] == BROWSER_STAYING_RECORD + "-party"
         run_audit_fixture(manager, "inspect-browser-retirement", patient_id=retired["review_id"])
         assert_no_browser_storage(reviewer)
+        verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, manager, scope, comparison)
     finally:
         proposer_context.close()
         reviewer_context.close()

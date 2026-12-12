@@ -28,6 +28,7 @@ enum IdentityPage {
   reviews('Identity reviews', 'list_identity_reviews'),
   separated('Separated-record reviews', 'list_split_reviews'),
   retirements('Duplicate retirement reviews', 'list_duplicate_reviews'),
+  duplicateWork('Duplicate record work', 'list_duplicate_work'),
   links('Active identity links', 'list_active_identity_links');
 
   const IdentityPage(this.title, this.operation);
@@ -145,6 +146,34 @@ class _IdentityReviewsState extends State<IdentityReviews> {
     IdentityPage.links => _rows(item, 'parties').map(patientName).join(' · '),
     IdentityPage.separated => 'Separated pairs: ${item['pair_count']}',
     IdentityPage.retirements => 'Duplicate retirement',
+    IdentityPage.duplicateWork => switch (item['reason_code']) {
+      'relationship_review' => 'Review coverage, guarantor and preferences',
+      'future_appointment' => 'A future appointment blocked retirement',
+      'uncharged_visit' => 'A visit had not been charged',
+      'unbilled_charge' => 'A charge had not been billed',
+      'ehr_identity_conflict' =>
+        'Conflicting links required EHR identity review',
+      'ehr_link_requires_staying_record' =>
+        'The selected record had an EHR link',
+      'pending_ehr_link_requires_withdrawal' => 'An EHR link was pending',
+      'dependency_unavailable' => 'EHR or activity status was unavailable',
+      'relationship_review_required' => 'A relationship review was missing',
+      'different_identity_groups' => 'The records were in separate groups',
+      'staying_record_inactive' =>
+        'The record to keep was inactive or scheduled for retirement',
+      'duplicate_record_inactive' =>
+        'The duplicate was inactive or scheduled for retirement',
+      'stale_revision' => 'The records changed during review',
+      _ => 'Duplicate record review',
+    },
+  };
+
+  String? get _actionLabel => switch (widget.page) {
+    IdentityPage.reviews || IdentityPage.retirements => 'Compare records',
+    IdentityPage.separated =>
+      widget.canComparePairs ? 'View separated pairs' : null,
+    IdentityPage.links => 'Propose ending',
+    IdentityPage.duplicateWork => null,
   };
 
   @override
@@ -159,12 +188,17 @@ class _IdentityReviewsState extends State<IdentityReviews> {
             if (busy) const LinearProgressIndicator(),
             if (error != null) Text(error!, semanticsLabel: 'Error: $error'),
             if (notice != null) Text(notice!),
-            if (!busy && !accessLost && error == null && items.isEmpty)
-              Text(
-                widget.page == IdentityPage.links
-                    ? 'No active links in scope.'
-                    : 'No pending reviews in scope.',
+            if (widget.page == IdentityPage.duplicateWork && items.isNotEmpty)
+              const Text(
+                'These reasons were recorded when the work opened. Check the current records before acting.',
               ),
+            if (!busy && !accessLost && error == null && items.isEmpty)
+              Text(switch (widget.page) {
+                IdentityPage.links => 'No active links in scope.',
+                IdentityPage.duplicateWork =>
+                  'No open duplicate work in scope.',
+                _ => 'No pending reviews in scope.',
+              }),
             for (final item in items)
               Semantics(
                 container: true,
@@ -183,9 +217,12 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                           _title(item),
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
-                        if (item['review_id'] case final String review)
+                        if (widget.page == IdentityPage.duplicateWork)
+                          Text('Work reference ${item['work_id']}')
+                        else if (item['review_id'] case final String review)
                           Text('Review ${_shortRef(review)}'),
-                        if (item['route'] case final String route)
+                        if (item['route'] case final String route
+                            when widget.page != IdentityPage.duplicateWork)
                           Text(reviewRoutes[route] ?? route),
                         if (item['due_at'] case final String due)
                           Text(
@@ -193,16 +230,10 @@ class _IdentityReviewsState extends State<IdentityReviews> {
                                 ? 'Overdue · $due'
                                 : 'Due · $due',
                           ),
-                        if (widget.page != IdentityPage.separated ||
-                            widget.canComparePairs)
+                        if (_actionLabel case final String action)
                           TextButton(
                             onPressed: busy ? null : () => _open(item),
-                            child: Text(switch (widget.page) {
-                              IdentityPage.reviews ||
-                              IdentityPage.retirements => 'Compare records',
-                              IdentityPage.separated => 'View separated pairs',
-                              IdentityPage.links => 'Propose ending',
-                            }),
+                            child: Text(action),
                           ),
                       ],
                     ),
@@ -497,7 +528,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
             case final String issue)
           Text(issue),
       ],
-      if (row['stale_proposal'] == true)
+      if (row['stale_proposal'] == true &&
+          !(retirement && row['blocker'] != null))
         Text(
           retirement
               ? 'The retirement basis changed. Submit a new review from the current records.'

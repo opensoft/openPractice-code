@@ -230,6 +230,8 @@ BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
 BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
 BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
 BROWSER_STAYING_NAME = "Synthetic Browser Staying"
+BOOKED_DUPLICATE = "synthetic-booked-duplicate"
+BOOKED_STAYING = "synthetic-booked-staying"
 BOUNDARY_LEFT = "synthetic-boundary-left"
 BOUNDARY_RIGHT = "synthetic-boundary-right"
 SOLO_RETIREMENT_RECORD = "synthetic-retirement-solo-duplicate"
@@ -1560,6 +1562,7 @@ if __name__ == PROBE_MODULE:
                 ),
                 "seed-browser-retirement": (
                     (BROWSER_DUPLICATE_RECORD, BROWSER_DUPLICATE_NAME), (BROWSER_STAYING_RECORD, BROWSER_STAYING_NAME),
+                    (BOOKED_DUPLICATE, "Synthetic Booked Duplicate"), (BOOKED_STAYING, "Synthetic Booked Staying"),
                 ),
                 "seed-boundary-effects": (
                     (BOUNDARY_LEFT, "Synthetic Boundary Left"), (BOUNDARY_RIGHT, "Synthetic Boundary Right"),
@@ -1594,12 +1597,16 @@ if __name__ == PROBE_MODULE:
                 "mistaken-retirement-evidence": (MISTAKEN_FIRST, MISTAKEN_SECOND),
                 "retirement-evidence": (DUPLICATE_RECORD, STAYING_RECORD),
                 "solo-retirement-evidence": (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD),
-                "browser-retirement-evidence": (BROWSER_DUPLICATE_RECORD, BROWSER_STAYING_RECORD),
+                "browser-retirement-evidence": (
+                    BROWSER_DUPLICATE_RECORD, BROWSER_STAYING_RECORD, BOOKED_DUPLICATE, BOOKED_STAYING,
+                ),
             }
             if action in evidence_roles:
                 target = STAYING_EHR_TARGET if action == "retirement-evidence" else "synthetic-ehr-staying"
                 for index, patient in enumerate(evidence_roles[action]):
-                    remaining = index == 1 and action != "mistaken-retirement-evidence"
+                    remaining = index % 2 == 1 and action != "mistaken-retirement-evidence"
+                    if patient == BOOKED_STAYING:
+                        target = "synthetic-ehr-booked-staying"
                     insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
                                    source_ref="synthetic-controlled-retirement", valid_until=datetime(2099, 1, 1),
                                    ehr_state="active" if remaining else "none",
@@ -1828,6 +1835,28 @@ if __name__ == PROBE_MODULE:
             assert notice.owner_roster == RETIREMENT_ACCOUNTANT and notice.state == "acknowledged"
             assert any(item["roster_id"] == RETIREMENT_ACCOUNTANT for item in json.loads(notice.roster_json))
             assert "Synthetic Retired Duplicate" not in notice.roster_json
+            audit.verify_practice(practice)
+        elif action == "inspect-booked-duplicate-hold":
+            from open_practice.frappe_session_desk import APPOINTMENT
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
+            work, = frappe.get_all("Registry Duplicate Work", filters={
+                "practice": practice, "kind": "retirement_hold", "reason_code": "future_appointment",
+                "duplicate_patient": BOOKED_DUPLICATE, "staying_patient": BOOKED_STAYING, "state": "open",
+            }, pluck="name")
+            assert work == patient_id
+            assert frappe.db.count(APPOINTMENT, {
+                "registry_practice": practice, "registry_patient": BOOKED_DUPLICATE, "day": "2099-02-09",
+            }) == 1
+            metadata = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+            events = [json.loads(row) if isinstance(row, str) else row for row in metadata]
+            holds = [row for row in events if row["action"] == "record_duplicate_work" and work in row["subjects"]]
+            assert len(holds) == 2 and all(row["reason_code"] == "future_appointment" for row in holds)
+            assert {row["actor_id"] for row in holds} == {
+                "synthetic-registered-practice-reader", "synthetic-registered-practice-roster",
+            }
+            assert not any(row["action"] == "retire_duplicate" and BOOKED_DUPLICATE in row["subjects"]
+                           for row in events)
             audit.verify_practice(practice)
         elif action == "inspect-browser-retirement":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")

@@ -39,6 +39,8 @@ Future<void> openWorkspace(
   WidgetTester tester,
   http.Response Function(String, Record) dispatch, {
   bool canReviewIdentity = true,
+  bool canRetire = true,
+  bool manager = false,
 }) async {
   tester.view.physicalSize = const Size(1200, 1400);
   tester.view.devicePixelRatio = 1;
@@ -58,7 +60,8 @@ Future<void> openWorkspace(
             'can_search': false,
             'can_review_identity': canReviewIdentity,
             'can_read_split_reviews': true,
-            'can_retire_duplicates': true,
+            'can_retire_duplicates': canRetire,
+            'can_manage_owners': manager,
           },
         ],
       });
@@ -88,6 +91,104 @@ Future<void> tap(WidgetTester tester, String text) async {
 }
 
 void main() {
+  testWidgets('duplicate work is read-only, scoped and paginated', (
+    tester,
+  ) async {
+    final requests = <Record>[];
+    await openWorkspace(tester, (operation, payload) {
+      expect(operation, 'list_duplicate_work');
+      requests.add(payload);
+      final more = payload.containsKey('after');
+      return reply({
+        'items': [
+          {
+            'kind': more ? 'relationship_review' : 'retirement_hold',
+            'reason_code': more ? 'relationship_review' : 'future_appointment',
+            'work_id': more ? 'synthetic-work-two' : 'synthetic-work-one',
+            'past_due': more,
+            'due_at': '2026-01-12T17:00:00Z',
+            'patient_name': 'Synthetic hidden name',
+          },
+        ],
+        'next_cursor': more ? null : 'opaque-next',
+      });
+    }, canReviewIdentity: false);
+    await tap(tester, 'Duplicate record work');
+    expect(
+      find.text('A future appointment blocked retirement'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('recorded when the work opened'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Rebook or cancel'), findsNothing);
+    expect(find.textContaining('synthetic-work-one'), findsOneWidget);
+    expect(find.textContaining('2026-01-12T17:00:00Z'), findsOneWidget);
+    await tap(tester, 'Load more');
+    expect(requests, [
+      {'practice_id': 'synthetic-practice'},
+      {'practice_id': 'synthetic-practice', 'after': 'opaque-next'},
+    ]);
+    expect(find.textContaining('synthetic-work-two'), findsOneWidget);
+    expect(find.textContaining('synthetic-work-one'), findsOneWidget);
+    expect(find.textContaining('Overdue'), findsOneWidget);
+    expect(find.textContaining('Synthetic hidden name'), findsNothing);
+    expect(find.text('Compare records'), findsNothing);
+    expect(find.text('Load more'), findsNothing);
+    expect(find.byType(TextButton), findsNothing);
+  });
+
+  testWidgets('duplicate work clears earlier pages when access ends', (
+    tester,
+  ) async {
+    await openWorkspace(tester, (operation, payload) {
+      expect(operation, 'list_duplicate_work');
+      if (payload.containsKey('after')) return http.Response('', 403);
+      return reply({
+        'items': [
+          {
+            'work_id': 'synthetic-work-identity',
+            'reason_code': 'ehr_identity_conflict',
+            'kind': 'ehr_identity_conflict',
+          },
+        ],
+        'next_cursor': 'opaque-next',
+      });
+    }, canRetire: false);
+    await tap(tester, 'Duplicate record work');
+    expect(find.textContaining('synthetic-work-identity'), findsOneWidget);
+    expect(find.textContaining('EHR identity review'), findsOneWidget);
+    await tap(tester, 'Load more');
+    expect(find.textContaining('synthetic-work-identity'), findsNothing);
+    expect(find.text('Load more'), findsNothing);
+    expect(find.textContaining('access ended'), findsOneWidget);
+  });
+
+  for (final manager in [false, true]) {
+    testWidgets('duplicate work with only manager access $manager', (
+      tester,
+    ) async {
+      await openWorkspace(
+        tester,
+        (operation, payload) {
+          expect(operation, 'list_duplicate_work');
+          return reply({'items': []});
+        },
+        canReviewIdentity: false,
+        canRetire: false,
+        manager: manager,
+      );
+      expect(find.text('Duplicate retirement reviews'), findsNothing);
+      if (!manager) {
+        expect(find.text('Duplicate record work'), findsNothing);
+        return;
+      }
+      await tap(tester, 'Duplicate record work');
+      expect(find.text('No open duplicate work in scope.'), findsOneWidget);
+    });
+  }
+
   for (final canLink in [false, true]) {
     testWidgets(
       'declining retirement keeps link correction separate, link grant $canLink',
@@ -239,6 +340,7 @@ void main() {
               return reply({
                 ...comparison,
                 'can_decide': reviewer && !blocked,
+                'stale_proposal': blocked,
                 'blocker': blocked ? 'future_appointment' : null,
                 'comparison': reviewer && !blocked ? 'current-proof' : null,
               });
@@ -294,6 +396,8 @@ void main() {
         expect(find.textContaining('competing-work'), findsOneWidget);
         await tap(tester, 'Reload comparison');
         expect(find.text('Approve retirement'), findsNothing);
+        expect(find.textContaining('future appointment'), findsOneWidget);
+        expect(find.textContaining('Submit a new review'), findsNothing);
         expect(writes, hasLength(1));
       },
     );

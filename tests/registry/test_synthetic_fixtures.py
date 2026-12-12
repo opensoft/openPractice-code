@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote_plus
 
+import bench_acceptance as bench
 from bench_acceptance import (
     BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY, BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_PREFERRED,
     BROWSER_PATIENT_REVISED_EMAIL, FIXTURE_MANIFEST_PATH, check_diagnostic_text, load_fixture_manifest,
@@ -47,6 +48,27 @@ class SyntheticFixtureTests(unittest.TestCase):
                     path.write_text(json.dumps(manifest), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, message):
                         load_fixture_manifest(path)
+
+    def test_browser_patient_fields_carry_their_own_markers(self):
+        for field in ("GIVEN", "FAMILY", "PREFERRED"):
+            value = getattr(bench, "BROWSER_PATIENT_" + field)
+            self.assertTrue(value.startswith("Synthetic "), field)
+        for field in ("EMAIL", "REVISED_EMAIL"):
+            value = getattr(bench, "BROWSER_PATIENT_" + field)
+            self.assertTrue(value.startswith("synthetic.") and value.endswith("@registry.test"), field)
+
+    def test_browser_preflight_refuses_unmarked_and_reused_values_without_echo(self):
+        invalid = {
+            "GIVEN": "Unmarked", "FAMILY": "Unmarked", "PREFERRED": "Unmarked",
+            "EMAIL": "synthetic.fixture@example.invalid", "REVISED_EMAIL": BROWSER_PATIENT_EMAIL,
+            "ORIGINAL_MEMBER_ID": "UNMARKED", "MEMBER_ID": "SYNTHETIC-",
+            "CONFLICT_MEMBER_ID": bench.BROWSER_PATIENT_MEMBER_ID,
+        }
+        for field, value in invalid.items():
+            with self.subTest(field=field), patch.object(bench, "BROWSER_PATIENT_" + field, value):
+                with self.assertRaises(ValueError) as failure:
+                    bench.check_browser_patient_fixture()
+                self.assertTrue(value not in str(failure.exception), field)
 
     def test_rejects_duplicate_json_fields(self):
         with TemporaryDirectory() as directory:

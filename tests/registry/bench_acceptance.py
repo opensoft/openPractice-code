@@ -33,15 +33,38 @@ FIXTURE_MANIFEST_PATH = Path(os.environ.get(
     "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
 ))
 BROWSER_PATIENT_GIVEN = "Synthetic Juniper"
-BROWSER_PATIENT_FAMILY = "Fieldmark"
+BROWSER_PATIENT_FAMILY = "Synthetic Fieldmark"
 BROWSER_PATIENT_NAME = f"{BROWSER_PATIENT_GIVEN} {BROWSER_PATIENT_FAMILY}"
 BROWSER_PATIENT_PREFERRED = "Synthetic Preferred"
 BROWSER_PATIENT_BIRTH_DATE = "1990-12-12"
-BROWSER_PATIENT_EMAIL = "old@registry.test"
-BROWSER_PATIENT_REVISED_EMAIL = "new@registry.test"
+BROWSER_PATIENT_EMAIL = "synthetic.old@registry.test"
+BROWSER_PATIENT_REVISED_EMAIL = "synthetic.new@registry.test"
 BROWSER_PATIENT_ORIGINAL_MEMBER_ID = "SYNTHETIC-ORIGINAL"
 BROWSER_PATIENT_MEMBER_ID = "SYNTHETIC-CORRECTED"
 BROWSER_PATIENT_CONFLICT_MEMBER_ID = "SYNTHETIC-OVERLAP"
+
+
+# Format-constrained synthetic identifiers for isolated 837P coverage tests only.
+# The first matches the synthetic CSV. Neither establishes payer test approval.
+SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
+SYNTHETIC_CORRECTED_MBI = "1EG4TE5MK74"
+
+
+def check_browser_patient_fixture():
+    """Validate split fields before seeding. Never echo rejected patient values."""
+    groups = (
+        (r"Synthetic [A-Za-z][A-Za-z ]{0,79}",
+         (BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_FAMILY, BROWSER_PATIENT_PREFERRED)),
+        (r"synthetic\.[a-z0-9][a-z0-9.-]*@registry\.test",
+         (BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_REVISED_EMAIL)),
+        (r"SYNTHETIC-[A-Z0-9]+(?:-[A-Z0-9]+)*",
+         (BROWSER_PATIENT_ORIGINAL_MEMBER_ID, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_CONFLICT_MEMBER_ID)),
+    )
+    for pattern, values in groups:
+        if not all(isinstance(value, str) and re.fullmatch(pattern, value) for value in values):
+            raise ValueError("Browser patient fields must be marked synthetic.")
+        if len(set(values)) != len(values):
+            raise ValueError("Browser patient fixture values must be distinct.")
 
 
 def load_fixture_manifest(path):
@@ -105,6 +128,7 @@ def load_fixture_manifest(path):
     return manifest
 
 
+check_browser_patient_fixture()
 FIXTURES = load_fixture_manifest(FIXTURE_MANIFEST_PATH)
 FIXTURE_PRACTICE_A, FIXTURE_PRACTICE_B = FIXTURES["practices"]
 
@@ -4393,7 +4417,7 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
 
     values = {
-        "payer_party_id": frappe.conf["open_practice_novitas_payer_party"], "member_id": "1EG4TE5MK73",
+        "payer_party_id": frappe.conf["open_practice_novitas_payer_party"], "member_id": SYNTHETIC_ROSTER_MBI,
         "priority": "primary", "subscriber": "self", "relationship": "self",
     }
 
@@ -4429,7 +4453,7 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     batch.submit()
     download_837p(batch.name)
     original = frappe.local.response["filecontent"]
-    assert original.count(b"*MI*1EG4TE5MK73~") == 2
+    assert original.count(f"*MI*{SYNTHETIC_ROSTER_MBI}~".encode("ascii")) == 2
     digest = hashlib.sha256(original).hexdigest()
     assert digest == batch.file_sha256
     expected = {cases[0]: first["version_id"], cases[1]: second["version_id"]}
@@ -4470,10 +4494,10 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     frappe.db.rollback()
 
     _check_coverage_reapproval(frappe, revised_batch, cases[3], cases[0], second, third)
-    corrected = change(day_two, third, member_id="1EG4TE5MK74")
+    corrected = change(day_two, third, member_id=SYNTHETIC_CORRECTED_MBI)
     current = api_ok(staff, "read_patient", {**subject, "as_of": day_two, "include_history": True})
     assert current["coverages"][0]["version_id"] == corrected["version_id"]
-    assert current["coverages"][0]["values"]["member_id"] == "1EG4TE5MK74"
+    assert current["coverages"][0]["values"]["member_id"] == SYNTHETIC_CORRECTED_MBI
     versions = read_versions()
     assert versions == expected
     history = {row["version_id"]: row for row in current["coverage_history"]}
@@ -4600,7 +4624,9 @@ def _check_replacement_roster(frappe, batch, case, corrected):
 
     path = Path(frappe.get_site_path("private", "openpractice-novitas-synthetic-roster.csv"))
     old = frappe.conf["open_practice_novitas_roster_approval"]["sha256"]
-    path.write_bytes(path.read_bytes().replace(b"1EG4TE5MK73", b"1EG4TE5MK74"))
+    path.write_bytes(path.read_bytes().replace(
+        SYNTHETIC_ROSTER_MBI.encode("ascii"), SYNTHETIC_CORRECTED_MBI.encode("ascii"),
+    ))
     with TestCase().assertRaisesRegex(frappe.ValidationError, "approval digest"):
         review_registry_coverage(case)
     new = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -4619,7 +4645,7 @@ def _check_replacement_roster(frappe, batch, case, corrected):
         })
         batch.reload().submit()
         download_837p(batch.name)
-        assert b"*MI*1EG4TE5MK74~" in frappe.local.response["filecontent"]
+        assert f"*MI*{SYNTHETIC_CORRECTED_MBI}~".encode("ascii") in frappe.local.response["filecontent"]
         frappe.db.commit()
     print("PASS: A corrected synthetic roster and current coverage required explicit joint approval")
 
@@ -5277,7 +5303,7 @@ def _check_cutoff_and_subscriber(frappe, staff, scope, patient, other, dependent
         revision = api_ok(staff, "read_patient", selected)["revision"]
         versions[role] = api_ok(staff, "change_patient_fact", fact_request(
             selected, revision, "coverage", "2025-05-01", values={
-                "payer_party_id": SCOPE_PAYER, "member_id": "1EG4TE5MK73", "priority": "primary",
+                "payer_party_id": SCOPE_PAYER, "member_id": SYNTHETIC_ROSTER_MBI, "priority": "primary",
                 "subscriber": "self", "relationship": "self",
             },
         ), key=f"synthetic-family-coverage-{index}")["fact"]["version_id"]
@@ -5425,7 +5451,7 @@ def _charge_surviving_visit(frappe, staff, scope, patient, link):
     practice = scope["practice_id"]
     subject = {"practice_id": practice, "patient_id": patient}
     revision = api_ok(staff, "read_patient", subject)["revision"]
-    values = {"payer_party_id": SCOPE_PAYER, "member_id": "1EG4TE5MK73", "priority": "primary",
+    values = {"payer_party_id": SCOPE_PAYER, "member_id": SYNTHETIC_ROSTER_MBI, "priority": "primary",
               "subscriber": "self", "relationship": "self"}
     coverage = api_ok(staff, "change_patient_fact", fact_request(
         subject, revision, "coverage", "2025-05-01", values=values,

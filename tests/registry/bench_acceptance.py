@@ -2728,13 +2728,18 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
             for session in (idle_read, idle_write, active):
                 session.login(REGISTRAR, password)
                 assert api_ok(session, "read_patient", subject)["revision"] == patient["revision"]
+            # Use the storage identifier for database checks and keep the HTTP cookies intact.
+            from frappe import sessions
+
+            hash_sid = getattr(sessions, "hash_sid", None)
             idle_session_ids = []
             for session in (idle_read, idle_write):
                 cookie, = [item for item in session.cookies if item.name == "sid"]
                 # Send the original cookie even after the client's expiry so
                 # the protected request must be rejected by Frappe itself.
                 cookie.expires = None
-                idle_session_ids.append(cookie.value)
+                idle_session_ids.append(hash_sid(cookie.value) if hash_sid else cookie.value)
+            assert len(set(idle_session_ids)) == 2, "Expected two distinct idle sessions."
             idle_at, wall_start = monotonic(), time()
             wait_for_idle_window(idle_at, wall_start, short_expiry * 0.65)
             assert api_ok(active, "read_patient", subject)["revision"] == patient["revision"]

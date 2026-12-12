@@ -1,6 +1,7 @@
 """Named, scoped retirement of a duplicate patient role."""
 
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, time, timezone
 from uuid import uuid4
 
 import frappe
@@ -10,7 +11,7 @@ from open_practice import frappe_session_desk as desk
 from . import audit, effects, gateway_handoff, identity_reviews, owner_links, patients, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
 from .dependencies import retirement_blocker, retirement_evidence
-from .fact_commands import parse_read_date, practice_calendar_day
+from .fact_commands import parse_read_date, practice_local_time
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
 
@@ -58,15 +59,30 @@ def _patients(actor, action):
     return duplicate, staying, offices
 
 
+def _has_future_booking(practice, patient, local_now):
+    scope = {"registry_practice": practice, "registry_patient": patient}
+    today = local_now.date().isoformat()
+    if frappe.db.get_values(desk.APPOINTMENT, {**scope, "day": [">", today]}, "name", limit=1, for_update=True):
+        return True
+    slots = frappe.db.get_values(desk.APPOINTMENT, {**scope, "day": today}, "slot", for_update=True)
+    for (slot,) in slots:
+        minute = desk.local_booking_minute(slot)
+        if minute is None:
+            return True  # An unreadable slot cannot establish that the booking has passed.
+        # Wall minutes can repeat or be skipped. Use the later instant across either clock change.
+        start = datetime.combine(local_now.date(), time.fromisoformat(minute), local_now.tzinfo)
+        if max(start.timestamp(), start.replace(fold=1).timestamp()) > local_now.timestamp():
+            return True
+    return False
+
+
 def _current(practice, duplicate, staying, action, tokens):
-    today = practice_calendar_day(practice)
     now = reviews.work_now()
+    local_now = practice_local_time(practice, now=now.replace(tzinfo=timezone.utc))
     group = same_person.members(practice, duplicate["party_id"])
     left = retirement_evidence(practice, duplicate["patient_id"], now)
     right = retirement_evidence(practice, staying["patient_id"], now)
-    future = frappe.db.get_values(desk.APPOINTMENT, {
-        "registry_practice": practice, "registry_patient": duplicate["patient_id"], "day": [">", today],
-    }, "name", limit=1, for_update=True)
+    future = _has_future_booking(practice, duplicate["patient_id"], local_now)
     affected = same_person.protected_members(practice, duplicate["party_id"])
     affected.update(same_person.protected_members(practice, staying["party_id"]))
     edges = frappe.db.get_values(same_person.EDGE, {
@@ -76,7 +92,7 @@ def _current(practice, duplicate, staying, action, tokens):
     basis = tokens.fingerprint("duplicate-retirement-basis", {
         "proposal": action, "records": [duplicate["revision"], staying["revision"]],
         "group": sorted(group), "protected_parties": sorted(affected), "links": edges,
-        "evidence": known, "future_appointment": bool(future),
+        "evidence": known, "future_appointment": future,
     })
     # A future retirement is committed now and takes effect on its stated date.
     # An already scheduled retirement still occupies the same patient role.
@@ -84,7 +100,7 @@ def _current(practice, duplicate, staying, action, tokens):
         left, right,
         duplicate_active=duplicate["active"] and not duplicate.get("deactivated_on"),
         staying_active=staying["active"] and not staying.get("deactivated_on"),
-        same_group=staying["party_id"] in group, future_appointment=bool(future),
+        same_group=staying["party_id"] in group, future_appointment=future,
     )
     return basis, blocker, affected, edges, known
 

@@ -1,6 +1,7 @@
 """PR-15. Declining a duplicate never grants permission to change identity."""
 
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -46,8 +47,14 @@ class DeclineRetirementTest(TestCase):
         })
         self.override(retirement.same_person, "protected_members", side_effect=lambda practice, party: {party})
         self.override(retirement.same_person, "members", return_value={"party-a", "party-b"})
-        self.override(retirement, "practice_calendar_day", return_value="2026-03-13")
+        self.override(retirement.reviews, "work_now", return_value=datetime(2026, 3, 14, 0, 0))
+        bench = patch.dict("sys.modules", {"frappe": self.site, "frappe.utils": Mock()})
+        bench.start()
+        self.addCleanup(bench.stop)
         self.override(retirement, "retirement_evidence", return_value=RetirementEvidence(ehr_state="none"))
+        self.site.db.get_value.side_effect = lambda table, *args, **kw: (
+            "America/Denver" if table == "Registry Practice" else self.site.db.get_value.return_value
+        )
         self.site.db.get_value.return_value = "open"
         self.checkpoint = self.override(retirement.audit, "record_held_work")
         self.parallel = []
@@ -105,6 +112,81 @@ class DeclineRetirementTest(TestCase):
 
     def decide(self, **changes):
         return v1._decide_review({**self.payload, **changes}, PRACTICE, "decline")
+
+    def _desk_bookings(self, rows):
+        original = self.site.db.get_values.side_effect
+
+        def query(table, filters, fields, **options):
+            if table != retirement.desk.APPOINTMENT:
+                return original(table, filters, fields, **options)
+            self.assertTrue(options["for_update"])
+            self.assertEqual(filters["registry_practice"], PRACTICE)
+            self.assertEqual(filters["registry_patient"], "a")
+            day = filters["day"]
+            matching = []
+            for patient, date, slot in rows:
+                if patient != filters["registry_patient"]:
+                    continue
+                if isinstance(day, list):
+                    self.assertEqual(day[0], ">")
+                    if date <= day[1]:
+                        continue
+                elif date != day:
+                    continue
+                matching.append((slot if fields == "slot" else "visit",))
+            return matching
+
+        self.site.db.get_values.side_effect = query
+
+    def test_booking_later_today_blocks_signature_until_rebooked(self):
+        # The reviewer compared the pair in setUp. Scheduling then booked the duplicate.
+        rows = [("a", "2026-03-13", "19:10-06:00")]
+        self._desk_bookings(rows)
+        blocked = v1._read_review(TARGET, PRACTICE, "later-today")
+        self.assertEqual(blocked["blocker"], "future_appointment")
+        self.assertFalse(blocked["can_decide"])
+        self.assertIsNone(blocked["comparison"])
+        work = self.override(retirement.effects, "record_duplicate_work", return_value="booking-work")
+        result = retirement.retire({**self.action, "practice_id": PRACTICE, "review_id": "review",
+                                    "review_revision": "pending", "comparison": self.detail["comparison"],
+                                    "confirmed_comparison": True}, PRACTICE, "sign", tokens=self.tokens)
+        self.assertEqual(result, retirement.RetirementHold("future_appointment", "booking-work"))
+        self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+        self.assertTrue(all(row["active"] for row in self.patients.values()))
+
+        # The scheduling owner supplies a refreshed view after rebooking on the staying record.
+        rows[:] = [("b", "2026-03-13", "19:10")]
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "rebooked")["can_decide"])
+        retirement.retirement_evidence.return_value = RetirementEvidence(ehr_state="none", uncharged_visit=True)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "other-work")["blocker"], "uncharged_visit")
+
+    def test_only_a_future_slot_blocks_after_cancellation(self):
+        rows = [("a", "2026-03-13", "17:10"), ("a", "2026-03-20", "09:10")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "next-week")["blocker"], "future_appointment")
+        rows.pop()
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "cancelled")["can_decide"])
+        rows.append(("a", "2026-03-13", "18:01"))
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "new")["blocker"], "future_appointment")
+
+    def test_repeated_hour_protects_the_later_possible_start(self):
+        self._desk_bookings([("a", "2026-11-01", "01:10")])
+        # 01:30 MDT precedes the second 01:10. At 01:30 MST both occurrences have passed.
+        retirement.reviews.work_now.return_value = datetime(2026, 11, 1, 7, 30)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "first")["blocker"], "future_appointment")
+        retirement.reviews.work_now.return_value = datetime(2026, 11, 1, 8, 30)
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "second")["can_decide"])
+
+    def test_a_missing_or_unreadable_local_minute_does_not_clear_the_booking(self):
+        rows = [("a", "2026-03-13", "invalid")]
+        self._desk_bookings(rows)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "invalid")["blocker"], "future_appointment")
+        # Denver skips 02:30 during the spring transition. It cannot be treated as past at 01:45.
+        rows[:] = [("a", "2026-03-08", "02:30")]
+        retirement.reviews.work_now.return_value = datetime(2026, 3, 8, 8, 45)
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "gap")["blocker"], "future_appointment")
 
     def test_decline_is_final_attributed_and_replay_safe(self):
         self.assertNotEqual(self.detail["duplicate"]["legal_name"], self.detail["staying"]["legal_name"])

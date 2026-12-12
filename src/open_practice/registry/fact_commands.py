@@ -41,21 +41,29 @@ def parse_read_date(payload):
     return _date(payload["as_of"]) if "as_of" in payload else None
 
 
-def calendar_date(zone_name, *, now=None):
+def _local_time(zone_name, *, now=None):
     try:
         zone = timezone.utc if zone_name == "UTC" else ZoneInfo(zone_name)
     except (TypeError, ValueError, ZoneInfoNotFoundError):
         raise ApiFault(503, "temporarily_unavailable") from None
     instant = now if now is not None else datetime.now(timezone.utc)
-    return instant.astimezone(zone).date().isoformat()
+    return instant.astimezone(zone)
 
 
-def practice_calendar_day(practice):
+def calendar_date(zone_name, *, now=None):
+    return _local_time(zone_name, now=now).date().isoformat()
+
+
+def practice_local_time(practice, *, now=None):
     import frappe
     from frappe.utils import get_system_timezone
 
     zone = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
-    return calendar_date(zone or get_system_timezone())
+    return _local_time(zone or get_system_timezone(), now=now)
+
+
+def practice_calendar_day(practice):
+    return practice_local_time(practice).date().isoformat()
 
 
 def parse_fact_command(payload):

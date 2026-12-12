@@ -8688,6 +8688,8 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         "vaccination roster address": "25 QA AVENUE",
         "roster birth date": "1950-01-01",
         "837P roster birth date": "19500101",
+        "guarantor roster birth date": "1985-02-14",
+        "837P guarantor birth date": "19850214",
         "roster member ID": SYNTHETIC_ROSTER_MBI,
         "corrected roster member ID": SYNTHETIC_CORRECTED_MBI,
         "duplicate patient ID": BROWSER_DUPLICATE_RECORD,

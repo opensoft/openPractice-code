@@ -49,6 +49,7 @@ class DiagnosticChecks(TestCase):
             *(f"SYNTH{i:06d}" for i in range(1, 26)),
             "VERSIONTEST", "FAMILYTEST", "SURVIVORTEST", "REVISEDTEST",
             "20 EXAMPLE AVE", "25 QA AVENUE", "1950-01-01", "19500101",
+            "1985-02-14", "19850214", "SYNTH00001", "SYNTH00260", "SYNTH99999",
         )
         self._check_diagnostic_markers(markers, (PATIENT,))
 

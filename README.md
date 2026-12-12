@@ -349,8 +349,7 @@ The server records the biller, UTC entry time and reason on the manual charge.
 Changing coverage alone preserves the coder. The restricted snapshot holds
 the entry provenance and the redacted record holds its digest. An authorized
 reviewer can reproduce the frozen bytes. Manual charges have no signed chart
-revision to compare. The identity-review exception at the filing threshold
-is outside this rehearsal.
+revision to compare. The filing exception has its own synthetic rehearsal below.
 
 Set `RATIFIED_CLINICAL_FACTS_SCHEMA` as described below. From the repository
 root with `src` on `PYTHONPATH`, run the following checks.
@@ -360,6 +359,36 @@ python -m unittest discover -s tests/registry -p 'test_manual*.py'
 python -m unittest discover -s tests/registry -p 'test_documentation.py'
 node --test tests/registry/coverage_review.test.cjs
 (cd apps/registry_staff && flutter test test/registration_test.dart)
+```
+
+#### Exercise identity review at the filing threshold
+
+The EB-17 and EB-18 test starts with a synthetic visit held for identity review.
+When the filing threshold arrives, a named staff member must attest that they
+verified identity and that the visit documentation is final and signed. The
+biller then enters the charges manually. The link remains under review. A
+separate hold still blocks release.
+
+The local staff inbox shows the tier 3 cancellation deadline. The scheduler
+can freeze one test 837P only after the full cancellation window has elapsed,
+while the filing deadline is still in the future. The temporary SQLite journal
+keeps encrypted decisions, work versions and the restricted snapshot separate
+from the redacted submission. An authorized reader can reconstruct the exact
+bytes even if the live filing policy changes.
+
+The fixture uses 14 calendar days in Denver, a 30-minute window and either
+`photo_id` or `two_identifiers` as the verification basis. These are test
+inputs. There is no agent opt-in, hosted inbox, worker or transmission in
+this rehearsal. The 999 and 277CA responses are simulated.
+
+Set `RATIFIED_PATIENT_LINK_SCHEMA` to the patient-link 1.0 schema and
+`OPENPRACTICE_TEST_THREAD_SCHEMA` to the absolute path of
+`openspec/changes/define-revenue-cycle-core/contracts/openpractice-thread-1.0.schema.json`
+from the openPractice-spec draft at `1f9afb0fa6bdbf007f0c229294515012be8c52b5`.
+The draft is a test input only. With `src` on `PYTHONPATH`, run
+
+```sh
+python -m unittest discover -s tests/registry -p test_filing_review.py
 ```
 
 #### Exercise the signed-visit contract locally

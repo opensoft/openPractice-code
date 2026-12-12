@@ -34,7 +34,18 @@ jobs:
           path: .ci/registry-spec
           sparse-checkout: openspec/changes/define-mvp-practice-foundation/contracts
           persist-credentials: false
+      - name: Check out the draft Thread contract for synthetic tests only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 1f9afb0fa6bdbf007f0c229294515012be8c52b5
+          path: .ci/registry-thread-draft
+          sparse-checkout: openspec/changes/define-revenue-cycle-core/contracts
+          persist-credentials: false
       - name: Run portable unit checks
+        env:
+          OPENPRACTICE_TEST_THREAD_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-thread-draft/openspec/changes/define-revenue-cycle-core/contracts/openpractice-thread-1.0.schema.json
         run: |
           node --test tests/registry/coverage_review.test.cjs
           python3 -m venv "$RUNNER_TEMP/registry-tests"

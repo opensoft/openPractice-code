@@ -14,6 +14,7 @@ from open_practice.test_subscriber_roster import SUBSCRIBER_REF
 MODE = "open_practice_manual_charge_entry"
 UNLINKED = "no_linked_ehr"
 UNSUPPORTED = "capability_unsupported"
+IDENTITY_REVIEW = "identity_review"
 
 
 @dataclass(frozen=True)
@@ -107,11 +108,20 @@ def _service(line):
 
 
 def capture(case):
+    """Ordinary drafts cannot authorize a charge against a suspended link."""
+    return _capture(case, review_digest=None)
+
+
+def _capture(case, *, review_digest):
     """Bind the exact approved inputs, normalizing Currency and Date round trips through Frappe."""
     subscriber, visit, day = _identity(case)
     actor, at, reason = case.get("manual_actor"), case.get("manual_at"), case.get("manual_reason")
-    if (case.get("charge_source") != "Manual" or case.get("chart_revision")
-            or reason not in (UNLINKED, UNSUPPORTED)
+    if review_digest is None:
+        eligible = reason in (UNLINKED, UNSUPPORTED)
+    else:
+        eligible = (reason == IDENTITY_REVIEW and not case.get("chart_encounter_ref")
+                    and re.fullmatch(r"[a-f0-9]{64}", review_digest))
+    if (not eligible or case.get("charge_source") != "Manual" or case.get("chart_revision")
             or (reason == UNLINKED and case.get("chart_encounter_ref"))
             or (reason == UNSUPPORTED and case.get("chart_encounter_ref") != visit)):
         raise ValueError("Invalid manual charge source.")
@@ -127,6 +137,8 @@ def capture(case):
         raise ValueError("A manual charge needs a saved case and service lines.")
     basis = [case["name"], case.get("source_appointment") or "", visit, subscriber, str(day),
              case.get("place_of_service") or "", codes, lines, reason, actor, at]
+    if review_digest is not None:
+        basis.append(review_digest)
     digest = sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
     return ManualCharge(actor, at, reason, visit, day, subscriber, codes, digest)
 

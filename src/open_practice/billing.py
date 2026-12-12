@@ -146,6 +146,13 @@ def case_to_claim(case, *, today, roster=None, registry_identity=None, manual_en
         facts = read_mock_billing_facts(encounter_ref)
         if (case.get("subscriber_ref"), case.get("chart_revision")) != (facts.subscriber_ref, facts.revision):
             raise ValueError("The charting handoff changed. Review the latest facts before release.")
+    return _claim_from_facts(case, facts, today=today, roster=roster, registry_identity=registry_identity)
+
+
+def _claim_from_facts(case, facts, *, today, roster, registry_identity):
+    """Apply service, date and route checks after coverage and source admission."""
+    encounter_ref = case.get("chart_encounter_ref")
+    is_manual = isinstance(facts, manual_charge.ManualCharge)
     subscriber = roster.get_subscriber(facts.subscriber_ref) if roster else get_test_subscriber(facts.subscriber_ref)
     service_date = facts.service_date
     if registry_identity and "service_date" in case and str(case["service_date"]) != str(service_date):
@@ -204,11 +211,15 @@ def build_test_batch(settings, cases, *, control_number, now, roster=None, regis
     return payload
 
 
+def _validate_control(control_number):
+    if type(control_number) is not int or not 1 <= control_number <= 999_999_999:
+        raise ValueError("Interchange control number must be between 1 and 999999999.")
+
+
 def prepare_test_batch(settings, cases, *, control_number, now, roster=None, registry_identities=None,
                        manual_entries=None):
     """Export original test claims for one Colorado billing provider."""
-    if type(control_number) is not int or not 1 <= control_number <= 999_999_999:
-        raise ValueError("Interchange control number must be between 1 and 999999999.")
+    _validate_control(control_number)
     if not cases:
         raise ValueError("Select at least one approved billing case.")
     roster_digest = roster.sha256 if roster else None
@@ -231,6 +242,11 @@ def prepare_test_batch(settings, cases, *, control_number, now, roster=None, reg
     if len({row["claim"]["id"] for row in claims}) != len(claims):
         raise ValueError("Each billing case may appear once in a claim batch.")
 
+    return _test_envelope(settings, claims, control_number)
+
+
+def _test_envelope(settings, claims, control_number):
+    """Assemble the validated claims and control into a Colorado test batch."""
     entity = _field(settings, "provider_type", r"INDIVIDUAL|ORGANIZATION")
     tax_type = _field(settings, "tax_qualifier", r"EI|SY")
     if entity == "ORGANIZATION" and tax_type != "EI":

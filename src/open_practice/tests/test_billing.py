@@ -16,7 +16,7 @@ from open_practice.mock_openchart import (
     desk_encounter_reference, read_mock_billing_facts, read_mock_response, registry_flu_encounter_reference,
 )
 from open_practice.registry.patients import parse_identity
-from open_practice.test_subscriber_roster import load_approved_synthetic_roster
+from open_practice.test_subscriber_roster import ApprovedSyntheticRoster, load_approved_synthetic_roster
 
 
 NOW = datetime(2026, 11, 26, 10, 30)
@@ -385,6 +385,38 @@ class BillingTest(TestCase):
         self.assertIn("*MI*SYNTH000001~", text)
         self.assertNotIn("OVERRIDE001", text)
         self.assertNotIn("Z000", text)
+
+    def test_approved_subscriber_cannot_change_before_freeze(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "subscriber-roster.csv"
+            path.write_bytes(SYNTHETIC_ROSTER_CSV.encode("ascii"))
+            roster = load_approved_synthetic_roster(path, "LOCAL-IMMUTABILITY")
+
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256}
+        ref = case["subscriber_ref"]
+        options = {"control_number": 121, "now": NOW}
+        approved = build_test_batch(FLU_SETTINGS, [case], roster=roster, **options)
+        with self.assertRaises(TypeError):
+            roster.get_subscriber(ref)["address"] = "30 SYNTHETIC AVE"
+        with self.assertRaises(TypeError):
+            roster.subscribers[ref]["patient_last_name"] = "SYNTHETIC REPLACEMENT"
+        with self.assertRaises(TypeError):
+            roster.subscribers[ref] = {}
+
+        data = prepare_test_batch(FLU_SETTINGS, [case], roster=roster, **options)
+        redacted, restricted = freeze_837p(data, **options)
+        self.assertTrue(render_frozen_837p(redacted, restricted) == approved)
+        self.assertEqual(roster.sha256, sha256(SYNTHETIC_ROSTER_CSV.encode("ascii")).hexdigest())
+
+    def test_approved_roster_owns_its_rows_and_omits_them_from_diagnostics(self):
+        ref = "BILLING-TEST-000001"
+        row = {"member_id": SYNTHETIC_ROSTER_MBI}
+        source = {ref: row}
+        roster = ApprovedSyntheticRoster("LOCAL-IMMUTABILITY", "a" * 64, source)
+        self.assertTrue(SYNTHETIC_ROSTER_MBI not in repr(roster) and ref not in repr(roster))
+        row.clear()
+        source.clear()
+        self.assertTrue(roster.get_subscriber(ref)["member_id"] == SYNTHETIC_ROSTER_MBI)
 
     def test_approved_roster_requires_valid_rows_and_never_falls_back(self):
         with TemporaryDirectory() as directory:

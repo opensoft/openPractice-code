@@ -3,8 +3,10 @@
 import csv
 import io
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from hashlib import sha256
+from types import MappingProxyType
 
 
 SUBSCRIBER_REF = re.compile(r"BILLING-TEST-([0-9]{6})")
@@ -19,11 +21,16 @@ ROSTER_COLUMNS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ApprovedSyntheticRoster:
     approval_reference: str
     sha256: str
-    subscribers: dict[str, dict[str, str]]
+    subscribers: Mapping[str, Mapping[str, str]] = field(repr=False)
+
+    def __post_init__(self):
+        # Keep the parsed CSV rows fixed under their approval digest until the batch is frozen.
+        rows = {ref: MappingProxyType(dict(row)) for ref, row in self.subscribers.items()}
+        object.__setattr__(self, "subscribers", MappingProxyType(rows))
 
     def get_subscriber(self, subscriber_ref):
         if subscriber_ref not in self.subscribers:

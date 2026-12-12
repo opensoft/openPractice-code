@@ -1,18 +1,24 @@
 """Scoped session and billing handoff checks with a synthetic site and no live EHR."""
 
 from datetime import datetime, timezone
+from importlib import import_module
 import json
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import open_practice
+import open_practice.registry as registry
+from open_practice import documentation
 from open_practice.mock_openchart import desk_encounter_reference, registry_flu_encounter_reference
 from open_practice.registry.transport import ApiFault
 
 
-with patch.dict("sys.modules", {"frappe": Mock()}):
-    from open_practice import desk_billing
-    from open_practice.registry import sessions
+# Isolate package attributes as well as sys.modules from other synthetic bench tests.
+with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock()}):
+    desk_billing = import_module("open_practice.desk_billing")
+    import_module("open_practice.frappe_session_desk")
+    sessions = import_module("open_practice.registry.sessions")
 
 
 class SignedHandoffTest(TestCase):
@@ -90,7 +96,7 @@ class SignedHandoffTest(TestCase):
         return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
 
     def test_unsigned_at_wrap_and_on_reload_cannot_create_case_even_after_expiry(self):
-        with patch("open_practice.documentation.datetime", wraps=datetime) as clock:
+        with patch.object(documentation, "datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2027, 1, 1, tzinfo=timezone.utc)
             wrapped = self.wrap()
             event = self.audit.call_args.kwargs["after"]

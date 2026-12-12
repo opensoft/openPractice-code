@@ -1,10 +1,10 @@
 """EB-10 check for one synthetic link. No sender, admission change or cutover record."""
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 
 from open_practice.ehr_contract import EhrRefusal
-from open_practice.registry.clinical_changes import CORRECT, WITHDRAW, _historical
+from open_practice.registry.clinical_changes import CORRECT, WITHDRAW, _change, _historical
 
 
 def _identity(ref, candidate):
@@ -18,6 +18,10 @@ def _identity(ref, candidate):
     # Require a nonblank character for both without changing the reference.
     if not any(not char.isspace() and char != "\ufeff" for char in identifier):
         raise EhrRefusal()
+    try:
+        identifier.encode("utf-8")
+    except UnicodeError:
+        raise EhrRefusal() from None
     return ref
 
 
@@ -89,8 +93,9 @@ def _decode(wire):
     try:
         return json.loads(wire.decode("utf-8"), parse_float=Decimal, parse_constant=_reject_constant,
                           object_pairs_hook=_unique_fields)
-    except (ValueError, RecursionError):
-        raise EhrRefusal() from None
+    except (InvalidOperation, ValueError, RecursionError):
+        pass
+    raise EhrRefusal()
 
 
 def check_history(changes, link_id, legacy, candidate, pending):
@@ -106,7 +111,8 @@ def check_history(changes, link_id, legacy, candidate, pending):
         rows = db.execute("SELECT kind,ref,version FROM facts WHERE scope=?", (scope,))
         refs = {_identity(tuple(row), candidate) for row in rows}
         # Never let a missing history row erase a billed version from the review.
-        used = db.execute("SELECT DISTINCT kind,ref,version FROM provenance WHERE scope=?", (scope,))
+        # Validate before deduplication. SQLite treats 1 and 1.0 as equal.
+        used = db.execute("SELECT kind,ref,version FROM provenance WHERE scope=?", (scope,))
         if any(_identity(tuple(row), candidate) not in refs for row in used):
             raise EhrRefusal()
 
@@ -114,8 +120,16 @@ def check_history(changes, link_id, legacy, candidate, pending):
         for wire in pending:
             message = _decode(wire)
             refs.update(message_references(message, link, legacy, candidate))
-            key = message["message_id"].lower()
-            if seen.setdefault(key, wire) != wire:
-                # Conflicting queued copies need reconciliation. Do not select a winner.
+            # Match the receiver's EB-15 comparison on the decoded copy only.
+            message["message_id"] = message["message_id"].lower()
+            if message["message_type"] == WITHDRAW:
+                _change(message)
+            key = changes.route.practice_id, message["issuer"], message["message_id"]
+            try:
+                digest = changes.links.tokens.fingerprint("clinical_delivery", message)
+            except (TypeError, ValueError):
+                raise EhrRefusal() from None
+            prior = changes.store.acceptance(key)
+            if (prior and prior["digest"] != digest) or seen.setdefault(key, digest) != digest:
                 raise EhrRefusal()
         return frozenset(refs)

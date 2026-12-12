@@ -244,7 +244,51 @@ class HistoricalFactTests(TestCase):
         field = b'"version": 1'
         self.assertIn(field, wire)
         duplicate = wire.replace(field, b'"version": 9007199254740992, "version": 1')
-        for malformed in (duplicate, wire[:-1], b"\xff", wire.replace(field, b'"version": NaN')):
+        for malformed in (duplicate, wire[:-1], b"\xff", wire.replace(field, b'"version": NaN'),
+                          wire.replace(field, b'"version": 1e9999999999999999999')):
             with self.assertRaises(EhrRefusal):
                 check_history(self.visit.changes, self.visit.key, self.legacy, self.candidate, (malformed,))
         self.visit.assert_clean()
+
+    def test_repeated_provenance_cannot_mask_a_float_as_an_integer(self):
+        v = self.visit
+        v.stage(linked.case(linked.DRAFT))
+        v.stage(linked.case(linked.SENT))
+        self.assertEqual(len(self.inspect()), 3)
+        for charge in (linked.SENT, linked.DRAFT):
+            v.db.db.execute("UPDATE provenance SET version=1 WHERE kind='Procedure'")
+            v.db.db.execute("UPDATE provenance SET version=1.0 WHERE kind='Procedure' AND id=?", (charge,))
+            with self.assertRaises(EhrRefusal):
+                self.inspect()
+        v.assert_clean()
+
+    def test_identifier_must_round_trip_in_utf8(self):
+        original = deepcopy(self.visit.notice)
+        target = original["payload"]["resource_refs"][0]
+        target["id"] = "\ud800"
+        with self.assertRaises(EhrRefusal):
+            self.inspect(original)
+        target["id"] = "\U0001f600"
+        self.assertEqual(self.inspect(original), {("Procedure", target["id"], 1)})
+
+    def test_queued_retractions_compare_sanitized_content_against_retries_and_receipts(self):
+        v = self.visit
+        v.stage()
+        absent = deepcopy(v.notice)
+        del absent["payload"]["retraction_reason"]
+        unknown = deepcopy(v.notice)
+        unknown["payload"]["retraction_reason"] = "unmapped"
+        originals = tuple(json.dumps(item).encode() for item in (absent, unknown, v.notice))
+        self.assertEqual(len(check_history(v.changes, v.key, self.legacy, self.candidate, originals)), 3)
+        v.assert_clean()
+        event = v.receive(unknown)
+        v.restart()
+        self.assertEqual(len(self.inspect(absent, v.notice)), 3)
+        self.assertEqual(v.receive(absent), event)
+        self.assertEqual(originals, tuple(json.dumps(item).encode() for item in (absent, unknown, v.notice)))
+        for field in ({"resource_refs": [linked.pointer(version=2)]}, {"retraction_reason": "entered_in_error"}):
+            changed = deepcopy(v.notice)
+            changed["payload"].update(field)
+            with self.assertRaises(EhrRefusal):
+                self.inspect(changed)
+        self.assertEqual(len(v.work()), 1)

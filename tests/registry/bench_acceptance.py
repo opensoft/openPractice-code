@@ -3377,6 +3377,13 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         assert target_anchor.read_bytes() == latest_anchor
 
+        # The isolated client reuses the process that probed the held site.
+        # Model a fresh web worker after the offline release on Frappe 16.
+        if frappe.__version__.startswith("16."):
+            from frappe.config import clear_site_config_cache
+
+            clear_site_config_cache()
+
         # Bench serve is pinned to the source site. Use the multi-site Frappe
         # WSGI app directly so cookie-based requests resolve the restored site.
         with patch.object(app, "_sites_path", str(sites_path)), patch.object(app, "_site", None):

@@ -1,8 +1,10 @@
 # Registry restore in quarantine
 
-Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
+Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Stop the web processes for the restore site web processes before importing data. Frappe 16 caches site configuration inside each web process, including a previous release decision. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
 
 ## Checkpoint and backup
+
+Treat the site configuration backup as sensitive even when its filename contains `-enc`. Frappe 16.65.0 applies native GPG encryption to the database and public and private file archives. Keep the site configuration separate from those archives and protect its secrets independently. Preserve the original field encryption key if the site has one. Verify that a restored encrypted value decrypts before reopening access.
 
 Record the trusted sequence and digest for each practice from a healthy source. Keep the record and the independent audit journal outside the database backup. Store the original registry audit key and the database backup key separately in the site's approved secret store. A checkpoint taken from a restored copy cannot establish the current head.
 
@@ -96,5 +98,5 @@ bench --site "$restore_site" execute open_practice.registry.recovery.release_rec
   --kwargs '{"approval_ref":"approved-change-reference","checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
 ```
 
-The command rechecks every practice under its database and journal locks and atomically installs a signed release receipt on this site. The receipt binds the release reference to the verified checkpoints. Resume permitted access after verifying the released site. The isolated rehearsal uses synthetic staff and an inert worker task. Outbound integration workers require their own recovery evidence and approval.
+The command rechecks every practice under its database and journal locks and atomically installs a signed release receipt on this site. The receipt binds the release reference to the verified checkpoints. With ingress still blocked, start fresh web processes for the restored site. Verify that a named registrar can read the permitted record, revoked access still fails and the removed patient stays absent. Resume permitted access only after these checks pass. The isolated rehearsal uses synthetic staff and an inert worker task. Outbound integration workers require their own recovery evidence and approval.
 

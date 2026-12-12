@@ -82,8 +82,8 @@ def button(page, label):
 def field(page, label, value):
     target = page.get_by_role("textbox", name=label, exact=True)
     target.click()
-    # Flutter attaches the inline editor to a form when it receives focus.
-    expect(target).to_have_attribute("form", re.compile(".+"))
+    expect(target).to_be_focused()
+    expect(target).to_have_attribute("autocomplete", "off")
     target.fill(value)
     expect(target).to_have_value(value)
 
@@ -110,9 +110,11 @@ def search(page):
 
 def assert_no_browser_storage(page):
     stored = page.evaluate("""async () => ({
+        autofill: document.querySelectorAll('flt-text-editing-host form [autocomplete="on"]').length,
         keys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)],
         workers: navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0,
     })""")
+    assert not stored["autofill"], "Staff registry retained an autofill input"
     assert not stored["keys"], "Staff registry unexpectedly wrote browser storage"
     assert stored["workers"] == 0, "Staff registry unexpectedly registered a service worker"
 

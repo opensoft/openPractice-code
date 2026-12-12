@@ -79,10 +79,12 @@ def exercise(browser, trial, width):
     def compare():
         target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
         target.click()
-        expect(target).to_have_attribute("form", re.compile(".+"))
+        expect(target).to_be_focused()
+        expect(target).to_have_attribute("autocomplete", "off")
         target.fill("OC-1")
         expect(target).to_have_value("OC-1")
         button("Compare records").click()
+        expect(page.locator('flt-text-editing-host form [autocomplete="on"]')).to_have_count(0)
         expect(button("Confirm link")).to_be_disabled()
         for field in (original, "1990-04-07", "female"):
             values = page.get_by_text(field, exact=True)

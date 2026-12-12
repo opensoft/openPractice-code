@@ -10,6 +10,46 @@ import 'package:registry_staff/registry_api.dart';
 import 'package:registry_staff/workspace.dart';
 
 void main() {
+  testWidgets('registry search excludes patient values from autofill', (
+    tester,
+  ) async {
+    final api = RegistryApi(
+      MockClient((request) async {
+        expect(request.url.path.split('.').last, 'staff_contexts');
+        return http.Response(
+          jsonEncode({
+            'message': {
+              'status': 'ok',
+              'result': {
+                'contexts': [
+                  {
+                    'practice_id': 'synthetic-practice',
+                    'office_id': 'synthetic-office',
+                    'practice_label': 'Synthetic Practice',
+                    'office_label': 'Synthetic Office',
+                  },
+                ],
+              },
+            },
+          }),
+          200,
+        );
+      }),
+      'synthetic-csrf',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final fields = tester.widgetList<TextField>(find.byType(TextField));
+    expect(fields, hasLength(3));
+    for (final field in fields) {
+      expect(field.autofillHints, isNull);
+    }
+  });
+
   testWidgets('office schedulers can open assisted living locations', (
     tester,
   ) async {

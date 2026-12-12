@@ -1576,6 +1576,7 @@ class _PatientRecordState extends State<PatientRecord> {
       Text('As of ${patient['facts_as_of']}'),
       const SizedBox(height: 10),
       TextField(
+        autofillHints: null,
         controller: date,
         enabled: editable,
         decoration: const InputDecoration(

@@ -572,6 +572,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
       if (canDecide) ...[
         if (split)
           TextField(
+            autofillHints: null,
             controller: evidence,
             enabled: !busy,
             onChanged: (_) => setState(() {}),
@@ -870,6 +871,7 @@ class _IdentityProposalState extends State<_IdentityProposal> {
                       }),
               ),
             TextField(
+              autofillHints: null,
               controller: evidence,
               enabled: !busy,
               onChanged: (_) => setState(() => requestKey = newRequestKey()),

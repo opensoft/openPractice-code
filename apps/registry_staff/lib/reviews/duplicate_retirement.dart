@@ -155,6 +155,7 @@ class _RetirementProposalState extends State<_RetirementProposal> {
                       }),
               ),
               TextField(
+                autofillHints: null,
                 controller: date,
                 enabled: !busy,
                 onChanged: (_) => setState(() => requestKey = newRequestKey()),

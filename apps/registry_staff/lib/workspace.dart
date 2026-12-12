@@ -474,6 +474,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
               ),
               const SizedBox(height: 12),
               TextField(
+                autofillHints: null,
                 autofocus: true,
                 autocorrect: false,
                 enableSuggestions: false,
@@ -826,6 +827,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     TextEditingController controller, {
     ValueChanged<String>? changed,
   }) => TextField(
+    autofillHints: null,
     controller: controller,
     enabled: !busy,
     onChanged: changed,

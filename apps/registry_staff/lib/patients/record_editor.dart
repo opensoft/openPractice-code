@@ -82,6 +82,7 @@ class _RecordEditorState extends State<RecordEditor> {
       );
     }
     return TextField(
+      autofillHints: null,
       decoration: decoration,
       controller: text[field.key],
       maxLines: field.multiline ? 4 : 1,

@@ -134,6 +134,7 @@ class _EhrLinkState extends State<EhrLink> {
           Text('Select the openChart record for patient ${widget.patientId}.'),
           const SizedBox(height: 20),
           TextField(
+            autofillHints: null,
             controller: target,
             enabled: !busy,
             autocorrect: false,

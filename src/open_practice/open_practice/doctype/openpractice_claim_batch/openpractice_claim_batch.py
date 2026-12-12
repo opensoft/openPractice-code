@@ -209,10 +209,15 @@ def _legacy_registry_scope(batch):
     unresolved = set()
     for case in cases:
         booking = frappe.db.get_value(
-            DESK_APPOINTMENT, case.source_appointment, ["registry_practice", "registry_office"],
+            DESK_APPOINTMENT, case.source_appointment, ["registry_practice", "registry_office", "registry_patient"],
         ) if case.source_appointment else None
-        if booking and all(booking):
-            scopes.add(tuple(booking))
+        if booking and all(booking[:2]):
+            practice, office, patient = booking
+            if case.registry_binding_sha256 and (
+                not patient or registry_binding_fingerprint(practice, patient) != case.registry_binding_sha256
+            ):
+                raise RegistryAccessDenied()
+            scopes.add((practice, office))
         elif case.registry_binding_sha256:
             unresolved.add(case.registry_binding_sha256)
         elif (case.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):

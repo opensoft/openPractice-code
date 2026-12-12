@@ -295,13 +295,76 @@ class ManualReleaseTests(TestCase):
         desk = import_module("open_practice.desk_billing")
         self.case.source_appointment = "visit-" + "a" * 64
         self.site.db.get_value.side_effect = None
-        self.site.db.get_value.return_value = SimpleNamespace(registry_practice="clinic", registry_office="office")
-        with patch.object(desk, "registry_mock_subscribers", return_value={"ref": "patient"}), \
+        self.site.db.get_value.return_value = SimpleNamespace(registry_practice="clinic", registry_office="office", registry_patient="patient")
+        with patch.object(desk, "registry_mock_subscribers", return_value={self.case.subscriber_ref: "patient"}), \
                 patch.object(desk, "_can_read_billing_office", return_value=False) as allowed:
             self.assertFalse(desk.registry_case_has_permission(self.case))
             allowed.assert_called_once_with(ACTOR, "clinic", "office")
             allowed.return_value = True
             self.assertIsNone(desk.registry_case_has_permission(self.case))
+
+    def test_unbooked_binding_is_never_standalone_even_for_a_nonregistry_chart_ref(self):
+        desk = import_module("open_practice.desk_billing")
+        self.assertIsNone(desk.registry_case_has_permission(self.case, ptype="read"))
+        self.case.update(docstatus=1, registry_binding_sha256=self.batches.registry_binding_fingerprint("clinic", "pat"))
+        self.site.conf.update(open_practice_practicelab=1, open_practice_novitas_roster_mode="approved-synthetic",
+                              open_practice_novitas_registry={"practice_id": "clinic",
+                                                             "subscribers": {self.case.subscriber_ref: "pat"}})
+        self.site.db.get_value.side_effect = None
+        self.site.db.get_value.return_value = "office"
+        with patch.object(desk, "_can_read_billing_office", return_value=False) as scoped:
+            for kind, chart in (("Manual", None), ("Chart", REF)):
+                self.case.update(charge_source=kind, chart_encounter_ref=chart)
+                self.assertIs(desk.registry_case_has_permission(self.case, ptype="read"), False)
+                scoped.assert_called_with(ACTOR, "clinic", "office")
+                scoped.return_value = True
+                self.assertIsNone(desk.registry_case_has_permission(self.case, ptype="read"))
+                self.site.db.get_value.return_value = None
+                self.assertIs(desk.registry_case_has_permission(self.case, ptype="read"), False)
+                self.site.db.get_value.return_value = "office"
+                scoped.return_value = False
+
+    def test_legacy_scope_requires_booking_to_match_the_approved_binding(self):
+        self.batch.claim_count = 1
+        self.case.update(source_appointment="visit",
+                         registry_binding_sha256=self.batches.registry_binding_fingerprint("clinic", "original"))
+        self.site.get_all = Mock(return_value=[self.case])
+        self.site.db.get_value.side_effect = None
+        self.site.db.get_value.return_value = ("clinic", "office", "original")
+        self.assertEqual(self.batches._legacy_registry_scope(self.batch), [("clinic", "office")])
+        for redirected in (("clinic", "other", "changed"), ("other-clinic", "office", "original"),
+                           ("clinic", "office", None)):
+            with self.subTest(redirected=redirected):
+                self.site.db.get_value.return_value = redirected
+                with self.assertRaises(self.batches.RegistryAccessDenied):
+                    self.batches._legacy_registry_scope(self.batch)
+
+    def test_partial_roster_change_requires_original_office_and_historical_evidence(self):
+        desk = import_module("open_practice.desk_billing")
+        ref = self.case.subscriber_ref
+        self.case.update(source_appointment="visit", docstatus=1, claim_batch=self.batch.name,
+                         registry_binding_sha256=self.batches.registry_binding_fingerprint("clinic", "original"))
+        self.site.conf.update(open_practice_practicelab=1, open_practice_novitas_roster_mode="approved-synthetic")
+        self.site.db.get_value.side_effect = None
+        visit = SimpleNamespace(registry_practice="clinic", registry_office="office", registry_patient="original")
+        self.site.db.get_value.return_value = visit
+        with patch.object(desk, "_can_read_billing_office", return_value=True):
+            for mappings in ({"other": "other-patient"}, {ref: "replacement", "other": "other-patient"},
+                             {ref: "original", "second": "original"}):
+                with self.subTest(mappings=mappings):
+                    self.site.conf["open_practice_novitas_registry"] = {"practice_id": "clinic", "subscribers": mappings}
+                    self.assertIsNone(desk.registry_case_has_permission(self.case, ptype="read"))
+                    for action in ("write", "submit", "delete"):
+                        self.assertIs(desk.registry_case_has_permission(self.case, ptype=action), False)
+                    with patch.dict(self.case, claim_batch=None):
+                        self.assertIs(desk.registry_case_has_permission(self.case, ptype="read"), False)
+                    with patch.dict(self.case, registry_binding_sha256="unrelated"):
+                        self.assertIs(desk.registry_case_has_permission(self.case, ptype="read"), False)
+                    self.roles.remove("OpenPractice Billing Evidence")
+                    try:
+                        self.assertIs(desk.registry_case_has_permission(self.case, ptype="read"), False)
+                    finally:
+                        self.roles.add("OpenPractice Billing Evidence")
 
     def test_released_case_read_can_use_its_original_binding_after_roster_removal(self):
         desk = import_module("open_practice.desk_billing")

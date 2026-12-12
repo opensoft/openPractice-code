@@ -4093,12 +4093,37 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
         listed = frappe.get_list(batch.doctype, filters={"name": batch.name}, pluck="name")
         assert listed == ([batch.name] if allowed else [])
 
+    def verify_case_access(allowed, listed=None):
+        doc = frappe.get_doc(case.doctype, case.name)
+        assert bool(doc.has_permission("read")) == allowed
+        names = frappe.get_list(case.doctype, filters={"name": case.name}, pluck="name")
+        expected = allowed if listed is None else listed
+        assert names == ([case.name] if expected else [])
+
     frozen = json.loads(batch.frozen_billing)
     assert frozen.pop("registry_scope") == [[scope["practice_id"], scope["office_id"]]]
     with patch.dict(frappe.flags, in_test=False):
         verify_access(True)
+        assert case.registry_binding_sha256 and case.source_appointment
+        verify_case_access(True)
+        config = frappe.conf["open_practice_novitas_registry"]
+        partial = {**config, "subscribers": {"BILLING-TEST-000002": "other-patient"}}
+        with patch.dict(frappe.conf, open_practice_novitas_registry=partial):
+            verify_case_access(True, listed=False)
+            assert not frappe.get_doc(case.doctype, case.name).has_permission("write")
+        frappe.db.set_value(case.doctype, case.name, "source_appointment", None)
+        try:
+            verify_case_access(True)
+            with patch.dict(frappe.conf, open_practice_novitas_registry=partial):
+                verify_case_access(False)
+            frappe.set_user(OTHER_REGISTRAR)
+            verify_case_access(False)
+        finally:
+            frappe.set_user(REGISTRAR)
+            frappe.db.set_value(case.doctype, case.name, "source_appointment", case.source_appointment)
         frappe.set_user(OTHER_REGISTRAR)
         try:
+            verify_case_access(False)
             verify_access(False)
             assert "OpenPractice Billing Evidence" in frappe.get_roles()
             frappe.local.response = frappe._dict()
@@ -4124,6 +4149,7 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
             frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
         try:
             verify_access(False)
+            verify_case_access(False)
             with checks.assertRaises(frappe.PermissionError):
                 download_837p(batch.name)
         finally:
@@ -4160,11 +4186,13 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
         try:
             with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
                 verify_access(True)
+                verify_case_access(True, listed=False)
                 download_837p(batch.name)
                 assert frappe.local.response["filecontent"] == payload
                 # A legacy manual case can retain an approved registry binding without a booking.
                 frappe.db.set_value(case.doctype, case.name, "source_appointment", None)
                 try:
+                    verify_case_access(False)
                     download_837p(batch.name)
                     assert frappe.local.response["filecontent"] == payload
                 finally:
@@ -4871,8 +4899,12 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     subscribers = dict(registry_config["subscribers"])
     subscribers["BILLING-TEST-000025"] = subscribers["BILLING-TEST-000024"]
     with patch.dict(frappe.conf, {"open_practice_novitas_registry": {**registry_config, "subscribers": subscribers}}):
-        with TestCase().assertRaisesRegex(frappe.ValidationError, "approved against the current registry binding"):
-            batch.submit()
+        with patch.dict(frappe.flags, in_test=False):
+            for ref in ("BILLING-TEST-000024", "BILLING-TEST-000025"):
+                name = frappe.db.get_value("OpenPractice Billing Case", {"name": ["in", cases], "subscriber_ref": ref})
+                assert name and not frappe.get_doc("OpenPractice Billing Case", name).has_permission("read")
+            with TestCase().assertRaises(frappe.PermissionError):
+                batch.submit()
     batch.reload()
     assert batch.docstatus == 0 and not batch.phi_snapshot_ref and not batch.file_sha256
     assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": batch.name})
@@ -5437,7 +5469,10 @@ def _check_cutoff_and_subscriber(frappe, staff, scope, patient, other, dependent
 def _assert_release_refused(frappe, case, batch, reason):
     from unittest import TestCase
 
-    with TestCase().assertRaisesRegex(frappe.ValidationError, reason):
+    checks = TestCase()
+    denied = (checks.assertRaisesRegex(frappe.ValidationError, reason) if reason
+              else checks.assertRaises(frappe.PermissionError))
+    with denied:
         frappe.get_doc(batch.doctype, batch.name).submit()
     frappe.db.rollback()
     saved = frappe.get_doc(batch.doctype, batch.name)
@@ -5462,8 +5497,17 @@ def _check_subscriber_substitution(frappe, case, batch, subscriber, practice, ot
             assert approved[field] == changed[field]
         assert changed["binding_sha256"] != approved["binding_sha256"]
         assert changed["coverage_versions"][day] == versions[other] != approved["coverage_versions"][day]
-        for _ in range(2):
-            _assert_release_refused(frappe, case, batch, "must be approved against the current registry binding")
+        from unittest import TestCase
+        from open_practice.billing import prepare_test_batch
+
+        # The permission hook rejects the case before export. Independently check the exporter too.
+        with TestCase().assertRaisesRegex(ValueError, "must be approved against the current registry binding"):
+            prepare_test_batch({}, [case.as_dict()], control_number=1, now=frappe.utils.now_datetime(),
+                               roster=load_site_roster(), registry_identities={subscriber: changed})
+        with patch.dict(frappe.flags, in_test=False):
+            assert not frappe.get_doc(case.doctype, case.name).has_permission("read")
+            for _ in range(2):
+                _assert_release_refused(frappe, case, batch, None)
     assert identity() == approved
 
 

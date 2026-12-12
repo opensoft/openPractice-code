@@ -1,5 +1,7 @@
 """Start reviewable mock openChart billing cases from synthetic appointments."""
 
+import json
+
 import frappe
 
 from open_practice import manual_charge
@@ -10,6 +12,7 @@ from open_practice.mock_openchart import (
 from open_practice.registry import charge_reconciliation, lifecycle
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
+from open_practice.registry.transport import ApiFault, opaque_id
 from open_practice.site import load_site_roster, registry_binding_fingerprint
 
 
@@ -63,36 +66,78 @@ def _historical_case_read(doc, visit, user, ptype):
     )
 
 
+def unique_subscribers(subscribers):
+    """Keep only unambiguous patient-to-subscriber mappings on the synthetic site."""
+    links = {}
+    for ref, patient in subscribers.items():
+        try:
+            opaque_id(patient)
+        except ApiFault:
+            continue
+        try:
+            links[patient] = opaque_id(ref) if patient not in links else None
+        except ApiFault:
+            links[patient] = None
+    return {patient: ref for patient, ref in links.items() if ref is not None}
+
+
+def _unbooked_case_access(doc, user):
+    # A submitted case can carry a registry binding without an appointment.
+    # Resolve only the exact original patient. Removed mappings are never
+    # standalone cases. Historical batch reconstruction has its own scope.
+    config = frappe.conf.get("open_practice_novitas_registry")
+    practice = config.get("practice_id") if isinstance(config, dict) else None
+    if not practice:
+        return False
+    subscribers = registry_mock_subscribers(practice, user)
+    patient = subscribers.get(doc.subscriber_ref)
+    if (not doc.subscriber_ref or not isinstance(patient, str)
+            or unique_subscribers(subscribers).get(patient) != doc.subscriber_ref
+            or doc.registry_binding_sha256 != registry_binding_fingerprint(practice, patient)):
+        return False
+    office = frappe.db.get_value("Registry Patient Role", {"name": patient, "practice": practice}, "office")
+    return None if office and _can_read_billing_office(user, practice, office) else False
+
+
 def registry_case_has_permission(doc, user=None, ptype=None):
+    user = user or frappe.session.user
+    binding = doc.registry_binding_sha256
     manual_session = getattr(doc, "charge_source", None) == "Manual" and doc.source_appointment
-    if not manual_session and not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
+    if not binding and not manual_session and not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         return None
     if not doc.source_appointment:
-        return False
-    user = user or frappe.session.user
+        return _unbooked_case_access(doc, user) if binding else False
     visit = frappe.db.get_value(
         DESK_APPOINTMENT, doc.source_appointment,
         ("registry_practice", "registry_office", "registry_patient"), as_dict=True,
     )
-    if (not visit or not visit.registry_practice or not visit.registry_office
+    if (not visit or not visit.registry_practice or not visit.registry_office or not visit.registry_patient
             or not _can_read_billing_office(user, visit.registry_practice, visit.registry_office)):
         return False
-    if (not registry_mock_subscribers(visit.registry_practice, user)
-            and not _historical_case_read(doc, visit, user, ptype)):
+    if binding and binding != registry_binding_fingerprint(visit.registry_practice, visit.registry_patient):
         return False
+    current = unique_subscribers(registry_mock_subscribers(visit.registry_practice, user))
+    if not doc.subscriber_ref or current.get(visit.registry_patient) != doc.subscriber_ref:
+        return None if _historical_case_read(doc, visit, user, ptype) else False
     return None
 
 
 def registry_case_permission_query(user=None):
+    """Apply the same current binding and office checks before pagination.
+
+    A released historical case whose mapping has changed is direct-read only.
+    """
     user = user or frappe.session.user
     table = "`tabOpenPractice Billing Case`"
+    binding = f"COALESCE({table}.registry_binding_sha256, '')"
     legacy = (
-        f"(COALESCE({table}.chart_encounter_ref, '') NOT LIKE '{REGISTRY_FLU_PREFIX}%' "
+        f"({binding} = '' AND COALESCE({table}.chart_encounter_ref, '') NOT LIKE '{REGISTRY_FLU_PREFIX}%' "
         f"AND (COALESCE({table}.charge_source, '') != 'Manual' OR COALESCE({table}.source_appointment, '') = ''))"
     )
     config = frappe.conf.get("open_practice_novitas_registry")
     practice = config.get("practice_id") if isinstance(config, dict) else None
-    if not practice or not registry_mock_subscribers(practice, user):
+    links = unique_subscribers(registry_mock_subscribers(practice, user)) if practice else {}
+    if not links:
         return legacy
     offices = [
         frappe.db.escape(office)
@@ -101,11 +146,30 @@ def registry_case_permission_query(user=None):
     ]
     if not offices:
         return legacy
-    return (
-        f"({legacy} OR EXISTS (SELECT 1 FROM `tabOpenPractice Desk Appointment` AS visit "
-        f"WHERE visit.name = {table}.source_appointment AND visit.registry_practice = {frappe.db.escape(practice)} "
-        f"AND visit.registry_office IN ({', '.join(offices)})))"
-    )
+    pairs = [[ref, patient, registry_binding_fingerprint(practice, patient)] for patient, ref in links.items()]
+    roster = frappe.db.escape(json.dumps(pairs, separators=(",", ":")))
+    scope = frappe.db.escape(practice)
+    allowed = ", ".join(offices)
+    # Keep JSON_TABLE independent of the outer query. MariaDB 10.6 can
+    # drop allowed rows when it correlates a JSON_TABLE over several cases.
+    return f"""({legacy} OR {table}.name IN (
+        SELECT c.name FROM {table} AS c
+        JOIN JSON_TABLE({roster}, '$[*]' COLUMNS (
+            subscriber VARCHAR(140) PATH '$[0]', patient VARCHAR(140) PATH '$[1]', digest CHAR(64) PATH '$[2]'
+        )) AS mapping ON BINARY mapping.subscriber = c.subscriber_ref
+        LEFT JOIN `tabOpenPractice Desk Appointment` AS visit
+          ON visit.name = c.source_appointment
+        LEFT JOIN `tabRegistry Patient Role` AS role_row
+          ON role_row.name = BINARY mapping.patient
+        WHERE (BINARY mapping.digest = c.registry_binding_sha256
+               OR (COALESCE(c.registry_binding_sha256, '') = '' AND visit.name IS NOT NULL))
+          AND (
+              (BINARY visit.registry_practice = {scope} AND BINARY visit.registry_patient = mapping.patient
+               AND BINARY visit.registry_office IN ({allowed}))
+              OR (COALESCE(c.source_appointment, '') = '' AND BINARY role_row.practice = {scope}
+                  AND BINARY role_row.office IN ({allowed}))
+          )
+    ))"""
 
 
 def _registry_visit(source):
@@ -123,10 +187,10 @@ def _registry_visit(source):
                                      office=visit.registry_office):
         raise ValueError("The patient is inactive for the session date.")
     subscribers = registry_mock_subscribers(visit.registry_practice)
-    refs = [ref for ref, patient in subscribers.items() if patient == visit.registry_patient]
-    if len(refs) != 1:
+    ref = unique_subscribers(subscribers).get(visit.registry_patient)
+    if not ref:
         raise ValueError("The session patient needs exactly one configured synthetic subscriber link.")
-    return visit, refs[0]
+    return visit, ref
 
 
 def _registry_mock_encounter(source):
@@ -237,6 +301,7 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
     else:
         case = frappe.get_doc(
             doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
+            subscriber_ref=subscriber,
             charges=[{"procedure_code": "G0008", "charge": "25.00", "units": 1, "diagnosis_pointers": "1"}],
         )
     case.flags.registry_handoff = REGISTRY_HANDOFF_CREATION

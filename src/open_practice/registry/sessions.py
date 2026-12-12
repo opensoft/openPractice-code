@@ -8,10 +8,11 @@ import frappe
 
 from open_practice import frappe_session_desk as desk
 from open_practice.desk_billing import (
-    BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers,
+    BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers, unique_subscribers,
 )
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
+from open_practice.site import registry_binding_fingerprint
 
 from . import audit, charge_reconciliation, lifecycle
 from .frappe_context import authorize_request
@@ -220,30 +221,35 @@ def _apply_billing_status(sessions, practice, office):
                 row.update(ready_for_billing=False, billing_check_required=True)
         return
 
-    links = {}
-    for ref, patient in subscribers.items():
-        if isinstance(patient, str):
-            links.setdefault(patient, []).append(ref)
-    eligible = [row for row in wrapped if row["patient_id"] in links]
+    links = unique_subscribers(subscribers)
+    eligible = []
+    for row in wrapped:
+        if row["patient_id"] in links:
+            eligible.append(row)
+        else:
+            row.update(ready_for_billing=False, billing_check_required=True)
     if not eligible:
         return
     cases = frappe.get_all(
         BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
         fields=["name", "source_appointment", "claim_batch", "charge_source", "docstatus",
-                "manual_visit_ref", "subscriber_ref", "service_date"],
+                "manual_visit_ref", "subscriber_ref", "service_date", "registry_binding_sha256"],
     )
     by_appointment = {case.source_appointment: case for case in cases}
     for row in eligible:
         visit = row["appointment_id"]
         case = by_appointment.get(visit)
+        subscriber = links[row["patient_id"]]
+        binding = getattr(case, "registry_binding_sha256", None)
+        if ((case and case.subscriber_ref != subscriber)
+                or (binding and binding != registry_binding_fingerprint(practice, row["patient_id"]))):
+            row.update(ready_for_billing=False, billing_check_required=True)
+            continue
         if case and getattr(case, "charge_source", None) == "Manual" and case.docstatus == 1:
             row.update(manual_billing=True)
         elif not case or not case.claim_batch:
-            refs = links[row["patient_id"]]
             try:
-                if len(refs) != 1:
-                    raise ValueError("Ambiguous subscriber link.")
-                reason, encounter, hold = registry_billing_path(visit, row["day"], row["time"], refs[0], case)
+                reason, encounter, hold = registry_billing_path(visit, row["day"], row["time"], subscriber, case)
             except (ValueError, TypeError):
                 row.update(ready_for_billing=False, billing_check_required=True)
                 continue

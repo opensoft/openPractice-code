@@ -88,7 +88,7 @@ class SignedHandoffTest(TestCase):
             self.assertEqual(args, (desk_billing.BILLING_CASE, self.case.name))
             return self.case
         self.assertIsNone(self.case)
-        values.setdefault("subscriber_ref", "BILLING-TEST-000001")
+        self.assertEqual(values["subscriber_ref"], "BILLING-TEST-000001")
         values.setdefault("docstatus", 0)
         self.case = SimpleNamespace(**values, name="OPC-000000001", claim_batch=None, insert=Mock(),
                                     flags=SimpleNamespace(), check_permission=Mock())
@@ -148,6 +148,34 @@ class SignedHandoffTest(TestCase):
         self.case.insert.assert_called_once_with()
         self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
         self.assertEqual(self.reload_visit()["billing_case_id"], receipt["billing_case_id"])
+
+    def test_changed_or_ambiguous_subscriber_does_not_project_a_case_link(self):
+        self.site.conf["open_practice_mock_unsigned_encounters"].clear()
+        self.wrap()
+        sessions.prepare_mock_billing(self.selected, "clinic", "ready")
+        self.assertEqual(self.reload_visit()["billing_case_id"], self.case.name)
+        self.case.registry_binding_sha256 = "different"
+        blocked = self.reload_visit()
+        self.assertNotIn("billing_case_id", blocked)
+        self.assertNotIn("can_prepare_mock_billing", blocked)
+        self.assertFalse(blocked["ready_for_billing"])
+        self.assertTrue(blocked["billing_check_required"])
+        self.case.registry_binding_sha256 = desk_billing.registry_binding_fingerprint("clinic", "patient")
+        self.assertEqual(self.reload_visit()["billing_case_id"], self.case.name)
+        ref = self.case.subscriber_ref
+        config = self.site.conf["open_practice_novitas_registry"]
+        for refs in ({"other": "patient"}, {ref: "patient", "other": "patient"},
+                     {ref: "replacement", "other": "someone-else"}):
+            config["subscribers"] = refs
+            for source, status, released in (("Chart", 0, None), ("Chart", 1, "batch"),
+                                              ("Manual", 1, None), ("Manual", 1, "batch")):
+                with self.subTest(refs=refs, source=source, status=status, released=released):
+                    self.case.charge_source, self.case.docstatus, self.case.claim_batch = source, status, released
+                    row = self.reload_visit()
+                    self.assertNotIn("billing_case_id", row)
+                    self.assertNotIn("can_prepare_mock_billing", row)
+                    self.assertFalse(row["ready_for_billing"])
+                    self.assertTrue(row["billing_check_required"])
 
     def test_scheduler_does_not_read_chart_or_learn_filing_window(self):
         self.site.get_roles.return_value = []

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
-from playwright.sync_api import Error, expect, sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from claimlab.x837p import parse
 from open_practice.tests.test_novitas_ack import response_277, response_999
 
@@ -20,7 +20,7 @@ from bench_acceptance import (
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, PRACTICE_B, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
-    SYNTHETIC_DOB, SYSTEM_MANAGER, HttpSession, api_error, api_ok, check_diagnostic_text, fact_request,
+    SYNTHETIC_DOB, SYSTEM_MANAGER, DiagnosticBrowser, HttpSession, api_error, api_ok, fact_request,
     require_tls_origin, run_audit_fixture,
 )
 
@@ -37,17 +37,6 @@ STAGES = (
 )
 
 
-def collect_console(message, diagnostics):
-    diagnostics.append(message.text)
-    for argument in message.args:
-        try:
-            value = argument.json_value()
-        except Error:
-            # Playwright cannot serialize some arguments, such as circular objects.
-            continue
-        diagnostics.append(json.dumps(value))
-
-
 def staff_context(browser, user):
     context = browser.new_context(
         base_url=BASE, extra_http_headers={"X-Frappe-Site-Name": SITE},
@@ -62,12 +51,9 @@ def staff_context(browser, user):
     return context
 
 
-def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY, diagnostics=None):
+def open_staff(browser, user, *, from_home=False, office=SCOPE_OFFICE, practice=SCOPE_ENTITY):
     context = staff_context(browser, user)
     page = context.new_page()
-    if diagnostics is not None:
-        page.on("console", lambda message: collect_console(message, diagnostics))
-        page.on("pageerror", lambda error: diagnostics.append(str(error)))
     page.set_default_timeout(20_000)
     if from_home:
         page.goto("/")
@@ -1604,9 +1590,8 @@ def verify_flu_billing_handoff(browser):
 
 def main():
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        diagnostics = []
-        context, page = open_staff(browser, REGISTRAR, from_home=True, diagnostics=diagnostics)
+        browser = DiagnosticBrowser(playwright.chromium.launch())
+        context, page = open_staff(browser, REGISTRAR, from_home=True)
         registry_requests = []
         page.on("request", lambda request: registry_requests.append(request) if PREFIX in request.url else None)
         expect(page.get_by_role("heading", name="Find a patient")).to_be_visible(timeout=30_000)
@@ -1688,7 +1673,7 @@ def main():
         assert all(request.method == "POST" and not urlsplit(request.url).query for request in registry_requests)
         context.close()
 
-        context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, diagnostics=diagnostics)
+        context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True)
         matches = search(page)
         assert [row["patient_id"] for row in matches["items"]] == [patient["patient_id"]]
         button(page, f"{BROWSER_PATIENT_NAME} Select patient").click()
@@ -1706,10 +1691,6 @@ def main():
         expect(button(page, "Revise email")).to_have_count(0)
         expect(button(page, "Register a different patient")).to_have_count(0)
         context.close()
-        check_diagnostic_text("Chromium console and page errors", "\n".join(diagnostics), patient["patient_id"])
-        print("PASS: Chromium console and page errors omit synthetic patient data")
-        if diagnostic_file := os.environ.get("REGISTRY_DIAGNOSTIC_PATIENT_FILE"):
-            Path(diagnostic_file).write_text(patient["patient_id"], encoding="ascii")
 
         verify_patient_communication(browser, patient["patient_id"])
         verify_coverage_review_office(browser)
@@ -1731,6 +1712,10 @@ def main():
         expect(button(page, "Search patients")).to_have_count(0)
         assert_no_browser_storage(page)
         context.close()
+        browser.check(patient["patient_id"])
+        print("PASS: Chromium console and page errors omit synthetic patient data")
+        if diagnostic_file := os.environ.get("REGISTRY_DIAGNOSTIC_PATIENT_FILE"):
+            Path(diagnostic_file).write_text(patient["patient_id"], encoding="ascii")
         print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, contact and coverage edits, overlap refusal, dated history, distinct registration, and staff access boundaries.")
 
 

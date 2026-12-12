@@ -8559,6 +8559,41 @@ def check_audit_publication_retry(registrar, password, sites_path):
     return resumed
 
 
+class DiagnosticBrowser:
+    """Observe every staff context, including Desk and pages opened after registration."""
+
+    def __init__(self, browser):
+        self.browser = browser
+        self.messages = []
+        self.urls = []
+        self.unreadable = 0
+
+    def new_context(self, **options):
+        context = self.browser.new_context(**options)
+        context.on("console", self._console)
+        context.on("weberror", self._error)
+        context.on("request", lambda request: self.urls.append(request.url))
+        context.on("page", lambda page: page.on("framenavigated", lambda frame: self.urls.append(frame.url)))
+        return context
+
+    def _console(self, message):
+        self.messages.append(message.text)
+        for argument in message.args:
+            try:
+                self.messages.append(json.dumps(argument.json_value()))
+            except Exception:
+                # A discarded handle or circular object would otherwise leave a silent hole.
+                self.unreadable += 1
+
+    def _error(self, event):
+        self.messages.extend([str(event.error), event.error.stack or ""])
+
+    def check(self, patient_id):
+        check_diagnostic_text("Chromium console and page errors", "\n".join(self.messages), patient_id)
+        check_diagnostic_text("Chromium request and navigation URLs", "\n".join(self.urls), patient_id)
+        assert not self.unreadable, "Chromium emitted unreadable console arguments."
+
+
 def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
     markers = {
         "given name": BROWSER_PATIENT_GIVEN,
@@ -8570,16 +8605,63 @@ def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
         "original member ID": BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
         "member ID": BROWSER_PATIENT_MEMBER_ID,
         "overlapping member ID": BROWSER_PATIENT_CONFLICT_MEMBER_ID,
+        "guarantor name": "Synthetic Browser Guarantor",
+        "parent name": "Synthetic Browser Parent",
+        "parent email": "synthetic-parent@registry.test",
+        "guarantor email": "synthetic.guarantor-approved@registry.test",
+        "revised guarantor email": "synthetic.guarantor-updated@registry.test",
+        "alternate phone": "555-010-0130",
+        "revised alternate phone": "555-010-0131",
+        "subscriber name": "Synthetic Browser Subscriber",
+        "subscriber member ID": "SYNTHETIC-NONSELF-BROWSER",
+        "own member ID": "SYNTHETIC-OWN-FOR-BROWSER",
+        "proposed member ID": "SYNTHETIC-STAFF-REVIEW-1234",
+        "gender identity": "SYNTHETIC-STAFF-IDENTITY",
+        "pronouns": "SYNTHETIC-STAFF-PRONOUNS",
+        "identity review name": BROWSER_REVIEW_NAME["single"],
+        "duplicate patient name": BROWSER_DUPLICATE_NAME,
+        "staying patient name": BROWSER_STAYING_NAME,
+        "roster surname": "ROSTERTEST",
+        "roster member ID": SYNTHETIC_ROSTER_MBI,
+        "corrected roster member ID": SYNTHETIC_CORRECTED_MBI,
         "patient ID": patient_id,
         "test password": os.environ.get("REGISTRY_TEST_PASSWORD"),
         "database root password": os.environ.get("REGISTRY_DB_ROOT_PASSWORD"),
         "audit key": audit_key,
     }
-    decoded = unquote_plus(content).casefold()
-    original = content.casefold()
-    for label, marker in markers.items():
-        if marker and (marker.casefold() in original or marker.casefold() in decoded):
-            raise AssertionError(f"{surface} exposed a synthetic {label}")
+    # Check the raw text too. Form decoding turns an unescaped plus into a space.
+    for _ in range(3):
+        folded = content.casefold()
+        for label, marker in markers.items():
+            if marker and marker.casefold() in folded:
+                raise AssertionError(f"{surface} exposed a synthetic {label}")
+        decoded = re.sub(r"\\(?:u00|x)([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), unquote_plus(content))
+        if decoded == content:
+            break
+        content = decoded
+
+
+def scan_diagnostics(sites_path, site, patient_id, audit_key, http, proxy, records):
+    """Return counts of nonempty sources. A quiet error channel provides no sample."""
+    def checked(surface, content):
+        check_diagnostic_text(surface, content, patient_id, audit_key=audit_key)
+        return int(bool(content.strip()))
+
+    assert "/api/method/open_practice.registry.api.v1.register_patient" in http, (
+        "Frappe HTTP log did not contain registration traffic"
+    )
+    samples = {"http": checked("Frappe HTTP log", http), "proxy": checked("Nginx error output", proxy)}
+    for kind, root in (("bench_logs", sites_path.parent / "logs"), ("site_logs", sites_path / site / "logs")):
+        samples[kind] = 0
+        for log in root.glob("*.log*"):
+            if re.fullmatch(r".+\.log(?:\.\d+)?", log.name):
+                samples[kind] += checked("Frappe log", log.read_text(encoding="utf-8", errors="replace"))
+    samples["error_records"] = 0
+    for entry in records:
+        method = checked("Frappe Error Log method", entry["method"] or "")
+        error = checked("Frappe Error Log error", entry["error"] or "")
+        samples["error_records"] += int(bool(method or error))
+    return samples
 
 
 def inspect_diagnostics(site, sites_path, patient_ref_file):
@@ -8598,24 +8680,13 @@ def inspect_diagnostics(site, sites_path, patient_ref_file):
         patient_id = Path(patient_ref_file).read_text(encoding="ascii").strip()
         assert patient_id, "Missing diagnostic test patient ID"
         http_log = Path("/tmp/registry-http.log").read_text(encoding="utf-8", errors="replace")
-        assert "/api/method/open_practice.registry.api.v1.register_patient" in http_log, (
-            "Frappe HTTP log did not contain registration traffic"
+        samples = scan_diagnostics(
+            Path(sites_path), site, patient_id, audit_key, http_log, sys.stdin.read(),
+            frappe.get_all("Error Log", fields=["method", "error"]),
         )
-        check_diagnostic_text("Frappe HTTP log", http_log, patient_id, audit_key=audit_key)
-        check_diagnostic_text("Nginx error output", sys.stdin.read(), patient_id, audit_key=audit_key)
-        roots = (Path(sites_path).parent / "logs", Path(sites_path) / site / "logs")
-        for root in roots:
-            for log in root.glob("*.log"):
-                check_diagnostic_text(
-                    f"Frappe {log.name}", log.read_text(encoding="utf-8", errors="replace"), patient_id,
-                    audit_key=audit_key,
-                )
-        for entry in frappe.get_all("Error Log", fields=["method", "error"]):
-            for field in ("method", "error"):
-                check_diagnostic_text("Frappe Error Log record", entry[field] or "", patient_id, audit_key=audit_key)
     finally:
         frappe.destroy()
-    print("PASS: Bench Frappe logs, Error Log records and Nginx error output omit synthetic patient data")
+    print("PASS: Bench Frappe logs scan finished. Nonempty sources", json.dumps(samples, sort_keys=True))
 
 
 def configure_audit(site, anchor_dir):

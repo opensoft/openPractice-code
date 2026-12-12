@@ -1,5 +1,6 @@
 """Versioned staff registry API. Protected responses cross the audit boundary."""
 
+from contextlib import suppress
 import hashlib
 import hmac
 import json
@@ -1013,6 +1014,7 @@ def _response(handler, capability, *, office_required=False, preflight=None):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
     conflict_fact_id = None
+    unexpected_type = None
     try:
         require_staff_session()
         request = frappe.request
@@ -1070,11 +1072,16 @@ def _response(handler, capability, *, office_required=False, preflight=None):
     except audit.AuditUnavailable:
         status, code = 503, "temporarily_unavailable"
     except Exception as error:
-        frappe.logger("registry").error(
-            "Registry request failed (%s, %s, %s)", handler.__name__, request_id, type(error).__name__
-        )
+        unexpected_type = type(error).__name__
         status, code = 503, "temporarily_unavailable"
     frappe.db.rollback()
+    if unexpected_type:
+        # Log outside the exception context so a handler cannot attach the patient traceback.
+        # A failed diagnostic write must still allow the generic response.
+        with suppress(Exception):
+            frappe.logger("registry").error(
+                "Registry request failed (%s, %s, %s)", handler.__name__, request_id, unexpected_type
+            )
     frappe.local.response["http_status_code"] = status
     response = {"status": "error", "request_id": request_id, "code": code}
     if conflict_fact_id is not None:

@@ -23,6 +23,11 @@ def read_billing_facts(encounter_ref, response):
         CONTRACT, "1.0", "facts.result"
     ):
         raise ValueError("The charting adapter did not return an admitted billing facts response.")
+    return _project_billing_facts(encounter_ref, response)
+
+
+def _project_billing_facts(encounter_ref, response):
+    """Shared by the legacy 1.0 adapter and authenticated clinical-facts reads."""
     payload = response.get("payload") or {}
     encounter = payload.get("encounter") or {}
     final = payload.get("documentation_final") or {}

@@ -7,7 +7,7 @@ name = "open_practice"
 version = "0.1.0"
 description = "openPractice Colorado Medicare Part B test workflow"
 requires-python = ">=3.10"
-dependencies = ["tzdata==2026.6; sys_platform == 'win32'"]
+dependencies = ["jsonschema>=4.18,<5", "rfc3339-validator>=0.1.4,<1", "tzdata==2026.6; sys_platform == 'win32'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -15,6 +15,7 @@ include = ["open_practice*", "claimlab"]
 
 [tool.setuptools.package-data]
 open_practice = [
+    "ehr_contracts/*.schema.json",
     "modules.txt", "fixtures/*.json", "open_practice/doctype/*/*.json", "open_practice/doctype/*/*.js",
     "public/onboarding/*.js", "public/onboarding/*.css", "public/session_desk/*.js", "public/session_desk/*.css",
     "session_desk_web/*.html", "templates/includes/*.html", "www/*.html"

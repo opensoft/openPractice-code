@@ -1,0 +1,380 @@
+"""Synthetic, two-application clinical-facts acceptance suite.
+
+Run with both candidate packages on PYTHONPATH. Servers are loopback only.
+No bench, site data, secrets or persistent application directories are used.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import replace
+from contextlib import closing
+from http.client import HTTPConnection
+from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIServer, WSGIRequestHandler, make_server
+from pathlib import Path
+import secrets
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from uuid import uuid4
+
+from open_chart.api.clinical_facts import Publisher, SignedEncounter
+from open_chart.ehr_wire import Channel as ChartChannel, PINS as CHART_PINS, Refused as ChartError
+from open_chart.ehr_wire import billing_endpoint as chart_endpoint
+from open_practice.charting import read_billing_facts
+from open_practice.clinical_facts import Receiver
+from open_practice.ehr_wire import (
+    Channel, CORRECT, FINAL, PINS, RETRACT, Refused, billing_endpoint, pointer,
+)
+from open_practice.mock_openchart import read_mock_response
+
+ENC = "OC-MOCK-000001"
+
+
+def endpoint(application):
+    class QuietHandler(WSGIRequestHandler):
+        def log_message(self, *_):
+            pass
+
+    class Server(ThreadingMixIn, WSGIServer):
+        pass
+
+    server = make_server("127.0.0.1", 0, application, Server, QuietHandler)
+    thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+
+    def post(packet):
+        connection = HTTPConnection(*server.server_address, timeout=10)
+        try:
+            connection.request("POST", "/billing", packet)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise Refused("request_refused")
+            return response.read()
+        finally:
+            connection.close()
+
+    def stop():
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+    return post, stop
+
+
+class Interoperability(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.chart_db = Path(temporary.name) / "chart.sqlite"
+        self.practice_db = Path(temporary.name) / "practice.sqlite"
+        self.access = "active"
+        self.config = dict(tenant="SYN-TENANT", chart="openchart-test", practice="openpractice-test",
+                           chart_patient="SYN-CHART", subscriber="SYN-SUBSCRIBER", link=str(uuid4()),
+                           key=secrets.token_bytes(32), authorize=lambda: self.access)
+        self.payload = deepcopy(read_mock_response(ENC)["payload"])
+        self.payload["procedures"] = [{"id": "SYN-P", "version": 1, "encounter_ref": ENC,
+                                       "code": {"system": "urn:synthetic", "code": "TEST"}}]
+        self.confirmed = True
+        self.condition = pointer("Condition", self.payload["conditions"][0])
+        self.procedure = pointer("Procedure", self.payload["procedures"][0])
+        self.encounter = pointer("Encounter", self.payload["encounter"])
+        self.connect("2.0")
+        self.read, stop = endpoint(chart_endpoint(lambda body: self.chart.respond(body)))
+        self.addCleanup(stop)
+        self.post, stop = endpoint(billing_endpoint(lambda body: self.practice.receive(body)))
+        self.addCleanup(stop)
+
+    def connect(self, version):
+        self.client = Channel(**self.config, version=version, pin=PINS[version])
+        self.server = ChartChannel(**self.config, version=version, pin=CHART_PINS[version])
+        self.chart = Publisher(self.server, self.chart_db, clinician_source=self.signed)
+        self.practice = Receiver(self.client, self.practice_db)
+
+    def signed(self, scope, encounter):
+        if scope != self.server.scope or encounter != ENC:
+            return None
+        confirmed = frozenset((c["id"], c["version"]) for c in self.payload["conditions"])
+        return SignedEncounter(deepcopy(self.payload), confirmed if self.confirmed else frozenset())
+
+    def visit(self):
+        return self.practice.read(self.read, ENC)
+
+    def deliver(self, packet):
+        event = self.server.unpack("notify", packet)["message_id"]
+        return self.server.unpack("receipt/" + event, self.post(packet))
+
+    def legacy(self, refs, extra=(), reason=None, message=None):
+        payload = {"resource_refs": refs, "supersedes": list(extra)}
+        if reason is not None:
+            payload["retraction_reason"] = reason
+        data = message or self.chart._message(RETRACT, payload)
+        return self.server.pack("notify", {**data, "payload": payload})
+
+    def test_matching_pins_and_legacy_default(self):
+        self.assertEqual(CHART_PINS, PINS)
+        self.assertEqual(Channel(**self.config).version, "1.0")
+        self.assertEqual(ChartChannel(**self.config).version, "1.0")
+        raw = read_mock_response(ENC)
+        self.assertTrue(read_billing_facts(ENC, raw).diagnoses)
+        with self.assertRaises(ValueError):
+            read_billing_facts(ENC, dict(raw, contract_version="2.0"))
+        for version in PINS:
+            self.connect(version)
+            self.assertTrue(self.practice.read(self.read))
+            self.assertEqual(self.visit().diagnoses, ("E11.9", "I10"))
+            self.assertTrue(self.practice.eligible(self.procedure))
+            self.assertEqual(self.deliver(self.chart.notify(FINAL, [self.encounter], encounter=ENC))["action"],
+                             "read_final_facts")
+
+    def test_intake_only_reports_no_capability(self):
+        for version in PINS:
+            self.connect(version)
+            self.chart = Publisher(self.server, self.chart_db)
+            self.assertFalse(self.practice.read(self.read))
+            self.assertIsNone(self.visit())
+            with self.assertRaises(ChartError):
+                self.chart.notify(FINAL, [self.encounter], encounter=ENC)
+
+    def test_version_digest_peer_and_request_binding(self):
+        with self.assertRaises(Refused):
+            replace(self.client, pin=PINS["1.0"])
+        with self.assertRaises(Refused):
+            replace(self.client, version="2.1")
+        for channel in [replace(self.client, key=secrets.token_bytes(32)), replace(self.client, tenant="other"),
+                        replace(self.client, link=str(uuid4())), replace(self.client, subscriber="other"),
+                        Channel(**self.config)]:
+            with self.assertRaises(Refused):
+                Receiver(channel, self.practice_db).read(self.read, ENC)
+        captured = []
+        self.practice.read(lambda q: captured.append(self.read(q)) or captured[0], ENC)
+        with self.assertRaises(Refused):
+            self.practice.read(lambda q: captured[0], ENC)
+
+    def test_reject_unsigned_unconfirmed_and_extra_content(self):
+        self.confirmed = False
+        with self.assertRaises(Refused):
+            self.visit()
+        self.confirmed = True
+        self.payload["documentation_final"]["final"] = False
+        with self.assertRaises(Refused):
+            self.visit()
+        self.payload["documentation_final"]["final"] = True
+        self.payload["note"] = "SYN-FORBIDDEN"
+        with self.assertRaises(Refused):
+            self.visit()
+        self.assertFalse(self.practice.eligible(self.condition))
+
+    def test_correction_retires_old_version_until_signed_read(self):
+        before = self.visit()
+        current = dict(self.condition, version=2)
+        row = self.payload["conditions"][0]
+        row.update(version=2, supersedes=self.condition)
+        row["code"]["code"] = "Z23"
+        packet = self.chart.notify(CORRECT, [current], old=[self.condition], encounter=ENC)
+        self.assertEqual(self.deliver(packet)["action"], "read_corrected_facts")
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.assertFalse(self.practice.eligible(current))
+        self.assertEqual(self.practice.affected_revisions(self.condition), [before.revision])
+        self.assertEqual(self.practice.review_action(before.revision), "hold_for_review")
+        self.assertEqual(self.practice.review_action(before.revision, submitted=True), "review_correction_or_void")
+        after = self.visit()
+        self.assertNotEqual(after.revision, before.revision)
+        self.assertEqual(self.practice.review_action(after.revision), "unchanged")
+        self.assertEqual(after.diagnoses[0], "Z23")
+        self.assertTrue(self.practice.eligible(current))
+        self.assertEqual(self.deliver(packet)["count"], 1)
+        self.assertTrue(self.practice.eligible(current))
+
+    def test_reject_missing_mismatched_or_stale_predecessor(self):
+        self.visit()
+        for old in [[], [self.procedure], [dict(self.condition, version=2)]]:
+            with self.assertRaises(ChartError):
+                self.chart.notify(CORRECT, [dict(self.condition, version=2)], old=old, encounter=ENC)
+        self.assertTrue(self.practice.eligible(self.condition))
+
+    def test_pointer_only_retraction_concurrent_retries_restart_conflict(self):
+        self.visit()
+        event = str(uuid4())
+        packet = self.chart.notify(RETRACT, [self.procedure], reason="entered_in_error", event=event)
+        self.assertEqual(packet, self.chart.notify(RETRACT, [self.procedure], reason="entered_in_error", event=event))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(self.post, [packet] * 4))
+        self.assertEqual(len(set(receipts)), 1)
+        self.connect("2.0")
+        self.assertEqual(self.post(packet), receipts[0])
+        self.assertFalse(self.practice.eligible(self.procedure))
+        self.assertTrue(self.practice.eligible(self.condition))
+        with closing(sqlite3.connect(self.practice_db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+        with self.assertRaises(Refused):
+            self.post(self.legacy([self.condition], message=self.server.unpack("notify", packet)))
+        with self.assertRaises(Refused):
+            self.visit()  # stale source cannot reintroduce the withdrawn version
+
+    def test_legacy_neutral_union_and_explicit_single_target(self):
+        self.connect("1.0")
+        self.visit()
+        explicit = self.deliver(self.legacy([self.condition], [self.procedure], "entered_in_error"))
+        self.assertTrue(explicit["reconcile"])
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.assertTrue(self.practice.eligible(self.procedure))
+        neutral = self.deliver(self.legacy([self.encounter], [self.encounter, self.procedure]))
+        self.assertEqual(neutral["count"], 2)
+        self.assertFalse(self.practice.eligible(self.procedure))
+
+    def test_v2_extra_targets_rejected_for_every_reason(self):
+        self.visit()
+        msg = self.chart._message(RETRACT, {"resource_refs": [self.condition]})
+        for reason in [None, "withdrawn", "entered_in_error", "future_code"]:
+            with self.assertRaises(Refused):
+                self.post(self.legacy([self.condition], [self.encounter], reason, msg))
+        for targets in [[self.encounter], [self.condition, self.procedure]]:
+            with self.assertRaises(ChartError):
+                self.chart.notify(RETRACT, targets, reason="entered_in_error")
+        self.assertTrue(self.practice.eligible(self.condition))
+
+    def test_undefined_code_normalized_before_replay_and_storage(self):
+        self.visit()
+        packet = self.legacy([self.condition], reason="future_code")
+        msg = self.server.unpack("notify", packet)
+        ack = self.deliver(packet)
+        self.assertEqual(ack["reason"], "withdrawn")
+        for reason in ["withdrawn", None, "another_code"]:
+            self.assertEqual(self.deliver(self.legacy([self.condition], reason=reason, message=msg)), ack)
+        with closing(sqlite3.connect(self.practice_db)) as db:
+            self.assertEqual(db.execute("SELECT sum(total) FROM unknown_reasons").fetchone()[0], 1)
+        self.assertNotIn(b"future_code", self.practice_db.read_bytes())
+
+    def test_ended_link_historical_withdrawal_and_denied_replay(self):
+        self.connect("1.0")
+        self.visit()
+        self.connect("2.0")
+        self.access = "revoked"
+        with self.assertRaises(Refused):
+            self.visit()
+        with self.assertRaises(ChartError):
+            self.chart.notify(FINAL, [self.encounter], encounter=ENC)
+        with self.assertRaises(ChartError):
+            self.chart.notify(RETRACT, [dict(self.condition, id="other")], reason="withdrawn")
+        packet = self.chart.notify(RETRACT, [self.procedure], reason="withdrawn")
+        self.assertEqual(self.deliver(packet)["count"], 1)
+        self.access = "denied"
+        with self.assertRaises(Refused):
+            self.post(packet)
+
+    def test_guard_pending_read_and_keep_distinct_version(self):
+        def concurrent(query):
+            response = self.read(query)
+            self.deliver(self.chart.notify(RETRACT, [self.condition], reason="withdrawn"))
+            return response
+        self.assertIsNone(self.practice.read(concurrent, ENC))
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.payload["conditions"][0]["version"] = 2
+        self.assertIsNotNone(self.visit())
+        self.assertTrue(self.practice.eligible(dict(self.condition, version=2)))
+
+    def test_revocation_during_read(self):
+        def revoke(query):
+            response = self.read(query)
+            self.access = "superseded"
+            return response
+        with self.assertRaises(Refused):
+            self.practice.read(revoke, ENC)
+        self.access = "active"
+        self.assertFalse(self.practice.eligible(self.condition))
+
+    def test_v1_correction_then_v2_withdrawal_of_corrected_version(self):
+        self.connect("1.0")
+        first = self.visit()
+        revised = dict(self.condition, version=2)
+        self.payload["conditions"][0].update(version=2, supersedes=self.condition)
+        self.deliver(self.chart.notify(CORRECT, [revised], old=[self.condition], encounter=ENC))
+        next_visit = self.visit()
+        self.assertNotEqual(first.revision, next_visit.revision)
+        self.connect("2.0")
+        self.deliver(self.chart.notify(RETRACT, [revised], reason="withdrawn"))
+        self.assertFalse(self.practice.eligible(revised))
+        self.assertEqual(self.practice.affected_revisions(revised), [next_visit.revision])
+        self.assertEqual(self.practice.review_action(next_visit.revision), "hold_for_review")
+        self.assertTrue(self.practice.eligible(self.procedure))
+
+    def test_whole_encounter_withdrawal_requires_all_published_pointers(self):
+        visit = self.visit()
+        with self.assertRaises(ChartError):
+            self.chart.notify(RETRACT, [self.encounter], reason="withdrawn")
+        self.assertEqual(self.practice.review_action(visit.revision), "unchanged")
+        refs = [self.encounter, self.condition, self.procedure,
+                pointer("Condition", self.payload["conditions"][1])]
+        packet = self.chart.notify(RETRACT, refs + [self.condition], reason="withdrawn")
+        self.assertEqual(self.deliver(packet)["count"], 4)
+        for target in refs:
+            self.assertFalse(self.practice.eligible(target))
+        self.assertEqual(self.practice.review_action(visit.revision), "hold_for_review")
+        self.assertEqual(self.practice.review_action(visit.revision, submitted=True), "review_correction_or_void")
+
+    def test_replayed_request_and_tampered_packet_fail_closed(self):
+        request = self.client.pack("read", {"nonce": uuid4().hex, "encounter": ENC})
+        self.read(request)
+        with self.assertRaises(Refused):
+            self.read(request)
+        packet = self.chart.notify(RETRACT, [self.condition], reason="withdrawn")
+        with self.assertRaises(Refused):
+            self.post(packet + b" ")
+        with self.assertRaises(Refused):
+            self.post(request)
+
+    def test_withdrawal_while_two_reads_are_pending(self):
+        def outer(query):
+            response = self.read(query)
+
+            def inner(other_query):
+                other_response = self.read(other_query)
+                self.deliver(self.chart.notify(RETRACT, [self.condition], reason="withdrawn"))
+                return other_response
+
+            self.assertIsNone(self.practice.read(inner, ENC))
+            return response
+        self.assertIsNone(self.practice.read(outer, ENC))
+        self.assertFalse(self.practice.eligible(self.condition))
+        with closing(sqlite3.connect(self.practice_db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM provisional").fetchone()[0], 0)
+
+    def test_publisher_binds_events_to_actual_signed_version(self):
+        self.visit()
+        with self.assertRaises(ChartError):
+            self.chart.notify(CORRECT, [dict(self.condition, version=2)], old=[self.condition], encounter=ENC)
+        with self.assertRaises(ChartError):
+            self.chart.notify(FINAL, [dict(self.encounter, id="other")], encounter=ENC)
+        self.payload["documentation_final"]["final"] = False
+        with self.assertRaises(ChartError):
+            self.chart.notify(FINAL, [self.encounter], encounter=ENC)
+        self.assertTrue(self.practice.eligible(self.condition))
+
+    def test_wrong_subject_or_unsigned_message_never_updates_ledger(self):
+        self.visit()
+        msg = self.chart._message(RETRACT, {"resource_refs": [self.condition], "retraction_reason": "withdrawn"})
+        msg["subject"]["ehr_patient"]["value"] = "SYN-OTHER"
+        with self.assertRaises(Refused):
+            self.post(self.server.pack("notify", msg))
+        with self.assertRaises(Refused):
+            self.post(b"unsigned")
+        self.assertTrue(self.practice.eligible(self.condition))
+
+    def test_revoked_link_accepts_only_previously_published_targets(self):
+        self.visit()
+        self.access = "superseded"
+        self.chart = Publisher(self.server, self.chart_db)
+        self.assertEqual(self.deliver(self.chart.notify(RETRACT, [self.procedure], reason="withdrawn"))["count"], 1)
+        with self.assertRaises(ChartError):
+            self.chart.notify(RETRACT, [dict(self.condition, version=9)], reason="withdrawn")
+
+    def test_unknown_target_does_not_poison_future_read(self):
+        outcome = self.deliver(self.legacy([self.condition], reason="withdrawn"))
+        self.assertTrue(outcome["reconcile"])
+        self.assertEqual(outcome["count"], 0)
+        self.assertIsNotNone(self.visit())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

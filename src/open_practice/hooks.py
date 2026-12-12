@@ -10,9 +10,13 @@ fixtures = [
         "OpenPractice Practice Administrator",
     ]]]}
 ]
-after_install = "open_practice.frappe_session_desk.seed"
+after_install = [
+    "open_practice.private_doctypes.reconcile",
+    "open_practice.frappe_session_desk.seed",
+]
 after_sync = "open_practice.frappe_session_desk.seed_workspace"
 after_migrate = [
+    "open_practice.private_doctypes.reconcile",
     "open_practice.frappe_session_desk.seed",
     "open_practice.frappe_session_desk.seed_workspace",
 ]
@@ -22,6 +26,7 @@ get_website_user_home_page = "open_practice.www.home.home_page"
 web_include_js = ["/assets/open_practice/onboarding/login_prefill.js"]
 
 doc_events = {
+    "DocType": {"before_insert": "open_practice.private_doctypes.before_insert"},
     "OpenPractice Practice Setup": {"on_update": "open_practice.registry.practice_binding.on_setup_update"},
 }
 

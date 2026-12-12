@@ -390,6 +390,7 @@ From the code root with `src` on `PYTHONPATH`, run
 ```sh
 python -m unittest discover -s tests/registry -p test_clinical_changes.py
 python -m unittest discover -s tests/registry -p test_clinical_release.py
+python -m unittest discover -s tests/registry -p test_claim_follow_up.py
 node --test tests/registry/coverage_review.test.cjs
 ```
 
@@ -406,6 +407,25 @@ review can choose **Review clinical change**. A held case offers no action.
 After a recorded transmission, the biller can request follow-up without
 changing the file or either acknowledgment. The test revokes the chart link
 and checks that reconstruction still works without another chart read.
+
+For a recorded transmission, choose **Request correction** or **Request
+void** on the Billing Case, as offered. Open **Claim follow-up** on the
+original Claim Batch to see your assigned requests. Each row shows when
+the biller acted, the EHR change and the diagnoses as submitted. Use
+**Open billing case** and **Compare diagnoses** to check the latest signed
+chart separately. An ended link allows historical review only.
+
+The journal records the decision and separate claim work together. Retrying
+the same request reuses that work. A conflicting choice is refused. The
+controller checks the original case, encounter, snapshot, file digest and
+transmission reference, and verifies any saved acknowledgment reports.
+The queue contains no subscriber details or copies of clinical facts.
+
+This is a review queue. The portal reference and file digest identify our
+submission. Neither supplies a payer claim control number. The action
+creates no replacement or void claim, makes no posting and sends nothing.
+Historical submissions without the original journal evidence cannot
+acquire a new request through this flow.
 
 Only the isolated test harness sets `open_practice_mock_clinical_review`
 and binds the request to a synthetic journal. It uses the rehearsal roster.

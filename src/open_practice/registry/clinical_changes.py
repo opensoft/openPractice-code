@@ -5,6 +5,7 @@ changes, first acceptance, charge preparation and the synthetic Desk release. Th
 no read from the EHR when handling a withdrawal, even on an active link.
 """
 
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timezone
@@ -12,6 +13,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 from open_practice.charting import CONTRACT
+from open_practice.claim_follow_up import request_review, verify_request
 from open_practice.clinical_handoff import ClinicalLink, SCHEMA_SHA256, read_final_visit
 from open_practice.ehr_contract import EhrRefusal, load_validator, require_uuid, require_version
 from .context import RegistryAccessDenied
@@ -319,17 +321,23 @@ class ClinicalChanges:
                 raise RegistryAccessDenied()
             return refs
 
+    def _encounter(self, scope, key):
+        matches = [p["id"] for p in self.store.support(scope, key, 1) if p["resource_type"] == "Encounter"]
+        if len(matches) != 1:
+            raise RegistryAccessDenied()
+        return matches[0]
+
     def _bound_case(self, scope, binding):
         if binding is None:
             return None
-        name, stamp, batch = binding
+        name, stamp, batch, encounter = binding
         charge = self.store.charge(scope, opaque_id(name))
-        if (not charge or charge["digest"] != stamp
+        if (not charge or charge["digest"] != stamp or self._encounter(scope, name) != encounter
                 or (charge["submission"] and charge["submission"] != batch)):
             raise RegistryAccessDenied()
         return name
 
-    def work(self, link_id, *, binding=None):
+    def work(self, link_id, *, binding=None, verify_upload=None):
         with self.store.transaction():
             row = self.row(link_id)
             actor = self._staff(REVIEW, row)
@@ -338,6 +346,15 @@ class ClinicalChanges:
             items = self.store.tasks(scope, actor.roster_id)
             if key:
                 items = [item for item in items if item["charge"] == key]
+                for item in items:
+                    if item["decision"]:
+                        receipt = self.store.upload(scope, key)
+                        verify_request(self.store.follow_up(scope, key), item, receipt)
+                        if not verify_upload:
+                            raise RegistryAccessDenied()
+                        with verify_upload() as current:
+                            if current != receipt:
+                                raise RegistryAccessDenied()
             if self._staff(REVIEW, row) != actor:
                 raise RegistryAccessDenied()
             return [self._view(item) for item in items]
@@ -350,7 +367,7 @@ class ClinicalChanges:
             "reason": "withdrawn by the EHR" if item["reason"] == "withdrawn" else item["reason"],
         }
 
-    def decide(self, link_id, work_id, action, *, binding=None):
+    def decide(self, link_id, work_id, action, *, binding=None, verify_upload=None):
         """Request a staff follow-up. No automatic correction, void or transmission."""
         if action not in ("correct", "void"):
             raise ApiFault(400, "invalid_request")
@@ -361,11 +378,58 @@ class ClinicalChanges:
             case_id = self._bound_case(scope, binding)
             item = self.store.task(scope, opaque_id(work_id), actor.roster_id)
             if (not item or (case_id is not None and item["charge"] != case_id)
-                    or action not in self._view(item)["actions"]):
+                    or (not item["decision"] and action not in self._view(item)["actions"])):
                 raise RegistryAccessDenied()
-            self.store.choose(scope, work_id, actor.roster_id, action, self._time().isoformat())
-            if self._staff(REVIEW, row) != actor:
+            receipt = self.store.upload(scope, item["charge"])
+            charge = self.store.charge(scope, item["charge"])
+            if not receipt or not charge or receipt.batch != charge["submission"]:
                 raise RegistryAccessDenied()
+            if binding is None:
+                # Only the self-contained simulator owns its own frozen bytes.
+                check = nullcontext(self.store.simulated_receipt(receipt.batch))
+            elif verify_upload:
+                check = verify_upload()
+            else:
+                raise RegistryAccessDenied()
+            with check as current:
+                if current != receipt:
+                    raise RegistryAccessDenied()
+                request_review(self.store, scope, link_id, item, action, receipt, self._time().isoformat())
+                if self._staff(REVIEW, row) != actor or self.row(link_id) != row:
+                    raise RegistryAccessDenied()
+
+    @contextmanager
+    def follow_ups(self, receipt):
+        """Only work assigned to this reviewer in this practice and office."""
+        with self.store.transaction():
+            actor = self._staff(REVIEW)
+            result = []
+            sources = []
+            for request in self.store.assigned_requests(receipt.batch, actor.roster_id):
+                row = self.row(request["link_id"])
+                sources.append(row)
+                scope = self._scope(_historical(row))
+                key = request["charge"]
+                if (scope != request["scope"] or self._staff(REVIEW, row) != actor
+                        or self.store.upload(scope, key) != receipt):
+                    raise RegistryAccessDenied()
+                work = self.store.task(scope, request["work_id"], actor.roster_id)
+                verify_request(request, work, receipt)
+                charge = self.store.charge(scope, key)
+                if not charge or charge["submission"] != receipt.batch:
+                    raise RegistryAccessDenied()
+                result.append({
+                    "case": key, "stamp": charge["digest"], "link": _historical(row),
+                    "encounter": self._encounter(scope, key),
+                    "action": request["action"], "requested_at": request["requested_at"],
+                    "reason": self._view(work)["reason"],
+                })
+            yield result
+            if self._staff(REVIEW) != actor:
+                raise RegistryAccessDenied()
+            for row in sources:
+                if self.row(row["link_id"]) != row or self._staff(REVIEW, row) != actor:
+                    raise RegistryAccessDenied()
 
     def exceptions(self):
         with self.store.transaction():

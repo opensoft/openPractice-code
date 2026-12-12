@@ -121,7 +121,7 @@ async function reviewClinicalChange(frm) {
     }
     if (message.decision) {
         frappe.msgprint(reason + " " + (message.decision === "void" ?
-            __("A void was requested.") : __("A correction was requested.")));
+            __("A void was requested.") : __("A correction was requested.")) + " " + __("Open Claim follow-up on the claim batch to review it."));
         return;
     }
     const options = [{label: __("Request correction"), value: "correct"}, {label: __("Request void"), value: "void"}]
@@ -142,7 +142,7 @@ async function reviewClinicalChange(frm) {
             });
             dialog.hide();
             if (active() && result.status === "recorded") {
-                frappe.msgprint(__("Follow-up request recorded."));
+                frappe.msgprint(__("Follow-up request recorded. Open Claim follow-up on the claim batch to review it."));
                 await frm.reload_doc();
             }
         },

@@ -10,6 +10,7 @@ from frappe.model.document import Document
 from frappe.utils import now_datetime
 
 from open_practice import clinical_billing, manual_charge
+from open_practice.claim_follow_up import Submission
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
@@ -105,7 +106,6 @@ class OpenPracticeClaimBatch(Document):
             provenance = json.dumps({name: entry.provenance() for name, entry in entries.items()},
                                     sort_keys=True, separators=(",", ":"))
             billing["manual_provenance_sha256"] = sha256(provenance.encode()).hexdigest()
-        self.frozen_billing = json.dumps(billing, separators=(",", ":"))
         snapshot = frappe.get_doc(
             doctype="OpenPractice Claim PHI Snapshot",
             submission=self.name,
@@ -115,6 +115,9 @@ class OpenPracticeClaimBatch(Document):
             registry_scope_sha256=_scope_digest(billing["registry_scope"]),
         ).insert(ignore_permissions=True)
         self.phi_snapshot_ref = snapshot.name
+        if commitment:
+            billing["clinical_snapshot_sha256"] = _scope_digest([self.name, snapshot.name])
+        self.frozen_billing = json.dumps(billing, separators=(",", ":"))
         payload = _read_frozen_pair(self)
         try:
             validate_test_batch(payload)
@@ -152,7 +155,7 @@ class OpenPracticeClaimBatch(Document):
             frappe.throw("Upload evidence requires a frozen submission.")
         outbound = _read_released_payload(previous)
         evidence = _recorded_acknowledgments(self, outbound)
-        with clinical_billing.before_upload(previous, recording=True):
+        with clinical_billing.before_upload(previous, portal_reference=self.portal_reference):
             self.upload_file_sha256 = previous.file_sha256
         if rejection := evidence.get("TA1"):
             self.interchange_error_code = rejection.note_code
@@ -295,6 +298,9 @@ def _read_frozen_pair(batch, *, released=False):
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
         billing = json.loads(batch.frozen_billing)
+        if ("clinical_snapshot_sha256" in billing
+                and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
+            raise ValueError("The frozen clinical snapshot reference changed.")
         provenance = snapshot.get("manual_provenance")
         if (sha256(provenance.encode()).hexdigest() if provenance else None) != billing.get("manual_provenance_sha256"):
             raise ValueError("The manual provenance does not match the submission.")
@@ -481,3 +487,53 @@ def download_837p(name: str):
         filecontent=payload,
         type="download",
     )
+
+
+def _submission(batch):
+    batch.check_permission("read")
+    if (batch.docstatus != 1 or not batch.portal_reference or not batch.frozen_billing
+            or batch.file_sha256 != batch.upload_file_sha256):
+        raise RegistryAccessDenied()
+    return Submission.recorded(batch.name, batch.file_sha256, batch.phi_snapshot_ref, batch.portal_reference)
+
+
+def _verified_file(batch):
+    payload = _audited_payload(batch)
+    _recorded_acknowledgments(batch, payload)
+    return payload
+
+
+def case_submission(case):
+    """Verify case membership, both frozen records and any returned reports before staff action."""
+    batch = frappe.get_doc("OpenPractice Claim Batch", case.claim_batch, for_update=True)
+    receipt = _submission(batch)
+    submitted_diagnoses(_verified_file(batch), case.name)
+    return receipt
+
+
+@frappe.whitelist(methods=["POST"])
+def claim_follow_ups(name: str):
+    """Read the caller's work for this exact upload. No lookup of current EHR facts."""
+    require_test_site()
+    frappe.flags.clinical_change_read = True
+    frappe.flags.disable_traceback = True
+    frappe.only_for("OpenPractice Test Biller")
+    frappe.only_for("OpenPractice Billing Evidence")
+    try:
+        batch = frappe.get_doc("OpenPractice Claim Batch", name)
+        receipt = _submission(batch)
+        with clinical_billing.assigned_requests(receipt) as requests:
+            if requests:
+                # Take the batch lock inside the journal transaction, as on the decision path.
+                batch = frappe.get_doc("OpenPractice Claim Batch", name, for_update=True)
+                if _submission(batch) != receipt:
+                    raise RegistryAccessDenied()
+                payload = _verified_file(batch)
+                for item in requests:
+                    item["submitted"] = submitted_diagnoses(payload, item["case"])
+                frappe.only_for("OpenPractice Test Biller")
+                frappe.only_for("OpenPractice Billing Evidence")
+                batch.check_permission("read")
+        return requests
+    except (RegistryAccessDenied, ValueError):
+        frappe.throw("Claim follow-up is unavailable for this submission.", frappe.PermissionError)

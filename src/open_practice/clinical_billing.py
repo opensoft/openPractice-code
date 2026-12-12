@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 
 from open_practice.billing import _payer_sex
+from open_practice.claim_follow_up import Submission
 from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import get_test_subscriber
 from open_practice.mock_openchart import _linked_patient, read_mock_billing_facts, read_mock_source
@@ -145,7 +146,7 @@ def _commitment(cases):
 
 
 @contextmanager
-def before_upload(batch, *, recording=False):
+def before_upload(batch, *, portal_reference=None):
     """Recheck a frozen file until the first portal reference. Historical reads stay independent."""
     import frappe
 
@@ -171,8 +172,10 @@ def before_upload(batch, *, recording=False):
             if case.docstatus != 1 or case.claim_batch != batch.name or case.get(STAMP) != row[STAMP]:
                 raise RegistryAccessDenied()
             _, binding = _check(changes, case.as_dict())
-            if recording:
+            if portal_reference:
                 changes.store.mark_submitted(*binding, batch.name)
+                receipt = Submission.recorded(batch.name, batch.file_sha256, batch.phi_snapshot_ref, portal_reference)
+                changes.store.record_upload(binding[0], case.name, receipt)
         yield
 
 
@@ -185,15 +188,49 @@ def review(case, work_id=None, action=None):
         if (case.docstatus not in (0, 1) or not case.get(STAMP) or case.charge_source == "Manual"
                 or link.practice_patient[2] != case.subscriber_ref):
             raise RegistryAccessDenied()
-        binding = (case.name, case.get(STAMP), case.claim_batch)
+        binding = (case.name, case.get(STAMP), case.claim_batch, case.chart_encounter_ref)
+
+        @contextmanager
+        def verified():
+            from .open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import case_submission
+
+            yield case_submission(case)
+            frappe.only_for("OpenPractice Test Biller")
+            frappe.only_for("OpenPractice Billing Evidence")
+            case.check_permission("read")
+            if changes is not _journal():
+                raise RegistryAccessDenied()
+
         if work_id is not None or action is not None:
             if case.docstatus != 1 or not case.claim_batch:
                 raise RegistryAccessDenied()
-            changes.decide(link.link_id, work_id, action, binding=binding)
+            changes.decide(link.link_id, work_id, action, binding=binding, verify_upload=verified)
             return {"status": "recorded"}
-        items = changes.work(link.link_id, binding=binding)
+        items = changes.work(link.link_id, binding=binding, verify_upload=verified)
         if items:
             return {k: items[0][k] for k in ("id", "kind", "reason", "actions", "decision")}
         return {"status": "none"}
     except (ApiFault, RegistryAccessDenied, ValueError):
         frappe.throw("This clinical review is unavailable.", frappe.PermissionError)
+
+
+@contextmanager
+def assigned_requests(receipt):
+    """Resolve the cases on the server and disclose only the biller's own work."""
+    import frappe
+
+    changes = _journal()
+    with changes.follow_ups(receipt) as rows:
+        for item in rows:
+            case = frappe.get_doc("OpenPractice Billing Case", item["case"])
+            case.check_permission("read")
+            link = item.pop("link")
+            if (case.docstatus != 1 or case.name != item["case"] or case.claim_batch != receipt.batch
+                    or case.charge_source == "Manual" or case.get(STAMP) != item.pop("stamp")
+                    or case.chart_encounter_ref != item.pop("encounter")
+                    or _linked_patient(case.chart_encounter_ref) != link
+                    or case.subscriber_ref != link.practice_patient[2]):
+                raise RegistryAccessDenied()
+        yield rows
+        if changes is not _journal():
+            raise RegistryAccessDenied()

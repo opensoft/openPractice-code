@@ -6,6 +6,7 @@ import json
 from uuid import uuid4
 
 from open_practice import billing
+from open_practice.claim_follow_up import Submission
 from open_practice.charting import read_billing_facts
 from open_practice.ehr_contract import EhrRefusal
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
@@ -42,6 +43,12 @@ class ClinicalJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS effects(scope,charge,event,PRIMARY KEY(scope,charge,event));
             CREATE TABLE IF NOT EXISTS work(
                 id PRIMARY KEY,scope,charge,event,owner,kind,decision,decided,UNIQUE(scope,charge));
+            CREATE TABLE IF NOT EXISTS uploads(
+                scope,charge,batch,outbound,evidence,PRIMARY KEY(scope,charge));
+            CREATE TABLE IF NOT EXISTS claim_follow_up(
+                id PRIMARY KEY,work_id UNIQUE,event,link_id,scope,charge,owner,action,requested_at,
+                batch,outbound,evidence,UNIQUE(scope,charge));
+            CREATE INDEX IF NOT EXISTS staff_claims ON claim_follow_up(batch,owner,charge);
             CREATE TABLE IF NOT EXISTS frozen(id PRIMARY KEY,snapshot UNIQUE,redacted,digest);
             CREATE TABLE IF NOT EXISTS restricted(id PRIMARY KEY,body BLOB);
             CREATE TABLE IF NOT EXISTS evidence(submission PRIMARY KEY,upload,sha999,sha277);
@@ -176,6 +183,7 @@ class ClinicalJournal(LinkJournal):
         billing.validate_test_batch(payload)
         sha = sha256(payload).hexdigest()
         self.db.execute("UPDATE frozen SET digest=? WHERE id=?", (sha, submission))
+        self.record_upload(scope, key, Submission.recorded(submission, sha, snapshot, "synthetic-" + sha))
         reports = [response_999(payload, transaction=True), response_277(payload, summary_counts=True)]
         for report in reports:
             if correlate_acknowledgment(payload, report).status != "Accepted":
@@ -218,7 +226,7 @@ class ClinicalJournal(LinkJournal):
 
     def tasks(self, scope, owner):
         return [dict(r) for r in self.db.execute("""
-            SELECT w.id, w.charge, w.kind, w.owner, w.decision, e.issuer, e.received, e.reason
+            SELECT w.id, w.charge, w.kind, w.owner, w.decision, w.decided, w.event, e.issuer, e.received, e.reason
             FROM work w JOIN clinical_events e ON e.outcome=w.event AND e.scope=w.scope
             WHERE w.scope=? AND w.owner=? ORDER BY w.charge,w.rowid""", (scope, owner))]
 
@@ -232,3 +240,37 @@ class ClinicalJournal(LinkJournal):
             (action, at, key, scope, owner, action))
         if changed.rowcount != 1:
             raise RegistryAccessDenied()
+
+    def record_upload(self, scope, case, receipt):
+        self.db.execute("INSERT INTO uploads VALUES (?,?,?,?,?)",
+                        (scope, case, receipt.batch, receipt.outbound, receipt.evidence))
+
+    def upload(self, scope, case):
+        saved = self.db.execute("SELECT batch,outbound,evidence FROM uploads WHERE scope=? AND charge=?",
+                                (scope, case)).fetchone()
+        return Submission(*saved) if saved else None
+
+    def add_follow_up(self, fields):
+        self.db.execute("""INSERT INTO claim_follow_up
+            VALUES (:id,:work_id,:event,:link_id,:scope,:charge,:owner,:action,:requested_at,
+                    :batch,:outbound,:evidence)""", fields)
+
+    def follow_up(self, scope, case):
+        return self.db.execute("SELECT * FROM claim_follow_up WHERE scope=? AND charge=?", (scope, case)).fetchone()
+
+    def assigned_requests(self, batch, owner):
+        requests = self.db.execute("SELECT * FROM claim_follow_up WHERE batch=? AND owner=? ORDER BY charge",
+                                   (batch, owner)).fetchall()
+        expected = self.db.execute("""SELECT w.id FROM work w JOIN charges c
+            ON w.scope=c.scope AND w.charge=c.id
+            WHERE c.submission=? AND w.owner=? AND w.decision IS NOT NULL""", (batch, owner))
+        if {r["work_id"] for r in requests} != {r["id"] for r in expected}:
+            raise RegistryAccessDenied()
+        return requests
+
+    def simulated_receipt(self, batch):
+        row = self.db.execute("""SELECT f.snapshot, f.digest, e.upload FROM frozen f
+            JOIN evidence e ON e.submission=f.id WHERE f.id=?""", (batch,)).fetchone()
+        if not row or sha256(self.reconstruct(batch)).hexdigest() != row["digest"]:
+            raise RegistryAccessDenied()
+        return Submission.recorded(batch, row["digest"], row["snapshot"], row["upload"])

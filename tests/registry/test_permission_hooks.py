@@ -25,12 +25,13 @@ class ControllerPermissionTests(TestCase):
             callback = getattr(import_module(path), method)
             for version, neutral in (("15.128.0", None), ("16.65.0", True)):
                 for decision, expected in ((None, neutral), (False, False)):
-                    with self.subTest(doctype=doctype, version=version, decision=decision):
-                        rule = Mock(return_value=decision)
-                        doc = SimpleNamespace(doctype=doctype)
-                        with patch.dict("sys.modules", {
-                            "frappe": SimpleNamespace(__version__=version),
-                            module: SimpleNamespace(**{policy: rule}),
-                        }):
-                            self.assertIs(callback(doc, user="fixture", ptype="read"), expected)
-                        rule.assert_called_once_with(doc, user="fixture", **{action: "read"})
+                    for operation in ("read", "write", "submit"):
+                        with self.subTest(doctype=doctype, version=version, decision=decision, op=operation):
+                            rule = Mock(return_value=decision)
+                            doc = SimpleNamespace(doctype=doctype)
+                            with patch.dict("sys.modules", {
+                                "frappe": SimpleNamespace(__version__=version),
+                                module: SimpleNamespace(**{policy: rule}),
+                            }):
+                                self.assertIs(callback(doc, user="fixture", ptype=operation), expected)
+                            rule.assert_called_once_with(doc, user="fixture", **{action: operation})

@@ -107,8 +107,20 @@ class PrivateDocTypeTests(TestCase):
         self.frappe.db.delete.assert_not_called()
 
     def test_remaining_direct_permission_stops_migration(self):
-        for reads in ([None, "standard"], [None, None, "custom"]):
-            self.frappe.db.get_values.side_effect = [self.owned, []]
-            self.frappe.db.get_value.side_effect = reads
-            with self.assertRaises(ValueError):
-                private.reconcile()
+        for late_table in ("DocPerm", "Custom DocPerm"):
+            with self.subTest(late_table=late_table):
+                self.frappe.db.reset_mock()
+                self.frappe.db.get_values.side_effect = [self.owned, [grant()]]
+
+                def late_grant(doctype, filters, fieldname, *, for_update, expected=late_table):
+                    self.assertIs(for_update, True)
+                    self.assertEqual(filters["parent"], ["in", self.owned])
+                    self.assertEqual(fieldname, "name")
+                    if self.frappe.db.delete.called and doctype == expected:
+                        return "late-grant"
+                    return None
+
+                self.frappe.db.get_value.side_effect = late_grant
+                with self.assertRaises(ValueError):
+                    private.reconcile()
+                self.frappe.db.delete.assert_called_once()

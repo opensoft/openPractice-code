@@ -20,9 +20,9 @@ from signup_smoke import JOIN_LINK, OWNER as FRESH, PRACTICE, PROVIDER, SITE, VE
 
 ISSUER = "https://qa-oidc.test:8443/realms/practice-test"
 CLIENT = "openpractice-test"
-APPLICANT = "oidc-applicant@example.invalid"
-OUTSIDER = "oidc-outsider@example.invalid"
-NEW_PROVIDER = "oidc-provider@example.invalid"
+APPLICANT = "oidc-applicant@example.org"
+OUTSIDER = "oidc-outsider@example.org"
+NEW_PROVIDER = "oidc-provider@example.org"
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
 INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
@@ -146,7 +146,7 @@ def confirm_keycloak_logout(page, destination):
 
 def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_domain_signup", "1", parse=True)
-    address = "new-practice@first-practice.example.invalid"
+    address = "new-practice@first-practice.example.org"
     setup = SETUP_API
 
     prospect = browser.new_page()
@@ -206,7 +206,7 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(recipient.get_by_role("link", name="Start setup")).to_have_count(0)
     expect(recipient.get_by_role("heading", name=PRACTICE, exact=True)).to_have_count(0)
 
-    same_domain = "other@first-practice.example.invalid"
+    same_domain = "other@first-practice.example.org"
     teammate = browser.new_page()
     teammate.goto(origin + "/start")
     teammate.get_by_label("Work email").fill(same_domain)

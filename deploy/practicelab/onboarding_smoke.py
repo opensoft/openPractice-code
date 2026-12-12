@@ -43,7 +43,7 @@ def sign_in(browser, alias):
     page = browser.new_page()
     page.goto(PRACTICE + "/new-practice")
     expect(page).to_have_url(re.compile("/login"))
-    page.locator("#login_email").fill(f"onboarding-{alias}@example.invalid")
+    page.locator("#login_email").fill(f"onboarding-{alias}@example.org")
     page.locator("#login_password").fill(os.environ["PRACTICELAB_SMOKE_PASSWORD"])
     page.locator(".btn-login").click()
     expect(page).to_have_url(re.compile("/new-practice$"), timeout=15_000)

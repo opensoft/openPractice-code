@@ -64,8 +64,11 @@ def seed_workspace():
     if not enabled() or frappe.db.exists("Workspace", "openPractice"):
         return
 
+    from frappe.query_builder.functions import Max
+
     label = "Session Desk"
-    last_sequence = frappe.db.get_value("Workspace", {}, "max(sequence_id)") or 0
+    workspace = frappe.qb.DocType("Workspace")
+    last_sequence = frappe.qb.from_(workspace).select(Max(workspace.sequence_id)).run()[0][0] or 0
     frappe.get_doc({
         "doctype": "Workspace",
         "label": "openPractice",

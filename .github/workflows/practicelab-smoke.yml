@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 25
     env:
       PRACTICELAB_URL: http://127.0.0.1:8000
-      PRACTICELAB_SMOKE_USER: scheduler@example.invalid
+      PRACTICELAB_SMOKE_USER: scheduler@example.org
       PRACTICELAB_SMOKE_CHECK_DESK: "1"
       PRACTICELAB_OPENHR_TEST_SITE_NAME: openhr.localhost
     steps:

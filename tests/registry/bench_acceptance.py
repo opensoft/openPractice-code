@@ -230,8 +230,11 @@ BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
 BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
 BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
 BROWSER_STAYING_NAME = "Synthetic Browser Staying"
+BROWSER_LIFECYCLE_PREFIX = "Synthetic Browser Lifecycle"
 BOOKED_DUPLICATE = "synthetic-booked-duplicate"
 BOOKED_STAYING = "synthetic-booked-staying"
+BOOKED_DUPLICATE_NAME = "Synthetic Booked Duplicate"
+BOOKED_STAYING_NAME = "Synthetic Booked Staying"
 BOUNDARY_LEFT = "synthetic-boundary-left"
 BOUNDARY_RIGHT = "synthetic-boundary-right"
 SOLO_RETIREMENT_RECORD = "synthetic-retirement-solo-duplicate"
@@ -1565,7 +1568,7 @@ if __name__ == PROBE_MODULE:
                 ),
                 "seed-browser-retirement": (
                     (BROWSER_DUPLICATE_RECORD, BROWSER_DUPLICATE_NAME), (BROWSER_STAYING_RECORD, BROWSER_STAYING_NAME),
-                    (BOOKED_DUPLICATE, "Synthetic Booked Duplicate"), (BOOKED_STAYING, "Synthetic Booked Staying"),
+                    (BOOKED_DUPLICATE, BOOKED_DUPLICATE_NAME), (BOOKED_STAYING, BOOKED_STAYING_NAME),
                 ),
                 "seed-boundary-effects": (
                     (BOUNDARY_LEFT, "Synthetic Boundary Left"), (BOUNDARY_RIGHT, "Synthetic Boundary Right"),
@@ -8632,13 +8635,23 @@ class DiagnosticBrowser:
     def _error(self, event):
         self.messages.extend([str(event.error), event.error.stack or ""])
 
-    def check(self, patient_id):
-        check_diagnostic_text("Chromium console and page errors", "\n".join(self.messages), patient_id)
-        check_diagnostic_text("Chromium request and navigation URLs", "\n".join(self.urls), patient_id)
+    def check(self, patient_ids):
+        check_diagnostic_text("Chromium console and page errors", "\n".join(self.messages), patient_ids)
+        check_diagnostic_text("Chromium request and navigation URLs", "\n".join(self.urls), patient_ids)
         assert not self.unreadable, "Chromium emitted unreadable console arguments."
 
 
-def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
+def require_browser_patient_ids(refs):
+    """Expect registration plus the held, removed, dependent and distinct lifecycle roles."""
+    if (len(refs) != 5 or any(not ref or ref.strip() != ref or len(ref.splitlines()) != 1 for ref in refs)
+            or len({ref.casefold() for ref in refs}) != 5):
+        raise AssertionError("Expected five distinct synthetic patient references")
+
+
+def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
+    if isinstance(patient_ids, str):
+        patient_ids = (patient_ids,)
+    assert patient_ids and all(ref.strip() for ref in patient_ids), "Missing diagnostic test patient ID"
     markers = {
         "given name": BROWSER_PATIENT_GIVEN,
         "family name": BROWSER_PATIENT_FAMILY,
@@ -8668,7 +8681,14 @@ def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
         "roster surname": "ROSTERTEST",
         "roster member ID": SYNTHETIC_ROSTER_MBI,
         "corrected roster member ID": SYNTHETIC_CORRECTED_MBI,
-        "patient ID": patient_id,
+        "duplicate patient ID": BROWSER_DUPLICATE_RECORD,
+        "staying patient ID": BROWSER_STAYING_RECORD,
+        "booked duplicate name": BOOKED_DUPLICATE_NAME,
+        "booked staying name": BOOKED_STAYING_NAME,
+        "booked duplicate ID": BOOKED_DUPLICATE,
+        "booked staying ID": BOOKED_STAYING,
+        "identity review patient ID": BROWSER_REVIEW_PATIENT,
+        "lifecycle patient name": BROWSER_LIFECYCLE_PREFIX,
         "test password": os.environ.get("REGISTRY_TEST_PASSWORD"),
         "database root password": os.environ.get("REGISTRY_DB_ROOT_PASSWORD"),
         "audit key": audit_key,
@@ -8676,6 +8696,8 @@ def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
     # Check the raw text too. Form decoding turns an unescaped plus into a space.
     for _ in range(3):
         folded = content.casefold()
+        if any(ref.casefold() in folded for ref in patient_ids):
+            raise AssertionError(f"{surface} exposed a synthetic patient ID")
         for label, marker in markers.items():
             if marker and marker.casefold() in folded:
                 raise AssertionError(f"{surface} exposed a synthetic {label}")
@@ -8685,10 +8707,10 @@ def check_diagnostic_text(surface, content, patient_id, *, audit_key=None):
         content = decoded
 
 
-def scan_diagnostics(sites_path, site, patient_id, audit_key, http, proxy, records):
+def scan_diagnostics(sites_path, site, patient_ids, audit_key, http, proxy, records):
     """Return counts of nonempty sources. A quiet error channel provides no sample."""
     def checked(surface, content):
-        check_diagnostic_text(surface, content, patient_id, audit_key=audit_key)
+        check_diagnostic_text(surface, content, patient_ids, audit_key=audit_key)
         return int(bool(content.strip()))
 
     assert "/api/method/open_practice.registry.api.v1.register_patient" in http, (
@@ -8721,11 +8743,11 @@ def inspect_diagnostics(site, sites_path, patient_ref_file):
         }
         assert not frappe.conf.get("registry_audit_key")
         audit_key = audit._master_key().hex()
-        patient_id = Path(patient_ref_file).read_text(encoding="ascii").strip()
-        assert patient_id, "Missing diagnostic test patient ID"
+        patient_ids = Path(patient_ref_file).read_text(encoding="ascii").splitlines()
+        require_browser_patient_ids(patient_ids)
         http_log = Path("/tmp/registry-http.log").read_text(encoding="utf-8", errors="replace")
         samples = scan_diagnostics(
-            Path(sites_path), site, patient_id, audit_key, http_log, sys.stdin.read(),
+            Path(sites_path), site, patient_ids, audit_key, http_log, sys.stdin.read(),
             frappe.get_all("Error Log", fields=["method", "error"]),
         )
     finally:

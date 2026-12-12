@@ -14,14 +14,14 @@ from open_practice.tests.test_novitas_ack import response_277, response_999
 from bench_acceptance import (
     AUTHORITY_GUARANTOR_REVIEWER, AUTHORITY_OFFICE, AUTHORITY_PATIENT, AUTHORITY_STAFF,
     BOOKED_DUPLICATE, BOOKED_STAYING, BROWSER_DUPLICATE_NAME, BROWSER_DUPLICATE_RECORD,
-    BROWSER_PATIENT_BIRTH_DATE, BROWSER_PATIENT_CONFLICT_MEMBER_ID, BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY,
+    BROWSER_LIFECYCLE_PREFIX, BROWSER_PATIENT_BIRTH_DATE, BROWSER_PATIENT_CONFLICT_MEMBER_ID, BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY,
     BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_NAME, BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
     BROWSER_PATIENT_PREFERRED, BROWSER_PATIENT_REVISED_EMAIL,
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, PRACTICE_B, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
     SYNTHETIC_DOB, SYSTEM_MANAGER, DiagnosticBrowser, HttpSession, api_error, api_ok, fact_request,
-    require_tls_origin, run_audit_fixture,
+    require_browser_patient_ids, require_tls_origin, run_audit_fixture,
 )
 
 
@@ -1189,6 +1189,7 @@ def verify_inactive_registration(page, registrar, manager, scope, name, held, de
     assert original["deactivated_on"] == deactivated["effective_on"]
     run_audit_fixture(manager, "inspect-inactive-match:" + original_id, patient_id=created["patient_id"])
     print("PASS: Historical EHR deletion refused, inactive match preserved and separate registration reason verified")
+    return created["patient_id"]
 
 
 def verify_original_reactivation(page, original_id):
@@ -1215,7 +1216,7 @@ def verify_patient_lifecycle_workflow(browser):
     api_error(outsider, "list_patient_lifecycle_reviews", scope, status=403, code="permission_denied")
 
     def register(suffix):
-        label = f"Synthetic Browser Lifecycle {suffix}"
+        label = f"{BROWSER_LIFECYCLE_PREFIX} {suffix}"
         identity = {"practice_id": scope["practice_id"], "legal_name": {"single": label}, "birth_date": SYNTHETIC_DOB}
         match = api_ok(registrar, "search_candidates", identity)
         return label, api_ok(registrar, "register_patient", {
@@ -1244,7 +1245,7 @@ def verify_patient_lifecycle_workflow(browser):
     reviewer_context, reviewer = open_staff(browser, OFFICE_REGISTRAR)
     try:
         deactivated = verify_historical_ehr_refusal(proposer, held_name, held)
-        verify_inactive_registration(proposer, registrar, manager, scope, held_name, held, deactivated)
+        distinct_id = verify_inactive_registration(proposer, registrar, manager, scope, held_name, held, deactivated)
         verify_original_reactivation(proposer, held["patient_id"])
         go_back(proposer)
 
@@ -1302,6 +1303,7 @@ def verify_patient_lifecycle_workflow(browser):
         registrar_context.close()
         reviewer_context.close()
     print("Registry staff browser passed dated lifecycle, protected removal refusal, reapproval and scoped receipt.")
+    return held["patient_id"], removable["patient_id"], dependent["patient_id"], distinct_id
 
 def save_desk_form(page, action):
     with page.expect_response(
@@ -1713,7 +1715,7 @@ def main():
         verify_staff_identity_group(browser)
         verify_identity_review_workflow(browser)
         verify_duplicate_retirement_workflow(browser)
-        verify_patient_lifecycle_workflow(browser)
+        lifecycle_ids = verify_patient_lifecycle_workflow(browser)
         verify_flu_billing_handoff(browser)
         verify_mixed_claim_desk(browser)
 
@@ -1722,10 +1724,12 @@ def main():
         expect(button(page, "Search patients")).to_have_count(0)
         assert_no_browser_storage(page)
         context.close()
-        browser.check(patient["patient_id"])
+        diagnostic_ids = (patient["patient_id"], *lifecycle_ids)
+        require_browser_patient_ids(diagnostic_ids)
+        browser.check(diagnostic_ids)
         print("PASS: Chromium console and page errors omit synthetic patient data")
         if diagnostic_file := os.environ.get("REGISTRY_DIAGNOSTIC_PATIENT_FILE"):
-            Path(diagnostic_file).write_text(patient["patient_id"], encoding="ascii")
+            Path(diagnostic_file).write_text("\n".join(diagnostic_ids), encoding="ascii")
         print("Registry staff browser passed registration, ALF telemedicine booking, wrap-up, reload, contact and coverage edits, overlap refusal, dated history, distinct registration, and staff access boundaries.")
 
 

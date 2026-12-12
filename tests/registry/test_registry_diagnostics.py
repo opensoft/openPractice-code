@@ -30,6 +30,54 @@ class DiagnosticChecks(TestCase):
                 self.assertNotIn(value, str(error.exception))
                 self.assertNotIn(encoded, str(error.exception))
 
+    def test_duplicate_and_lifecycle_markers_reach_both_diagnostic_scans(self):
+        extra = tuple(f"opaque-qa-{i}" for i in range(4))
+        refs = (PATIENT, *extra)
+        markers = (
+            bench.BROWSER_DUPLICATE_RECORD, bench.BROWSER_STAYING_RECORD,
+            bench.BOOKED_DUPLICATE, bench.BOOKED_STAYING, bench.BROWSER_REVIEW_PATIENT,
+            "Synthetic Booked Duplicate", "Synthetic Booked Staying",
+            "Synthetic Browser Lifecycle Historical", "Synthetic Browser Lifecycle Remove",
+            "Synthetic Browser Lifecycle Dependent", *refs,
+        )
+        for index, marker in enumerate(markers):
+            # Force two decoding passes, including for URL-safe IDs.
+            encoded = "".join(f"%25{ord(ch):02X}" for ch in marker)
+            for payload in (marker, encoded):
+                with self.subTest(index=index, encoded=payload != marker):
+                    capture = bench.DiagnosticBrowser(Mock())
+                    capture.urls.append("https://registry.test/?unexpected=" + payload)
+                    with self.assertRaises(AssertionError) as browser_error:
+                        capture.check(refs)
+                    with self.assertRaises(AssertionError) as server_error:
+                        self._scan(proxy=payload, patient_ids=refs)
+                    for error in (browser_error, server_error):
+                        self.assertNotIn(marker, str(error.exception))
+                        self.assertNotIn(payload, str(error.exception))
+
+    def test_native_handoff_rejects_missing_repeated_and_blank_patient_references(self):
+        refs = (PATIENT, "opaque-qa-1", "opaque-qa-2", "opaque-qa-3", "opaque-qa-4")
+        for invalid in (refs[:1], refs[:-1], (*refs[:-1], PATIENT), (*refs[:-1], " "), (*refs, "extra")):
+            with self.assertRaisesRegex(AssertionError, "five distinct") as error:
+                bench.require_browser_patient_ids(invalid)
+            self.assertNotIn(PATIENT, str(error.exception))
+
+    def test_driver_scans_each_line_of_the_synthetic_patient_reference_file(self):
+        frappe, audit = Mock(), Mock()
+        frappe.local.site = bench.SITE
+        frappe.conf = {"registry_bench_acceptance": 1}
+        frappe.get_all.return_value = []
+        audit.verify_audit_configuration.return_value = {"key_source": "mounted_file", "anchor_access": "private_writable"}
+        audit._master_key.return_value = bytes(range(32))
+        refs = [PATIENT, "opaque-qa-1", "opaque-qa-2", "opaque-qa-3", "opaque-qa-4"]
+        with TemporaryDirectory() as directory, patch.dict("sys.modules", {"frappe": frappe}), \
+                patch.object(registry, "audit", audit, create=True), patch.object(bench.sys, "stdin", StringIO(refs[-1])), \
+                patch.object(Path, "read_text", side_effect=["\n".join(refs), TRAFFIC]), redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(AssertionError, "synthetic patient ID") as error:
+                bench.inspect_diagnostics(bench.SITE, str(Path(directory) / "sites"), "patient-id")
+        frappe.destroy.assert_called_once()
+        self.assertNotIn(refs[-1], str(error.exception))
+
     def test_second_context_reports_nested_console_argument_error_stack_and_url(self):
         for event, data in (
             ("console", SimpleNamespace(text="object", args=[Mock(json_value=lambda: {"nested": [PATIENT]})])),
@@ -67,9 +115,10 @@ class DiagnosticChecks(TestCase):
         audit.verify_audit_configuration.return_value = {"key_source": "mounted_file", "anchor_access": "private_writable"}
         audit._master_key.return_value = bytes(range(32))
         output = StringIO()
+        refs = "\n".join([PATIENT, "opaque-qa-1", "opaque-qa-2", "opaque-qa-3", "opaque-qa-4"])
         with TemporaryDirectory() as directory, patch.dict("sys.modules", {"frappe": frappe}), \
                 patch.object(registry, "audit", audit, create=True), patch.object(bench.sys, "stdin", StringIO()), \
-                patch.object(Path, "read_text", side_effect=[PATIENT, TRAFFIC]), redirect_stdout(output):
+                patch.object(Path, "read_text", side_effect=[refs, TRAFFIC]), redirect_stdout(output):
             bench.inspect_diagnostics(bench.SITE, str(Path(directory) / "sites"), "patient-id")
         frappe.destroy.assert_called_once()
         line = output.getvalue().strip()
@@ -78,7 +127,7 @@ class DiagnosticChecks(TestCase):
                          {"http": 1, "proxy": 0, "bench_logs": 0, "site_logs": 0, "error_records": 1})
         self.assertNotIn(PATIENT, line)
 
-    def _scan(self, *, http=TRAFFIC, proxy="", app="", rotated="", site="", records=()):
+    def _scan(self, *, patient_ids=PATIENT, http=TRAFFIC, proxy="", app="", rotated="", site="", records=()):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             sites = root / "sites"
@@ -88,7 +137,7 @@ class DiagnosticChecks(TestCase):
                 logs = folder / "logs"
                 logs.mkdir(parents=True, exist_ok=True)
                 (logs / name).write_text(contents, encoding="utf-8")
-            return bench.scan_diagnostics(sites, "qa", PATIENT, "synthetic-audit-key", http, proxy, records)
+            return bench.scan_diagnostics(sites, "qa", patient_ids, "synthetic-audit-key", http, proxy, records)
 
     def test_empty_surfaces_are_distinct_from_populated_controls(self):
         self.assertEqual(self._scan(), {"http": 1, "proxy": 0, "bench_logs": 0, "site_logs": 0, "error_records": 0})

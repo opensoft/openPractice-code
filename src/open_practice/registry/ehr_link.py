@@ -123,9 +123,9 @@ class PatientLinks:
         self.tokens = tokens
         self.schema_path = schema_path
 
-    def _actor(self):
+    def _actor(self, required=LINK_CAPABILITY):
         user, grant = self.session()
-        for capability in ("patient.read", LINK_CAPABILITY):
+        for capability in ("patient.read", required):
             actor = authorize_registry_action(
                 user, grant, practice_id=self.route.practice_id,
                 office_id=self.route.office_id, capability=capability,
@@ -134,8 +134,14 @@ class PatientLinks:
 
     def _admit(self, patient_id):
         access = self.peer.access(patient_id)
+        validator = self._admit_channel(access)
+        if access.subject != patient_id:
+            raise EhrRefusal("unauthorized")
+        return validator
+
+    def _admit_channel(self, access):
         if (not isinstance(access, PeerAccess) or access.route != self.route
-                or access.subject != patient_id or access.purpose != "patient_link"
+                or access.purpose != "patient_link"
                 or access.role != "integration"):
             raise EhrRefusal("unauthorized")
         require_version(access.version)

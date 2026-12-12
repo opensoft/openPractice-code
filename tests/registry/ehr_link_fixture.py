@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+import json
 from secrets import token_bytes
 import sqlite3
 from unicodedata import normalize
@@ -28,7 +29,8 @@ class LinkJournal:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS approvals (
                 link_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
-                actor TEXT NOT NULL, comparison TEXT NOT NULL, confirmed_at TEXT NOT NULL
+                actor TEXT NOT NULL, comparison TEXT NOT NULL, confirmed_at TEXT NOT NULL,
+                practice_id TEXT NOT NULL, office_id TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS links (
                 link_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
@@ -36,6 +38,23 @@ class LinkJournal:
                 ehr_issuer TEXT, ehr_namespace TEXT, target TEXT,
                 state TEXT, mode TEXT,
                 version INTEGER, resolver TEXT, review_id TEXT, reason TEXT
+            );
+            CREATE TABLE IF NOT EXISTS link_events (
+                issuer TEXT NOT NULL, message_id TEXT NOT NULL, link_id TEXT NOT NULL,
+                review_id TEXT, actor TEXT NOT NULL, reason TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                state TEXT NOT NULL, PRIMARY KEY (issuer, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatches (
+                message_id TEXT PRIMARY KEY, link_id TEXT NOT NULL, version INTEGER NOT NULL,
+                held INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS received (
+                issuer TEXT, message_id TEXT, digest TEXT, reply TEXT,
+                PRIMARY KEY (issuer, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS notices (
+                message_id TEXT PRIMARY KEY, content TEXT NOT NULL, status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS active_patient
               ON links(practice_issuer, practice_namespace, patient, ehr_issuer) WHERE state='active';
@@ -54,6 +73,20 @@ class LinkJournal:
             "SELECT * FROM links JOIN approvals USING(link_id, message_id)"
         )]
 
+    def entry(self, link_id):
+        row = self.db.execute(
+            "SELECT * FROM links JOIN approvals USING(link_id, message_id) WHERE link_id=?", (link_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def conflict(self, row):
+        return self.db.execute("""
+            SELECT target FROM links WHERE state='active' AND practice_issuer=? AND ehr_issuer=?
+              AND ((ehr_namespace=? AND target=?) OR (practice_namespace=? AND patient=?))
+            ORDER BY (target=?) DESC LIMIT 1
+        """, (row["practice_issuer"], row["ehr_issuer"], row["ehr_namespace"], row["target"],
+              row["practice_namespace"], row["patient"], row["target"])).fetchone()
+
     def receipt(self, link_id):
         row = self.db.execute("SELECT state FROM links WHERE link_id=?", (link_id,)).fetchone()
         return {"link_id": link_id, "status": row["state"]} if row else None
@@ -66,8 +99,8 @@ class LinkJournal:
 
     def approve(self, sent, actor, digest):
         key = sent["link_id"], sent["message_id"], actor.roster_id, digest
-        self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?) ON CONFLICT(link_id) DO NOTHING",
-                        (*key, datetime.now(timezone.utc).isoformat()))
+        self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?) ON CONFLICT(link_id) DO NOTHING",
+                        (*key, datetime.now(timezone.utc).isoformat(), actor.practice_id, actor.office_id))
         if not self.db.execute(
             "SELECT 1 FROM approvals WHERE link_id=? AND message_id=? AND actor=? AND comparison=?", key
         ).fetchone():
@@ -81,12 +114,11 @@ class LinkJournal:
         reason = details.get("review_reason") or details.get("refuse_reason")
         resolver = "ehr" if review else None
         if state == "active":
-            conflict = self.db.execute("""
-                SELECT target FROM links WHERE state='active' AND practice_issuer=? AND ehr_issuer=?
-                  AND ((ehr_namespace=? AND target=?) OR (practice_namespace=? AND patient=?))
-                ORDER BY (target=?) DESC LIMIT 1
-            """, (source["issuer"], target["issuer"], target["namespace"], target["value"],
-                  source["namespace"], source["value"], target["value"])).fetchone()
+            conflict = self.conflict({
+                "practice_issuer": source["issuer"], "practice_namespace": source["namespace"],
+                "patient": source["value"], "ehr_issuer": target["issuer"],
+                "ehr_namespace": target["namespace"], "target": target["value"],
+            })
             if conflict:
                 state, resolver, review = "identity_review", "openpractice", str(uuid4())
                 reason = ("second_active_link_same_issuer" if conflict["target"] == target["value"]
@@ -98,6 +130,72 @@ class LinkJournal:
             resolver, review, reason,
         ))
         return self.receipt(sent["link_id"])
+
+    def transition(self, row, state, message, actor, reason):
+        changed = self.db.execute("""
+            UPDATE links SET state=?
+            WHERE link_id=? AND state=? AND review_id IS ? AND resolver IS ?
+        """, (state, row["link_id"], row["state"], row["review_id"], row["resolver"]))
+        if changed.rowcount != 1:
+            raise EhrRefusal("unauthorized")
+        self.db.execute("INSERT INTO link_events VALUES (?,?,?,?,?,?,?,?)", (
+            message["issuer"], message["message_id"], row["link_id"], row["review_id"],
+            actor, reason, datetime.now(timezone.utc).isoformat(), state,
+        ))
+
+    def record_dispatch(self, message):
+        self.db.execute("INSERT INTO dispatches (message_id, link_id, version) VALUES (?,?,?)",
+                        (message["message_id"], message["link_id"], message["payload"]["demographic_version"]))
+
+    def dispatched(self, key):
+        return self.db.execute("SELECT * FROM dispatches WHERE message_id=?", (key,)).fetchone()
+
+    def hold(self, row, message):
+        data = message["payload"]
+        self.db.execute("UPDATE dispatches SET held=1 WHERE message_id=?", (data["acked_message_id"],))
+        self.db.execute("""
+            UPDATE links SET review_id=?, resolver='ehr', reason=? WHERE link_id=? AND state='active'
+        """, (data["review_id"], data["review_reason"], row["link_id"]))
+        self.transition(self.entry(row["link_id"]), "identity_review", message, message["issuer"], data["review_reason"])
+
+    def events(self):
+        return [dict(row) for row in self.db.execute("SELECT * FROM link_events ORDER BY rowid")]
+
+    def remember(self, message, digest, reply):
+        self.db.execute("INSERT INTO received VALUES (?,?,?,?)", (
+            message["issuer"], message["message_id"], digest, json.dumps(reply),
+        ))
+
+    def replay(self, message, digest):
+        saved = self.db.execute("SELECT digest, reply FROM received WHERE issuer=? AND message_id=?",
+                                (message["issuer"], message["message_id"])).fetchone()
+        if saved:
+            if digest != saved["digest"]:
+                raise EhrRefusal("version_content_conflict")
+            return json.loads(saved["reply"])
+
+    def enqueue(self, message):
+        self.db.execute("INSERT INTO notices (message_id, content, status) VALUES (?,?,'pending')",
+                        (message["message_id"], json.dumps(message)))
+
+    def dispatched_notice(self, message_id):
+        changed = self.db.execute("UPDATE notices SET attempts=attempts+1 WHERE message_id=? AND status='pending'",
+                                  (message_id,))
+        if changed.rowcount != 1:
+            raise EhrRefusal()
+
+    def sent(self, message_id):
+        row = self.db.execute("SELECT content FROM notices WHERE message_id=? AND attempts>0",
+                              (message_id,)).fetchone()
+        return json.loads(row["content"]) if row else None
+
+    def pending(self, message_id):
+        row = self.db.execute("SELECT content FROM notices WHERE message_id=? AND status='pending'",
+                              (message_id,)).fetchone()
+        return json.loads(row["content"]) if row else None
+
+    def finish(self, message_id, status):
+        self.db.execute("UPDATE notices SET status=? WHERE message_id=? AND status='pending'", (status, message_id))
 
 
 def _name(value):
@@ -132,11 +230,11 @@ class ChartDouble:
 
     def _decision(self, source, target, name, snapshot):
         for previous in self.links.values():
-            if previous.practice_patient == source:
-                return "issuer_value_active_elsewhere"
             if (target and previous.ehr_patient == (target["issuer"], target["namespace"], target["id"])
                     and previous.practice_patient[0] == source[0]):
                 return "second_active_link_same_issuer"
+        if any(previous.practice_patient == source for previous in self.links.values()):
+            return "issuer_value_active_elsewhere"
         if target:
             if not target["birth_date"]:
                 return "date_of_birth_empty"

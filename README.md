@@ -209,6 +209,23 @@ If the clinical side acted and the ticket expires or the records change, the
 approval alone never enables billing. Reconciliation across that boundary and
 the live integration still need acceptance.
 
+#### Check identity reviews and revocations locally
+
+Use the synthetic patient-link prerequisites above and run
+`python -m unittest discover -s tests/registry -p test_ehr_review.py`.
+The registrar needs a separate `patient.ehr.review` grant for local decisions.
+The system that opens the conflict owns its resolution. A second patient
+claiming the same EHR reference cannot be confirmed on either side. Either
+system can revoke independently. The registry saves the decision, coded audit
+event and queued notice in one transaction, then checks the link again on
+delivery. An expired or misdirected decision cannot restore billing access.
+
+Tests cover lost responses, temporary peer outages, an actual two-connection
+SQLite race, and suspension when the peer holds a dispatched date-of-birth
+change. The test supplies dispatch metadata. Publishing demographic changes
+and resuming them after a hold are separate EB-06 through EB-08 work.
+This service has no public method or live EHR credentials.
+
 #### Exercise the signed-visit contract locally
 
 The existing standalone fixtures work without an EHR. For the isolated EB-13

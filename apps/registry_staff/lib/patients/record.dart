@@ -1321,6 +1321,38 @@ class _PatientRecordState extends State<PatientRecord> {
     }
   });
 
+  Widget _deliveryAlert(Record notice) {
+    final (title, detail) = switch (notice['result']) {
+      'identity_review' => (
+        'Identity review required',
+        'The EHR paused patient updates.',
+      ),
+      'rejected' => (
+        'EHR rejected an update',
+        'Review the link before sending another update.',
+      ),
+      'blocked' => (
+        'Check the patient details',
+        'This update could not be sent in the EHR format.',
+      ),
+      _ => (
+        'EHR delivery needs follow-up',
+        'The assigned staff member can check delivery.',
+      ),
+    };
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      color: colors.secondaryContainer,
+      child: ListTile(
+        leading: const Icon(Icons.info_outline),
+        title: Text(title),
+        subtitle: Text(
+          "${notice['ehr_issuer']} · Version ${notice['version']}\n$detail",
+        ),
+      ),
+    );
+  }
+
   List<Widget> _recordContents(Record patient) {
     final contacts = patient['contacts'] as Record;
     final editable = !busy && !stale && editor == null;
@@ -1352,6 +1384,9 @@ class _PatientRecordState extends State<PatientRecord> {
     ];
     return [
       _heading(patientName(patient)),
+      if (asOf == null)
+        for (final alert in _rows(patient, 'ehr_delivery_alerts'))
+          _deliveryAlert(alert),
       Text('Date of birth: ${patient['birth_date']}'),
       Text('Administrative sex: ${patient['administrative_sex']}'),
       if (patient['active'] == false) const Text('Inactive patient'),

@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
 from ehr_link_fixture import LinkTrial
+from ehr_publication_fixture import PublicationChart, PublicationTrial
 from open_practice.registry.transport import ApiFault, request_payload
 
 ORIGIN = "http://127.0.0.1:18198"
@@ -31,6 +33,15 @@ def intercept(route, trial):
         return route.abort()
     assert request.method == "POST" and request.headers.get("x-frappe-csrf-token") == "synthetic-only"
     body = request_payload(request.post_data_json, request.headers["content-type"].split(";")[0])
+    if path == API + "read_patient":
+        assert body["practice_id"] == "practice" and body["patient_id"] == "patient-1"
+        patient, _ = trial.patient("practice", "patient-1")
+        result = {k: patient[k] for k in ("patient_id", "revision", "legal_name", "birth_date",
+                                         "administrative_sex", "active")}
+        result.update(contacts={}, coverages=[], staff_actions=[], facts_as_of=trial.day,
+                      ehr_delivery_alerts=trial.publisher().patient_alerts("patient-1"))
+        return route.fulfill(json={"message": {"status": "ok", "result": result}},
+                             headers={"Cache-Control": "no-store"})
     service = trial.service()
     handle = {"preview_ehr_link": service.preview, "confirm_ehr_link": service.confirm}[path.removeprefix(API)]
     try:
@@ -90,6 +101,37 @@ def exercise(browser, trial, width):
     print(width, "side by side, cancel, stale comparison, one signed link, durable readback passed")
 
 
+def exercise_delivery(browser, trial, width):
+    second = PublicationChart("chart-second", trial.schema)
+    third = PublicationChart("chart-third", trial.schema)
+    trial.link(trial.chart)
+    second.revoke(trial.link(second))
+    trial.link(third)
+    trial.edit({"birth_date": "1990-04-08"})
+    one, two, three = trial.links.queue()
+    assert trial.publisher().deliver(one["message_id"]) == "identity_review"
+    assert trial.publisher(second).deliver(two["message_id"]) == "rejected"
+    with patch.object(third, "publish", side_effect=TimeoutError()):
+        outcomes = [trial.publisher(third).deliver(three["message_id"]) for _ in range(3)]
+        assert outcomes == ["pending", "pending", "work"]
+    trial.reopen()
+    errors = []
+    page = browser.new_page(viewport={"width": width, "height": 950}, service_workers="block")
+    page.set_default_timeout(8000)
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.route("**/*", lambda route: intercept(route, trial))
+    page.goto(ORIGIN + ROOT + "?scenario=delivery")
+    for attempt in range(2):
+        if attempt:
+            page.reload()
+        for title in ("Identity review required", "EHR rejected an update", "EHR delivery needs follow-up"):
+            expect(page.get_by_text(title, exact=False).first).to_be_visible()
+        expect(page.get_by_text("never-send", exact=False)).to_have_count(0)
+    assert not errors
+    page.close()
+    print(width, "held, rejected and exhausted delivery alerts on patient record survived reload")
+
+
 if __name__ == "__main__":
     if not __debug__ or not (BUILD / "main.dart.js").is_file():
         raise SystemExit("Build the synthetic preview and run with assertions enabled.")
@@ -102,4 +144,11 @@ if __name__ == "__main__":
                     exercise(browser, fixture, size)
                 finally:
                     fixture.close()
+            with TemporaryDirectory() as temp:
+                delivery = PublicationTrial(Path(temp), os.environ["RATIFIED_PATIENT_LINK_SCHEMA"])
+                try:
+                    with delivery.registry():
+                        exercise_delivery(browser, delivery, size)
+                finally:
+                    delivery.close()
         browser.close()

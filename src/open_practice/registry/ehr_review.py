@@ -130,20 +130,23 @@ class LinkReviews:
             digest = self.links.tokens.fingerprint("ehr_review", message)
             if self.journal.replay(message, digest):
                 return
-            data = message["payload"]
-            update_id = data["acked_message_id"]
-            sent = self.journal.dispatched(update_id)
-            if not sent or sent["link_id"] != row["link_id"] or sent["held"] or row["state"] != "active":
-                raise EhrRefusal()
-            if (message.get("correlation_id") != update_id or message["message_id"] == update_id
-                    or type(data["demographic_version"]) is not int or data["demographic_version"] != sent["version"]):
-                raise EhrRefusal()
-            if (data["result"] != "identity_review" or data.get("review_reason") != "date_of_birth_change_held"
-                    or "review_id" not in data or "reject_reason" in data):
-                raise EhrRefusal()
-            self.links._admit(row["patient"])
-            self.journal.hold(row, message)
+            self._record_hold(row, message)
             self.journal.remember(message, digest, {"recorded": True})
+
+    def _record_hold(self, row, message):
+        data = message["payload"]
+        update_id = data["acked_message_id"]
+        sent = self.journal.dispatched(update_id)
+        if not sent or sent["link_id"] != row["link_id"] or sent["held"] or row["state"] != "active":
+            raise EhrRefusal()
+        if (message.get("correlation_id") != update_id or message["message_id"] == update_id
+                or type(data["demographic_version"]) is not int or data["demographic_version"] != sent["version"]):
+            raise EhrRefusal()
+        if (data["result"] != "identity_review" or data.get("review_reason") != "date_of_birth_change_held"
+                or "review_id" not in data or "reject_reason" in data):
+            raise EhrRefusal()
+        self.links._admit(row["patient"])
+        self.journal.hold(row, message)
 
     def _incoming(self, message, access, kinds):
         if not isinstance(message, dict) or message.get("message_type") not in kinds:

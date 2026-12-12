@@ -68,7 +68,7 @@ def _snapshot(patient):
     for field in ("gender_identity", "pronouns"):
         if field in result:
             result[field] = {"text": result[field]}
-    result["administrative_status"] = "active"
+    result["administrative_status"] = "active" if patient["active"] else "inactive"
     return result
 
 
@@ -114,7 +114,7 @@ class PatientLinks:
     a transactional journal. No browser-supplied actor, issuer or snapshot.
     """
 
-    def __init__(self, route, *, session, patient, peer, journal, tokens, schema_path):
+    def __init__(self, route, *, session, patient, peer, journal, tokens, schema_path, as_of=None):
         self.route = route
         self.session = session
         self.patient = patient
@@ -122,6 +122,16 @@ class PatientLinks:
         self.journal = journal
         self.tokens = tokens
         self.schema_path = schema_path
+        self.as_of = as_of
+
+    def snapshot(self, patient):
+        if self.as_of is None:
+            # Only standalone link trials without a registry party have no dated records.
+            if "party_id" in patient:
+                raise EhrRefusal()
+            return _snapshot(patient)
+        from .ehr_snapshot import registry_snapshot
+        return registry_snapshot(patient, self.as_of())
 
     def _actor(self, required=LINK_CAPABILITY):
         user, grant = self.session()
@@ -157,7 +167,7 @@ class PatientLinks:
             raise RegistryAccessDenied("Registry access denied.")
         if type(version) is not int or version < 1:
             raise EhrRefusal()
-        snapshot = _snapshot(patient)
+        snapshot = self.snapshot(patient)
         target = selection.get("ehr_patient_id")
         chart = self.peer.demographics(patient_id, target) if target else None
         if target and (not isinstance(chart, dict) or chart.get("id") != target

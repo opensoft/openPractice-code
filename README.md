@@ -222,9 +222,36 @@ delivery. An expired or misdirected decision cannot restore billing access.
 
 Tests cover lost responses, temporary peer outages, an actual two-connection
 SQLite race, and suspension when the peer holds a dispatched date-of-birth
-change. The test supplies dispatch metadata. Publishing demographic changes
-and resuming them after a hold are separate EB-06 through EB-08 work.
-This service has no public method or live EHR credentials.
+change. The review tests supply dispatch metadata. The publication tests
+below start with real registry projections and a synthetic peer.
+
+#### Check demographic publication locally
+
+With the same prerequisites, run these tests from the repository root.
+
+```sh
+python -m unittest discover -s tests/registry -p test_ehr_publication.py
+(cd apps/registry_staff && flutter test --no-pub test/ehr_publication_test.dart)
+```
+
+The Chromium command above also exercises the patient record. At phone and
+desktop widths, it checks that a held update, a rejection and a delivery that
+ran out of retries are still visible after reload.
+
+In the isolated EB-06 and EB-07 harness, a trusted registry edit advances the
+patient version and queues an encrypted snapshot per active link in the same
+transaction. The publisher requires a dated contact and privacy lookup.
+Conflicting alternate destinations and unsupported address types create
+staff work. A separate worker reads a bounded batch for one EHR, checks
+the link again at dispatch and retries with the original message ID.
+The synthetic policy allows three attempts with 30-second worker leases.
+No delivery takes place during an edit.
+
+SQLite supplies the journal and the browser intercepts the patient read.
+The fixture key lasts for the trial, including database reopen. Durable key
+custody, a Frappe adapter, scheduled date changes, a running worker and live
+EHR acceptance remain open. EB-08 covers resuming publication after review.
+There is no public method or live EHR credential in this test.
 
 #### Exercise the signed-visit contract locally
 

@@ -1317,6 +1317,12 @@ def save_desk_form(page, action):
     return response.json()["docs"][0]
 
 
+def expect_billing_case_url(page, case_id):
+    # Frappe 15 uses /app. Frappe 16 redirects that same case to /desk.
+    case = re.escape(quote(case_id, safe=""))
+    expect(page).to_have_url(re.compile(rf"^{re.escape(BASE)}/(?:app|desk)/openpractice-billing-case/{case}$"))
+
+
 def verify_frozen_claim_desk(page, case_id):
     page.locator('[data-fieldname="place_of_service"] select').select_option("60")
     page.locator('input[data-fieldname="coverage_verified"][data-doctype="OpenPractice Billing Case"]').check()
@@ -1442,7 +1448,7 @@ def check_mixed_dialog(page, batch, cases, target):
     link = button(dialog, "Open billing case " + target)
     link.focus()
     page.keyboard.press("Enter")
-    expect(page).to_have_url(BASE + "/app/openpractice-billing-case/" + quote(target, safe=""))
+    expect_billing_case_url(page, target)
     page.wait_for_function("""([name, batch]) => window.cur_frm?.doc?.name === name &&
         cur_frm.doc.doctype === 'OpenPractice Billing Case' && cur_frm.doc.docstatus === 1 &&
         cur_frm.doc.claim_batch === batch""", arg=[target, batch])
@@ -1584,10 +1590,9 @@ def verify_flu_billing_handoff(browser):
         expect(button(page, "Prepare flu test claim")).to_have_count(0)
         assert_no_browser_storage(page)
 
-        case_path = "/app/openpractice-billing-case/" + quote(case_id, safe="")
         with page.expect_response(lambda reply: urlsplit(reply.url).path == "/api/method/frappe.desk.form.load.getdoc") as pending:
             button(page, "Review billing case").click()
-        expect(page).to_have_url(BASE + case_path)
+        expect_billing_case_url(page, case_id)
         response = pending.value
         assert response.ok, "The billing case could not load in the authenticated Desk session."
         case, = [doc for doc in response.json()["docs"] if doc.get("name") == case_id]

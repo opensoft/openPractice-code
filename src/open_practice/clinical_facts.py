@@ -78,13 +78,19 @@ class _ReceivedHistory(History):
         key = _hash(identity(ref))
         if self._superseded(ref):
             return False
-        if previous:
+        if ref["resource_type"] == "Encounter":
+            # Signed Encounter snapshots cannot carry a supersedes field.
+            # A higher version holds the stale revision. Only a notification
+            # can establish the exact historical predecessor relationship.
+            if self._get(key) is None:
+                self._hold_gap(ref, ref, encounter)
+        elif previous:
             prior = _hash(identity(previous))
             self._check_edge(key, prior)
             if self._get(key) is None and self._get(prior) is None:
                 self._hold_gap(ref, previous, encounter)
-        elif ref["resource_type"] != "Encounter" and self.db.execute(
-                "SELECT 1 FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key)).fetchone():
+        elif self.db.execute("SELECT 1 FROM pending_edges WHERE scope=? AND ref=?",
+                             (self.scope, key)).fetchone():
             raise Refused("missing_predecessor")
         accepted = super().observe(ref, encounter, content, previous, guarded=guarded)
         self._remember_version(ref)

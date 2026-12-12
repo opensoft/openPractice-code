@@ -736,6 +736,29 @@ class Interoperability(unittest.TestCase):
             self.assertTrue(self.practice.eligible(latest))
             self.assertFalse(self.practice.eligible(self.condition))
 
+    def test_new_signed_encounter_holds_old_evidence_before_delayed_notice(self):
+        for version in PINS:
+            self.config["link"] = str(uuid4())
+            self.connect(version)
+            self.payload["encounter"]["version"] = 1
+            prior = self.visit()
+            self.payload["encounter"]["version"] = 3
+            latest = dict(self.encounter, version=3)
+            delayed = self.chart.notify(CORRECT, [latest], old=[self.encounter], encounter=ENC)
+            current = self.visit()
+            self.assertIsNotNone(current)
+            self.assertEqual(self.practice.review_action(prior.revision), "hold_for_review")
+            self.assertFalse(self.practice.eligible(self.encounter))
+            self.assertTrue(self.practice.eligible(latest))
+            with closing(sqlite3.connect(self.practice_db)) as db:
+                count = db.execute("SELECT count(*) FROM fact_history WHERE scope=? AND previous IS NOT NULL",
+                                   (self.client.scope,)).fetchone()[0]
+                self.assertEqual(count, 0)
+            result = self.deliver(delayed)
+            self.assertEqual(result["count"], 1)
+            self.assertEqual(self.deliver(delayed), result)
+            self.assertEqual(current, self.visit())
+
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):
             self.assertEqual(parse("1.25"), 1.25)

@@ -58,12 +58,13 @@ def reconcile():
     if frappe.db.exists("Custom DocPerm", {"parent": ["in", names]}):
         raise frappe.ValidationError("Review custom grants on private openPractice DocTypes before continuing.")
     filters = {"parent": ["in", names], "parenttype": "DocType", "parentfield": "permissions"}
-    rows = frappe.get_all("DocPerm", filters=filters, fields=["*"])
-    if not all(_framework_default(row) for row in rows):
+    rows = frappe.db.get_values("DocPerm", filters, "*", as_dict=True, for_update=True)
+    parents = {row["parent"] for row in rows}
+    if len(parents) != len(rows) or not all(_framework_default(row) for row in rows):
         raise frappe.ValidationError("Unexpected standard grants on private openPractice DocTypes.")
     if rows:
         frappe.db.delete("DocPerm", {**filters, "name": ["in", [row["name"] for row in rows]]})
-        for parent in {row["parent"] for row in rows}:
+        for parent in sorted(parents):
             frappe.clear_cache(doctype=parent)
     if frappe.db.exists("DocPerm", filters):
         raise frappe.ValidationError("Direct grants remain on private openPractice DocTypes.")

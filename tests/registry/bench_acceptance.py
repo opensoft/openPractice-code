@@ -1836,6 +1836,36 @@ if __name__ == PROBE_MODULE:
             assert any(item["roster_id"] == RETIREMENT_ACCOUNTANT for item in json.loads(notice.roster_json))
             assert "Synthetic Retired Duplicate" not in notice.roster_json
             audit.verify_practice(practice)
+        elif action == "seed-overdue-queue":
+            from open_practice.registry.context import RegistryActor
+
+            practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+            office = frappe.db.get_value("Registry Practice", practice, "primary_office")
+            audit._lock_practice(practice)
+            records = []
+            # Give another reviewer more than a page of overdue work, separate from the booked pair.
+            for index in range(27):
+                patient = f"synthetic-queue-patient-{index:02d}"
+                seed_staff_party(frappe, practice, patient + "-party", f"Synthetic Queue {index}", birth_date=SYNTHETIC_DOB)
+                insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=office,
+                               party=patient + "-party", active=1, administrative_sex="unknown",
+                               revision_token="synthetic-queue-initial")
+                if index == 0:
+                    continue
+                name = f"0000-synthetic-overdue-{index:02d}"
+                insert_fixture(frappe, "Registry Duplicate Work", name, practice=practice,
+                               duplicate_patient="synthetic-queue-patient-00", staying_patient=patient,
+                               kind="retirement_hold", reason_code="different_identity_groups", state="open",
+                               owner_roster="synthetic-registered-practice-reader", due_at=datetime(2024, 1, 1))
+                records.append(("Registry Duplicate Work", name))
+            fixture_actor = RegistryActor("synthetic-bench-operator", "synthetic-bench-party",
+                                          "synthetic_fixture", practice, None)
+            audit.record_held_work(fixture_actor, records, request_id="synthetic-queue-overdue")
+            audit.commit_and_anchor(practice)
+        elif action in {"pause-queue-manager", "restore-queue-manager"}:
+            grant = "synthetic-owner-grant-synthetic-registered-practice-roster"
+            assert frappe.db.get_value("Registry Staff Grant", grant, "capability") == OWNER_WRITE
+            frappe.db.set_value("Registry Staff Grant", grant, "active", int(action == "restore-queue-manager"))
         elif action == "inspect-booked-duplicate-hold":
             from open_practice.frappe_session_desk import APPOINTMENT
 

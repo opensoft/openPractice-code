@@ -972,6 +972,7 @@ def verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, man
     for before, after in zip(original, patients(), strict=True):
         assert after["active"] and after["revision"] == before["revision"] and after["party_id"] == before["party_id"]
     run_audit_fixture(manager, "inspect-booked-duplicate-hold", patient_id=work)
+    verify_queue_scope_change(proposer, manager, work)
     print("PASS: Future booking blocked the pending signature, survived reload and kept one owned work item")
 
 
@@ -1006,6 +1007,33 @@ def verify_duplicate_work_queue(proposer, registrar, scope, work):
     outsider.login(OTHER_REGISTRAR, os.environ["REGISTRY_TEST_PASSWORD"])
     api_error(outsider, "list_duplicate_work", scope, status=403, code="permission_denied")
     print("PASS: Duplicate work omitted patient details, two reloads agreed and other practice access was refused")
+
+
+def verify_queue_scope_change(proposer, manager, work):
+    run_audit_fixture(manager, "seed-overdue-queue")
+    proposer.set_viewport_size({"width": 1440, "height": 5200})
+    proposer.reload()
+    select_office(proposer)
+    first = click_method(proposer, "Duplicate record work", "list_duplicate_work")
+    assert len(first["items"]) == 25 and first["next_cursor"]
+    restricted = next(row["work_id"] for row in first["items"]
+                      if row["past_due"] and row["owner_roster"] == "synthetic-registered-practice-reader")
+    label = proposer.get_by_text(f"Work reference {restricted}", exact=True)
+    expect(label).to_be_visible()
+    run_audit_fixture(manager, "pause-queue-manager")
+    try:
+        click_method(proposer, "Load more", "list_duplicate_work", conflict="refresh_search")
+        expect(label).to_have_count(0)
+        expect(button(proposer, "Load more")).to_have_count(0)
+        current = click_method(proposer, "Reload work", "list_duplicate_work")
+        assert all(row["owner_roster"] == "synthetic-registered-practice-roster" for row in current["items"])
+        assert work in {row["work_id"] for row in current["items"]}
+        expect(proposer.get_by_text(f"Work reference {work}", exact=True)).to_be_visible()
+        expect(label).to_have_count(0)
+        assert_no_browser_storage(proposer)
+    finally:
+        run_audit_fixture(manager, "restore-queue-manager")
+    print("PASS: Manager cursor rejected after grant change and reload showed only assigned duplicate work")
 
 
 def verify_duplicate_retirement_workflow(browser):

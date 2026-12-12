@@ -100,7 +100,16 @@ class _IdentityReviewsState extends State<IdentityReviews> {
       });
     } on RegistryFailure catch (failure) {
       if (!mounted) return;
-      setState(() => error = failure.message);
+      setState(() {
+        // A cursor can expire or lose its scope while the user still has access.
+        if (failure.code == 'refresh_search') {
+          items = [];
+          next = null;
+          error = 'This list changed or expired. Reload it to continue.';
+        } else {
+          error = failure.message;
+        }
+      });
       if (failure.accessLost) _clear();
     } finally {
       if (mounted) setState(() => busy = false);
@@ -243,7 +252,11 @@ class _IdentityReviewsState extends State<IdentityReviews> {
             if (!accessLost && error != null)
               TextButton(
                 onPressed: busy ? null : _load,
-                child: const Text('Reload reviews'),
+                child: Text(
+                  widget.page == IdentityPage.duplicateWork
+                      ? 'Reload work'
+                      : 'Reload reviews',
+                ),
               ),
             if (next != null)
               TextButton(

@@ -165,6 +165,52 @@ void main() {
     expect(find.textContaining('access ended'), findsOneWidget);
   });
 
+  testWidgets(
+    'expired work cursor discards earlier pages before a fresh read',
+    (tester) async {
+      final requests = <Record>[];
+      await openWorkspace(tester, (operation, payload) {
+        expect(operation, 'list_duplicate_work');
+        requests.add(payload);
+        if (requests.length == 1) {
+          return reply({
+            'items': [
+              {
+                'work_id': 'synthetic-obsolete-reference',
+                'reason_code': 'future_appointment',
+              },
+            ],
+            'next_cursor': 'previous-grant-cursor',
+          });
+        }
+        if (requests.length == 2) {
+          return http.Response(
+            jsonEncode({
+              'message': {'code': 'refresh_search'},
+            }),
+            409,
+          );
+        }
+        return reply({'items': []});
+      });
+      await tap(tester, 'Duplicate record work');
+      expect(
+        find.textContaining('synthetic-obsolete-reference'),
+        findsOneWidget,
+      );
+      await tap(tester, 'Load more');
+      expect(find.textContaining('synthetic-obsolete-reference'), findsNothing);
+      expect(find.text('Load more'), findsNothing);
+      await tap(tester, 'Reload work');
+      expect(requests, [
+        {'practice_id': 'synthetic-practice'},
+        {'practice_id': 'synthetic-practice', 'after': 'previous-grant-cursor'},
+        {'practice_id': 'synthetic-practice'},
+      ]);
+      expect(find.text('No open duplicate work in scope.'), findsOneWidget);
+    },
+  );
+
   for (final manager in [false, true]) {
     testWidgets('duplicate work with only manager access $manager', (
       tester,

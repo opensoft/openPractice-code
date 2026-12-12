@@ -1,0 +1,325 @@
+"""EB-15. Receive billing-purpose clinical changes under the pinned 1.0 contract.
+
+Only the isolated journal implements this port. It serializes link and authority
+changes, first acceptance, charge preparation and simulated submission. There is
+no read from the EHR when handling a withdrawal, even on an active link.
+"""
+
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import timezone
+from hashlib import sha256
+from uuid import uuid4
+
+from open_practice.charting import CONTRACT
+from open_practice.clinical_handoff import ClinicalLink, SCHEMA_SHA256, read_final_visit
+from open_practice.ehr_contract import EhrRefusal, load_validator, require_uuid, require_version
+from .context import RegistryAccessDenied
+from .ehr_link import LinkRoute
+from .ehr_review import LinkReviews
+from .tokens import canonical_json
+from .transport import ApiFault, opaque_id
+
+
+WITHDRAW = "clinical_fact.entered_in_error"
+CORRECT = "clinical_fact.corrected"
+CAPTURE = "billing.charge.capture"
+SUBMIT = "billing.test.submit"
+REVIEW = "billing.claim.review"
+OPERATE = "billing.integration.operate"
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """Resolved by the authenticated channel independently of the message."""
+
+    route: LinkRoute
+    link: ClinicalLink
+    operation: str
+    purpose: str
+    role: str
+    contract: str
+    version: str
+    digest: str
+
+
+def _ref(resource):
+    if not resource["id"].strip() or type(resource["version"]) is not int:
+        raise EhrRefusal()
+    return resource["resource_type"], resource["id"], resource["version"]
+
+
+def _change(message):
+    """Return only sanitized data for the replay key. Never retain an unknown code."""
+    body = message["payload"]
+    refs = {_ref(p) for p in body["resource_refs"]}
+    older = {_ref(p) for p in body.get("supersedes", [])}
+    if message["message_type"] == CORRECT:
+        if not older or not all(
+            any(new[:2] == prev[:2] and new[2] > prev[2] for new in refs) for prev in older
+        ):
+            raise EhrRefusal()
+        return older, "corrected", False, False
+    reason = body.get("retraction_reason", "withdrawn")
+    unknown = reason not in ("withdrawn", "entered_in_error")
+    if unknown:
+        reason = "withdrawn"
+    body["retraction_reason"] = reason
+    # The pinned legacy schema accepts extra pointers on a coded withdrawal.
+    # Only the single primary target is eligible. Flag the extra IDs for review.
+    if reason == "entered_in_error":
+        return refs, reason, False, bool(older)
+    return refs | older, reason, unknown, False
+
+
+def _historical(row):
+    return ClinicalLink(
+        row["link_id"], (row["practice_issuer"], row["practice_namespace"], row["patient"]),
+        (row["ehr_issuer"], row["ehr_namespace"], row["target"]),
+    )
+
+
+def _pointers(payload):
+    """The release port supplies a verified procedure ID per billed line."""
+    encounter = payload["encounter"]
+    yield ("Encounter", encounter["id"], encounter["version"]), encounter
+    for kind, key in (("Condition", "conditions"), ("Procedure", "procedures")):
+        for item in payload.get(key, []):
+            yield (kind, item["id"], item["version"]), item
+
+
+class ClinicalChanges:
+    def __init__(self, links, *, schema, now):
+        self.links = links
+        self.store = links.journal
+        self.schema = schema
+        self.now = now
+        self.route = links.route
+        self.row = LinkReviews(links)._row
+
+    def _time(self):
+        value = self.now()
+        if value.utcoffset() is None:
+            raise ValueError("Missing server offset.")
+        return value.astimezone(timezone.utc)
+
+    def _scope(self, link):
+        # Keep the index stable across search-key rotation. The UUID of an
+        # independently approved link is part of this key, never a grant.
+        return sha256(canonical_json([
+            self.route.practice_id, self.route.office_id, link.link_id, link.practice_patient, link.ehr_patient,
+        ])).hexdigest()
+
+    def _authorize(self, channel):
+        grant = self.store.delivery(channel)
+        if (not isinstance(grant, Delivery) or grant.route != self.route or grant.purpose != "billing"
+                or grant.role != "publisher" or grant.operation not in (WITHDRAW, CORRECT)
+                or grant.contract != CONTRACT or grant.digest != SCHEMA_SHA256):
+            raise EhrRefusal("permission_denied")
+        require_version(grant.version)
+        row = self.row(grant.link.link_id)
+        if grant.link != _historical(row) or row["state"] not in ("active", "revoked", "superseded"):
+            raise EhrRefusal("permission_denied")
+        if row["state"] != "active" and grant.operation != WITHDRAW:
+            raise EhrRefusal("permission_denied")
+        return grant
+
+    def receive(self, channel, message):
+        with self.store.transaction():
+            grant = self._authorize(channel)
+            validator = load_validator(self.schema, SCHEMA_SHA256)
+            if not isinstance(message, dict):
+                raise EhrRefusal()
+            message = deepcopy(message)
+            require_version(message.get("contract_version"))
+            if message.get("message_type") != grant.operation or not validator.is_valid(message):
+                raise EhrRefusal()
+            if message["issuer"] != self.route.ehr_issuer:
+                raise EhrRefusal("permission_denied")
+            require_uuid(message["message_id"])
+            message["message_id"] = message["message_id"].lower()
+            key = self.route.practice_id, message["issuer"], message["message_id"]
+            if not grant.link.matches(message):
+                self.store.exception(key, grant.link.link_id)
+                outcome = None
+            else:
+                outcome = self._process(key, grant.link, message)
+            if self._authorize(channel) != grant:
+                raise EhrRefusal("permission_denied")
+        if outcome is None:
+            # Commit the identifiers-only exception before refusing disclosure.
+            raise EhrRefusal("permission_denied")
+        return outcome
+
+    def _process(self, key, link, message):
+        targets, reason, unknown, conflict = _change(message)
+        digest = self.links.tokens.fingerprint("clinical_delivery", message)
+        prior = self.store.acceptance(key)
+        if prior:
+            if prior["digest"] != digest:
+                raise EhrRefusal("version_content_conflict")
+            return prior["outcome"]
+
+        scope = self._scope(link)
+        now = self._time()
+        event = str(uuid4())
+        affected = set()
+        for ref in sorted(targets):
+            if not self.store.known(scope, ref):
+                conflict = True
+                continue
+            self.store.guard(scope, ref, event)
+            affected.update(self.store.affected(scope, ref))
+        if conflict:
+            self.store.exception(key, link.link_id)
+        for case in sorted(affected):
+            self._route_work(scope, case, event, reason)
+        if unknown:
+            self.store.count_exception(self.route.practice_id, now.date().isoformat())
+        self.store.accept(key, digest, scope, event, reason, message["issued_at"], now.isoformat())
+        return event
+
+    def _route_work(self, scope, case, event, reason):
+        # Preserve every event, but serialize all staff choices for one claim.
+        # A withdrawal takes precedence over a correction that is still open.
+        self.store.record_effect(scope, case, event)
+        charge = self.store.charge(scope, case)
+        current = self.store.current_work(scope, case)
+        if current and current["decision"]:
+            return
+        owner = charge["owner"]
+        if not self.store.member(self.route, owner):
+            owner = self.store.cover(self.route)
+        kind = "hold"
+        if charge["submission"]:
+            kind = "correction" if reason == "corrected" else "review"
+            if current and current["kind"] == "review" and kind == "correction":
+                kind, event = "review", current["event"]
+        self.store.raise_work(scope, case, event, owner, kind)
+
+    def _staff(self, capability, row=None):
+        actor = self.links._actor(capability)
+        if not self.store.member(self.route, actor.roster_id):
+            raise RegistryAccessDenied()
+        if row:
+            patient, _ = self.links.patient(actor.practice_id, row["patient"])
+            if (patient["patient_id"] != row["patient"] or patient["practice_id"] != actor.practice_id
+                    or patient["office_id"] != actor.office_id or patient["active"] is not True):
+                raise RegistryAccessDenied()
+        return actor
+
+    def _register(self, scope, payload, lines):
+        procedures = {}
+        common = []
+        seen = set()
+        for ref, resource in _pointers(payload):
+            if (not ref[1].strip() or type(ref[2]) is not int or ref[:2] in seen):
+                raise EhrRefusal()
+            seen.add(ref[:2])
+            self.store.observe(scope, ref, self.links.tokens.fingerprint("clinical_version", resource))
+            if ref[0] == "Procedure":
+                procedures[ref[1]] = ref
+            else:
+                # The claim's header uses every diagnosis in the signed result.
+                common.append(ref)
+        if not lines or any(p not in procedures for p in lines) or len(set(lines)) != len(lines):
+            raise EhrRefusal()
+        uses = {idx: [*common, procedures[p]] for idx, p in enumerate(lines, 1)}
+        if any(self.store.guarded(scope, ref) for refs in uses.values() for ref in refs):
+            raise ApiFault(409, "action_held")
+        return uses
+
+    def stage(self, peer, link_id, case):
+        return self._charge(peer, link_id, case, submit=False)
+
+    def submit_simulated(self, peer, link_id, case):
+        """The fixture seals the exact pair and records a simulated upload in this transaction."""
+        return self._charge(peer, link_id, case, submit=True)
+
+    def _charge(self, peer, link_id, case, *, submit):
+        case = deepcopy(case)
+        key = opaque_id(case["name"])
+        capability = SUBMIT if submit else CAPTURE
+        with self.store.transaction():
+            row = self.row(link_id)
+            actor = self._staff(capability, row)
+            if row["state"] != "active":
+                raise EhrRefusal("permission_denied")
+            link = _historical(row)
+            scope = self._scope(link)
+            # The synthetic peer is in-process. Read, guard check, and release use
+            # a single serialized transaction. No external call inside a DB lock.
+            msg = read_final_visit(peer, link, case["chart_encounter_ref"], self.schema)
+            if msg["payload"]["result"] != "facts":
+                raise EhrRefusal()
+            now = self._time()
+            patient, _ = self.links.patient(actor.practice_id, row["patient"])
+            claim, lines = self.store.prepare(patient, case, msg, now)
+            uses = self._register(scope, msg["payload"], lines)
+            digest = self.links.tokens.fingerprint("clinical_case", [scope, case, uses])
+            if submit:
+                self.store.submit(scope, key, digest, claim, now)
+            else:
+                self.store.stage(scope, key, digest, uses, actor.roster_id)
+            if (self.row(link_id) != row or self._staff(capability, row) != actor
+                    or self.links.patient(actor.practice_id, row["patient"])[0] != patient):
+                raise RegistryAccessDenied()
+            return key
+
+    def support(self, link_id, case_id, line):
+        """Authorized historical references only, even if the live link has ended."""
+        if type(line) is not int or line < 1:
+            raise ApiFault(400, "invalid_request")
+        with self.store.transaction():
+            row = self.row(link_id)
+            actor = self._staff(REVIEW, row)
+            scope = self._scope(_historical(row))
+            refs = self.store.support(scope, opaque_id(case_id), line)
+            if not refs:
+                raise RegistryAccessDenied()
+            self.store.trace_access(scope, case_id, line, actor.roster_id, self._time().isoformat())
+            if self._staff(REVIEW, row) != actor or self.row(link_id) != row:
+                raise RegistryAccessDenied()
+            return refs
+
+    def work(self, link_id):
+        with self.store.transaction():
+            row = self.row(link_id)
+            actor = self._staff(REVIEW, row)
+            items = self.store.tasks(self._scope(_historical(row)), actor.roster_id)
+            if self._staff(REVIEW, row) != actor:
+                raise RegistryAccessDenied()
+            return [self._view(item) for item in items]
+
+    @staticmethod
+    def _view(item):
+        choices = {"review": ("correct", "void"), "correction": ("correct",), "hold": ()}
+        return {
+            **item, "actions": () if item["decision"] else choices[item["kind"]],
+            "reason": "withdrawn by the EHR" if item["reason"] == "withdrawn" else item["reason"],
+        }
+
+    def decide(self, link_id, work_id, action):
+        """Request a staff follow-up. No automatic correction, void or transmission."""
+        if action not in ("correct", "void"):
+            raise ApiFault(400, "invalid_request")
+        with self.store.transaction():
+            row = self.row(link_id)
+            actor = self._staff(REVIEW, row)
+            scope = self._scope(_historical(row))
+            item = self.store.task(scope, opaque_id(work_id), actor.roster_id)
+            if not item or action not in self._view(item)["actions"]:
+                raise RegistryAccessDenied()
+            self.store.choose(scope, work_id, actor.roster_id, action, self._time().isoformat())
+            if self._staff(REVIEW, row) != actor:
+                raise RegistryAccessDenied()
+
+    def exceptions(self):
+        with self.store.transaction():
+            actor = self._staff(OPERATE)
+            if self.store.operator(self.route.practice_id) != actor.roster_id:
+                raise RegistryAccessDenied()
+            counts = self.store.counts(self.route.practice_id)
+            if self._staff(OPERATE) != actor:
+                raise RegistryAccessDenied()
+            return counts

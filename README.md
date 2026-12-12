@@ -361,6 +361,40 @@ node --test tests/registry/coverage_review.test.cjs
 (cd apps/registry_staff && flutter test test/registration_test.dart)
 ```
 
+#### Exercise clinical changes after billing
+
+The isolated EB-15 test links a synthetic patient, reads a signed mock
+openChart visit and uses the versioned Encounter, Condition and Procedure
+references to follow a charge in either direction. A named reviewer can look
+up one line's original references. The journal audits that lookup. A
+withdrawal can find every affected charge without asking for another read.
+
+A current, independently resolved billing grant for the historical link
+permits a pointer-only withdrawal after revocation or supersession. The
+receiver checks the issuer, practice, office, subject, operation and pinned
+clinical-facts 1.0 digest before looking up an earlier result. A repeated
+delivery returns its recorded outcome. An unknown withdrawal reason becomes
+`withdrawn` before fingerprinting. Only the designated integration operator
+can see the test installation's aggregate totals by UTC date.
+
+The SQLite fixture puts an unfinished charge on hold and assigns the work
+to a roster member. A submitted claim offers **Correct** for a versioned
+correction or **Correct** and **Void** for a withdrawal. A staff choice
+records a follow-up request. It does not send a replacement or void, change
+the frozen claim, or replace its simulated upload and acknowledgment evidence.
+
+Use the same absolute `RATIFIED_PATIENT_LINK_SCHEMA` and
+`RATIFIED_CLINICAL_FACTS_SCHEMA` paths as the link and signed-visit checks.
+From the code root with `src` on `PYTHONPATH`, run
+
+```sh
+python -m unittest discover -s tests/registry -p test_clinical_changes.py
+```
+
+The journal serializes in-process synthetic reads and changes. Hosted
+delivery, native billing screens, independently durable upload history,
+clinical-facts 2.0 adoption and payer acceptance remain separate.
+
 #### Exercise identity review at the filing threshold
 
 The EB-17 and EB-18 test starts with a synthetic visit held for identity review.

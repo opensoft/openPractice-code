@@ -1,0 +1,216 @@
+"""Single synthetic installation. All writers take the link journal's immediate transaction."""
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+from open_practice import billing
+from open_practice.charting import read_billing_facts
+from open_practice.ehr_contract import EhrRefusal
+from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+from open_practice.novitas_ack import correlate_acknowledgment
+from open_practice.registry.context import RegistryAccessDenied
+from open_practice.registry.patients import parse_identity
+from open_practice.registry.tokens import canonical_json
+from open_practice.registry.transport import ApiFault
+from open_practice.tests.test_billing import FLU_SETTINGS
+from open_practice.tests.test_novitas_ack import response_999, response_277
+from ehr_link_fixture import LinkJournal
+
+
+class ClinicalJournal(LinkJournal):
+    def __init__(self, path, tokens, channels):
+        super().__init__(path)
+        self.tokens = tokens
+        self.channels = channels
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS staff(practice,office,owner,operator,PRIMARY KEY(practice,office,owner));
+            CREATE TABLE IF NOT EXISTS clinical_events(
+                practice,issuer,message,digest,scope,outcome UNIQUE,reason,issued,received,
+                PRIMARY KEY(practice,issuer,message));
+            CREATE TABLE IF NOT EXISTS mismatches(
+                practice,issuer,message,link,PRIMARY KEY(practice,issuer,message,link));
+            CREATE TABLE IF NOT EXISTS counts(practice,period,total,PRIMARY KEY(practice,period));
+            CREATE TABLE IF NOT EXISTS facts(scope,kind,ref,version,digest,guard,
+                PRIMARY KEY(scope,kind,ref,version));
+            CREATE TABLE IF NOT EXISTS charges(id PRIMARY KEY,scope,digest,owner,submission UNIQUE);
+            CREATE TABLE IF NOT EXISTS provenance(
+                id,line,scope,kind,ref,version,PRIMARY KEY(id,line,scope,kind,ref,version));
+            CREATE INDEX IF NOT EXISTS fact_lines ON provenance(scope,kind,ref,version);
+            CREATE TABLE IF NOT EXISTS traces(scope,charge,line,actor,at);
+            CREATE TABLE IF NOT EXISTS effects(scope,charge,event,PRIMARY KEY(scope,charge,event));
+            CREATE TABLE IF NOT EXISTS work(
+                id PRIMARY KEY,scope,charge,event,owner,kind,decision,decided,UNIQUE(scope,charge));
+            CREATE TABLE IF NOT EXISTS frozen(id PRIMARY KEY,snapshot UNIQUE,redacted,digest);
+            CREATE TABLE IF NOT EXISTS restricted(id PRIMARY KEY,body BLOB);
+            CREATE TABLE IF NOT EXISTS evidence(submission PRIMARY KEY,upload,sha999,sha277);
+        """)
+
+    def delivery(self, channel):
+        return self.channels.get(channel)
+
+    def member(self, route, actor):
+        return self.db.execute("SELECT 1 FROM staff WHERE practice=? AND office=? AND owner=?",
+                               (route.practice_id, route.office_id, actor)).fetchone() is not None
+
+    def operator(self, practice):
+        row = self.db.execute("SELECT owner FROM staff WHERE practice=? AND operator=1", (practice,)).fetchone()
+        return row[0] if row else None
+
+    def acceptance(self, key):
+        return self.db.execute(
+            "SELECT digest,outcome FROM clinical_events WHERE practice=? AND issuer=? AND message=?", key,
+        ).fetchone()
+
+    def accept(self, key, digest, scope, event, reason, issued, received):
+        self.db.execute("INSERT INTO clinical_events VALUES (?,?,?,?,?,?,?,?,?)",
+                        (*key, digest, scope, event, reason, issued, received))
+
+    def exception(self, key, link):
+        self.db.execute("INSERT OR IGNORE INTO mismatches VALUES (?,?,?,?)", (*key, link))
+
+    def count_exception(self, practice, period):
+        self.db.execute("""INSERT INTO counts VALUES (?,?,1)
+                        ON CONFLICT(practice,period) DO UPDATE SET total=total+1""", (practice, period))
+
+    def counts(self, practice):
+        return [dict(r) for r in self.db.execute(
+            "SELECT period,total FROM counts WHERE practice=? ORDER BY period", (practice,),
+        )]
+
+    def known(self, scope, ref):
+        return self.db.execute(
+            "SELECT digest,guard FROM facts WHERE scope=? AND kind=? AND ref=? AND version=?", (scope, *ref),
+        ).fetchone()
+
+    def observe(self, scope, ref, digest):
+        found = self.known(scope, ref)
+        if not found:
+            self.db.execute("INSERT INTO facts VALUES (?,?,?,?,?,NULL)", (scope, *ref, digest))
+        elif found["digest"] != digest:
+            raise EhrRefusal("version_content_conflict")
+
+    def guard(self, scope, ref, event):
+        self.db.execute("""UPDATE facts SET guard=? WHERE scope=? AND kind=? AND ref=? AND version=?
+            AND guard IS NULL""", (event, scope, *ref))
+
+    def guarded(self, scope, ref):
+        return self.known(scope, ref)["guard"] is not None
+
+    def affected(self, scope, ref):
+        return [r[0] for r in self.db.execute(
+            "SELECT DISTINCT id FROM provenance WHERE scope=? AND kind=? AND ref=? AND version=?", (scope, *ref),
+        )]
+
+    def support(self, scope, key, line):
+        return [dict(r) for r in self.db.execute("""
+            SELECT kind AS resource_type, ref AS id, version FROM provenance
+            WHERE scope=? AND id=? AND line=? ORDER BY kind""", (scope, key, line))]
+
+    def trace_access(self, scope, case, line, actor, at):
+        self.db.execute("INSERT INTO traces VALUES (?,?,?,?,?)", (scope, case, line, actor, at))
+
+    def prepare(self, patient, case, msg, now):
+        body = dict(msg["payload"])
+        procedures = {p["id"]: p for p in body.pop("procedures", [])}
+        facts = read_billing_facts(case["chart_encounter_ref"], {**msg, "payload": body})
+        if (patient["patient_id"] != facts.subscriber_ref or case["subscriber_ref"] != patient["patient_id"]
+                or case["coverage_verified"] is not True or case.get("charge_source", "Chart") != "Chart"):
+            raise EhrRefusal()
+        ids = [line["procedure_ref"] for line in case["charges"]]
+        selected = []
+        for key in ids:
+            p = procedures.get(key)
+            if not p or p["code"]["system"] != "urn:openpractice:test:hcpcs":
+                raise EhrRefusal()
+            selected.append((p["code"]["code"], p["quantity"]))
+        facts = replace(facts, procedures=tuple(selected))
+        identity = parse_identity(patient["legal_name"], patient["birth_date"])
+        registry = {
+            "legal_name_key": identity["match_key"], "birth_date": identity["birth_date"],
+            "administrative_sex": patient["administrative_sex"],
+        }
+        return billing._claim_from_facts(case, facts, today=now.date(), roster=None, registry_identity=registry), ids
+
+    def stage(self, scope, key, digest, lines, owner):
+        self.db.execute("INSERT INTO charges VALUES (?,?,?,?,NULL)", (key, scope, digest, owner))
+        self.db.executemany("INSERT INTO provenance VALUES (?,?,?,?,?,?)",
+                            [(key, line, scope, *ref) for line, refs in lines.items() for ref in refs])
+
+    def submit(self, scope, key, digest, claim, now):
+        submission = str(uuid4())
+        changed = self.db.execute("""UPDATE charges SET submission=?
+            WHERE id=? AND scope=? AND digest=? AND submission IS NULL
+            AND NOT EXISTS(SELECT 1 FROM work WHERE charge=? AND scope=?)""",
+            (submission, key, scope, digest, key, scope))
+        if changed.rowcount != 1:
+            raise ApiFault(409, "action_held")
+        control = self.db.execute("SELECT count(*) FROM frozen").fetchone()[0] + 1
+        billing._validate_control(control)
+        envelope = billing._test_envelope(FLU_SETTINGS, [claim], control)
+        redacted, phi = freeze_837p(envelope, control_number=control, now=now)
+        snapshot = str(uuid4())
+        secret = self.tokens.cipher.encrypt(canonical_json([submission, snapshot, phi]))
+        self.db.execute("INSERT INTO restricted VALUES (?,?)", (snapshot, secret))
+        self.db.execute("INSERT INTO frozen VALUES (?,?,?,NULL)", (submission, snapshot, json.dumps(redacted)))
+        payload = self.reconstruct(submission)
+        billing.validate_test_batch(payload)
+        sha = sha256(payload).hexdigest()
+        self.db.execute("UPDATE frozen SET digest=? WHERE id=?", (sha, submission))
+        reports = [response_999(payload, transaction=True), response_277(payload, summary_counts=True)]
+        for report in reports:
+            if correlate_acknowledgment(payload, report).status != "Accepted":
+                raise ValueError("Synthetic response mismatch.")
+        self.db.execute("INSERT INTO evidence VALUES (?,?,?,?)", (
+            submission, "synthetic-" + sha, *[sha256(r).hexdigest() for r in reports],
+        ))
+
+    def reconstruct(self, submission):
+        row = self.db.execute("SELECT * FROM frozen WHERE id=?", (submission,)).fetchone()
+        sealed, = self.db.execute("SELECT body FROM restricted WHERE id=?", (row["snapshot"],)).fetchone()
+        ref, snap, phi = json.loads(self.tokens.cipher.decrypt(sealed))
+        payload = render_frozen_837p(json.loads(row["redacted"]), phi)
+        if (ref != submission or snap != row["snapshot"]
+                or row["digest"] and row["digest"] != sha256(payload).hexdigest()):
+            raise ValueError("Frozen pair mismatch.")
+        return payload
+
+    def cover(self, route):
+        if not self.member(route, "cover-1"):
+            raise RegistryAccessDenied()
+        return "cover-1"
+
+    def charge(self, scope, case):
+        return self.db.execute(
+            "SELECT owner,submission FROM charges WHERE id=? AND scope=?", (case, scope),
+        ).fetchone()
+
+    def record_effect(self, scope, case, event):
+        self.db.execute("INSERT INTO effects VALUES (?,?,?)", (scope, case, event))
+
+    def current_work(self, scope, case):
+        return self.db.execute("SELECT * FROM work WHERE scope=? AND charge=?", (scope, case)).fetchone()
+
+    def raise_work(self, scope, case, event, owner, kind):
+        self.db.execute("""INSERT INTO work VALUES (?,?,?,?,?,?,NULL,NULL)
+            ON CONFLICT(scope,charge) DO UPDATE SET id=excluded.id,event=excluded.event,
+                owner=excluded.owner,kind=excluded.kind WHERE work.decision IS NULL""",
+            (str(uuid4()), scope, case, event, owner, kind))
+
+    def tasks(self, scope, owner):
+        return [dict(r) for r in self.db.execute("""
+            SELECT w.id, w.charge, w.kind, w.owner, w.decision, e.issuer, e.received, e.reason
+            FROM work w JOIN clinical_events e ON e.outcome=w.event AND e.scope=w.scope
+            WHERE w.scope=? AND w.owner=? ORDER BY w.charge,w.rowid""", (scope, owner))]
+
+    def task(self, scope, key, owner):
+        return next((item for item in self.tasks(scope, owner) if item["id"] == key), None)
+
+    def choose(self, scope, key, owner, action, at):
+        changed = self.db.execute("""UPDATE work SET decision=?,decided=?
+            WHERE id=? AND scope=? AND owner=? AND decision IS NULL
+              AND (kind='review' OR (kind='correction' AND ?='correct'))""",
+            (action, at, key, scope, owner, action))
+        if changed.rowcount != 1:
+            raise RegistryAccessDenied()

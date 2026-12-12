@@ -202,8 +202,9 @@ class BillingTest(TestCase):
             ):
                 build_test_batch({**FLU_SETTINGS, "address": address}, [case], **options)
 
-        payload = build_test_batch({**FLU_SETTINGS, "address": "100 BOX CANYON RD"}, [case], **options)
-        self.assertIn(b"N3*100 BOX CANYON RD~", payload)
+        street = {**FLU_SETTINGS, "address": "100 BOX CANYON SYNTHETIC RD"}
+        payload = build_test_batch(street, [case], **options)
+        self.assertIn(b"N3*100 BOX CANYON SYNTHETIC RD~", payload)
 
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_address_validation(self):
         options = {"control_number": 121, "now": NOW}

@@ -87,7 +87,7 @@ class CoverageVersionTests(TestCase):
             PATIENT, action="revise", fact_id=first["fact_id"], effective_on=next_day,
             values={**VALUES, "group_number": "new-group"},
         )["result"]
-        self.create(priority="secondary", member_id="different-member")
+        self.create(priority="secondary", member_id="SYNTHETIC-SECONDARY")
         self.db.get_values.reset_mock()
         found = coverage.claim_versions(
             PATIENT, ["2026-01-01", next_day, next_day],

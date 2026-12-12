@@ -35,6 +35,10 @@ INSURANCE = {
 }
 
 
+def synthetic_patient(**details):
+    return {"first_name": "Synthetic Practice", "last_name": "Synthetic Example", **details}
+
+
 class SessionDeskTest(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
@@ -563,7 +567,7 @@ class SessionDeskTest(TestCase):
         values = {
             "patient": patient, "location_kind": "home", "location": reference,
             "mode": "in-person", "day": "2026-11-26", "time": "09:00",
-            "new_patient": {"first_name": "Practice", "last_name": "Example"},
+            "new_patient": synthetic_patient(),
             "new_location": {"living_arrangement": "with_caregiver", **ADDRESS},
         }
         booked = self.request("/api/appointments", values)
@@ -582,12 +586,14 @@ class SessionDeskTest(TestCase):
             self.assertEqual(response.code, 400)
         again = self.request("/api/appointments", {**saved, "time": "10:00", "mode": "telemedicine"})
         self.assertEqual(again["location"], reference)
+        for field, value in synthetic_patient().items():
+            self.assertEqual(again["patient_details"][field], value)
         self.assertEqual(again["pos_code"], "12")
         self.assertEqual(SessionDesk(self.database).appointments(), [booked, again])
 
     def test_booking_registers_patient_once_and_reuses_the_record(self):
         patient = "patient-" + "a" * 32
-        details = {"first_name": "Practice", "last_name": "Example", "date_of_birth": "1980-04-03", "chart_reference": "OC-TEST-01"}
+        details = synthetic_patient(date_of_birth="1980-04-03", chart_reference="OC-TEST-01")
         values = {
             "patient": patient, "new_patient": details, "location": "alf", "mode": "telemedicine",
             "day": "2026-11-26", "time": "09:00",
@@ -595,6 +601,13 @@ class SessionDeskTest(TestCase):
         booked = self.request("/api/appointments", values)
         self.assertEqual(self.request("/api/appointments", values)["id"], booked["id"])
         self.assertEqual(booked["patient_details"], details)
+        reopened = SessionDesk(self.database).appointment_patients(booked["id"])
+        self.assertEqual(len(reopened), 1)
+        self.assertEqual(reopened[0]["reference"], patient)
+        for field in ("first_name", "last_name"):
+            with self.subTest(field=field):
+                self.assertTrue(reopened[0][field].startswith("Synthetic "))
+                self.assertEqual(reopened[0][field], details[field])
         self.assertEqual([row for row in self.request("/api/patients") if row["reference"] == patient], [
             {"reference": patient, **details},
         ])
@@ -614,7 +627,7 @@ class SessionDeskTest(TestCase):
                 {"patient": "demo-01"},
                 {
                     "patient": patient,
-                    "new_patient": {"first_name": "Practice", "last_name": "Example", "chart_reference": "GROUP-01"},
+                    "new_patient": synthetic_patient(chart_reference="GROUP-01"),
                     "insurance": INSURANCE,
                 },
             ],
@@ -634,7 +647,8 @@ class SessionDeskTest(TestCase):
         roster = self.request(path)
         self.assertEqual([entry["reference"] for entry in roster], ["demo-01", patient])
         self.assertIsNone(roster[0]["insurance"])
-        self.assertEqual(roster[1]["chart_reference"], "GROUP-01")
+        for field, value in synthetic_patient(chart_reference="GROUP-01").items():
+            self.assertEqual(roster[1][field], value)
         self.assertEqual(roster[1]["insurance"], INSURANCE)
 
         first_patient_insurance = {**INSURANCE, "member_id": "SYNTHETIC-002"}
@@ -659,7 +673,7 @@ class SessionDeskTest(TestCase):
         }
         patient = {
             "patient": "patient-" + "a" * 32,
-            "new_patient": {"first_name": "Practice", "last_name": "Example"},
+            "new_patient": synthetic_patient(),
         }
         before = self.request("/api/patients")
         for roster in (
@@ -746,17 +760,17 @@ class SessionDeskTest(TestCase):
         }
         before = self.request("/api/patients")
         for wrong in (
-            {**values, "new_patient": {"first_name": "Practice"}},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example", "date_of_birth": "2026-02-30"}},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example"}, "time": "25:00"},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example"}, "location": "unregistered"},
+            {**values, "new_patient": {"first_name": "Synthetic Practice"}},
+            {**values, "new_patient": synthetic_patient(date_of_birth="2026-02-30")},
+            {**values, "new_patient": synthetic_patient(), "time": "25:00"},
+            {**values, "new_patient": synthetic_patient(), "location": "unregistered"},
             {
-                **values, "new_patient": {"first_name": "Practice", "last_name": "Example"},
+                **values, "new_patient": synthetic_patient(),
                 "location": "clinic-" + "e" * 32, "location_kind": "clinic",
                 "new_location": {"name": "Bad NPI Clinic", **SITE, "npi": "invalid"},
             },
             {
-                **values, "new_patient": {"first_name": "Practice", "last_name": "Example"},
+                **values, "new_patient": synthetic_patient(),
                 "location": "home-" + "f" * 32, "location_kind": "home",
                 "new_location": {"living_arrangement": "", **ADDRESS},
             },

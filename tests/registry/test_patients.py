@@ -12,7 +12,7 @@ class PatientInputsTest(unittest.TestCase):
         self.registration = {
             "legal_name": {
                 "family": "Synthetic Hernández",
-                "given": ["Álex", "Synthetic Middle"],
+                "given": ["Synthetic Álex", "Synthetic Middle"],
                 "suffix": "III",
             },
             "birth_date": "1992-02-29",
@@ -22,22 +22,30 @@ class PatientInputsTest(unittest.TestCase):
     def test_preserves_spelling_and_compares_only_first_given_and_family(self):
         original = patients.parse_registration(self.registration)
         matched = patients.parse_identity(
-            {"family": "synthetic  HERNA\u0301NDEZ", "given": ["A\u0301LEX", "Different"]},
+            {"family": "synthetic  HERNA\u0301NDEZ", "given": ["synthetic  A\u0301LEX", "Synthetic Different"]},
             "1992-02-29",
         )
         self.assertEqual(original["legal_name"], self.registration["legal_name"])
+        for part in [*original["legal_name"]["given"], original["legal_name"]["family"]]:
+            self.assertTrue(part.startswith("Synthetic "))
         self.assertEqual(original["match_key"], matched["match_key"])
 
-    def test_exact_matching_respects_meaningful_accents_punctuation_and_name_kind(self):
+    def test_exact_matching_respects_meaningful_accents_and_punctuation(self):
         baseline = patients.parse_identity({"single": "Synthetic Ál-ex"}, "1992-02-29")
         for legal_name in (
             {"single": "Synthetic Al-ex"},
             {"single": "Synthetic Álex"},
-            {"family": "Ál-ex", "given": ["Synthetic"]},
         ):
             with self.subTest(legal_name=legal_name):
                 candidate = patients.parse_identity(legal_name, "1992-02-29")
                 self.assertNotEqual(candidate["match_key"], baseline["match_key"])
+
+    def test_same_display_text_in_single_and_structured_names_does_not_merge(self):
+        parts = {"family": "Synthetic Ál-ex", "given": ["Synthetic Given"]}
+        display = f"{parts['given'][0]} {parts['family']}"
+        single = patients.parse_identity({"single": display}, "1992-02-29")
+        structured = patients.parse_identity(parts, "1992-02-29")
+        self.assertNotEqual(single["match_key"], structured["match_key"])
 
     def test_single_legal_name_and_optional_reported_fields_remain_independent(self):
         values = patients.parse_registration({
@@ -62,9 +70,9 @@ class PatientInputsTest(unittest.TestCase):
 
     def test_structured_name_normalizes_first_given_as_a_list(self):
         values = patients.parse_identity(
-            {"family": "Synthetic Hernández", "given": "Álex"}, "1992-02-29"
+            {"family": "Synthetic Hernández", "given": "Synthetic Álex"}, "1992-02-29"
         )
-        self.assertEqual(values["legal_name"]["given"], ["Álex"])
+        self.assertEqual(values["legal_name"]["given"], ["Synthetic Álex"])
 
     def test_rejects_invalid_calendar_dates_and_ambiguous_or_open_name_fields(self):
         for bad_date in ("19920229", "1991-02-29", "1992-2-29", None):

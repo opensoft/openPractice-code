@@ -177,7 +177,7 @@ class FilingTests(TestCase):
         self.unchanged()
         for reply in (response_999(payload, transaction=True), response_277(payload, summary_counts=True)):
             self.assertEqual(correlate_acknowledgment(payload, reply).status, "Accepted")
-        self.trial.patients["patient-1"]["legal_name"] = {"family": "Changed"}
+        self.trial.patients["patient-1"]["legal_name"] = {"family": "Synthetic Changed"}
         self.settings.clear()
         with patch("claimlab.x837p.build_segments", side_effect=AssertionError("new exporter")):
             self.assertEqual(self.gate.reconstruct(KEY), (payload, digest, frozen))

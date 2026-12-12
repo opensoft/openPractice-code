@@ -1,5 +1,6 @@
 """EB-17/18. No transport or portal. The Thread 1.0 schema is a pinned draft."""
 
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import replace
@@ -429,10 +430,25 @@ class FilingTests(TestCase):
         self.expire_window()
         self.gate.advance(KEY)
         redacted, = self.rows("SELECT body FROM releases")
-        for table in ("alerts", "history", "releases", "transitions", "work", "restricted", "attestations"):
-            raw = str(self.rows("SELECT * FROM " + table))
-            for sensitive in ("1950-01-01", "PATIENT1", "G0008", "Z23", "BILLING-TEST-", "two_identifiers"):
-                self.assertNotIn(sensitive, raw)
+        # A short code can occur by chance in base64. Authenticate each sealed
+        # body and check its canonical encoding before scanning the clear fields.
+        protected = {
+            "work": ("work", self.gate._work_scope(self.visit)),
+            "work_versions": ("work", self.gate._work_scope(self.visit)),
+            "restricted": ("snapshot", json.loads(redacted[0])["snapshot"]),
+            "attestations": ("decision", self.gate._binding(self.visit)),
+        }
+        for table in ("alerts", "history", "releases", "transitions", *protected):
+            rows = self.rows("SELECT * FROM " + table)
+            self.assertTrue(rows, table)
+            for row in rows:
+                if table in protected:
+                    *row, body = row
+                    self.assertIsInstance(body, bytes)
+                    self.assertTrue(urlsafe_b64encode(urlsafe_b64decode(body)) == body, table)
+                    self.assertTrue(self.gate._open(*protected[table], body), table)
+                for marker in ("1950-01-01", "PATIENT1", "G0008", "Z23", "BILLING-TEST-", "two_identifiers"):
+                    self.assertFalse(marker in str(row), f"Unexpected private value in {table}")
         self.assertNotIn(self.visit.link, redacted[0])
         self.assertNotIn(self.visit.owner, redacted[0])
         with patch.object(self.trial, "grant", replace(self.trial.grant, capabilities=frozenset({"patient.read"}))):

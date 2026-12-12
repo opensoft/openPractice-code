@@ -1,0 +1,64 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Patient Role Hold",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "party",
+    "linked_patient",
+    "owner_roster",
+    "due_at",
+    "state"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party",
+      "label": "Proposed Patient Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "linked_patient",
+      "label": "Linked Patient Role",
+      "fieldtype": "Link",
+      "options": "Registry Patient Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "label": "Assigned Reviewer",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "due_at",
+      "label": "Review Due Time",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    },
+    {
+      "fieldname": "state",
+      "label": "State",
+      "fieldtype": "Select",
+      "options": "open\nresolved",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

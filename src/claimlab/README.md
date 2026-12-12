@@ -151,6 +151,11 @@ python -m unittest src.claimlab.test_corpus src.claimlab.test_sandbox
 
 ## CLI
 
+The bundled example uses a ClaimLab demo subscriber and a generic receiver.
+Use it to check formatting and field differences. The sandbox and openPractice
+rehearsal generate their own test IDs. Neither supplies an approved test
+roster or evidence of Novitasphere acceptance.
+
 ```sh
 python -m src.claimlab.x837p build src/claimlab/fixtures/sample_claim.json out.txt
 python -m src.claimlab.x837p validate out.txt

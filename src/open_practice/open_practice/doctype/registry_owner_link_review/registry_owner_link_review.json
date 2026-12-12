@@ -1,0 +1,112 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Owner Link Review",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "owner_link",
+    "proposer_roster",
+    "proposer_role",
+    "owner_roster",
+    "proposal_event",
+    "intent_digest",
+    "revision",
+    "due_at",
+    "route",
+    "state",
+    "decider_roster",
+    "decision_revision"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "owner_link",
+      "fieldtype": "Link",
+      "label": "Owner Link",
+      "options": "Registry Owner Link",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "proposer_roster",
+      "fieldtype": "Link",
+      "label": "Proposer",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "proposer_role",
+      "fieldtype": "Data",
+      "label": "Proposal Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Review Owner",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "proposal_event",
+      "fieldtype": "Link",
+      "label": "Approved-Scope Audit Source",
+      "options": "Registry Audit Event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "intent_digest",
+      "fieldtype": "Data",
+      "label": "Proposal Digest",
+      "reqd": 1
+    },
+    {
+      "fieldname": "revision",
+      "fieldtype": "Data",
+      "label": "Review Revision",
+      "reqd": 1
+    },
+    {
+      "fieldname": "due_at",
+      "fieldtype": "Datetime",
+      "label": "Review Due Time",
+      "reqd": 1
+    },
+    {
+      "fieldname": "route",
+      "fieldtype": "Data",
+      "label": "Review Route",
+      "reqd": 1
+    },
+    {
+      "fieldname": "state",
+      "fieldtype": "Select",
+      "label": "Review State",
+      "options": "pending\napproved\nrejected",
+      "reqd": 1
+    },
+    {
+      "fieldname": "decider_roster",
+      "fieldtype": "Link",
+      "label": "Decider",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "decision_revision",
+      "fieldtype": "Data",
+      "label": "Decided Revision"
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

@@ -1,0 +1,58 @@
+# Patient Registry standalone development
+
+The `002-patient-registry` worktree starts at code `99f4f614d6283db9c4bc9d7ccd6e2a9f2dfb1a8b`. That reviewed main revision contains the staffing and adapter modules. Feature 1 adds the minimal standalone Frappe package and uses synthetic practice and roster inputs. The alpha.1 rollout and its app remain the signup and onboarding session's responsibility. The alpha.2 upgrade will use their exact qualified base. [Feature 1 handoff](https://github.com/opensoft/openPractice-spec/tree/60ad5e65e4e87a5a3e1ae8c5f2dd4fcde4b44c0d/specs/002-patient-registry) · [Approved foundation](https://github.com/opensoft/openPractice-spec/blob/5e34a07951bbcebd0215270967160028fde746b3/openspec/changes/define-mvp-practice-foundation/owner-ratification.md)
+
+## Portable unit checks
+
+From the code leg on Windows:
+
+```powershell
+$env:PYTHONPATH = Join-Path (Get-Location) 'src'
+py -3.12 -B -m unittest discover -s tests/registry -v
+```
+
+The test-first increment covers Frappe package metadata and the internal named staff grant policy. An authenticated identity and current role grant must match the requested practice, office and capability. Unverified states and reserved or ungranted identities are denied. The caller resolves the session, grant, required capability and scope from server state. The unit tests run without network services and do not require patient data.
+
+## Pinned bench and staff browser
+
+The disposable Linux bench uses [runtime-lock.yml](runtime-lock.yml) and installs Frappe and openPractice. Run `bash deploy/registry/run-bench-tests.sh` for the standalone install, migration and API checks.
+
+The runner validates the [synthetic fixture manifest](../../tests/registry/fixtures/standalone.json) before building the bench. The seed and acceptance tests use its two practice scopes, named registrar accounts, dates, audit values and local dependency fixtures. Run `python3 -B tests/registry/bench_acceptance.py lint-fixtures` to validate the same manifest without starting containers. The disposable runner generates its own credentials.
+
+The MariaDB container requires InnoDB table encryption and enables encryption for the redo log, disk-backed temporary data and any binary logs. A network-isolated initializer generates a random 256-bit key in a separate per-run Docker volume. MariaDB mounts it read-only, under the database service account. The application container has no key mount. The runner checks that an unprivileged user cannot read the key and removes the volume during cleanup. After migration, Frappe's site-level command converts any non-InnoDB base tables. The runner then requires every site table to use InnoDB and every site entry in the InnoDB dictionary to have an active encryption scheme and key version. Hosted key custody and storage qualification use the hosted environment's own configuration. [MariaDB InnoDB encryption](https://mariadb.com/docs/server/security/encryption/data-at-rest-encryption/innodb-encryption/innodb-enabling-encryption)
+
+The disposable site's native Frappe System Settings use the 15-minute idle window pinned in `runtime-lock.yml`. The acceptance test temporarily shortens that window, opens named staff sessions and lets two idle naturally. A session with recent activity stays authorized. Both expired sessions are denied at the registry API, and the verified audit sequence and patient revision stay unchanged. The runner restores the pinned window before staff browser tests. Hosted sites set their idle policy through their own Frappe System Settings. [Frappe System Settings](https://docs.frappe.io/erpnext/system-settings#sessions-login-methods-and-brute-force-protection)
+
+To include the staff workspace, check out the Flutter version and commit from the lock, then run `bash deploy/registry/build-staff-web.sh /path/to/flutter`. This builds the application into the app's public assets. Follow the registry CI workflow to install the pinned Playwright dependencies and set `REGISTRY_BROWSER_PYTHON` before running the bench. The browser enters through PracticeLab Home and uses the existing named Frappe session and CSRF token. Registry requests use same-origin POST bodies and `Cache-Control: no-store`. The workspace holds patient data in memory and starts without a selected patient after reload.
+
+The registry browser rehearsal builds the PracticeLab image with `INCLUDE_REGISTRY_STAFF=1`. To build that image after compiling the staff app, run `docker build --platform linux/amd64 -f deploy/practicelab/Dockerfile --build-arg INCLUDE_REGISTRY_STAFF=1 -t openpractice-registry:local .` from the repository root. The build checks the compiled entry files and installs the pinned audit dependency. The browser rehearsal runs that image against the disposable database and records the local image ID. Hosted acceptance records the registry digest of the approved image that actually ran.
+
+The runner uses a digest-pinned reverse proxy on the same disposable network as Frappe. The browser entry publishes only the proxy, on host loopback. A per-run CA issues the loopback certificate. The runner removes the CA private key after issuance and supplies the public CA to Python, Playwright and Chromium. Chromium uses a temporary NSS database when there is no legacy database. With a legacy database, the runner imports the uniquely named CA and removes it during cleanup. Browser runs require `certutil` from `libnss3-tools`. The HTTP client checks TLS 1.2 and 1.3 and refusal of TLS 1.1, an unknown CA and a mismatched name. Both clients check the named session cookie's `Secure` and `HttpOnly` flags. [Chromium certificate management](https://chromium.googlesource.com/chromium/src.git/%2B/master/docs/linux/cert_management.md)
+
+Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setup and a separately granted synthetic registrar.
+
+The registry CI source-to-candidate rehearsal builds the pinned PracticeLab source revision and the registry candidate as separate images. The source container completes synthetic signup and setup on a disposable site. The candidate container mounts the same sites volume, migrates and replays the migration, then tests the explicitly granted registrar, setup-only denial and second-practice denial. The job records both image IDs. For a candidate branch outside the regular upgrade runs, dispatch the **Registry pinned Frappe acceptance** workflow with `registry_upgrade` enabled. Hosted T049 records the approved source and target registry digests on the dedicated site.
+
+### Rehearsal with published images
+
+Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.
+
+```sh
+docker pull --platform linux/amd64 "$source_image"
+docker pull --platform linux/amd64 "$target_image"
+REGISTRY_UPGRADE_FROM="$source_commit" \
+  REGISTRY_UPGRADE_SOURCE_IMAGE="$source_image" \
+  REGISTRY_UPGRADE_TARGET_IMAGE="$target_image" \
+  REGISTRY_BROWSER_PYTHON="$playwright_python" \
+  bash deploy/registry/run-bench-tests.sh
+```
+
+The published PracticeLab source at `606466c36947509fe1b96d357788ad969f83a2f3`
+and `acropensoftxfactoryqa.azurecr.io/apps/open-practice@sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c`
+uses the Windows Git archive format. For this exact pair, the verifier sets
+`core.autocrlf=true` and `core.eol=crlf` for the archive command only.
+The target, locally rebuilt sources and other published images keep the
+checkout's archive settings. File hashes always cover the original image
+bytes. A single changed line ending still fails verification.
+
+The runner checks both local repository digests and the locked platform before creating containers. It runs and records the corresponding image IDs. Before signup or migration, it compares the source image's tracked app files with `REGISTRY_UPGRADE_FROM` and the target image's tracked app files with the checkout's exact commit. This compares `pyproject.toml`, `src/open_practice`, and `src/claimlab`. The verifier rejects untracked package files and allows regular generated staff browser assets in their build directory. The image digests identify the complete images, including those generated assets. Omit `REGISTRY_UPGRADE_TARGET_IMAGE` to test a published source against a locally built candidate. A disposable run supplies artifact compatibility evidence for T045. T049 requires the approved hosted site's signup, setup, upgrade and access results.

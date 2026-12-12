@@ -105,7 +105,49 @@ function stageLabel(stage, mode) {
   }[stage];
 }
 
+function sessionStatus(appointment) {
+  if (appointment.billing_check_required) return "Wrapped up";
+  if (!appointment.documentation_hold) return stageLabel(appointment.stage, appointment.mode);
+  if (appointment.documentation_hold.status === "unsupported") return "Linked chart does not supply billing details";
+  return appointment.documentation_hold.status === "unsigned"
+    ? "Waiting on clinical documentation" : "Chart verification unavailable";
+}
+
+let filingTimer;
+let scheduleReadAt = 0;
+
+function showFilingClock(hold) {
+  const clock = get("filing-clock");
+  if (!hold.deadline_at || !Number.isInteger(hold.remaining_seconds)) {
+    clock.textContent = "Filing deadline unavailable. Check the payer agreement.";
+    return;
+  }
+  const due = hold.deadline_at.replace("T", " ").replace("Z", " UTC");
+  const update = () => {
+    const left = hold.remaining_seconds - Math.floor((performance.now() - scheduleReadAt) / 1000);
+    if (left <= 0) {
+      clock.textContent = `Filing deadline reached · ${due}`;
+      clearInterval(filingTimer);
+      return;
+    }
+    const days = Math.floor(left / 86400);
+    const hours = Math.floor(left / 3600);
+    const minutes = Math.floor(left / 60) % 60;
+    const seconds = String(left % 60).padStart(2, "0");
+    const remaining = [days && days + "d", hours && hours % 24 + "h", minutes + "m", seconds + "s"]
+      .filter(Boolean).join(" ");
+    clock.textContent = `File by ${due} · ${remaining} left`;
+  };
+  filingTimer = setInterval(update, 1000);
+  update();
+}
+
 function actionFor(appointment) {
+  if (appointment.billing_check_required) return [null, "Billing readiness requires a biller to check the chart."];
+  if (appointment.documentation_hold?.status === "unsupported") {
+    return [null, "Check with the billing team before preparing charges."];
+  }
+  if (appointment.documentation_hold) return [null, "Billing is on hold until the signed chart can be verified."];
   const telemedicine = appointment.mode === "telemedicine";
   const inHome = appointment.location_kind === "home";
   return {
@@ -148,8 +190,24 @@ function escapeHTML(value) {
   return value.replace(/[&<>"']/g, (character) => entities[character]);
 }
 
+// Older rows can include a numeric UTC offset, including offset seconds.
+const savedSlot = /^((?:[01]\d|2[0-3]):[0-5]\d)([+-](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{6})?)?)?$/;
+
+function canonicalOffset(offset) {
+  // Match local_booking_minute: UTC is +00:00 and zero trailing units are omitted.
+  return offset !== "-00:00" && offset.slice(6) !== ":00" &&
+    !offset.endsWith(".000000") && !offset.slice(1).startsWith("00:00:00.");
+}
+
 function displaySlot(slot) {
-  return slotFormat.format(new Date(`2000-01-01T${slot}:00Z`));
+  const match = savedSlot.exec(slot);
+  if (!match) return "Time unavailable";
+  // Keep the clinic minute. The saved offset distinguishes repeated hours.
+  const [, minute, offset] = match;
+  if (offset && !canonicalOffset(offset)) return "Time unavailable";
+  const label = slotFormat.format(new Date(`2000-01-01T${minute}:00Z`));
+  const time = `<time datetime="${minute}">${label}</time>`;
+  return offset ? `<span>${time} <span class="saved-offset">UTC${offset}</span></span>` : time;
 }
 
 function showError(element, message) {
@@ -188,20 +246,31 @@ function render() {
   selectedId = selected?.id ?? null;
   get("appointments").innerHTML = visible.length ? visible.map((row) => `
     <button type="button" class="appointment" data-appointment="${escapeHTML(String(row.id))}" aria-pressed="${row.id === selectedId}">
-      <time datetime="${row.time}">${displaySlot(row.time)}</time>
+      ${displaySlot(row.time)}
       <span><strong>${escapeHTML(appointmentLabel(row))}</strong>
         <small>${escapeHTML(row.facility_name)} · ${modes[row.mode]}</small>
-        <small class="row-stage">${stageLabel(row.stage, row.mode)}</small>
+        <small class="row-stage">${sessionStatus(row)}</small>
       </span>
     </button>`).join("") : `<p class="empty">No appointments on this date.</p>`;
   renderSession(selected);
 }
 
-function staffingLine(row) {
-  const time = `${row.starts_at.slice(11, 16)}–${row.ends_at.slice(11, 16)}`;
+const staffingOffset = /(?:[+-]\d{2}:\d{2}(?::\d{2})?|Z)$/;
+
+function staffingTime(timestamp, showOffset) {
+  const time = timestamp.slice(11).replace(staffingOffset, (offset) => {
+    if (!showOffset) return "";
+    return offset === "Z" ? " UTC" : ` UTC${offset}`;
+  });
+  return escapeHTML(time);
+}
+
+function staffingLine(row, { peak = false, showOffset } = {}) {
+  const time = `${staffingTime(row.starts_at, showOffset)}–${staffingTime(row.ends_at, showOffset)}`;
   const role = escapeHTML(row.role);
   const qualification = escapeHTML(row.qualification);
-  return `${time} · ${row.headcount} ${qualification} ${role}${row.headcount === 1 ? "" : "s"} · ${row.staff_minutes} ${role}-minutes`;
+  const headcount = peak ? row.peak_headcount : row.headcount;
+  return `${time} · ${peak ? "Peak " : ""}${headcount} ${qualification} ${role}${headcount === 1 ? "" : "s"} · ${row.staff_minutes} ${role}-minutes`;
 }
 
 async function loadStaffing() {
@@ -213,18 +282,24 @@ async function loadStaffing() {
   try {
     const sites = await api(`/api/staffing/${viewDay.value}`, undefined, controller.signal);
     if (controller.signal.aborted) return;
-    results.innerHTML = sites.length ? sites.map(({ location, demand, coverage }) => {
+    results.innerHTML = sites.length ? sites.map(({ location, demand, half_hour_demand = [], coverage, clock_change: showOffset }) => {
       const name = facilities.find((facility) => facility.reference === location)?.name ?? "Patient home";
       const coverageLines = coverage ? [
         ["Published roster", coverage.published],
         ["Revised roster", coverage.revised],
         ["Approved attendance", coverage.approved],
       ].map(([label, gaps]) => `<li>${label} · ${gaps === null ? "Unavailable" :
-        gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap)}</li>`).join("")}</ul>` :
+        gaps.length ? `Shortfall<ul>${gaps.map((gap) => `<li>${staffingLine(gap, { showOffset })}</li>`).join("")}</ul>` :
           "Meets demand"}</li>`).join("") : "<li>Roster coverage unavailable</li>";
+      const exceptions = coverage?.unresolved_attendance_exceptions;
+      const attendanceReview = exceptions > 0
+        ? `<li>${exceptions} attendance ${exceptions === 1 ? "exception needs" : "exceptions need"} review</li>`
+        : "";
       return `<section class="staffing-site"><h3>${escapeHTML(name)}</h3>
-        <ul>${demand.map((row) => `<li>${staffingLine(row)}</li>`).join("")}</ul>
-        <ul class="staffing-coverage">${coverageLines}</ul>
+        <ul>${demand.map((row) => `<li>${staffingLine(row, { showOffset })}</li>`).join("")}</ul>
+        ${half_hour_demand.length ? `<h4>30-minute demand</h4>
+        <ul>${half_hour_demand.map((row) => `<li>${staffingLine(row, { peak: true, showOffset })}</li>`).join("")}</ul>` : ""}
+        <ul class="staffing-coverage">${coverageLines}${attendanceReview}</ul>
       </section>`;
     }).join("") : '<p class="empty">No staffing requirements for this date.</p>';
   } catch (error) {
@@ -233,6 +308,7 @@ async function loadStaffing() {
 }
 
 function renderSession(appointment) {
+  clearInterval(filingTimer);
   const session = get("session");
   const previousRoster = get("patient-roster");
   if (!appointment) {
@@ -241,7 +317,8 @@ function renderSession(appointment) {
   }
   const [action, hint] = actionFor(appointment);
   const needsConfirmation = appointment.stage === "ended";
-  const current = stageLabel(appointment.stage, appointment.mode);
+  const current = sessionStatus(appointment);
+  const canOpenBilling = appointment.mock_billing_available && appointment.ready_for_billing && !appointment.documentation_hold;
   const identifiers = appointment.patient_details ? patientIdentifiers(appointment.patient_details) : "";
   const address = locationAddress(appointment.location_address);
   const locationClassification = [
@@ -270,14 +347,16 @@ function renderSession(appointment) {
     <div class="session-action">
       <h3>${current}</h3>
       <p>${hint}</p>
-      ${appointment.mock_billing_available ? '<button type="button" class="primary" id="open-mock-billing">Open test billing case</button>' : ""}
+      ${appointment.documentation_hold ? '<p id="filing-clock"></p><button type="button" id="check-chart">Check documentation</button>' : ""}
+      ${canOpenBilling ? '<button type="button" class="primary" id="open-mock-billing">Open test billing case</button>' : ""}
       ${needsConfirmation ? `<label class="confirm"><input id="chart-complete" type="checkbox"> The clinician has finished charting for this session.</label>` : ""}
       ${action ? `<button type="button" class="primary" id="advance-session" ${needsConfirmation ? "disabled" : ""}>${action}</button>` : ""}
     </div>
     <ol class="steps" aria-label="Session progress">
       ${stages.map((stage) => {
         const event = appointment.events.find((entry) => entry.stage === stage);
-        const label = stage === "wrapped" ? "Wrapped up · Ready for billing" : stageLabel(stage, appointment.mode);
+        const wrappedLabel = appointment.ready_for_billing ? "Wrapped up · Ready for billing" : "Wrapped up";
+        const label = stage === "wrapped" ? wrappedLabel : stageLabel(stage, appointment.mode);
         return `<li ${event ? 'class="done"' : ""} ${stage === appointment.stage ? 'aria-current="step"' : ""}>
           ${label}${event ? `<time datetime="${event.at}">${eventFormat.format(new Date(event.at))}</time>` : ""}
         </li>`;
@@ -296,7 +375,21 @@ function renderSession(appointment) {
     });
   }
   if (action) get("advance-session").addEventListener("click", () => advance(appointment));
-  if (appointment.mock_billing_available) {
+  if (appointment.documentation_hold) {
+    showFilingClock(appointment.documentation_hold);
+    get("check-chart").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      showError(get("desk-error"), "");
+      try {
+        await refresh();
+      } catch (error) {
+        showError(get("desk-error"), error.message);
+        button.disabled = false;
+      }
+    });
+  }
+  if (canOpenBilling) {
     get("open-mock-billing").addEventListener("click", async (event) => {
       const button = event.currentTarget;
       button.disabled = true;
@@ -306,7 +399,7 @@ function renderSession(appointment) {
         window.location.assign("/app/openpractice-billing-case/" + encodeURIComponent(result.billing_case));
       } catch (error) {
         showError(get("desk-error"), error.message);
-        button.disabled = false;
+        try { await refresh(); } catch { button.disabled = false; }
       }
     });
   }
@@ -385,9 +478,11 @@ async function loadFacilityTypes() {
 }
 
 async function refresh() {
+  const started = performance.now();
   [appointments, patients, facilities] = await Promise.all([
     api("/api/appointments"), api("/api/patients"), api("/api/facilities"),
   ]);
+  scheduleReadAt = started;
   render();
   void loadStaffing();
   get("new-appointment").disabled = false;
@@ -403,7 +498,7 @@ async function advance(appointment) {
       stage: appointment.stage,
       chart_complete: get("chart-complete")?.checked ?? false,
     });
-    get("notice").textContent = stageLabel(updated.stage, updated.mode);
+    get("notice").textContent = sessionStatus(updated);
     await refresh();
     get("advance-session")?.focus();
   } catch (error) {

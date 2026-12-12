@@ -46,6 +46,7 @@ h1 { font-size: clamp(1.9rem, 4vw, 2.85rem); letter-spacing: -0.055em; line-heig
 .appointment[aria-pressed="true"] { background: #eff8f4; box-shadow: inset 3px 0 var(--accent); }
 .appointment[aria-pressed="true"]:focus-visible { outline-offset: -3px; }
 .appointment time { font-size: .86rem; font-variant-numeric: tabular-nums; }
+.appointment .saved-offset { display: block; font-size: .77rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .appointment strong { display: block; font-size: .94rem; }
 .appointment small { display: block; font-size: .79rem; color: var(--muted); margin-top: .25rem; font-weight: 450; line-height: 1.45; }
 .appointment .row-stage { color: var(--accent); font-weight: 700; }

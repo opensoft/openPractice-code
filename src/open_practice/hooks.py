@@ -21,6 +21,29 @@ get_website_user_home_page = "open_practice.www.home.home_page"
 
 web_include_js = ["/assets/open_practice/onboarding/login_prefill.js"]
 
+doc_events = {
+    "OpenPractice Practice Setup": {"on_update": "open_practice.registry.practice_binding.on_setup_update"},
+}
+
+permission_query_conditions = {
+    "OpenPractice Claim Batch": "open_practice.open_practice.doctype.openpractice_claim_batch"
+                                ".openpractice_claim_batch.registry_batch_permission_query",
+    "OpenPractice Billing Case": "open_practice.desk_billing.registry_case_permission_query",
+    "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
+                                      ".openpractice_desk_appointment.legacy_permissions_query",
+}
+has_permission = {
+    "OpenPractice Claim Batch": "open_practice.open_practice.doctype.openpractice_claim_batch"
+                                ".openpractice_claim_batch.registry_batch_has_permission",
+    "OpenPractice Billing Case": "open_practice.desk_billing.registry_case_has_permission",
+    "OpenPractice Desk Appointment": "open_practice.open_practice.doctype.openpractice_desk_appointment"
+                                      ".openpractice_desk_appointment.legacy_has_permission",
+}
+
+before_request = ["open_practice.registry.recovery.require_serving"]
+before_job = ["open_practice.registry.recovery.require_serving"]
+after_request = ["open_practice.registry.api.v1.prevent_cache"]
+
 on_login = [
     "open_practice.frappe_keycloak.require_bound_user_sso",
     "open_practice.frappe_account_signup.set_signup_login_destination",

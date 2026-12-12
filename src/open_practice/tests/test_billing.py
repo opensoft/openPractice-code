@@ -1,23 +1,31 @@
+import json
+import os
 from copy import deepcopy
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from claimlab.x837p import parse, validate
 from open_practice.billing import build_test_batch, prepare_test_batch, validate_test_batch
 from open_practice.charting import read_billing_facts
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
-from open_practice.mock_openchart import desk_encounter_reference, read_mock_billing_facts, read_mock_response
+from open_practice.mock_openchart import (
+    desk_encounter_reference, read_mock_billing_facts, read_mock_response, registry_flu_encounter_reference,
+)
+from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import load_approved_synthetic_roster
 
 
 NOW = datetime(2026, 11, 26, 10, 30)
+# Format-only fixture for the private CSV loader. Never a payer approval.
+SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
 SYNTHETIC_ROSTER_CSV = (
     "subscriber_ref,patient_first_name,patient_last_name,date_of_birth,administrative_sex,"
     "address,city,state,postal_code,member_id\n"
-    "BILLING-TEST-000001,EXAMPLE,ROSTERTEST,1950-01-01,F,20 EXAMPLE AVE,DENVER,CO,80201,1EG4TE5MK73\n"
+    f"BILLING-TEST-000001,EXAMPLE,ROSTERTEST,1950-01-01,F,20 EXAMPLE AVE,DENVER,CO,80201,{SYNTHETIC_ROSTER_MBI}\n"
 )
 SETTINGS = {
     "submitter_id": "DEMOCO01",
@@ -35,7 +43,7 @@ SETTINGS = {
     "postal_code": "802010001",
     "rendering_first_name": "TEST",
     "rendering_last_name": "CLINICIAN",
-    "rendering_npi": "1111111111",
+    "rendering_npi": "1111111112",
 }
 FLU_SETTINGS = {**SETTINGS, "provider_name": "MEDS RX INC"}
 SYNTHETIC_ALF = {
@@ -112,6 +120,20 @@ class BillingTest(TestCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "wrapped in-person"):
                 desk_encounter_reference({**appointment, **changed})
 
+    def test_registry_flu_mock_uses_the_booking_reference_date_and_linked_subscriber(self):
+        appointment = "visit-" + "a" * 64
+        subscriber = "BILLING-TEST-000001"
+        encounter = registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", subscriber)
+        facts = read_mock_billing_facts(encounter)
+        self.assertEqual((facts.subscriber_ref, str(facts.service_date), list(facts.diagnoses)),
+                         (subscriber, "2026-11-21", ["Z23"]))
+        self.assertEqual(registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", subscriber), encounter)
+        self.assertNotEqual(
+            registry_flu_encounter_reference("visit-" + "b" * 64, "2026-11-21", "09:10", subscriber), encounter,
+        )
+        with self.assertRaises(ValueError):
+            registry_flu_encounter_reference(appointment, "2026-11-21", "09:10", "UNLINKED")
+
     def test_colorado_test_file_matches_the_billing_cases(self):
         cases = [sample_case(number) for number in range(1, 26)]
         text = build_test_batch(SETTINGS, cases, control_number=121, now=NOW).decode("ascii")
@@ -127,8 +149,26 @@ class BillingTest(TestCase):
         self.assertEqual(segments[1][3], "04112")
         self.assertEqual(segments[-1][2], "000000121")
         self.assertIn("SV1*HC:99213*149.9*UN*1***1:2~", text)
-        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111111~", text)
+        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111112~", text)
         self.assertEqual({segment[5] for segment in claim_segments}, {"11:B:1"})
+
+    def test_rehearsal_members_remain_private_and_reconstruct_without_the_live_exporter(self):
+        cases = [sample_case(number) for number in range(1, 26)]
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(SETTINGS, cases, **options)
+        expected = build_test_batch(SETTINGS, cases, **options)
+        billing, phi = freeze_837p(data, **options)
+        redacted = json.dumps(billing)
+        for index, claim in enumerate(data["claims"], 1):
+            patient = claim["patient"]
+            self.assertTrue(patient["member_id"] == f"SYNTH{index:06d}")
+            self.assertTrue(patient["member_id"] not in redacted)
+            self.assertTrue("EXAMPLE" in patient["address"] and patient["first"] == "EXAMPLE")
+            patient["member_id"] = "SYNTH-CHANGED"
+        with patch("claimlab.x837p.build_segments", side_effect=AssertionError("re-export")):
+            actual = render_frozen_837p(json.loads(redacted), json.loads(json.dumps(phi)))
+        self.assertTrue(actual == expected)
+        self.assertEqual(sha256(actual).digest(), sha256(expected).digest())
 
     def test_flu_administration_uses_chart_diagnosis_and_selected_place_of_service(self):
         for pos in ("01", "60"):
@@ -143,6 +183,109 @@ class BillingTest(TestCase):
                 self.assertIn(b"*PI*04112~", payload)
                 self.assertEqual(segments[0][15], "T")
                 self.assertNotIn(b"NM1*77*", payload)
+
+    def test_new_colorado_batch_rejects_invalid_provider_npi_check_digits(self):
+        for field, npi, role in (
+            ("billing_npi", "1234567894", "billing"),
+            ("rendering_npi", "1111111111", "rendering"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"{role} NPI has an invalid check digit"):
+                build_test_batch({**FLU_SETTINGS, field: npi}, [sample_flu_case("60")], control_number=121, now=NOW)
+
+    def test_new_colorado_batch_requires_a_physical_billing_provider_address(self):
+        options = {"control_number": 121, "now": NOW}
+        case = sample_flu_case("60")
+        for address in (" p.o. box 200 ", "PO BOX 200", "P O BOX 200", "POST OFFICE BOX 200",
+                        "POST-OFFICE BOX 200", "LOCK BOX 200", "LOCKBOX 200", "LOCK BIN 200"):
+            with self.subTest(address=address), self.assertRaisesRegex(
+                ValueError, "billing provider's physical street address",
+            ):
+                build_test_batch({**FLU_SETTINGS, "address": address}, [case], **options)
+
+        street = {**FLU_SETTINGS, "address": "100 BOX CANYON SYNTHETIC RD"}
+        payload = build_test_batch(street, [case], **options)
+        self.assertIn(b"N3*100 BOX CANYON SYNTHETIC RD~", payload)
+
+    def test_legacy_frozen_claim_keeps_its_original_bytes_after_address_validation(self):
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["billing_provider"]["address"] = "P.O. BOX 200"
+        billing, restricted = freeze_837p(data, **options)
+
+        reconstructed = render_frozen_837p(billing, restricted)
+        self.assertIn(b"N3*P.O. BOX 200~", reconstructed)
+        self.assertEqual(sha256(reconstructed).hexdigest(),
+                         "f70ef74bd1c744ff85bfd169031e71cfb4d768f52e5d1428a2ea916a2458e5cb")
+
+    def test_legacy_frozen_claim_keeps_its_original_bytes_after_npi_validation(self):
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["claims"][0]["claim"]["rendering_provider"]["npi"] = "1111111111"
+        billing, restricted = freeze_837p(data, **options)
+        reconstructed = render_frozen_837p(billing, restricted)
+        self.assertIn(b"NM1*82*1*CLINICIAN*TEST****XX*1111111111~", reconstructed)
+        self.assertEqual(sha256(reconstructed).hexdigest(),
+                         "841b4695373b61991991eb69fcae5b4c0c0f6e92fcb66c852c8b1f54603c3b87")
+
+    def test_linked_subscriber_must_agree_with_the_approved_roster(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "roster.csv"
+            path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+            roster = load_approved_synthetic_roster(path, "LOCAL-IDENTITY-ACCEPTANCE")
+        patient = parse_identity({"given": ["Example"], "family": "Rostertest"}, "1950-01-01")
+        identity = {"binding_sha256": "a" * 64, "legal_name_key": patient["match_key"],
+                    "birth_date": patient["birth_date"], "administrative_sex": "female"}
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256,
+                "registry_binding_sha256": identity["binding_sha256"]}
+        options = {"control_number": 121, "now": NOW, "roster": roster}
+        reference = case["subscriber_ref"]
+        payload = build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: identity}, **options)
+        self.assertIn(b"DMG*D8*19500101*F~", payload)
+        for updated, problem in (
+            ({"administrative_sex": "other"}, "administrative sex"),
+            ({"administrative_sex": "unknown"}, "administrative sex"),
+            ({"birth_date": "1950-01-02"}, "legal name and birth date"),
+            ({"binding_sha256": "b" * 64}, "registry binding"),
+        ):
+            with self.subTest(updated=updated), self.assertRaisesRegex(ValueError, problem):
+                build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: {**identity, **updated}}, **options)
+
+    def test_release_checks_the_exact_coverage_for_the_chart_service_day(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "roster.csv"
+            path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+            roster = load_approved_synthetic_roster(path, "LOCAL-IDENTITY-ACCEPTANCE")
+        patient = parse_identity({"given": ["Example"], "family": "Rostertest"}, "1950-01-01")
+        identity = {"binding_sha256": "a" * 64, "legal_name_key": patient["match_key"],
+                    "birth_date": patient["birth_date"], "administrative_sex": "female"}
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256,
+                "registry_binding_sha256": identity["binding_sha256"]}
+        day = read_mock_billing_facts(case["chart_encounter_ref"]).service_date.isoformat()
+        case["service_date"] = day
+        reference = case["subscriber_ref"]
+
+        def render(row, binding):
+            return build_test_batch(FLU_SETTINGS, [row], registry_identities={reference: binding},
+                                    control_number=121, now=NOW, roster=roster)
+
+        baseline = render(case, identity)
+        wrong_date = {**case, "service_date": "2025-01-01"}
+        with self.assertRaisesRegex(ValueError, "chart service date"):
+            render(wrong_date, identity)
+        version = "d" * 32
+        approved = {**case, "registry_coverage_sha256": sha256(version.encode()).hexdigest()}
+        linked = {**identity, "coverage_versions": {day: version}}
+        self.assertEqual(render(approved, linked), baseline)
+        with self.assertRaisesRegex(ValueError, "chart service date"):
+            render({**approved, "service_date": "2025-01-01"},
+                   {**identity, "coverage_versions": {"2025-01-01": version}})
+        for invalid, binding in (
+            (case, linked), (approved, identity), (approved, {**identity, "coverage_versions": {day: "e" * 32}}),
+            (approved, {**identity, "coverage_versions": {"2025-01-01": version}}),
+            ({**approved, "service_date": "2025-01-01"}, linked),
+        ):
+            with self.subTest(binding=binding), self.assertRaisesRegex(ValueError, "coverage version"):
+                render(invalid, binding)
 
     def test_flu_administration_exports_2310c_with_optional_facility_npi(self):
         for npi in (SYNTHETIC_ALF["service_facility_npi"], ""):
@@ -250,7 +393,7 @@ class BillingTest(TestCase):
                 load_approved_synthetic_roster(path, "LOCAL-E2E")
             for csv_text, error in [
                 ("name,identifier\n", "headers"),
-                (SYNTHETIC_ROSTER_CSV.replace("1EG4TE5MK73", "SYNTH000001"), "invalid MBI"),
+                (SYNTHETIC_ROSTER_CSV.replace(SYNTHETIC_ROSTER_MBI, "SYNTH000001"), "invalid MBI"),
                 (SYNTHETIC_ROSTER_CSV + SYNTHETIC_ROSTER_CSV.splitlines()[1], "duplicate reference"),
             ]:
                 with self.subTest(error=error):
@@ -277,9 +420,301 @@ class BillingTest(TestCase):
             with self.assertRaisesRegex(ValueError, "finalized, signed billing facts"):
                 build_test_batch(SETTINGS, [case], control_number=1, now=NOW)
 
+    def test_export_refuses_unversioned_chart_references_and_boolean_rank(self):
+        case = sample_flu_case("60")
+        ref = case["chart_encounter_ref"]
+        invalid_fields = (
+            ("encounter", "version", None, "versioned encounter reference"),
+            ("encounter", "version", True, "versioned encounter reference"),
+            ("encounter", "version", 0, "versioned encounter reference"),
+            ("encounter", "version", "1", "versioned encounter reference"),
+            ("condition", "id", None, "versioned condition reference"),
+            ("condition", "id", " ", "versioned condition reference"),
+            ("condition", "id", "x" * 129, "versioned condition reference"),
+            ("condition", "version", None, "versioned condition reference"),
+            ("condition", "version", True, "versioned condition reference"),
+            ("condition", "version", -1, "versioned condition reference"),
+            ("condition", "rank", True, "ranked ICD-10-CM encounter diagnoses"),
+        )
+        for resource, field, value, error in invalid_fields:
+            with self.subTest(resource=resource, field=field, value=value):
+                response = read_mock_response(ref)
+                payload = response["payload"]
+                record = payload["encounter"] if resource == "encounter" else payload["conditions"][0]
+                if value is None:
+                    del record[field]
+                else:
+                    record[field] = value
+                with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+                    with self.assertRaisesRegex(ValueError, error):
+                        build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW)
+
     def test_handoff_rejects_extra_clinical_content(self):
         ref = "OC-MOCK-000001"
         response = read_mock_response(ref)
         response["payload"]["intake"] = {}
         with self.assertRaisesRegex(ValueError, "only the diagnosis billing subset"):
             read_billing_facts(ref, response)
+
+    def test_handoff_rejects_invalid_clinician_signatures(self):
+        ref = "OC-MOCK-FLU-000001"
+        invalid_fields = (
+            {"signer_ref": True},
+            {"signer_ref": " "},
+            {"signer_ref": "x" * 129},
+            {"signed_at": True},
+            {"signed_at": "not-a-date-time"},
+            {"signed_at": "2026-02-30T15:00:00Z"},
+            {"signed_at": "2026-11-20T15:00:00"},
+            {"signed_at": "2026-11-20T15:00:00-07:60"},
+        )
+        for fields in invalid_fields:
+            with self.subTest(fields=fields):
+                response = read_mock_response(ref)
+                response["payload"]["documentation_final"].update(fields)
+                with self.assertRaisesRegex(ValueError, "finalized, signed billing facts"):
+                    read_billing_facts(ref, response)
+
+    def test_handoff_accepts_valid_zoned_clinician_signatures(self):
+        ref = "OC-MOCK-FLU-000001"
+        for timestamp in ("2026-11-20T18:00:00Z", "2026-11-20t11:00:00.00001-07:00"):
+            with self.subTest(timestamp=timestamp):
+                response = read_mock_response(ref)
+                response["payload"]["documentation_final"]["signed_at"] = timestamp
+                self.assertEqual(read_billing_facts(ref, response).diagnoses, ("Z23",))
+
+    @skipUnless(os.environ.get("CLINICAL_FACTS_SCHEMA"), "requires the pinned clinical-facts schema")
+    def test_mock_handoffs_conform_to_the_pinned_clinical_facts_schema(self):
+        self._assert_mock_handoffs_match_schema(
+            os.environ["CLINICAL_FACTS_SCHEMA"], "6b2071fe61693d144aa91f4fc68e51d0cd7563d66b5cd2086f281a959f7e69ec",
+        )
+
+    @skipUnless(os.environ.get("RATIFIED_CLINICAL_FACTS_SCHEMA"), "requires the owner-ratified clinical-facts schema")
+    def test_mock_handoffs_conform_to_the_ratified_clinical_facts_schema(self):
+        validator = self._assert_mock_handoffs_match_schema(
+            os.environ["RATIFIED_CLINICAL_FACTS_SCHEMA"],
+            "9ae9648bd803f3bae6ee04fc0123409b741b8466a9a013f19d4dd91def07900d",
+        )
+        encounter = "OC-MOCK-FLU-000001"
+        response = {**read_mock_response(encounter), "contract_version": "1.1"}
+        self.assertFalse(validator.is_valid(response))
+        with self.assertRaisesRegex(ValueError, "admitted billing facts response"):
+            read_billing_facts(encounter, response)
+
+    def _assert_mock_handoffs_match_schema(self, path, digest):
+        from jsonschema import Draft202012Validator
+
+        source = Path(path).read_bytes()
+        self.assertEqual(sha256(source).hexdigest(), digest)
+        schema = json.loads(source)
+        Draft202012Validator.check_schema(schema)
+        checker = Draft202012Validator.FORMAT_CHECKER
+        self.assertIn("date-time", checker.checkers)
+        validator = Draft202012Validator(schema, format_checker=checker)
+        registry_ref = registry_flu_encounter_reference(
+            "visit-" + "a" * 64, "2026-11-21", "10:45", "BILLING-TEST-000001",
+        )
+        encounters = (
+            "OC-MOCK-000001", "OC-MOCK-FLU-000025", "OC-MOCK-DESK-000001-20261121T1045", registry_ref,
+        )
+        for encounter in encounters:
+            with self.subTest(encounter=encounter):
+                validator.validate(read_mock_response(encounter))
+        return validator
+
+
+class SubmittedDiagnosisTest(TestCase):
+    def setUp(self):
+        self.case = sample_flu_case("60")
+        self.ref = self.case["chart_encounter_ref"]
+        self.message = read_mock_response(self.ref)
+        self.payload = build_test_batch(FLU_SETTINGS, [self.case, sample_case(2)], control_number=1, now=NOW)
+
+    def test_extracts_only_one_claim_and_preserves_rank_and_decimal_points(self):
+        from open_practice.frozen_837p import submitted_diagnoses
+
+        self.assertEqual(submitted_diagnoses(self.payload, self.case["name"]), ["Z23"])
+        self.assertEqual(submitted_diagnoses(self.payload, sample_case(2)["name"]), ["E11.9", "I10"])
+
+    def test_rejects_missing_ambiguous_or_malformed_diagnoses(self):
+        from open_practice.frozen_837p import submitted_diagnoses
+
+        for wrong in (b"", b"HI*ABK:Z23~HI*ABK:I10~", b"HI*ABF:Z23~", b"HI*ABK:Z23*ABF:BAD!~"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                submitted_diagnoses(self.payload.replace(b"HI*ABK:Z23~", wrong), self.case["name"])
+        for bad in (self.payload.replace(b"OPC-000000002", b"OPC-000000001"), b""):
+            with self.assertRaises(ValueError):
+                submitted_diagnoses(bad, self.case["name"])
+
+    def compare(self, response):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+            return compare_mock_diagnoses(self.ref, self.case["subscriber_ref"], self.case["chart_revision"], ["Z23"])
+
+    def test_reads_fresh_signed_revision_and_keeps_original_separate(self):
+        self.assertEqual(self.compare(self.message), {"status": "unchanged", "current": ["Z23"]})
+        dx = self.message["payload"]["conditions"][0]
+        dx["version"] = 2
+        dx["code"]["code"] = "I10"
+        self.assertEqual(self.compare(self.message), {"status": "changed", "current": ["I10"]})
+        self.assertEqual(self.compare(read_mock_response(self.ref))["current"], ["Z23"])
+
+    def test_omitted_decimal_does_not_look_like_a_clinical_correction(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        office = sample_case(2)
+        ref = office["chart_encounter_ref"]
+        chart = read_mock_response(ref)
+        condition = chart["payload"]["conditions"][0]
+        condition["version"] = 2
+        condition["code"]["code"] = "E119"
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=chart):
+            self.assertEqual(compare_mock_diagnoses(
+                ref, office["subscriber_ref"], office["chart_revision"], ["E11.9", "I10"]
+            ), {"status": "unchanged", "current": ["E11.9", "I10"]})
+
+    def test_never_copies_an_untrusted_or_unavailable_chart_into_either_column(self):
+        for keys, value in (
+            (("issuer",), "another"),
+            (("link_id",), "wrong-link"),
+            (("subject", "openpractice_patient", "issuer"), "other"),
+            (("subject", "openpractice_patient", "value"), "BILLING-TEST-000002"),
+            (("subject", "ehr_patient", "value"), "other"),
+            (("payload", "encounter", "id"), "OC-MOCK-FLU-000002"),
+            (("payload", "encounter", "period", "start"), "2026-11-21T11:00:00-07:00"),
+            (("payload", "documentation_final", "final"), False),
+            (("payload", "conditions", 0, "code", "code"), "I10"),
+            (("payload", "conditions", 0, "id"), "foreign-condition"),
+            (("payload", "conditions", 0, "code", "code"), "<script>"),
+            (("payload", "conditions"), [None]),
+        ):
+            response = deepcopy(self.message)
+            node = response
+            for key in keys[:-1]:
+                node = node[key]
+            node[keys[-1]] = value
+            with self.subTest(keys=keys, value=value):
+                self.assertEqual(self.compare(response), {"status": "unavailable", "current": []})
+        self.message["payload"] = {"result": "no_billable_facts"}
+        self.assertEqual(self.compare(self.message), {"status": "no_billable_facts", "current": []})
+        self.message["link_id"] = "wrong-link"
+        self.assertEqual(self.compare(self.message), {"status": "unavailable", "current": []})
+        self.assertEqual(self.compare(None), {"status": "unavailable", "current": []})
+
+    def test_cannot_rebind_the_submitted_diagnosis_to_another_case(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        case = self.case
+        for ref, subscriber, revision, original in (
+            ("OC-MOCK-FLU-000002", case["subscriber_ref"], case["chart_revision"], ["Z23"]),
+            (self.ref, "BILLING-TEST-000002", case["chart_revision"], ["Z23"]),
+            (self.ref, case["subscriber_ref"], "stale", ["Z23"]),
+            (self.ref, case["subscriber_ref"], case["chart_revision"], ["I10"]),
+        ):
+            with self.subTest(ref=ref, subscriber=subscriber), patch(
+                "open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("Not linked")
+            ):
+                self.assertEqual(compare_mock_diagnoses(ref, subscriber, revision, original),
+                                 {"status": "unavailable", "current": []})
+
+
+class DocumentationHoldTest(TestCase):
+    def setUp(self):
+        from datetime import timezone
+
+        self.visit = "visit-" + "1" * 64
+        self.ref = registry_flu_encounter_reference(self.visit, "2026-11-26", "09:10", "BILLING-TEST-000001")
+        self.now = NOW.replace(tzinfo=timezone.utc)
+        self.deadline = "2026-11-26T03:32:00-07:00"
+
+    def hold(self, deadline=None, now=None):
+        from open_practice.documentation import documentation_hold
+
+        return documentation_hold(self.ref, deadline, now=now or self.now)
+
+    def test_unsigned_visit_waits_through_the_deadline_then_clears_only_on_signature(self):
+        from datetime import timedelta
+
+        unsigned = read_mock_response(self.ref)
+        unsigned["payload"]["documentation_final"] = {"final": False}
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=unsigned):
+            self.assertEqual(self.hold(self.deadline), {
+                "status": "unsigned", "deadline_at": "2026-11-26T10:32:00Z", "remaining_seconds": 120,
+            })
+            for elapsed, remaining in [(1, 119), (119, 1), (120, 0), (900, 0)]:
+                hold = self.hold(self.deadline, self.now + timedelta(seconds=elapsed))
+                self.assertEqual((hold["status"], hold["remaining_seconds"]), ("unsigned", remaining))
+        self.assertIsNone(self.hold(self.deadline))
+
+    def test_never_infers_a_filing_period_or_treats_a_naive_timestamp_as_utc(self):
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=TimeoutError("private")):
+            for bad in (None, "", 42, "2026-12-01", "2026-12-01T10:00:00", "2026-02-30T10:00:00Z"):
+                with self.subTest(bad=bad):
+                    self.assertEqual(self.hold(bad), {
+                        "status": "unavailable", "deadline_at": None, "remaining_seconds": None,
+                    })
+
+    def test_missing_signer_or_bad_signature_never_allows_billing(self):
+        for signature in (None, {"final": True}, {"final": True, "signer_ref": "  ", "signed_at": self.deadline},
+                          {"final": True, "signer_ref": "PRIVATE", "signed_at": "not-a-time"}):
+            msg = read_mock_response(self.ref)
+            msg["payload"]["documentation_final"] = signature
+            with patch("open_practice.mock_openchart.read_mock_response", return_value=msg):
+                self.assertEqual(self.hold(self.deadline)["status"], "unsigned")
+                with self.assertRaises(ValueError):
+                    read_mock_billing_facts(self.ref)
+
+    def test_only_the_expected_signed_encounter_can_be_used(self):
+        for field, value in (("issuer", "other"), ("link_id", "unrelated"), ("subject", {}), ("payload", None),
+                             ("payload", {"result": "no_billable_facts"})):
+            msg = read_mock_response(self.ref)
+            msg[field] = value
+            with self.subTest(field=field), patch("open_practice.mock_openchart.read_mock_response", return_value=msg):
+                self.assertEqual(self.hold(self.deadline)["status"], "unavailable")
+                with self.assertRaises(ValueError):
+                    read_mock_billing_facts(self.ref)
+
+    def test_site_unsigned_fixture_blocks_a_previously_approved_case_and_only_that_encounter(self):
+        import sys
+        from types import SimpleNamespace
+
+        case = sample_flu_case("60")
+        ref = case["chart_encounter_ref"]
+        conf = {"open_practice_novitas_test": 1, "open_practice_mock_unsigned_encounters": [ref]}
+        with patch.dict(sys.modules, frappe=SimpleNamespace(conf=conf)):
+            self.assertFalse(read_mock_response(ref)["payload"]["documentation_final"]["final"])
+            self.assertIsNone(self.hold(self.deadline))
+            with self.assertRaisesRegex(ValueError, "finalized, signed"):
+                build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW)
+            conf["open_practice_mock_unsigned_encounters"] = []
+            self.assertIn(b"HI*ABK:Z23~", build_test_batch(FLU_SETTINGS, [case], control_number=1, now=NOW))
+
+    def test_patient_report_or_unknown_signer_cannot_make_a_mock_visit_billable(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        ref = "OC-MOCK-FLU-000001"
+        approved = read_mock_billing_facts(ref)
+        for path, field, value in (
+            (("documentation_final",), "signer_ref", "OC-PATIENT-000001"),
+            (("documentation_final",), "signer_ref", "UNKNOWN"),
+            (("conditions", 0), "patient_reported", True),
+            (("conditions", 0), "verification_status", "unconfirmed"),
+            (("conditions", 0), "category", "problem-list-item"),
+            (("encounter",), "note", "PRIVATE"),
+            (("encounter", "period"), "text", "PRIVATE"),
+            (("conditions", 0, "code"), "display", "PRIVATE"),
+            (("documentation_final",), "note", "PRIVATE"),
+        ):
+            with self.subTest(path=path, field=field):
+                response = read_mock_response(ref)
+                target = response["payload"]
+                for key in path:
+                    target = target[key]
+                target[field] = value
+                with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+                    with self.assertRaises(ValueError) as rejected:
+                        read_mock_billing_facts(ref)
+                    self.assertNotIn("PRIVATE", str(rejected.exception))
+                    comparison = compare_mock_diagnoses(ref, approved.subscriber_ref, approved.revision, ["Z23"])
+                    self.assertEqual(comparison, {"status": "unavailable", "current": []})

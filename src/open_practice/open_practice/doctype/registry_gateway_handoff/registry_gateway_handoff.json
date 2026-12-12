@@ -1,0 +1,84 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Gateway Handoff",
+  "module": "Open Practice",
+  "engine": "InnoDB",
+  "autoname": "hash",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "duplicate_patient",
+    "staying_patient",
+    "effective_on",
+    "owner_roster",
+    "binding_event",
+    "request_intent",
+    "request_digest",
+    "revocation_intent",
+    "revocation_digest"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "duplicate_patient",
+      "fieldtype": "Link",
+      "label": "Retired patient",
+      "options": "Registry Patient Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "staying_patient",
+      "fieldtype": "Link",
+      "label": "Staying patient",
+      "options": "Registry Patient Role",
+      "reqd": 1
+    },
+    {
+      "fieldname": "effective_on",
+      "fieldtype": "Date",
+      "label": "Retirement effective date",
+      "reqd": 1
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Assigned roster entry",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "binding_event",
+      "fieldtype": "Data",
+      "label": "Protected binding audit event",
+      "reqd": 1
+    },
+    {
+      "fieldname": "request_intent",
+      "fieldtype": "Data",
+      "label": "Replacement intent"
+    },
+    {
+      "fieldname": "request_digest",
+      "fieldtype": "Data",
+      "label": "Replacement decision digest"
+    },
+    {
+      "fieldname": "revocation_intent",
+      "fieldtype": "Data",
+      "label": "Revocation intent"
+    },
+    {
+      "fieldname": "revocation_digest",
+      "fieldtype": "Data",
+      "label": "Revocation decision digest"
+    }
+  ],
+  "permissions": []
+}

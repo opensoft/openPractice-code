@@ -1,0 +1,30 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Audit Value",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "ciphertext"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "reqd": 1,
+      "options": "Registry Practice",
+      "search_index": 1
+    },
+    {
+      "fieldname": "ciphertext",
+      "fieldtype": "Long Text",
+      "label": "Ciphertext",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

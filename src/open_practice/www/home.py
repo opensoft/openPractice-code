@@ -10,6 +10,7 @@ from open_practice.frappe_keycloak import configuration
 from open_practice.frappe_practice_onboarding import ROLE as ADMIN_ROLE
 from open_practice.frappe_session_desk import ROLE as SCHEDULER_ROLE, enabled
 from open_practice.www.my_practices import visible_practices
+from open_practice.www.registry_staff import installed as registry_staff_installed
 
 
 no_cache = 1
@@ -45,3 +46,6 @@ def get_context(context):
     context.can_setup = ADMIN_ROLE in roles
     context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles
+    context.patient_registry = registry_staff_installed() and frappe.db.exists(
+        "Registry Roster Binding", {"user": user, "active": 1, "actor_kind": "human"}
+    )

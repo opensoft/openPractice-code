@@ -1,0 +1,236 @@
+"""Isolated EB-15 bridge for the synthetic Desk controllers.
+
+The test installation supplies ClinicalChanges in server request context. All
+participating writers serialize against its journal. No transport, credential,
+chart pointer or journal is selected by the browser.
+"""
+
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+
+from open_practice.billing import _payer_sex
+from open_practice.claim_follow_up import Submission
+from open_practice.registry.patients import parse_identity
+from open_practice.test_subscriber_roster import get_test_subscriber
+from open_practice.mock_openchart import _linked_patient, read_mock_billing_facts, read_mock_source
+from open_practice.registry.clinical_changes import CAPTURE, REVIEW, SUBMIT, ClinicalChanges
+from open_practice.registry.context import RegistryAccessDenied
+from open_practice.registry.tokens import canonical_json
+from open_practice.registry.transport import ApiFault
+
+
+OPTION = "open_practice_mock_clinical_review"
+STAMP = "clinical_review_sha256"
+HELD = "This charge needs clinical review before release."
+
+
+def _journal():
+    import frappe
+
+    config = frappe.conf
+    changes = getattr(frappe.local, "clinical_changes", None)
+    if (config.get("open_practice_novitas_test") != 1 or config.get(OPTION) != 1
+            or "open_practice_mock_clinical_facts" not in config or not isinstance(changes, ClinicalChanges)
+            or changes.links.session()[0] != frappe.session.user
+            or config.get("open_practice_novitas_registry") is not None
+            or config.get("open_practice_novitas_roster_mode", "rehearsal") != "rehearsal"):
+        # The isolated mock link uses a synthetic subscriber, never a registry patient ID.
+        raise RegistryAccessDenied()
+    return changes
+
+
+def _tracked(case):
+    import frappe
+
+    return bool(case.get(STAMP)) or (case.get("charge_source") != "Manual" and OPTION in frappe.conf)
+
+
+def _authorized_link(changes, reference, capability):
+    link = _linked_patient(reference)
+    patient = changes.active_patient(link, capability)
+    try:
+        identity = parse_identity(patient["legal_name"], patient["birth_date"])
+        _payer_sex(get_test_subscriber(link.practice_patient[2]), {
+            "legal_name_key": identity["match_key"], "birth_date": identity["birth_date"],
+            "administrative_sex": patient["administrative_sex"],
+        })
+    except (KeyError, ValueError):
+        raise RegistryAccessDenied() from None
+    return link
+
+
+def _check(changes, case, *, capture=False):
+    reference = case["chart_encounter_ref"]
+    expected = _authorized_link(changes, reference, CAPTURE if capture else SUBMIT)
+    facts, message, link = read_mock_source(reference)
+    if link != expected or case.get("charge_source") == "Manual":
+        raise RegistryAccessDenied()
+    if not capture and (
+        facts.subscriber_ref != case["subscriber_ref"] or facts.revision != case["chart_revision"]
+        or str(facts.service_date) != str(case["service_date"])
+    ):
+        raise RegistryAccessDenied()
+    payload = message["payload"]
+    lines = [[row.get("procedure_code"), str(row.get("units")), str(Decimal(str(row.get("charge"))).normalize()),
+              row.get("modifiers") or "", str(row.get("diagnosis_pointers") or "")]
+             for row in case["charges"]]
+    procedures = [p["id"] for p in payload.get("procedures", [])]
+    if procedures and [(line[0], line[1]) for line in lines] != [(code, str(qty)) for code, qty in facts.procedures]:
+        raise RegistryAccessDenied()
+    inputs = [reference, facts.revision, case.get("source_appointment") or "", case.get("place_of_service") or "", lines]
+    binding = changes.check_charge(link, case["name"], payload, procedures or [None] * len(lines), inputs,
+                                   case.get(STAMP), capture=capture)
+    return facts, binding
+
+
+@contextmanager
+def _locked():
+    import frappe
+
+    frappe.flags.disable_traceback = True
+    try:
+        changes = _journal()
+        with changes.store.transaction():
+            yield changes
+            if _journal() is not changes:
+                raise RegistryAccessDenied()
+    except (ApiFault, RegistryAccessDenied, InvalidOperation):
+        frappe.throw(HELD)
+
+
+def capture(case):
+    if _tracked(case):
+        with _locked() as changes:
+            facts, binding = _check(changes, case, capture=True)
+            return facts, binding[2]
+    return read_mock_billing_facts(case["chart_encounter_ref"]), None
+
+
+@contextmanager
+def comparing(case):
+    """An ended link can still identify a submission, but cannot authorize a current read."""
+    if not _tracked(case):
+        yield True
+        return
+    try:
+        changes = _journal()
+    except RegistryAccessDenied:
+        yield False
+        return
+    with changes.store.transaction():
+        try:
+            link = _authorized_link(changes, case.chart_encounter_ref, REVIEW)
+            allowed = link.practice_patient[2] == case.subscriber_ref
+        except (ApiFault, RegistryAccessDenied, ValueError):
+            allowed = False
+        yield allowed
+
+
+@contextmanager
+def releasing(cases):
+    """Keep the withdrawal lock through validation and creation of both frozen records."""
+    selected = [case for case in cases if _tracked(case)]
+    if not selected:
+        yield None
+        return
+    with _locked() as changes:
+        for case in selected:
+            _check(changes, case)
+        yield _commitment(selected)
+
+
+def _commitment(cases):
+    return sha256(canonical_json(sorted((c["name"], c[STAMP]) for c in cases))).hexdigest()
+
+
+@contextmanager
+def before_upload(batch, *, portal_reference=None):
+    """Recheck a frozen file until the first portal reference. Historical reads stay independent."""
+    import frappe
+
+    if batch.portal_reference:
+        if batch.upload_file_sha256 != batch.file_sha256:
+            frappe.throw("The recorded transmission does not match this submission.")
+        yield
+        return
+    commitment = json.loads(batch.frozen_billing).get(STAMP)
+    if not commitment:
+        if frappe.db.exists("OpenPractice Billing Case", {"claim_batch": batch.name, STAMP: ["is", "set"]}):
+            frappe.throw(HELD)
+        yield
+        return
+    with _locked() as changes:
+        rows = frappe.get_all("OpenPractice Billing Case",
+                              filters={"claim_batch": batch.name, STAMP: ["is", "set"]}, fields=["name", STAMP])
+        if not rows or _commitment(rows) != commitment:
+            raise RegistryAccessDenied()
+        for row in rows:
+            case = frappe.get_doc("OpenPractice Billing Case", row.name, for_update=True)
+            case.check_permission("read")
+            if case.docstatus != 1 or case.claim_batch != batch.name or case.get(STAMP) != row[STAMP]:
+                raise RegistryAccessDenied()
+            _, binding = _check(changes, case.as_dict())
+            if portal_reference:
+                changes.store.mark_submitted(*binding, batch.name)
+                receipt = Submission.recorded(batch.name, batch.file_sha256, batch.phi_snapshot_ref, portal_reference)
+                changes.store.record_upload(binding[0], case.name, receipt)
+        yield
+
+
+def review(case, work_id=None, action=None):
+    import frappe
+
+    try:
+        changes = _journal()
+        link = _linked_patient(case.chart_encounter_ref)
+        if (case.docstatus not in (0, 1) or not case.get(STAMP) or case.charge_source == "Manual"
+                or link.practice_patient[2] != case.subscriber_ref):
+            raise RegistryAccessDenied()
+        binding = (case.name, case.get(STAMP), case.claim_batch, case.chart_encounter_ref)
+
+        @contextmanager
+        def verified():
+            from .open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import case_submission
+
+            yield case_submission(case)
+            frappe.only_for("OpenPractice Test Biller")
+            frappe.only_for("OpenPractice Billing Evidence")
+            case.check_permission("read")
+            if changes is not _journal():
+                raise RegistryAccessDenied()
+
+        if work_id is not None or action is not None:
+            if case.docstatus != 1 or not case.claim_batch:
+                raise RegistryAccessDenied()
+            changes.decide(link.link_id, work_id, action, binding=binding, verify_upload=verified)
+            return {"status": "recorded"}
+        items = changes.work(link.link_id, binding=binding, verify_upload=verified)
+        if items:
+            return {k: items[0][k] for k in ("id", "kind", "reason", "actions", "decision")}
+        return {"status": "none"}
+    except (ApiFault, RegistryAccessDenied, ValueError):
+        frappe.throw("This clinical review is unavailable.", frappe.PermissionError)
+
+
+@contextmanager
+def assigned_requests(receipt):
+    """Resolve the cases on the server and disclose only the biller's own work."""
+    import frappe
+
+    changes = _journal()
+    with changes.follow_ups(receipt) as rows:
+        for item in rows:
+            case = frappe.get_doc("OpenPractice Billing Case", item["case"])
+            case.check_permission("read")
+            link = item.pop("link")
+            if (case.docstatus != 1 or case.name != item["case"] or case.claim_batch != receipt.batch
+                    or case.charge_source == "Manual" or case.get(STAMP) != item.pop("stamp")
+                    or case.chart_encounter_ref != item.pop("encounter")
+                    or _linked_patient(case.chart_encounter_ref) != link
+                    or case.subscriber_ref != link.practice_patient[2]):
+                raise RegistryAccessDenied()
+        yield rows
+        if changes is not _journal():
+            raise RegistryAccessDenied()

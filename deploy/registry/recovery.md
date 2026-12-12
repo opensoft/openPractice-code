@@ -1,0 +1,100 @@
+# Registry restore in quarantine
+
+Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
+
+## Checkpoint and backup
+
+Record the trusted sequence and digest for each practice from a healthy source. Keep the record and the independent audit journal outside the database backup. Store the original registry audit key and the database backup key separately in the site's approved secret store. A checkpoint taken from a restored copy cannot establish the current head.
+
+For a mounted audit key, set `registry_audit_key_file` to the absolute path supplied by the site's approved secret store. Mount the original 32-byte key as one line of 64 hexadecimal characters. On Unix, use a private read mode such as `0400` or `0440` with an approved reader group. The configured file takes precedence over an existing inline `registry_audit_key`, and a missing or invalid file stops audit and token operations.
+
+Check the runtime key source and private journal access from the site operator's Bench session. The command returns status only. Verify the journal's independent persistence through the approved storage configuration and recovery rehearsal.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.audit.verify_audit_configuration
+```
+
+```sh
+bench --site "$source_site" execute open_practice.registry.audit.verified_checkpoint \
+  --kwargs '{"practice_id":"practice-reference"}'
+```
+
+Before taking a full native Frappe backup, check the source site's backup encryption setting and key. For new native backups, use a randomly generated 32-byte key encoded as 64 hexadecimal characters. Frappe v15 passes the key as a GnuPG command argument. The preflight rejects values the native command can misinterpret, including a leading dash. Keep the original key for any prior protected backups.
+
+~~~sh
+bench --site "$source_site" execute open_practice.registry.recovery.check_database_backup_settings
+~~~
+
+Run native backup in private staging storage. Before transferring the database dump, authenticate its output with the configured key. The Bench command returns verification status and discards decrypted bytes. Use only verified output for transfer or recovery. Keep the configuration backup in separately approved storage because it can contain credentials. The pinned rehearsal imports the encrypted database backup into a synthetic site and verifies that Frappe reseals it after import.
+
+~~~sh
+bench --site "$source_site" execute open_practice.registry.recovery.verify_database_backup_encryption \
+  --kwargs '{"path":"/approved/private-staging/database-enc.sql.gz"}'
+~~~
+
+## Provision a registrar for a bound practice
+
+Use offline Bench on the serving source after the practice approves the named registrar and primary office. Confirm the practice's approval through its operating procedure. Supply the opaque approval reference and the two distinct active human roster references in the bound practice. The site operator runs this command through the existing privileged shell. A practice setup login does not authorize provisioning.
+
+For a practice without audit history, run `bench --site "$source_site" execute open_practice.registry.audit.initialize_practice_anchor --kwargs '{"practice_id":"practice-reference"}'` on the source before granting access. The provisioning command grants practice-wide patient search for duplicate checks and limits patient registration, reading, updates, deactivation and reactivation to the primary office. It commits the grant rows with one anchored operator event. The event binds the approval reference by keyed digest and records the approver, registrar and issued grant IDs. Retry with the same approval to recover the same receipt. A replay refuses a changed or revoked grant.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.registrar_provisioning.provision_registrar \
+  --kwargs '{"practice_id":"practice-reference","registrar_roster":"registrar-roster-reference","operator_roster":"approver-roster-reference","approval_ref":"approval-reference"}'
+```
+
+## Record a staff-grant revocation
+
+An authorized site operator may deactivate an existing grant from offline Bench. Use the opaque grant reference and the named approver's active human roster reference in the same practice. Verify the approval through the practice's operating procedure before invoking the command. The journal stores the grant and roster references and a keyed scope commitment. A retry reconciles the existing event with the independent journal.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.protective_effects.revoke_grant \
+  --kwargs '{"practice_id":"practice-reference","grant_id":"grant-reference","operator_roster":"approver-roster-reference"}'
+```
+
+The registry records a delivery hold automatically when a contact decision opens or reopens work. The independent journal records the work scope, channel category, and hold decision. It omits destinations and contact reference inputs.
+
+## Attest legacy holds on the trusted source
+
+For a practice with work that predates signed work commitments, reconcile that work on the approved source. Use its independently recorded current checkpoint and the named operator's active human roster reference. Run this command through offline Bench with ingress and workers closed.
+
+```sh
+bench --site "$source_site" execute open_practice.registry.recovery.capture_legacy_inventory \
+  --kwargs '{"practice_id":"practice-reference","operator_roster":"operator-roster-reference","expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}'
+```
+
+The command checks existing commitments before signing the uncovered inventory. It records only opaque identifiers and keyed digests. Save the resulting head independently as part of the trusted recovery checkpoints. Retrying with the same source head and operator reconciles an interrupted publication without a second inventory event. A quarantined restore cannot attest its own inventory.
+
+## Replay registry protections
+
+Supply the independently recorded checkpoint for the exact practice. On the isolated site, configure its original registry audit key and a protected path to the independent journal. Invoke the replay from a dedicated offline Bench process.
+
+```sh
+bench --site "$restore_site" execute open_practice.registry.recovery.replay_registry \
+  --kwargs '{"practice_id":"practice-reference","expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}'
+```
+
+The command checks the trusted head and the entire supported audit suffix before making changes. Run the complete migration on the isolated site before replaying. The bench rehearsal injects a migration failure, verifies quarantine, and retries migration. Replay applies signed removal inventories, deactivates signed grants, and restores open delivery work with any stale channel approval cleared. It preserves the original event sequence and verifies the audit chain and protective state before committing. An identical rerun reports empty lists of newly applied events. Quarantine stays active after success.
+
+## Verify all restored practices
+
+Split decisions, charge reconciliation, owner notice delivery attempts, and recorded EHR and gateway intents publish signed work commitments. The journal contains opaque work references and keyed digests. Service dates, destinations, receipts, and other protected details stay in the encrypted database. If the earlier dump predates those database writes, use a newer trusted encrypted recovery point or the site's approved MariaDB point-in-time recovery procedure. Re-run verification against the independent source heads after the import. Repairing a held row from journal metadata alone cannot restore its protected evidence.
+
+```sh
+bench --site "$restore_site" execute open_practice.registry.recovery.verify_recovery_ready \
+  --kwargs '{"checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
+```
+
+Supply a source head for every restored registry practice, including inactive practices. The readback checks exact audit and work state, requires coverage of the full supported work inventory, and makes no changes. A missing checkpoint, inventory mismatch, incomplete journal, or unknown intervening operation keeps the site in quarantine.
+
+## Apply an approved release
+
+The site operator verifies current authorization and delivery restrictions while ingress and workers remain closed. Record the release decision in the approved change record. From offline Bench, pass that record's opaque reference and the complete independently recorded source checkpoints.
+
+```sh
+bench --site "$restore_site" execute open_practice.registry.recovery.release_recovery \
+  --kwargs '{"approval_ref":"approved-change-reference","checkpoints":{"practice-reference":{"expected_sequence":247,"expected_digest":"replace-with-the-independently-recorded-64-character-digest"}}}'
+```
+
+The command rechecks every practice under its database and journal locks and atomically installs a signed release receipt on this site. The receipt binds the release reference to the verified checkpoints. Resume permitted access after verifying the released site. The isolated rehearsal uses synthetic staff and an inert worker task. Outbound integration workers require their own recovery evidence and approval.
+

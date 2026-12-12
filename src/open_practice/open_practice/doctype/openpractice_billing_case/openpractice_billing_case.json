@@ -4,14 +4,25 @@
   "module": "Open Practice",
   "engine": "InnoDB",
   "field_order": [
+    "charge_source",
     "chart_encounter_ref",
+    "manual_visit_ref",
     "source_appointment",
     "subscriber_ref",
     "service_date",
     "place_of_service",
+    "manual_final",
+    "manual_diagnoses",
+    "manual_reason",
+    "manual_actor",
+    "manual_at",
+    "manual_digest",
     "diagnosis_count",
     "chart_revision",
+    "clinical_review_sha256",
     "synthetic_roster_sha256",
+    "registry_binding_sha256",
+    "registry_coverage_sha256",
     "coverage_verified",
     "charges",
     "claim_batch",
@@ -26,13 +37,36 @@
   ],
   "fields": [
     {
+      "fieldname": "charge_source",
+      "label": "Charge source",
+      "fieldtype": "Select",
+      "options": "Chart\nManual",
+      "default": "Chart",
+      "in_list_view": 1,
+      "read_only_depends_on": "eval:!doc.__islocal",
+      "description": "Use Manual only for a signed superbill without a linked EHR or a linked chart that cannot supply billing details."
+    },
+    {
       "fieldname": "chart_encounter_ref",
       "label": "Chart encounter reference",
       "fieldtype": "Data",
-      "reqd": 1,
+      "depends_on": "eval:doc.charge_source!='Manual'",
+      "mandatory_depends_on": "eval:doc.charge_source!='Manual'",
       "unique": 1,
       "in_list_view": 1,
       "description": "Use OC-MOCK for office visits or OC-MOCK-FLU for flu administration, numbered 000001 through 000025."
+    },
+    {
+      "fieldname": "manual_visit_ref",
+      "label": "Visit reference",
+      "fieldtype": "Data",
+      "unique": 1,
+      "length": 140,
+      "description": "Enter a unique synthetic superbill reference or the unsupported mock encounter reference. Leave names and notes out.",
+      "mandatory_depends_on": "eval:doc.charge_source=='Manual'",
+      "read_only_depends_on": "eval:doc.charge_source!='Manual' || !!doc.source_appointment || !doc.__islocal",
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
     },
     {
       "fieldname": "source_appointment",
@@ -46,15 +80,16 @@
       "fieldname": "subscriber_ref",
       "label": "Billing subscriber reference",
       "fieldtype": "Data",
-      "read_only": 1
+      "read_only_depends_on": "eval:doc.charge_source!='Manual' || !!doc.source_appointment || !doc.__islocal",
+      "mandatory_depends_on": "eval:doc.charge_source=='Manual'"
     },
     {
       "fieldname": "service_date",
       "label": "Service date",
       "fieldtype": "Date",
-      "reqd": 0,
       "in_list_view": 1,
-      "read_only": 1
+      "read_only_depends_on": "eval:doc.charge_source!='Manual' || !!doc.source_appointment || !doc.__islocal",
+      "mandatory_depends_on": "eval:doc.charge_source=='Manual'"
     },
     {
       "fieldname": "place_of_service",
@@ -62,6 +97,54 @@
       "fieldtype": "Select",
       "options": "\n01\n11\n60",
       "description": "Select 01 (pharmacy) or 60 (mass immunization center) for a flu test. Office cases default to 11."
+    },
+    {
+      "fieldname": "manual_final",
+      "label": "I verified that a clinician signed the final documentation for this visit",
+      "fieldtype": "Check",
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_diagnoses",
+      "label": "ICD-10-CM codes in diagnosis order",
+      "fieldtype": "Data",
+      "description": "Enter codes separated by commas. Use this order for service line pointers.",
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_reason",
+      "label": "Reason for manual entry",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_actor",
+      "label": "Entered by",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_at",
+      "label": "Entry time (UTC)",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
+    },
+    {
+      "fieldname": "manual_digest",
+      "label": "Manual entry digest",
+      "fieldtype": "Data",
+      "read_only": 1,
+      "hidden": 1,
+      "depends_on": "eval:doc.charge_source=='Manual'",
+      "no_copy": 1
     },
     {
       "fieldname": "diagnosis_count",
@@ -78,8 +161,32 @@
       "no_copy": 1
     },
     {
+      "fieldname": "clinical_review_sha256",
+      "label": "Clinical review binding",
+      "fieldtype": "Data",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
       "fieldname": "synthetic_roster_sha256",
       "label": "Approved synthetic roster digest",
+      "fieldtype": "Data",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "registry_binding_sha256",
+      "label": "Approved synthetic registry binding digest",
+      "fieldtype": "Data",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "registry_coverage_sha256",
+      "label": "Approved registry coverage version digest",
       "fieldtype": "Data",
       "hidden": 1,
       "read_only": 1,
@@ -96,12 +203,13 @@
       "label": "Service lines",
       "fieldtype": "Table",
       "options": "OpenPractice Billing Charge",
-      "reqd": 1
+      "mandatory_depends_on": "eval:doc.charge_source!='Manual' || doc.docstatus==1"
     },
     {
       "fieldname": "claim_batch",
       "label": "Released claim batch",
       "fieldtype": "Data",
+      "search_index": 1,
       "read_only": 1,
       "in_list_view": 1
     },

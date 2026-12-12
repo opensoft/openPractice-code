@@ -12,7 +12,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from open_practice.npi_registry import NPI_PATTERN, RegistryUnavailable, lookup_facility, search_facilities
-from open_practice.session_desk_staffing import STAFFING_ROUTE, staffing_date, staffing_report, visit_type
+from open_practice.session_desk_staffing import (
+    STAFFING_ROUTE, capture_staffing_windows, staffing_date, staffing_report, visit_type,
+)
 
 
 STAGES = ("scheduled", "available", "ready", "started", "ended", "wrapped")
@@ -100,6 +102,9 @@ APPOINTMENT_TABLE = """
         location TEXT NOT NULL,
         mode TEXT NOT NULL,
         visit_type TEXT NOT NULL DEFAULT 'standard',
+        staffing_windows TEXT,
+        staffing_first_day TEXT,
+        staffing_last_day TEXT,
         day TEXT NOT NULL,
         time TEXT NOT NULL,
         events TEXT NOT NULL,
@@ -150,6 +155,8 @@ def _facility(row):
 
 def _appointment(row):
     result = dict(row)
+    for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+        result.pop(field, None)
     hospital_pos_code = result.pop("hospital_pos_code")
     result["pos_code"] = (
         HOME_POS_CODE if result["location_kind"] == "home"
@@ -256,6 +263,17 @@ def _site_values(values, existing):
     return {"legal_name": legal_name, "npi": npi, **_address_values(details, optional=True)}
 
 
+def local_booking_minute(value):
+    """Return the wall minute for a canonical or previously stored offset time."""
+    try:
+        parsed = time.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.isoformat(timespec="minutes") != value:
+        return None
+    return parsed.replace(tzinfo=None).isoformat(timespec="minutes")
+
+
 def _location_reference(value, kind):
     return isinstance(value, str) and re.fullmatch(rf"{kind}-[0-9a-f]{{32}}", value)
 
@@ -344,8 +362,12 @@ class SessionDesk:
                     SELECT id, patient, location, mode, day, time, events FROM appointments_previous
                 """)
                 connection.execute("DROP TABLE appointments_previous")
-            elif "visit_type" not in appointment_columns:
-                connection.execute("ALTER TABLE appointments ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'standard'")
+            else:
+                if "visit_type" not in appointment_columns:
+                    connection.execute("ALTER TABLE appointments ADD COLUMN visit_type TEXT NOT NULL DEFAULT 'standard'")
+                for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+                    if field not in appointment_columns:
+                        connection.execute(f"ALTER TABLE appointments ADD COLUMN {field} TEXT")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS appointment_members (
                     appointment_id INTEGER NOT NULL REFERENCES appointments(id),
@@ -378,9 +400,14 @@ class SessionDesk:
     def staffing(self, day, read_evidence=None):
         with closing(self.connect()) as connection:
             rows = connection.execute("""
-                SELECT id AS name, location, day, time AS slot, visit_type FROM appointments
-                WHERE day BETWEEN ? AND ? AND visit_type != 'standard'
-            """, ((day - timedelta(days=1)).isoformat(), day.isoformat())).fetchall()
+                SELECT id AS name, location, day, time AS slot, visit_type, staffing_windows FROM appointments
+                WHERE (staffing_first_day <= :day AND staffing_last_day >= :day)
+                   OR (staffing_first_day IS NULL AND (
+                        COALESCE(staffing_windows, '') NOT IN ('', '[]')
+                        OR (COALESCE(staffing_windows, '') = ''
+                            AND day BETWEEN :previous AND :day AND visit_type != 'standard')
+                   ))
+            """, {"day": day.isoformat(), "previous": (day - timedelta(days=1)).isoformat()}).fetchall()
         return staffing_report(rows, day, read_evidence)
 
     def patients(self):
@@ -576,7 +603,8 @@ class SessionDesk:
         if not isinstance(location, str) or mode not in ("in-person", "telemedicine"):
             raise ValueError("Choose a location and visit mode.")
         try:
-            if date.fromisoformat(day).isoformat() != day or time.fromisoformat(slot).isoformat(timespec="minutes") != slot:
+            minute = local_booking_minute(slot)
+            if date.fromisoformat(day).isoformat() != day or not minute or minute != slot:
                 raise ValueError
         except (TypeError, ValueError):
             raise ValueError("Enter a valid appointment date and time.") from None
@@ -588,15 +616,26 @@ class SessionDesk:
                 return self._book_group(connection, values, (location, mode, day, slot), visit)
             patient = self._ensure_patient(connection, values)
             self._book_location(connection, patient, location, values)
-            booking = (patient, location, mode, day, slot)
-            connection.execute("""
-                INSERT INTO appointments (patient, location, mode, day, time, visit_type, events)
-                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (patient, location, mode, day, time) DO NOTHING
-            """, (*booking, visit, json.dumps([_event("scheduled")])))
-            row = connection.execute(
-                APPOINTMENT_SELECT + " WHERE a.patient = ? AND a.location = ? AND a.mode = ? AND a.day = ? AND a.time = ?",
-                booking,
-            ).fetchone()
+            candidates = connection.execute(
+                APPOINTMENT_SELECT
+                + " WHERE a.patient = ? AND a.location = ? AND a.mode = ? AND a.day = ? AND a.time LIKE ?",
+                (patient, location, mode, day, f"{slot}%"),
+            )
+            matches = [row for row in candidates if local_booking_minute(row["time"]) == slot]
+            if len(matches) > 1:
+                raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
+            if matches:
+                row = matches[0]
+            else:
+                appointment_id = connection.execute("""
+                    INSERT INTO appointments (patient, location, mode, day, time, visit_type,
+                        staffing_windows, staffing_first_day, staffing_last_day, events)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (patient, location, mode, day, slot, visit, *capture_staffing_windows(visit, day, slot),
+                      json.dumps([_event("scheduled")]))).lastrowid
+                row = connection.execute(
+                    APPOINTMENT_SELECT + " WHERE a.id = ?", (appointment_id,),
+                ).fetchone()
             if row["visit_type"] != visit:
                 raise TransitionConflict("This appointment is already booked. Open a new appointment to change it.")
             return _appointment(row)
@@ -645,9 +684,13 @@ class SessionDesk:
         ).fetchone()
         if appointment is None:
             appointment_id = connection.execute("""
-                INSERT INTO appointments (group_reference, group_name, location, mode, day, time, visit_type, events)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (reference, name, *slot, visit, json.dumps([_event("scheduled")]))).lastrowid
+                INSERT INTO appointments (
+                    group_reference, group_name, location, mode, day, time, visit_type,
+                    staffing_windows, staffing_first_day, staffing_last_day, events
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (reference, name, *slot, visit, *capture_staffing_windows(visit, *slot[2:]),
+                  json.dumps([_event("scheduled")]))).lastrowid
             connection.executemany("""
                 INSERT INTO appointment_members (appointment_id, patient, position) VALUES (?, ?, ?)
             """, ((appointment_id, patient, order) for order, patient in enumerate(patients)))
@@ -656,7 +699,11 @@ class SessionDesk:
             roster = [row["patient"] for row in connection.execute(
                 "SELECT patient FROM appointment_members WHERE appointment_id = ? ORDER BY position", (appointment_id,),
             )]
-            if tuple(appointment)[1:] != (name, *slot, visit) or roster != patients:
+            saved_slot = (appointment["location"], appointment["mode"], appointment["day"],
+                          local_booking_minute(appointment["time"]))
+            if (appointment["group_name"], saved_slot, appointment["visit_type"], roster) != (
+                name, slot, visit, patients,
+            ):
                 raise TransitionConflict("This group appointment is already booked. Open a new appointment to change it.")
         return _appointment(connection.execute(APPOINTMENT_SELECT + " WHERE a.id = ?", (appointment_id,)).fetchone())
 

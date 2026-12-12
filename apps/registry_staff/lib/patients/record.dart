@@ -1321,11 +1321,67 @@ class _PatientRecordState extends State<PatientRecord> {
     }
   });
 
+  Future<void> _reviewBirthDate(Record notice) async {
+    final current = record;
+    if (current == null || busy || !_can('ehr_reassert')) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Request another review?'),
+        content: Text(
+          "Confirm that ${patientName(current)}’s date of birth is "
+          "${current['birth_date']} and send the current demographics to "
+          "${notice['ehr_issuer']} for review?",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Send for review'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        record != current ||
+        busy ||
+        !_can('ehr_reassert'))
+      return;
+    if (recordScroll.hasClients) recordScroll.jumpTo(0);
+    await _operate(() async {
+      final result = await widget.api.call('reassert_ehr_birth_date', {
+        ..._subject,
+        'link_id': notice['link_id'],
+        'review_id': notice['review_id'],
+        'demographic_version': notice['version'],
+      });
+      if (result['status'] != 'queued') {
+        throw const RegistryFailure(
+          'Reload the record to check the review status.',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        savedMessage = 'Date of birth queued for EHR review.';
+        stale = true;
+      });
+      await _load(null, includeVersions);
+    });
+  }
+
   Widget _deliveryAlert(Record notice) {
     final (title, detail) = switch (notice['result']) {
       'identity_review' => (
         'Identity review required',
         'The EHR paused patient updates.',
+      ),
+      'hold_rejected' => (
+        'Date of birth needs review',
+        'The EHR could not confirm this date of birth. Check the date before correcting it or requesting another review.',
       ),
       'rejected' => (
         'EHR rejected an update',
@@ -1346,8 +1402,24 @@ class _PatientRecordState extends State<PatientRecord> {
       child: ListTile(
         leading: const Icon(Icons.info_outline),
         title: Text(title),
-        subtitle: Text(
-          "${notice['ehr_issuer']} · Version ${notice['version']}\n$detail",
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              "${notice['ehr_issuer']} · Version ${notice['version']}\n$detail",
+            ),
+            if (notice['result'] == 'hold_rejected' &&
+                _can('ehr_reassert') &&
+                notice['link_id'] is String &&
+                notice['review_id'] is String &&
+                notice['version'] is int)
+              TextButton(
+                onPressed: busy || editor != null
+                    ? null
+                    : () => _reviewBirthDate(notice),
+                child: const Text('Review date of birth'),
+              ),
+          ],
         ),
       ),
     );

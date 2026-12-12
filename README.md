@@ -250,8 +250,29 @@ No delivery takes place during an edit.
 SQLite supplies the journal and the browser intercepts the patient read.
 The fixture key lasts for the trial, including database reopen. Durable key
 custody, a Frappe adapter, scheduled date changes, a running worker and live
-EHR acceptance remain open. EB-08 covers resuming publication after review.
-There is no public method or live EHR credential in this test.
+EHR acceptance remain open. There is no public method or live EHR credential
+in this test.
+
+#### Resume demographic delivery after a review
+
+Use the same synthetic setup and run
+`python -m unittest discover -s tests/registry -p test_ehr_resumption.py`.
+The EB-08 cases use the same registry journal as the publication tests.
+An EHR reviewer compares a specific version. If another edit arrives before
+confirmation, the reviewed version applies first. The registry queues its
+current snapshot once if the applied version is missing or older. A changed
+date of birth goes through review again. Revocation cancels queued updates.
+
+After a rejected date of birth, staff can correct the date or explicitly
+request another review of the displayed value. In the local trial, correction
+uses `patient.update`. Reassertion also requires `patient.ehr.review`.
+The registry checks both grants, the link, the review and the current patient
+version. It reads the snapshot itself. The intercepted browser checks cancel,
+a concurrent edit, reload and the new review at both widths.
+
+This is an isolated contract rehearsal. The EHR comparison and receipt
+handling use synthetic stores. The link-only test journal cannot resume a
+registry hold. Use the publisher's review service for registry-backed links.
 
 #### Exercise the signed-visit contract locally
 

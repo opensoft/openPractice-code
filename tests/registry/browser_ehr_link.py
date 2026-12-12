@@ -35,15 +35,19 @@ def intercept(route, trial):
     body = request_payload(request.post_data_json, request.headers["content-type"].split(";")[0])
     if path == API + "read_patient":
         assert body["practice_id"] == "practice" and body["patient_id"] == "patient-1"
-        patient, _ = trial.patient("practice", "patient-1")
+        patient, version = trial.patient("practice", "patient-1")
         result = {k: patient[k] for k in ("patient_id", "revision", "legal_name", "birth_date",
                                          "administrative_sex", "active")}
-        result.update(contacts={}, coverages=[], staff_actions=[], facts_as_of=trial.day,
-                      ehr_delivery_alerts=trial.publisher().patient_alerts("patient-1"))
+        actions = ["ehr_reassert"] if {"patient.ehr.review", "patient.update"} <= trial.grant.capabilities else []
+        result.update(contacts={}, coverages=[], staff_actions=actions, facts_as_of=trial.day,
+                      ehr_delivery_alerts=trial.publisher().patient_alerts("patient-1", expected_version=version))
         return route.fulfill(json={"message": {"status": "ok", "result": result}},
                              headers={"Cache-Control": "no-store"})
     service = trial.service()
-    handle = {"preview_ehr_link": service.preview, "confirm_ehr_link": service.confirm}[path.removeprefix(API)]
+    if path == API + "reassert_ehr_birth_date":
+        handle = trial.publisher().reviews.reassert
+    else:
+        handle = {"preview_ehr_link": service.preview, "confirm_ehr_link": service.confirm}[path.removeprefix(API)]
     try:
         message = {"status": "ok", "result": handle(body)}
         status = 200
@@ -127,8 +131,39 @@ def exercise_delivery(browser, trial, width):
         for title in ("Identity review required", "EHR rejected an update", "EHR delivery needs follow-up"):
             expect(page.get_by_text(title, exact=False).first).to_be_visible()
         expect(page.get_by_text("never-send", exact=False)).to_have_count(0)
+    def button(label):
+        return page.get_by_role("button", name=label, exact=True)
+
+    key = one["link_id"]
+    refusal = trial.chart.decide(trial.chart.compare(key), "reject")
+    trial.publisher().reviews.receive(refusal, access=trial.chart.access("patient-1"))
+    trial.reopen()
+    page.reload()
+    expect(page.get_by_role("group", name=re.compile("^Date of birth needs review"))).to_be_visible()
+    button("Review date of birth").click()
+    expect(page.get_by_text("Confirm that Ana", exact=False).first).to_be_visible()
+    button("Cancel").click()
+    assert len(trial.links.queue()) == 3
+    button("Review date of birth").click()
+    trial.edit({"preferred_name": "Updated"})
+    button("Send for review").click()
+    expect(button("Reload patient record")).to_be_visible()
+    expect(button("Review date of birth")).to_have_count(0)
+    assert [job["link_id"] for job in trial.links.queue()].count(key) == 1
+    button("Reload patient record").click()
+    button("Review date of birth").click()
+    button("Send for review").click()
+    expect(page.get_by_text("Date of birth queued for EHR review.", exact=False).first).to_be_visible()
+    expect(button("Review date of birth")).to_have_count(0)
+    trial.reopen()
+    assert trial.publisher().drain(limit=5) == ["identity_review"]
+    assert trial.chart.holds[key]["review"] != refusal["payload"]["review_id"]
+    assert trial.chart.updates[-1]["payload"]["provenance"]["reason"] == "reassertion_after_hold_rejected"
+    page.reload()
+    expect(page.get_by_text("Identity review required", exact=False).first).to_be_visible()
     assert not errors
     page.close()
+    print(width, "rejected DOB, cancel, stale refusal, explicit reassertion and new review after reload passed")
     print(width, "held, rejected and exhausted delivery alerts on patient record survived reload")
 
 

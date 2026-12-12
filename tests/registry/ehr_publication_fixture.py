@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import json
+from threading import local
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -30,7 +31,16 @@ class PublicationJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS updates (
                 message_id TEXT PRIMARY KEY, link_id TEXT, version INTEGER, sealed BLOB,
                 state TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, lease TEXT, expires INTEGER,
-                owner TEXT NOT NULL, UNIQUE(link_id, version)
+                owner TEXT NOT NULL, cause TEXT NOT NULL DEFAULT '', held_for TEXT,
+                UNIQUE(link_id, version, cause)
+            );
+            CREATE TABLE IF NOT EXISTS changed_fields (
+                practice TEXT, patient TEXT, version INTEGER, fields TEXT,
+                PRIMARY KEY (practice, patient, version)
+            );
+            CREATE TABLE IF NOT EXISTS hold_work (
+                link_id TEXT, review_id TEXT, versions TEXT, owner TEXT NOT NULL, resolution TEXT,
+                PRIMARY KEY (link_id, review_id)
             );
             CREATE TABLE IF NOT EXISTS acknowledgments (
                 message_id TEXT PRIMARY KEY, original TEXT, result TEXT, reason TEXT
@@ -50,16 +60,63 @@ class PublicationJournal(LinkJournal):
             ORDER BY links.rowid
         """, (route.practice_id, route.office_id, route.practice_issuer, patient)).fetchall()
 
-    def advance(self, practice, patient, expected):
+    def completed(self, key, review):
+        return bool(self.db.execute("""
+            SELECT 1 FROM link_events WHERE link_id=? AND review_id=? AND state IN ('active','revoked','superseded')
+        """, (key, review)).fetchone())
+
+    def mark_held(self, key, review):
+        self.db.execute("UPDATE updates SET held_for=? WHERE message_id=?", (review, key))
+
+    def review_versions(self, row):
+        rows = self.db.execute("""
+            SELECT version,held_for FROM updates JOIN dispatches USING(message_id,link_id,version)
+            WHERE link_id=? AND (held_for=? OR (held_for IS NULL AND state IN ('pending','sending','work')))
+        """, (row["link_id"], row["review_id"])).fetchall()
+        return ({r["version"] for r in rows if r["held_for"]},
+                {r["version"] for r in rows if not r["held_for"]})
+
+    def rejection(self, row):
+        return self.db.execute("""
+            SELECT 1 FROM hold_work WHERE link_id=? AND review_id=? AND resolution IS NULL
+        """, (row["link_id"], row["review_id"])).fetchone()
+
+    def reject(self, row, versions, owner):
+        self.db.execute("INSERT INTO hold_work VALUES (?,?,?,?,NULL)",
+                        (row["link_id"], row["review_id"], json.dumps(versions), owner))
+
+    def close_rejection(self, row, reason):
+        self.db.execute("""
+            UPDATE hold_work SET resolution=? WHERE link_id=? AND review_id=? AND resolution IS NULL
+        """, (reason, row["link_id"], row["review_id"]))
+
+    def rejected_rows(self, route, patient):
+        return self.db.execute("""
+            SELECT l.* FROM links l JOIN approvals p USING(link_id,message_id)
+              JOIN hold_work w USING(link_id,review_id)
+            WHERE p.practice_id=? AND p.office_id=? AND l.practice_issuer=? AND l.patient=?
+              AND l.state='identity_review' AND w.resolution IS NULL
+        """, (route.practice_id, route.office_id, route.practice_issuer, patient)).fetchall()
+
+    def changed_since(self, row, version):
+        changes = self.db.execute("""
+            SELECT fields FROM changed_fields WHERE practice=? AND patient=? AND version>?
+        """, (row["practice_id"], row["patient"], version))
+        return sorted({field for change in changes for field in json.loads(change["fields"])})
+
+    def advance(self, practice, patient, expected, fields):
         updated = self.db.execute("""
             UPDATE people SET version=version+1 WHERE practice=? AND patient=? AND version=?
         """, (practice, patient, expected))
         if updated.rowcount != 1:
             raise EhrRefusal("version_content_conflict")
 
-    def enqueue_update(self, message, sealed, owner):
-        self.db.execute("INSERT INTO updates (message_id,link_id,version,sealed,owner) VALUES (?,?,?,?,?)", (
-            message["message_id"], message["link_id"], message["payload"]["demographic_version"], sealed, owner,
+        self.db.execute("INSERT INTO changed_fields VALUES (?,?,?,?)",
+                        (practice, patient, expected + 1, json.dumps(fields)))
+
+    def enqueue_update(self, message, sealed, owner, cause):
+        self.db.execute("INSERT INTO updates (message_id,link_id,version,sealed,owner,cause) VALUES (?,?,?,?,?,?)", (
+            message["message_id"], message["link_id"], message["payload"]["demographic_version"], sealed, owner, cause,
         ))
 
     def block(self, row, version, owner):
@@ -77,6 +134,7 @@ class PublicationJournal(LinkJournal):
         super().transition(row, state, message, actor, reason)
         if state in ("revoked", "superseded"):
             self.suppress(row["link_id"])
+            self.close_rejection(row, state)
 
     def ready(self, route, limit):
         return [row[0] for row in self.db.execute("""
@@ -131,17 +189,28 @@ class PublicationJournal(LinkJournal):
         """, (key,))
 
     def alerts(self, practice, office, patient):
-        return [dict(row) for row in self.db.execute("""
-            SELECT DISTINCT ehr_issuer, u.version, u.owner,
+        rows = self.db.execute("""
+            SELECT DISTINCT ehr_issuer, u.version, u.owner, l.link_id, u.held_for AS review_id,
                 CASE WHEN a.result IN ('rejected','identity_review') THEN a.result ELSE u.state END AS result,
                 a.reason
             FROM updates u JOIN links l ON l.link_id=u.link_id
               JOIN approvals p ON p.link_id=l.link_id
               LEFT JOIN acknowledgments a ON a.original=u.message_id
             WHERE p.practice_id=? AND p.office_id=? AND l.patient=? AND
-              (u.state IN ('work','blocked') OR a.result IN ('rejected','identity_review'))
-            ORDER BY u.version
-        """, (practice, office, patient))]
+              (u.state IN ('work','blocked') OR a.result='rejected' OR
+                (a.result='identity_review' AND l.state='identity_review' AND u.held_for=l.review_id
+                 AND NOT EXISTS (SELECT 1 FROM hold_work w WHERE w.link_id=l.link_id AND w.review_id=l.review_id)))
+            UNION ALL
+            SELECT l.ehr_issuer, pt.version, w.owner, l.link_id, w.review_id,
+                   'hold_rejected', 'date_of_birth_not_confirmed'
+            FROM hold_work w JOIN links l USING(link_id,review_id) JOIN approvals p USING(link_id,message_id)
+              JOIN people pt ON pt.patient=l.patient AND pt.practice=p.practice_id
+            WHERE p.practice_id=? AND p.office_id=? AND l.patient=?
+              AND l.state='identity_review' AND w.resolution IS NULL
+            ORDER BY 2
+        """, (practice, office, patient) * 2)
+        return [{k: r[k] for k in r.keys() if k not in ("link_id", "review_id") or r["result"] == "hold_rejected"}
+                for r in rows]
 
 
 class PublicationChart(ReviewChart):
@@ -152,6 +221,8 @@ class PublicationChart(ReviewChart):
         self.accepted = {}
         self.holds = {}
         self.retained = {}
+        self.comparisons = {}
+        self.reviewer = "chart-reviewer"
 
     def exchange(self, message, *, if_match):
         response = super().exchange(message, if_match=if_match)
@@ -161,11 +232,71 @@ class PublicationChart(ReviewChart):
             self.applied[key] = deepcopy(message["payload"]["snapshot"])
         return response
 
+    def resolve(self, key, outcome):
+        notice = super().resolve(key, outcome)
+        if outcome == "confirmed":
+            self.versions[key] = notice["payload"]["applied_version"]
+        return notice
+
+    def compare(self, key):
+        if self.states[key] != "identity_review" or key not in self.holds or not self.reviewer:
+            raise EhrRefusal("unauthorized")
+        held = self.holds[key]
+        version = max(held["versions"])
+        ticket = {"id": str(uuid4()), "version": version, "review": held["review"], "link_id": key}
+        self.comparisons[ticket["id"]] = deepcopy(ticket), self.reviewer, deepcopy(held["versions"][version])
+        return ticket
+
+    def decide(self, ticket, outcome):
+        # Confirm only the record frozen at comparison, even after a new version arrives.
+        saved = self.comparisons.get(ticket["id"])
+        key = ticket["link_id"]
+        held = self.holds.get(key)
+        if (not saved or ticket != saved[0] or self.reviewer != saved[1] or not held
+                or held["review"] != ticket["review"] or self.states[key] != "identity_review"
+                or outcome not in ("confirm", "reject")):
+            raise EhrRefusal("unauthorized")
+        version = ticket["version"]
+        if saved[2] != held["versions"][version]:
+            raise EhrRefusal("version_content_conflict")
+        if outcome == "confirm":
+            notice = self._send(key, "link.review_resolved", {
+                "review_id": held["review"], "resolved_by": self.reviewer,
+                "outcome": "confirmed", "applied_version": version,
+            })
+            self.applied[key] = deepcopy(saved[2])
+            self.versions[key] = version
+            self._release_through(key, version)
+            for newer, item in held["versions"].items():
+                if newer > version:
+                    self.retained.setdefault(key, {})[newer] = set(item["confidential_communication"]["restrictions"])
+        else:
+            notice = self._send(key, "demographics.hold_rejected", {
+                "review_id": held["review"], "held_versions": sorted(held["versions"]),
+                "reason": "date_of_birth_not_confirmed",
+            })
+            for rejected in held["versions"]:
+                self.retained.get(key, {}).pop(rejected, None)
+        self.links[key] = held["link"]
+        self.states[key] = "active"
+        self.decisions[key] = deepcopy(notice)
+        self._forget_hold(key)
+        return notice
+
+    def _release_through(self, key, version):
+        pending = self.retained.get(key, {})
+        self.retained[key] = {v: flags for v, flags in pending.items() if v > version}
+
+    def _forget_hold(self, key):
+        self.holds.pop(key, None)
+        self.comparisons = {k: v for k, v in self.comparisons.items() if v[0]["link_id"] != key}
+
     def _end(self, key):
         super()._end(key)
         if key in self.holds:
-            self.retained[key] = {code for item in self.holds.pop(key)["versions"].values()
-                                  for code in item["confidential_communication"]["restrictions"]}
+            for version, item in self.holds[key]["versions"].items():
+                self.retained.setdefault(key, {})[version] = set(item["confidential_communication"]["restrictions"])
+            self._forget_hold(key)
 
     def publish(self, message):
         if not load_validator(self.schema, DIGEST).is_valid(message) or message["message_type"] != "demographics.updated":
@@ -194,7 +325,7 @@ class PublicationChart(ReviewChart):
                 return {"result": "rejected", "reject_reason": "version_content_conflict"}
             return {"result": "duplicate"}
         if key in self.holds or snapshot["birth_date"] != self.applied[key]["birth_date"]:
-            hold = self.holds.setdefault(key, {"review": str(uuid4()), "versions": {}})
+            hold = self.holds.setdefault(key, {"review": str(uuid4()), "versions": {}, "link": self.links.get(key)})
             if version in hold["versions"] and hold["versions"][version] != snapshot:
                 return {"result": "rejected", "reject_reason": "version_content_conflict"}
             self.states[key] = "identity_review"
@@ -204,6 +335,7 @@ class PublicationChart(ReviewChart):
                     "review_reason": "date_of_birth_change_held"}
         self.versions[key] = version
         self.applied[key] = deepcopy(snapshot)
+        self._release_through(key, version)
         self.accepted[mid] = key, version, deepcopy(snapshot)
         return {"result": "applied"}
 
@@ -227,7 +359,8 @@ class PublicationChart(ReviewChart):
             alternate = next((v for v in config.get("alternate_telecom", []) if v["system"] == kind), None)
         held = self.holds.get(key, {}).get("versions", {})
         extra = {code for item in held.values() for code in item["confidential_communication"]["restrictions"]}
-        extra.update(self.retained.get(key, ()))
+        for flags in self.retained.get(key, {}).values():
+            extra.update(flags)
         policy = {"restrictions": config["restrictions"],
                   "alternate_channels": {kind: contact(alternate)} if alternate else {}}
         return privacy.choose_destination("patient", channel, [policy], ordinary, day="2026-02-01",
@@ -238,7 +371,17 @@ class PublicationChart(ReviewChart):
 class PublicationTrial(LinkTrial):
     day = "2026-02-01"
 
+    @property
+    def links(self):
+        # Staff edits, contact projection and link lookups share the worker's transaction.
+        return self.session.journal
+
+    @links.setter
+    def links(self, journal):
+        self.session.journal = journal
+
     def __init__(self, folder, schema):
+        self.session = local()
         super().__init__(folder, schema)
         self.reopen()
         self.chart = PublicationChart("chart-test", schema)

@@ -8,10 +8,12 @@ from cryptography.fernet import InvalidToken
 from open_practice.ehr_contract import EhrRefusal, load_validator
 from .context import RegistryAccessDenied
 from .ehr_link import DIGEST, _validate
-from .ehr_review import LinkReviews, TERMINAL, _message, _subject
+from .ehr_review import TERMINAL, _message, _subject
+from .ehr_resumption import PublicationReviews
 from .ehr_snapshot import registry_snapshot
 from .patients import IDENTITY_FIELDS
 from .tokens import canonical_json
+from .transport import ApiFault
 
 
 UPDATED = "demographics.updated"
@@ -54,7 +56,7 @@ class Publications:
         if not callable(links.as_of):
             raise ValueError("A dated registry projection is required.")
         self.links = links
-        self.reviews = LinkReviews(links)
+        self.reviews = PublicationReviews(self)
         self.store = links.journal
         self.max_attempts = max_attempts
         self.owner = owner_roster
@@ -77,6 +79,7 @@ class Publications:
             patient, version = self._read(patient_id, actor)
             day = self.links.as_of()
             before = _project(patient, day)
+            previous_dob = patient["birth_date"]
             result = write(patient)
             current, check = self._read(patient_id, actor)
             if check != version:
@@ -85,31 +88,34 @@ class Publications:
             if before is None or after is None or before != after:
                 changed = sorted(k for k in ((before or {}).keys() | (after or {}).keys())
                                  if (before or {}).get(k) != (after or {}).get(k))
-                self.store.advance(actor.practice_id, patient_id, version)
+                self.store.advance(actor.practice_id, patient_id, version, changed)
+                if capability == "patient.update" and previous_dob != current["birth_date"]:
+                    self.reviews._corrected(patient_id, actor)
                 for row in self.store.active_rows(self.links.route, patient_id):
-                    self._enqueue(row, after, version + 1, changed, actor)
+                    self._enqueue(row, after, version + 1, changed, actor.roster_id)
             if self.links._actor(capability) != actor:
                 raise RegistryAccessDenied("Registry access denied.")
             return result
 
-    def _enqueue(self, row, snapshot, version, changed, actor):
+    def _enqueue(self, row, snapshot, version, changed, actor_ref, *, source="staff", reason=None, cause=""):
+        if reason is None:
+            reason = "status_change" if "administrative_status" in changed else "staff_correction"
         body = {
             "demographic_version": version, "changed_fields": changed,
             "identity_significant": bool(set(IDENTITY_FIELDS).intersection(changed)),
-            "provenance": {
-                "actor_ref": actor.roster_id, "source": "staff",
-                "reason": "status_change" if "administrative_status" in changed else "staff_correction",
-            },
+            "provenance": {"actor_ref": actor_ref, "source": source, "reason": reason},
             "snapshot": snapshot,
         }
         message = _message(row, UPDATED, body)
         try:
             _validate(load_validator(self.links.schema_path, DIGEST), message, UPDATED)
         except EhrRefusal:
+            if cause:
+                raise
             self.store.block(row, version, self.owner)
             return
         sealed = self.links.tokens.cipher.encrypt(canonical_json(message))
-        self.store.enqueue_update(message, sealed, self.owner)
+        self.store.enqueue_update(message, sealed, self.owner, cause)
 
     def _unseal(self, job, row):
         try:
@@ -195,16 +201,18 @@ class Publications:
             sent = self._unseal(job, row)
             body = _check_ack(message, sent)
             outcome = body["result"]
-            if outcome == "identity_review" and row["state"] == "active":
-                self.reviews._record_hold(row, message)
+            if outcome == "identity_review":
+                self.reviews._observe_hold(row, job, message)
             self.store.acknowledge(message)
             self.store.remember(message, digest, {"result": outcome})
             return outcome
 
-    def patient_alerts(self, patient_id):
+    def patient_alerts(self, patient_id, *, expected_version=None):
         actor = self.links._actor("patient.read")
         with self.store.transaction():
-            self._read(patient_id, actor)
+            _, current = self._read(patient_id, actor)
+            if expected_version is not None and expected_version != current:
+                raise ApiFault(409, "stale_revision")
             alerts = self.store.alerts(actor.practice_id, actor.office_id, patient_id)
             if self.links._actor("patient.read") != actor:
                 raise RegistryAccessDenied("Registry access denied.")

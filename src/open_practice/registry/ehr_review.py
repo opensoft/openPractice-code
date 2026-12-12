@@ -16,6 +16,7 @@ from .transport import ApiFault, closed_fields, opaque_id
 
 REVIEW_CAPABILITY = "patient.ehr.review"
 RESOLVED = "link.review_resolved"
+HOLD_REJECTED = "demographics.hold_rejected"
 REVOKED = "link.revoked"
 TERMINAL = {"revoked": "link_revoked", "superseded": "link_superseded"}
 DUPLICATE = "second_active_link_same_issuer"
@@ -75,20 +76,25 @@ class LinkReviews:
         if (row["state"] != "identity_review" or row["resolver"] != resolver
                 or row["review_id"] != payload["review_id"]):
             raise EhrRefusal("unauthorized")
-        version = payload.get("applied_version")
         if payload["outcome"] == "revoked":
             if "applied_version" in payload:
                 raise EhrRefusal()
             return "revoked"
         if row["reason"] == DUPLICATE or not row["target"] or self.journal.conflict(row):
             raise EhrRefusal("unauthorized")
-        # Only the never-established initial review is handled here. A held
-        # demographic change has its own publication and resumption rules.
-        if row["reason"] == "date_of_birth_change_held":
-            raise EhrRefusal("unauthorized")
-        if resolver == "ehr" and (type(version) is not int or version != row["version"]):
-            raise EhrRefusal()
+        self._confirm(row, payload)
         return "active"
+
+    def _confirm(self, row, payload):
+        # A registry-backed link must use the atomic publication path.
+        if self.links.as_of is not None or row["reason"] == "date_of_birth_change_held":
+            raise EhrRefusal("unauthorized")
+        version = payload.get("applied_version")
+        if row["resolver"] == "ehr" and (type(version) is not int or version != row["version"]):
+            raise EhrRefusal()
+
+    def _reject_hold(self, row, message):
+        raise EhrRefusal("unauthorized")
 
     def resolve(self, request):
         closed_fields(request, {"link_id", "review_id", "outcome"})
@@ -125,6 +131,8 @@ class LinkReviews:
 
     def record_hold(self, message, *, access):
         """An identity hold can only refer to an update actually dispatched for this link."""
+        if self.links.as_of is not None:
+            raise EhrRefusal("unauthorized")
         with self.journal.transaction():
             _, row = self._incoming(message, access, ("demographics.ack",))
             digest = self.links.tokens.fingerprint("ehr_review", message)
@@ -163,7 +171,7 @@ class LinkReviews:
     def receive(self, message, *, access):
         """One atomic transition and receipt, including after a dropped response."""
         with self.journal.transaction():
-            validator, row = self._incoming(message, access, (RESOLVED, REVOKED))
+            validator, row = self._incoming(message, access, (RESOLVED, REVOKED, HOLD_REJECTED))
             kind, payload = message["message_type"], message["payload"]
             digest = self.links.tokens.fingerprint("ehr_review", message)
             replay = self.journal.replay(message, digest)
@@ -173,7 +181,10 @@ class LinkReviews:
                 return _ack(validator, row, message, TERMINAL[row["state"]])
             if replay:
                 return replay
-            if kind == RESOLVED:
+            if kind == HOLD_REJECTED:
+                self._reject_hold(row, message)
+                state, actor, reason = "identity_review", message["issuer"], payload["reason"]
+            elif kind == RESOLVED:
                 state = self._decision(row, "ehr", payload)
                 actor, reason = payload["resolved_by"], row["reason"]
             else:

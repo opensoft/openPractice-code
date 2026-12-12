@@ -103,7 +103,7 @@ class BillingHold:
     """Return a generic refusal after the registry commits any new reconciliation work."""
 
 
-def _persisted_hold(practice, patient_id, day, encounter):
+def _persisted_holds(practice, patient_id, day, encounter):
     # A missing upstream charge or an expired deadline cannot clear an existing decision.
     # A void/rebill follows its original encounter even if the corrected service date changed.
     rows = frappe.db.sql(
@@ -117,20 +117,20 @@ def _persisted_hold(practice, patient_id, day, encounter):
     )
     for row in rows:
         if row.kind != "void_rebill":
-            return True
+            yield row.name
+            continue
         held = audit.read_event_after(
             practice, row.audit_event, action="hold_charge_for_reconciliation",
             subjects=[row.name, row.patient_a, row.patient_b],
         )
         if held["target_patient"] == patient_id and held["encounter_ref"] == encounter:
-            return True
-    return False
+            yield row.name
 
 
 def billing_held(practice, patient_id, day, encounter, *, preview=False, actor=None, request_id=None):
     """Never create work on a read. Only preparation owns an audited registry write."""
     day = str(day)
-    if _persisted_hold(practice, patient_id, day, encounter):
+    if any(_persisted_holds(practice, patient_id, day, encounter)):
         return True
     if preview:
         return False
@@ -171,6 +171,10 @@ def assess_fact(actor, fact, *, tokens, request_id):
         held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
                          tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,
                          target_patient=patient_id))
+    if not held:
+        # Reissued facts can have new references after the ledger projection changes.
+        # Use the billing gate's saved decisions before returning to finalization.
+        held.update(_persisted_holds(practice, patient_id, service_on, encounter_ref))
     if held:
         return {"status": "held", "work_ids": sorted(held)}
     return {"status": "pointer_only" if fact["event"] == "retracted" else "normal_finalization", "work_ids": []}

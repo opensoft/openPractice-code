@@ -1105,6 +1105,9 @@ if __name__ == PROBE_MODULE:
         practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
         actor = authorize_request(practice_id=practice, capability="patient.identity.link", for_update=True)
         facts = {
+            "post-split": (BOUNDARY_RIGHT, "2025-06-01", "synthetic-after-split", "new"),
+            "ledger-reissue": (STAYING_RECORD, "2025-06-01", "synthetic-reissued", "new"),
+            "encounter-reissue": (STAYING_RECORD, "2025-06-07", "synthetic-original-encounter", "corrected"),
             "new-reference": (BOUNDARY_RIGHT, "2025-06-01", "synthetic-new-encounter", "new"),
             "different-date": (BOUNDARY_RIGHT, "2025-06-04", "synthetic-unrelated-encounter", "new"),
             "retired-new-visit": (DUPLICATE_RECORD, FOLLOWUP_WEDNESDAY, "synthetic-followup-encounter", "new"),
@@ -5590,7 +5593,19 @@ def _verify_billing_holds(frappe, staff, scope, patient):
         if not attempt:
             frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", "[]")
             frappe.db.commit()
-    frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", original)
+    try:
+        # The ledger now reports an empty history. The unresolved work still governs EHR reissues.
+        for action, kind, count in (("ledger-reissue", "same_date", 1), ("encounter-reissue", "void_rebill", 2)):
+            filters = {"practice": practice, "patient_a": DUPLICATE_RECORD, "patient_b": patient,
+                       "state": "held", "kind": kind}
+            if kind == "same_date":
+                filters["service_on"] = day
+            work = frappe.get_all("Registry Charge Reconciliation", filters=filters, pluck="name")
+            assert len(work) == count
+            assert assess_fixture_charge(staff, action) == {"status": "held", "work_ids": sorted(work)}
+    finally:
+        frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", original)
+        frappe.db.commit()
     audit.verify_practice(practice)
     frappe.db.commit()
 
@@ -5818,12 +5833,17 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     }, "synthetic-boundary-end")
     run_audit_fixture(manager, "inspect-boundary-ended", patient_id=linked["edge_id"])
     assert assess_fixture_charge(link_signer, "new-reference") == incoming
+    # A first arrival after the split must be protected even with no pre-existing fact hold.
+    late = assess_fixture_charge(link_signer, "post-split")
+    assert late["status"] == "held" and len(late["work_ids"]) == 1
+    assert late["work_ids"][0] not in {existing["work_id"], *incoming["work_ids"]}
+    assert assess_fixture_charge(link_signer, "post-split") == late
     target = {**scope, "kind": "split_scope", "review_id": ended["split_review_id"]}
     pair, = api_ok(split_signer, "read_review", target)["pairs"]
     target["pair_id"] = pair["pair_id"]
     details = api_ok(split_signer, "read_review", target)
     affected = details["affected_work"]
-    assert set(affected["charge_work"]) == {existing["work_id"], *incoming["work_ids"]}
+    assert set(affected["charge_work"]) == {existing["work_id"], *incoming["work_ids"], *late["work_ids"]}
     command = {
         **target, "review_revision": details["review_revision"], "comparison": details["comparison"],
         "decision": "release", "reason_code": "verified_distinct", "confirmed_distinct": True,
@@ -5858,6 +5878,7 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     assert assess_fixture_charge(link_signer, "different-date") == {"status": "normal_finalization", "work_ids": []}
     assert released["charge_state"] == "released" and api_ok(split_signer, "decide_review", command) == released
     assert assess_fixture_charge(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
+    assert assess_fixture_charge(link_signer, "post-split") == {"status": "normal_finalization", "work_ids": []}
     run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
     print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
     print("PASS: Local outbox intent commitments follow their source events in the verified audit journal")

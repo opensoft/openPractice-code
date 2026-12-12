@@ -1,5 +1,7 @@
 """Split the submission's ordered X12 elements and render the stored v1 format."""
 
+import re
+
 from claimlab import x837p
 
 
@@ -43,3 +45,26 @@ def render_frozen_837p(billing, phi):
     if used != set(phi):
         raise ValueError("The billing and PHI snapshots do not match.")
     return (billing["terminator"].join(segments) + billing["terminator"]).encode(billing["encoding"])
+
+
+def submitted_diagnoses(outbound, case_name):
+    """Read the one claim's diagnosis block from a verified, released v1 file."""
+    segments = x837p.parse(outbound.decode("ascii"))
+    matches = [i for i, row in enumerate(segments) if row[:2] == ["CLM", case_name]]
+    if len(matches) != 1:
+        raise ValueError("The submission must include this billing case exactly once.")
+    blocks = []
+    for row in segments[matches[0] + 1:]:
+        if row[0] in ("CLM", "HL", "SE"):
+            break
+        if row[0] == "HI":
+            blocks.append(row[1:])
+    if len(blocks) != 1 or not 1 <= len(blocks[0]) <= 12:
+        raise ValueError("The claim has no unique diagnosis block.")
+    diagnoses = []
+    for rank, value in enumerate(blocks[0]):
+        qualifier, _, code = value.partition(":")
+        if qualifier != ("ABK" if rank == 0 else "ABF") or not re.fullmatch(r"[A-Z][0-9][A-Z0-9]{1,5}", code):
+            raise ValueError("Invalid diagnosis in the submitted claim.")
+        diagnoses.append(code if len(code) == 3 else code[:3] + "." + code[3:])
+    return diagnoses

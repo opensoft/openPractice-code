@@ -10,14 +10,15 @@ from frappe.model.document import Document
 from frappe.utils import now_datetime
 
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
-from open_practice.desk_billing import DESK_APPOINTMENT
-from open_practice.frozen_837p import freeze_837p, render_frozen_837p
-from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
+from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
+from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
+from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, compare_mock_diagnoses
 from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.site import (
-    load_site_registry_identity, load_site_roster, lock_billing_practice, registry_binding_fingerprint, require_test_site,
+    load_site_registry_identity, load_site_roster, lock_billing_practice, matches_registry_link,
+    registry_binding_fingerprint, require_test_site,
 )
 
 
@@ -374,14 +375,7 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
     }
 
 
-@frappe.whitelist(methods=["POST"])
-def download_837p(name: str):
-    require_test_site()
-    batch = frappe.get_doc("OpenPractice Claim Batch", name)
-    batch.check_permission("read")
-    frappe.only_for("OpenPractice Billing Evidence")
-    if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
-        frappe.throw("Release the claim batch before downloading its 837P.")
+def _audited_payload(batch):
     _require_frozen_registry_access(batch)
     payload = _read_released_payload(batch)
     frappe.get_doc(
@@ -390,6 +384,58 @@ def download_837p(name: str):
         performed_by=frappe.session.user,
         file_sha256=batch.file_sha256,
     ).insert(ignore_permissions=True)
+    return payload
+
+
+@frappe.whitelist(methods=["POST"])
+def compare_submitted_diagnoses(name: str):
+    """Compare one released billing case. Never accept a patient, encounter or batch from the client."""
+    frappe.flags.submitted_diagnosis_read = True
+    require_test_site()
+    frappe.flags.disable_traceback = True
+    frappe.only_for("OpenPractice Billing Evidence")
+    case = frappe.get_doc("OpenPractice Billing Case", name)
+    case.check_permission("read")
+    if case.docstatus != 1 or not case.claim_batch:
+        frappe.throw("Select a released billing case.")
+    batch = frappe.get_doc("OpenPractice Claim Batch", case.claim_batch)
+    batch.check_permission("read")
+    if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
+        frappe.throw("The released submission is unavailable.")
+    if not batch.portal_reference:
+        _require_frozen_registry_access(batch)
+        return {"status": "awaiting_upload"}
+    if not batch.file_sha256 or batch.upload_file_sha256 != batch.file_sha256:
+        frappe.throw("The upload does not match the released submission.")
+
+    outbound = _audited_payload(batch)
+    try:
+        submitted = submitted_diagnoses(outbound, case.name)
+    except ValueError:
+        frappe.throw("The submitted diagnoses could not be verified.")
+
+    unavailable = {"submitted": submitted, "current": [], "status": "unavailable"}
+    try:
+        if not matches_registry_link(case):
+            return unavailable
+        validate_mock_source(case.source_appointment, case.chart_encounter_ref)
+    except ValueError:
+        return unavailable
+    comparison = compare_mock_diagnoses(
+        case.chart_encounter_ref, case.subscriber_ref, case.chart_revision, submitted,
+    )
+    return {"submitted": submitted, **comparison}
+
+
+@frappe.whitelist(methods=["POST"])
+def download_837p(name: str):
+    require_test_site()
+    batch = frappe.get_doc("OpenPractice Claim Batch", name)
+    batch.check_permission("read")
+    frappe.only_for("OpenPractice Billing Evidence")
+    if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
+        frappe.throw("Release the claim batch before downloading its 837P.")
+    payload = _audited_payload(batch)
     frappe.local.response.update(
         filename=f"{batch.name}-TEST.837",
         filecontent=payload,

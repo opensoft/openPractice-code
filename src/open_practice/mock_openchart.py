@@ -45,7 +45,7 @@ def registry_flu_encounter_reference(appointment, day, slot, subscriber):
     return f"{REGISTRY_FLU_PREFIX}{member[1]}-{start:%Y%m%dT%H%M}-{visit[1]}"
 
 
-def read_mock_response(encounter_ref):
+def _first_mock_response(encounter_ref):
     reference = encounter_ref or ""
     match = DESK_ENCOUNTER.fullmatch(reference) or REGISTRY_FLU_ENCOUNTER.fullmatch(reference)
     if match:
@@ -101,6 +101,56 @@ def read_mock_response(encounter_ref):
             ],
         },
     }
+
+
+def read_mock_response(encounter_ref):
+    return _first_mock_response(encounter_ref)
+
+
+def _valid_mock_revision(original, latest):
+    """An existing Condition cannot change its code or rank without a new version."""
+    prior = {row["id"]: row for row in original["conditions"]}
+    seen = set()
+    for row in latest["conditions"]:
+        key = row["id"]
+        if key in seen or key not in prior or set(row) != set(prior[key]):
+            return False
+        seen.add(key)
+        old = prior[key]
+        if row["version"] < old["version"] or (row["version"] == old["version"] and row != old):
+            return False
+    return True
+
+
+def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
+    """Compare a released mock encounter with a fresh signed read. Never cache the read."""
+    unavailable = {"status": "unavailable", "current": []}
+    try:
+        # These fixtures issued version 1 at approval. Prove the original link before
+        # asking for the current facts. The submitted codes always come from the 837P.
+        first = _first_mock_response(encounter_ref)
+        approved = read_billing_facts(encounter_ref, first)
+        if (approved.subscriber_ref != subscriber_ref or approved.revision != revision
+                or list(approved.diagnoses) != submitted):
+            return unavailable
+        fresh = read_mock_response(encounter_ref)
+        binding = ("contract", "contract_version", "message_type", "issuer", "link_id", "subject")
+        if any(fresh[key] != first[key] for key in binding):
+            return unavailable
+        payload = fresh["payload"]
+        if payload == {"result": "no_billable_facts"}:
+            return {"status": "no_billable_facts", "current": []}
+        facts = read_billing_facts(encounter_ref, fresh)
+        original = first["payload"]
+        if (payload["encounter"]["period"]["start"] != original["encounter"]["period"]["start"]
+                or not _valid_mock_revision(original, payload)):
+            return unavailable
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return unavailable
+
+    # X12 omits ICD-10-CM punctuation. Compare codes in the same display format.
+    current = [code if len(code) == 3 or "." in code else code[:3] + "." + code[3:] for code in facts.diagnoses]
+    return {"status": "unchanged" if submitted == current else "changed", "current": current}
 
 
 def read_mock_billing_facts(encounter_ref):

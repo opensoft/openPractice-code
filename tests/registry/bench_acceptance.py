@@ -4304,6 +4304,7 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     assert changed["revision"] != before["revision"]
     assert api_ok(staff, "read_patient", subject)["birth_date"] == SYNTHETIC_CORRECTED_DOB
     _check_corrected_claim_evidence(frappe, batch, original)
+    _check_submitted_diagnoses(frappe, staff, batch, cases[0], original)
     assert batch.phi_snapshot_ref == snapshot_id and read_versions() == expected
 
 
@@ -4347,6 +4348,47 @@ def _check_corrected_claim_evidence(frappe, batch, original):
         assert row.report_sha256 == hashlib.sha256(reports[row.report_type]).hexdigest()
         assert (row.outbound_sha256, row.portal_reference, row.recorded_by) == (digest, reference, REGISTRAR)
     print("PASS: EB-16 retained the same upload, audited bytes and both reports after identity and coverage edits")
+
+
+def _check_submitted_diagnoses(frappe, staff, batch, name, original):
+    from unittest import TestCase
+
+    from open_practice.mock_openchart import read_mock_response
+    from open_practice.open_practice.doctype.openpractice_claim_batch import openpractice_claim_batch as claims
+
+    route = f"/api/method/{claims.__name__}.compare_submitted_diagnoses"
+    status, response = staff.request("POST", route, {"name": name}, csrf=staff.csrf)
+    check_status("compare the submitted case", status, 200)
+    assert "no-store" in staff.last_headers.get("Cache-Control", "").lower()
+    assert response["message"] == {"submitted": ["Z23"], "current": ["Z23"], "status": "unchanged"}
+
+    case = frappe.get_doc("OpenPractice Billing Case", name)
+    events = {"submission": batch.name, "performed_by": REGISTRAR, "file_sha256": batch.file_sha256}
+    before = frappe.db.count("OpenPractice Reconstruction Event", events)
+    message = read_mock_response(case.chart_encounter_ref)
+    diagnosis = message["payload"]["conditions"][0]
+    diagnosis["version"] = 2
+    diagnosis["code"]["code"] = "I10"
+    with patch("open_practice.mock_openchart.read_mock_response", return_value=message):
+        assert claims.compare_submitted_diagnoses(name) == {
+            "submitted": ["Z23"], "current": ["I10"], "status": "changed",
+        }
+        message["payload"] = {"result": "no_billable_facts"}
+        assert claims.compare_submitted_diagnoses(name) == {
+            "submitted": ["Z23"], "current": [], "status": "no_billable_facts",
+        }
+    frappe.db.commit()
+    assert frappe.db.count("OpenPractice Reconstruction Event", events) == before + 2
+    frappe.set_user(OTHER_REGISTRAR)
+    try:
+        with TestCase().assertRaises(frappe.PermissionError):
+            claims.compare_submitted_diagnoses(name)
+    finally:
+        frappe.set_user(REGISTRAR)
+    claims.download_837p(batch.name)
+    assert frappe.local.response["filecontent"] == original and batch.reload().portal_result == "Accepted"
+    assert case.reload().claim_batch == batch.name
+    print("PASS: EB-16 compared one signed correction with the submitted codes and kept the accepted file intact")
 
 
 def _check_replacement_roster(frappe, batch, case, corrected):

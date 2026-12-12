@@ -12,7 +12,7 @@ from claimlab import x837p
 from open_practice.billing import build_test_batch
 from open_practice.mock_openchart import read_mock_response
 from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import (
-    download_837p, record_novitas_acknowledgment,
+    compare_submitted_diagnoses, download_837p, record_novitas_acknowledgment,
 )
 from open_practice.patches.archive_manual_novitas_acknowledgments import execute as archive_manual_acks
 from open_practice.patches.close_277ca_after_rejected_999 import execute as close_historical_rejections
@@ -180,6 +180,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertFalse(batch.reload().portal_reference)
         self.assertFalse(batch.upload_file_sha256)
         self.assertEqual(batch.portal_result, "Awaiting upload")
+        self.assertEqual(compare_submitted_diagnoses(case.name), {"status": "awaiting_upload"})
         print("PASS: Test Biller alone cannot record upload evidence.")
 
         # Exercise mutually exclusive report paths with the same frozen fixture.
@@ -230,7 +231,20 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertEqual(sha256(reconstructed).hexdigest(), digest)
         self.assertEqual(batch.reload().phi_snapshot_ref, snapshot.name)
 
+        correction = read_mock_response(case.chart_encounter_ref)
+        diagnosis = correction["payload"]["conditions"][0]
+        diagnosis["version"] = 2
+        diagnosis["code"]["code"] = "I10"
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=correction):
+            self.assertEqual(compare_submitted_diagnoses(case.name), {
+                "submitted": ["Z23"], "current": ["I10"], "status": "changed",
+            })
+        self.assertEqual(batch.reload().file_sha256, digest)
+        self.assertEqual(batch.phi_snapshot_ref, snapshot.name)
+
         frappe.set_user(reviewer.name)
+        with patch.dict(frappe.flags, in_test=False), self.assertRaises(frappe.PermissionError):
+            compare_submitted_diagnoses(case.name)
         batch.check_permission("read")
         # Exercise the request-time role check that Frappe skips in bench tests.
         with patch.dict(frappe.flags, in_test=False), self.assertRaises(frappe.PermissionError):
@@ -240,7 +254,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
             filters={"submission": batch.name},
             fields=["performed_by", "file_sha256"],
         )
-        self.assertEqual(len(events), 3)
+        self.assertEqual(len(events), 4)
         self.assertTrue(all(event.performed_by == biller.name and event.file_sha256 == digest for event in events))
 
 

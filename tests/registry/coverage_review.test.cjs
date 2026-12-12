@@ -23,6 +23,7 @@ function harness({doc = {}, biller = true, review = {}} = {}) {
             assert.equal(doctype, "OpenPractice Billing Case");
             handlers.refresh(form);
         }}},
+        session: {user: "synthetic"},
         user: {has_role: role => biller && role === "OpenPractice Test Biller"},
         async call({method, args, freeze}) {
             assert.equal(freeze, true);
@@ -66,3 +67,79 @@ for (const replaced of [false, true]) {
         assert.equal(state.reloads, 1);
     });
 }
+
+function comparisonHarness(message, {evidence = true, biller = true, routeName = "CASE-1"} = {}) {
+    const state = {calls: []};
+    const doc = {name: "CASE-1", docstatus: 1, claim_batch: "BATCH-1"};
+    const frm = {doc, add_custom_button(label, click) {
+        assert.equal(label, "Compare diagnoses");
+        state.click = click;
+    }};
+    const wrapper = {
+        html(markup) { state.markup = markup; },
+        empty() { state.markup = ""; },
+    };
+    const frappe = {
+        session: {user: "synthetic"},
+        user: {has_role: role => role === "OpenPractice Test Biller" ? biller :
+            (role === "OpenPractice Billing Evidence" && evidence)},
+        get_route: () => ["Form", "OpenPractice Billing Case", routeName],
+        utils: {escape_html: text => text.replaceAll("<", "&lt;")},
+        ui: {
+            form: {on: (_, handlers) => handlers.refresh(frm)},
+            Dialog: class {
+                constructor(args) {
+                    assert.equal(args.fields[0].fieldname, "comparison");
+                    this.fields_dict = {comparison: {$wrapper: wrapper}};
+                }
+                show() { state.dialog = this; }
+            },
+        },
+        msgprint: text => { state.notice = text; },
+        async call({method, args, freeze}) {
+            assert.equal(freeze, true);
+            state.calls.push([method.split(".").pop(), {...args}]);
+            return {message};
+        },
+    };
+    runInNewContext(formScript, {frappe, __: text => text});
+    return state;
+}
+
+test("the submission comparison requires both roles and only sends the case name", async () => {
+    assert.equal(comparisonHarness(null, {evidence: false}).click, undefined);
+    assert.equal(comparisonHarness(null, {biller: false}).click, undefined);
+    const state = comparisonHarness({status: "changed", submitted: ["Z23"], current: ["I10"]});
+    await state.click();
+    assert.deepEqual(state.calls, [["compare_submitted_diagnoses", {name: "CASE-1"}]]);
+    assert.match(state.markup, /As submitted on the 837P.*Z23.*Current mock openChart.*I10.*differ/s);
+    state.dialog.onhide();
+    assert.equal(state.markup, "");
+});
+
+test("unverified reads never show the historical diagnosis as current", async () => {
+    for (const status of ["unavailable", "no_billable_facts"]) {
+        const state = comparisonHarness({status, submitted: ["Z23"], current: []});
+        await state.click();
+        assert.equal(state.markup.match(/Z23/g).length, 1);
+        assert.match(state.markup, /Current mock openChart.*Unavailable/s);
+        assert.match(state.markup, status === "unavailable" ? /could not be verified/ : /no billable facts/);
+    }
+});
+
+test("pending uploads and late responses never render a comparison", async () => {
+    const waiting = comparisonHarness({status: "awaiting_upload"});
+    await waiting.click();
+    assert.match(waiting.notice, /upload reference/);
+    assert.equal(waiting.dialog, undefined);
+    const stale = comparisonHarness({status: "changed"}, {routeName: "CASE-2"});
+    await stale.click();
+    assert.equal(stale.dialog, undefined);
+});
+
+test("the comparison escapes values and reports unchanged codes", async () => {
+    const state = comparisonHarness({status: "unchanged", submitted: ["<img>"], current: ["<img>"]});
+    await state.click();
+    assert.doesNotMatch(state.markup, /<img>/);
+    assert.match(state.markup, /same diagnoses/);
+});

@@ -50,8 +50,7 @@ def lock_billing_practice():
         frappe.throw("The linked billing practice is unavailable.", frappe.PermissionError)
 
 
-def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
-    """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+def _registry_link(subscriber_ref, service_dates):
     config = frappe.conf.get("open_practice_novitas_registry")
     payer = frappe.conf.get("open_practice_novitas_payer_party")
     if config is None:
@@ -59,7 +58,7 @@ def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
             raise ValueError("The Novitas payer requires a scoped registry binding.")
         return None
 
-    from open_practice.registry import coverage, lifecycle
+    from open_practice.registry import lifecycle
     from open_practice.registry.context import RegistryAccessDenied
     from open_practice.registry.frappe_context import resolve_staff_actor
     from open_practice.registry.transport import ApiFault, opaque_id
@@ -92,6 +91,27 @@ def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
         frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
     if any(not lifecycle.allows_activity(practice, patient, day, office=role.office) for day in service_dates):
         raise ValueError("The registry patient is inactive for the date of service.")
+    return practice, patient, role, payer
+
+
+def matches_registry_link(case):
+    """Recheck the approved patient link without reading today's demographics or coverage."""
+    link = _registry_link(case.subscriber_ref, (case.service_date,))
+    if not link:
+        return not case.registry_binding_sha256
+    practice, patient, _, _ = link
+    return registry_binding_fingerprint(practice, patient) == case.registry_binding_sha256
+
+
+def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
+    """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+    link = _registry_link(subscriber_ref, service_dates)
+    if not link:
+        return None
+
+    from open_practice.registry import coverage
+
+    practice, patient, role, payer = link
     party = frappe.db.get_value(
         "Registry Party", {"name": role.party, "practice": practice, "kind": "person"},
         ("legal_name_key", "birth_date"), as_dict=True, for_update=True,

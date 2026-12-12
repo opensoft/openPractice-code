@@ -1467,5 +1467,7 @@ def prevent_cache(request, response):
     if response is not None and (
         request.path.rstrip("/") == "/registry-staff"
         or request.path.rsplit("/", 1)[-1].startswith("open_practice.registry.api.v1.")
+        or request.path.rstrip("/").endswith(".compare_submitted_diagnoses")
+        or getattr(frappe.flags, "submitted_diagnosis_read", False)
     ):
         response.headers["Cache-Control"] = "no-store"

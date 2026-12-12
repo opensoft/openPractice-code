@@ -500,3 +500,99 @@ class BillingTest(TestCase):
             with self.subTest(encounter=encounter):
                 validator.validate(read_mock_response(encounter))
         return validator
+
+
+class SubmittedDiagnosisTest(TestCase):
+    def setUp(self):
+        self.case = sample_flu_case("60")
+        self.ref = self.case["chart_encounter_ref"]
+        self.message = read_mock_response(self.ref)
+        self.payload = build_test_batch(FLU_SETTINGS, [self.case, sample_case(2)], control_number=1, now=NOW)
+
+    def test_extracts_only_one_claim_and_preserves_rank_and_decimal_points(self):
+        from open_practice.frozen_837p import submitted_diagnoses
+
+        self.assertEqual(submitted_diagnoses(self.payload, self.case["name"]), ["Z23"])
+        self.assertEqual(submitted_diagnoses(self.payload, sample_case(2)["name"]), ["E11.9", "I10"])
+
+    def test_rejects_missing_ambiguous_or_malformed_diagnoses(self):
+        from open_practice.frozen_837p import submitted_diagnoses
+
+        for wrong in (b"", b"HI*ABK:Z23~HI*ABK:I10~", b"HI*ABF:Z23~", b"HI*ABK:Z23*ABF:BAD!~"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                submitted_diagnoses(self.payload.replace(b"HI*ABK:Z23~", wrong), self.case["name"])
+        for bad in (self.payload.replace(b"OPC-000000002", b"OPC-000000001"), b""):
+            with self.assertRaises(ValueError):
+                submitted_diagnoses(bad, self.case["name"])
+
+    def compare(self, response):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=response):
+            return compare_mock_diagnoses(self.ref, self.case["subscriber_ref"], self.case["chart_revision"], ["Z23"])
+
+    def test_reads_fresh_signed_revision_and_keeps_original_separate(self):
+        self.assertEqual(self.compare(self.message), {"status": "unchanged", "current": ["Z23"]})
+        dx = self.message["payload"]["conditions"][0]
+        dx["version"] = 2
+        dx["code"]["code"] = "I10"
+        self.assertEqual(self.compare(self.message), {"status": "changed", "current": ["I10"]})
+        self.assertEqual(self.compare(read_mock_response(self.ref))["current"], ["Z23"])
+
+    def test_omitted_decimal_does_not_look_like_a_clinical_correction(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        office = sample_case(2)
+        ref = office["chart_encounter_ref"]
+        chart = read_mock_response(ref)
+        condition = chart["payload"]["conditions"][0]
+        condition["version"] = 2
+        condition["code"]["code"] = "E119"
+        with patch("open_practice.mock_openchart.read_mock_response", return_value=chart):
+            self.assertEqual(compare_mock_diagnoses(
+                ref, office["subscriber_ref"], office["chart_revision"], ["E11.9", "I10"]
+            ), {"status": "unchanged", "current": ["E11.9", "I10"]})
+
+    def test_never_copies_an_untrusted_or_unavailable_chart_into_either_column(self):
+        for keys, value in (
+            (("issuer",), "another"),
+            (("link_id",), "wrong-link"),
+            (("subject", "openpractice_patient", "issuer"), "other"),
+            (("subject", "openpractice_patient", "value"), "BILLING-TEST-000002"),
+            (("subject", "ehr_patient", "value"), "other"),
+            (("payload", "encounter", "id"), "OC-MOCK-FLU-000002"),
+            (("payload", "encounter", "period", "start"), "2026-11-21T11:00:00-07:00"),
+            (("payload", "documentation_final", "final"), False),
+            (("payload", "conditions", 0, "code", "code"), "I10"),
+            (("payload", "conditions", 0, "id"), "foreign-condition"),
+            (("payload", "conditions", 0, "code", "code"), "<script>"),
+            (("payload", "conditions"), [None]),
+        ):
+            response = deepcopy(self.message)
+            node = response
+            for key in keys[:-1]:
+                node = node[key]
+            node[keys[-1]] = value
+            with self.subTest(keys=keys, value=value):
+                self.assertEqual(self.compare(response), {"status": "unavailable", "current": []})
+        self.message["payload"] = {"result": "no_billable_facts"}
+        self.assertEqual(self.compare(self.message), {"status": "no_billable_facts", "current": []})
+        self.message["link_id"] = "wrong-link"
+        self.assertEqual(self.compare(self.message), {"status": "unavailable", "current": []})
+        self.assertEqual(self.compare(None), {"status": "unavailable", "current": []})
+
+    def test_cannot_rebind_the_submitted_diagnosis_to_another_case(self):
+        from open_practice.mock_openchart import compare_mock_diagnoses
+
+        case = self.case
+        for ref, subscriber, revision, original in (
+            ("OC-MOCK-FLU-000002", case["subscriber_ref"], case["chart_revision"], ["Z23"]),
+            (self.ref, "BILLING-TEST-000002", case["chart_revision"], ["Z23"]),
+            (self.ref, case["subscriber_ref"], "stale", ["Z23"]),
+            (self.ref, case["subscriber_ref"], case["chart_revision"], ["I10"]),
+        ):
+            with self.subTest(ref=ref, subscriber=subscriber), patch(
+                "open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("Not linked")
+            ):
+                self.assertEqual(compare_mock_diagnoses(ref, subscriber, revision, original),
+                                 {"status": "unavailable", "current": []})

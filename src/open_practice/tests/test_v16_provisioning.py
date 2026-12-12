@@ -44,6 +44,42 @@ class ProvisioningTest(TestCase):
         self.desk["seed_workspace"]()
         self.assertEqual(self.frappe.get_doc.call_args.args[0]["sequence_id"], 1)
 
+    def test_existing_connector_must_match_without_creating_a_second_manager(self):
+        modules = {"frappe.custom.doctype.custom_field.custom_field": MagicMock(),
+                   "frappe.installer": MagicMock(), "frappe.utils": MagicMock()}
+        with patch.dict(sys.modules, modules):
+            check = runpy.run_path(str(APP / "practicelab_onboarding_smoke.py"))["_connector_exists"]
+        current = "qa-company-connector@example.org"
+        legacy = "qa-company-connector@example.invalid"
+        users = set()
+        self.frappe.db.exists.side_effect = lambda dt, email: email in users
+        account = self.frappe.get_doc.return_value
+        account.enabled = True
+        account.api_key = "synthetic-key"
+        account.get_password.return_value = "synthetic-secret"
+        self.frappe.get_roles.return_value = ["System Manager"]
+        self.assertFalse(check("synthetic-key", "synthetic-secret"))
+        for email in (current, legacy):
+            users.clear()
+            users.add(email)
+            account.name = email
+            self.assertTrue(check("synthetic-key", "synthetic-secret"))
+            self.frappe.get_doc.assert_called_with("User", email)
+            for key, secret in (("other", "synthetic-secret"), ("synthetic-key", "other")):
+                with self.assertRaises(RuntimeError):
+                    check(key, secret)
+        account.enabled = False
+        with self.assertRaises(RuntimeError):
+            check("synthetic-key", "synthetic-secret")
+        account.enabled = True
+        self.frappe.get_roles.return_value = []
+        with self.assertRaises(RuntimeError):
+            check("synthetic-key", "synthetic-secret")
+        users.add(current)
+        with self.assertRaisesRegex(RuntimeError, "Multiple"):
+            check("synthetic-key", "synthetic-secret")
+        account.insert.assert_not_called()
+
     @patch.dict(os.environ, PRACTICELAB_SMOKE_PASSWORD="SYN-TEST-ONLY")
     def test_scheduler_guard(self):
         for user in ("scheduler@example.invalid", "other@example.org", "scheduler@example.org.test",

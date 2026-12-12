@@ -14,7 +14,7 @@ SITE = "practicelab.localhost"
 SIGNUP = "/api/method/open_practice.frappe_account_signup."
 OWNER = "signup-owner@example.org"
 PROVIDER = "signup-provider@example.org"
-EXISTING = "scheduler@example.org"
+EXISTING = os.environ["PRACTICELAB_SMOKE_USER"]
 PRACTICE = "Synthetic Signup LLC"
 DOCTYPE = "OpenPractice Signup Request"
 VERIFY_LINK = re.compile(r'https?://[^"\s]+/start#verify=[a-f0-9]{64}\.[a-f0-9]{64}')

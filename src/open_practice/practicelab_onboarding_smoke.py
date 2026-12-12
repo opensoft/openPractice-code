@@ -1,6 +1,7 @@
 """Seed synthetic PracticeLab and openHR onboarding rehearsal sites."""
 
 import os
+from secrets import compare_digest
 
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
@@ -9,14 +10,35 @@ from frappe.installer import update_site_config
 from open_practice.frappe_practice_onboarding import ROLE
 from open_practice.openhr_company import REQUEST_FIELD
 
+CONNECTOR = "qa-company-connector@example.org"
+
 
 def _require_synthetic(*sites):
     if frappe.local.site not in sites or frappe.session.user != "Administrator":
         raise frappe.PermissionError
 
 
+def _connector_exists(key, secret):
+    if not key or not secret:
+        raise ValueError("Missing synthetic connector credentials.")
+    accounts = [email for email in (CONNECTOR, "qa-company-connector@example.invalid")
+                if frappe.db.exists("User", email)]
+    if not accounts:
+        return False
+    if len(accounts) != 1:
+        raise RuntimeError("Multiple synthetic connectors exist. Resolve them before provisioning.")
+    user = frappe.get_doc("User", accounts[0])
+    if (not user.enabled or "System Manager" not in frappe.get_roles(user.name)
+            or user.api_key != key or not compare_digest(user.get_password("api_secret") or "", secret)):
+        raise RuntimeError("Existing synthetic connector does not match the required access or credentials.")
+    return True
+
+
 def configure_openhr():
     _require_synthetic("openhr.localhost", "openhr.practicelab.internal")
+    key = os.environ["PRACTICELAB_COMPANY_KEY"]
+    secret = os.environ["PRACTICELAB_COMPANY_SECRET"]
+    exists = _connector_exists(key, secret)
     install_request_field()
     if not frappe.db.exists("Warehouse Type", "Transit"):
         frappe.get_doc({"doctype": "Warehouse Type", "name": "Transit"}).insert()
@@ -29,16 +51,15 @@ def configure_openhr():
     })
     if not frappe.db.exists("Company", company.company_name):
         company.insert()
-    connector_email = "qa-company-connector@example.org"
-    if frappe.db.exists("User", connector_email):
+    if exists:
         return
     frappe.get_doc({
         "doctype": "User",
-        "email": connector_email,
+        "email": CONNECTOR,
         "first_name": "QA Company Connector",
         "send_welcome_email": 0,
-        "api_key": os.environ["PRACTICELAB_COMPANY_KEY"],
-        "api_secret": os.environ["PRACTICELAB_COMPANY_SECRET"],
+        "api_key": key,
+        "api_secret": secret,
         "roles": [{"role": "System Manager"}],
     }).insert()
 

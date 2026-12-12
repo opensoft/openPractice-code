@@ -149,3 +149,83 @@ test("the comparison escapes values and reports unchanged codes", async () => {
     assert.doesNotMatch(state.markup, /<img>/);
     assert.match(state.markup, /same diagnoses/);
 });
+
+function clinicalHarness(message, {manual = false, biller = true, evidence = true, stale = false, draft = false} = {}) {
+    const state = {calls: [], reloads: 0};
+    const doc = {name: "CASE-1", docstatus: draft ? 0 : 1, claim_batch: "BATCH-1", clinical_review_sha256: "stamp",
+        charge_source: manual ? "Manual" : "Chart"};
+    const frm = {
+        doc,
+        add_custom_button(label, click) {
+            if (label === "Review clinical change") state.open = click;
+        },
+        async reload_doc() { state.reloads++; },
+    };
+    state.route = stale ? "CASE-2" : doc.name;
+    const frappe = {
+        session: {user: "synthetic"},
+        user: {has_role: role => role === "OpenPractice Test Biller" ? biller : evidence},
+        get_route: () => ["Form", "OpenPractice Billing Case", state.route],
+        ui: {form: {on: (_, handlers) => handlers.refresh(frm)}, Dialog: class {
+            constructor(config) { state.dialog = config; }
+            show() { state.visible = true; }
+            hide() { state.visible = false; }
+        }},
+        async call({method, args, freeze}) {
+            assert.equal(freeze, true);
+            assert.match(method, /\.review_clinical_change$/);
+            state.calls.push({...args});
+            return {message: args.work_id ? {status: "recorded"} : message};
+        },
+        msgprint: text => { state.notice = text; },
+    };
+    runInNewContext(formScript, {frappe, __: text => text});
+    return state;
+}
+
+test("review requires a chart, both billing roles and the current case", async () => {
+    for (const options of [{manual: true}, {biller: false}, {evidence: false}]) {
+        assert.equal(clinicalHarness({}, options).open, undefined);
+    }
+    const draft = clinicalHarness({kind: "hold"}, {draft: true});
+    await draft.open();
+    assert.match(draft.notice, /on hold/);
+    const state = clinicalHarness({kind: "hold"}, {stale: true});
+    await state.open();
+    assert.equal(state.notice, undefined);
+    assert.equal(state.dialog, undefined);
+});
+
+test("a held charge and a prior decision have no outbound action or untrusted text", async () => {
+    for (const [message, expected] of [[{kind: "hold", reason: "<cause>"}, /on hold/],
+        [{kind: "review", decision: "void"}, /void was requested/], [{status: "none"}, /No clinical change/]]) {
+        const state = clinicalHarness(message);
+        await state.open();
+        assert.match(state.notice, expected);
+        assert.doesNotMatch(state.notice, /<cause>/);
+        assert.equal(state.dialog, undefined);
+        assert.deepEqual(state.calls, [{name: "CASE-1"}]);
+    }
+});
+
+test("only the current work item and an offered request may be returned", async () => {
+    const state = clinicalHarness({kind: "correction", reason: "corrected", id: "work", actions: ["correct"]});
+    await state.open();
+    assert.match(state.dialog.fields[0].options, /sends nothing/);
+    assert.equal(state.dialog.fields[1].options.length, 2);
+    await state.dialog.primary_action({action: "void"});
+    state.route = "CASE-2";
+    await state.dialog.primary_action({action: "correct"});
+    assert.equal(state.calls.length, 1);
+    assert.equal(state.reloads, 0);
+});
+
+test("withdrawal permits a staff request without sending a claim", async () => {
+    const state = clinicalHarness({kind: "review", id: "work", actions: ["correct", "void"]});
+    await state.open();
+    assert.equal(state.dialog.fields[1].options.length, 3);
+    await state.dialog.primary_action({action: "void"});
+    assert.deepEqual(state.calls, [{name: "CASE-1"}, {name: "CASE-1", work_id: "work", action: "void"}]);
+    assert.equal(state.visible, false);
+    assert.equal(state.reloads, 1);
+});

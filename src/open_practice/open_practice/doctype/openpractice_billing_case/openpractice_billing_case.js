@@ -1,8 +1,13 @@
 frappe.ui.form.on("OpenPractice Billing Case", {
     refresh(frm) {
-        if (frm.doc.docstatus !== 1 || !frappe.user.has_role("OpenPractice Test Biller")) {
+        if (![0, 1].includes(frm.doc.docstatus) || !frappe.user.has_role("OpenPractice Test Biller")) {
             return;
         }
+        if (frm.doc.clinical_review_sha256 && frm.doc.charge_source !== "Manual" &&
+                frappe.user.has_role("OpenPractice Billing Evidence")) {
+            frm.add_custom_button(__("Review clinical change"), () => reviewClinicalChange(frm));
+        }
+        if (frm.doc.docstatus !== 1) return;
         if (frm.doc.claim_batch) {
             if (frm.doc.charge_source !== "Manual" &&
                     (frappe.session.user === "Administrator" || frappe.user.has_role("OpenPractice Billing Evidence"))) {
@@ -88,5 +93,59 @@ async function compareSubmittedDiagnoses(frm) {
         <small class="text-muted">${__("This comparison leaves the submitted claim unchanged.")}</small>
     `);
     dialog.onhide = () => wrapper.empty();
+    dialog.show();
+}
+
+// These are requests for follow-up. Only the claim workflow can send a replacement or void.
+async function reviewClinicalChange(frm) {
+    const {name, claim_batch, clinical_review_sha256} = frm.doc;
+    const active = () => {
+        const [view, doctype, current] = frappe.get_route();
+        return view === "Form" && doctype === "OpenPractice Billing Case" && current === name &&
+            frm.doc.name === name && frm.doc.claim_batch === claim_batch &&
+            frm.doc.clinical_review_sha256 === clinical_review_sha256;
+    };
+    const method = "open_practice.open_practice.doctype.openpractice_billing_case.openpractice_billing_case.review_clinical_change";
+    const {message} = await frappe.call({method, args: {name}, freeze: true});
+    if (!active()) return;
+    if (message.status === "none") {
+        frappe.msgprint(__("No clinical change is assigned to you for this case."));
+        return;
+    }
+    const reason = message.reason === "corrected" ? __("The EHR corrected a fact on this claim.") :
+        message.reason === "entered_in_error" ? __("The EHR marked a fact as entered in error.") :
+        __("A fact on this claim was withdrawn by the EHR.");
+    if (message.kind === "hold") {
+        frappe.msgprint(reason + " " + __("This case is on hold. Do not upload the claim."));
+        return;
+    }
+    if (message.decision) {
+        frappe.msgprint(reason + " " + (message.decision === "void" ?
+            __("A void was requested.") : __("A correction was requested.")));
+        return;
+    }
+    const options = [{label: __("Request correction"), value: "correct"}, {label: __("Request void"), value: "void"}]
+        .filter(option => message.actions.includes(option.value));
+    if (!options.length) return;
+    const dialog = new frappe.ui.Dialog({
+        title: __("Review clinical change"),
+        fields: [
+            {fieldtype: "HTML", options: reason + " " + __("This request leaves the submitted file unchanged and sends nothing.")},
+            {fieldtype: "Select", fieldname: "action", label: __("Follow-up"), reqd: 1,
+                options: [{label: "", value: ""}, ...options]},
+        ],
+        primary_action_label: __("Record request"),
+        async primary_action({action}) {
+            if (!active() || !options.some(option => option.value === action)) return;
+            const {message: result} = await frappe.call({
+                method, args: {name, work_id: message.id, action}, freeze: true,
+            });
+            dialog.hide();
+            if (active() && result.status === "recorded") {
+                frappe.msgprint(__("Follow-up request recorded."));
+                await frm.reload_doc();
+            }
+        },
+    });
     dialog.show();
 }

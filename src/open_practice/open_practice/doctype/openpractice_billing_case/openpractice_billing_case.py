@@ -4,10 +4,10 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import getdate
 
-from open_practice import manual_charge
+from open_practice import clinical_billing, manual_charge
 from open_practice.billing import case_to_claim, coverage_digest, registry_coverage_version
 from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_manual_source, validate_mock_source
-from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, read_mock_billing_facts
+from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
 from open_practice.site import load_site_registry_identity, load_site_roster, lock_billing_practice, require_test_site
 
 
@@ -22,6 +22,7 @@ class OpenPracticeBillingCase(Document):
                 and self.flags.get("registry_handoff") is not REGISTRY_HANDOFF_CREATION):
             frappe.throw("Prepare this case from its wrapped registry session.", frappe.PermissionError)
         previous = self.get_doc_before_save()
+        self.clinical_review_sha256 = previous.get("clinical_review_sha256") if previous else None
         try:
             if previous and previous.source_appointment != self.source_appointment:
                 raise ValueError("The source appointment is fixed for this billing case.")
@@ -41,7 +42,7 @@ class OpenPracticeBillingCase(Document):
             frappe.throw(str(error))
         if self.docstatus == 0:
             try:
-                facts = read_mock_billing_facts(self.chart_encounter_ref)
+                facts, self.clinical_review_sha256 = clinical_billing.capture(self.as_dict())
             except ValueError as error:
                 frappe.throw(str(error))
             if previous and previous.chart_revision != facts.revision:
@@ -104,7 +105,8 @@ class OpenPracticeBillingCase(Document):
             )
             case = self.as_dict()
             entry = manual_charge.approved(case) if case.get("charge_source") == "Manual" else None
-            case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity, manual_entry=entry)
+            with clinical_billing.releasing([case]):
+                case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity, manual_entry=entry)
             return (
                 roster.sha256 if roster else None,
                 identity["binding_sha256"] if identity else None,
@@ -161,3 +163,15 @@ def reapprove_registry_coverage(name: str, reviewed_digest: str, reviewed_roster
             note += f" Approved roster changed from {old_roster} to {roster}."
         case.add_comment("Info", note)
     return {"approved": True}
+
+
+@frappe.whitelist(methods=["POST"])
+def review_clinical_change(name: str, work_id: str | None = None, action: str | None = None):
+    require_test_site()
+    frappe.flags.clinical_change_read = True
+    frappe.flags.disable_traceback = True
+    frappe.only_for("OpenPractice Test Biller")
+    frappe.only_for("OpenPractice Billing Evidence")
+    case = frappe.get_doc("OpenPractice Billing Case", name, for_update=True)
+    case.check_permission("read")
+    return clinical_billing.review(case, work_id, action)

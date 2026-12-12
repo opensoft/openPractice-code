@@ -1,7 +1,7 @@
 """EB-15. Receive billing-purpose clinical changes under the pinned 1.0 contract.
 
 Only the isolated journal implements this port. It serializes link and authority
-changes, first acceptance, charge preparation and simulated submission. There is
+changes, first acceptance, charge preparation and the synthetic Desk release. There is
 no read from the EHR when handling a withdrawal, even on an active link.
 """
 
@@ -222,12 +222,49 @@ class ClinicalChanges:
             else:
                 # The claim's header uses every diagnosis in the signed result.
                 common.append(ref)
-        if not lines or any(p not in procedures for p in lines) or len(set(lines)) != len(lines):
+        if not lines:
             raise EhrRefusal()
-        uses = {idx: [*common, procedures[p]] for idx, p in enumerate(lines, 1)}
+        if not procedures and all(p is None for p in lines):
+            uses = {idx: list(common) for idx in range(1, len(lines) + 1)}
+        else:
+            if any(p not in procedures for p in lines) or len(set(lines)) != len(lines):
+                raise EhrRefusal()
+            uses = {idx: [*common, procedures[p]] for idx, p in enumerate(lines, 1)}
         if any(self.store.guarded(scope, ref) for refs in uses.values() for ref in refs):
             raise ApiFault(409, "action_held")
         return uses
+
+    def active_patient(self, link, capability):
+        """Resolve current read authority under the same lock as delivery and release."""
+        row = self.row(link.link_id)
+        if row["state"] != "active" or _historical(row) != link:
+            raise RegistryAccessDenied()
+        actor = self._staff(capability, row)
+        return self.links.patient(actor.practice_id, row["patient"])[0]
+
+    def check_charge(self, link, case_id, payload, lines, inputs, expected, *, capture=False):
+        """Caller holds the journal transaction through the entire native operation."""
+        key = opaque_id(case_id)
+        row = self.row(link.link_id)
+        capability = CAPTURE if capture else SUBMIT
+        actor = self._staff(capability, row)
+        if row["state"] != "active" or _historical(row) != link:
+            raise RegistryAccessDenied()
+        scope = self._scope(link)
+        old = self.store.charge(scope, key)
+        if old and (old["submission"] or self.store.current_work(scope, key)):
+            raise ApiFault(409, "action_held")
+        if (old and old["digest"] != expected) or (not old and (expected or not capture)):
+            raise RegistryAccessDenied()
+        uses = self._register(scope, payload, lines)
+        digest = self.links.tokens.fingerprint("desk_charge", [scope, key, inputs, uses])
+        if capture:
+            self.store.restage(scope, key, digest, uses, old["owner"] if old else actor.roster_id)
+        elif expected != digest or not self.store.matches_support(scope, key, uses):
+            raise ApiFault(409, "action_held")
+        if self.row(link.link_id) != row or self._staff(capability, row) != actor:
+            raise RegistryAccessDenied()
+        return scope, key, digest
 
     def stage(self, peer, link_id, case):
         return self._charge(peer, link_id, case, submit=False)
@@ -282,11 +319,25 @@ class ClinicalChanges:
                 raise RegistryAccessDenied()
             return refs
 
-    def work(self, link_id):
+    def _bound_case(self, scope, binding):
+        if binding is None:
+            return None
+        name, stamp, batch = binding
+        charge = self.store.charge(scope, opaque_id(name))
+        if (not charge or charge["digest"] != stamp
+                or (charge["submission"] and charge["submission"] != batch)):
+            raise RegistryAccessDenied()
+        return name
+
+    def work(self, link_id, *, binding=None):
         with self.store.transaction():
             row = self.row(link_id)
             actor = self._staff(REVIEW, row)
-            items = self.store.tasks(self._scope(_historical(row)), actor.roster_id)
+            scope = self._scope(_historical(row))
+            key = self._bound_case(scope, binding)
+            items = self.store.tasks(scope, actor.roster_id)
+            if key:
+                items = [item for item in items if item["charge"] == key]
             if self._staff(REVIEW, row) != actor:
                 raise RegistryAccessDenied()
             return [self._view(item) for item in items]
@@ -299,7 +350,7 @@ class ClinicalChanges:
             "reason": "withdrawn by the EHR" if item["reason"] == "withdrawn" else item["reason"],
         }
 
-    def decide(self, link_id, work_id, action):
+    def decide(self, link_id, work_id, action, *, binding=None):
         """Request a staff follow-up. No automatic correction, void or transmission."""
         if action not in ("correct", "void"):
             raise ApiFault(400, "invalid_request")
@@ -307,8 +358,10 @@ class ClinicalChanges:
             row = self.row(link_id)
             actor = self._staff(REVIEW, row)
             scope = self._scope(_historical(row))
+            case_id = self._bound_case(scope, binding)
             item = self.store.task(scope, opaque_id(work_id), actor.roster_id)
-            if not item or action not in self._view(item)["actions"]:
+            if (not item or (case_id is not None and item["charge"] != case_id)
+                    or action not in self._view(item)["actions"]):
                 raise RegistryAccessDenied()
             self.store.choose(scope, work_id, actor.roster_id, action, self._time().isoformat())
             if self._staff(REVIEW, row) != actor:

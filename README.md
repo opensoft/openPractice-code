@@ -389,11 +389,30 @@ From the code root with `src` on `PYTHONPATH`, run
 
 ```sh
 python -m unittest discover -s tests/registry -p test_clinical_changes.py
+python -m unittest discover -s tests/registry -p test_clinical_release.py
+node --test tests/registry/coverage_review.test.cjs
 ```
 
-The journal serializes in-process synthetic reads and changes. Hosted
-delivery, native billing screens, independently durable upload history,
-clinical-facts 2.0 adoption and payer acceptance remain separate.
+The second suite drives the Billing Case and Claim Batch controllers with
+synthetic Frappe documents. A saved case binds the current link, signed
+revision and charge lines to the journal. The batch checks every binding
+under the same withdrawal lock as the receiver before freezing the pair.
+The first download, repeat downloads before upload and the first recorded
+portal reference all recheck the hold. A missing journal or incomplete line
+history stops release. The manual and unlinked paths use their existing rules.
+
+On a saved case, a biller with evidence access and an assigned registry
+review can choose **Review clinical change**. A held case offers no action.
+After a recorded transmission, the biller can request follow-up without
+changing the file or either acknowledgment. The test revokes the chart link
+and checks that reconstruction still works without another chart read.
+
+Only the isolated test harness sets `open_practice_mock_clinical_review`
+and binds the request to a synthetic journal. It uses the rehearsal roster.
+The SQLite journal and Frappe doubles do not prove atomic persistence across
+a real site transaction. A downloaded file with uncertain transmission
+status still needs a policy decision. Hosted delivery, site migration,
+clinical-facts 2.0 adoption and payer acceptance remain pending.
 
 #### Exercise identity review at the filing threshold
 

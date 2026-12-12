@@ -358,11 +358,16 @@ def compare_mock_diagnoses(encounter_ref, subscriber_ref, revision, submitted):
 
 
 def read_mock_billing_facts(encounter_ref):
+    return read_mock_source(encounter_ref)[0]
+
+
+def read_mock_source(encounter_ref):
+    """Keep the exact validated message alongside the revision for the synthetic journal."""
     response = _current_read(encounter_ref)
     expected = _first_mock_response(encounter_ref)
     if not _matches_handoff(response, expected):
         raise ValueError("The charting response does not match the linked encounter.")
     try:
-        return _verified_mock_facts(encounter_ref, response, expected["payload"])
+        return _verified_mock_facts(encounter_ref, response, expected["payload"]), response, _linked_patient(encounter_ref)
     except (AttributeError, KeyError, TypeError, OverflowError):
         raise ValueError("The charting response could not be verified.") from None

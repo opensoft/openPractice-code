@@ -9,7 +9,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import now_datetime
 
-from open_practice import manual_charge
+from open_practice import clinical_billing, manual_charge
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
@@ -56,6 +56,10 @@ class OpenPracticeClaimBatch(Document):
                 frappe.throw("A billing case is still a draft or already belongs to a released claim batch.")
             cases.append(case.as_dict())
 
+        with clinical_billing.releasing(cases) as commitment:
+            self._freeze(cases, case_names, commitment)
+
+    def _freeze(self, cases, case_names, commitment):
         # Serialize allocation for the site's EDI settings through the release transaction.
         settings = frappe.db.get_singles_dict("OpenPractice EDI Settings", for_update=True)
         try:
@@ -84,6 +88,8 @@ class OpenPracticeClaimBatch(Document):
         except ValueError as error:
             frappe.throw(str(error))
 
+        if commitment:
+            billing[clinical_billing.STAMP] = commitment
         if roster:
             billing["synthetic_roster"] = {"approval_reference": roster.approval_reference, "sha256": roster.sha256}
         billing["registry_scope"] = sorted({
@@ -145,8 +151,9 @@ class OpenPracticeClaimBatch(Document):
         if not previous.phi_snapshot_ref or not previous.file_sha256:
             frappe.throw("Upload evidence requires a frozen submission.")
         outbound = _read_released_payload(previous)
-        self.upload_file_sha256 = previous.file_sha256
         evidence = _recorded_acknowledgments(self, outbound)
+        with clinical_billing.before_upload(previous, recording=True):
+            self.upload_file_sha256 = previous.file_sha256
         if rejection := evidence.get("TA1"):
             self.interchange_error_code = rejection.note_code
             self.file_ack = self.claim_ack = "Not generated"
@@ -450,9 +457,12 @@ def compare_submitted_diagnoses(name: str):
         validate_mock_source(case.source_appointment, case.chart_encounter_ref)
     except ValueError:
         return unavailable
-    comparison = compare_mock_diagnoses(
-        case.chart_encounter_ref, case.subscriber_ref, case.chart_revision, submitted,
-    )
+    with clinical_billing.comparing(case) as allowed:
+        if not allowed:
+            return unavailable
+        comparison = compare_mock_diagnoses(
+            case.chart_encounter_ref, case.subscriber_ref, case.chart_revision, submitted,
+        )
     return {"submitted": submitted, **comparison}
 
 
@@ -464,7 +474,8 @@ def download_837p(name: str):
     frappe.only_for("OpenPractice Billing Evidence")
     if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:
         frappe.throw("Release the claim batch before downloading its 837P.")
-    payload = _audited_payload(batch)
+    with clinical_billing.before_upload(batch):
+        payload = _audited_payload(batch)
     frappe.local.response.update(
         filename=f"{batch.name}-TEST.837",
         filecontent=payload,

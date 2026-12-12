@@ -34,7 +34,7 @@ class ClinicalJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS counts(practice,period,total,PRIMARY KEY(practice,period));
             CREATE TABLE IF NOT EXISTS facts(scope,kind,ref,version,digest,guard,
                 PRIMARY KEY(scope,kind,ref,version));
-            CREATE TABLE IF NOT EXISTS charges(id PRIMARY KEY,scope,digest,owner,submission UNIQUE);
+            CREATE TABLE IF NOT EXISTS charges(id PRIMARY KEY,scope,digest,owner,submission);
             CREATE TABLE IF NOT EXISTS provenance(
                 id,line,scope,kind,ref,version,PRIMARY KEY(id,line,scope,kind,ref,version));
             CREATE INDEX IF NOT EXISTS fact_lines ON provenance(scope,kind,ref,version);
@@ -108,6 +108,12 @@ class ClinicalJournal(LinkJournal):
             SELECT kind AS resource_type, ref AS id, version FROM provenance
             WHERE scope=? AND id=? AND line=? ORDER BY kind""", (scope, key, line))]
 
+    def matches_support(self, scope, case, uses):
+        expected = {(line, *ref) for line, refs in uses.items() for ref in refs}
+        actual = self.db.execute("SELECT line,kind,ref,version FROM provenance WHERE scope=? AND id=?",
+                                 (scope, case))
+        return expected == {tuple(row) for row in actual}
+
     def trace_access(self, scope, case, line, actor, at):
         self.db.execute("INSERT INTO traces VALUES (?,?,?,?,?)", (scope, case, line, actor, at))
 
@@ -138,14 +144,26 @@ class ClinicalJournal(LinkJournal):
         self.db.executemany("INSERT INTO provenance VALUES (?,?,?,?,?,?)",
                             [(key, line, scope, *ref) for line, refs in lines.items() for ref in refs])
 
-    def submit(self, scope, key, digest, claim, now):
-        submission = str(uuid4())
+    def restage(self, scope, key, digest, lines, owner):
+        old = self.db.execute("SELECT scope FROM charges WHERE id=?", (key,)).fetchone()
+        if old:
+            if old["scope"] != scope:
+                raise RegistryAccessDenied()
+            self.db.execute("DELETE FROM provenance WHERE id=?", (key,))
+            self.db.execute("DELETE FROM charges WHERE id=?", (key,))
+        self.stage(scope, key, digest, lines, owner)
+
+    def mark_submitted(self, scope, key, digest, submission):
         changed = self.db.execute("""UPDATE charges SET submission=?
             WHERE id=? AND scope=? AND digest=? AND submission IS NULL
             AND NOT EXISTS(SELECT 1 FROM work WHERE charge=? AND scope=?)""",
             (submission, key, scope, digest, key, scope))
         if changed.rowcount != 1:
             raise ApiFault(409, "action_held")
+
+    def submit(self, scope, key, digest, claim, now):
+        submission = str(uuid4())
+        self.mark_submitted(scope, key, digest, submission)
         control = self.db.execute("SELECT count(*) FROM frozen").fetchone()[0] + 1
         billing._validate_control(control)
         envelope = billing._test_envelope(FLU_SETTINGS, [claim], control)
@@ -183,7 +201,7 @@ class ClinicalJournal(LinkJournal):
 
     def charge(self, scope, case):
         return self.db.execute(
-            "SELECT owner,submission FROM charges WHERE id=? AND scope=?", (case, scope),
+            "SELECT owner,submission,digest FROM charges WHERE id=? AND scope=?", (case, scope),
         ).fetchone()
 
     def record_effect(self, scope, case, event):

@@ -5,6 +5,7 @@ import frappe
 from . import audit, patients, reviews, same_person
 from .dependencies import charge_history, charge_hold, earliest_filing, shared_charge_dates
 from .fact_commands import parse_read_date
+from .tokens import RegistryTokens
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -86,6 +87,65 @@ def _retired_into(practice, prior, patient):
     )
 
 
+def _conflicts(practice, patient, day, encounter, filing_on=None):
+    """Read linked and split-protected charges under the practice lock."""
+    now = reviews.work_now()
+    protected = charge_parties(practice, patient["party_id"]) - {patient["party_id"]}
+    for role in patients.roles_for_parties(practice, protected):
+        prior = patients.get_patient(practice, role)
+        decision = charge_hold(charge_history(practice, role, now), day, encounter,
+                               retired_into_patient=_retired_into(practice, prior, patient), filing_on=filing_on)
+        if decision:
+            yield role, *decision
+
+
+class BillingHold:
+    """Return a generic refusal after the registry commits any new reconciliation work."""
+
+
+def _persisted_hold(practice, patient_id, day, encounter):
+    # A missing upstream charge or an expired deadline cannot clear an existing decision.
+    # A void/rebill follows its original encounter even if the corrected service date changed.
+    rows = frappe.db.sql(
+        """SELECT name, kind, patient_a, patient_b, audit_event
+             FROM `tabRegistry Charge Reconciliation`
+            WHERE practice = %s AND state = 'held'
+              AND (patient_a = %s OR patient_b = %s)
+              AND (service_on = %s OR kind = 'void_rebill')
+            FOR UPDATE""",
+        (practice, patient_id, patient_id, day), as_dict=True,
+    )
+    for row in rows:
+        if row.kind != "void_rebill":
+            return True
+        held = audit.read_event_after(
+            practice, row.audit_event, action="hold_charge_for_reconciliation",
+            subjects=[row.name, row.patient_a, row.patient_b],
+        )
+        if held["target_patient"] == patient_id and held["encounter_ref"] == encounter:
+            return True
+    return False
+
+
+def billing_held(practice, patient_id, day, encounter, *, preview=False, actor=None, request_id=None):
+    """Never create work on a read. Only preparation owns an audited registry write."""
+    day = str(day)
+    if _persisted_hold(practice, patient_id, day, encounter):
+        return True
+    if preview:
+        return False
+    patient = patients.get_patient(practice, patient_id)
+    conflicts = list(_conflicts(practice, patient, day, encounter))
+    if conflicts and actor is not None:
+        if actor.practice_id != practice or not request_id:
+            raise ApiFault(403, "permission_denied")
+        tokens = RegistryTokens(audit._master_key())
+        for other, kind, filing_on in conflicts:
+            _record(actor, (patient_id, other), day, kind, filing_on, tokens=tokens, request_id=request_id,
+                    fact_ref=encounter, encounter_ref=encounter, target_patient=patient_id)
+    return bool(conflicts)
+
+
 def assess_fact(actor, fact, *, tokens, request_id):
     """Evaluate a fact from the owning EHR adapter, without writing billing facts."""
     from . import lifecycle
@@ -105,19 +165,12 @@ def assess_fact(actor, fact, *, tokens, request_id):
     if fact["event"] != "retracted" and not lifecycle.allows_activity(practice, patient_id, service_on):
         return {"status": "patient_inactive", "work_ids": []}
 
-    now = reviews.work_now()
-    protected = charge_parties(practice, patient["party_id"]) - {patient["party_id"]}
     held = set(frappe.get_all(WORK, filters={"practice": practice, "fact_ref": fact_ref, "state": "held"},
                              or_filters={"patient_a": patient_id, "patient_b": patient_id}, pluck="name"))
-    for role in patients.roles_for_parties(practice, protected):
-        prior = patients.get_patient(practice, role)
-        decision = charge_hold(charge_history(practice, role, now), service_on, encounter_ref,
-                               retired_into_patient=_retired_into(practice, prior, patient), filing_on=filing_on)
-        if decision:
-            kind, threshold = decision
-            held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
-                             tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,
-                             target_patient=patient_id))
+    for role, kind, threshold in _conflicts(practice, patient, service_on, encounter_ref, filing_on):
+        held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
+                         tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,
+                         target_patient=patient_id))
     if held:
         return {"status": "held", "work_ids": sorted(held)}
     return {"status": "pointer_only" if fact["event"] == "retracted" else "normal_finalization", "work_ids": []}

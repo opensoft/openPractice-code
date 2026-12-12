@@ -7,7 +7,7 @@ from open_practice.documentation import documentation_hold
 from open_practice.mock_openchart import (
     DESK_ENCOUNTER_PREFIX, REGISTRY_FLU_PREFIX, desk_encounter_reference, registry_flu_encounter_reference,
 )
-from open_practice.registry import lifecycle
+from open_practice.registry import charge_reconciliation, lifecycle
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.site import load_site_roster, registry_binding_fingerprint
@@ -198,7 +198,7 @@ def _require_documentation(source, encounter):
         raise ValueError("Verify signed clinical documentation before preparing charges.")
 
 
-def prepare_registry_mock_billing(source):
+def prepare_registry_mock_billing(source, *, actor, request_id):
     """Use a scoped, locked booking and leave coverage and POS for biller review."""
     visit, subscriber = _registry_visit(source)
     if case := frappe.db.get_value(BILLING_CASE, {"source_appointment": source},
@@ -214,11 +214,20 @@ def prepare_registry_mock_billing(source):
             _, _, hold = registry_billing_path(source, visit.day, visit.slot, subscriber, case)
             if hold:
                 raise ValueError("Verify signed clinical documentation before preparing charges.")
+        if case.docstatus == 0 and charge_reconciliation.billing_held(
+            visit.registry_practice, visit.registry_patient, visit.day, case.chart_encounter_ref or source,
+            actor=actor, request_id=request_id,
+        ):
+            return charge_reconciliation.BillingHold()
         return case.name, False, is_manual
     reason, encounter, hold = registry_billing_path(source, visit.day, visit.slot, subscriber)
     if hold:
         raise ValueError("Verify signed clinical documentation before preparing charges.")
     load_site_roster().get_subscriber(subscriber)
+    if charge_reconciliation.billing_held(
+        visit.registry_practice, visit.registry_patient, visit.day, encounter or source, actor=actor, request_id=request_id,
+    ):
+        return charge_reconciliation.BillingHold()
     if reason:
         case = frappe.get_doc(
             doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,

@@ -103,15 +103,20 @@ def matches_registry_link(case):
     return registry_binding_fingerprint(practice, patient) == case.registry_binding_sha256
 
 
-def load_site_registry_identity(subscriber_ref, *, service_dates, roster):
+def load_site_registry_identity(subscriber_ref, *, cases, roster):
     """Resolve an explicitly linked synthetic roster entry under the biller's registry grant."""
+    service_dates = {case["service_date"] for case in cases}
     link = _registry_link(subscriber_ref, service_dates)
     if not link:
         return None
 
-    from open_practice.registry import coverage
+    from open_practice.registry import charge_reconciliation, coverage
 
     practice, patient, role, payer = link
+    for case in cases:
+        encounter = case.get("chart_encounter_ref") or case.get("manual_visit_ref")
+        if not encounter or charge_reconciliation.billing_held(practice, patient, case["service_date"], encounter):
+            raise ValueError("A charge requires reconciliation before billing.")
     party = frappe.db.get_value(
         "Registry Party", {"name": role.party, "practice": practice, "kind": "person"},
         ("legal_name_key", "birth_date"), as_dict=True, for_update=True,

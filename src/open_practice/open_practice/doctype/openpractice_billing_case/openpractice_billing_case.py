@@ -100,10 +100,8 @@ class OpenPracticeBillingCase(Document):
     def _verified_binding(self):
         try:
             roster = load_site_roster()
-            identity = load_site_registry_identity(
-                self.subscriber_ref, service_dates=(self.service_date,), roster=roster,
-            )
             case = self.as_dict()
+            identity = load_site_registry_identity(self.subscriber_ref, cases=[case], roster=roster)
             entry = manual_charge.approved(case) if case.get("charge_source") == "Manual" else None
             with clinical_billing.releasing([case]):
                 case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity, manual_entry=entry)

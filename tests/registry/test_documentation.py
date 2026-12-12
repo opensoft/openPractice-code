@@ -58,6 +58,9 @@ class SignedHandoffTest(TestCase):
         self.enterContext(patch.object(sessions.lifecycle, "allows_activity", return_value=True))
         self.enterContext(patch.object(desk_billing, "resolve_staff_actor"))
         self.roster = self.enterContext(patch.object(desk_billing, "load_site_roster"))
+        self.check_charge = self.enterContext(patch.object(
+            sessions.charge_reconciliation, "billing_held", return_value=False,
+        ))
         self.case = None
         self.site.db.get_value.side_effect = self.value
         self.site.db.set_value.side_effect = self.save
@@ -117,6 +120,18 @@ class SignedHandoffTest(TestCase):
         self.assertEqual((rejected.exception.status, rejected.exception.code), (409, "action_held"))
         self.site.get_doc.assert_not_called()
         self.roster.assert_not_called()
+
+    def test_same_day_hold_blocks_stale_preparation_and_hides_billing_action(self):
+        self.site.conf["open_practice_mock_unsigned_encounters"].clear()
+        self.assertTrue(self.wrap()["can_prepare_mock_billing"])
+        self.check_charge.return_value = True
+        result = sessions.prepare_mock_billing(self.selected, "clinic", "new-hold")
+        self.assertIsInstance(result, sessions.charge_reconciliation.BillingHold)
+        self.assertIsNone(self.case)
+        row = self.reload_visit()
+        self.assertFalse(row["ready_for_billing"])
+        self.assertNotIn("can_prepare_mock_billing", row)
+        self.assertNotIn("work_ids", row)
 
     def test_new_signature_allows_one_draft_and_rechecking_stale_screen_blocks_insert(self):
         unsigned = self.site.conf["open_practice_mock_unsigned_encounters"]

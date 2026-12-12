@@ -13,7 +13,7 @@ from open_practice.desk_billing import (
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
-from . import audit, lifecycle
+from . import audit, charge_reconciliation, lifecycle
 from .frappe_context import authorize_request
 from .practice_binding import CONNECTED, SESSION_LOCATION
 from .transport import ApiFault, closed_fields, opaque_id
@@ -243,12 +243,17 @@ def _apply_billing_status(sessions, practice, office):
             try:
                 if len(refs) != 1:
                     raise ValueError("Ambiguous subscriber link.")
-                reason, _, hold = registry_billing_path(visit, row["day"], row["time"], refs[0], case)
+                reason, encounter, hold = registry_billing_path(visit, row["day"], row["time"], refs[0], case)
             except (ValueError, TypeError):
                 row.update(ready_for_billing=False, billing_check_required=True)
                 continue
             if hold:
                 row.update(ready_for_billing=False, documentation_hold=hold)
+                continue
+            if charge_reconciliation.billing_held(
+                practice, row["patient_id"], row["day"], encounter or visit, preview=True,
+            ):
+                row.update(ready_for_billing=False, billing_check_required=True)
                 continue
             if reason:
                 row.update(manual_billing=True)
@@ -272,7 +277,10 @@ def prepare_mock_billing(payload, practice, request_id):
     visit = _visit(practice, office, opaque_id(payload["appointment_id"]))
     _allows_activity(practice, office, visit.registry_patient, visit.day)
     try:
-        case, created, manual = prepare_registry_mock_billing(visit.name)
+        result = prepare_registry_mock_billing(visit.name, actor=actor, request_id=request_id)
+        if isinstance(result, charge_reconciliation.BillingHold):
+            return result
+        case, created, manual = result
     except ValueError:
         raise ApiFault(409, "action_held") from None
     audit.record_event(

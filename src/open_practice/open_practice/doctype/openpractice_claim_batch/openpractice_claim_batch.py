@@ -67,12 +67,12 @@ class OpenPracticeClaimBatch(Document):
             control_number = _next_interchange_control(settings)
             now = now_datetime()
             roster = load_site_roster()
-            service_dates = defaultdict(set)
+            by_subscriber = defaultdict(list)
             for case in cases:
-                service_dates[case["subscriber_ref"]].add(case["service_date"])
+                by_subscriber[case["subscriber_ref"]].append(case)
             registry_identities = {
-                ref: load_site_registry_identity(ref, service_dates=service_dates[ref], roster=roster)
-                for ref in sorted(service_dates)
+                ref: load_site_registry_identity(ref, cases=by_subscriber[ref], roster=roster)
+                for ref in sorted(by_subscriber)
             }
             entries = {case["name"]: manual_charge.approved(case)
                        for case in cases if case.get("charge_source") == "Manual"}

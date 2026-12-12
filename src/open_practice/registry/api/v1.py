@@ -1039,6 +1039,9 @@ def _response(handler, capability, *, office_required=False, preflight=None):
             raise ApiFault(403, "permission_denied")
         result = handler(payload, practice, request_id)
         audit.commit_and_anchor(practice)
+        if isinstance(result, charge_reconciliation.BillingHold):
+            frappe.local.response["http_status_code"] = 409
+            return {"status": "error", "request_id": request_id, "code": "action_held"}
         if isinstance(result, same_person.RegistrationHold):
             frappe.local.response["http_status_code"] = 409
             return {"status": "error", "request_id": request_id, "code": "linked_patient_role",

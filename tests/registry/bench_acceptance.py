@@ -199,7 +199,7 @@ MISTAKEN_FIRST = "synthetic-distinct-first"
 MISTAKEN_SECOND = "synthetic-distinct-second"
 DUPLICATE_RECORD = "synthetic-retirement-duplicate"
 STAYING_RECORD = "synthetic-retirement-staying"
-STAYING_EHR_TARGET = "synthetic-ehr-017"
+STAYING_EHR_TARGET = "OC-PATIENT-000001"
 RETIREMENT_MONDAY = "2025-06-02"
 FOLLOWUP_WEDNESDAY = "2025-06-04"
 BROWSER_DUPLICATE_RECORD = "synthetic-browser-retirement-duplicate"
@@ -1538,12 +1538,16 @@ if __name__ == PROBE_MODULE:
             }
             for patient, name in role_fixtures[action]:
                 birth = {MISTAKEN_FIRST: "1974-02-05", MISTAKEN_SECOND: "1991-10-12"}.get(patient, SYNTHETIC_DOB)
-                identity = parse_identity({"single": name}, birth)
+                if action == "seed-duplicate-retirement":
+                    identity = parse_identity({"given": ["EXAMPLE"], "family": "SURVIVORTEST"}, "1950-01-01")
+                else:
+                    identity = parse_identity({"single": name}, birth)
                 insert_fixture(frappe, "Registry Party", patient + "-party", practice=practice, kind="person",
                                legal_name_json=json.dumps(identity["legal_name"]), legal_name_key=identity["match_key"],
                                birth_date=identity["birth_date"])
                 insert_fixture(frappe, "Registry Patient Role", patient, practice=practice, office=office,
-                               party=patient + "-party", active=1, administrative_sex="unknown",
+                               party=patient + "-party", active=1,
+                               administrative_sex="female" if action == "seed-duplicate-retirement" else "unknown",
                                revision_token="synthetic-retirement-initial")
             if action == "seed-duplicate-retirement":
                 for roster in ("synthetic-registered-practice-roster", "synthetic-registered-practice-reader",
@@ -2535,6 +2539,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_payer_identity_projection(registrar, office_staff, other_staff, sites_path, password)
     check_colorado_25_claim_batch(registrar.base_url, site, sites_path, password)
     check_claim_coverage_history(registrar.base_url, site, sites_path, password)
+    check_survivor_billing(registrar.base_url, site, sites_path, password)
     run_audit_fixture(manager, "inspect-sanctioned-redaction")
     print("PASS: Patient audit redaction and tombstone commit atomically and detect resurrected data")
     check_idle_expiry(base_url, site, password, sites_path, idle_expiry)
@@ -4280,7 +4285,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
 
 
-def _wrap_flu_case(biller, scope, patient, day, slot):
+def _wrap_flu_visit(biller, scope, patient, day, slot):
     visit = api_ok(biller, "book_session", {
         **scope, "patient_id": patient, "location_id": "alf-bound-fixture", "mode": "in-person",
         "day": day, "time": slot,
@@ -4292,6 +4297,11 @@ def _wrap_flu_case(biller, scope, patient, day, slot):
             values["chart_complete"] = True
         wrapped = api_ok(biller, "advance_session", values)
     assert wrapped["stage"] == "wrapped"
+    return selection
+
+
+def _wrap_flu_case(biller, scope, patient, day, slot):
+    selection = _wrap_flu_visit(biller, scope, patient, day, slot)
     return api_ok(biller, "prepare_mock_billing", selection)["billing_case_id"]
 
 
@@ -5160,6 +5170,137 @@ def check_retired_encounter_charge(manager_view, biller, manager, retirement_id)
     run_audit_fixture(manager, "inspect-duplicate-retirement", patient_id=retirement_id)
     print("PASS: Wednesday's new visit on the retained EHR link clears the registry after Monday retirement")
     print("PASS: Corrections and retractions of an original duplicate encounter hold for reread and void or rebill")
+
+
+def check_survivor_billing(base_url, site, sites_path, password):
+    """PR-15. The ordinary follow-up reaches a frozen claim, never a same-day conflict."""
+    import frappe
+
+    from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
+
+    staff = HttpSession(base_url, site)
+    staff.login(REGISTRAR, password)
+    scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        patient, link = surviving_ehr_patient(frappe, scope["practice_id"])
+        config, path, original, roster = configure_novitas_fixture(
+            frappe, scope["practice_id"], {"BILLING-TEST-000001": patient},
+            roster_csv=SYNTHETIC_ROSTER_CSV.replace("ROSTERTEST", "SURVIVORTEST"),
+        )
+        try:
+            config["open_practice_novitas_payer_party"] = SCOPE_PAYER
+            write_bench_site_config(path, json.dumps({**json.loads(original), **config}).encode())
+            with patch.dict(frappe.conf, config):
+                frappe.set_user("Administrator")
+                settings = frappe.get_single("OpenPractice EDI Settings")
+                settings.update({"first_interchange_control": 750_001, "last_interchange_control": None})
+                settings.save()
+                frappe.db.commit()
+                frappe.set_user(REGISTRAR)
+                _charge_surviving_visit(frappe, staff, scope, patient, link)
+                _verify_billing_holds(frappe, staff, scope, patient)
+        finally:
+            write_bench_site_config(path, original)
+            roster.unlink()
+    finally:
+        frappe.destroy()
+    print("PASS: Wednesday survivor billed once, historical changes held and same-date preparation, approval and release blocked")
+
+
+def _charge_surviving_visit(frappe, staff, scope, patient, link):
+    from open_practice.mock_openchart import _linked_patient
+    from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
+    from open_practice.registry import audit
+    from open_practice.site import registry_binding_fingerprint
+
+    practice = scope["practice_id"]
+    subject = {"practice_id": practice, "patient_id": patient}
+    revision = api_ok(staff, "read_patient", subject)["revision"]
+    values = {"payer_party_id": SCOPE_PAYER, "member_id": "1EG4TE5MK73", "priority": "primary",
+              "subscriber": "self", "relationship": "self"}
+    coverage = api_ok(staff, "change_patient_fact", fact_request(
+        subject, revision, "coverage", "2025-05-01", values=values,
+    ), key="synthetic-retained-payer")["fact"]
+    name = _wrap_flu_case(staff, scope, patient, FOLLOWUP_WEDNESDAY, "09:10")
+    frappe.db.commit()
+    case = frappe.get_doc("OpenPractice Billing Case", name)
+    assert _linked_patient(case.chart_encounter_ref).ehr_patient[2] == link.ehr_target
+    assert case.charge_source == "Chart" and case.chart_revision and str(case.service_date) == FOLLOWUP_WEDNESDAY
+    case.place_of_service = "60"
+    case.coverage_verified = 1
+    case.save().submit()
+    assert case.registry_binding_sha256 == registry_binding_fingerprint(practice, patient)
+    batch = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": name}]).insert()
+    batch.submit()
+    snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
+    assert snapshot.submission == batch.name and json.loads(snapshot.coverage_versions) == {name: coverage["version_id"]}
+    download_837p(batch.name)
+    wire = frappe.local.response["filecontent"]
+    assert hashlib.sha256(wire).hexdigest() == batch.file_sha256 and wire.split(b"~")[0].split(b"*")[15] == b"T"
+    assert wire.count(b"CLM*") == 1 and b"CLM*" + name.encode() + b"*" in wire
+    assert b"DTP*472*D8*20250604~" in wire and b"HI*ABK:Z23" in wire and b"SV1*HC:G0008" in wire
+    assert surviving_ehr_patient(frappe, practice) == (patient, link)
+    assert frappe.db.count("Registry Charge Reconciliation", {
+        "practice": practice, "kind": "void_rebill", "state": "held", "patient_a": DUPLICATE_RECORD,
+        "patient_b": patient, "escalated_on": ["is", "set"],
+    }) == 2
+    audit.verify_practice(practice)
+    frappe.db.commit()
+
+
+def _verify_billing_holds(frappe, staff, scope, patient):
+    from unittest import TestCase
+
+    from open_practice.registry import audit, dependencies
+
+    practice = scope["practice_id"]
+    cases = "OpenPractice Billing Case"
+    # Leave a draft and a separately approved case open when history changes.
+    names = [_wrap_flu_case(staff, scope, patient, day, "09:10") for day in ("2025-06-05", "2025-06-06")]
+    frappe.db.commit()
+    for name in names:
+        case = frappe.get_doc(cases, name)
+        case.place_of_service = "60"
+        case.coverage_verified = 1
+        case.save()
+    case.submit()
+    pending = frappe.get_doc(doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": case.name}]).insert()
+    evidence = DUPLICATE_RECORD + "-evidence"
+    original = frappe.db.get_value(dependencies.EVIDENCE, evidence, "charge_history_json")
+    overlaps = [{"service_on": day, "encounter_ref": "synthetic-other-" + day, "charge_ref": "charge-" + day,
+                 "filing_on": "2025-10-01"} for day in ("2025-06-05", "2025-06-06")]
+    frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", json.dumps(json.loads(original) + overlaps))
+    frappe.db.commit()
+    for doc in (frappe.get_doc(cases, names[0]), pending):
+        with TestCase().assertRaisesRegex(frappe.ValidationError, "requires reconciliation"):
+            doc.submit()
+        frappe.db.rollback()
+    assert frappe.db.get_value(cases, names[0], "docstatus") == 0
+    assert not frappe.db.get_value(cases, names[1], "claim_batch")
+    assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": pending.name})
+    frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", original)
+    frappe.db.commit()
+
+    # Same service date as the original, charged visit. Retrying cannot bypass the hold
+    # or duplicate the work, even when the controlled ledger later reports no charge.
+    day = "2025-06-01"
+    selection = _wrap_flu_visit(staff, scope, patient, day, "09:10")
+    for attempt in range(2):
+        api_error(staff, "prepare_mock_billing", selection, status=409, code="action_held")
+        frappe.db.commit()
+        assert not frappe.db.exists(cases, {"source_appointment": selection["appointment_id"]})
+        assert frappe.db.count("Registry Charge Reconciliation", {
+            "practice": practice, "state": "held", "kind": "same_date", "service_on": day,
+            "patient_a": DUPLICATE_RECORD, "patient_b": patient,
+        }) == 1
+        if not attempt:
+            frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", "[]")
+            frappe.db.commit()
+    frappe.db.set_value(dependencies.EVIDENCE, evidence, "charge_history_json", original)
+    audit.verify_practice(practice)
+    frappe.db.commit()
 
 
 def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):

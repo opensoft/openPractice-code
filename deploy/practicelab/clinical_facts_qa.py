@@ -684,6 +684,31 @@ class Interoperability(unittest.TestCase):
                 self.assertTrue(all(self.practice.eligible(ref) for ref in new))
                 self.assertFalse(any(self.practice.eligible(ref) for ref in old))
 
+    def test_missing_intermediate_notification_holds_prior_evidence(self):
+        first = self.visit()
+        middle, delayed = self._correction(self.condition)
+        latest, received = self._correction(middle)
+        self.assertTrue(self.deliver(received)["retry"])
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.assertEqual(self.practice.review_action(first.revision), "hold_for_review")
+        self.assertIsNotNone(self.visit())
+        self.assertEqual(self.deliver(received)["count"], 1)
+        self.assertEqual(self.deliver(delayed)["count"], 1)
+        self.assertFalse(self.practice.eligible(middle))
+        self.assertTrue(self.practice.eligible(latest))
+        self.assertEqual(self.practice.review_action(first.revision), "hold_for_review")
+
+    def test_signed_snapshot_after_missed_notification(self):
+        first = self.visit()
+        middle, delayed = self._correction(self.condition)
+        latest, received = self._correction(middle)
+        self.assertIsNotNone(self.visit())
+        self.assertTrue(self.practice.eligible(latest))
+        self.assertEqual(self.practice.review_action(first.revision), "hold_for_review")
+        for packet in (delayed, received):
+            self.assertEqual(self.deliver(packet)["count"], 1)
+        self.assertFalse(self.practice.eligible(middle))
+
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):
             self.assertEqual(parse("1.25"), 1.25)

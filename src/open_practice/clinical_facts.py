@@ -18,6 +18,27 @@ from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predece
 class _ReceivedHistory(History):
     """Complete missing notification lineage only from an authenticated anchor."""
 
+    def _remember_version(self, ref):
+        # Decimal text also preserves exact legacy versions larger than SQLite integers.
+        self.db.execute("INSERT OR IGNORE INTO received_versions VALUES(?,?,?)",
+                        (self.scope, _hash(identity(ref)), str(ref["version"])))
+
+    def _hold_gap(self, ref, prior, encounter=None):
+        # A newer verified edge can skip a missing notification. Hold the
+        # older evidence, but never invent a link from it to the unseen row.
+        current = self.db.execute("""SELECT h.ref,h.encounter,v.ordinal FROM fact_history h
+                                     LEFT JOIN received_versions v ON v.scope=h.scope AND v.ref=h.ref
+                                     WHERE h.scope=? AND h.resource=? AND h.retired=0""",
+                                  (self.scope, _hash(identity(ref)[:2]))).fetchone()
+        if not current:
+            return
+        if encounter is not None and current[1] != encounter:
+            raise Refused("invalid_scope")
+        if current[2] is None or int(current[2]) >= prior["version"]:
+            raise Refused("invalid_predecessor")
+        self.db.execute("UPDATE fact_history SET retired=1 WHERE scope=? AND ref=?",
+                        (self.scope, current[0]))
+
     def _check_edge(self, key, prior):
         conflict = self.db.execute("""SELECT 1 FROM pending_edges WHERE scope=?
                                       AND ((ref=? AND previous<>?) OR (previous=? AND ref<>?))""",
@@ -33,12 +54,14 @@ class _ReceivedHistory(History):
         elif self._get(key) is None and self._get(prior) is None:
             if self._has_successor(prior):
                 raise Refused("invalid_predecessor")
+            self._hold_gap(new, old)
             # Keep an unverified edge separate from received facts. Never
             # manufacture an encounter association from a notification.
             self.db.execute("INSERT OR IGNORE INTO pending_edges VALUES(?,?,?)", (self.scope, key, prior))
             return False
         else:
             self.correct(new, old)
+        self._remember_version(new)
         self.db.execute("DELETE FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key))
         return True
 
@@ -48,11 +71,16 @@ class _ReceivedHistory(History):
                            (self.scope, key)).fetchone():
             return False
         if previous:
-            self._check_edge(key, _hash(identity(previous)))
+            prior = _hash(identity(previous))
+            self._check_edge(key, prior)
+            if self._get(key) is None and self._get(prior) is None:
+                self._hold_gap(ref, previous, encounter)
         elif ref["resource_type"] != "Encounter" and self.db.execute(
                 "SELECT 1 FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key)).fetchone():
             raise Refused("missing_predecessor")
-        return super().observe(ref, encounter, content, previous, guarded=guarded)
+        accepted = super().observe(ref, encounter, content, previous, guarded=guarded)
+        self._remember_version(ref)
+        return accepted
 
     def _backfill(self, new, key, prior):
         # A later signed row can name an intermediate version we never read.
@@ -85,6 +113,8 @@ class Receiver:
                     scope TEXT, revision TEXT, ref TEXT,
                     PRIMARY KEY(scope,revision,ref));
                 CREATE INDEX IF NOT EXISTS by_fact ON evidence(scope,ref);
+                CREATE TABLE IF NOT EXISTS received_versions(
+                    scope TEXT, ref TEXT, ordinal TEXT, PRIMARY KEY(scope,ref));
                 CREATE TABLE IF NOT EXISTS pending_edges(
                     scope TEXT, ref TEXT, previous TEXT,
                     PRIMARY KEY(scope,ref), UNIQUE(scope,previous));
@@ -285,8 +315,11 @@ class Receiver:
             history = _ReceivedHistory(db, self.peer.scope)
             # Commit all holds and outstanding edges together. Never stop at
             # the first missing predecessor or acknowledge a partial batch.
-            verified = [history.apply_notice(index[identity(ref)[:2]], ref) for ref in old]
-            if not all(verified):
+            verified = True
+            for ref in old:
+                if not history.apply_notice(index[identity(ref)[:2]], ref):
+                    verified = False
+            if not verified:
                 return {"action": "read_corrected_facts", "retry": True, "count": 0}
             return {"action": "read_corrected_facts", "count": len(old)}
         if kind == FINAL:

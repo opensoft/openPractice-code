@@ -1,2 +1,3 @@
 # Preserve the exact bytes used for the Carrier profile SHA-256.
 src/claimlab/fixtures/carrier-profile.json text eol=lf
+/src/open_practice/ehr_contracts/*.schema.json -text

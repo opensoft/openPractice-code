@@ -23,6 +23,11 @@ def read_billing_facts(encounter_ref, response):
         CONTRACT, "1.0", "facts.result"
     ):
         raise ValueError("The charting adapter did not return an admitted billing facts response.")
+    return _project_billing_facts(encounter_ref, response)
+
+
+def _project_billing_facts(encounter_ref, response):
+    """Shared by the legacy 1.0 adapter and authenticated clinical-facts reads."""
     payload = response.get("payload") or {}
     encounter = payload.get("encounter") or {}
     final = payload.get("documentation_final") or {}
@@ -51,7 +56,15 @@ def read_billing_facts(encounter_ref, response):
     if service_start.tzinfo is None:
         raise ValueError("The charting service date needs a time zone.")
 
-    conditions = payload.get("conditions") or []
+    ordered = _ranked_diagnoses(payload.get("conditions") or [], encounter_ref)
+    revision = sha256(repr((
+        response.get("issuer"), response["link_id"], subscriber["value"],
+        encounter_ref, encounter.get("version"), start, ordered,
+    )).encode()).hexdigest()
+    return BillingFacts(subscriber["value"], service_start.date(), tuple(row[0] for row in ordered), revision)
+
+
+def _ranked_diagnoses(conditions, encounter_ref):
     if not 1 <= len(conditions) <= 12:
         raise ValueError("The charting system must provide one to twelve confirmed diagnoses.")
     ranked = {}
@@ -73,9 +86,4 @@ def read_billing_facts(encounter_ref, response):
     if set(ranked) != set(range(1, len(conditions) + 1)):
         raise ValueError("Chart diagnosis ranks must start at one and be consecutive.")
 
-    ordered = [ranked[rank] for rank in sorted(ranked)]
-    revision = sha256(repr((
-        response.get("issuer"), response["link_id"], subscriber["value"],
-        encounter_ref, encounter.get("version"), start, ordered,
-    )).encode()).hexdigest()
-    return BillingFacts(subscriber["value"], service_start.date(), tuple(row[0] for row in ordered), revision)
+    return [ranked[rank] for rank in sorted(ranked)]

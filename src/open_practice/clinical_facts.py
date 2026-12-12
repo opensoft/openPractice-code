@@ -20,8 +20,17 @@ class _ReceivedHistory(History):
 
     def _remember_version(self, ref):
         # Decimal text also preserves exact legacy versions larger than SQLite integers.
-        self.db.execute("INSERT OR IGNORE INTO received_versions VALUES(?,?,?)",
-                        (self.scope, _hash(identity(ref)), str(ref["version"])))
+        self.db.execute("INSERT OR IGNORE INTO received_versions VALUES(?,?,?,?)",
+                        (self.scope, _hash(identity(ref)), _hash(identity(ref)[:2]), str(ref["version"])))
+
+    def _superseded(self, ref):
+        # An authenticated notice may arrive before the first response.
+        # Compare positive integer text by digit count, then lexically. Never
+        # use a floating-point conversion, even for a legacy version.
+        newest = self.db.execute("""SELECT ordinal FROM received_versions WHERE scope=? AND resource=?
+                                    ORDER BY length(ordinal) DESC, ordinal DESC LIMIT 1""",
+                                 (self.scope, _hash(identity(ref)[:2]))).fetchone()
+        return newest is not None and ref["version"] < int(newest[0])
 
     def _hold_gap(self, ref, prior, encounter=None):
         # A newer verified edge can skip a missing notification. Hold the
@@ -49,6 +58,7 @@ class _ReceivedHistory(History):
     def apply_notice(self, new, old):
         key, prior = _hash(identity(new)), _hash(identity(old))
         self._check_edge(key, prior)
+        self._remember_version(new)
         if self._get(key) is None and self._has_successor(key):
             self._backfill(new, key, prior)
         elif self._get(key) is None and self._get(prior) is None:
@@ -61,14 +71,12 @@ class _ReceivedHistory(History):
             return False
         else:
             self.correct(new, old)
-        self._remember_version(new)
         self.db.execute("DELETE FROM pending_edges WHERE scope=? AND ref=?", (self.scope, key))
         return True
 
     def observe(self, ref, encounter, content, previous, *, guarded=False):
         key = _hash(identity(ref))
-        if self.db.execute("SELECT 1 FROM pending_edges WHERE scope=? AND previous=?",
-                           (self.scope, key)).fetchone():
+        if self._superseded(ref):
             return False
         if previous:
             prior = _hash(identity(previous))
@@ -114,7 +122,9 @@ class Receiver:
                     PRIMARY KEY(scope,revision,ref));
                 CREATE INDEX IF NOT EXISTS by_fact ON evidence(scope,ref);
                 CREATE TABLE IF NOT EXISTS received_versions(
-                    scope TEXT, ref TEXT, ordinal TEXT, PRIMARY KEY(scope,ref));
+                    scope TEXT, ref TEXT, resource TEXT, ordinal TEXT, PRIMARY KEY(scope,ref));
+                CREATE INDEX IF NOT EXISTS latest_version
+                    ON received_versions(scope,resource,length(ordinal) DESC,ordinal DESC);
                 CREATE TABLE IF NOT EXISTS pending_edges(
                     scope TEXT, ref TEXT, previous TEXT,
                     PRIMARY KEY(scope,ref), UNIQUE(scope,previous));

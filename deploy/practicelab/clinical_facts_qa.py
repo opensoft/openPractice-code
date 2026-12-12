@@ -709,6 +709,33 @@ class Interoperability(unittest.TestCase):
             self.assertEqual(self.deliver(packet)["count"], 1)
         self.assertFalse(self.practice.eligible(middle))
 
+    def test_delayed_first_read_cannot_cross_a_pending_version_gap(self):
+        template = deepcopy(self.payload)
+        for version in PINS:
+            self.payload = deepcopy(template)
+            self.config["link"] = str(uuid4())
+            self.connect(version)
+            notices = []
+
+            def delayed(query):
+                first = self.read(query)
+                middle, earlier = self._correction(self.condition)
+                latest, later = self._correction(middle)
+                self.assertTrue(self.deliver(later)["retry"])
+                notices.append((earlier, later, latest))
+                return first
+
+            self.assertIsNone(self.practice.read(delayed, ENC))
+            self.connect(version)
+            self.assertFalse(self.practice.eligible(self.condition))
+            self.assertEqual(self.practice.affected_revisions(self.condition), [])
+            self.assertIsNotNone(self.visit())
+            earlier, later, latest = notices[0]
+            self.assertEqual(self.deliver(later)["count"], 1)
+            self.assertEqual(self.deliver(earlier)["count"], 1)
+            self.assertTrue(self.practice.eligible(latest))
+            self.assertFalse(self.practice.eligible(self.condition))
+
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):
             self.assertEqual(parse("1.25"), 1.25)

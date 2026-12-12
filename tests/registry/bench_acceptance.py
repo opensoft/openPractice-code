@@ -3173,7 +3173,16 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
         with backup.open("rb") as sealed:
             assert hashlib.file_digest(sealed, "sha256").hexdigest() == sealed_digest, "Encrypted backup changed after import."
 
+        def refresh_worker_config():
+            # One process plays successive workers during this offline rehearsal.
+            if frappe.__version__.startswith("16."):
+                from frappe.config import clear_site_config_cache
+
+                clear_site_config_cache()
+
         def assert_quarantine():
+            refresh_worker_config()
+            assert json.loads(config_path.read_bytes())["registry_recovery_quarantine"] == 1
             with patch.object(app, "_sites_path", str(sites_path)):
                 response = Client(app.application, Response).get(
                     "/api/method/ping", headers={"X-Frappe-Site-Name": restored_site},
@@ -3377,13 +3386,7 @@ def check_backup_replay(registrar, reviewer, manager, sites_path):
             frappe.destroy()
         assert target_anchor.read_bytes() == latest_anchor
 
-        # The isolated client reuses the process that probed the held site.
-        # Model a fresh web worker after the offline release on Frappe 16.
-        if frappe.__version__.startswith("16."):
-            from frappe.config import clear_site_config_cache
-
-            clear_site_config_cache()
-
+        refresh_worker_config()
         # Bench serve is pinned to the source site. Use the multi-site Frappe
         # WSGI app directly so cookie-based requests resolve the restored site.
         with patch.object(app, "_sites_path", str(sites_path)), patch.object(app, "_site", None):

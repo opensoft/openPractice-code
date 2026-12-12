@@ -1,6 +1,6 @@
 # Registry restore in quarantine
 
-Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Stop the web processes for the restore site web processes before importing data. Frappe 16 caches site configuration inside each web process, including a previous release decision. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
+Run a restore rehearsal on an isolated site with ingress blocked, no queue workers, and no live integration credentials. Stop the restore site's web processes before importing data. Frappe 16 caches site configuration inside each web process, including a previous release decision. Set `registry_recovery_quarantine` to `1` before each import, including on a site that previously passed release. The openPractice request hook replies with HTTP 503 and the worker hook refuses jobs during quarantine. Keep scheduler, email, and outbound workers offline during recovery and verification.
 
 ## Checkpoint and backup
 

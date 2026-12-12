@@ -49,7 +49,6 @@ jobs:
         run: |
           node --test tests/registry/coverage_review.test.cjs
           python3 -m venv "$RUNNER_TEMP/registry-tests"
-          "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --disable-pip-version-check 'cryptography==50.0.0'
           "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
           PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest discover -s tests/registry -v
           PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest open_practice.tests.test_billing open_practice.tests.test_novitas_ack claimlab.test_x837p -v

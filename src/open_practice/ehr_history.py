@@ -67,14 +67,26 @@ class History:
                            VALUES(?,?,?,?,?,?)""",
                         (self.scope, fingerprint(identity(ref)), resource, encounter, previous, content))
 
+    def _match_existing(self, row, new, prior, encounter):
+        if encounter is not None and row[0] != encounter:
+            raise Refused("invalid_scope")
+        if row[1] == prior:
+            return
+        # An Encounter snapshot has no supersedes field. A verified signed
+        # version can acquire a single missing edge from a later notification.
+        if (new["resource_type"] != "Encounter" or row[1] is not None
+                or row[0] != fingerprint(new["id"]) or row[2] is None or self._has_successor(prior)):
+            raise Refused("invalid_predecessor")
+        self.db.execute("UPDATE fact_history SET previous=? WHERE scope=? AND ref=?",
+                        (prior, self.scope, fingerprint(identity(new))))
+
     def correct(self, new, old, encounter=None, *, signed_read=False):
         predecessors([new], [old])
         prior = fingerprint(identity(old))
         original = self._get(prior)
         existing = self._get(fingerprint(identity(new)))
         if existing:
-            if existing[1] != prior or (encounter is not None and existing[0] != encounter):
-                raise Refused("invalid_predecessor")
+            self._match_existing(existing, new, prior, encounter)
             return
         if self._has_successor(prior):
             raise Refused("invalid_predecessor")

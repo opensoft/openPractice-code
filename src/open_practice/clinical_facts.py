@@ -15,6 +15,31 @@ from .ehr_history import History, fingerprint as _hash, initialize, snapshot_row
 from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predecessors
 
 
+class _ReceivedHistory(History):
+    """Complete missing notification lineage only from an authenticated anchor."""
+
+    def apply_notice(self, new, old):
+        key, prior = _hash(identity(new)), _hash(identity(old))
+        if self._get(key) is None and self._has_successor(key):
+            self._backfill(new, key, prior)
+        else:
+            self.correct(new, old)
+
+    def _backfill(self, new, key, prior):
+        # A later signed row can name an intermediate version we never read.
+        # Retain only a retired, non-billable edge for the earlier delivery.
+        if self._has_successor(prior):
+            raise Refused("invalid_predecessor")
+        successor = self.db.execute("SELECT encounter FROM fact_history WHERE scope=? AND previous=?",
+                                    (self.scope, key)).fetchone()
+        original = self._get(prior)
+        if original and (original[0] != successor[0] or not original[3]):
+            raise Refused("invalid_predecessor")
+        self.db.execute("""INSERT INTO fact_history(scope,ref,resource,encounter,previous,retired)
+                           VALUES(?,?,?,?,?,1)""",
+                        (self.scope, key, _hash(identity(new)[:2]), successor[0], prior))
+
+
 class Receiver:
     def __init__(self, channel, database, *, authorize_review=None):
         self.peer = channel
@@ -181,9 +206,22 @@ class Receiver:
             reason = payload.get("retraction_reason", "withdrawn")
             unknown = reason not in ("withdrawn", "entered_in_error")
             payload["retraction_reason"] = "withdrawn" if unknown else reason
-        issuer = _hash([peer.tenant, peer.chart])
         event = str(UUID(message["message_id"]))
         message["message_id"] = event
+        try:
+            return self._accept(message, unknown)
+        except Refused as error:
+            if kind != CORRECT or str(error) != "unknown_predecessor":
+                raise
+            # All effects, including any earlier rows of this batch, rolled
+            # back. A signed retry instruction is not an acceptance receipt.
+            peer.require(kind)
+            return peer.pack("receipt/" + event, {"action": "read_corrected_facts", "retry": True, "count": 0})
+
+    def _accept(self, message, unknown):
+        peer = self.peer
+        kind, payload, event = message["message_type"], message["payload"], message["message_id"]
+        issuer = _hash([peer.tenant, peer.chart])
         content = _hash([peer.scope, message])
         with self._transaction() as db:
             peer.require(kind)
@@ -211,7 +249,7 @@ class Receiver:
             predecessors(refs, old)
             index = {identity(ref)[:2]: ref for ref in refs}
             for ref in old:
-                History(db, self.peer.scope).correct(index[identity(ref)[:2]], ref)
+                _ReceivedHistory(db, self.peer.scope).apply_notice(index[identity(ref)[:2]], ref)
             return {"action": "read_corrected_facts", "count": len(old)}
         if kind == FINAL:
             if old:

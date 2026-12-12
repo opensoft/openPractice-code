@@ -536,8 +536,8 @@ class Interoperability(unittest.TestCase):
 
     def _recover_first_correction(self):
         latest, packet = self._correction(self.condition)
-        with self.assertRaisesRegex(Refused, "unknown_predecessor"):
-            self.practice.receive(packet)
+        retry = self.deliver(packet)
+        self.assertEqual(retry, {"action": "read_corrected_facts", "retry": True, "count": 0})
         self.assertIsNotNone(self.visit())
         self.assertEqual(self.deliver(packet)["action"], "read_corrected_facts")
         self.assertTrue(self.practice.eligible(latest))
@@ -592,10 +592,66 @@ class Interoperability(unittest.TestCase):
             self.connect("2.0")
             self.visit()
             packet = self.legacy([self.condition], reason="future_code")
-            self.assertEqual(self.deliver(packet), self.deliver(packet))
+            receipt = self.deliver(packet)
+            self.assertEqual(receipt["reason"], "withdrawn")
+            self.assertEqual(self.deliver(packet), receipt)
         with closing(sqlite3.connect(self.practice_db)) as db:
             rows = db.execute("SELECT total FROM reason_counts").fetchall()
             self.assertEqual(rows, [(1,), (1,)])
+
+    def test_encounter_correction_before_read(self):
+        for version in PINS:
+            self.config["link"] = str(uuid4())
+            self.connect(version)
+            self.payload["encounter"]["version"] = 1
+            self.deliver(self.chart.notify(FINAL, [self.encounter], encounter=ENC))
+            revised = dict(self.encounter, version=2)
+            self.payload["encounter"]["version"] = 2
+            packet = self.chart.notify(CORRECT, [revised], old=[self.encounter], encounter=ENC)
+            self.assertTrue(self.deliver(packet)["retry"])
+            self.assertIsNotNone(self.visit())
+            result = self.deliver(packet)
+            self.assertEqual(result["count"], 1)
+            self.assertEqual(self.deliver(packet), result)
+            self.assertFalse(self.practice.eligible(self.encounter))
+            self.assertTrue(self.practice.eligible(revised))
+
+    def test_two_unread_corrections_reconcile_from_latest(self):
+        self.deliver(self.chart.notify(FINAL, [self.condition], encounter=ENC))
+        middle, first = self._correction(self.condition)
+        current, second = self._correction(middle)
+        for packet in (first, second):
+            self.assertTrue(self.deliver(packet)["retry"])
+        self.assertIsNotNone(self.visit())
+        for packet in (second, first):
+            accepted = self.deliver(packet)
+            self.assertEqual(accepted["count"], 1)
+            self.assertEqual(self.deliver(packet), accepted)
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.assertFalse(self.practice.eligible(middle))
+        self.assertTrue(self.practice.eligible(current))
+        conflict = self.chart._message(CORRECT, {"resource_refs": [current], "supersedes": [self.condition]})
+        tampered = self.server.pack("notify", conflict)
+        with self.assertRaises(Refused):
+            self.post(tampered)
+
+    def test_encounter_notification_created_after_signed_successor_read(self):
+        self.payload["encounter"]["version"] = 3
+        latest = dict(self.encounter, version=3)
+        middle = dict(self.encounter, version=2)
+        self.assertIsNotNone(self.visit())
+        packet = self.chart.notify(CORRECT, [latest], old=[middle], encounter=ENC)
+        receipt = self.deliver(packet)
+        self.assertEqual(receipt["count"], 1)
+        self.assertEqual(self.deliver(packet), receipt)
+        self.assertTrue(self.practice.eligible(latest))
+        self.assertFalse(self.practice.eligible(middle))
+        with self.assertRaisesRegex(ChartError, "invalid_predecessor"):
+            self.chart.notify(CORRECT, [latest], old=[self.encounter], encounter=ENC)
+        conflict = self.chart._message(CORRECT, {"resource_refs": [latest], "supersedes": [self.encounter]})
+        conflicting_packet = self.server.pack("notify", conflict)
+        with self.assertRaises(Refused):
+            self.post(conflicting_packet)
 
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):

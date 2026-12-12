@@ -62,6 +62,8 @@ class TransactionStore:
         for field, expected in filters.items():
             if isinstance(expected, list):
                 operator, bound = expected
+                if operator == "in" and row[field] in bound:
+                    continue
                 if operator != ">" or not row[field] > bound:
                     return False
             elif row[field] != expected:
@@ -93,6 +95,27 @@ class RegistryAuditTests(TestCase):
         override.start()
         self.addCleanup(override.stop)
         audit.initialize_practice_anchor(self.practice)
+
+    def test_history_follows_audit_order_even_when_the_clock_moves_back(self):
+        def event(ref, operation, reason, timestamp):
+            audit_id = audit.record_event(
+                self.actor, action=operation, request_id="synthetic-request",
+                subjects=[ref, "patient", "party"], reason_code=reason,
+            )
+            return SimpleNamespace(name=ref, operation=operation, reason_code=reason, audit_ref=audit_id,
+                                   creation=timestamp, effective_on="2025-02-18")
+
+        first = event("inactive", "deactivate_patient", "deceased", "10:12:03")
+        second = event("restored", "reactivate_patient", None, "10:12:01")
+        audit.commit_and_anchor(self.practice)
+        self.assertEqual(audit.lifecycle_in_order(self.practice, "patient", [second, first]), [first, second])
+        for practice, patient, rows in ((self.practice, "other", [first]), ("wrong", "patient", [first]),
+                                         (self.practice, "patient", [first, first])):
+            with self.assertRaises(audit.AuditUnavailable):
+                audit.lifecycle_in_order(practice, patient, rows)
+        self.store.records["Registry Audit Event", first.audit_ref]["sequence"] += 5
+        with self.assertRaises(audit.AuditUnavailable):
+            audit.lifecycle_in_order(self.practice, "patient", [first, second])
 
     def record(self, *, before=None, after=None):
         return audit.record_event(

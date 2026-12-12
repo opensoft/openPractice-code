@@ -452,6 +452,30 @@ def _verify_event(practice_id, row, expected_sequence, *, previous=None):
         raise AuditUnavailable("Registry audit event failed verification.") from None
 
 
+def lifecycle_in_order(practice_id, patient_id, rows):
+    """Use the practice's signed append order, including when two acts share an effective day."""
+    if not rows:
+        return []
+    by_event = {row.audit_ref: row for row in rows}
+    if len(by_event) != len(rows) or not all(by_event):
+        raise AuditUnavailable("Ambiguous lifecycle audit references.")
+    events = frappe.db.get_values(
+        _EVENT, filters={"practice": practice_id, "name": ["in", list(by_event)]}, fieldname=_FIELDS,
+        as_dict=True, order_by="sequence asc", limit=None, for_update=True,
+    )
+    if len(events) != len(rows):
+        raise AuditUnavailable("Lifecycle audit reference unavailable.")
+    ordered = []
+    for event in events:
+        metadata = _verify_event(practice_id, event, event["sequence"])
+        row = by_event[event["name"]]
+        if (metadata.get("subjects", [])[:2] != [row.name, patient_id]
+                or metadata.get("action") != row.operation or metadata.get("reason_code") != (row.reason_code or None)):
+            raise AuditUnavailable("Lifecycle audit scope differs from the requested history.")
+        ordered.append(row)
+    return ordered
+
+
 def read_event_after(practice_id, event_id, *, action, subjects):
     """Read an authenticated payload for a previously scoped internal command."""
     row = frappe.db.get_value(

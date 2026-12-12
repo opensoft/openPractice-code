@@ -14,7 +14,7 @@ import secrets
 import socket
 import ssl
 import sys
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from unittest.mock import patch
 import warnings
 from urllib.error import HTTPError
@@ -2542,6 +2542,19 @@ def set_disposable_idle_expiry(frappe, expiry):
     assert get_expiry_period() == f"{expiry}:00"
 
 
+def wait_for_idle_window(start, wall_start, seconds, wall_time=time):
+    """Frappe ages sessions by wall time. Bound clock drift with a monotonic watchdog."""
+    while True:
+        elapsed = monotonic() - start
+        remaining = seconds - min(elapsed, wall_time() - wall_start)
+        if remaining <= 0:
+            return
+        budget = seconds + 30 - elapsed
+        if budget <= 0:
+            raise AssertionError("The disposable site's clock did not reach the idle deadline.")
+        sleep(min(remaining, budget))
+
+
 def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
     import frappe
     from frappe.sessions import get_expiry_in_seconds, get_expiry_period
@@ -2585,14 +2598,14 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
                 # the protected request must be rejected by Frappe itself.
                 cookie.expires = None
                 idle_session_ids.append(cookie.value)
-            idle_at = monotonic()
-            sleep(short_expiry * 0.65)
+            idle_at, wall_start = monotonic(), time()
+            wait_for_idle_window(idle_at, wall_start, short_expiry * 0.65)
             assert api_ok(active, "read_patient", subject)["revision"] == patient["revision"]
             assert all(frappe.db.get_value("Sessions", {"sid": sid}, "sid", order_by=None, for_update=True)
                        for sid in idle_session_ids), "The idle test requires existing server sessions."
             before = verify_practice(PRACTICE_A)
             frappe.db.commit()
-            sleep(max(0, idle_at + short_expiry + 1 - monotonic()))
+            wait_for_idle_window(idle_at, wall_start, short_expiry + 1)
 
             for session, operation, request in ((idle_read, "read_patient", subject),
                                                 (idle_write, "update_patient", change)):

@@ -159,14 +159,14 @@ def _create_role_work(actor, patient, name, day, *, tokens, request_id):
 def history(patient):
     rows = frappe.db.get_values(
         EVENT, {"practice": patient["practice_id"], "patient": patient["patient_id"]},
-        ["name", "operation", "effective_on", "prior_cutoff", "reason_code"],
-        as_dict=True, order_by="creation asc", for_update=True,
+        ["name", "operation", "effective_on", "prior_cutoff", "reason_code", "audit_ref"],
+        as_dict=True, order_by=None, for_update=True,
     )
     return [
         {"event_id": row.name, "operation": row.operation,
          "effective_on": str(row.effective_on), "reason_code": row.reason_code or None,
          **({"prior_cutoff": str(row.prior_cutoff)} if row.prior_cutoff else {})}
-        for row in rows
+        for row in audit.lifecycle_in_order(patient["practice_id"], patient["patient_id"], rows)
     ]
 
 

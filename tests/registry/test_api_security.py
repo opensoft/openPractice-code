@@ -2,6 +2,9 @@
 
 import unittest
 
+from unittest.mock import patch
+
+import bench_acceptance as bench
 from bench_acceptance import require_tls_origin
 
 from open_practice.registry.transport import ApiFault, closed_fields, request_payload
@@ -9,6 +12,17 @@ from open_practice.registry.tokens import RegistryTokens
 
 
 class RequestContractTests(unittest.TestCase):
+    def test_idle_probe_waits_for_both_clocks_and_fails_if_one_stalls(self):
+        with patch.object(bench, "sleep") as wait, patch.object(bench, "monotonic", side_effect=[61, 64.5]):
+            readings = iter([57.5, 61])
+            bench.wait_for_idle_window(0, 0, 61, lambda: next(readings))
+            wait.assert_called_once_with(3.5)
+        with patch.object(bench, "monotonic", return_value=95), self.assertRaises(AssertionError):
+            bench.wait_for_idle_window(0, 0, 61, lambda: 15)
+        with patch.object(bench, "sleep") as wait, patch.object(bench, "monotonic", side_effect=[59, 61]):
+            bench.wait_for_idle_window(0, 0, 61, lambda: 63)
+            wait.assert_called_once_with(2)
+
     def test_registry_bench_uses_an_uncredentialed_loopback_https_origin(self):
         self.assertEqual(require_tls_origin("https://127.0.0.1:8443").port, 8443)
         self.assertEqual(require_tls_origin("https://[::1]:8443/").hostname, "::1")

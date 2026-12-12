@@ -317,9 +317,8 @@ def review_hold(patient, actor, *, work_id, channel, day, request_id, tokens):
     if not patient["active"]:
         raise ApiFault(409, "action_held")
     party, relationship, destination, subjects = _evaluate(patient, hold.role_kind, channel, day)
-    if destination is None or party != hold.recipient_party or (
-        hold.relationship_ref and relationship != hold.relationship_ref
-    ):
+    # An implicit self-guarantor has no version. A new assignment still requires a new request.
+    if destination is None or party != hold.recipient_party or relationship != (hold.relationship_ref or None):
         raise ApiFault(409, "action_held")
     proof = _review_digest(tokens, work_id, party, relationship, channel, destination)
     if hold.state == "Reviewed":
@@ -327,7 +326,7 @@ def review_hold(patient, actor, *, work_id, channel, day, request_id, tokens):
             raise ApiFault(409, "action_held")
     else:
         frappe.db.set_value(HOLD, work_id, {
-            "state": "Reviewed", "reviewed_channel": channel, "review_digest": proof, "relationship_ref": relationship,
+            "state": "Reviewed", "reviewed_channel": channel, "review_digest": proof,
         })
         audit.record_event(
             actor, action="review_contact_hold", request_id=request_id,

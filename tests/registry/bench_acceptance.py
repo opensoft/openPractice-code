@@ -3900,6 +3900,67 @@ def check_unsigned_documentation(frappe, registrar, scheduler, config_path, enco
     assert "documentation_hold" not in restored and restored["can_prepare_mock_billing"]
 
 
+def check_frozen_claim_pages(frappe, scope, active_grants):
+    """Interleave old and new submissions without creating or transmitting claim files."""
+    kind = "OpenPractice Claim Batch"
+    snapshot = "OpenPractice Claim PHI Snapshot"
+    first = [[scope["practice_id"], scope["office_id"]]]
+    second = [[PRACTICE_B, OFFICE_B]]
+    names = []
+
+    def seed(offices, mode):
+        name = f"synthetic-page-batch-{len(names):02d}"
+        names.append(name)
+        pointer = f"snapshot-{name}"
+        if mode != "missing":
+            digest = hashlib.sha256(json.dumps(offices, separators=(",", ":")).encode()).hexdigest()
+            frappe.get_doc(
+                doctype=snapshot, name=pointer, frozen_phi="{}",
+                submission=name if mode != "mislinked" else "another-submission",
+                registry_scope_sha256=digest if mode == "sealed" else None,
+            ).db_insert()
+        frappe.get_doc(
+            doctype=kind, name=name, docstatus=1, claim_count=1, phi_snapshot_ref=pointer,
+            frozen_billing=json.dumps({"registry_scope": offices}),
+        ).db_insert()
+        return name
+
+    def verify(user, expected):
+        frappe.set_user(user)
+        filters = {"name": ["in", names]}
+        for start in range(0, 8, 2):
+            page = frappe.get_list(kind, filters=filters, pluck="name", order_by="name asc",
+                                   limit_start=start, limit_page_length=2)
+            assert page == expected[start:start + 2], (user, start, page)
+        total, = frappe.get_list(kind, filters=filters, fields=["count(name) as total"], order_by="")
+        assert total.total == len(expected)
+        for name in names:
+            assert bool(frappe.get_doc(kind, name).has_permission("read")) == (name in expected), name
+
+    frappe.db.savepoint("frozen_pages")
+    try:
+        own, other = [], []
+        for mode in ("legacy", "sealed", "legacy", "sealed", "legacy"):
+            own.append(seed(first, mode))
+            other.append(seed(second, mode))
+        seed(first + second, "legacy")
+        seed(first + second, "sealed")
+        seed(first, "missing")
+        seed(first, "mislinked")
+        seed({}, "legacy")
+        seed([first[0] + ["extra"]], "legacy")
+        verify(REGISTRAR, own)
+        verify(OTHER_REGISTRAR, other)
+        for grant in active_grants:
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+        verify(REGISTRAR, [])
+        verify(OTHER_REGISTRAR, other)
+    finally:
+        frappe.set_user(REGISTRAR)
+        frappe.db.rollback(save_point="frozen_pages")
+    print("PASS: Frozen claim pages, counts and reads agree across practices, broken links and revocation")
+
+
 def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case):
     from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import download_837p
 
@@ -3945,6 +4006,8 @@ def check_frozen_claim_office_scope(frappe, checks, batch, payload, scope, case)
         finally:
             for grant in active_grants:
                 frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+
+        check_frozen_claim_pages(frappe, scope, active_grants)
 
         # Re-seal an isolated multi-office fixture. No user here holds both offices.
         original = [[scope["practice_id"], scope["office_id"]]]

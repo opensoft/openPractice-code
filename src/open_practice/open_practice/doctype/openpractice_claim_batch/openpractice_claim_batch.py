@@ -235,22 +235,31 @@ def _scope_digest(scope):
 
 def _can_read_frozen_batch(batch, user, *, for_update=False):
     try:
-        scope = json.loads(batch.frozen_billing).get("registry_scope")
-        if scope is None:
-            scope = _legacy_registry_scope(batch)
-        sealed = frappe.db.get_value(
-            "OpenPractice Claim PHI Snapshot",
-            {"name": batch.phi_snapshot_ref, "submission": batch.name}, "registry_scope_sha256",
+        frozen = json.loads(batch.frozen_billing)
+        if not isinstance(frozen, dict) or not batch.phi_snapshot_ref:
+            return False
+        snapshot = frappe.db.get_value(
+            "OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref,
+            ["name", "submission", "registry_scope_sha256"], as_dict=True,
         )
+        if not snapshot or snapshot.name != batch.phi_snapshot_ref or snapshot.submission != batch.name:
+            return False
+        scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch)
+        if not isinstance(scope, list):
+            return False
+        sealed = snapshot.registry_scope_sha256
         if sealed and sealed != _scope_digest(scope):
             raise RegistryAccessDenied()
         if not sealed and not scope and frappe.db.exists("OpenPractice Billing Case", {
             "claim_batch": batch.name, "registry_binding_sha256": ["is", "set"],
         }):
             raise RegistryAccessDenied()
-        for practice, office in scope:
+        for pair in scope:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return False
+            practice, office = pair
             if not practice or not office:
-                raise RegistryAccessDenied()
+                return False
             resolve_staff_actor(
                 user, practice_id=practice, office_id=office,
                 capability="patient.read", for_update=for_update,
@@ -302,24 +311,34 @@ def registry_batch_permission_query(user=None):
         f"(BINARY offices.practice = {frappe.db.escape(practice)} AND BINARY offices.office = {frappe.db.escape(office)})"
         for practice, office in _readable_offices(user)
     ) or "0"
-    # Older releases predate the office seal. Use the same case-based fallback as direct reads.
+    # Only the earliest releases need to recover offices from cases. A frozen scope
+    # without a digest can still be checked set-wise, before counting and pagination.
     legacy = frappe.db.sql("""
         SELECT b.name, b.claim_count, b.frozen_billing, b.phi_snapshot_ref
         FROM `tabOpenPractice Claim Batch` b
         JOIN `tabOpenPractice Claim PHI Snapshot` s ON s.name=b.phi_snapshot_ref AND s.submission=b.name
-        WHERE b.docstatus=1 AND (COALESCE(s.registry_scope_sha256, '')=''
-            OR JSON_EXTRACT(b.frozen_billing, '$.registry_scope') IS NULL)
+        WHERE b.docstatus=1 AND JSON_TYPE(b.frozen_billing)='OBJECT'
+            AND JSON_CONTAINS_PATH(b.frozen_billing, 'one', '$.registry_scope')=0
     """, as_dict=True)
     names = [frappe.db.escape(row.name) for row in legacy if _can_read_frozen_batch(row, user)]
     older = f"{table}.name IN ({', '.join(names)})" if names else "0"
     return f"""({table}.docstatus=0 OR {older} OR (
         {table}.docstatus=1 AND JSON_TYPE({scope})='ARRAY'
-        AND EXISTS (SELECT 1 FROM `tabOpenPractice Claim PHI Snapshot` sealed
-                    WHERE sealed.name={table}.phi_snapshot_ref AND sealed.submission={table}.name
-                    AND sealed.registry_scope_sha256=SHA2(JSON_COMPACT({scope}), 256))
+        AND EXISTS (SELECT 1 FROM `tabOpenPractice Claim PHI Snapshot` s
+            WHERE s.name={table}.phi_snapshot_ref AND BINARY s.name={table}.phi_snapshot_ref
+            AND BINARY s.submission={table}.name AND (
+                BINARY s.registry_scope_sha256=SHA2(JSON_COMPACT({scope}), 256)
+                OR (COALESCE(s.registry_scope_sha256, '')='' AND (
+                    JSON_LENGTH({scope})>0 OR NOT EXISTS (
+                        SELECT 1 FROM `tabOpenPractice Billing Case` c
+                        WHERE c.claim_batch={table}.name AND COALESCE(c.registry_binding_sha256, '')!=''
+                    )
+                ))
+            ))
         AND NOT EXISTS (SELECT 1 FROM JSON_TABLE({scope}, '$[*]' COLUMNS (
-            practice VARCHAR(140) PATH '$[0]', office VARCHAR(140) PATH '$[1]'
-        )) AS offices WHERE NOT COALESCE(({allowed}), 0))
+            practice VARCHAR(141) PATH '$[0]', office VARCHAR(141) PATH '$[1]',
+            extra INT EXISTS PATH '$[2]'
+        )) AS offices WHERE offices.extra=1 OR NOT COALESCE(({allowed}), 0))
     ))"""
 
 

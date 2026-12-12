@@ -52,7 +52,7 @@ class ManualReleaseTests(TestCase):
         self.site.db.get_singles_dict.return_value = {**FLU_SETTINGS, "first_interchange_control": 17}
         self.site.db.get_values.return_value = []
         self.site.db.exists.return_value = False
-        self.site.db.get_value.side_effect = lambda *args: self.snapshot.registry_scope_sha256
+        self.site.db.get_value.side_effect = lambda *args, **kwargs: self.snapshot
         self.site.db.set_value.side_effect = self.link
         self.enterContext(patch.dict(vars(open_practice)))
         self.enterContext(patch.dict(vars(registry)))
@@ -330,11 +330,25 @@ class ManualReleaseTests(TestCase):
             scoped.return_value = False
             self.assertFalse(desk.registry_case_has_permission(self.case, ptype="read"))
 
+    def test_unsealed_snapshot_must_exist_and_belong_to_the_batch(self):
+        self.batch.update(phi_snapshot_ref="frozen", frozen_billing=json.dumps({"registry_scope": []}))
+        permit = self.batches.registry_batch_has_permission
+        for snapshot in (None, Document(name="frozen", submission="different"),
+                         Document(name="another", submission=self.batch.name)):
+            self.snapshot = snapshot
+            self.assertFalse(permit(self.batch, ptype="read"))
+        self.snapshot = Document(name="frozen", submission=self.batch.name)
+        self.assertIsNone(permit(self.batch, ptype="read"))
+        self.site.db.exists.return_value = True
+        self.assertFalse(permit(self.batch, ptype="read"))
+
     def test_redacted_batch_access_requires_every_sealed_office_for_the_requested_user(self):
         scope = [["p", "a"], ["p", "b"]]
         self.batch.update(phi_snapshot_ref="frozen", frozen_billing=json.dumps({"registry_scope": scope}))
         self.site.db.get_value.side_effect = None
-        self.site.db.get_value.return_value = self.batches._scope_digest(scope)
+        self.site.db.get_value.return_value = Document(
+            name="frozen", submission=self.batch.name, registry_scope_sha256=self.batches._scope_digest(scope),
+        )
         permit = self.batches.registry_batch_has_permission
         with patch.object(self.batches, "resolve_staff_actor") as staff:
             self.assertIsNone(permit(self.batch, user="reviewer", ptype="read"))

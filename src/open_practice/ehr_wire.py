@@ -9,8 +9,7 @@ from functools import lru_cache
 from hashlib import sha256
 from hmac import compare_digest, digest
 import json
-import math
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable
 from uuid import UUID
@@ -43,11 +42,16 @@ def _unique(pairs):
 
 
 def _number(token):
-    number = float(token)
-    if not math.isfinite(number) or Decimal(token) != Decimal(str(number)):
-        # Do not allow rounding to turn a fractional or oversized wire value into a version.
-        raise Refused("schema_invalid")
-    return number
+    # Reject overflow and lossy conversion before schema validation.
+    try:
+        exact = Decimal(token)
+        number = float(token)
+        decoded = Decimal(str(number))
+        if decoded.is_finite() and exact.compare(decoded).is_zero():
+            return number
+    except InvalidOperation:
+        pass
+    raise Refused("schema_invalid")
 
 
 def _invalid(_):
@@ -82,7 +86,7 @@ class Channel:
     pin: str = PINS["1.0"]
 
     def __post_init__(self):
-        UUID(self.link)
+        object.__setattr__(self, "link", str(UUID(self.link)))
         if not all(s.strip() for s in (self.tenant, self.chart, self.practice,
                                       self.chart_patient, self.subscriber)) or self.chart == self.practice:
             raise Refused("invalid_scope")
@@ -177,6 +181,7 @@ def facts(payload, encounter_id):
     if len({identity(ref)[:2] for ref in refs}) != len(refs):
         raise Refused("ambiguous_fact")
     return refs
+
 
 def billing_endpoint(handler):
     """WSGI transport for one configured peer. Expose only behind private TLS."""

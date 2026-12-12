@@ -6,17 +6,13 @@ No automatic financial actions. Consumers must recheck eligibility on release.
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import sqlite3
 from uuid import UUID, uuid4
 
 from .charting import _project_billing_facts
-from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, encode, facts, identity, predecessors
-
-
-def _hash(value):
-    return sha256(encode(value)).hexdigest()
+from .ehr_history import History, fingerprint as _hash, initialize, snapshot_rows
+from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predecessors
 
 
 class Receiver:
@@ -24,10 +20,8 @@ class Receiver:
         self.peer = channel
         self.database = database
         with self._transaction() as db:
+            initialize(db)
             db.executescript("""
-                CREATE TABLE IF NOT EXISTS pointers(
-                    scope TEXT, ref TEXT, encounter TEXT, retired INTEGER DEFAULT 0,
-                    PRIMARY KEY(scope,ref));
                 CREATE TABLE IF NOT EXISTS pending(
                     scope TEXT, nonce TEXT PRIMARY KEY, encounter TEXT);
                 CREATE TABLE IF NOT EXISTS provisional(
@@ -41,8 +35,8 @@ class Receiver:
                     PRIMARY KEY(issuer,event));
                 CREATE TABLE IF NOT EXISTS unknown_reasons(
                     day TEXT PRIMARY KEY, total INTEGER);
-                CREATE TABLE IF NOT EXISTS replacements(
-                    scope TEXT, ref TEXT, previous TEXT, PRIMARY KEY(scope,ref));
+                CREATE TABLE IF NOT EXISTS unresolved_withdrawals(
+                    scope TEXT, ref TEXT, PRIMARY KEY(scope,ref));
             """)
 
     @contextmanager
@@ -55,15 +49,12 @@ class Receiver:
         finally:
             db.close()
 
-    def _lookup(self, db, ref):
-        return db.execute("SELECT encounter,retired FROM pointers WHERE scope=? AND ref=?",
-                          (self.peer.scope, _hash(identity(ref)))).fetchone()
-
     def eligible(self, ref):
         with self._transaction() as db:
             self.peer.require("read")
-            row = self._lookup(db, ref)
-            return bool(row and not row[1])
+            return db.execute("""SELECT 1 FROM fact_history WHERE scope=? AND ref=?
+                                 AND retired=0 AND content IS NOT NULL""",
+                              (self.peer.scope, _hash(identity(ref)))).fetchone() is not None
 
     def affected_revisions(self, ref):
         """Reverse lookup for staff. Return review identifiers only."""
@@ -77,7 +68,7 @@ class Receiver:
         """Advisory only. Never alter submitted claims or initiate a financial action."""
         with self._transaction() as db:
             self.peer.require("read")
-            row = db.execute("""SELECT max(p.retired) FROM evidence e JOIN pointers p
+            row = db.execute("""SELECT max(p.retired) FROM evidence e JOIN fact_history p
                                 ON p.scope=e.scope AND p.ref=e.ref
                                 WHERE e.scope=? AND e.revision=?""", (self.peer.scope, revision)).fetchone()
             if row[0] is None:
@@ -91,34 +82,14 @@ class Receiver:
         if payload == {"result": "no_billable_facts"}:
             return None
         refs = facts(payload, encounter)
-        prior = {}
         scope = self.peer.scope
-        for kind, group in (("Condition", "conditions"), ("Procedure", "procedures")):
-            for row in payload.get(group, []):
-                if "supersedes" in row:
-                    current = (kind, row["id"], row["version"])
-                    prior[current] = _hash(identity(row["supersedes"]))
-                    self._replace(db, current, row["supersedes"], encounter)
+        history = History(db, scope)
         blocked = False
-        for ref in refs:
+        for ref, content, previous in snapshot_rows(payload):
             key = _hash(identity(ref))
-            known = self._lookup(db, ref)
-            if known and known[0] != _hash(encounter):
-                raise Refused("invalid_scope")
-            previous = db.execute("SELECT previous FROM replacements WHERE scope=? AND ref=?",
-                                  (scope, key)).fetchone()
-            if previous:
-                predecessor = db.execute("SELECT encounter FROM pointers WHERE scope=? AND ref=?",
-                                         (scope, previous[0])).fetchone()
-                if not predecessor or predecessor[0] != _hash(encounter):
-                    raise Refused("invalid_scope")
-                if ref["resource_type"] != "Encounter" and prior.get(identity(ref)) != previous[0]:
-                    raise Refused("invalid_predecessor")
             guarded = db.execute("SELECT 1 FROM provisional WHERE nonce=? AND ref=?", (nonce, key)).fetchone()
-            retired = bool(guarded or (known and known[1]))
-            db.execute("INSERT OR REPLACE INTO pointers VALUES(?,?,?,?)",
-                       (scope, key, _hash(encounter), int(retired)))
-            blocked |= retired
+            if not history.observe(ref, _hash(encounter), content, previous, guarded=bool(guarded)):
+                blocked = True
         if blocked:
             return None
         # Procedures are references for withdrawal, never inferred charges.
@@ -130,19 +101,6 @@ class Receiver:
         db.executemany("INSERT OR IGNORE INTO evidence VALUES(?,?,?)",
                        [(scope, revision, key) for key in keys])
         return replace(projection, revision=revision)
-
-    def _replace(self, db, new, previous, encounter=None):
-        scope = self.peer.scope
-        old = self._lookup(db, previous)
-        if not old or (encounter is not None and old[0] != _hash(encounter)):
-            raise Refused("unknown_predecessor")
-        key, prior = _hash(new), _hash(identity(previous))
-        recorded = db.execute("SELECT previous FROM replacements WHERE scope=? AND ref=?",
-                              (scope, key)).fetchone()
-        if (old[1] and not recorded) or (recorded and recorded[0] != prior):
-            raise Refused("invalid_predecessor")
-        db.execute("INSERT OR IGNORE INTO replacements VALUES(?,?,?)", (scope, key, prior))
-        db.execute("UPDATE pointers SET retired=1 WHERE scope=? AND ref=?", (scope, prior))
 
     def read(self, exchange, encounter=None):
         """A capability query has no encounter. A response cannot complete a different read."""
@@ -173,23 +131,34 @@ class Receiver:
                     self._finish(db, nonce)
             raise
 
-    @staticmethod
-    def _finish(db, nonce):
+    def _finish(self, db, nonce):
+        # A provisional candidate proves nothing until an authenticated read
+        # binds it. Record unresolved targets only after the last candidate ends.
+        scope = self.peer.scope
+        targets = db.execute("SELECT ref FROM provisional WHERE nonce=?", (nonce,)).fetchall()
         db.execute("DELETE FROM provisional WHERE nonce=?", (nonce,))
         db.execute("DELETE FROM pending WHERE nonce=?", (nonce,))
+        for (key,) in targets:
+            waiting = db.execute("""SELECT 1 FROM provisional JOIN pending USING(nonce)
+                                    WHERE scope=? AND ref=?""", (scope, key)).fetchone()
+            confirmed = db.execute("""SELECT 1 FROM fact_history WHERE scope=? AND ref=?
+                                      AND withdrawn=1""", (scope, key)).fetchone()
+            if not waiting and not confirmed:
+                db.execute("INSERT OR IGNORE INTO unresolved_withdrawals VALUES(?,?)", (scope, key))
 
     def _withdraw(self, db, ref):
         key, scope = _hash(identity(ref)), self.peer.scope
-        if self._lookup(db, ref):
-            db.execute("UPDATE pointers SET retired=1 WHERE scope=? AND ref=?", (scope, key))
+        if History(db, scope).withdraw(key):
             return True
-        # A pending encounter read can establish membership only in its own
-        # authenticated response. Unmatched candidates expire with that read.
         matches = db.execute("SELECT nonce,encounter FROM pending WHERE scope=?", (scope,)).fetchall()
         candidates = [(nonce, key) for nonce, encounter in matches
                       if ref["resource_type"] != "Encounter" or _hash(ref["id"]) == encounter]
-        db.executemany("INSERT OR IGNORE INTO provisional VALUES(?,?)", candidates)
-        return bool(candidates)
+        if candidates:
+            db.executemany("INSERT OR IGNORE INTO provisional VALUES(?,?)", candidates)
+        else:
+            db.execute("INSERT OR IGNORE INTO unresolved_withdrawals VALUES(?,?)", (scope, key))
+        # The immutable receipt counts only proven matches at acceptance time.
+        return False
 
     def receive(self, packet):
         peer = self.peer
@@ -230,9 +199,9 @@ class Receiver:
         refs, old = payload["resource_refs"], payload.get("supersedes", [])
         if kind == CORRECT:
             predecessors(refs, old)
-            index = {identity(ref)[:2]: identity(ref) for ref in refs}
+            index = {identity(ref)[:2]: ref for ref in refs}
             for ref in old:
-                self._replace(db, index[identity(ref)[:2]], ref)
+                History(db, self.peer.scope).correct(index[identity(ref)[:2]], ref)
             return {"action": "read_corrected_facts", "count": len(old)}
         if kind == FINAL:
             if old:

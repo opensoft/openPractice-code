@@ -20,11 +20,11 @@ from uuid import uuid4
 
 from open_chart.api.clinical_facts import Publisher, SignedEncounter
 from open_chart.ehr_wire import Channel as ChartChannel, PINS as CHART_PINS, Refused as ChartError
-from open_chart.ehr_wire import billing_endpoint as chart_endpoint
+from open_chart.ehr_wire import billing_endpoint as chart_endpoint, _number as chart_number
 from open_practice.charting import read_billing_facts
 from open_practice.clinical_facts import Receiver
 from open_practice.ehr_wire import (
-    Channel, CORRECT, FINAL, PINS, RETRACT, Refused, billing_endpoint, pointer,
+    Channel, CORRECT, FINAL, PINS, RETRACT, Refused, _number, billing_endpoint, pointer,
 )
 from open_practice.mock_openchart import read_mock_response
 
@@ -144,8 +144,9 @@ class Interoperability(unittest.TestCase):
         for channel in [replace(self.client, key=secrets.token_bytes(32)), replace(self.client, tenant="other"),
                         replace(self.client, link=str(uuid4())), replace(self.client, subscriber="other"),
                         Channel(**self.config)]:
+            receiver = Receiver(channel, self.practice_db)
             with self.assertRaises(Refused):
-                Receiver(channel, self.practice_db).read(self.read, ENC)
+                receiver.read(self.read, ENC)
         captured = []
         self.practice.read(lambda q: captured.append(self.read(q)) or captured[0], ENC)
         with self.assertRaises(Refused):
@@ -207,8 +208,9 @@ class Interoperability(unittest.TestCase):
         self.assertTrue(self.practice.eligible(self.condition))
         with closing(sqlite3.connect(self.practice_db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+        conflict = self.legacy([self.condition], message=self.server.unpack("notify", packet))
         with self.assertRaises(Refused):
-            self.post(self.legacy([self.condition], message=self.server.unpack("notify", packet)))
+            self.post(conflict)
         with self.assertRaises(Refused):
             self.visit()  # stale source cannot reintroduce the withdrawn version
 
@@ -227,8 +229,9 @@ class Interoperability(unittest.TestCase):
         self.visit()
         msg = self.chart._message(RETRACT, {"resource_refs": [self.condition]})
         for reason in [None, "withdrawn", "entered_in_error", "future_code"]:
+            packet = self.legacy([self.condition], [self.encounter], reason, msg)
             with self.assertRaises(Refused):
-                self.post(self.legacy([self.condition], [self.encounter], reason, msg))
+                self.post(packet)
         for targets in [[self.encounter], [self.condition, self.procedure]]:
             with self.assertRaises(ChartError):
                 self.chart.notify(RETRACT, targets, reason="entered_in_error")
@@ -355,8 +358,9 @@ class Interoperability(unittest.TestCase):
         self.visit()
         msg = self.chart._message(RETRACT, {"resource_refs": [self.condition], "retraction_reason": "withdrawn"})
         msg["subject"]["ehr_patient"]["value"] = "SYN-OTHER"
+        wrong_subject = self.server.pack("notify", msg)
         with self.assertRaises(Refused):
-            self.post(self.server.pack("notify", msg))
+            self.post(wrong_subject)
         with self.assertRaises(Refused):
             self.post(b"unsigned")
         self.assertTrue(self.practice.eligible(self.condition))
@@ -374,6 +378,152 @@ class Interoperability(unittest.TestCase):
         self.assertTrue(outcome["reconcile"])
         self.assertEqual(outcome["count"], 0)
         self.assertIsNotNone(self.visit())
+
+    def _correction(self, prior):
+        revised = dict(prior, version=prior["version"] + 1)
+        self.payload["conditions"][0].update(version=revised["version"], supersedes=prior)
+        packet = self.chart.notify(CORRECT, [revised], old=[prior], encounter=ENC)
+        return revised, packet
+
+    def _direct_response(self, query):
+        # Independent signed peer to test receiver defenses without publisher validation.
+        nonce = self.server.unpack("read", query)["nonce"]
+        msg = self.chart._message("facts.result", self.payload)
+        return self.server.pack("response/" + nonce, msg)
+
+    def test_version_content_immutable_at_both_peers(self):
+        initial = self.visit()
+        for group, column in (("conditions", "code"), ("procedures", "code")):
+            row = self.payload[group][0][column]
+            original = row["code"]
+            row["code"] = "Z23"
+            with self.assertRaises(Refused):
+                self.visit()
+            with self.assertRaisesRegex(Refused, "changed_fact"):
+                self.practice.read(self._direct_response, ENC)
+            row["code"] = original
+        self.assertEqual(initial, self.visit())
+
+    def test_unlinked_successor_refused_by_both_peers(self):
+        self.visit()
+        self.payload["conditions"][0]["version"] = 2
+        with self.assertRaises(Refused):
+            self.visit()
+        with self.assertRaisesRegex(Refused, "missing_predecessor"):
+            self.practice.read(self._direct_response, ENC)
+        self.assertTrue(self.practice.eligible(self.condition))
+        self.assertFalse(self.practice.eligible(dict(self.condition, version=2)))
+
+    def test_two_corrections_without_intermediate_read(self):
+        initial = self.visit()
+        middle, first = self._correction(self.condition)
+        self.deliver(first)
+        self.connect("2.0")
+        latest, second = self._correction(middle)
+        receipt = self.deliver(second)
+        self.assertEqual(self.deliver(second), receipt)
+        self.assertFalse(self.practice.eligible(middle))
+        self.assertFalse(self.practice.eligible(latest))
+        self.assertIsNotNone(self.visit())
+        self.assertEqual(self.practice.review_action(initial.revision), "hold_for_review")
+        self.assertTrue(self.practice.eligible(latest))
+        self.assertFalse(self.practice.eligible(middle))
+        self.assertFalse(self.practice.eligible(self.condition))
+
+    def test_withdraw_unread_successor_blocks_later_signed_result(self):
+        self.visit()
+        new, correction = self._correction(self.condition)
+        self.deliver(correction)
+        result = self.deliver(self.chart.notify(RETRACT, [new], reason="withdrawn"))
+        self.assertEqual(result["count"], 1)
+        self.assertIsNone(self.practice.read(self._direct_response, ENC))
+        self.assertFalse(self.practice.eligible(new))
+
+    def test_revocation_before_correction_allows_historical_withdrawal(self):
+        visit = self.visit()
+        _, correction = self._correction(self.condition)
+        self.access = "revoked"
+        with self.assertRaisesRegex(Refused, "not_authorized"):
+            self.practice.receive(correction)
+        self.connect("2.0")
+        self.chart = Publisher(self.server, self.chart_db)
+        withdrawal = self.chart.notify(RETRACT, [self.condition], reason="withdrawn")
+        self.assertEqual(self.deliver(withdrawal)["count"], 1)
+        self.access = "active"  # inspect the same synthetic ledger
+        self.assertEqual(self.practice.review_action(visit.revision), "hold_for_review")
+
+    def test_one_source_event_reaches_two_links_without_replay_collision(self):
+        event = str(uuid4())
+        ids = set()
+        for _ in range(2):
+            self.config["link"] = str(uuid4())
+            self.connect("2.0")
+            self.visit()
+            packet = self.chart.notify(RETRACT, [self.condition], reason="withdrawn", event=event)
+            ids.add(self.server.unpack("notify", packet)["message_id"])
+            self.assertEqual(self.deliver(packet)["count"], 1)
+            self.connect("2.0")
+            self.assertEqual(self.chart.notify(RETRACT, [self.condition], reason="withdrawn", event=event), packet)
+            self.assertFalse(self.practice.eligible(self.condition))
+        self.assertEqual(len(ids), 2)
+
+    def test_rotation_keeps_body_and_delivery_identity(self):
+        self.visit()
+        event = str(uuid4())
+        original = self.chart.notify(RETRACT, [self.condition], reason="withdrawn", event=event)
+        self.config["key"] = secrets.token_bytes(32)
+        self.connect("2.0")
+        with self.assertRaisesRegex(Refused, "invalid_binding"):
+            self.practice.receive(original)
+        retry = self.chart.notify(RETRACT, [self.condition], reason="withdrawn", event=event)
+        self.assertNotEqual(original, retry)
+        self.assertEqual(original.partition(b"\n")[2], retry.partition(b"\n")[2])
+        self.assertEqual(self.deliver(retry)["count"], 1)
+        self.assertFalse(self.practice.eligible(self.condition))
+        with self.assertRaisesRegex(ChartError, "event_conflict"):
+            self.chart.notify(RETRACT, [self.procedure], reason="withdrawn", event=event)
+        self.access = "denied"
+        with self.assertRaisesRegex(ChartError, "not_authorized"):
+            self.chart.notify(RETRACT, [self.condition], reason="withdrawn", event=event)
+
+    def test_uuid_spelling_cannot_resurrect_withdrawal(self):
+        self.config["link"] = "abcd1234-1111-4222-aaaa-123456789012"
+        self.connect("2.0")
+        self.visit()
+        self.deliver(self.chart.notify(RETRACT, [self.condition], reason="withdrawn"))
+        original = self.client.scope
+        self.config["link"] = self.config["link"].upper()
+        self.connect("2.0")
+        self.assertEqual(self.client.scope, original)
+        self.assertEqual(self.server.scope, original)
+        with self.assertRaises(Refused):
+            self.visit()
+        self.assertIsNone(self.practice.read(self._direct_response, ENC))
+        self.assertFalse(self.practice.eligible(self.condition))
+
+    def test_unrelated_pending_read_leaves_reconciliation_record(self):
+        target = dict(self.condition, id="absent")
+        packet = self.legacy([target], reason="withdrawn")
+
+        def unmatched(query):
+            response = self.read(query)
+            receipt = self.deliver(packet)
+            self.assertTrue(receipt["reconcile"])
+            self.assertEqual(receipt["count"], 0)
+            return response
+
+        self.assertIsNotNone(self.practice.read(unmatched, ENC))
+        self.assertTrue(self.deliver(packet)["reconcile"])
+        with closing(sqlite3.connect(self.practice_db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM provisional").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM unresolved_withdrawals").fetchone()[0], 1)
+
+    def test_exact_wire_numbers(self):
+        for parse, error in ((_number, Refused), (chart_number, ChartError)):
+            self.assertEqual(parse("1.25"), 1.25)
+            for bad in ("1e500", "1e-500", "1.0000000000000000001", "9007199254740993.0"):
+                with self.assertRaisesRegex(error, "schema_invalid"):
+                    parse(bad)
 
 
 if __name__ == "__main__":

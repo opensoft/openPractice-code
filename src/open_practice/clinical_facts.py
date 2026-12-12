@@ -16,9 +16,10 @@ from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predece
 
 
 class Receiver:
-    def __init__(self, channel, database):
+    def __init__(self, channel, database, *, authorize_review=None):
         self.peer = channel
         self.database = database
+        self.authorize_review = authorize_review
         with self._transaction() as db:
             initialize(db)
             db.executescript("""
@@ -33,8 +34,8 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS receipts(
                     issuer TEXT, event TEXT, content TEXT, outcome TEXT, accepted TEXT,
                     PRIMARY KEY(issuer,event));
-                CREATE TABLE IF NOT EXISTS unknown_reasons(
-                    day TEXT PRIMARY KEY, total INTEGER);
+                CREATE TABLE IF NOT EXISTS reason_counts(
+                    tenant TEXT, day TEXT, total INTEGER, PRIMARY KEY(tenant,day));
                 CREATE TABLE IF NOT EXISTS unresolved_withdrawals(
                     scope TEXT, ref TEXT, PRIMARY KEY(scope,ref));
             """)
@@ -56,10 +57,18 @@ class Receiver:
                                  AND retired=0 AND content IS NOT NULL""",
                               (self.peer.scope, _hash(identity(ref)))).fetchone() is not None
 
+    def _require_review(self):
+        # The local staff grant applies only to advisory review metadata.
+        # It never enables an EHR read, a notification or a billing release.
+        if self.authorize_review is None:
+            self.peer.require("read")
+        elif self.authorize_review(self.peer.scope) is not True:
+            raise Refused("not_authorized")
+
     def affected_revisions(self, ref):
         """Reverse lookup for staff. Return review identifiers only."""
         with self._transaction() as db:
-            self.peer.require("read")
+            self._require_review()
             rows = db.execute("SELECT revision FROM evidence WHERE scope=? AND ref=? ORDER BY revision",
                               (self.peer.scope, _hash(identity(ref))))
             return [row[0] for row in rows]
@@ -67,7 +76,7 @@ class Receiver:
     def review_action(self, revision, *, submitted=False):
         """Advisory only. Never alter submitted claims or initiate a financial action."""
         with self._transaction() as db:
-            self.peer.require("read")
+            self._require_review()
             row = db.execute("""SELECT max(p.retired) FROM evidence e JOIN fact_history p
                                 ON p.scope=e.scope AND p.ref=e.ref
                                 WHERE e.scope=? AND e.revision=?""", (self.peer.scope, revision)).fetchone()
@@ -188,8 +197,9 @@ class Receiver:
                 now = datetime.now(timezone.utc)
                 outcome = self._apply(db, kind, payload)
                 if unknown:
-                    db.execute("""INSERT INTO unknown_reasons VALUES(?,1)
-                                  ON CONFLICT(day) DO UPDATE SET total=total+1""", (now.date().isoformat(),))
+                    db.execute("""INSERT INTO reason_counts VALUES(?,?,1)
+                                  ON CONFLICT(tenant,day) DO UPDATE SET total=total+1""",
+                               (_hash(peer.tenant), now.date().isoformat()))
                 db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
                            (issuer, event, content, json.dumps(outcome), now.isoformat()))
             peer.require(kind)

@@ -246,7 +246,7 @@ class Interoperability(unittest.TestCase):
         for reason in ["withdrawn", None, "another_code"]:
             self.assertEqual(self.deliver(self.legacy([self.condition], reason=reason, message=msg)), ack)
         with closing(sqlite3.connect(self.practice_db)) as db:
-            self.assertEqual(db.execute("SELECT sum(total) FROM unknown_reasons").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT sum(total) FROM reason_counts").fetchone()[0], 1)
         self.assertNotIn(b"future_code", self.practice_db.read_bytes())
 
     def test_ended_link_historical_withdrawal_and_denied_replay(self):
@@ -449,8 +449,17 @@ class Interoperability(unittest.TestCase):
         self.chart = Publisher(self.server, self.chart_db)
         withdrawal = self.chart.notify(RETRACT, [self.condition], reason="withdrawn")
         self.assertEqual(self.deliver(withdrawal)["count"], 1)
-        self.access = "active"  # inspect the same synthetic ledger
-        self.assertEqual(self.practice.review_action(visit.revision), "hold_for_review")
+        with self.assertRaises(Refused):
+            self.practice.review_action(visit.revision)
+        allowed = self.client.scope
+        staff = Receiver(self.client, self.practice_db, authorize_review=lambda scope: scope == allowed)
+        self.assertEqual(staff.affected_revisions(self.condition), [visit.revision])
+        self.assertEqual(staff.review_action(visit.revision), "hold_for_review")
+        self.assertEqual(staff.review_action(visit.revision, submitted=True), "review_correction_or_void")
+        with self.assertRaises(Refused):
+            staff.read(self.read, ENC)
+        with self.assertRaises(Refused):
+            staff.eligible(self.condition)
 
     def test_one_source_event_reaches_two_links_without_replay_collision(self):
         event = str(uuid4())
@@ -517,6 +526,76 @@ class Interoperability(unittest.TestCase):
         with closing(sqlite3.connect(self.practice_db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM provisional").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM unresolved_withdrawals").fetchone()[0], 1)
+
+    def test_first_snapshot_after_prior_correction(self):
+        self.payload["conditions"][0].update(version=2, supersedes=self.condition)
+        self.assertIsNotNone(self.visit())
+        self.assertFalse(self.practice.eligible(self.condition))
+        self.assertTrue(self.practice.eligible(dict(self.condition, version=2)))
+        self.assertEqual(self.practice.affected_revisions(self.condition), [])
+
+    def _recover_first_correction(self):
+        latest, packet = self._correction(self.condition)
+        with self.assertRaisesRegex(Refused, "unknown_predecessor"):
+            self.practice.receive(packet)
+        self.assertIsNotNone(self.visit())
+        self.assertEqual(self.deliver(packet)["action"], "read_corrected_facts")
+        self.assertTrue(self.practice.eligible(latest))
+        self.assertFalse(self.practice.eligible(self.condition))
+
+    def test_lost_initial_read_reconciles_via_signed_snapshot(self):
+        def lost(query):
+            self.read(query)
+            raise TimeoutError
+        with self.assertRaises(TimeoutError):
+            self.practice.read(lost, ENC)
+        self._recover_first_correction()
+
+    def test_correction_after_final_before_initial_read(self):
+        self.deliver(self.chart.notify(FINAL, [self.condition], encounter=ENC))
+        self._recover_first_correction()
+
+    def test_predecessor_withdrawal_and_correction_either_order(self):
+        for reverse in (True, False):
+            self.config["link"] = str(uuid4())
+            self.connect("2.0")
+            self.payload["conditions"][0].pop("supersedes", None)
+            self.payload["conditions"][0]["version"] = 1
+            self.visit()
+            latest, correction = self._correction(self.condition)
+            removal = self.chart.notify(RETRACT, [self.condition], reason="withdrawn")
+            for packet in ([removal, correction] if reverse else [correction, removal]):
+                self.deliver(packet)
+            self.assertIsNotNone(self.visit())
+            self.assertFalse(self.practice.eligible(self.condition))
+            self.assertTrue(self.practice.eligible(latest))
+            self.payload["conditions"][0].update(version=3, supersedes=self.condition)
+            with self.assertRaisesRegex(Refused, "invalid_predecessor"):
+                self.practice.read(self._direct_response, ENC)
+
+    def test_v1_correction_requires_prior_before_recording_delivery(self):
+        self.connect("1.0")
+        self.visit()
+        current = dict(self.condition, version=2)
+        self.payload["conditions"][0].update(version=2, supersedes=self.condition)
+        event = str(uuid4())
+        for args in ({}, {"old": []}):
+            with self.assertRaises(ChartError):
+                self.chart.notify(CORRECT, [current], encounter=ENC, event=event, **args)
+        valid = self.chart.notify(CORRECT, [current], old=[self.condition], encounter=ENC, event=event)
+        self.assertEqual(self.deliver(valid)["count"], 1)
+        self.assertIsNotNone(self.visit())
+
+    def test_undefined_reasons_counted_per_receiving_tenant(self):
+        for tenant in ("ORG-A", "ORG-B"):
+            self.config["tenant"] = tenant
+            self.connect("2.0")
+            self.visit()
+            packet = self.legacy([self.condition], reason="future_code")
+            self.assertEqual(self.deliver(packet), self.deliver(packet))
+        with closing(sqlite3.connect(self.practice_db)) as db:
+            rows = db.execute("SELECT total FROM reason_counts").fetchall()
+            self.assertEqual(rows, [(1,), (1,)])
 
     def test_exact_wire_numbers(self):
         for parse, error in ((_number, Refused), (chart_number, ChartError)):

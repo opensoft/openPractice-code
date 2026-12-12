@@ -27,6 +27,7 @@ def initialize(db):
         CREATE UNIQUE INDEX IF NOT EXISTS current_fact
             ON fact_history(scope,resource) WHERE retired=0;
         CREATE INDEX IF NOT EXISTS encounter_facts ON fact_history(scope,encounter);
+        CREATE UNIQUE INDEX IF NOT EXISTS successor ON fact_history(scope,previous) WHERE previous IS NOT NULL;
     """)
 
 
@@ -49,7 +50,13 @@ class History:
         return self.db.execute("""SELECT encounter,previous,content,retired FROM fact_history
                                   WHERE scope=? AND ref=?""", (self.scope, key)).fetchone()
 
+    def _has_successor(self, key):
+        return self.db.execute("SELECT 1 FROM fact_history WHERE scope=? AND previous=?",
+                               (self.scope, key)).fetchone() is not None
+
     def _insert(self, ref, encounter, previous, content):
+        if self._has_successor(fingerprint(identity(ref))):
+            raise Refused("stale_fact")
         resource = fingerprint(identity(ref)[:2])
         current = self.db.execute("""SELECT 1 FROM fact_history
                                      WHERE scope=? AND resource=? AND retired=0""",
@@ -60,27 +67,33 @@ class History:
                            VALUES(?,?,?,?,?,?)""",
                         (self.scope, fingerprint(identity(ref)), resource, encounter, previous, content))
 
-    def correct(self, new, old, encounter=None):
+    def correct(self, new, old, encounter=None, *, signed_read=False):
         predecessors([new], [old])
         prior = fingerprint(identity(old))
         original = self._get(prior)
-        if not original or (encounter is not None and original[0] != encounter):
-            raise Refused("unknown_predecessor")
         existing = self._get(fingerprint(identity(new)))
         if existing:
-            if existing[:2] != (original[0], prior):
+            if existing[1] != prior or (encounter is not None and existing[0] != encounter):
                 raise Refused("invalid_predecessor")
             return
-        if original[3]:
+        if self._has_successor(prior):
             raise Refused("invalid_predecessor")
-        self.db.execute("UPDATE fact_history SET retired=1 WHERE scope=? AND ref=?", (self.scope, prior))
-        self._insert(new, original[0], prior, None)
+        if original:
+            if encounter is not None and original[0] != encounter:
+                raise Refused("invalid_scope")
+            encounter = original[0]
+            self.db.execute("UPDATE fact_history SET retired=1 WHERE scope=? AND ref=?", (self.scope, prior))
+        elif not signed_read:
+            raise Refused("unknown_predecessor")
+        # A verified first snapshot may cite an unseen version. Retain its
+        # predecessor hash only. Never manufacture a received or billable row.
+        self._insert(new, encounter, prior, None)
 
     def observe(self, ref, encounter, content, previous, *, guarded=False):
         """Bind a signed row once. Return False for an already retired or guarded version."""
         key = fingerprint(identity(ref))
         if previous:
-            self.correct(ref, previous, encounter)
+            self.correct(ref, previous, encounter, signed_read=True)
         row = self._get(key)
         if row:
             self._check_row(row, ref, encounter, content, previous)

@@ -10,7 +10,7 @@ Use Python 3.11 or later in a disposable environment with both candidate wheels 
 python -B deploy/practicelab/clinical_facts_qa.py
 ```
 
-The QA run on December 12, 2026 passed all 21 scenarios using the PracticeLab Frappe v16 image. The suite checks the default intake-only capability, authorized signed encounter reads, both correction paths, historical withdrawals, repeated deliveries, races with pending reads and access revocation. It also verifies that no raw 2.0 response enters the legacy 1.0 adapter.
+The initial QA run on December 12, 2026 used openPractice-code `9c9faa5` and openChart-code `76b83bd` and passed the original 21 scenarios on the PracticeLab Frappe v16 image. Later revisions expand the suite. The suite checks the default intake-only capability, authorized signed encounter reads, both correction paths, historical withdrawals, repeated deliveries, races with pending reads and access revocation. It also verifies that no raw 2.0 response enters the legacy 1.0 adapter.
 
 ## Bindings and operating limits
 
@@ -18,7 +18,7 @@ The QA run on December 12, 2026 passed all 21 scenarios using the PracticeLab Fr
 - The host supplies a trusted `Channel` for a single verified link and a current authorization callback. Only return `active` for a current billing grant. Return `revoked` or `superseded` solely when historical pointer withdrawal is still authorized. Deny all other access. A link status alone cannot grant access.
 - Clinical facts default to 1.0. Both endpoints must specify 2.0 and its exact pin to use it. A mismatched message fails without fallback. Patient-link remains at 1.0.
 - The HMAC binds the request or notification to the tenant, ordered peers, subject, link, purpose, route and schema. Provision a separate random key per pair. The MAC provides no confidentiality. Keep the test transport on loopback. A deployed exchange would require private TLS, secret management and real integration identity authorization.
-- openChart provides `billing_endpoint(publisher.respond)`. The receiver calls `Receiver.read(exchange)` for capabilities or `Receiver.read(exchange, encounter)` for the billing subset. The callable posts bytes and returns response bytes. Notifications go to `billing_endpoint(receiver.receive)`. Verify the response with `channel.unpack("receipt/" + event_id, response)`. Retry with the original source event UUID and unchanged body.
+- openChart provides `billing_endpoint(publisher.respond)`. The receiver calls `Receiver.read(exchange)` for capabilities or `Receiver.read(exchange, encounter)` for the billing subset. The callable posts bytes and returns response bytes. Notifications go to `billing_endpoint(receiver.receive)`. Extract `message_id` from the authenticated notification and verify the response with `channel.unpack("receipt/" + message_id, response)`. Retry with the original source event UUID and unchanged body.
 - A correction replaces a known version. The corrected snapshot must pass a new authorized read. `affected_revisions` identifies the billing reviews that used a fact. `review_action` reports holds or suggests correction or void review for submitted work. No call issues, edits or voids a claim.
 - The receiver records exact pointer hashes and sanitized receipts. The sender stores delivery identifiers, timestamps and digests for exact retries. Treat the databases as sensitive even for pointer-only records. The test uses disposable local files.
 
@@ -33,3 +33,7 @@ A link UUID has one canonical spelling. Each signed fact version binds to one co
 Reuse the source event UUID on retry. Each destination has its own persistent wire message ID. Read that ID from the authenticated notification when verifying the receipt. The publisher reconstructs the original body from the supplied event and stored delivery metadata, verifies its digest and signs it with the current authorized key. Retry with the original schema and pin. A changed payload, peer scope or version cannot take over an existing delivery.
 
 Use fresh qualification ledgers. The adapters refuse the earlier prototype databases because their hashed identities cannot be safely reconstructed. Preserve any such ledger for reconciliation. No shared-site migration is included.
+
+If an initial response was lost, or the first correction arrives before a full read, an unknown predecessor cannot establish provenance on its own. On `unknown_predecessor`, request the current authorized signed snapshot, then retry the original notification. An embedded predecessor in that snapshot records lineage only. A withdrawal of the prior version does not invalidate the verified successor.
+
+For review of an ended link, the host can provide `Receiver(..., authorize_review=...)` with an independent local staff permission check for the exact scope. Only an explicit true result grants access to review identifiers and advisory actions. It confers no access to clinical reads or release eligibility.

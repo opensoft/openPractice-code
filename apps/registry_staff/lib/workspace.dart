@@ -808,7 +808,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     }
     return OutlinedButton(
       onPressed: busy ? null : () => _prepareMockBilling(visit),
-      child: const Text('Prepare flu test claim'),
+      child: Text(
+        visit['manual_billing'] == true
+            ? 'Enter charges manually'
+            : 'Prepare flu test claim',
+      ),
     );
   }
 

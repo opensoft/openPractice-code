@@ -8,9 +8,8 @@ import frappe
 
 from open_practice import frappe_session_desk as desk
 from open_practice.desk_billing import (
-    BILLING_CASE, documentation_ready, prepare_registry_mock_billing, registry_mock_subscribers,
+    BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers,
 )
-from open_practice.mock_openchart import registry_flu_encounter_reference
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
 
@@ -166,7 +165,7 @@ def _project(row, location_kind=None):
 def _session_event(row):
     # Retain the actual readiness decision, without the transient chart read or its deadline.
     return {key: value for key, value in row.items() if key not in {
-        "can_prepare_mock_billing", "billing_case_id", "billing_check_required", "documentation_hold",
+        "can_prepare_mock_billing", "billing_case_id", "billing_check_required", "documentation_hold", "manual_billing",
     }}
 
 
@@ -230,23 +229,29 @@ def _apply_billing_status(sessions, practice, office):
         return
     cases = frappe.get_all(
         BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
-        fields=["name", "source_appointment", "claim_batch"],
+        fields=["name", "source_appointment", "claim_batch", "charge_source", "docstatus",
+                "manual_visit_ref", "subscriber_ref", "service_date"],
     )
     by_appointment = {case.source_appointment: case for case in cases}
     for row in eligible:
         visit = row["appointment_id"]
         case = by_appointment.get(visit)
-        if not case or not case.claim_batch:
+        if case and getattr(case, "charge_source", None) == "Manual" and case.docstatus == 1:
+            row.update(manual_billing=True)
+        elif not case or not case.claim_batch:
             refs = links[row["patient_id"]]
             try:
                 if len(refs) != 1:
                     raise ValueError("Ambiguous subscriber link.")
-                encounter = registry_flu_encounter_reference(visit, row["day"], row["time"], refs[0])
+                reason, _, hold = registry_billing_path(visit, row["day"], row["time"], refs[0], case)
             except (ValueError, TypeError):
                 row.update(ready_for_billing=False, billing_check_required=True)
                 continue
-            if not documentation_ready(row, visit, encounter):
+            if hold:
+                row.update(ready_for_billing=False, documentation_hold=hold)
                 continue
+            if reason:
+                row.update(manual_billing=True)
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name if case else None)
 
 
@@ -267,12 +272,12 @@ def prepare_mock_billing(payload, practice, request_id):
     visit = _visit(practice, office, opaque_id(payload["appointment_id"]))
     _allows_activity(practice, office, visit.registry_patient, visit.day)
     try:
-        case, created = prepare_registry_mock_billing(visit.name)
+        case, created, manual = prepare_registry_mock_billing(visit.name)
     except ValueError:
         raise ApiFault(409, "action_held") from None
     audit.record_event(
         actor, action="prepare_mock_billing" if created else "read_mock_billing_case", request_id=request_id,
-        subjects=[visit.registry_patient, visit.name, case], reason_code="mock_openchart",
+        subjects=[visit.registry_patient, visit.name, case], reason_code="manual_charge" if manual else "mock_openchart",
     )
     return {"billing_case_id": case}
 

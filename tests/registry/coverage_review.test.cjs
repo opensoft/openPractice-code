@@ -68,9 +68,15 @@ for (const replaced of [false, true]) {
     });
 }
 
-function comparisonHarness(message, {evidence = true, biller = true, routeName = "CASE-1"} = {}) {
+test("manual entries never offer a comparison with a signed chart", () => {
+    const state = comparisonHarness({}, {manual: true});
+    assert.equal(state.click, undefined);
+    assert.deepEqual(state.calls, []);
+});
+
+function comparisonHarness(message, {evidence = true, biller = true, routeName = "CASE-1", manual = false} = {}) {
     const state = {calls: []};
-    const doc = {name: "CASE-1", docstatus: 1, claim_batch: "BATCH-1"};
+    const doc = {name: "CASE-1", docstatus: 1, claim_batch: "BATCH-1", charge_source: manual ? "Manual" : "Chart"};
     const frm = {doc, add_custom_button(label, click) {
         assert.equal(label, "Compare diagnoses");
         state.click = click;

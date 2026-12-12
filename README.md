@@ -319,6 +319,49 @@ The shared-site test denies access to Frappe database methods during synthetic
 contract calls. This checks the local adapters. A real shared Frappe deployment
 and the openChart peer still require separate verification.
 
+#### Enter a manual charge in a synthetic test practice
+
+Manual entry is disabled by default. Use a test site with
+`open_practice_novitas_test` set to `1` and choose one explicit value for
+`open_practice_manual_charge_entry`.
+
+- `unlinked` uses a synthetic superbill with no EHR. Omit the mock clinical
+  facts, inactive link and unsigned encounter settings.
+- `linked` uses the signed-visit configuration below. Only a verified
+  `billable_facts_supported: false` response on an active link qualifies.
+  A timeout, a missing schema, a revoked link or an empty result cannot
+  authorize manual entry. Known unsigned visits remain on hold.
+
+On a standalone rehearsal site, sign in as a named **OpenPractice Test Biller**.
+Create an **OpenPractice Billing Case** and select **Manual**. Use visit
+`SB-0001` for the unlinked example or `OC-MOCK-FLU-000001` for the linked
+example, subscriber `BILLING-TEST-000001` and date `2026-11-20`. On a configured
+registry test site, open **Enter charges manually** from the wrapped in-person
+session instead. It supplies the visit, subscriber and date and leaves the
+diagnoses and lines blank.
+
+For this synthetic fixture, confirm final signed documentation, enter `Z23`
+and add one `G0008` line for $25.00 with one unit and diagnosis pointer `1`.
+Use POS `60` for this rehearsal only. Verify test coverage, save the charge,
+submit the case and release a test claim batch. No portal upload is involved.
+
+The server records the biller, UTC entry time and reason on the manual charge.
+Changing coverage alone preserves the coder. The restricted snapshot holds
+the entry provenance and the redacted record holds its digest. An authorized
+reviewer can reproduce the frozen bytes. Manual charges have no signed chart
+revision to compare. The identity-review exception at the filing threshold
+is outside this rehearsal.
+
+Set `RATIFIED_CLINICAL_FACTS_SCHEMA` as described below. From the repository
+root with `src` on `PYTHONPATH`, run the following checks.
+
+```sh
+python -m unittest discover -s tests/registry -p 'test_manual*.py'
+python -m unittest discover -s tests/registry -p 'test_documentation.py'
+node --test tests/registry/coverage_review.test.cjs
+(cd apps/registry_staff && flutter test test/registration_test.dart)
+```
+
 #### Exercise the signed-visit contract locally
 
 The existing standalone fixtures work without an EHR. For the isolated EB-13
@@ -345,7 +388,8 @@ test dependencies available, set the following in the site configuration.
 }
 ```
 
-With `false`, the desk reports that the linked chart cannot supply billing details.
+With `false` and manual entry disabled, the desk reports that the linked chart
+cannot supply billing details.
 No chart read or automatic charge follows. Set the flag to `true` only to exercise
 the simulated signed-visit path. The mock supplies the billing session, capability,
 a single Encounter pointer and fresh facts. The flu fixture supplies one synthetic
@@ -353,8 +397,7 @@ G0008 procedure and Z23. Switching between a static diagnosis-only fixture and a
 procedure-bearing response requires reviewing the draft again. Frozen claims retain
 their original bytes. To simulate a revoked link, put its synthetic link ID in
 `open_practice_mock_inactive_links`. Invalid configuration, missing schema bytes
-or a different digest stop the configured exchange. This test has no live
-openChart connection, authentication service or manual charge entry.
+or a different digest stop the configured exchange. This test uses a mock peer and local billing session.
 
 The charting system owns the visit, clinical intake and signed diagnosis.
 openChart is the preferred integration and the example in this test slice.

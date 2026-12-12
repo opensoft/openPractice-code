@@ -9,6 +9,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import now_datetime
 
+from open_practice import manual_charge
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
@@ -68,9 +69,11 @@ class OpenPracticeClaimBatch(Document):
                 ref: load_site_registry_identity(ref, service_dates=service_dates[ref], roster=roster)
                 for ref in sorted(service_dates)
             }
+            entries = {case["name"]: manual_charge.approved(case)
+                       for case in cases if case.get("charge_source") == "Manual"}
             data = prepare_test_batch(
                 settings, cases, control_number=control_number, now=now, roster=roster,
-                registry_identities=registry_identities,
+                registry_identities=registry_identities, manual_entries=entries,
             )
             versions = {}
             for case in cases:
@@ -91,12 +94,18 @@ class OpenPracticeClaimBatch(Document):
         if versions:
             references = json.dumps(versions, sort_keys=True, separators=(",", ":"))
             billing["coverage_versions_sha256"] = sha256(references.encode("utf-8")).hexdigest()
+        provenance = None
+        if entries:
+            provenance = json.dumps({name: entry.provenance() for name, entry in entries.items()},
+                                    sort_keys=True, separators=(",", ":"))
+            billing["manual_provenance_sha256"] = sha256(provenance.encode()).hexdigest()
         self.frozen_billing = json.dumps(billing, separators=(",", ":"))
         snapshot = frappe.get_doc(
             doctype="OpenPractice Claim PHI Snapshot",
             submission=self.name,
             frozen_phi=json.dumps(phi, separators=(",", ":")),
             coverage_versions=references,
+            manual_provenance=provenance,
             registry_scope_sha256=_scope_digest(billing["registry_scope"]),
         ).insert(ignore_permissions=True)
         self.phi_snapshot_ref = snapshot.name
@@ -259,12 +268,29 @@ def _check_approved_versions(batch, references):
             raise ValueError("Coverage reference differs from the approved case.")
 
 
+def _check_manual_entries(batch, provenance):
+    saved = json.loads(provenance) if provenance else {}
+    cases = frappe.get_all(
+        "OpenPractice Billing Case", filters={"claim_batch": batch.name, "charge_source": "Manual"},
+        fields=["name", "manual_digest", "manual_reason", "manual_actor", "manual_at", "manual_visit_ref"],
+    )
+    expected = {case.name: {
+        "source": "manual", "entry_sha256": case.manual_digest, "actor": case.manual_actor,
+        "entered_at": case.manual_at, "reason": case.manual_reason, "visit": case.manual_visit_ref,
+    } for case in cases}
+    if saved != expected or (provenance and not expected):
+        raise ValueError("The frozen manual entry does not match the approved case.")
+
+
 def _read_frozen_pair(batch, *, released=False):
     snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
     if snapshot.submission != batch.name:
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
         billing = json.loads(batch.frozen_billing)
+        provenance = snapshot.get("manual_provenance")
+        if (sha256(provenance.encode()).hexdigest() if provenance else None) != billing.get("manual_provenance_sha256"):
+            raise ValueError("The manual provenance does not match the submission.")
         references = snapshot.coverage_versions
         if references and not snapshot.registry_scope_sha256:
             raise ValueError("The restricted coverage references lack a scope commitment.")
@@ -273,6 +299,7 @@ def _read_frozen_pair(batch, *, released=False):
             raise ValueError("The restricted coverage references do not match the submission.")
         if released:
             _check_approved_versions(batch, references)
+            _check_manual_entries(batch, provenance)
         return render_frozen_837p(billing, json.loads(snapshot.frozen_phi))
     except (ValueError, KeyError, TypeError):
         frappe.throw("The stored submission could not be reconstructed.")
@@ -398,6 +425,8 @@ def compare_submitted_diagnoses(name: str):
     case.check_permission("read")
     if case.docstatus != 1 or not case.claim_batch:
         frappe.throw("Select a released billing case.")
+    if case.get("charge_source") == "Manual":
+        frappe.throw("Manual charges have no comparable signed chart revision.")
     batch = frappe.get_doc("OpenPractice Claim Batch", case.claim_batch)
     batch.check_permission("read")
     if batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing:

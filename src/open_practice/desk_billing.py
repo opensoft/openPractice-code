@@ -2,6 +2,7 @@
 
 import frappe
 
+from open_practice import manual_charge
 from open_practice.documentation import documentation_hold
 from open_practice.mock_openchart import (
     DESK_ENCOUNTER_PREFIX, REGISTRY_FLU_PREFIX, desk_encounter_reference, registry_flu_encounter_reference,
@@ -51,7 +52,8 @@ def _can_read_billing_office(user, practice, office):
 
 
 def registry_case_has_permission(doc, user=None, permission_type=None):
-    if not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
+    manual_session = getattr(doc, "charge_source", None) == "Manual" and doc.source_appointment
+    if not manual_session and not (doc.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         return None
     if not doc.source_appointment:
         return False
@@ -68,7 +70,10 @@ def registry_case_has_permission(doc, user=None, permission_type=None):
 def registry_case_permission_query(user=None):
     user = user or frappe.session.user
     table = "`tabOpenPractice Billing Case`"
-    legacy = f"COALESCE({table}.chart_encounter_ref, '') NOT LIKE '{REGISTRY_FLU_PREFIX}%'"
+    legacy = (
+        f"(COALESCE({table}.chart_encounter_ref, '') NOT LIKE '{REGISTRY_FLU_PREFIX}%' "
+        f"AND (COALESCE({table}.charge_source, '') != 'Manual' OR COALESCE({table}.source_appointment, '') = ''))"
+    )
     config = frappe.conf.get("open_practice_novitas_registry")
     practice = config.get("practice_id") if isinstance(config, dict) else None
     if not practice or not registry_mock_subscribers(practice, user):
@@ -87,7 +92,7 @@ def registry_case_permission_query(user=None):
     )
 
 
-def _registry_mock_encounter(source):
+def _registry_visit(source):
     visit = frappe.db.get_value(
         DESK_APPOINTMENT, source,
         ("registry_practice", "registry_office", "registry_patient", "location", "mode", "day", "slot", "stage"),
@@ -105,8 +110,55 @@ def _registry_mock_encounter(source):
     refs = [ref for ref, patient in subscribers.items() if patient == visit.registry_patient]
     if len(refs) != 1:
         raise ValueError("The session patient needs exactly one configured synthetic subscriber link.")
-    encounter = registry_flu_encounter_reference(source, visit.day, visit.slot, refs[0])
-    return encounter, refs[0]
+    return visit, refs[0]
+
+
+def _registry_mock_encounter(source):
+    visit, subscriber = _registry_visit(source)
+    return registry_flu_encounter_reference(source, visit.day, visit.slot, subscriber), subscriber
+
+
+def validate_manual_source(case):
+    if not case.source_appointment:
+        if frappe.conf.get("open_practice_novitas_registry") is not None:
+            raise ValueError("Start a linked manual charge from its wrapped registry session.")
+        if (case.chart_encounter_ref or "").startswith((REGISTRY_FLU_PREFIX, DESK_ENCOUNTER_PREFIX)):
+            raise ValueError("This encounter requires its original appointment.")
+        return
+    visit, subscriber = _registry_visit(case.source_appointment)
+    expected = case.source_appointment if manual_charge.unlinked(frappe.conf) else registry_flu_encounter_reference(
+        case.source_appointment, visit.day, visit.slot, subscriber,
+    )
+    if (case.manual_visit_ref != expected or case.subscriber_ref != subscriber
+            or str(case.service_date) != str(visit.day)):
+        raise ValueError("The manual charge must match the wrapped visit.")
+
+
+def registry_billing_path(source, day, slot, subscriber, case=None):
+    reason, encounter, hold = _current_registry_path(source, day, slot, subscriber)
+    if case and not hold:
+        manual = getattr(case, "charge_source", None) == "Manual"
+        if manual != bool(reason) or (manual and (
+            case.manual_visit_ref != (encounter or source) or case.subscriber_ref != subscriber
+            or str(case.service_date) != str(day)
+        )):
+            raise ValueError("The existing draft requires review before billing.")
+    return reason, encounter, hold
+
+
+def _current_registry_path(source, day, slot, subscriber):
+    """Return the permitted route or the existing hold. A transport failure never enables entry."""
+    if manual_charge.unlinked(frappe.conf):
+        return manual_charge.UNLINKED, None, None
+    encounter = registry_flu_encounter_reference(source, day, slot, subscriber)
+    hold = _hold(source, encounter)
+    if (hold and hold["status"] == "unsupported" and frappe.conf.get(manual_charge.MODE) == "linked"):
+        reason = manual_charge.eligibility({
+            "charge_source": "Manual", "subscriber_ref": subscriber, "service_date": day,
+            "manual_visit_ref": encounter, "chart_encounter_ref": encounter,
+        }, frappe.conf)
+        return reason, encounter, None
+    return None, encounter, hold
 
 
 def _hold(source, encounter):
@@ -132,22 +184,39 @@ def _require_documentation(source, encounter):
 
 def prepare_registry_mock_billing(source):
     """Use a scoped, locked booking and leave coverage and POS for biller review."""
-    encounter, subscriber = _registry_mock_encounter(source)
+    visit, subscriber = _registry_visit(source)
     if case := frappe.db.get_value(BILLING_CASE, {"source_appointment": source},
-                                   ("name", "chart_encounter_ref", "subscriber_ref"), as_dict=True, for_update=True):
-        if (case.chart_encounter_ref, case.subscriber_ref) != (encounter, subscriber):
+                                   ("name", "chart_encounter_ref", "subscriber_ref", "charge_source",
+                                    "manual_visit_ref", "service_date", "docstatus"),
+                                   as_dict=True, for_update=True):
+        is_manual = getattr(case, "charge_source", None) == "Manual"
+        if case.subscriber_ref != subscriber or (not is_manual and case.chart_encounter_ref !=
+                registry_flu_encounter_reference(source, visit.day, visit.slot, subscriber)):
             raise ValueError("The existing case no longer matches the synthetic billing handoff.")
         frappe.get_doc(BILLING_CASE, case.name).check_permission("read")
-        return case.name, False
-    _require_documentation(source, encounter)
+        if is_manual and case.docstatus == 0:
+            _, _, hold = registry_billing_path(source, visit.day, visit.slot, subscriber, case)
+            if hold:
+                raise ValueError("Verify signed clinical documentation before preparing charges.")
+        return case.name, False, is_manual
+    reason, encounter, hold = registry_billing_path(source, visit.day, visit.slot, subscriber)
+    if hold:
+        raise ValueError("Verify signed clinical documentation before preparing charges.")
     load_site_roster().get_subscriber(subscriber)
-    case = frappe.get_doc(
-        doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
-        charges=[{"procedure_code": "G0008", "charge": "25.00", "units": 1, "diagnosis_pointers": "1"}],
-    )
+    if reason:
+        case = frappe.get_doc(
+            doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
+            charge_source="Manual", manual_visit_ref=encounter or source, subscriber_ref=subscriber,
+            service_date=visit.day, charges=[],
+        )
+    else:
+        case = frappe.get_doc(
+            doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
+            charges=[{"procedure_code": "G0008", "charge": "25.00", "units": 1, "diagnosis_pointers": "1"}],
+        )
     case.flags.registry_handoff = REGISTRY_HANDOFF_CREATION
     case.insert()
-    return case.name, True
+    return case.name, True, bool(reason)
 
 
 def validate_mock_source(source, encounter_ref):

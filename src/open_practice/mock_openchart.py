@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from open_practice.charting import CONTRACT, ICD_10_CM, ClinicalDocumentationPending, read_billing_facts
 from open_practice.clinical_handoff import (
-    SCHEMA_SHA256, BillingSession, ClinicalLink, ClinicalRefusal, read_final_visit,
+    SCHEMA_SHA256, BillingSession, ClinicalLink, CapabilityUnavailable, ClinicalRefusal, read_final_visit, supports_billing,
 )
 
 
@@ -225,6 +225,10 @@ class MockClinicalPeer:
 def _current_read(encounter_ref):
     config = _test_config()
     key = "open_practice_mock_clinical_facts"
+    if "open_practice_manual_charge_entry" in config and (
+        config["open_practice_manual_charge_entry"] != "linked" or key not in config
+    ):
+        raise ClinicalRefusal()
     if key not in config:
         # Existing portable files contain local synthetic inputs, with no peer or wire traffic.
         if "open_practice_mock_inactive_links" in config:
@@ -233,19 +237,39 @@ def _current_read(encounter_ref):
         if isinstance(response, dict) and isinstance(response.get("payload"), dict) and "procedures" in response["payload"]:
             raise ClinicalRefusal()
         return response
-    options = config[key]
-    if (config.get("open_practice_novitas_test") != 1 or not isinstance(options, dict)
-            or set(options) != {"schema_path", "billable_facts_supported"}
-            or not isinstance(options["schema_path"], str)
-            or type(options["billable_facts_supported"]) is not bool):
-        raise ClinicalRefusal()
-    peer = MockClinicalPeer(encounter_ref, options["billable_facts_supported"])
-    response = read_final_visit(peer, _linked_patient(encounter_ref), encounter_ref, options["schema_path"])
+    peer, schema = _configured_peer(encounter_ref, config)
+    try:
+        response = read_final_visit(peer, _linked_patient(encounter_ref), encounter_ref, schema)
+    except CapabilityUnavailable:
+        # An unsupported chart can never override a known unsigned documentation hold.
+        if config.get("open_practice_manual_charge_entry") == "linked" and _unsigned_fixture(encounter_ref):
+            raise ClinicalDocumentationPending("Waiting for signed clinical documentation.") from None
+        raise
     payload = response["payload"]
     if (payload["result"] == "facts" and encounter_ref.startswith(FLU_ENCOUNTER_PREFIX)
             and "procedures" not in payload):
         raise ClinicalRefusal()
     return response
+
+
+def _configured_peer(encounter_ref, config):
+    options = config.get("open_practice_mock_clinical_facts")
+    if (config.get("open_practice_novitas_test") != 1 or not isinstance(options, dict)
+            or set(options) != {"schema_path", "billable_facts_supported"}
+            or not isinstance(options["schema_path"], str)
+            or type(options["billable_facts_supported"]) is not bool):
+        raise ClinicalRefusal()
+    return MockClinicalPeer(encounter_ref, options["billable_facts_supported"]), options["schema_path"]
+
+
+def unsupported_visit(encounter_ref, config):
+    """Synthetic binding only. Do not fetch facts or infer a diagnosis from this reference."""
+    peer, schema = _configured_peer(encounter_ref, config)
+    link = _linked_patient(encounter_ref)
+    if _unsigned_fixture(encounter_ref) or supports_billing(peer, link, schema) is not False:
+        raise ClinicalRefusal()
+    _, start, _ = _fixture_visit(encounter_ref)
+    return link.practice_patient[2], datetime.fromisoformat(start).date()
 
 
 def _include_procedure(facts, procedure):

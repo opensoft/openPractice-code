@@ -1,11 +1,18 @@
+from datetime import datetime, timezone
+
 import frappe
 from frappe.model.document import Document
 from frappe.utils import getdate
 
+from open_practice import manual_charge
 from open_practice.billing import case_to_claim, coverage_digest, registry_coverage_version
-from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_mock_source
+from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_manual_source, validate_mock_source
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, read_mock_billing_facts
 from open_practice.site import load_site_registry_identity, load_site_roster, lock_billing_practice, require_test_site
+
+
+MANUAL_FIELDS = ("manual_visit_ref", "manual_diagnoses", "manual_final", "manual_reason",
+                 "manual_actor", "manual_at", "manual_digest")
 
 
 class OpenPracticeBillingCase(Document):
@@ -18,6 +25,17 @@ class OpenPracticeBillingCase(Document):
         try:
             if previous and previous.source_appointment != self.source_appointment:
                 raise ValueError("The source appointment is fixed for this billing case.")
+            source = self.get("charge_source") or "Chart"
+            if previous and (previous.get("charge_source") or "Chart") != source:
+                raise ValueError("The saved charge source cannot be changed.")
+            if source == "Manual":
+                self._manual(previous)
+                return
+            if source != "Chart" or any(self.get(k) for k in MANUAL_FIELDS):
+                raise ValueError("Chart cases cannot carry a manual entry.")
+            self.manual_visit_ref = None
+            if not self.get("charges"):
+                raise ValueError("A chart case requires service lines.")
             validate_mock_source(self.source_appointment, self.chart_encounter_ref)
         except ValueError as error:
             frappe.throw(str(error))
@@ -36,6 +54,48 @@ class OpenPracticeBillingCase(Document):
             self.registry_binding_sha256 = None
             self.registry_coverage_sha256 = None
 
+    def _manual(self, previous):
+        user = frappe.session.user
+        if not user or user in ("Administrator", "Guest") or "OpenPractice Test Biller" not in frappe.get_roles():
+            frappe.throw("A named test biller is required.", frappe.PermissionError)
+        if self.is_new() and self.source_appointment and self.flags.get("registry_handoff") is not REGISTRY_HANDOFF_CREATION:
+            frappe.throw("Start this case from the wrapped session.", frappe.PermissionError)
+        if previous and (previous.docstatus != 0 or previous.claim_batch):
+            raise ValueError("An approved manual charge is locked to its submission.")
+        self.chart_encounter_ref = None if manual_charge.unlinked(frappe.conf) else self.manual_visit_ref
+        self.chart_revision = None
+        validate_manual_source(self)
+        reason = manual_charge.eligibility(self.as_dict(), frappe.conf)
+        if previous and (
+            previous.manual_visit_ref != self.manual_visit_ref or previous.subscriber_ref != self.subscriber_ref
+            or str(previous.service_date) != str(self.service_date) or previous.manual_reason != reason
+        ):
+            raise ValueError("The saved visit, subscriber, date and billing source are fixed.")
+        self.manual_reason = reason
+        self.claim_batch = self.synthetic_roster_sha256 = None
+        self.registry_binding_sha256 = self.registry_coverage_sha256 = None
+        if not self.manual_diagnoses and not self.get("charges") and self.docstatus == 0:
+            # The wrapped session can create an empty draft, never a diagnosis or a service line.
+            self.manual_actor = self.manual_at = self.manual_digest = None
+            self.diagnosis_count = self.manual_final = self.coverage_verified = 0
+            return
+        self.manual_diagnoses = ", ".join(manual_charge.diagnoses(self.manual_diagnoses))
+        self.diagnosis_count = len(self.manual_diagnoses.split(","))
+        if previous and previous.manual_digest:
+            self.manual_actor = previous.manual_actor
+            self.manual_at = previous.manual_at
+            self.manual_digest = previous.manual_digest
+            if self.docstatus == 1:
+                manual_charge.approved(self.as_dict())
+                return
+            if manual_charge.capture(self.as_dict()).digest == previous.manual_digest:
+                return
+        if self.docstatus != 0:
+            raise ValueError("Save the completed manual charge before approval.")
+        self.manual_actor = user
+        self.manual_at = datetime.now(timezone.utc).isoformat()
+        self.manual_digest = manual_charge.capture(self.as_dict()).digest
+
     def _verified_binding(self):
         try:
             roster = load_site_roster()
@@ -43,7 +103,8 @@ class OpenPracticeBillingCase(Document):
                 self.subscriber_ref, service_dates=(self.service_date,), roster=roster,
             )
             case = self.as_dict()
-            case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity)
+            entry = manual_charge.approved(case) if case.get("charge_source") == "Manual" else None
+            case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity, manual_entry=entry)
             return (
                 roster.sha256 if roster else None,
                 identity["binding_sha256"] if identity else None,

@@ -61,7 +61,10 @@ void main() {
     expect(find.text('Register ALF'), findsOneWidget);
   });
 
-  testWidgets('refreshes stale wrap-up and opens billing', (tester) async {
+  Future<void> verifyBilling(
+    WidgetTester tester, {
+    required bool manual,
+  }) async {
     const patientId = 'synthetic-flu-patient';
     const visitId = 'synthetic-flu-visit';
     const caseId = 'OPC-000000001';
@@ -122,6 +125,7 @@ void main() {
                       'deadline_at': '2026-12-01T10:00:00Z',
                       'remaining_seconds': 62,
                     },
+                  'manual_billing': manual && hold == null,
                   'billing_case_id': savedCase,
                 },
                 {
@@ -256,7 +260,10 @@ void main() {
     expect(find.text('Waiting on clinical documentation'), findsNothing);
     expect(find.text('Ready for billing'), findsNWidgets(2));
 
-    final prepare = find.text('Prepare flu test claim');
+    final prepare = find.text(
+      manual ? 'Enter charges manually' : 'Prepare flu test claim',
+    );
+    if (manual) expect(find.text('Prepare flu test claim'), findsNothing);
     expect(prepare, findsOneWidget);
     await tester.ensureVisible(prepare);
     await tester.tap(prepare);
@@ -268,7 +275,16 @@ void main() {
     await tester.ensureVisible(review);
     await tester.tap(review);
     expect(openedCase, caseId);
-  });
+  }
+
+  testWidgets(
+    'refreshes stale wrap-up and opens billing',
+    (tester) => verifyBilling(tester, manual: false),
+  );
+  testWidgets(
+    'opens a manual case only when offered by the server',
+    (tester) => verifyBilling(tester, manual: true),
+  );
 
   testWidgets(
     'shows a linked identity once and clears matches when leaving during a save',

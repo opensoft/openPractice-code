@@ -85,8 +85,10 @@ class SignedHandoffTest(TestCase):
             self.assertEqual(args, (desk_billing.BILLING_CASE, self.case.name))
             return self.case
         self.assertIsNone(self.case)
+        values.setdefault("subscriber_ref", "BILLING-TEST-000001")
+        values.setdefault("docstatus", 0)
         self.case = SimpleNamespace(**values, name="OPC-000000001", claim_batch=None, insert=Mock(),
-                                    subscriber_ref="BILLING-TEST-000001", flags=SimpleNamespace(), check_permission=Mock())
+                                    flags=SimpleNamespace(), check_permission=Mock())
         return self.case
 
     def wrap(self):
@@ -209,3 +211,56 @@ class SignedHandoffTest(TestCase):
         self.case.insert.assert_called_once_with()
         self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
         self.assertNotIn("documentation_hold", self.reload_visit())
+
+    def test_unlinked_registration_opens_one_empty_manual_case_from_the_wrapped_session(self):
+        self.site.conf.pop("open_practice_mock_unsigned_encounters")
+        self.site.conf["open_practice_manual_charge_entry"] = "unlinked"
+        with patch.object(desk_billing, "documentation_hold", side_effect=AssertionError("unlinked")):
+            self.assertTrue(self.wrap()["manual_billing"])
+            self.assertTrue(self.reload_visit()["can_prepare_mock_billing"])
+            result = sessions.prepare_mock_billing(self.selected, "clinic", "manual")
+            self.assertEqual(self.audit.call_args.kwargs["reason_code"], "manual_charge")
+            self.assertIsNone(self.case.chart_encounter_ref)
+            self.assertEqual(self.case.manual_visit_ref, self.source)
+            self.assertEqual(self.case.charge_source, "Manual")
+            self.assertEqual(self.case.service_date, self.visit.day)
+            self.assertEqual(self.case.charges, [])
+            self.assertEqual(self.reload_visit()["billing_case_id"], result["billing_case_id"])
+            self.assertEqual(sessions.prepare_mock_billing(self.selected, "clinic", "retry"), result)
+            self.case.insert.assert_called_once_with()
+            self.site.get_roles.return_value = []
+            self.assertNotIn("manual_billing", self.reload_visit())
+            with self.assertRaises(ApiFault):
+                sessions.prepare_mock_billing(self.selected, "clinic", "denied")
+
+    @skipUnless(os.getenv("RATIFIED_CLINICAL_FACTS_SCHEMA"), "requires clinical capability")
+    def test_explicit_manual_option_requires_capability_and_still_refuses_unsigned(self):
+        self.site.conf.update(open_practice_manual_charge_entry="linked", open_practice_mock_clinical_facts={
+            "schema_path": os.environ["RATIFIED_CLINICAL_FACTS_SCHEMA"], "billable_facts_supported": False,
+        })
+        wrapped = self.wrap()
+        self.assertNotIn("manual_billing", wrapped)
+        self.assertEqual(wrapped["documentation_hold"]["status"], "unsigned")
+        self.assertEqual(self.reload_visit()["documentation_hold"]["deadline_at"], "2026-12-03T22:00:00Z")
+        with self.assertRaises(ApiFault):
+            sessions.prepare_mock_billing(self.selected, "clinic", "unsigned")
+        self.site.conf["open_practice_mock_unsigned_encounters"] = []
+        self.assertTrue(self.reload_visit()["manual_billing"])
+        with patch("open_practice.mock_openchart.read_mock_response", side_effect=AssertionError("clinical read")):
+            sessions.prepare_mock_billing(self.selected, "clinic", "manual")
+        self.assertEqual(self.case.chart_encounter_ref, self.encounter)
+        self.assertEqual(self.case.manual_visit_ref, self.encounter)
+        self.assertEqual(self.case.charges, [])
+        self.site.conf["open_practice_mock_unsigned_encounters"] = [self.encounter]
+        held = self.reload_visit()
+        self.assertEqual(held["documentation_hold"]["status"], "unsigned")
+        self.assertFalse(held["ready_for_billing"])
+        with self.assertRaises(ApiFault):
+            sessions.prepare_mock_billing(self.selected, "clinic", "stale-manual")
+        self.site.conf["open_practice_mock_unsigned_encounters"] = []
+        self.site.conf["open_practice_mock_clinical_facts"]["billable_facts_supported"] = True
+        self.assertFalse(self.reload_visit()["ready_for_billing"])
+        with self.assertRaises(ApiFault):
+            sessions.prepare_mock_billing(self.selected, "clinic", "stale-source")
+        self.assertEqual(self.case.charge_source, "Manual")
+        self.case.insert.assert_called_once_with()

@@ -1,0 +1,304 @@
+"""Synthetic Frappe document lifecycle, with real case, batch and reconstruction controllers."""
+
+from copy import deepcopy
+from hashlib import sha256
+from importlib import import_module
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest import TestCase, skipUnless
+from unittest.mock import Mock, patch
+
+import open_practice
+from open_practice import registry
+from open_practice.tests.test_billing import FLU_SETTINGS, NOW
+from test_manual_charge import ACTOR, REF, SCHEMA, UNLINKED, manual_case
+
+
+class Document(dict):
+    __getattr__ = dict.get
+    __setattr__ = dict.__setitem__
+    set = dict.__setitem__
+
+    def as_dict(self):
+        return dict(self)
+
+    def get_doc_before_save(self):
+        return self.previous
+
+    def is_new(self):
+        return self.previous is None
+
+    def check_permission(self, action):
+        if action != "read":
+            raise PermissionError
+
+
+def fail(reason, error=ValueError):
+    raise error(reason)
+
+
+class ManualReleaseTests(TestCase):
+    def setUp(self):
+        self.roles = {"OpenPractice Test Biller", "OpenPractice Billing Evidence"}
+        self.site = SimpleNamespace(
+            conf=dict(UNLINKED), flags=SimpleNamespace(), local=SimpleNamespace(response={}),
+            PermissionError=PermissionError, session=SimpleNamespace(user=ACTOR),
+            whitelist=lambda **kwargs: lambda fn: fn, get_roles=lambda *args: self.roles, throw=fail,
+            only_for=lambda role: None if role in self.roles else fail("denied", PermissionError),
+            db=Mock(), get_doc=self.get_doc, get_all=self.get_all,
+        )
+        self.site.db.get_singles_dict.return_value = {**FLU_SETTINGS, "first_interchange_control": 17}
+        self.site.db.get_values.return_value = []
+        self.site.db.exists.return_value = False
+        self.site.db.get_value.side_effect = lambda *args: self.snapshot.registry_scope_sha256
+        self.site.db.set_value.side_effect = self.link
+        self.enterContext(patch.dict(vars(open_practice)))
+        self.enterContext(patch.dict(vars(registry)))
+        self.enterContext(patch.dict(sys.modules, {
+            "frappe": self.site, "frappe.model.document": SimpleNamespace(Document=Document),
+            "frappe.utils": SimpleNamespace(getdate=NOW.date, now_datetime=lambda: NOW),
+        }))
+        prefix = "open_practice.open_practice.doctype."
+        for name in ("open_practice.site", "open_practice.desk_billing",
+                     prefix + "openpractice_billing_case.openpractice_billing_case",
+                     prefix + "openpractice_claim_batch.openpractice_claim_batch"):
+            sys.modules.pop(name, None)
+        self.cases = import_module(prefix + "openpractice_billing_case.openpractice_billing_case")
+        self.batches = import_module(prefix + "openpractice_claim_batch.openpractice_claim_batch")
+        self.case = self.cases.OpenPracticeBillingCase(**manual_case(), flags={}, docstatus=0)
+        self.batch = self.batches.OpenPracticeClaimBatch(
+            name="BATCH-SYNTHETIC-17", docstatus=1, billing_cases=[Document(billing_case=self.case.name)],
+            flags=SimpleNamespace(),
+        )
+        self.snapshot = None
+        self.events = []
+
+    def get_doc(self, kind=None, name=None, **values):
+        if kind == "OpenPractice Billing Case":
+            self.assertEqual(name, self.case.name)
+            return self.case
+        if kind == "OpenPractice Claim Batch":
+            self.assertEqual(name, self.batch.name)
+            return self.batch
+        if kind == "OpenPractice Claim PHI Snapshot":
+            self.assertEqual(name, self.snapshot.name)
+            return self.snapshot
+
+        def insert(*, ignore_permissions):
+            self.assertTrue(ignore_permissions)
+            if values["doctype"] == "OpenPractice Claim PHI Snapshot":
+                self.assertIsNone(self.snapshot)
+                self.snapshot = Document(**values, name="opaque-id")
+                return self.snapshot
+            self.assertEqual(values["doctype"], "OpenPractice Reconstruction Event")
+            self.events.append(values)
+
+        return SimpleNamespace(insert=insert)
+
+    def link(self, kind, name, field, value):
+        self.assertEqual((kind, name, field), ("OpenPractice Billing Case", self.case.name, "claim_batch"))
+        self.case.claim_batch = value
+
+    def get_all(self, kind, *, filters, fields):
+        self.assertEqual(kind, "OpenPractice Billing Case")
+        self.assertEqual(filters["claim_batch"], self.case.claim_batch)
+        if filters.get("charge_source") == "Manual":
+            return [Document({k: self.case[k] for k in fields})]
+        self.assertIn("registry_coverage_sha256", filters)
+        return []
+
+    def draft(self):
+        self.case.validate()
+        self.case.previous = Document(deepcopy(dict(self.case)))
+
+    def submit(self):
+        self.case.docstatus = 1
+        self.case.validate()
+        self.case.before_submit()
+
+    def release(self):
+        self.batch.validate()
+        self.batch.before_submit()
+        self.batch.on_submit()
+
+    def download(self):
+        self.site.local.response.clear()
+        self.batches.download_837p(self.batch.name)
+        return self.site.local.response["filecontent"]
+
+    def test_unlinked_draft_approval_release_and_audited_read_after_patient_and_exporter_change(self):
+        self.case.update(manual_actor="forged", manual_reason="forged", manual_digest="forged", manual_at="forged")
+        with patch("open_practice.billing.read_mock_billing_facts", side_effect=AssertionError("chart lookup")):
+            self.draft()
+            self.assertEqual(self.case.manual_actor, ACTOR)
+            self.assertEqual(self.case.manual_reason, "no_linked_ehr")
+            self.assertIsNone(self.case.chart_revision)
+            self.site.session.user = "reviewer@example.invalid"
+            self.case.update(manual_actor="overwritten", manual_at="forged")
+            self.submit()
+            self.release()
+        self.assertEqual(self.batch.phi_snapshot_ref, self.snapshot.name)
+        private = json.loads(self.snapshot.manual_provenance)[self.case.name]
+        self.assertEqual(private, {
+            "source": "manual", "actor": ACTOR, "entered_at": self.case.previous.manual_at,
+            "visit": self.case.manual_visit_ref, "reason": "no_linked_ehr", "entry_sha256": self.case.manual_digest,
+        })
+        for secret in (ACTOR, self.case.name, self.case.manual_visit_ref, self.case.subscriber_ref, "Z23", "G0008"):
+            self.assertNotIn(secret, self.batch.frozen_billing)
+        initial = self.download()
+        self.assertEqual(sha256(initial).hexdigest(), self.batch.file_sha256)
+        self.assertIn(b"HI*ABK:Z23", initial)
+        self.assertIn(b"SV1*HC:G0008", initial)
+        with patch("open_practice.billing.get_test_subscriber", side_effect=AssertionError("changed patient")), \
+                patch("claimlab.x837p.build_segments", side_effect=AssertionError("new exporter")):
+            self.assertEqual(initial, self.download())
+        self.assertEqual([item["file_sha256"] for item in self.events], [self.batch.file_sha256] * 2)
+        with self.assertRaisesRegex(ValueError, "no comparable"):
+            self.batches.compare_submitted_diagnoses(self.case.name)
+        self.roles.remove("OpenPractice Billing Evidence")
+        with self.assertRaises(PermissionError):
+            self.download()
+        self.assertEqual(len(self.events), 2)
+
+    def test_only_a_named_biller_may_enter_or_approve(self):
+        for user in ("Administrator", "Guest", ""):
+            self.site.session.user = user
+            with self.assertRaises(PermissionError):
+                self.draft()
+        self.site.session.user = ACTOR
+        self.draft()
+        self.roles.clear()
+        with self.assertRaises(PermissionError):
+            self.submit()
+
+    def test_manual_draft_cannot_switch_sources_or_change_visit_at_submission(self):
+        self.draft()
+        for field, changed in (("subscriber_ref", "BILLING-TEST-000002"), ("manual_diagnoses", "I10"),
+                               ("service_date", "2026-11-19"), ("manual_visit_ref", "SB-0002"),
+                               ("charge_source", "Chart"), ("manual_final", 0), ("coverage_verified", 0)):
+            with patch.dict(self.case, {field: changed}), self.subTest(field=field), self.assertRaises(ValueError):
+                self.submit()
+        self.assertIsNone(self.snapshot)
+
+    def test_must_save_before_approval_and_recheck_entry_at_release(self):
+        with self.assertRaises(ValueError):
+            self.submit()
+        self.case.docstatus = 0
+        self.draft()
+        self.submit()
+        self.case.charges[0]["charge"] = 17
+        with self.assertRaisesRegex(ValueError, "approval"):
+            self.release()
+        self.assertIsNone(self.snapshot)
+
+    def test_regular_case_cannot_attach_untrusted_manual_provenance(self):
+        self.site.conf.pop("open_practice_manual_charge_entry")
+        self.case.update(charge_source="Chart", chart_encounter_ref=REF)
+        with self.assertRaisesRegex(ValueError, "cannot carry"):
+            self.draft()
+
+    def test_direct_manual_creation_cannot_bypass_registry_session_scope(self):
+        self.site.conf["open_practice_novitas_registry"] = {"practice_id": "clinic"}
+        with self.assertRaisesRegex(ValueError, "wrapped registry session"):
+            self.draft()
+        self.case.source_appointment = "visit-" + "a" * 64
+        with self.assertRaises(PermissionError):
+            self.draft()
+
+    def test_replaced_or_removed_provenance_blocks_download_and_audit(self):
+        self.draft()
+        self.submit()
+        self.release()
+        original = self.snapshot.manual_provenance
+        for replacement in (None, "{}", original.replace(ACTOR, "other")):
+            self.snapshot.manual_provenance = replacement
+            with self.assertRaises(ValueError):
+                self.download()
+        self.snapshot.manual_provenance = None
+        redacted = json.loads(self.batch.frozen_billing)
+        del redacted["manual_provenance_sha256"]
+        with patch.dict(self.batch, frozen_billing=json.dumps(redacted)), self.assertRaises(ValueError):
+            self.download()
+        self.snapshot.manual_provenance = original
+        self.case.manual_actor = "other"
+        with self.assertRaises(ValueError):
+            self.download()
+        self.assertEqual(self.events, [])
+
+    @skipUnless(SCHEMA, "requires clinical-facts schema")
+    def test_linked_unsupported_is_rechecked_at_approval_and_preserved_after_upgrade(self):
+        opts = {"schema_path": SCHEMA, "billable_facts_supported": False}
+        self.site.conf.update(open_practice_manual_charge_entry="linked", open_practice_mock_clinical_facts=opts)
+        self.case.manual_visit_ref = REF
+        self.draft()
+        opts["billable_facts_supported"] = True
+        with self.assertRaises(ValueError):
+            self.submit()
+        opts["billable_facts_supported"] = False
+        self.submit()
+        opts["billable_facts_supported"] = True
+        self.release()
+        self.assertEqual(json.loads(self.snapshot.manual_provenance)[self.case.name]["reason"],
+                         "capability_unsupported")
+        self.assertEqual(sha256(self.download()).hexdigest(), self.batch.file_sha256)
+
+    def test_form_and_snapshot_fields_are_ordered_and_private(self):
+        for controller in (self.cases, self.batches):
+            path = Path(controller.__file__).with_suffix(".json")
+            if controller == self.batches:
+                path = path.parents[1] / "openpractice_claim_phi_snapshot/openpractice_claim_phi_snapshot.json"
+            meta = json.loads(path.read_text("utf-8"))
+            self.assertEqual(meta["field_order"], [f["fieldname"] for f in meta["fields"]])
+            fields = {item["fieldname"]: item for item in meta["fields"]}
+            if controller == self.batches:
+                self.assertEqual(meta["permissions"], [])
+                self.assertEqual(fields["manual_provenance"]["read_only"], 1)
+            else:
+                self.assertEqual(fields["charge_source"]["default"], "Chart")
+                self.assertEqual(fields["manual_visit_ref"]["unique"], 1)
+                for name in ("manual_actor", "manual_at", "manual_reason", "manual_digest"):
+                    self.assertEqual(fields[name]["read_only"], 1)
+
+    def test_an_unrelated_draft_save_does_not_reassign_the_coder(self):
+        self.case.coverage_verified = 0
+        self.draft()
+        original = self.case.manual_at
+        self.site.session.user = "second@example.invalid"
+        self.case.coverage_verified = 1
+        self.draft()
+        self.assertEqual((self.case.manual_actor, self.case.manual_at), (ACTOR, original))
+        self.case.charges[0]["charge"] = 26
+        self.draft()
+        self.assertEqual(self.case.manual_actor, self.site.session.user)
+
+    def test_released_cases_cannot_forget_their_submission(self):
+        self.draft()
+        self.submit()
+        self.release()
+        self.case.previous = Document(deepcopy(dict(self.case)))
+        with self.assertRaises(ValueError):
+            self.case.validate()
+        self.assertEqual(self.case.claim_batch, self.batch.name)
+
+
+    def test_approval_locks_manual_inputs_before_release(self):
+        self.draft()
+        self.submit()
+        self.case.previous = Document(deepcopy(dict(self.case)))
+        self.case.docstatus = 0
+        with self.assertRaises(ValueError):
+            self.case.validate()
+
+    def test_office_access_is_checked_for_a_manual_case_even_without_a_chart(self):
+        desk = import_module("open_practice.desk_billing")
+        self.case.source_appointment = "visit-" + "a" * 64
+        self.site.db.get_value.side_effect = None
+        self.site.db.get_value.return_value = SimpleNamespace(registry_practice="clinic", registry_office="office")
+        with patch.object(desk, "registry_mock_subscribers", return_value={"ref": "patient"}), \
+                patch.object(desk, "_can_read_billing_office", return_value=False) as allowed:
+            self.assertFalse(desk.registry_case_has_permission(self.case))
+            allowed.assert_called_once_with(ACTOR, "clinic", "office")
+            allowed.return_value = True
+            self.assertIsNone(desk.registry_case_has_permission(self.case))

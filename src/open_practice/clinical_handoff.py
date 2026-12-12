@@ -84,15 +84,26 @@ def _pointer(payload, encounter_ref):
     return pointer["version"]
 
 
-def read_final_visit(peer, link, encounter_ref, schema_path):
-    """Check access at each operation and again after the read to catch a revoked link."""
+def supports_billing(peer, link, schema_path):
+    """A negative capability is distinct from an unavailable chart or an empty facts result."""
+    supported, _ = _billing_capability(peer, link, schema_path)
+    return supported
+
+
+def _billing_capability(peer, link, schema_path):
     _require_access(peer, link)
     validator = load_validator(schema_path, SCHEMA_SHA256)
     capability = _receive(call_peer(peer.capability), "capability.result", link, validator)
-    if not capability["billable_facts_supported"]:
+    _require_access(peer, link)
+    return capability["billable_facts_supported"], validator
+
+
+def read_final_visit(peer, link, encounter_ref, schema_path):
+    """Check access at each operation and again after the read to catch a revoked link."""
+    supported, validator = _billing_capability(peer, link, schema_path)
+    if not supported:
         raise CapabilityUnavailable("The linked chart does not supply billable facts.")
 
-    _require_access(peer, link)
     notification = _receive(call_peer(peer.final_notification), "encounter.documentation_final", link, validator)
     version = _pointer(notification, encounter_ref)
 

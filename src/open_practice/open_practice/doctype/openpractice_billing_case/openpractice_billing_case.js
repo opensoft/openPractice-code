@@ -4,7 +4,8 @@ frappe.ui.form.on("OpenPractice Billing Case", {
             return;
         }
         if (frm.doc.claim_batch) {
-            if (frappe.session.user === "Administrator" || frappe.user.has_role("OpenPractice Billing Evidence")) {
+            if (frm.doc.charge_source !== "Manual" &&
+                    (frappe.session.user === "Administrator" || frappe.user.has_role("OpenPractice Billing Evidence"))) {
                 frm.add_custom_button(__("Compare diagnoses"), () => compareSubmittedDiagnoses(frm));
             }
             return;

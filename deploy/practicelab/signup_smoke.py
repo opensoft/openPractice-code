@@ -12,9 +12,9 @@ from playwright.sync_api import expect, sync_playwright
 
 SITE = "practicelab.localhost"
 SIGNUP = "/api/method/open_practice.frappe_account_signup."
-OWNER = "signup-owner@example.invalid"
-PROVIDER = "signup-provider@example.invalid"
-EXISTING = "scheduler@example.invalid"
+OWNER = "signup-owner@example.org"
+PROVIDER = "signup-provider@example.org"
+EXISTING = os.environ["PRACTICELAB_SMOKE_USER"]
 PRACTICE = "Synthetic Signup LLC"
 DOCTYPE = "OpenPractice Signup Request"
 VERIFY_LINK = re.compile(r'https?://[^"\s]+/start#verify=[a-f0-9]{64}\.[a-f0-9]{64}')
@@ -38,7 +38,7 @@ def configure_mail(origin):
     bench("frappe.db.set_single_value", "Website Settings", "disable_signup", 1)
     bench("frappe.client.insert", {
         "doctype": "Email Account", "email_account_name": "Local signup capture",
-        "email_id": "qa@example.invalid", "enable_outgoing": 1, "default_outgoing": 1,
+        "email_id": "qa@example.org", "enable_outgoing": 1, "default_outgoing": 1,
         "smtp_server": "mailpit", "smtp_port": 1025, "no_smtp_authentication": 1,
         "always_use_account_email_id_as_sender": 1,
     })
@@ -205,7 +205,7 @@ def test_signup(playwright, origin):
 
     toggle_signup("0")
     assert replay.request.get(origin + "/start").status == 404
-    assert post(replay, origin, "request_signup", {"email": "disabled@example.invalid"}, csrf="").status == 404
+    assert post(replay, origin, "request_signup", {"email": "disabled@example.org"}, csrf="").status == 404
     assert len(captures(mailbox, OWNER)) == 2
     browser.close()
     print("PASS: verified signup, synthetic practice ownership, and provider invite to the same practice.")

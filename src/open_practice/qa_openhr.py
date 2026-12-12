@@ -1,6 +1,7 @@
 """Private subprocess entry point for the native openHR QA fixture."""
 
 import json
+import re
 import sys
 
 import frappe
@@ -26,7 +27,8 @@ def main():
         clients = []
         for role in ("service", "manager", "setup"):
             email = values["actors"][role]
-            if not email.startswith(f"qa-staffing-{role}-") or not email.endswith("@example.invalid"):
+            # Older QA sites have existing .invalid actors. This lookup never creates users.
+            if not re.fullmatch(rf"qa-staffing-{role}-[a-zA-Z0-9_-]+@example\.(org|invalid)", email):
                 raise RuntimeError("Unexpected native QA actor.")
             user = frappe.get_doc("User", email)
             if not user.enabled:

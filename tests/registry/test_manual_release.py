@@ -307,13 +307,14 @@ class ManualReleaseTests(TestCase):
             db.executemany("INSERT INTO `tabOpenPractice Billing Case` VALUES (?, ?, ?, ?, ?)", [
                 ("standalone", None, None, None, None),
                 ("legacy", "", "ordinary", "Imported", "old-visit"),
+                ("legacy-flu", "", "OC-MOCK-FLU-000001", "Imported", "legacy-visit"),
                 ("other", "", "ignored", None, None),
                 ("bound", "a" * 64, "ordinary", None, None),
                 ("linked", "", desk.REGISTRY_FLU_PREFIX + "case", None, None),
                 ("prefix-only", None, desk.REGISTRY_FLU_PREFIX, None, None),
                 ("manual", "", None, "Manual", "visit"),
             ])
-            self.assertCountEqual(db.execute(statement, ("other",)), [("standalone",), ("legacy",)])
+            self.assertCountEqual(db.execute(statement, ("other",)), [("standalone",), ("legacy",), ("legacy-flu",)])
 
     def test_office_access_is_checked_for_a_manual_case_even_without_a_chart(self):
         desk = import_module("open_practice.desk_billing")

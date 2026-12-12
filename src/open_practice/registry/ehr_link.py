@@ -1,0 +1,240 @@
+"""Explicit EHR patient linking. Only the isolated contract double supplies this port."""
+
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from open_practice.ehr_contract import VERSION, EhrRefusal, load_validator, require_version
+
+from .context import RegistryAccessDenied, authorize_registry_action
+from .patients import DEMOGRAPHICS, parse_registration
+from .transport import ApiFault, closed_fields, opaque_id
+
+
+CONTRACT = "openpractice-ehr-patient-link"
+DIGEST = "82d87592de7101a5aa0ac4a4c926a4c5ebced906f48508ca4961685905f600a3"
+LINK_CAPABILITY = "patient.ehr.link"
+
+
+@dataclass(frozen=True)
+class LinkRoute:
+    practice_id: str
+    office_id: str
+    practice_issuer: str
+    ehr_issuer: str
+
+    def __post_init__(self):
+        for issuer in (self.practice_issuer, self.ehr_issuer):
+            if not isinstance(issuer, str) or issuer != issuer.strip() or not 3 <= len(issuer) <= 255:
+                raise EhrRefusal()
+        if self.practice_issuer == self.ehr_issuer:
+            raise EhrRefusal()
+
+
+@dataclass(frozen=True)
+class PeerAccess:
+    """Authenticated transport metadata, never read from an inbound message."""
+
+    route: LinkRoute
+    subject: str
+    purpose: str
+    role: str
+    contract: str
+    version: str
+    digest: str
+
+
+def _validate(validator, message, kind):
+    if not isinstance(message, dict):
+        raise EhrRefusal()
+    require_version(message.get("contract_version"))
+    if message.get("message_type") != kind or not validator.is_valid(message):
+        raise EhrRefusal()
+
+
+def _reference(issuer, namespace, value):
+    return {"issuer": issuer, "namespace": namespace, "value": value}
+
+
+def _snapshot(patient):
+    # Never copy a whole registry document (guarantors, coverages, internal notes).
+    fields = {key: patient[key] for key in DEMOGRAPHICS if patient.get(key) is not None}
+    parsed = parse_registration(fields)
+    result = {key: parsed[key] for key in fields}
+    name = result["legal_name"]
+    if "single" in name:
+        result["legal_name"] = {"given": [name["single"]]}
+    for field in ("gender_identity", "pronouns"):
+        if field in result:
+            result[field] = {"text": result[field]}
+    result["administrative_status"] = "active"
+    return result
+
+
+def _display(snapshot):
+    name = snapshot["legal_name"]
+    parts = [*name.get("given", []), name.get("family"), name.get("suffix")]
+    return {
+        "name": " ".join(part for part in parts if part),
+        "birth_date": snapshot["birth_date"],
+        "administrative_sex": snapshot["administrative_sex"],
+    }
+
+
+def _result(validator, route, sent, reply):
+    _validate(validator, reply, "link.result")
+    target = reply["subject"].get("ehr_patient")
+    selected = sent["subject"].get("ehr_patient")
+    if (reply["issuer"] != route.ehr_issuer or reply["link_id"] != sent["link_id"]
+            or reply.get("correlation_id") != sent["message_id"] or reply["message_id"] == sent["message_id"]
+            or reply["subject"]["openpractice_patient"] != sent["subject"]["openpractice_patient"]
+            or (selected and selected != target)
+            or (target and (target["issuer"] != route.ehr_issuer or target["namespace"] != "openchart"))):
+        raise EhrRefusal()
+    body = reply["payload"]
+    outcome = body["result"]
+    if outcome == "linked":
+        if (not target or set(body) != {"result", "applied_version"}
+                or type(body["applied_version"]) is not int
+                or body["applied_version"] != sent["payload"]["demographic_version"]):
+            raise EhrRefusal()
+        return "active"
+    if outcome == "identity_review" and set(body) == {"result", "review_id", "review_reason"}:
+        return "identity_review"
+    if outcome == "refused" and set(body) == {"result", "refuse_reason"}:
+        return "refused"
+    raise EhrRefusal()
+
+
+class PatientLinks:
+    """Registry staff actions for an explicitly configured synthetic route.
+
+    The caller provides trusted session and patient lookups, a scoped peer and
+    a transactional journal. No browser-supplied actor, issuer or snapshot.
+    """
+
+    def __init__(self, route, *, session, patient, peer, journal, tokens, schema_path):
+        self.route = route
+        self.session = session
+        self.patient = patient
+        self.peer = peer
+        self.journal = journal
+        self.tokens = tokens
+        self.schema_path = schema_path
+
+    def _actor(self):
+        user, grant = self.session()
+        for capability in ("patient.read", LINK_CAPABILITY):
+            actor = authorize_registry_action(
+                user, grant, practice_id=self.route.practice_id,
+                office_id=self.route.office_id, capability=capability,
+            )
+        return actor
+
+    def _admit(self, patient_id):
+        access = self.peer.access(patient_id)
+        if (not isinstance(access, PeerAccess) or access.route != self.route
+                or access.subject != patient_id or access.purpose != "patient_link"
+                or access.role != "integration"):
+            raise EhrRefusal("unauthorized")
+        require_version(access.version)
+        if access.contract != CONTRACT or access.digest != DIGEST:
+            raise EhrRefusal()
+        return load_validator(self.schema_path, DIGEST)
+
+    def _read(self, selection):
+        patient_id = selection["patient_id"]
+        patient, version = self.patient(self.route.practice_id, patient_id)
+        if (patient["practice_id"] != self.route.practice_id or patient["office_id"] != self.route.office_id
+                or patient["patient_id"] != patient_id or patient["active"] is not True):
+            raise RegistryAccessDenied("Registry access denied.")
+        if type(version) is not int or version < 1:
+            raise EhrRefusal()
+        snapshot = _snapshot(patient)
+        target = selection.get("ehr_patient_id")
+        chart = self.peer.demographics(patient_id, target) if target else None
+        if target and (not isinstance(chart, dict) or chart.get("id") != target
+                       or chart.get("issuer") != self.route.ehr_issuer or chart.get("namespace") != "openchart"
+                       or not chart.get("revision") or not chart.get("name")
+                       or "birth_date" not in chart or "administrative_sex" not in chart):
+            raise EhrRefusal()
+        fingerprint = self.tokens.fingerprint("ehr_comparison", [
+            selection, patient["revision"], version, snapshot, chart,
+        ])
+        return snapshot, version, chart, fingerprint
+
+    def preview(self, request):
+        closed_fields(request, {"patient_id", "mode"}, {"ehr_patient_id"})
+        selection = {"mode": request["mode"], "patient_id": opaque_id(request["patient_id"])}
+        if request["mode"] == "link_existing":
+            selection["ehr_patient_id"] = opaque_id(request.get("ehr_patient_id"))
+        elif request["mode"] != "create_new" or "ehr_patient_id" in request:
+            raise ApiFault(400, "invalid_request")
+
+        actor = self._actor()
+        self._admit(selection["patient_id"])
+        snapshot, _, chart, fingerprint = self._read(selection)
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        self._admit(selection["patient_id"])
+        ticket = self.tokens.seal("ehr_link", [asdict(self.route), asdict(actor)], {
+            "selection": selection, "fingerprint": fingerprint, "link_id": str(uuid4()),
+            "message_id": str(uuid4()), "issued_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return {
+            "comparison": ticket, "mode": selection["mode"], "practice": _display(snapshot),
+            "ehr": {k: chart[k] for k in ("name", "birth_date", "administrative_sex")} if chart else None,
+            "ehr_issuer": self.route.ehr_issuer,
+        }
+
+    def _request(self, ticket, snapshot, version, actor):
+        selection = ticket["selection"]
+        subject = {"openpractice_patient": _reference(
+            self.route.practice_issuer, "openpractice", selection["patient_id"],
+        )}
+        payload = {"mode": selection["mode"], "demographic_version": version, "snapshot": snapshot}
+        if selection["mode"] == "link_existing":
+            subject["ehr_patient"] = _reference(self.route.ehr_issuer, "openchart", selection["ehr_patient_id"])
+            payload["confirmed_by"] = actor.roster_id
+        return {
+            "contract": CONTRACT, "contract_version": VERSION, "issuer": self.route.practice_issuer,
+            "message_type": "link.request", "issued_at": ticket["issued_at"], "link_id": ticket["link_id"],
+            "message_id": ticket["message_id"], "subject": subject, "payload": payload,
+        }
+
+    def _current(self, ticket, actor):
+        snapshot, version, chart, digest = self._read(ticket["selection"])
+        if digest != ticket["fingerprint"]:
+            raise ApiFault(409, "refresh_search")
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        self._admit(ticket["selection"]["patient_id"])
+        return snapshot, version, chart
+
+    def confirm(self, request):
+        closed_fields(request, {"comparison", "confirmed"})
+        if request["confirmed"] is not True:
+            raise ApiFault(400, "invalid_request")
+        actor = self._actor()
+        ticket = self.tokens.open(request["comparison"], "ehr_link", [asdict(self.route), asdict(actor)])
+        patient_id = ticket["selection"]["patient_id"]
+        validator = self._admit(patient_id)
+        with self.journal.transaction():
+            snapshot, version, chart = self._current(ticket, actor)
+            if saved := self.journal.receipt(ticket["link_id"]):
+                return saved
+            sent = self._request(ticket, snapshot, version, actor)
+            _validate(validator, sent, "link.request")
+            # Confirmation survives a lost reply. Retrying reuses both message and link IDs.
+            self.journal.approve(sent, actor, ticket["fingerprint"])
+
+        # The peer checks the displayed revision atomically with the link.
+        reply = self.peer.exchange(deepcopy(sent), if_match=chart["revision"] if chart else None)
+        self._admit(patient_id)
+        state = _result(validator, self.route, sent, reply)
+        with self.journal.transaction():
+            self._current(ticket, actor)
+            if saved := self.journal.receipt(ticket["link_id"]):
+                return saved
+            return self.journal.record(sent, reply, state)

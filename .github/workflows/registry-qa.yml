@@ -17,15 +17,29 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      RATIFIED_PATIENT_LINK_SCHEMA: >-
+        ${{ github.workspace }}/.ci/registry-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-patient-link-1.0.schema.json
+      RATIFIED_CLINICAL_FACTS_SCHEMA: >-
+        ${{ github.workspace }}/.ci/registry-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          persist-credentials: false
+      - name: Check out the pinned EHR contract pair
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 748903bb7c7e9de4ca7edd5d827376daae8a0901
+          path: .ci/registry-spec
+          sparse-checkout: openspec/changes/define-mvp-practice-foundation/contracts
           persist-credentials: false
       - name: Run portable unit checks
         run: |
           node --test tests/registry/coverage_review.test.cjs
           python3 -m venv "$RUNNER_TEMP/registry-tests"
           "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --disable-pip-version-check 'cryptography==50.0.0'
+          "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
           PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest discover -s tests/registry -v
           PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest open_practice.tests.test_billing open_practice.tests.test_novitas_ack claimlab.test_x837p -v
       - name: Build the staff app with the pinned Flutter SDK
@@ -43,6 +57,15 @@ jobs:
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           "$python" -m playwright install --with-deps chromium
           sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Exercise synthetic patient comparisons in the isolated staff preview
+        run: |
+          (
+            cd apps/registry_staff
+            "$RUNNER_TEMP/flutter/bin/flutter" build web --release --no-pub --no-web-resources-cdn \
+              --base-href /assets/open_practice/registry_staff/ \
+              --target test/ehr_link_preview.dart --output build/ehr-link-preview
+          )
+          PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" tests/registry/browser_ehr_link.py
       - name: Load the deployed PracticeLab source for the upgrade rehearsal
         if: >-
           inputs.registry_upgrade ||

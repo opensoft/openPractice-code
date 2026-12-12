@@ -1,0 +1,286 @@
+"""Synthetic EHR, session and SQLite link journal. No Frappe endpoint or EHR database access."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+from secrets import token_bytes
+import sqlite3
+from unicodedata import normalize
+from uuid import uuid4
+
+from open_practice.clinical_handoff import BillingSession, ClinicalLink, SCHEMA_SHA256
+from open_practice import mock_openchart
+from open_practice.ehr_contract import VERSION, EhrRefusal, load_validator
+from open_practice.registry.context import RegistryGrant
+from open_practice.registry.ehr_link import (
+    CONTRACT, DIGEST, LINK_CAPABILITY, LinkRoute, PatientLinks, PeerAccess,
+)
+from open_practice.registry.tokens import RegistryTokens
+from open_practice.registry.transport import ApiFault
+
+
+class LinkJournal:
+    """One isolated practice. Keep cross-references, confirmation and coded outcomes only."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS approvals (
+                link_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
+                actor TEXT NOT NULL, comparison TEXT NOT NULL, confirmed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS links (
+                link_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
+                practice_issuer TEXT, practice_namespace TEXT, patient TEXT,
+                ehr_issuer TEXT, ehr_namespace TEXT, target TEXT,
+                state TEXT, mode TEXT,
+                version INTEGER, resolver TEXT, review_id TEXT, reason TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS active_patient
+              ON links(practice_issuer, practice_namespace, patient, ehr_issuer) WHERE state='active';
+            CREATE UNIQUE INDEX IF NOT EXISTS active_chart
+              ON links(ehr_issuer, ehr_namespace, target, practice_issuer) WHERE state='active';
+        """)
+
+    @contextmanager
+    def transaction(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
+    def rows(self):
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM links JOIN approvals USING(link_id, message_id)"
+        )]
+
+    def receipt(self, link_id):
+        row = self.db.execute("SELECT state FROM links WHERE link_id=?", (link_id,)).fetchone()
+        return {"link_id": link_id, "status": row["state"]} if row else None
+
+    def active(self, link_id):
+        row = self.db.execute("SELECT * FROM links WHERE link_id=? AND state='active'", (link_id,)).fetchone()
+        if row:
+            return ClinicalLink(link_id, (row["practice_issuer"], row["practice_namespace"], row["patient"]),
+                                (row["ehr_issuer"], row["ehr_namespace"], row["target"]))
+
+    def approve(self, sent, actor, digest):
+        key = sent["link_id"], sent["message_id"], actor.roster_id, digest
+        self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?) ON CONFLICT(link_id) DO NOTHING",
+                        (*key, datetime.now(timezone.utc).isoformat()))
+        if not self.db.execute(
+            "SELECT 1 FROM approvals WHERE link_id=? AND message_id=? AND actor=? AND comparison=?", key
+        ).fetchone():
+            raise EhrRefusal()
+
+    def record(self, sent, reply, state):
+        source = sent["subject"]["openpractice_patient"]
+        target = reply["subject"].get("ehr_patient") or {}
+        details = reply["payload"]
+        review = details.get("review_id")
+        reason = details.get("review_reason") or details.get("refuse_reason")
+        resolver = "ehr" if review else None
+        if state == "active":
+            conflict = self.db.execute("""
+                SELECT target FROM links WHERE state='active' AND practice_issuer=? AND ehr_issuer=?
+                  AND ((ehr_namespace=? AND target=?) OR (practice_namespace=? AND patient=?))
+                ORDER BY (target=?) DESC LIMIT 1
+            """, (source["issuer"], target["issuer"], target["namespace"], target["value"],
+                  source["namespace"], source["value"], target["value"])).fetchone()
+            if conflict:
+                state, resolver, review = "identity_review", "openpractice", str(uuid4())
+                reason = ("second_active_link_same_issuer" if conflict["target"] == target["value"]
+                          else "issuer_value_active_elsewhere")
+        self.db.execute("INSERT INTO links VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            sent["link_id"], sent["message_id"], source["issuer"], source["namespace"], source["value"],
+            reply["issuer"], target.get("namespace"), target.get("value"), state, sent["payload"]["mode"],
+            sent["payload"]["demographic_version"],
+            resolver, review, reason,
+        ))
+        return self.receipt(sent["link_id"])
+
+
+def _name(value):
+    return " ".join(normalize("NFKC", value).casefold().split())
+
+
+def _triple(value):
+    return value["issuer"], value["namespace"], value["value"]
+
+
+class ChartDouble:
+    """In-process openChart peer with an independent patient store and replay table."""
+
+    def __init__(self, issuer, schema):
+        self.route = LinkRoute("practice", "office", "practice-test", issuer)
+        self.schema = schema
+        self.patients = {"OC-1": {
+            "issuer": issuer, "namespace": "openchart", "id": "OC-1", "revision": "rev-1",
+            "name": "Ana María Example", "birth_date": "1990-04-07", "administrative_sex": "female",
+        }}
+        self.requests = []
+        self.replies = {}
+        self.links = {}
+
+    def access(self, patient_id):
+        return PeerAccess(self.route, patient_id, "patient_link", "integration", CONTRACT, VERSION, DIGEST)
+
+    def demographics(self, patient_id, target):
+        if target not in self.patients:
+            raise ApiFault(404, "not_found")
+        return deepcopy(self.patients[target])
+
+    def _decision(self, source, target, name, snapshot):
+        for previous in self.links.values():
+            if previous.practice_patient == source:
+                return "issuer_value_active_elsewhere"
+            if (target and previous.ehr_patient == (target["issuer"], target["namespace"], target["id"])
+                    and previous.practice_patient[0] == source[0]):
+                return "second_active_link_same_issuer"
+        if target:
+            if not target["birth_date"]:
+                return "date_of_birth_empty"
+            if _name(name) != _name(target["name"]) or snapshot["birth_date"] != target["birth_date"]:
+                return "demographics_disagree"
+
+    def exchange(self, message, *, if_match):
+        validator = load_validator(self.schema, DIGEST)
+        if not validator.is_valid(message) or message["message_type"] != "link.request":
+            raise EhrRefusal()
+        source = message["subject"]["openpractice_patient"]
+        if (message["issuer"] != self.route.practice_issuer or source["issuer"] != self.route.practice_issuer
+                or source["namespace"] != "openpractice"
+                or self.access(source["value"]) != PeerAccess(
+                    self.route, source["value"], "patient_link", "integration", CONTRACT, VERSION, DIGEST,
+                )):
+            raise EhrRefusal("unauthorized")
+        identifier = message["message_id"]
+        if identifier in self.replies:
+            original, result = self.replies[identifier]
+            if original != message:
+                raise EhrRefusal("version_content_conflict")
+            return deepcopy(result)
+
+        payload = message["payload"]
+        selected = message["subject"].get("ehr_patient")
+        target = None
+        if payload["mode"] == "link_existing":
+            if not payload.get("confirmed_by") or not selected:
+                raise EhrRefusal()
+            target = self.demographics(source["value"], selected["value"])
+            if (_triple(selected) != (target["issuer"], target["namespace"], target["id"])
+                    or target["revision"] != if_match):
+                raise ApiFault(409, "refresh_search")
+        elif selected or "confirmed_by" in payload or if_match is not None:
+            raise EhrRefusal()
+
+        snapshot = payload["snapshot"]
+        legal = snapshot["legal_name"]
+        name = " ".join(p for p in [*legal.get("given", []), legal.get("family"), legal.get("suffix")] if p)
+        reason = self._decision(_triple(source), target, name, snapshot)
+        self.requests.append(deepcopy(message))
+        subject = deepcopy(message["subject"])
+        if reason:
+            outcome = {"result": "identity_review", "review_id": str(uuid4()), "review_reason": reason}
+        else:
+            if not target:
+                key = "OC-" + str(uuid4())
+                target = {
+                    "id": key, "issuer": self.route.ehr_issuer, "namespace": "openchart", "revision": "rev-1",
+                    "name": name, "birth_date": snapshot["birth_date"],
+                    "administrative_sex": snapshot["administrative_sex"],
+                }
+                subject["ehr_patient"] = {"issuer": target["issuer"], "namespace": "openchart", "value": key}
+            outcome = {"result": "linked", "applied_version": payload["demographic_version"]}
+        result = {
+            "message_type": "link.result", "message_id": str(uuid4()), "contract": CONTRACT,
+            "contract_version": VERSION, "issuer": self.route.ehr_issuer, "correlation_id": identifier,
+            "link_id": message["link_id"], "issued_at": datetime.now(timezone.utc).isoformat(),
+            "subject": subject, "payload": outcome,
+        }
+        if not validator.is_valid(result):
+            raise EhrRefusal()
+        if not reason:
+            if not selected:
+                self.patients[key] = target
+            self.links[message["link_id"]] = ClinicalLink(
+                message["link_id"], _triple(source), _triple(subject["ehr_patient"]),
+            )
+        self.replies[identifier] = (deepcopy(message), deepcopy(result))
+        return result
+
+
+class LinkTrial:
+    def __init__(self, folder, schema):
+        self.schema = schema
+        self.chart = ChartDouble("chart-test", schema)
+        self.path = folder / "synthetic.sqlite"
+        self.links = LinkJournal(self.path)
+        self.tokens = RegistryTokens(token_bytes(32))
+        self.user = "registrar@example.invalid"
+        self.grant = RegistryGrant(
+            self.user, "registrar-1", "staff-1", "practice", "registrar", "human",
+            frozenset({"patient.read", LINK_CAPABILITY}), frozenset({"office"}), True,
+        )
+        self.patients = {"patient-1": {
+            "patient_id": "patient-1", "office_id": "office", "practice_id": "practice",
+            "legal_name": {"given": ["Ana", "María"], "family": "Example"},
+            "birth_date": "1990-04-07", "administrative_sex": "female", "active": True,
+            "revision": "revision-a", "guarantor": {"party_id": "never-send"},
+            "coverages": [{"plan": "private"}], "notes": "never-send",
+        }}
+        self.version = 1
+
+    def patient(self, practice, patient):
+        return deepcopy(self.patients[patient]), self.version
+
+    def service(self, peer=None):
+        peer = peer or self.chart
+        return PatientLinks(
+            peer.route, session=lambda: (self.user, self.grant), patient=self.patient,
+            peer=peer, journal=self.links, tokens=self.tokens, schema_path=self.schema,
+        )
+
+    def reopen(self):
+        self.close()
+        self.links = LinkJournal(self.path)
+
+    def close(self):
+        self.links.db.close()
+
+
+class LinkedVisit(mock_openchart.MockClinicalPeer):
+    """Publish one synthetic flu encounter under an independently recorded reciprocal link."""
+
+    def __init__(self, trial, link_id):
+        super().__init__("OC-MOCK-FLU-000001", True)
+        self.trial = trial
+        self.link_id = link_id
+
+    def active_billing_session(self):
+        link = self.trial.links.active(self.link_id)
+        if link and self.trial.chart.links.get(self.link_id) == link:
+            return BillingSession(link.ehr_patient[0], link, "billing", mock_openchart.CONTRACT, VERSION, SCHEMA_SHA256)
+
+    def _publish(self, fixture):
+        session = self.active_billing_session()
+        if not session:
+            raise EhrRefusal("permission_denied")
+        link = session.link
+        keys = ("issuer", "namespace", "value")
+        return {
+            **fixture, "issuer": session.issuer, "link_id": link.link_id, "message_id": str(uuid4()),
+            "subject": {
+                "openpractice_patient": dict(zip(keys, link.practice_patient, strict=True)),
+                "ehr_patient": dict(zip(keys, link.ehr_patient, strict=True)),
+            },
+        }
+
+    def capability(self):
+        return self._publish(super().capability())
+
+    def final_notification(self):
+        return self._publish(super().final_notification())
+
+    def read_facts(self, encounter_ref, *, purpose):
+        return self._publish(super().read_facts(encounter_ref, purpose=purpose))

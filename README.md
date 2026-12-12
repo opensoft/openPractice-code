@@ -174,6 +174,41 @@ payer-supplied timestamps with seconds and a UTC offset, such as
 deadlines display as unavailable. The countdown never releases a hold or sets a
 filing policy. Remove the fixture reference to simulate a newly signed chart.
 
+#### Compare synthetic patients before linking
+
+The isolated staff preview uses an in-process openChart double and a temporary
+SQLite journal. It has no live registry route. Use synthetic fixtures only.
+Staff choose an existing openChart ID or explicitly create a clinical patient.
+For an existing record they compare name, date of birth and administrative sex,
+then confirm. A matching name and date alone cannot create a link.
+
+Use the same spec checkout and clinical schema as the signed-visit checks below.
+Set `RATIFIED_PATIENT_LINK_SCHEMA` to the absolute path of the adjacent
+`openpractice-ehr-patient-link-1.0.schema.json`. Both files are byte-identical
+at `748903b` and `fb20b27`. With the registry QA dependencies, Chromium and the
+pinned Flutter SDK installed, run from the repository root.
+
+```sh
+export PYTHONPATH="$PWD/src"
+python -m unittest discover -s tests/registry -p test_ehr_link.py
+(
+  cd apps/registry_staff
+  flutter test --no-pub test/ehr_link_test.dart
+  flutter build web --release --no-pub --no-web-resources-cdn \
+    --base-href /assets/open_practice/registry_staff/ \
+    --target test/ehr_link_preview.dart --output build/ehr-link-preview
+)
+python tests/registry/browser_ehr_link.py
+```
+
+The browser intercepts every request. The synthetic registrar has both
+`patient.read` and `patient.ehr.link`. Confirmation uses a five-minute ticket
+bound to the actor, office, practice, EHR route and both displayed records.
+A lost reply can be retried with the same valid ticket and unchanged records.
+If the clinical side acted and the ticket expires or the records change, the
+approval alone never enables billing. Reconciliation across that boundary and
+the live integration still need acceptance.
+
 #### Exercise the signed-visit contract locally
 
 The existing standalone fixtures work without an EHR. For the isolated EB-13

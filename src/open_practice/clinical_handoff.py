@@ -5,25 +5,14 @@ Only a synthetic transport is connected. No database, delivery queue or network 
 """
 
 from dataclasses import dataclass
-from functools import lru_cache
-from hashlib import sha256
-import json
-from pathlib import Path
-import re
 
 from open_practice.charting import CONTRACT, ClinicalDocumentationPending, has_final_signature
+from open_practice.ehr_contract import (
+    VERSION, EhrRefusal as ClinicalRefusal, load_validator, require_version,
+)
 
 
-VERSION = "1.0"
 SCHEMA_SHA256 = "9ae9648bd803f3bae6ee04fc0123409b741b8466a9a013f19d4dd91def07900d"
-
-
-class ClinicalRefusal(ValueError):
-    """Messages and validation details must stay out of errors."""
-
-    def __init__(self, code="schema_invalid"):
-        self.code = code
-        super().__init__(code)
 
 
 class CapabilityUnavailable(ValueError):
@@ -62,44 +51,13 @@ class BillingSession:
     schema_sha256: str
 
 
-def _version(version):
-    if version == VERSION:
-        return
-    if isinstance(version, str) and re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
-        if version.partition(".")[0] != "1":
-            raise ClinicalRefusal("unsupported_major_version")
-    raise ClinicalRefusal()
-
-
-@lru_cache(maxsize=1)
-def _validator(source):
-    try:
-        from jsonschema import Draft202012Validator
-    except ImportError:
-        raise ClinicalRefusal() from None
-    checker = Draft202012Validator.FORMAT_CHECKER
-    if not {"date-time", "uuid"} <= checker.checkers.keys():
-        raise ClinicalRefusal()
-    return Draft202012Validator(json.loads(source), format_checker=checker)
-
-
-def _load_validator(schema_path):
-    try:
-        source = Path(schema_path).read_bytes()
-    except (OSError, TypeError, ValueError):
-        raise ClinicalRefusal() from None
-    if sha256(source).hexdigest() != SCHEMA_SHA256:
-        raise ClinicalRefusal()
-    return _validator(source)
-
-
 def _require_access(peer, link):
     session = peer.active_billing_session()
     if (not isinstance(session, BillingSession) or session.purpose != "billing"
             or session.link != link or session.issuer != link.ehr_patient[0]
             or link.practice_patient[1] != "openpractice"):
         raise ClinicalRefusal("permission_denied")
-    _version(session.version)
+    require_version(session.version)
     if session.contract != CONTRACT or session.schema_sha256 != SCHEMA_SHA256:
         raise ClinicalRefusal()
 
@@ -107,7 +65,7 @@ def _require_access(peer, link):
 def _receive(message, kind, link, validator):
     if not isinstance(message, dict):
         raise ClinicalRefusal()
-    _version(message.get("contract_version"))
+    require_version(message.get("contract_version"))
     if message.get("message_type") != kind or not validator.is_valid(message):
         raise ClinicalRefusal()
     if not link.matches(message):
@@ -129,7 +87,7 @@ def _pointer(payload, encounter_ref):
 def read_final_visit(peer, link, encounter_ref, schema_path):
     """Check access at each operation and again after the read to catch a revoked link."""
     _require_access(peer, link)
-    validator = _load_validator(schema_path)
+    validator = load_validator(schema_path, SCHEMA_SHA256)
     capability = _receive(peer.capability(), "capability.result", link, validator)
     if not capability["billable_facts_supported"]:
         raise CapabilityUnavailable("The linked chart does not supply billable facts.")

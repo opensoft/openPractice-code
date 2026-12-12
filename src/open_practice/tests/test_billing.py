@@ -20,10 +20,12 @@ from open_practice.test_subscriber_roster import load_approved_synthetic_roster
 
 
 NOW = datetime(2026, 11, 26, 10, 30)
+# Format-only fixture for the private CSV loader. Never a payer approval.
+SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
 SYNTHETIC_ROSTER_CSV = (
     "subscriber_ref,patient_first_name,patient_last_name,date_of_birth,administrative_sex,"
     "address,city,state,postal_code,member_id\n"
-    "BILLING-TEST-000001,EXAMPLE,ROSTERTEST,1950-01-01,F,20 EXAMPLE AVE,DENVER,CO,80201,1EG4TE5MK73\n"
+    f"BILLING-TEST-000001,EXAMPLE,ROSTERTEST,1950-01-01,F,20 EXAMPLE AVE,DENVER,CO,80201,{SYNTHETIC_ROSTER_MBI}\n"
 )
 SETTINGS = {
     "submitter_id": "DEMOCO01",
@@ -149,6 +151,24 @@ class BillingTest(TestCase):
         self.assertIn("SV1*HC:99213*149.9*UN*1***1:2~", text)
         self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111112~", text)
         self.assertEqual({segment[5] for segment in claim_segments}, {"11:B:1"})
+
+    def test_rehearsal_members_remain_private_and_reconstruct_without_the_live_exporter(self):
+        cases = [sample_case(number) for number in range(1, 26)]
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(SETTINGS, cases, **options)
+        expected = build_test_batch(SETTINGS, cases, **options)
+        billing, phi = freeze_837p(data, **options)
+        redacted = json.dumps(billing)
+        for index, claim in enumerate(data["claims"], 1):
+            patient = claim["patient"]
+            self.assertTrue(patient["member_id"] == f"SYNTH{index:06d}")
+            self.assertTrue(patient["member_id"] not in redacted)
+            self.assertTrue("EXAMPLE" in patient["address"] and patient["first"] == "EXAMPLE")
+            patient["member_id"] = "SYNTH-CHANGED"
+        with patch("claimlab.x837p.build_segments", side_effect=AssertionError("re-export")):
+            actual = render_frozen_837p(json.loads(redacted), json.loads(json.dumps(phi)))
+        self.assertTrue(actual == expected)
+        self.assertEqual(sha256(actual).digest(), sha256(expected).digest())
 
     def test_flu_administration_uses_chart_diagnosis_and_selected_place_of_service(self):
         for pos in ("01", "60"):
@@ -372,7 +392,7 @@ class BillingTest(TestCase):
                 load_approved_synthetic_roster(path, "LOCAL-E2E")
             for csv_text, error in [
                 ("name,identifier\n", "headers"),
-                (SYNTHETIC_ROSTER_CSV.replace("1EG4TE5MK73", "SYNTH000001"), "invalid MBI"),
+                (SYNTHETIC_ROSTER_CSV.replace(SYNTHETIC_ROSTER_MBI, "SYNTH000001"), "invalid MBI"),
                 (SYNTHETIC_ROSTER_CSV + SYNTHETIC_ROSTER_CSV.splitlines()[1], "duplicate reference"),
             ]:
                 with self.subTest(error=error):

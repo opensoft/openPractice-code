@@ -17,7 +17,9 @@ from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_c
 from open_practice.patches.archive_manual_novitas_acknowledgments import execute as archive_manual_acks
 from open_practice.patches.close_277ca_after_rejected_999 import execute as close_historical_rejections
 from open_practice.site import load_site_roster
-from open_practice.tests.test_billing import FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, sample_flu_case
+from open_practice.tests.test_billing import (
+    FLU_SETTINGS, SYNTHETIC_ALF, SYNTHETIC_ROSTER_CSV, SYNTHETIC_ROSTER_MBI, sample_flu_case,
+)
 
 from open_practice.tests.test_novitas_ack import (
     mismatched_report_isa_party, response_277, response_999, response_ta1,
@@ -134,7 +136,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertEqual(batch.billing_cases, [])
         self.assertIsNone(batch.meta.get_field("edi_payload"))
         for protected in (
-            case.name, case.subscriber_ref, "ROSTERTEST", "1EG4TE5MK73", "Z23", "HC:G0008",
+            case.name, case.subscriber_ref, "ROSTERTEST", SYNTHETIC_ROSTER_MBI, "Z23", "HC:G0008",
             "EXAMPLE ASSISTED LIVING", "100 DEMO ALF WAY", "802240123", "1999999992",
         ):
             self.assertNotIn(protected, batch.frozen_billing)
@@ -155,7 +157,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertIn(b"HI*ABK:Z23~", payload)
         self.assertIn(b"SV1*HC:G0008*25*UN*1***1~", payload)
         self.assertIn(b"NM1*85*2*MEDS RX INC*", payload)
-        self.assertIn(b"NM1*IL*1*ROSTERTEST*EXAMPLE****MI*1EG4TE5MK73~", payload)
+        self.assertTrue(f"NM1*IL*1*ROSTERTEST*EXAMPLE****MI*{SYNTHETIC_ROSTER_MBI}~".encode("ascii") in payload)
         self.assertIn(
             b"NM1*77*2*EXAMPLE ASSISTED LIVING*****XX*1999999992~"
             b"N3*100 DEMO ALF WAY*BUILDING B~N4*DENVER*CO*802240123~LX*1~",

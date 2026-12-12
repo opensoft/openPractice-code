@@ -8679,6 +8679,15 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         "duplicate patient name": BROWSER_DUPLICATE_NAME,
         "staying patient name": BROWSER_STAYING_NAME,
         "roster surname": "ROSTERTEST",
+        "coverage version surname": "VERSIONTEST",
+        "guarantor surname": "FAMILYTEST",
+        "survivor surname": "SURVIVORTEST",
+        "revised roster surname": "REVISEDTEST",
+        "vaccination roster surname": "VAXTEST",
+        "roster address": "20 EXAMPLE AVE",
+        "vaccination roster address": "25 QA AVENUE",
+        "roster birth date": "1950-01-01",
+        "837P roster birth date": "19500101",
         "roster member ID": SYNTHETIC_ROSTER_MBI,
         "corrected roster member ID": SYNTHETIC_CORRECTED_MBI,
         "duplicate patient ID": BROWSER_DUPLICATE_RECORD,
@@ -8696,6 +8705,9 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
     # Check the raw text too. Form decoding turns an unescaped plus into a space.
     for _ in range(3):
         folded = content.casefold()
+        # Cover the generated Colorado rows and local rehearsal IDs on every decoding pass.
+        if re.search(r"9aa0aa0aa[0-9]{2}|synth[0-9]{5,6}", folded):
+            raise AssertionError(f"{surface} exposed a synthetic generated member ID")
         if any(ref.casefold() in folded for ref in patient_ids):
             raise AssertionError(f"{surface} exposed a synthetic patient ID")
         for label, marker in markers.items():

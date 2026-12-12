@@ -40,6 +40,19 @@ class DiagnosticChecks(TestCase):
             "Synthetic Browser Lifecycle Historical", "Synthetic Browser Lifecycle Remove",
             "Synthetic Browser Lifecycle Dependent", *refs,
         )
+        self._check_diagnostic_markers(markers, refs)
+
+    def test_generated_roster_and_rehearsal_fields_reach_both_diagnostic_scans(self):
+        markers = (
+            *(f"9AA0AA0AA{i:02d}" for i in range(1, 26)),
+            *("VAXTEST" + suffix for suffix in "ABCDEFGHIJKLMNOPQRSTUVWXY"),
+            *(f"SYNTH{i:06d}" for i in range(1, 26)),
+            "VERSIONTEST", "FAMILYTEST", "SURVIVORTEST", "REVISEDTEST",
+            "20 EXAMPLE AVE", "25 QA AVENUE", "1950-01-01", "19500101",
+        )
+        self._check_diagnostic_markers(markers, (PATIENT,))
+
+    def _check_diagnostic_markers(self, markers, refs):
         for index, marker in enumerate(markers):
             # Force two decoding passes, including for URL-safe IDs.
             encoded = "".join(f"%25{ord(ch):02X}" for ch in marker)

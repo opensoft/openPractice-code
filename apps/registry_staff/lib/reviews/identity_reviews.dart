@@ -469,6 +469,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         receipt == null;
     final affected = row['affected_work'] as Record?;
     final chargeWork = affected?['charge_work'] as List? ?? const [];
+    final history = row['charge_history_status'];
+    final canReturnCharges = history == null || history == 'ready';
     return [
       if (row['route'] case final String route)
         Text(reviewRoutes[route] ?? route),
@@ -510,7 +512,17 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         ),
         if (row['charge_state'] == 'held') const Text('Charge protection held'),
         if (chargeWork.isNotEmpty)
-          Text('Same-date charge reviews · ${chargeWork.length}'),
+          Text('Charge reviews · ${chargeWork.length}'),
+        if (history == 'ready')
+          const Text(
+            'Charge history is available again. Review before release.',
+          )
+        else if (history == 'inactive')
+          const Text('An inactive record needs separate charge review.')
+        else if (!canReturnCharges)
+          const Text(
+            'Charge history is unavailable. Reopen this comparison once it returns.',
+          ),
       ],
       if (canDecide) ...[
         if (split)
@@ -537,7 +549,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
                 : 'I verified the matching identity evidence',
           ),
         ),
-        if (split && chargeWork.isNotEmpty)
+        if (split && chargeWork.isNotEmpty && canReturnCharges)
           CheckboxListTile(
             value: returnChargeWork,
             onChanged: busy

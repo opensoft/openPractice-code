@@ -1672,6 +1672,11 @@ if __name__ == PROBE_MODULE:
                 assert frappe.db.get_value("Registry Patient Role", duplicate, "active") == 0
                 assert frappe.db.get_value("Registry Patient Role", staying, "active") == 1
                 audit.verify_practice(practice)
+        elif action in {"expire-boundary-history", "restore-boundary-history"}:
+            from open_practice.registry.dependencies import EVIDENCE
+
+            expires = datetime(2000 if action == "expire-boundary-history" else 2099, 1, 1)
+            frappe.db.set_value(EVIDENCE, BOUNDARY_LEFT + "-evidence", "valid_until", expires)
         elif action == "boundary-ehr-evidence":
             from open_practice.registry.dependencies import EVIDENCE
 
@@ -5508,13 +5513,33 @@ def check_link_boundary_effects(registrar, link_signer, split_signer, manager):
     api_error(split_signer, "decide_review", {**command, "dispositions": {
         **command["dispositions"], "charge_work": [],
     }}, status=409, code="incomplete_disposition")
+    # A new hold changes the scope. The old comparison cannot authorize it,
+    # and seeing a complete ledger again is not itself a release decision.
+    run_audit_fixture(manager, "expire-boundary-history")
+    missing = assess_fixture_charge(link_signer, "different-date")
+    assert missing["status"] == "held" and len(missing["work_ids"]) == 1
+    assert assess_fixture_charge(link_signer, "different-date") == missing
+    expected = {*affected["charge_work"], *missing["work_ids"]}
+    for action, status in ((None, "unavailable"), ("restore-boundary-history", "ready")):
+        if action:
+            run_audit_fixture(manager, action)
+        api_error(split_signer, "decide_review", command, status=409, code="stale_revision")
+        current = api_ok(split_signer, "read_review", target)
+        assert current["charge_history_status"] == status
+        assert set(current["affected_work"]["charge_work"]) == expected
+        command.update(comparison=current["comparison"], review_revision=current["review_revision"])
+        command["dispositions"].update(current["affected_work"])
+        if status == "unavailable":
+            api_error(split_signer, "decide_review", command, status=409, code="action_held")
     released = api_ok(split_signer, "decide_review", command)
+    assert assess_fixture_charge(link_signer, "different-date") == {"status": "normal_finalization", "work_ids": []}
     assert released["charge_state"] == "released" and api_ok(split_signer, "decide_review", command) == released
     assert assess_fixture_charge(link_signer, "new-reference") == {"status": "normal_finalization", "work_ids": []}
     run_audit_fixture(manager, "inspect-boundary-released", patient_id=linked["edge_id"])
     print("PASS: Signed identity changes queue restricted refreshes and EHR conflict work without moving records")
     print("PASS: Local outbox intent commitments follow their source events in the verified audit journal")
     print("PASS: Same-date charges hold through split and filing escalation until scoped signed disposition")
+    print("PASS: Missing charge history stays visible and held until restored and independently rechecked")
 
 
 def check_gateway_handoff(reviewer, ungranted, manager, scope, handoff_id):

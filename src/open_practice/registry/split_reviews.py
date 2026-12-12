@@ -219,7 +219,9 @@ def _pair_comparison(actor, case, pair, parties, patients, tokens):
                 "birth_date": str(row.birth_date) if row.birth_date else None} for row in rows]
     affected = _affected_registry_work(case.practice, parties)
     _authorize_offices(actor.practice_id, affected["work_offices"])
-    affected["charge_work"] = charge_reconciliation.pair_work(case.practice, [row.name for row in patients])
+    affected["charge_work"], history = charge_reconciliation.pair_work(case.practice, patients)
+    if history is not None:
+        affected["charge_history_status"] = history
     basis = tokens.fingerprint("split-pair-basis", {
         "scope": _pair_summary(pair), "review_revision": _case_revision(case, tokens),
         "parties": [[row.name, str(row.modified)] for row in rows],
@@ -269,6 +271,7 @@ def read_review(payload, practice, request_id, *, tokens):
         **_summary(case, tokens), **_pair_summary(pair), "parties": details,
         "affected_work": {"contact_work": affected["contact_reviews"], "role_work": affected["role_holds"],
                           "charge_work": affected["charge_work"]},
+        "charge_history_status": affected.get("charge_history_status"),
         "restriction_codes": affected["restriction_codes"],
         "can_decide": can_decide,
         "comparison": tokens.seal(KIND, _session_scope(actor), {
@@ -297,6 +300,8 @@ def _disposition(payload, affected):
         references = sorted(opaque_id(value) for value in values)
         if references != ids:
             raise ApiFault(409, "incomplete_disposition")
+    if charge_policy == "return_for_finalization" and affected.get("charge_history_status") not in (None, "ready"):
+        raise ApiFault(409, "action_held")
     return supplied
 
 

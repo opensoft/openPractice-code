@@ -176,15 +176,27 @@ def assess_fact(actor, fact, *, tokens, request_id):
     return {"status": "pointer_only" if fact["event"] == "retracted" else "normal_finalization", "work_ids": []}
 
 
-def pair_work(practice, patients):
-    if len(patients) != 2:
-        return []
-    left, right = sorted(patients)
+def pair_work(practice, roles):
+    """Include missing-history holds in the signed scope. Void/rebill has a separate release gate."""
+    if len(roles) != 2:
+        return [], None
+    left, right = sorted(role.name for role in roles)
     rows = frappe.db.get_values(
-        WORK, {"practice": practice, "patient_a": left, "patient_b": right, "state": "held", "kind": "same_date"},
-        "name", order_by="name asc", for_update=True,
+        WORK, {"practice": practice, "patient_a": left, "patient_b": right, "state": "held",
+               "kind": ["in", ["same_date", "dependency_unavailable"]]},
+        ["name", "kind"], order_by="name asc", for_update=True,
     )
-    return [name for (name,) in rows]
+    references = [name for name, _ in rows]
+    if not any(kind == "dependency_unavailable" for _, kind in rows):
+        return references, None
+    # These holds predate knowing whose history was missing. Require both
+    # projections and never use a split to clear a retired encounter.
+    if not all(role.active for role in roles):
+        return references, "inactive"
+    now = reviews.work_now()
+    if any(charge_history(practice, patient, now) is None for patient in (left, right)):
+        return references, "unavailable"
+    return references, "ready"
 
 
 def release_pair_work(actor, pair, references, source_event, *, request_id):

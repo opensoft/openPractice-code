@@ -403,6 +403,9 @@ void main() {
                 'parties': parties,
                 'review_revision': 'synthetic-split-revision',
                 'comparison': 'synthetic-pair-proof',
+                'charge_history_status': returnChargeWork
+                    ? 'ready'
+                    : 'unavailable',
                 'can_decide': true,
                 'affected_work': {
                   'contact_work': ['synthetic-contact-hold'],
@@ -432,8 +435,22 @@ void main() {
         );
         await tester.enterText(evidence, 'synthetic-distinct-evidence');
         await tap(tester, 'I verified that these are different people');
+        expect(find.text('Charge reviews · 1'), findsOneWidget);
         if (returnChargeWork) {
+          expect(
+            find.textContaining('Charge history is available again'),
+            findsOneWidget,
+          );
           await tap(tester, 'Return the listed charge work to finalization');
+        } else {
+          expect(
+            find.textContaining('Charge history is unavailable'),
+            findsOneWidget,
+          );
+          expect(
+            find.text('Return the listed charge work to finalization'),
+            findsNothing,
+          );
         }
         await tap(tester, 'Release pair protections');
         expect(writes.single['pair_id'], 'synthetic-pair');

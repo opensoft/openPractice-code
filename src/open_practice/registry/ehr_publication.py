@@ -76,28 +76,42 @@ class Publications:
             raise RegistryAccessDenied("Registry access denied.")
         actor = self.links._actor(capability)
         with self.store.transaction():
-            patient, version = self._read(patient_id, actor)
-            day = self.links.as_of()
-            before = _project(patient, day)
-            previous_dob = patient["birth_date"]
-            result = write(patient)
-            current, check = self._read(patient_id, actor)
-            if check != version:
-                raise EhrRefusal("version_content_conflict")
-            after = _project(current, day)
-            if before is None or after is None or before != after:
-                changed = sorted(k for k in ((before or {}).keys() | (after or {}).keys())
-                                 if (before or {}).get(k) != (after or {}).get(k))
-                self.store.advance(actor.practice_id, patient_id, version, changed)
-                if capability == "patient.update" and previous_dob != current["birth_date"]:
-                    self.reviews._corrected(patient_id, actor)
-                for row in self.store.active_rows(self.links.route, patient_id):
-                    self._enqueue(row, after, version + 1, changed, actor.roster_id)
-            if self.links._actor(capability) != actor:
-                raise RegistryAccessDenied("Registry access denied.")
-            return result
+            return self._edit_locked(patient_id, capability, write, actor)
 
-    def _enqueue(self, row, snapshot, version, changed, actor_ref, *, source="staff", reason=None, cause=""):
+    def _edit_locked(self, patient_id, capability, write, actor, *, correction=None):
+        """The caller owns the transaction so a signed correction can also record its decision."""
+        patient, version = self._read(patient_id, actor)
+        day = self.links.as_of()
+        before = _project(patient, day)
+        previous_dob = patient["birth_date"]
+        result = write(patient)
+        current, check = self._read(patient_id, actor)
+        if check != version:
+            raise EhrRefusal("version_content_conflict")
+        after = _project(current, day)
+        if before is None or after is None or before != after:
+            changed = sorted(k for k in ((before or {}).keys() | (after or {}).keys())
+                             if (before or {}).get(k) != (after or {}).get(k))
+            self.store.advance(actor.practice_id, patient_id, version, changed)
+            if capability == "patient.update" and previous_dob != current["birth_date"]:
+                self.reviews._corrected(patient_id, actor)
+            sent = False
+            for row in self.store.active_rows(self.links.route, patient_id):
+                request_id = None
+                if correction and row["link_id"] == correction["link_id"]:
+                    request_id = correction["request_id"]
+                    sent = True
+                self._enqueue(row, after, version + 1, changed, actor.roster_id, request_id=request_id)
+            if correction and not sent:
+                raise EhrRefusal("link_unknown")
+        elif correction:
+            raise ApiFault(409, "stale_revision")
+        if self.links._actor(capability) != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        return result
+
+    def _enqueue(self, row, snapshot, version, changed, actor_ref, *, source="staff", reason=None, cause="",
+                 request_id=None):
         if reason is None:
             reason = "status_change" if "administrative_status" in changed else "staff_correction"
         body = {
@@ -106,11 +120,14 @@ class Publications:
             "provenance": {"actor_ref": actor_ref, "source": source, "reason": reason},
             "snapshot": snapshot,
         }
+        if request_id:
+            body["correction_request_id"] = request_id
+            body["provenance"]["reason"] = "correction_request_accepted"
         message = _message(row, UPDATED, body)
         try:
             _validate(load_validator(self.links.schema_path, DIGEST), message, UPDATED)
         except EhrRefusal:
-            if cause:
+            if cause or request_id:
                 raise
             self.store.block(row, version, self.owner)
             return

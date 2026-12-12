@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../registry_api.dart';
 import '../reviews/duplicate_retirement.dart';
 import 'identity_label.dart';
+import 'ehr_corrections.dart';
 import 'lifecycle.dart';
 import 'communication_editor.dart';
 import 'record_editor.dart';
@@ -1321,6 +1322,32 @@ class _PatientRecordState extends State<PatientRecord> {
     }
   });
 
+  Future<void> _decideCorrection(Record decision) async {
+    if (busy || editor != null || !_can('ehr_correction')) return;
+    if (recordScroll.hasClients) recordScroll.jumpTo(0);
+    await _operate(() async {
+      setState(() => savedMessage = null);
+      final result = await widget.api.call('decide_ehr_correction', {
+        ..._subject,
+        ...decision,
+      });
+      if (result['outcome'] != decision['outcome']) {
+        throw const RegistryFailure('Reload the record to check the decision.');
+      }
+      if (!mounted) return;
+      setState(() {
+        savedMessage = result['outcome'] == 'applied'
+            ? 'Correction applied. EHR update queued.'
+            : 'Correction declined. Patient details unchanged.';
+        stale = true;
+      });
+      await _load(null, includeVersions);
+      if (mounted && result['outcome'] == 'applied') {
+        widget.onPatientChanged(record!);
+      }
+    });
+  }
+
   Future<void> _reviewBirthDate(Record notice) async {
     final current = record;
     if (current == null || busy || !_can('ehr_reassert')) return;
@@ -1456,6 +1483,14 @@ class _PatientRecordState extends State<PatientRecord> {
     ];
     return [
       _heading(patientName(patient)),
+      if (_can('ehr_correction'))
+        for (final item in _rows(patient, 'ehr_corrections'))
+          EhrCorrection(
+            key: ValueKey(item['work_id']),
+            item: item,
+            enabled: editable,
+            onDecide: _decideCorrection,
+          ),
       if (asOf == null)
         for (final alert in _rows(patient, 'ehr_delivery_alerts'))
           _deliveryAlert(alert),

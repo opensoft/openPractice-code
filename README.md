@@ -274,6 +274,32 @@ This is an isolated contract rehearsal. The EHR comparison and receipt
 handling use synthetic stores. The link-only test journal cannot resume a
 registry hold. Use the publisher's review service for registry-backed links.
 
+#### Review a proposed EHR correction locally
+
+Use the synthetic patient-link setup above and run these commands.
+
+```sh
+python -m unittest discover -s tests/registry -p test_ehr_corrections.py
+(cd apps/registry_staff && flutter test --no-pub test/ehr_corrections_test.dart)
+```
+
+For EB-09 the receiving registry acknowledges a proposed name or birth date
+and assigns it to a registrar. The registrar needs both `patient.ehr.review`
+and `patient.update`, and cannot review their own record. An identity hold
+hides the values and blocks both decisions. The clock keeps running. The
+fixture advances it by a day and runs the escalation worker explicitly so
+the cover and controller can see the overdue work. A revoked or superseded
+link closes pending requests locally without a resolution message.
+
+The intercepted Chromium test compares the current and proposed values,
+cancels a decision, rejects a stale comparison and verifies both approval and
+a coded decline after reload. Approval updates the shared party, advances the
+patient version and queues the update and resolution together. Only the
+originating EHR receives the request ID. A decline leaves the patient unchanged.
+
+This test uses the SQLite journal, a synthetic EHR and an in-process staff
+assignment. The Frappe inbox, delivery worker and live EHR remain unverified.
+
 #### Exercise the signed-visit contract locally
 
 The existing standalone fixtures work without an EHR. For the isolated EB-13

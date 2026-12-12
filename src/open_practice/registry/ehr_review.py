@@ -16,6 +16,7 @@ from .transport import ApiFault, closed_fields, opaque_id
 
 REVIEW_CAPABILITY = "patient.ehr.review"
 RESOLVED = "link.review_resolved"
+CORRECTION = "correction.resolved"
 HOLD_REJECTED = "demographics.hold_rejected"
 REVOKED = "link.revoked"
 TERMINAL = {"revoked": "link_revoked", "superseded": "link_superseded"}
@@ -203,11 +204,19 @@ class LinkReviews:
             message = self.journal.pending(message_id)
             if not message:
                 return None
-            if message.get("message_type") not in (RESOLVED, REVOKED) or message.get("message_id") != message_id:
+            if message.get("message_type") not in (RESOLVED, REVOKED, CORRECTION) or message.get("message_id") != message_id:
                 raise EhrRefusal()
             row = self._row(message["link_id"])
             validator = self.links._admit(row["patient"])
             _validate(validator, message, message["message_type"])
+            if message["message_type"] == CORRECTION:
+                if row["state"] in TERMINAL:
+                    self.journal.finish(message_id, "suppressed")
+                    return None
+                if row["state"] != "active":
+                    return None
+                if not self.journal.signed_resolution(message, self.links.tokens.fingerprint("resolution", message)):
+                    raise EhrRefusal()
             if message["payload"].get("outcome") == "confirmed" and (
                 row["state"] != "active" or row["resolver"] != "openpractice"
                 or row["review_id"] != message["payload"]["review_id"]
@@ -231,7 +240,8 @@ class LinkReviews:
                     or (payload["result"] == "rejected") != ("reject_reason" in payload)):
                 raise EhrRefusal()
             sent = self.journal.sent(key)
-            if not sent or sent["link_id"] != row["link_id"] or sent["message_type"] not in (RESOLVED, REVOKED):
+            if (not sent or sent["link_id"] != row["link_id"]
+                    or sent["message_type"] not in (RESOLVED, REVOKED, CORRECTION)):
                 raise EhrRefusal()
             self.links._admit(row["patient"])
             self.journal.finish(key, payload["result"])

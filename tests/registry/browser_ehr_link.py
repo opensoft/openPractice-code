@@ -10,6 +10,7 @@ from unittest.mock import patch
 from playwright.sync_api import expect, sync_playwright
 
 from ehr_link_fixture import LinkTrial
+from ehr_correction_fixture import CorrectionTrial
 from ehr_publication_fixture import PublicationChart, PublicationTrial
 from open_practice.registry.transport import ApiFault, request_payload
 
@@ -41,10 +42,16 @@ def intercept(route, trial):
         actions = ["ehr_reassert"] if {"patient.ehr.review", "patient.update"} <= trial.grant.capabilities else []
         result.update(contacts={}, coverages=[], staff_actions=actions, facts_as_of=trial.day,
                       ehr_delivery_alerts=trial.publisher().patient_alerts("patient-1", expected_version=version))
+        if isinstance(trial, CorrectionTrial):
+            result["ehr_corrections"] = trial.corrections().work("patient-1", expected_version=version)
+            actions.append("ehr_correction")
         return route.fulfill(json={"message": {"status": "ok", "result": result}},
                              headers={"Cache-Control": "no-store"})
     service = trial.service()
-    if path == API + "reassert_ehr_birth_date":
+    if path == API + "decide_ehr_correction":
+        assert set(body) <= {"patient_id", "practice_id", "work_id", "comparison", "outcome", "decline_reason"}
+        handle = trial.corrections().decide
+    elif path == API + "reassert_ehr_birth_date":
         handle = trial.publisher().reviews.reassert
     else:
         handle = {"preview_ehr_link": service.preview, "confirm_ehr_link": service.confirm}[path.removeprefix(API)]
@@ -167,6 +174,76 @@ def exercise_delivery(browser, trial, width):
     print(width, "held, rejected and exhausted delivery alerts on patient record survived reload")
 
 
+def exercise_corrections(browser, trial, width):
+    chart = trial.chart
+    key = trial.link(chart)
+    access = chart.access("patient-1")
+    name = {"given": ["Ana", "María"], "family": "Corrected"}
+    message = chart.request(key, {"legal_name": name})
+    assert trial.corrections().receive(message, access=access)["payload"]["result"] == "received"
+    errors = []
+    page = browser.new_page(viewport={"width": width, "height": 920}, service_workers="block")
+    page.set_default_timeout(8000)
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.route("**/*", lambda route: intercept(route, trial))
+    page.goto(ORIGIN + ROOT + "?scenario=delivery")
+
+    def button(label):
+        return page.get_by_role("button", name=label, exact=True)
+
+    expect(page.get_by_role("group", name=re.compile("Correction request.*Ana María Corrected"))).to_be_visible()
+    button("Apply correction").click()
+    button("Cancel").click()
+    assert not trial.links.queue() and not trial.links.resolutions()
+    button("Apply correction").click()
+    trial.move("Changed before approval")
+    button("Confirm update").click()
+    expect(button("Reload patient record")).to_be_visible()
+    assert not trial.links.resolutions()
+    button("Reload patient record").click()
+    button("Apply correction").click()
+    button("Confirm update").click()
+    expect(page.get_by_role("heading", name="Ana María Corrected", exact=True)).to_be_visible()
+    assert [r["state"] for r in trial.links.items()] == ["applied"]
+    assert trial.publisher().drain(limit=5) == ["applied", "applied"]
+    assert chart.applied[key]["legal_name"] == name
+    assert chart.updates[-1]["payload"]["correction_request_id"] == message["payload"]["request_id"]
+    trial.reopen()
+    page.reload()
+    expect(page.get_by_role("heading", name="Ana María Corrected", exact=True)).to_be_visible()
+    expect(button("Apply correction")).to_have_count(0)
+
+    dob = chart.request(key, {"birth_date": "1991-07-17"}, source="intake_submission")
+    trial.corrections().receive(dob, access=access)
+    page.reload()
+    button("Decline").click()
+    expect(button("Confirm decline")).to_be_disabled()
+    button("Reason for declining").click()
+    page.get_by_role("menuitem", name="Insufficient evidence", exact=True).click()
+    button("Confirm decline").click()
+    expect(page.get_by_text("Correction declined.", exact=False).first).to_be_visible()
+    expect(button("Decline")).to_have_count(0)
+    assert trial.patient("practice", "patient-1")[0]["birth_date"] == "1990-04-07"
+    assert trial.links.resolutions()[-1]["payload"]["decline_reason"] == "insufficient_evidence"
+
+    trial.edit({"birth_date": "1990-04-08"})
+    assert trial.deliver_last() == "identity_review"
+    held = chart.request(key, {"birth_date": "1992-08-20"})
+    trial.corrections().receive(held, access=access)
+    trial.now += 86400
+    assert trial.corrections().escalate() == 1
+    trial.reopen()
+    page.reload()
+    expect(page.get_by_text("Waiting for identity review", exact=False).first).to_be_visible()
+    expect(page.get_by_text("Overdue", exact=False).first).to_be_visible()
+    assert "1992-08-20" not in page.locator("body").aria_snapshot()
+    expect(button("Apply correction")).to_have_count(0)
+    expect(button("Decline")).to_have_count(0)
+    assert not errors and trial.links.raised_to() == ["controller", "cover"]
+    page.close()
+    print(width, "correction cancel, stale refusal, approval, reload, coded decline and overdue identity hold passed")
+
+
 if __name__ == "__main__":
     if not __debug__ or not (BUILD / "main.dart.js").is_file():
         raise SystemExit("Build the synthetic preview and run with assertions enabled.")
@@ -186,4 +263,11 @@ if __name__ == "__main__":
                         exercise_delivery(browser, delivery, size)
                 finally:
                     delivery.close()
+            with TemporaryDirectory() as temp:
+                corrections = CorrectionTrial(Path(temp), os.environ["RATIFIED_PATIENT_LINK_SCHEMA"])
+                try:
+                    with corrections.registry():
+                        exercise_corrections(browser, corrections, size)
+                finally:
+                    corrections.close()
         browser.close()

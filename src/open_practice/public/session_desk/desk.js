@@ -190,12 +190,24 @@ function escapeHTML(value) {
   return value.replace(/[&<>"']/g, (character) => entities[character]);
 }
 
+// Older rows can include a numeric UTC offset, including offset seconds.
+const savedSlot = /^((?:[01]\d|2[0-3]):[0-5]\d)([+-](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{6})?)?)?$/;
+
+function canonicalOffset(offset) {
+  // Match local_booking_minute: UTC is +00:00 and zero trailing units are omitted.
+  return offset !== "-00:00" && offset.slice(6) !== ":00" &&
+    !offset.endsWith(".000000") && !offset.slice(1).startsWith("00:00:00.");
+}
+
 function displaySlot(slot) {
-  // Keep the clinic wall time even when the saved value carries a legacy offset.
-  const minute = /^(?:[01]\d|2[0-3]):[0-5]\d(?=$|[+-])/.exec(slot)?.[0];
-  if (!minute) return "Time unavailable";
+  const match = savedSlot.exec(slot);
+  if (!match) return "Time unavailable";
+  // Keep the clinic minute. The saved offset distinguishes repeated hours.
+  const [, minute, offset] = match;
+  if (offset && !canonicalOffset(offset)) return "Time unavailable";
   const label = slotFormat.format(new Date(`2000-01-01T${minute}:00Z`));
-  return `<time datetime="${minute}">${label}</time>`;
+  const time = `<time datetime="${minute}">${label}</time>`;
+  return offset ? `<span>${time} <span class="saved-offset">UTC${offset}</span></span>` : time;
 }
 
 function showError(element, message) {

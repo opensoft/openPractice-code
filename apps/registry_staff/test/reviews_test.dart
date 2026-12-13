@@ -114,98 +114,97 @@ void main() {
   );
 
   for (final scenario in ['held read', 'held decision', 'failed refresh']) {
-    testWidgets(
-      'retry only reloads the queue after a $scenario',
-      (tester) async {
-        final held = scenario != 'failed refresh';
-        final readHeld = scenario == 'held read';
-        var loads = 0;
-        var decisions = 0;
-        await openOffice(tester, {'can_review_coverage': true}, (
-          operation,
-          payload,
-        ) {
-          switch (operation) {
-            case 'list_coverage_reviews':
-              expect(payload, {
-                'practice_id': 'synthetic-practice',
-                'office_id': 'synthetic-office',
-              });
-              loads++;
-              if (!held && loads == 2) return http.Response('', 503);
-              if (!held && loads > 2) return {'items': []};
-              return {
-                'items': [
-                  {
-                    'review_id': 'synthetic-review',
-                    'route': 'independent',
-                    'can_decide': loads == 1,
-                  },
-                ],
-                if (loads == 1) 'next_cursor': 'old-page',
-              };
-            case 'read_review':
-              if (readHeld) {
-                return http.Response('{"message":{"code":"action_held"}}', 409);
-              }
-              return {
-                'review_id': 'synthetic-review',
-                'review_revision': 'synthetic-revision',
-                'route': 'independent',
-                'can_decide': true,
-                'proposed_action': {
-                  'action': 'revise',
-                  'effective_on': '2026-06-01',
-                  'values': {'member_id_suffix': '0199'},
+    testWidgets('retry only reloads the queue after a $scenario', (
+      tester,
+    ) async {
+      final held = scenario != 'failed refresh';
+      final readHeld = scenario == 'held read';
+      var loads = 0;
+      var decisions = 0;
+      await openOffice(tester, {'can_review_coverage': true}, (
+        operation,
+        payload,
+      ) {
+        switch (operation) {
+          case 'list_coverage_reviews':
+            expect(payload, {
+              'practice_id': 'synthetic-practice',
+              'office_id': 'synthetic-office',
+            });
+            loads++;
+            if (!held && loads == 2) return http.Response('', 503);
+            if (!held && loads > 2) return {'items': []};
+            return {
+              'items': [
+                {
+                  'review_id': 'synthetic-review',
+                  'route': 'independent',
+                  'can_decide': loads == 1,
                 },
-              };
-            case 'decide_review':
-              decisions++;
-              if (held) {
-                return http.Response('{"message":{"code":"action_held"}}', 409);
-              }
-              return {'status': 'approved'};
-            default:
-              throw StateError('Unexpected operation: $operation');
-          }
-        });
-        for (final label in [
-          'Coverage reviews',
-          'View coverage review',
-          if (!readHeld) 'Approve coverage change',
-        ]) {
-          await tester.tap(find.text(label));
-          await tester.pumpAndSettle();
+              ],
+              if (loads == 1) 'next_cursor': 'old-page',
+            };
+          case 'read_review':
+            if (readHeld) {
+              return http.Response('{"message":{"code":"action_held"}}', 409);
+            }
+            return {
+              'review_id': 'synthetic-review',
+              'review_revision': 'synthetic-revision',
+              'route': 'independent',
+              'can_decide': true,
+              'proposed_action': {
+                'action': 'revise',
+                'effective_on': '2026-06-01',
+                'values': {'member_id_suffix': '0199'},
+              },
+            };
+          case 'decide_review':
+            decisions++;
+            if (held) {
+              return http.Response('{"message":{"code":"action_held"}}', 409);
+            }
+            return {'status': 'approved'};
+          default:
+            throw StateError('Unexpected operation: $operation');
         }
-        expect(find.text('Member ID ending in 0199'), findsNothing);
-        expect(find.text('Approve coverage change'), findsNothing);
-        expect(find.text('Reject coverage change'), findsNothing);
-        expect(find.text('View coverage review'), findsNothing);
-        expect(find.text('Load more'), findsNothing);
-        expect(
-          find.text(
-            held
-                ? 'The registry held this action for review.'
-                : 'The registry is unavailable. Try again.',
-          ),
-          findsOneWidget,
-        );
-        await tester.tap(find.text('Retry'));
+      });
+      for (final label in [
+        'Coverage reviews',
+        'View coverage review',
+        if (!readHeld) 'Approve coverage change',
+      ]) {
+        await tester.tap(find.text(label));
         await tester.pumpAndSettle();
-        expect(loads, held ? 2 : 3);
-        expect(decisions, readHeld ? 0 : 1);
-        expect(
-          find.text('View coverage review'),
-          held ? findsOneWidget : findsNothing,
-        );
-        expect(
-          find.text('No open coverage reviews.'),
-          held ? findsNothing : findsOneWidget,
-        );
-        expect(find.text('Approve coverage change'), findsNothing);
-        expect(find.text('Retry'), findsNothing);
-      },
-    );
+      }
+      expect(find.text('Member ID ending in 0199'), findsNothing);
+      expect(find.text('Approve coverage change'), findsNothing);
+      expect(find.text('Reject coverage change'), findsNothing);
+      expect(find.text('View coverage review'), findsNothing);
+      expect(find.text('Load more'), findsNothing);
+      expect(
+        find.text(
+          held
+              ? 'The registry held this action for review.'
+              : 'The registry is unavailable. Try again.',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Retry'));
+      await tester.pumpAndSettle();
+      expect(loads, held ? 2 : 3);
+      expect(decisions, readHeld ? 0 : 1);
+      expect(
+        find.text('View coverage review'),
+        held ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.text('No open coverage reviews.'),
+        held ? findsNothing : findsOneWidget,
+      );
+      expect(find.text('Approve coverage change'), findsNothing);
+      expect(find.text('Retry'), findsNothing);
+    });
   }
 
   testWidgets(

@@ -306,6 +306,38 @@ class ClinicalReleaseTests(TestCase):
         self.assertEqual(self.frozen()[:4], pair)
         self.assertEqual(self.h.download(), original)
 
+    def test_prior_approval_cannot_release_after_roster_and_patient_both_change(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+        from open_practice.test_subscriber_roster import RehearsalRoster
+
+        name = self.trial.patients[SUBSCRIBER]["legal_name"]
+        name["family"] = LEGACY_DEMO_FAMILY
+        with patch("open_practice.test_subscriber_roster.CURRENT", RehearsalRoster.ORIGINAL):
+            self.approve()
+        name["family"] = "DEMO-PATIENT1"
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.h.release()
+        self.assertIsNone(self.h.snapshot)
+        self.assertIsNone(self.h.batch.frozen_billing)
+
+    def test_original_submitted_rehearsal_compare_needs_matching_identity_and_live_link(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+
+        self.freeze_original()
+        self.record()
+        self.restart()
+        compare = self.h.batches.compare_submitted_diagnoses
+        self.assertEqual(compare(DRAFT)["status"], "unchanged")
+        with patch.object(self.h.site, "get_all", return_value=[]):
+            self.assertEqual(compare(DRAFT)["status"], "unavailable")
+        name = self.trial.patients[SUBSCRIBER]["legal_name"]
+        name["family"] = "DEMO-PATIENT1"
+        with patch.object(chart, "read_mock_response", side_effect=AssertionError("chart read")):
+            self.assertEqual(compare(DRAFT)["status"], "unavailable")
+            name["family"] = LEGACY_DEMO_FAMILY
+            self.db.db.execute("UPDATE links SET state='revoked' WHERE link_id=?", (self.link.link_id,))
+            self.assertEqual(compare(DRAFT)["status"], "unavailable")
+
     def test_original_frozen_rehearsal_still_checks_identity_and_withdrawal(self):
         from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
 

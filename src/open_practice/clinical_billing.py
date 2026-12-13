@@ -113,7 +113,7 @@ def capture(case):
 
 
 @contextmanager
-def comparing(case):
+def comparing(case, batch):
     """An ended link can still identify a submission, but cannot authorize a current read."""
     if not _tracked(case):
         yield True
@@ -125,7 +125,13 @@ def comparing(case):
         return
     with changes.store.transaction():
         try:
-            link = _authorized_link(changes, case.chart_encounter_ref, REVIEW, rehearsal.CURRENT)
+            frozen = load_frozen_json(batch.frozen_billing)
+            if not isinstance(frozen, dict) or case.claim_batch != batch.name:
+                raise RegistryAccessDenied()
+            roster, rows = _bound_roster(batch.name, frozen.get(STAMP))
+            if not any(row.name == case.name and row[STAMP] == case.get(STAMP) for row in rows):
+                raise RegistryAccessDenied()
+            link = _authorized_link(changes, case.chart_encounter_ref, REVIEW, roster)
             allowed = link.practice_patient[2] == case.subscriber_ref
         except (ApiFault, RegistryAccessDenied, ValueError):
             allowed = False
@@ -152,6 +158,18 @@ def _commitment(cases, roster):
     return sha256(canonical_json(value)).hexdigest()
 
 
+def _bound_roster(batch_name, commitment):
+    import frappe
+
+    rows = frappe.get_all("OpenPractice Billing Case",
+                          filters={"claim_batch": batch_name, STAMP: ["is", "set"]}, fields=["name", STAMP])
+    # Choose the roster from the frozen commitment, never from a supplied name.
+    roster = next((r for r in RehearsalRoster if _commitment(rows, r) == commitment), None)
+    if not rows or roster is None:
+        raise RegistryAccessDenied()
+    return roster, rows
+
+
 @contextmanager
 def before_upload(batch, *, portal_reference=None):
     """Recheck a frozen file until the first portal reference. Historical reads stay independent."""
@@ -175,12 +193,7 @@ def before_upload(batch, *, portal_reference=None):
         yield
         return
     with _locked() as changes:
-        rows = frappe.get_all("OpenPractice Billing Case",
-                              filters={"claim_batch": batch.name, STAMP: ["is", "set"]}, fields=["name", STAMP])
-        # Choose the roster from the frozen commitment, never from a supplied name.
-        roster = next((r for r in RehearsalRoster if _commitment(rows, r) == commitment), None)
-        if not rows or roster is None:
-            raise RegistryAccessDenied()
+        roster, rows = _bound_roster(batch.name, commitment)
         for row in rows:
             case = frappe.get_doc("OpenPractice Billing Case", row.name, for_update=True)
             case.check_permission("read")

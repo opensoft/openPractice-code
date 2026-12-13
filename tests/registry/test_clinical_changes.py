@@ -444,6 +444,22 @@ class ClinicalChangeTests(TestCase):
         with patch.object(self.changes, "schema", PATIENT), self.assertRaises(EhrRefusal):
             self.receive()
 
+    def test_subscriber_and_roster_change_together_requires_a_fresh_stage(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+        from open_practice.test_subscriber_roster import RehearsalRoster
+
+        name = self.trial.patients[SUBSCRIBER]["legal_name"]
+        name["family"] = LEGACY_DEMO_FAMILY
+        with patch("open_practice.test_subscriber_roster.CURRENT", RehearsalRoster.ORIGINAL):
+            self.stage()
+        name["family"] = "DEMO-PATIENT1"
+        with self.assertRaises(ApiFault):
+            self.changes.submit_simulated(self.peer, self.key, case())
+        self.assertEqual(self.evidence(), [[], [], []])
+        self.assertEqual(self.rows("SELECT submission FROM charges"), [(None,)])
+        submission = self.submit()  # A separately staged and reviewed case.
+        self.assertIn(b"NM1*IL*1*DEMO-PATIENT1*EXAMPLE*", self.db.reconstruct(submission))
+
     def test_billing_identity_changed_after_stage_blocks_test_submission(self):
         self.stage()
         self.trial.patients[SUBSCRIBER]["birth_date"] = "1950-02-02"

@@ -687,7 +687,7 @@ def compare_submitted_diagnoses(name: str):
         validate_mock_source(case.source_appointment, case.chart_encounter_ref)
     except ValueError:
         return unavailable
-    with clinical_billing.comparing(case) as allowed:
+    with clinical_billing.comparing(case, batch) as allowed:
         if not allowed:
             return unavailable
         comparison = compare_mock_diagnoses(

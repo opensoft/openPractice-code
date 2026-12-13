@@ -295,7 +295,8 @@ class ClinicalChanges:
             patient, _ = self.links.patient(actor.practice_id, row["patient"])
             claim, lines = self.store.prepare(patient, case, msg, now)
             uses = self._register(scope, msg["payload"], lines)
-            digest = self.links.tokens.fingerprint("clinical_case", [scope, case, uses])
+            # A matching edit in both the patient and roster still requires fresh review.
+            digest = self.links.tokens.fingerprint("clinical_case", [scope, case, uses, claim["patient"]])
             if submit:
                 self.store.submit(scope, key, digest, claim, now)
             else:

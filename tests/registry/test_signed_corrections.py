@@ -228,7 +228,10 @@ class SignedCorrectionTests(TestCase):
         self.send()
         request = dict(work_id=self.work()["id"], action="correct")
         self.work(**request)
-        self.sql("UPDATE correction_requests SET requested=NULL")
+        self.sql("UPDATE correction_requests SET work=?", ("b" * 64,))
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+        self.sql("UPDATE correction_requests SET work=?, requested=NULL", (request["work_id"],))
         with self.assertRaises(RegistryAccessDenied):
             self.work(**request)
         self.sql("UPDATE correction_requests SET requested='2026-12-01T01:02:03+00:00',work='invalid'")
@@ -237,6 +240,7 @@ class SignedCorrectionTests(TestCase):
 
     def test_site_action_requires_designation_and_actual_upload(self):
         from unittest.mock import Mock
+        from open_practice.ehr_admission import pair_id
 
         site = self.site_review()
         case = site.h.case
@@ -248,8 +252,48 @@ class SignedCorrectionTests(TestCase):
         case.onload()
         case.set_onload.assert_not_called()
         site.h.batch.portal_reference = "synthetic-upload"
+        site.grants.remove("patient.read")
+        case.onload()
+        with self.assertRaises(PermissionError):
+            site.review()
+        site.grants.add("patient.read")
+        site.conn.execute("INSERT INTO ehr_revoked VALUES(?,?)", (pair_id(site.cfg), self.peer.link))
+        case.onload()
+        with self.assertRaises(PermissionError):
+            site.review()
+        case.set_onload.assert_not_called()
+        site.conn.execute("DELETE FROM ehr_revoked")
         case.onload()
         case.set_onload.assert_called_once_with("signed_claim_review", True)
+
+    def test_site_practice_lock_precedes_case_and_batch_locks(self):
+        from unittest.mock import patch
+
+        site = self.site_review()
+        h = site.h
+        locks = []
+
+        def document(kind=None, *args, **kw):
+            if kw.get("for_update"):
+                locks.append(kind)
+            return h.get_doc(kind, *args, **kw)
+
+        for module in (h.batches, h.cases):
+            self.enterContext(patch.object(module, "lock_billing_practice", lambda: locks.append("practice")))
+        self.enterContext(patch.object(h.site, "get_doc", document))
+        site.review()
+        self.assertEqual(locks[:3], ["practice", "OpenPractice Billing Case", "OpenPractice Claim Batch"])
+        locks.clear()
+        site.queue()
+        self.assertEqual(locks[:2], ["practice", "OpenPractice Claim Batch"])
+        locks.clear()
+        with self.assertRaises(ValueError):
+            h.batches.claim_results(h.batch.name)
+        self.assertEqual(locks[:2], ["practice", "OpenPractice Claim Batch"])
+        locks.clear()
+        with self.assertRaises(PermissionError):
+            h.batches.record_novitas_acknowledgment(h.batch.name, "")
+        self.assertEqual(locks[:2], ["practice", "OpenPractice Claim Batch"])
 
     def test_exact_retry_preserves_original_decision_and_upload(self):
         self.send()

@@ -6,7 +6,7 @@ import frappe
 
 from .claim_corrections import correction_work, requested_cases
 from .clinical_billing import REVIEW, STAMP, exchange_digest
-from .ehr_admission import locked
+from .ehr_admission import locked, pair_id
 from .ehr_history import fingerprint
 from .ehr_site import _require_evidence
 from .ehr_store import SiteLedger
@@ -65,6 +65,9 @@ def can_review(case):
         cfg, uid, practice, office, reviewer = _route(case)
         if cfg["links"][uid]["billing_access"] != "active":
             return False
+        if frappe.db.sql("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (pair_id(cfg), uid)):
+            return False
+        resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=office, capability="patient.read")
         actor = resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=office, capability=REVIEW)
         if actor.roster_id != reviewer:
             return False

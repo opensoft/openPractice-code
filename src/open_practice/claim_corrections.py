@@ -44,15 +44,15 @@ def requested_cases(db, receipt, user):
     )}
 
 
-def _saved(existing, binding):
-    token, requested = existing[3:]
+def _saved(existing, key, binding):
+    token, proof, requested = existing[3:]
     try:
         stamp = datetime.fromisoformat(requested)
         valid = (stamp.tzinfo == timezone.utc and stamp.isoformat() == requested
                  and len(token) == 64 and bytes.fromhex(token).hex() == token)
     except (ValueError, TypeError):
         valid = False
-    if tuple(existing[:3]) != binding or not valid:
+    if tuple(existing[:3]) != binding or not valid or proof != fingerprint([key, binding, token, requested]):
         raise RegistryAccessDenied()
     return token, requested
 
@@ -63,10 +63,11 @@ def correction_work(db, peer, case, receipt, user, actor, *, work_id=None, actio
     owner = fingerprint([actor.practice_id, actor.office_id, actor.roster_id, actor.party_id])
     binding = (fingerprint(user), owner, receipt.evidence)
     existing = db.execute(
-        "SELECT login,actor,upload_digest,work,requested FROM correction_requests WHERE submission=? AND charge=?", key,
+        """SELECT login,actor,upload_digest,work,proof,requested FROM correction_requests
+           WHERE submission=? AND charge=?""", key,
     ).fetchone()
     if existing:
-        token, requested = _saved(existing, binding)
+        token, requested = _saved(existing, key, binding)
     else:
         sources = _sources(db, peer, case.chart_revision)
         if not sources:
@@ -80,7 +81,9 @@ def correction_work(db, peer, case, receipt, user, actor, *, work_id=None, actio
             raise RegistryAccessDenied()
         if not existing:
             requested = datetime.now(timezone.utc).isoformat()
-            db.execute("INSERT INTO correction_requests VALUES(?,?,?,?,?,?,?)", (*key, *binding, token, requested))
+            proof = fingerprint([key, binding, token, requested])
+            db.execute("INSERT INTO correction_requests VALUES(?,?,?,?,?,?,?,?)",
+                       (*key, *binding, token, proof, requested))
     return dict(id=token, kind="correction", reason="corrected",
                 decision="correct" if requested else None, actions=[] if requested else ["correct"],
                 requested_at=requested)

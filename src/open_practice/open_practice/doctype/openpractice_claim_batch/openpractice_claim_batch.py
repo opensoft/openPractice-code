@@ -574,6 +574,7 @@ def claim_results(name: str):
     require_test_site()
     frappe.only_for("OpenPractice Test Biller")
     frappe.only_for("OpenPractice Billing Evidence")
+    lock_billing_practice()
     batch = frappe.get_doc("OpenPractice Claim Batch", name, for_update=True)
     try:
         _submission(batch)
@@ -601,6 +602,7 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
     require_test_site()
     frappe.flags.disable_traceback = True
     frappe.only_for("OpenPractice Billing Evidence")
+    lock_billing_practice()
     batch = frappe.get_doc("OpenPractice Claim Batch", name, for_update=True)
     batch.check_permission("write")
     if (batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing

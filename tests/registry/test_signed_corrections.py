@@ -150,6 +150,30 @@ class SignedCorrectionTests(TestCase):
         with self.assertRaises(RegistryAccessDenied):
             self.work()
 
+    def test_later_read_preserves_its_own_guard_while_an_earlier_target_is_pending(self):
+        self.path = self.path.with_name("unread.sqlite")
+        receiver = Receiver(self.peer, self.path)
+        other = pointer("Condition", self.payload["conditions"][1])
+
+        def second(request):
+            self.send(self.withdraw(other))
+            nonce = self.peer.unpack("read", request)["nonce"]
+            return self.peer.pack("response/" + nonce, self.message("facts.result", self.payload))
+
+        def first(request):
+            self.send(self.withdraw())
+            self.assertIsNone(receiver.read(second, ENC))
+            nonce = self.peer.unpack("read", request)["nonce"]
+            empty = self.message("facts.result", {"result": "no_billable_facts"})
+            return self.peer.pack("response/" + nonce, empty)
+
+        self.assertIsNone(receiver.read(first, ENC))
+        self.assertEqual(self.sql("SELECT ref FROM unresolved_withdrawals"), [(fingerprint(identity(self.old)),)])
+        self.assertIsNone(self.read())
+        self.assertTrue(receiver.eligible(self.old))
+        self.assertFalse(receiver.eligible(other))
+        self.assertEqual(self.sql("SELECT count(*) FROM evidence"), [(0,)])
+
     def test_later_read_cannot_bill_during_an_earlier_unresolved_withdrawal(self):
         # The target was never read. Only the earlier request can prove membership.
         self.path = self.path.with_name("unread.sqlite")
@@ -157,8 +181,7 @@ class SignedCorrectionTests(TestCase):
 
         def first(request):
             self.assertEqual(self.send(self.withdraw())["count"], 0)
-            with self.assertRaisesRegex(Refused, "pending_withdrawal"):
-                self.read()
+            self.assertIsNone(self.read())
             self.assertFalse(receiver.eligible(self.old))
             nonce = self.peer.unpack("read", request)["nonce"]
             return self.peer.pack("response/" + nonce, self.message("facts.result", self.payload))
@@ -173,8 +196,7 @@ class SignedCorrectionTests(TestCase):
 
         def first(request):
             self.send(self.withdraw())
-            with self.assertRaisesRegex(Refused, "pending_withdrawal"):
-                self.read()
+            self.assertIsNone(self.read())
             nonce = self.peer.unpack("read", request)["nonce"]
             empty = self.message("facts.result", {"result": "no_billable_facts"})
             return self.peer.pack("response/" + nonce, empty)
@@ -191,6 +213,7 @@ class SignedCorrectionTests(TestCase):
         key = self.work()["id"]
         self.send(self.withdraw(self.new))
         current = self.work()
+        self.assertIsNotNone(current)
         self.assertEqual(current["actions"], ["correct"])
         self.assertNotEqual(current["id"], key)
         with self.assertRaises(RegistryAccessDenied):
@@ -335,6 +358,22 @@ class SignedCorrectionTests(TestCase):
             self.assertEqual(site.conn.execute(f"SELECT count(*) FROM ehr_{table}").fetchone(), (0,))
         site.cfg["links"][self.peer.link] = site.link
         self.assertEqual(site.deliver(self.peer, msg, phase="drain")["count"], 1)
+
+    def test_replaced_admission_checkpoint_blocks_commit_and_replay(self):
+        site = self.site_review(deliver=False)
+        message = self.withdraw(reason="unassigned_code")
+
+        def replace_config():
+            site.h.site.conf["ehr_exchange"] = dict(site.cfg, current_record="changed")
+
+        for expected in (0, 1):
+            with self.assertRaisesRegex(Refused, "stale_checkpoint"):
+                site.deliver(self.peer, message, phase="drain", at_receipt=replace_config)
+            site.h.site.conf["ehr_exchange"] = site.cfg
+            for table in ("receipts", "withdrawal_targets", "reason_counts"):
+                self.assertEqual(site.conn.execute(f"SELECT count(*) FROM ehr_{table}").fetchone(), (expected,))
+            self.assertEqual(site.deliver(self.peer, message, phase="drain")["count"], 1)
+        self.assertEqual(site.conn.execute("SELECT total FROM ehr_reason_counts").fetchall(), [(1,)])
 
     def test_integration_user_change_withholds_an_existing_receipt(self):
         site = self.site_review(deliver=False)

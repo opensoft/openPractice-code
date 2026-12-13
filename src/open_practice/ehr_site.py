@@ -7,7 +7,7 @@ from uuid import UUID
 import frappe
 
 from .clinical_facts import Receiver
-from .ehr_admission import binding, check, locked, pair_id, retirement_proof
+from .ehr_admission import Gate, binding, check, locked, pair_id, retirement_proof
 from .ehr_history import fingerprint
 from .ehr_store import SiteLedger
 from .ehr_transport import (
@@ -57,7 +57,7 @@ def receive(uid, version, wire=None):
     require(current, integration=True)
     bound = channel(current, uid, version)
     check(bound.scope == peer.scope and bound.key == peer.key, "not_authorized")
-    gate.admit(bound, message)
+    Gate(current, gate.record).admit(bound, message)
     return response(result)
 
 

@@ -97,10 +97,14 @@ class SiteReview:
         gate = Gate(self.cfg, record)
         packet = b64encode(peer.pack("notify", message)).decode()
         site = self.h.site
+
+        def witness(cfg):
+            return record if cfg is self.cfg else dict(record, phase="frozen")
+
         with self.conn, patch.object(site.session, "user", self.cfg["integration_user"]), \
                 patch.object(site.local, "response", SimpleNamespace()), \
                 patch.object(api, "locked", return_value=gate), \
-                patch("open_practice.ehr_admission.witness", return_value=record):
+                patch("open_practice.ehr_admission.witness", side_effect=witness):
             self.conn.execute("BEGIN")
             if at_receipt:
                 accept = api.Receiver.receive

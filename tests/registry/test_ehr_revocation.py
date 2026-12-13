@@ -85,6 +85,7 @@ class RevocationTests(TestCase):
         return ack
 
     def test_signed_bad_payload_gets_only_a_coded_receipt_then_corrected_retry_applies_once(self):
+        self.mid = "ABCD1234-CAFE-4F00-8D00-A123456789EF"
         msg = self.notice()
         bad = deepcopy(msg)
         bad["payload"]["extra"] = PRIVATE
@@ -106,6 +107,8 @@ class RevocationTests(TestCase):
         good = self.signed(msg)
         accepted = self.receive(good)
         self.assertEqual(accepted["payload"], {"acked_message_id": self.mid, "result": "received"})
+        self.assertEqual(accepted["correlation_id"], self.mid)
+        self.assertNotEqual(accepted["message_id"].lower(), self.mid.lower())
         self.assertEqual(self.receive(good), accepted)
         self.assertEqual(self.sql("SELECT state FROM ehr_links"), [("received",)])
         self.assertEqual(self.sql("SELECT uid FROM ehr_revoked"), [(self.uid,)])
@@ -166,7 +169,10 @@ class RevocationTests(TestCase):
         for i, msg in enumerate((
             dict(self.reply(), correlation_id=str(uuid4())), dict(self.reply(), message_id=self.mid),
             dict(self.reply(), issuer="other"), dict(self.reply(), link_id=str(uuid4())),
-            self.reply("rejected"), self.reply("rejected", reject_reason=PRIVATE),
+            self.reply("rejected", reject_reason="schema_invalid"),
+            dict(self.reply("rejected", reject_reason="schema_invalid"), correlation_id=str(uuid4())),
+            dict(self.reply("rejected"), correlation_id=self.mid),
+            dict(self.reply("rejected", reject_reason=PRIVATE), correlation_id=self.mid),
             self.reply("received", reject_reason="schema_invalid"), self.reply(acked_message_id=str(uuid4())),
         )):
             self.sql("UPDATE ehr_links SET state='queued',body=%s,due=0", (original,))
@@ -175,7 +181,9 @@ class RevocationTests(TestCase):
             ) as exchange:
                 self.assertEqual(self.api.dispatch(), 0)
                 exchange.assert_called_once()
-                self.assertEqual(self.sql("SELECT state,body FROM ehr_links"), [("queued", original)])
+                state, body = self.sql("SELECT state,body FROM ehr_links")[0]
+                self.assertEqual(state, "queued")
+                self.assertTrue(body == original)
         self.sql("UPDATE ehr_links SET due=0")
         with patch.object(self.api, "exchange", return_value=self.signed(self.reply())):
             self.assertEqual(self.api.dispatch(), 1)
@@ -192,4 +200,6 @@ class RevocationTests(TestCase):
         with patch.object(self.api, "exchange", side_effect=late) as exchange:
             self.assertEqual(self.api.dispatch(), 0)
             exchange.assert_called_once()
-        self.assertEqual(self.sql("SELECT state,body FROM ehr_links"), [("queued", original)])
+        state, body = self.sql("SELECT state,body FROM ehr_links")[0]
+        self.assertEqual(state, "queued")
+        self.assertTrue(body == original)

@@ -170,10 +170,11 @@ def _deliver(cfg, uid, mid, encrypted):
     reply = exchange(cfg, uid, "1.0", _pack(cfg, uid, msg), patient_link=True)
     ack = _unpack(cfg, uid, reply, "message.ack")
     payload = ack["payload"]
-    # The original 1.0 sender only sets acked_message_id. A supplied correlation must agree.
-    check(payload["acked_message_id"] == mid and ack.get("correlation_id", mid) == mid)
-    check(UUID(ack["message_id"]) != UUID(mid))
+    check(payload["acked_message_id"] == mid and UUID(ack["message_id"]) != UUID(mid))
     rejected = payload["result"] == "rejected"
+    # Earlier peers omitted correlation_id only on received receipts.
+    if rejected or "correlation_id" in ack:
+        check(ack.get("correlation_id") == mid)
     check(rejected == ("reject_reason" in payload))
     if not rejected:
         return "accepted", None, None

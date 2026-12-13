@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -252,6 +253,88 @@ class PublicationTests(TestCase):
         self.assertEqual(self.trial.patient("practice", "patient-1")[1], 3)
         self.assertEqual(self.peer.applied[self.key]["birth_date"], "1990-04-07")
         self.assertEqual(len(self.trial.links.queue()), 1)
+
+    def test_invalid_demographic_payload_returns_one_coded_rejection_without_retry(self):
+        self.trial.move("3 Synthetic Way")
+        job, = self.trial.links.queue()
+        mid = job["message_id"]
+        original = deepcopy(self.peer.applied)
+        receive = self.peer.publish
+        marker = "Synthetic undisclosed content"
+
+        def send_invalid_copy(message):
+            # Simulate incompatible peer data after the worker validates its sealed job.
+            damaged = deepcopy(message)
+            damaged["payload"]["snapshot"]["private_note"] = marker
+            reply = receive(damaged)
+            self.assertEqual(reply["payload"], {
+                "acked_message_id": mid, "demographic_version": job["version"],
+                "result": "rejected", "reject_reason": "schema_invalid",
+            })
+            self.assertEqual((reply["link_id"], reply["correlation_id"]), (self.key, mid))
+            self.assertNotIn(marker, str(reply))
+            return reply
+
+        with patch.object(self.peer, "publish", side_effect=send_invalid_copy) as send:
+            with self.assertLogs("open_practice.ehr_contract", level="WARNING") as logs:
+                self.assertEqual(self.pub.deliver(mid), "rejected")
+            self.assertEqual(self.pub.deliver(mid), "skipped")
+            send.assert_called_once()
+        record, = logs.records
+        self.assertEqual(json.loads(record.getMessage()), {
+            "message_id": mid, "link_id": self.key, "reject_reason": "schema_invalid",
+        })
+        self.assertIsNone(record.exc_info)
+        self.assertNotIn(marker, str(vars(record)))
+        self.assertEqual(self.peer.applied, original)
+        self.assertEqual(self.peer.versions[self.key], 1)
+        self.assertFalse(self.peer.updates or self.peer.accepted or self.peer.holds)
+        self.trial.reopen()
+        self.assertEqual(self.trial.publisher().drain(limit=1), [])
+        alert, = self.trial.publisher().patient_alerts("patient-1")
+        self.assertEqual((alert["result"], alert["reason"]), ("rejected", "schema_invalid"))
+        receipt, = self.trial.links.acks()
+        self.assertEqual((receipt["original"], receipt["result"], receipt["reason"]),
+                         (mid, "rejected", "schema_invalid"))
+        self.assertNotIn(marker, str((alert, receipt)))
+        self.assertNotIn(marker, "".join(self.trial.links.db.iterdump()))
+        self.trial.edit({"preferred_name": "Synthetic Next"})
+        self.assertEqual(self.trial.deliver_last(), "applied")
+        self.assertEqual(self.peer.versions[self.key], 3)
+
+    def test_uncorrelatable_update_gets_no_ack_or_diagnostics(self):
+        self.trial.move("4 Synthetic Way")
+        job, = self.trial.links.queue()
+        sent = json.loads(self.pub.links.tokens.cipher.decrypt(job["sealed"]))
+        for key, invalid in (("message_id", "private"), ("link_id", str(uuid4())), ("link_id", []),
+                             ("issuer", "another-practice"), ("subject", {}), ("contract", "other"),
+                             ("message_type", "link.revoked"), ("payload", None),
+                             ("demographic_version", True), ("demographic_version", 0)):
+            message = deepcopy(sent)
+            target = message["payload"] if key == "demographic_version" else message
+            target[key] = invalid
+            with self.subTest(field=key), self.assertNoLogs("open_practice.ehr_contract"):
+                with self.assertRaises(EhrRefusal):
+                    self.peer.publish(message)
+        self.assertFalse(self.peer.updates or self.peer.accepted or self.peer.holds)
+        self.assertEqual(self.trial.deliver_last(), "applied")
+
+    def test_invalid_rejection_does_not_close_a_pending_job(self):
+        self.trial.move("5 Synthetic Way")
+        job, = self.trial.links.queue()
+        mid = job["message_id"]
+        rejection = self.peer._send(self.key, "demographics.ack", {
+            "acked_message_id": mid, "demographic_version": job["version"],
+            "result": "rejected", "reject_reason": "schema_invalid",
+        }, correlation_id=mid)
+        for key, value in (("acked_message_id", str(uuid4())), ("reject_reason", "private")):
+            reply = deepcopy(rejection)
+            reply["payload"][key] = value
+            with self.subTest(field=key), patch.object(self.peer, "publish", return_value=reply):
+                self.assertEqual(self.pub.deliver(mid), "pending")
+                self.assertFalse(self.trial.links.acks() or self.pub.patient_alerts("patient-1"))
+        self.assertEqual(self.pub.deliver(mid), "applied")
+        self.assertEqual(self.peer.updates[0]["message_id"], mid)
 
     def test_rejected_remains_visible_without_a_second_send(self):
         self.trial.move("3 Synthetic Way")

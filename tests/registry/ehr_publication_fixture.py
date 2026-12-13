@@ -8,10 +8,10 @@ from threading import local
 from unittest.mock import patch
 from uuid import uuid4
 
-from open_practice.ehr_contract import EhrRefusal, load_validator
+from open_practice.ehr_contract import EhrRefusal, load_validator, log_rejection, require_uuid
 from open_practice.registry import contacts, privacy, same_person
 from open_practice.registry.dated_versions import new_version
-from open_practice.registry.ehr_link import DIGEST
+from open_practice.registry.ehr_link import DIGEST, _validate
 from open_practice.registry.ehr_publication import Publications
 from open_practice.registry.ehr_review import REVIEW_CAPABILITY
 from open_practice.registry.patients import parse_changes
@@ -298,15 +298,35 @@ class PublicationChart(ReviewChart):
                 self.retained.setdefault(key, {})[version] = set(item["confidential_communication"]["restrictions"])
             self._forget_hold(key)
 
-    def publish(self, message):
-        if not load_validator(self.schema, DIGEST).is_valid(message) or message["message_type"] != "demographics.updated":
+    def _publication_route(self, message):
+        # This contract double represents an admitted peer. A refusal still needs
+        # a known return route and usable correlation values from this delivery.
+        if not isinstance(message, dict) or message.get("message_type") != "demographics.updated":
             raise EhrRefusal()
-        key, mid = message["link_id"], message["message_id"]
-        if message["issuer"] != self.route.practice_issuer or self.origins[key]["subject"] != message["subject"]:
+        key, mid = message.get("link_id"), message.get("message_id")
+        require_uuid(key)
+        require_uuid(mid)
+        origin = self.origins.get(key)
+        if (not origin or message.get("issuer") != self.route.practice_issuer
+                or message.get("contract") != origin["contract"] or message.get("subject") != origin["subject"]):
             raise EhrRefusal("unauthorized")
-        self.updates.append(deepcopy(message))
-        version = message["payload"]["demographic_version"]
-        result = self._apply(key, mid, version, message["payload"]["snapshot"])
+        payload = message.get("payload")
+        version = payload.get("demographic_version") if isinstance(payload, dict) else None
+        if type(version) is not int or version < 1:
+            raise EhrRefusal()
+        return key, mid, version
+
+    def publish(self, message):
+        validator = load_validator(self.schema, DIGEST)
+        key, mid, version = self._publication_route(message)
+        try:
+            _validate(validator, message, "demographics.updated")
+        except EhrRefusal as error:
+            result = {"result": "rejected", "reject_reason": error.code}
+            log_rejection(mid, key, error.code)
+        else:
+            self.updates.append(deepcopy(message))
+            result = self._apply(key, mid, version, message["payload"]["snapshot"])
         return self._send(key, "demographics.ack", {
             "acked_message_id": mid, "demographic_version": version, **result,
         }, correlation_id=mid)

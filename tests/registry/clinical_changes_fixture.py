@@ -33,8 +33,6 @@ class ClinicalJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS clinical_events(
                 practice,issuer,message,digest,scope,outcome UNIQUE,reason,issued,received,
                 PRIMARY KEY(practice,issuer,message));
-            CREATE TABLE IF NOT EXISTS retired_replies(
-                event PRIMARY KEY,operator,proof);
             CREATE TABLE IF NOT EXISTS mismatches(
                 practice,issuer,message,link,PRIMARY KEY(practice,issuer,message,link));
             CREATE TABLE IF NOT EXISTS counts(practice,period,total,PRIMARY KEY(practice,period));
@@ -58,6 +56,11 @@ class ClinicalJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS restricted(id PRIMARY KEY,body BLOB);
             CREATE TABLE IF NOT EXISTS evidence(submission PRIMARY KEY,upload,sha999,sha277);
         """)
+
+        self.install_retirement_table()
+
+    def install_retirement_table(self):
+        self.db.execute("CREATE TABLE IF NOT EXISTS retired_replies(event PRIMARY KEY,operator,proof)")
 
     def delivery(self, channel):
         return self.channels.get(channel)

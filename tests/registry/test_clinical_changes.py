@@ -253,17 +253,9 @@ class ClinicalChangeTests(TestCase):
             self.stage()
         self.assertFalse(self.rows("SELECT * FROM facts"))
 
-    def test_retire_only_the_reply_never_the_event_or_its_billing_evidence(self):
+    def retire_reply(self):
         from test_ehr_retention import authorities, sign
 
-        self.stage()
-        submission = self.submit()
-        payload = self.db.reconstruct(submission)
-        self.notice["payload"]["retraction_reason"] = "unmapped_reason"
-        event = self.receive()
-        before = self.work(), self.evidence(), self.rows("SELECT * FROM counts")
-        self.now += timedelta(days=365)
-        self.assertEqual(self.receive(), event)
         route = self.links.route
         keys, cfg = authorities(route.practice_id, route.practice_issuer, route.ehr_issuer)
         self.db.retention = cfg
@@ -276,12 +268,28 @@ class ClinicalChangeTests(TestCase):
                 self.changes.retire_withdrawal(mid, dict(proof, practice=proof["chart"]))
             self.changes.retire_withdrawal(mid, proof)
             self.changes.retire_withdrawal(mid, proof)
+
+    def test_retire_only_the_reply_never_the_event_or_its_billing_evidence(self):
+        self.stage()
+        submission = self.submit()
+        payload = self.db.reconstruct(submission)
+        self.notice["payload"]["retraction_reason"] = "unmapped_reason"
+        event = self.receive()
+        before = self.work(), self.evidence(), self.rows("SELECT * FROM counts")
+        self.now += timedelta(days=365)
+        self.assertEqual(self.receive(), event)
+        self.assertEqual(self.rows("SELECT guard FROM facts WHERE guard IS NOT NULL"), [(event,)])
+        self.retire_reply()
         self.restart()
         self.notice["payload"].pop("retraction_reason")
         self.assertEqual(self.receive(), "outcome_retired")
         self.notice["payload"]["resource_refs"] = [pointer(version=2)]
         with self.assertRaises(EhrRefusal):
             self.receive()
+        self.assertEqual(self.rows("SELECT guard FROM facts WHERE guard IS NOT NULL"), [(event,)])
+        with self.assertRaises(ApiFault) as blocked:
+            self.stage(case("OPC-000000003"))
+        self.assertEqual(blocked.exception.code, "action_held")
         self.assertEqual(self.rows("SELECT event FROM retired_replies"), [(event,)])
         self.assertEqual(self.rows("SELECT outcome FROM clinical_events"), [(event,)])
         self.assertEqual(before, (self.work(), self.evidence(), self.rows("SELECT * FROM counts")))

@@ -2,10 +2,11 @@
 
 import base64
 import json
+import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -51,6 +52,12 @@ def _signatures(cfg, proof, payload):
 
 def retirement_proof(cfg, ledger, event, content, accepted, signatures):
     """Both custodians attest final acceptance and closure of retry and redrive."""
+    check(isinstance(content, str) and re.fullmatch("[a-f0-9]{64}", content), "invalid_receipt")
+    try:
+        stamp = datetime.fromisoformat(accepted)
+    except (TypeError, ValueError):
+        raise Refused("invalid_receipt") from None
+    check(stamp.tzinfo == timezone.utc and stamp.isoformat() == accepted, "invalid_receipt")
     check(isinstance(signatures, dict) and set(signatures) == {"chart", "practice"}, "approval_invalid")
     check(all(isinstance(s, str) and len(s) == 88 for s in signatures.values()), "approval_invalid")
     record = dict(pair=pair_id(cfg), ledger=ledger, event=event, content=content, accepted=accepted,

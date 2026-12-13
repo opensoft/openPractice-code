@@ -60,7 +60,11 @@ def retire_withdrawal(event, signatures):
     """Local custodian only. Serialize with admission and delivery in the caller's transaction."""
     cfg = config("practice")
     require(cfg)
-    check(event == str(UUID(event)), "invalid_event")
+    try:
+        canonical = str(UUID(event)) if isinstance(event, str) else None
+    except ValueError:
+        canonical = None
+    check(canonical and canonical == event, "invalid_event")
     gate = locked(cfg)
     if event in gate.record["entries"]:
         check(gate.record["closed"].get(event) == "accepted", "retry_open")

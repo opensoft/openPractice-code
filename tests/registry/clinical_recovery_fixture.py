@@ -117,6 +117,8 @@ def restore(practice, head, image, key, tokens, channels):
             journal.db.deserialize(Fernet(key).decrypt(image))
             if journal.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise recovery.RecoveryUnavailable("Damaged clinical archive.")
+            # Deserialization replaces even the tables created by the constructor.
+            journal.install_retirement_table()
         return journal
     except (InvalidToken, sqlite3.Error):
         journal.db.close()

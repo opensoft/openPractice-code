@@ -66,6 +66,38 @@ class ClinicalRecoveryTests(TestCase):
         self.v.trial.close()
         self.site.conf["registry_recovery_quarantine"] = 1
 
+    def test_authenticated_pre_retirement_archive_preserves_replay_and_guard(self):
+        v = self.v
+        v.stage()
+        event = v.receive()
+        # Reproduce the prior schema in this test's disposable synthetic database.
+        self.assertFalse(v.rows("SELECT * FROM retired_replies"))
+        v.db.db.execute("DROP TABLE retired_replies")
+        archive = self.save()
+        self.isolate()
+        receiver = self.reopen(*archive)
+        self.assertEqual(receiver.receive(linked.CHANNEL, v.notice), event)
+        changed = deepcopy(v.notice)
+        changed["payload"]["resource_refs"][0]["version"] += 1
+        with self.assertRaises(EhrRefusal):
+            receiver.receive(linked.CHANNEL, changed)
+        db = receiver.store.db
+        self.assertEqual(db.execute("SELECT guard FROM facts WHERE guard IS NOT NULL").fetchone()[0], event)
+        self.assertEqual(db.execute("SELECT count(*) FROM effects").fetchone()[0], 1)
+        self.assertEqual(receiver.work(v.key)[0]["kind"], "hold")
+
+    def test_authenticated_archive_preserves_retired_reply(self):
+        v = self.v
+        v.stage()
+        event = v.receive()
+        v.retire_reply()
+        archive = self.save()
+        self.isolate()
+        receiver = self.reopen(*archive)
+        self.assertEqual(receiver.receive(linked.CHANNEL, v.notice), "outcome_retired")
+        self.assertEqual(receiver.store.db.execute("SELECT event FROM retired_replies").fetchone()[0], event)
+        self.assertEqual(receiver.work(v.key)[0]["kind"], "hold")
+
     def test_separate_anchor_recovers_original_decision_guard_and_frozen_pair(self):
         v = self.v
         v.stage()

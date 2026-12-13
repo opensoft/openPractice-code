@@ -101,6 +101,21 @@ class WithdrawalRetentionTests(TestCase):
         self.assertEqual(self.original, self.deliver())
         self.assertEqual(self.db.execute("SELECT count(*) FROM ehr_audit").fetchone(), (0,))
 
+    def test_bad_identifier_and_signed_incomplete_receipts_are_refused(self):
+        for bad in (None, [], "no-id", "f" * 32):
+            with self.assertRaisesRegex(Refused, "^invalid_event$"):
+                self.api.retire_withdrawal(bad, {})
+        self.api.locked.assert_not_called()
+        for content, stamp in ((None, self.accepted), ("z" * 64, self.accepted),
+                               (self.content, None), (self.content, "2026-12-13T00:00:00"),
+                               (self.content, "2026-12-13T00:00:00+01:00")):
+            proof = sign(self.keys, self.cfg, "site", self.event, content, stamp)
+            with self.assertRaisesRegex(Refused, "^invalid_receipt$"), self.db:
+                self.db.execute("UPDATE receipts SET content=?,accepted=?", (content, stamp))
+                self.api.retire_withdrawal(self.event, proof)
+        self.assertEqual(self.deliver(), self.original)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM ehr_audit").fetchone(), (0,))
+
     def test_approval_change_aborts_receipt_and_audit_together(self):
         self.gate.current.side_effect = Refused("stale_checkpoint")
         with self.assertRaisesRegex(Refused, "stale_checkpoint"):
@@ -111,8 +126,11 @@ class WithdrawalRetentionTests(TestCase):
     def test_retired_equivalent_replay_and_conflict_preserve_every_effect(self):
         self.assertEqual(self.original["action"], "review_withdrawal")
         self.assertEqual(self.deliver(), self.original)
+        guards = self.db.execute("SELECT * FROM unresolved_withdrawals").fetchall()
+        self.assertEqual(len(guards), 1)
         self.retire(self.proof)
         self.retire(self.proof)
+        self.assertEqual(self.db.execute("SELECT * FROM unresolved_withdrawals").fetchall(), guards)
         before = list(self.db.iterdump())
         self.message["message_id"] = self.event.upper()
         self.message["payload"].pop("retraction_reason")

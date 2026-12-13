@@ -1,4 +1,4 @@
-"""Billing readiness for signed mock encounters. The payer supplies the deadline."""
+"""Billing readiness and filing clocks. The payer supplies the deadline."""
 
 from datetime import datetime, timezone
 from math import ceil
@@ -33,12 +33,16 @@ def documentation_hold(encounter, deadline, *, now=None):
     else:
         return None
 
+    return {"status": status, **filing_clock(deadline, now=now)}
+
+
+def filing_clock(deadline, *, now=None):
+    """Report time only. A deadline never establishes a clinical status or authorizes a charge."""
     due = _deadline(deadline)
     remaining = None
     if due is not None:
         remaining = max(0, ceil((due - (now or datetime.now(timezone.utc))).total_seconds()))
     return {
-        "status": status,
         "deadline_at": due.isoformat().replace("+00:00", "Z") if due else None,
         "remaining_seconds": remaining,
     }

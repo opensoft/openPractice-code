@@ -104,12 +104,14 @@ void main() {
   Future<void> verifyBilling(
     WidgetTester tester, {
     required bool manual,
+    bool signed = false,
   }) async {
     const patientId = 'synthetic-flu-patient';
     const visitId = 'synthetic-flu-visit';
     const caseId = 'OPC-000000001';
     var stage = 'ended';
     String? hold = 'unsigned';
+    var denied = false;
     var wrapRequests = 0;
     var sessionReads = 0;
     String? savedCase;
@@ -165,6 +167,11 @@ void main() {
                       'deadline_at': '2026-12-01T10:00:00Z',
                       'remaining_seconds': 62,
                     },
+                  if (signed && hold == null && savedCase == null)
+                    'filing_clock': {
+                      'deadline_at': '2026-12-01T10:00:00Z',
+                      'remaining_seconds': 62,
+                    },
                   'manual_billing': manual && hold == null,
                   'billing_case_id': savedCase,
                 },
@@ -203,6 +210,13 @@ void main() {
                 'appointment_id': visitId,
               },
             });
+            if (signed && !denied) {
+              denied = true;
+              return http.Response(
+                '{"message":{"status":"error","code":"action_held"}}',
+                409,
+              );
+            }
             savedCase = caseId;
             result = {'billing_case_id': caseId};
           default:
@@ -298,7 +312,25 @@ void main() {
     await tester.tap(recheck);
     await tester.pumpAndSettle();
     expect(find.text('Waiting on clinical documentation'), findsNothing);
-    expect(find.text('Ready for billing'), findsNWidgets(2));
+    if (signed) {
+      expect(find.text('Ready for billing'), findsOneWidget);
+      expect(find.text('Waiting for chart verification'), findsOneWidget);
+      expect(find.text('Check documentation'), findsNothing);
+      expect(find.textContaining('1m 02s left'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.textContaining('1m 00s left'), findsOneWidget);
+      final check = find.text('Prepare flu test claim');
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(denied, isTrue);
+      expect(savedCase, isNull);
+      expect(find.text('Waiting for chart verification'), findsOneWidget);
+      expect(find.text('Enter charges manually'), findsNothing);
+      expect(find.text('Waiting on clinical documentation'), findsNothing);
+    } else {
+      expect(find.text('Ready for billing'), findsNWidgets(2));
+    }
 
     final prepare = find.text(
       manual ? 'Enter charges manually' : 'Prepare flu test claim',
@@ -309,6 +341,8 @@ void main() {
     await tester.tap(prepare);
     await tester.pumpAndSettle();
 
+    expect(find.text('Waiting for chart verification'), findsNothing);
+    expect(find.textContaining('File by'), findsNothing);
     final review = find.text('Review billing case');
     expect(review, findsOneWidget);
     expect(prepare, findsNothing);
@@ -320,6 +354,10 @@ void main() {
   testWidgets(
     'refreshes stale wrap-up and opens billing',
     (tester) => verifyBilling(tester, manual: false),
+  );
+  testWidgets(
+    'a signed filing clock keeps the explicit billing check after a refusal',
+    (tester) => verifyBilling(tester, manual: false, signed: true),
   );
   testWidgets(
     'opens a manual case only when offered by the server',

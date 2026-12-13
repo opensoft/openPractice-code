@@ -777,7 +777,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
         " · ${locationName ?? 'Saved location'}";
     final hold = visit['documentation_hold'] as Record?;
-    if (hold == null) {
+    final clock = visit['filing_clock'] as Record?;
+    if (hold == null && clock == null) {
       final title = visit['billing_check_required'] == true
           ? 'Wrapped up'
           : stages[visit['stage']]?.$1 ?? 'Unknown stage';
@@ -789,13 +790,16 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ),
       );
     }
+    final timing = hold ?? clock!;
+    final action = hold == null ? _sessionAction(visit) : null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(switch (hold['status']) {
+            Text(switch (hold?['status']) {
+              null when hold == null => 'Waiting for chart verification',
               'unsigned' => 'Waiting on clinical documentation',
               'unsupported' => 'Linked chart does not supply billing details',
               _ => 'Chart verification unavailable',
@@ -803,16 +807,19 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
             Text(details),
             const SizedBox(height: 8),
             FilingClock(
-              key: ObjectKey(hold),
-              deadline: hold['deadline_at'] as String?,
-              seconds: hold['remaining_seconds'] as int?,
+              key: ObjectKey(timing),
+              deadline: timing['deadline_at'] as String?,
+              seconds: timing['remaining_seconds'] as int?,
               elapsed: sessionAge,
             ),
             const SizedBox(height: 12),
-            OutlinedButton(
-              onPressed: busy ? null : () => _operate(_loadSessions),
-              child: const Text('Check documentation'),
-            ),
+            if (hold != null)
+              OutlinedButton(
+                onPressed: busy ? null : () => _operate(_loadSessions),
+                child: const Text('Check documentation'),
+              )
+            else if (action != null)
+              action,
           ],
         ),
       ),

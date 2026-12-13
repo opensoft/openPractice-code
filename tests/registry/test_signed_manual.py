@@ -211,6 +211,50 @@ class SignedSessionTests(TestCase):
         self.assertEqual(self.h.case.charges, [])
         self.assertEqual(self.h.audit.call_args.kwargs["reason_code"], "signed_chart")
 
+    def test_pending_clock_is_scoped_to_the_exact_visit_and_does_not_authorize_billing(self):
+        h = self.h
+        h.site.conf["open_practice_test_filing_deadlines"] = {
+            h.source: "2026-12-01T03:00:00-07:00", "another": "2026-12-03T03:00:00-07:00",
+        }
+        from datetime import datetime, timezone
+
+        with patch.object(documentation.documentation, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 1, 9, 59, 58, tzinfo=timezone.utc)
+            wrapped = h.wrap()
+            self.assertNotIn("filing_clock", h.audit.call_args.kwargs["after"])
+            self.assertEqual(wrapped["filing_clock"], {"deadline_at": "2026-12-01T10:00:00Z", "remaining_seconds": 2})
+            self.assertNotIn("documentation_hold", wrapped)
+            clock.now.return_value = datetime(2026, 12, 1, 10, 0, 1, tzinfo=timezone.utc)
+            row = h.reload_visit()
+        self.assertEqual(row["filing_clock"]["remaining_seconds"], 0)
+        self.assertFalse(row["ready_for_billing"])
+        self.assertTrue(row["can_prepare_mock_billing"])
+        self.check.assert_not_called()
+        self.assertIsNone(h.case)
+        with patch.dict(self.visit, office_id="foreign"):
+            self.assertNotIn("filing_clock", h.reload_visit())
+        with patch.dict(self.link, billing_access="revoked"):
+            self.assertNotIn("filing_clock", h.reload_visit())
+        with patch.object(documentation.sessions, "_can_read_patient", return_value=False):
+            self.assertNotIn("filing_clock", h.reload_visit())
+        self.check.assert_not_called()
+        self.prepare()
+        self.assertNotIn("filing_clock", h.reload_visit())
+
+    def test_pending_check_with_unknown_deadline_has_no_invented_time(self):
+        h = self.h
+        h.wrap()
+        for invalid in (None, {}, [], {h.source: "2026-11-20"}, {h.source: "bad"}):
+            with patch.dict(h.site.conf, open_practice_test_filing_deadlines=invalid):
+                row = h.reload_visit()
+                self.assertEqual(row["filing_clock"], {"deadline_at": None, "remaining_seconds": None})
+                self.assertNotIn("documentation_hold", row)
+                self.assertTrue(row["can_prepare_mock_billing"])
+        self.check.assert_not_called()
+        self.check.return_value = REF, True
+        self.prepare()
+        self.assertNotIn("filing_clock", h.reload_visit())
+
     def test_wrong_patient_office_date_or_duplicate_mapping_is_hidden(self):
         h = self.h
         h.wrap()

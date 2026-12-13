@@ -10,6 +10,7 @@ from open_practice import frappe_session_desk as desk, signed_visits
 from open_practice.desk_billing import (
     BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers, unique_subscribers,
 )
+from open_practice.documentation import filing_clock
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
 from open_practice.session_desk_staffing import STANDARD_VISIT
 from open_practice.site import registry_binding_fingerprint
@@ -167,6 +168,7 @@ def _session_event(row):
     # Retain the actual readiness decision, without the transient chart read or its deadline.
     return {key: value for key, value in row.items() if key not in {
         "can_prepare_mock_billing", "billing_case_id", "billing_check_required", "documentation_hold", "manual_billing",
+        "filing_clock",
     }}
 
 
@@ -284,6 +286,12 @@ def _apply_billing_status(sessions, practice, office):
         if check in held:
             row.update(ready_for_billing=False, billing_check_required=True)
             continue
+        if signed and not case:
+            # Only mapped, authorized visits with an explicit check action reach this point.
+            # The signed protocol cannot distinguish unsigned from missing or unconfirmed facts.
+            deadlines = frappe.conf.get("open_practice_test_filing_deadlines")
+            due = deadlines.get(row["appointment_id"]) if isinstance(deadlines, dict) else None
+            row["filing_clock"] = filing_clock(due)
         if reason:
             row.update(manual_billing=True)
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name if case else None)

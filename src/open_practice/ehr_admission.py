@@ -1,0 +1,248 @@
+"""Bilateral admission for one ordered site pair. No signing keys or activation endpoint."""
+
+import base64
+import json
+import time
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from .ehr_history import fingerprint
+from .ehr_wire import CONTRACT, PINS, RETRACT, Refused, encode, validator
+
+MAX_LEGACY = 1000
+
+
+def check(ok, code="admission_refused"):
+    if not ok:
+        raise Refused(code)
+
+
+def binding(peer, message):
+    # Compare only the receiver's sanitized representation. Unknown causes
+    # and omitted causes have exactly the effect of a neutral withdrawal.
+    value = deepcopy(message)
+    value["message_id"] = str(UUID(value["message_id"]))
+    if value["message_type"] == RETRACT:
+        if value["payload"].get("retraction_reason") != "entered_in_error":
+            value["payload"]["retraction_reason"] = "withdrawn"
+    return fingerprint([peer.scope, value])
+
+
+def pair_id(cfg):
+    return fingerprint([cfg["tenant"], cfg["chart"], cfg["practice"], CONTRACT, PINS])
+
+
+def verify(cfg, proof):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    record = proof["record"]
+    check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT and record["pins"] == PINS)
+    check(record["legacy_reconciled"] is True and type(record["sequence"]) is int)
+    keys = [base64.b64decode(cfg["approvers"][role], validate=True) for role in ("chart", "practice")]
+    check(keys[0] != keys[1] and all(k != bytes.fromhex(cfg["transport_key"]) for k in keys))
+    for role, key in zip(("chart", "practice"), keys, strict=True):
+        try:
+            signature = base64.b64decode(proof[role], validate=True)
+            Ed25519PublicKey.from_public_bytes(key).verify(
+                signature, b"ehr-admission-v1\0" + encode(record)
+            )
+        except (ValueError, InvalidSignature):
+            raise Refused("approval_invalid") from None
+    entries = record["entries"]
+    check(isinstance(entries, dict) and len(entries) <= MAX_LEGACY)
+    for event, entry in entries.items():
+        check(str(UUID(event)) == event and set(entry) == {"scope", "digest", "until"})
+        check(
+            type(entry["until"]) is int
+            and all(len(bytes.fromhex(entry[k])) == 32 for k in ("scope", "digest"))
+        )
+    return record
+
+
+def transition(previous, record):
+    old = previous["phase"] if previous else None
+    phase = record["phase"]
+    check(record["previous"] == (fingerprint(previous) if previous else None))
+    check(record["sequence"] == (previous["sequence"] + 1 if previous else 1))
+    check(
+        (old, phase)
+        in {
+            (None, "legacy"),
+            ("legacy", "frozen"),
+            ("frozen", "drain"),
+            ("drain", "drain"),
+            ("drain", "retired"),
+        }
+    )
+    entries, closed = record["entries"], record["closed"]
+    check(isinstance(closed, dict) and set(closed) <= set(entries))
+    if phase == "legacy":
+        check(not entries)
+    if phase == "frozen":
+        check(not closed and all(row["until"] > time.time() for row in entries.values()))
+    if old in ("frozen", "drain"):
+        check(previous["entries"] == entries and previous["closed"].items() <= closed.items())
+    if old == "frozen":
+        check(not closed)
+    check(all(s in ("accepted", "expired") for s in closed.values()))
+    if phase == "retired":
+        check(closed.keys() == entries.keys())
+
+
+def witness(cfg):
+    # Provisioned independently of either database by the approval authority.
+    # A restored database cannot make its own old record current.
+    path = Path(cfg["current_record"])
+    check(path.is_absolute())
+    return verify(cfg, json.loads(path.read_bytes()))
+
+
+@dataclass
+class Gate:
+    cfg: dict
+    record: dict
+
+    @property
+    def phase(self):
+        return self.record["phase"]
+
+    def current(self):
+        check(witness(self.cfg) == self.record, "stale_checkpoint")
+
+    def version(self, *, creating=False):
+        check(creating or self.phase != "frozen", "reads_paused")
+        return "1.0" if self.phase == "legacy" else "2.0"
+
+    def admit(self, peer, message):
+        self.current()
+        peer.validate(message)
+        if self.phase == "legacy":
+            check(peer.version == "1.0", "schema_invalid")
+        elif peer.version == "1.0":
+            event = str(UUID(message["message_id"]))
+            row = self.record["entries"].get(event)
+            check(
+                self.phase == "drain"
+                and row
+                and event not in self.record["closed"]
+                and row["until"] > time.time()
+                and row["scope"] == peer.scope
+                and row["digest"] == binding(peer, message),
+                "schema_invalid",
+            )
+        else:
+            check(self.phase in ("drain", "retired"), "schema_invalid")
+
+    def observe(self, message):
+        # Track incompatibilities even on subsequently ended links. Never
+        # reconstruct a legacy identity from a hash, round it, or edit it.
+        if not validator("2.0").is_valid(dict(message, contract_version="2.0")):
+            check(self.phase == "legacy", "legacy_incompatible")
+            import frappe
+
+            frappe.db.sql("UPDATE ehr_control SET incompatible=1 WHERE pair=%s", (self.record["pair"],))
+
+
+def locked(cfg):
+    import frappe
+
+    rows = frappe.db.sql(
+        "SELECT revision,record_json FROM ehr_control WHERE pair=%s FOR UPDATE", (pair_id(cfg),)
+    )
+    check(len(rows) == 1, "not_installed")
+    record = witness(cfg)
+    check(rows[0][0] == fingerprint(record) and json.loads(rows[0][1]) == record, "stale_checkpoint")
+    return Gate(cfg, record)
+
+
+def pending(pair):
+    import frappe
+
+    rows = frappe.db.sql(
+        """SELECT message_id,scope,binding FROM ehr_outbox
+        WHERE pair=%s AND wire_version='1.0' AND status NOT IN ('accepted','expired') FOR UPDATE""",
+        (pair,),
+    )
+    return {event: (scope, digest) for event, scope, digest in rows}
+
+
+def install(proof):
+    """Local administrative operation. Stage before publishing the external current record."""
+    import frappe
+
+    cfg = frappe.conf["ehr_exchange"]
+    record = verify(cfg, proof)
+    pair = record["pair"]
+    rows = frappe.db.sql(
+        "SELECT record_json,incompatible FROM ehr_control WHERE pair=%s FOR UPDATE", (pair,)
+    )
+    previous = json.loads(rows[0][0]) if rows else None
+    if previous == record:
+        return
+    transition(previous, record)
+    if previous:
+        check(witness(cfg) == previous, "stale_checkpoint")
+        check(not rows[0][1], "legacy_incompatible")
+        check(cfg["role"] in ("chart", "practice") and cfg["local_site"] == frappe.local.site)
+    else:
+        check(witness(cfg) == record, "stale_checkpoint")
+        for table in ("control", "audit", "fact_history", "outbox", "receipts", "deliveries"):
+            check(
+                not frappe.db.sql(f"SELECT 1 FROM ehr_{table} LIMIT 1 FOR UPDATE"),
+                "reconciliation_required",
+            )
+    if record["phase"] != "legacy":
+        for table in ("pending", "provisional", "unresolved_withdrawals"):
+            check(
+                not frappe.db.sql(f"SELECT 1 FROM ehr_{table} LIMIT 1 FOR UPDATE"),
+                "reconciliation_required",
+            )
+        entries = record["entries"]
+        expected = {k: (v["scope"], v["digest"]) for k, v in entries.items()}
+        if cfg["role"] == "chart":
+            if record["phase"] == "frozen":
+                check(pending(pair) == expected, "inventory_changed")
+            for event, status in record["closed"].items():
+                row = frappe.db.sql(
+                    "SELECT status FROM ehr_outbox WHERE pair=%s AND message_id=%s FOR UPDATE",
+                    (pair, event),
+                )
+                check(row and (row[0][0] == status or status == "expired" and row[0][0] != "accepted"))
+            if record["phase"] == "retired":
+                check(set(pending(pair)) <= set(record["closed"]))
+        else:
+            issuer = fingerprint([cfg["tenant"], cfg["chart"]])
+            for event, (_, content) in expected.items():
+                receipt = frappe.db.sql(
+                    "SELECT content FROM ehr_receipts WHERE issuer=%s AND event=%s FOR UPDATE",
+                    (issuer, event),
+                )
+                status = record["closed"].get(event)
+                check(not receipt or receipt[0][0] == content and status != "expired")
+                check(status != "accepted" or receipt, "missing_receipt")
+            for event, digest in frappe.db.sql(
+                "SELECT event,content FROM ehr_pending_deliveries FOR UPDATE"
+            ):
+                check(event in expected and expected[event][1] == digest and event not in record["closed"])
+            if record["phase"] == "retired":
+                check(not frappe.db.sql("SELECT 1 FROM ehr_pending_edges LIMIT 1 FOR UPDATE"))
+    rev = fingerprint(record)
+    frappe.db.sql(
+        """INSERT INTO ehr_control(pair,revision,record_json) VALUES(%s,%s,%s)
+        ON DUPLICATE KEY UPDATE revision=VALUES(revision),record_json=VALUES(record_json)""",
+        (pair, rev, encode(record).decode()),
+    )
+    frappe.db.sql(
+        "INSERT INTO ehr_audit VALUES(%s,%s,%s,%s,%s)",
+        (rev, pair, record["phase"], int(time.time()), encode(proof).decode()),
+    )
+    for event, status in record["closed"].items():
+        if status == "expired":
+            frappe.db.sql(
+                """UPDATE ehr_outbox SET status='expired',lease=NULL,envelope=NULL
+                WHERE message_id=%s AND pair=%s AND status!='accepted'""",
+                (event, pair),
+            )

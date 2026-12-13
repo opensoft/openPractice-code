@@ -2,9 +2,8 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import getdate
 
-from open_practice.billing import case_to_claim
+from open_practice.billing import billing_facts, case_to_claim
 from open_practice.desk_billing import validate_mock_source
-from open_practice.mock_openchart import read_mock_billing_facts
 from open_practice.site import load_site_roster, require_test_site
 
 
@@ -20,7 +19,7 @@ class OpenPracticeBillingCase(Document):
             frappe.throw(str(error))
         if self.docstatus == 0:
             try:
-                facts = read_mock_billing_facts(self.chart_encounter_ref)
+                facts = billing_facts(self.chart_encounter_ref)
             except ValueError as error:
                 frappe.throw(str(error))
             if previous and previous.chart_revision != facts.revision:

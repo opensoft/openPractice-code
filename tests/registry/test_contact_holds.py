@@ -146,6 +146,46 @@ class ContactHoldTests(TestCase):
         call = privacy.resolve(PATIENT, self.actor, channel="voice_call", contact_ref="call", **args)
         self.assertEqual(call, {"status": "permitted", "channel": "voice_call", "destination": PHONE})
 
+    def test_reviewed_reminder_reopens_when_the_alternate_is_withdrawn_or_replaced(self):
+        confirmed = {**OTHER_ALT, "lines": ["Synthetic PO Box 200"]}
+        replacement = {**OTHER_ALT, "lines": ["Synthetic PO Box 300"]}
+        # The linked record restricts home mail. Only X can designate the alternate.
+        self.assertEqual(privacy.export_restriction_codes("clinic", "x", "patient", DAY), ["no_home_mail"])
+        for ref, new_address in (("withdrawn", None), ("changed", replacement)):
+            with self.subTest(change=ref):
+                self._restrict("x", confirmed, code="no_voicemail")
+                args = dict(role="patient", channel="voicemail", contact_ref=ref, day=DAY,
+                            request_id="reminder", tokens=self.tokens)
+                held = privacy.resolve(PATIENT, self.actor, **args)
+                work = held["work_id"]
+                self.assertEqual(held, {"status": "held", "work_id": work})
+                self.assertEqual(self._review(work)["channel"], "postal_mail")
+                self.assertEqual(privacy.resolve(PATIENT, self.actor, **args),
+                                 {"status": "permitted", "channel": "postal_mail", "destination": confirmed})
+
+                # A different permitted address is still outside the original review.
+                reviewed = self.holds[work].copy()
+                self._restrict("x", new_address, code="no_voicemail")
+                with self.assertRaises(ApiFault) as stale:
+                    self._review(work)
+                self.assertEqual((stale.exception.status, stale.exception.code), (409, "action_held"))
+                self.assertEqual(self.holds[work], reviewed)
+
+                self.assertEqual(privacy.resolve(PATIENT, self.actor, **args), held)
+                self.assertEqual(self.holds[work]["state"], "Open")
+                self.assertIsNone(self.holds[work]["reviewed_channel"])
+                self.assertIsNone(self.holds[work]["review_digest"])
+                self.assertEqual(privacy.resolve(PATIENT, self.actor, **args), held)
+                if new_address:
+                    self.assertEqual(self._letter("fresh")["destination"], replacement)
+                    self._review(work)
+                    self.assertEqual(privacy.resolve(PATIENT, self.actor, **args),
+                                     {"status": "permitted", "channel": "postal_mail", "destination": replacement})
+                else:
+                    with self.assertRaises(ApiFault) as refused:
+                        self._review(work)
+                    self.assertEqual(refused.exception.code, "action_held")
+
     def test_patient_and_self_guarantor_use_only_their_own_confirmed_alternate(self):
         confirmed = {**OTHER_ALT, "lines": ["Synthetic PO Box 200"]}
         self._restrict("x", confirmed)

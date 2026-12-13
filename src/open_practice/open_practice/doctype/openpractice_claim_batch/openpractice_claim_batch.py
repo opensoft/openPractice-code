@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 import re
 from hashlib import sha256
+from typing import NamedTuple
 
 import frappe
 from frappe.model.document import Document
@@ -139,7 +140,7 @@ class OpenPracticeClaimBatch(Document):
     def before_update_after_submit(self):
         require_test_site()
         previous = self.get_doc_before_save()
-        offices = _require_frozen_registry_access(previous)
+        access = _require_frozen_registry_access(previous)
         if previous.portal_reference and self.portal_reference != previous.portal_reference:
             frappe.throw("The recorded portal transmission reference is fixed for this submission.")
         self.interchange_error_code = None
@@ -153,7 +154,7 @@ class OpenPracticeClaimBatch(Document):
             frappe.throw("Enter the portal transmission reference only.")
         if not previous.phi_snapshot_ref or not previous.file_sha256:
             frappe.throw("Upload evidence requires a frozen submission.")
-        outbound = _read_released_payload(previous, checked_offices=offices)
+        outbound = _read_released_payload(previous, checked_scope=access)
         evidence = _recorded_acknowledgments(self, outbound)
         with clinical_billing.before_upload(previous, portal_reference=self.portal_reference):
             self.upload_file_sha256 = previous.file_sha256
@@ -271,13 +272,13 @@ def _valid_frozen_scope(scope, sealed):
             and (not sealed or sealed == _scope_digest(scope)))
 
 
-def _frozen_scope(batch, frozen, sealed, legacy_lookup=None, *, checked_offices=None):
+def _frozen_scope(batch, frozen, sealed, legacy_lookup=None, *, checked_scope=None):
     # A legacy record may omit the list. Reuse only this operation's authorized
     # offices, and still verify the seal on the snapshot actually loaded.
     if "registry_scope" in frozen:
         scope = frozen["registry_scope"]
-    elif checked_offices is not None:
-        scope = checked_offices
+    elif checked_scope is not None:
+        scope = checked_scope.offices
     else:
         scope = _legacy_registry_scope(batch, legacy_lookup)
     if not _valid_frozen_scope(scope, sealed):
@@ -303,7 +304,12 @@ def _verified_offices(batch, snapshot_name, submission, sealed, legacy_lookup=No
         yield tuple(pair)
 
 
-def _readable_frozen_offices(batch, user, *, for_update=False):
+class _CheckedScope(NamedTuple):
+    offices: list[tuple[str, str]]
+    seal: str | None
+
+
+def _authorized_frozen_scope(batch, user, *, for_update=False):
     try:
         if not batch.phi_snapshot_ref:
             return None
@@ -313,8 +319,9 @@ def _readable_frozen_offices(batch, user, *, for_update=False):
         )
         if not snapshot:
             return None
+        seal = snapshot.registry_scope_sha256
         offices = list(_verified_offices(
-            batch, snapshot.name, snapshot.submission, snapshot.registry_scope_sha256,
+            batch, snapshot.name, snapshot.submission, seal,
         ))
         for practice, office in offices:
             resolve_staff_actor(
@@ -323,15 +330,15 @@ def _readable_frozen_offices(batch, user, *, for_update=False):
             )
     except (AttributeError, RegistryAccessDenied, TypeError, ValueError):
         return None
-    return offices
+    return _CheckedScope(offices, seal)
 
 
 def _require_frozen_registry_access(batch):
-    offices = _readable_frozen_offices(batch, frappe.session.user, for_update=True)
-    if offices is None:
+    access = _authorized_frozen_scope(batch, frappe.session.user, for_update=True)
+    if access is None:
         frappe.flags.disable_traceback = True
         frappe.throw("The frozen submission is unavailable in your registry scope.", frappe.PermissionError)
-    return offices
+    return access
 
 
 def registry_batch_has_permission(doc, user=None, ptype=None):
@@ -343,7 +350,7 @@ def registry_batch_has_permission(doc, user=None, ptype=None):
         if ptype in {"write", "submit"} and frappe.db.get_value(doc.doctype, doc.name, "docstatus") == 0:
             return None
         return False
-    if _readable_frozen_offices(doc, user or frappe.session.user) is None:
+    if _authorized_frozen_scope(doc, user or frappe.session.user) is None:
         return False
     return None
 
@@ -451,12 +458,14 @@ _BATCH_METADATA = {
 }
 
 
-def _check_billing_metadata(batch, billing, sealed, checked_offices):
+def _check_billing_metadata(batch, billing, sealed, checked_scope):
     if not isinstance(billing, dict):
         raise ValueError("Invalid frozen billing record.")
+    if checked_scope is not None and checked_scope.seal != sealed:
+        raise ValueError("The frozen registry scope changed.")
     if "registry_scope" in billing or sealed:
         try:
-            _frozen_scope(batch, billing, sealed, checked_offices=checked_offices)
+            _frozen_scope(batch, billing, sealed, checked_scope=checked_scope)
         except RegistryAccessDenied:
             raise ValueError("Invalid frozen registry scope.") from None
     for key in _BATCH_METADATA.intersection(billing):
@@ -470,13 +479,13 @@ def _check_billing_metadata(batch, billing, sealed, checked_offices):
             raise ValueError("Invalid frozen roster reference.")
 
 
-def _read_frozen_pair(batch, *, released=False, checked_offices=None):
+def _read_frozen_pair(batch, *, released=False, checked_scope=None):
     snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
     if snapshot.submission != batch.name:
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
         billing = load_frozen_json(batch.frozen_billing)
-        _check_billing_metadata(batch, billing, snapshot.registry_scope_sha256, checked_offices)
+        _check_billing_metadata(batch, billing, snapshot.registry_scope_sha256, checked_scope)
         if ("clinical_snapshot_sha256" in billing
                 and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
             raise ValueError("The frozen clinical snapshot reference changed.")
@@ -501,8 +510,8 @@ _ACK_DOCTYPE = "OpenPractice Claim Acknowledgment"
 _ACCEPTED_FILE = {"Accepted", "Accepted with errors"}
 
 
-def _read_released_payload(batch, *, checked_offices=None):
-    outbound = _read_frozen_pair(batch, released=True, checked_offices=checked_offices)
+def _read_released_payload(batch, *, checked_scope=None):
+    outbound = _read_frozen_pair(batch, released=True, checked_scope=checked_scope)
     if sha256(outbound).hexdigest() != batch.file_sha256:
         frappe.throw("The stored claim export does not match its release digest.")
     return outbound
@@ -592,8 +601,8 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
     if (batch.docstatus != 1 or not batch.phi_snapshot_ref or not batch.frozen_billing
             or not batch.portal_reference or not batch.file_sha256 or batch.upload_file_sha256 != batch.file_sha256):
         frappe.throw("Record the Novitasphere transmission for this released submission first.")
-    offices = _require_frozen_registry_access(batch)
-    outbound = _read_released_payload(batch, checked_offices=offices)
+    access = _require_frozen_registry_access(batch)
+    outbound = _read_released_payload(batch, checked_scope=access)
     try:
         acknowledgment = correlate_acknowledgment(outbound, _decode_x12_report(report_base64))
     except ValueError as error:
@@ -631,8 +640,8 @@ def record_novitas_acknowledgment(name: str, report_base64: str):
 
 
 def _audited_payload(batch):
-    offices = _require_frozen_registry_access(batch)
-    payload = _read_released_payload(batch, checked_offices=offices)
+    access = _require_frozen_registry_access(batch)
+    payload = _read_released_payload(batch, checked_scope=access)
     frappe.get_doc(
         doctype="OpenPractice Reconstruction Event",
         submission=batch.name,

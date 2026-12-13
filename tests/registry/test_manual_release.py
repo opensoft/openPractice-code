@@ -288,13 +288,20 @@ class ManualReleaseTests(TestCase):
             self.assertEqual(authorize.call_args.kwargs["office_id"], "west")
 
             def changed(*args, **kwargs):
-                self.snapshot.registry_scope_sha256 = self.batches._scope_digest([["clinic", "east"]])
+                self.snapshot.registry_scope_sha256 = replacement
 
             authorize.side_effect = changed
-            with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
-                self.download()
-            self.assertEqual(lookup.call_count, 2)
+            for replacement in (self.batches._scope_digest([["clinic", "east"]]), None):
+                self.snapshot.registry_scope_sha256 = original
+                with self.subTest(seal=replacement), self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                    self.download()
+            self.assertEqual(lookup.call_count, 3)
             self.assertEqual(len(self.events), 1)
+
+            authorize.side_effect = None
+            self.snapshot.registry_scope_sha256 = None
+            self.assertEqual(sha256(self.download()).hexdigest(), self.batch.file_sha256)
+            self.assertEqual(len(self.events), 2)
 
     def test_replaced_or_removed_provenance_blocks_download_and_audit(self):
         self.draft()

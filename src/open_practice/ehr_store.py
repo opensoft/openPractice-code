@@ -20,7 +20,7 @@ _TABLES = {
     "correction_targets": """scope CHAR(64),ref CHAR(64),issuer CHAR(64),event CHAR(36),
         successor CHAR(64),digest CHAR(64),PRIMARY KEY(scope,ref,issuer,event)""",
     "correction_requests": """submission CHAR(64),charge CHAR(64),login CHAR(64),actor CHAR(64),
-        evidence CHAR(64),work CHAR(64),requested VARCHAR(48),PRIMARY KEY(submission,charge)""",
+        upload_digest CHAR(64),work CHAR(64),requested VARCHAR(48),PRIMARY KEY(submission,charge)""",
     "reason_counts": "tenant CHAR(64),day CHAR(10),total BIGINT,PRIMARY KEY(tenant,day)",
     "unresolved_withdrawals": "scope CHAR(64),ref CHAR(64),PRIMARY KEY(scope,ref)",
     "read_requests": "scope CHAR(64),nonce CHAR(32),PRIMARY KEY(scope,nonce)",

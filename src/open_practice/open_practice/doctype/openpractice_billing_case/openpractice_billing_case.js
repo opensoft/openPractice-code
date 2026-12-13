@@ -3,7 +3,8 @@ frappe.ui.form.on("OpenPractice Billing Case", {
         if (![0, 1].includes(frm.doc.docstatus) || !frappe.user.has_role("OpenPractice Test Biller")) {
             return;
         }
-        const uploadedChart = frm.doc.docstatus === 1 && frm.doc.claim_batch && frm.doc.chart_revision;
+        const uploadedChart = frm.doc.docstatus === 1 && frm.doc.claim_batch && frm.doc.chart_revision &&
+            frm.doc.__onload?.signed_claim_review === true;
         if ((frm.doc.clinical_review_sha256 || uploadedChart) && frm.doc.charge_source !== "Manual" &&
                 frappe.user.has_role("OpenPractice Billing Evidence")) {
             frm.add_custom_button(__("Review clinical change"), () => reviewClinicalChange(frm));

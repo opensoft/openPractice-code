@@ -753,6 +753,8 @@ def claim_follow_ups(name: str):
     frappe.only_for("OpenPractice Test Biller")
     frappe.only_for("OpenPractice Billing Evidence")
     try:
+        if "ehr_exchange" in frappe.conf:
+            lock_billing_practice()
         batch = frappe.get_doc("OpenPractice Claim Batch", name)
         receipt = _submission(batch)
         with clinical_billing.assigned_requests(receipt) as requests:

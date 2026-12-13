@@ -150,10 +150,10 @@ test("the comparison escapes values and reports unchanged codes", async () => {
     assert.match(state.markup, /same diagnoses/);
 });
 
-function clinicalHarness(message, {manual = false, biller = true, evidence = true, stale = false, draft = false, signed = false} = {}) {
+function clinicalHarness(message, {manual = false, biller = true, evidence = true, stale = false, draft = false, signed = false, eligible = true} = {}) {
     const state = {calls: [], reloads: 0};
     const doc = {name: "CASE-1", docstatus: draft ? 0 : 1, claim_batch: "BATCH-1", clinical_review_sha256: signed ? null : "stamp",
-        chart_revision: signed ? "revision" : null,
+        chart_revision: signed ? "revision" : null, __onload: {signed_claim_review: signed && eligible},
         charge_source: manual ? "Manual" : "Chart"};
     const frm = {
         doc,
@@ -187,7 +187,7 @@ function clinicalHarness(message, {manual = false, biller = true, evidence = tru
 
 test("signed chart correction permits only an explicit request on the same revision", async () => {
     const message = {kind: "correction", reason: "corrected", id: "work", actions: ["correct"]};
-    for (const options of [{manual: true}, {evidence: false}, {draft: true}]) {
+    for (const options of [{manual: true}, {evidence: false}, {draft: true}, {eligible: false}]) {
         assert.equal(clinicalHarness(message, {signed: true, ...options}).open, undefined);
     }
     const state = clinicalHarness(message, {signed: true});

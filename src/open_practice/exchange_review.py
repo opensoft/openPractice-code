@@ -42,7 +42,7 @@ def _binding(case, batch, rows):
     case.check_permission("read")
 
 
-def _assignment(case, user):
+def _route(case):
     cfg = config("practice")
     require(cfg)
     uid = link_for(cfg, case.chart_encounter_ref)
@@ -56,6 +56,29 @@ def _assignment(case, user):
         reviewer = opaque_id(route.get("roster_id"))
     except ApiFault:
         raise RegistryAccessDenied() from None
+    return cfg, uid, practice, office, reviewer
+
+
+def can_review(case):
+    """Desk visibility hint only. Reauthorize and verify the frozen pair on POST."""
+    try:
+        cfg, uid, practice, office, reviewer = _route(case)
+        if cfg["links"][uid]["billing_access"] != "active":
+            return False
+        actor = resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=office, capability=REVIEW)
+        if actor.roster_id != reviewer:
+            return False
+        batch = frappe.get_doc(BATCH, case.claim_batch)
+        batch.check_permission("read")
+        return bool(batch.docstatus == 1 and batch.portal_reference and batch.file_sha256
+                    and batch.file_sha256 == batch.upload_file_sha256 and batch.phi_snapshot_ref
+                    and load_frozen_json(batch.frozen_billing).get("exchange_review_sha256"))
+    except (frappe.PermissionError, RegistryAccessDenied, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _assignment(case, user):
+    cfg, uid, practice, office, reviewer = _route(case)
     binding = _registry_link(case.subscriber_ref, (case.service_date,))
     if binding:
         current, patient, role, _ = binding

@@ -18,6 +18,14 @@ MANUAL_FIELDS = ("manual_visit_ref", "manual_diagnoses", "manual_final", "manual
 
 
 class OpenPracticeBillingCase(Document):
+    def onload(self):
+        if (frappe.conf.get("ehr_exchange") and self.docstatus == 1 and self.claim_batch
+                and self.get("charge_source") == "Chart" and not self.get(clinical_billing.STAMP)):
+            from open_practice.exchange_review import can_review
+
+            if can_review(self):
+                self.set_onload("signed_claim_review", True)
+
     def validate(self):
         require_test_site()
         if (self.is_new() and (self.chart_encounter_ref or "").startswith(REGISTRY_FLU_PREFIX)
@@ -178,6 +186,8 @@ def review_clinical_change(name: str, work_id: str | None = None, action: str | 
     frappe.flags.disable_traceback = True
     frappe.only_for("OpenPractice Test Biller")
     frappe.only_for("OpenPractice Billing Evidence")
+    if "ehr_exchange" in frappe.conf:
+        lock_billing_practice()
     case = frappe.get_doc("OpenPractice Billing Case", name, for_update=True)
     case.check_permission("read")
     return clinical_billing.review(case, work_id, action)

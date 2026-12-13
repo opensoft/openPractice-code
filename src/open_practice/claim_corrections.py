@@ -20,7 +20,8 @@ def _sources(db, peer, revision):
     # A hold or a changed read alone can never authorize a correction request.
     args = (peer.scope, revision)
     if db.execute("""SELECT 1 FROM evidence e JOIN fact_history h ON h.scope=e.scope AND h.ref=e.ref
-                     WHERE e.scope=? AND e.revision=? AND h.withdrawn=1 LIMIT 1""", args).fetchone():
+                     LEFT JOIN fact_history n ON n.scope=h.scope AND n.previous=h.ref
+                     WHERE e.scope=? AND e.revision=? AND (h.withdrawn=1 OR n.withdrawn=1) LIMIT 1""", args).fetchone():
         return []
     return db.execute(
         """SELECT t.ref,t.successor,t.event,t.digest,r.accepted
@@ -43,18 +44,29 @@ def requested_cases(db, receipt, user):
     )}
 
 
+def _saved(existing, binding):
+    token, requested = existing[3:]
+    try:
+        stamp = datetime.fromisoformat(requested)
+        valid = (stamp.tzinfo == timezone.utc and stamp.isoformat() == requested
+                 and len(token) == 64 and bytes.fromhex(token).hex() == token)
+    except (ValueError, TypeError):
+        valid = False
+    if tuple(existing[:3]) != binding or not valid:
+        raise RegistryAccessDenied()
+    return token, requested
+
+
 def correction_work(db, peer, case, receipt, user, actor, *, work_id=None, action=None):
     """One staff request per submitted case. The caller locks the verified upload and peer."""
     key = fingerprint(receipt.batch), fingerprint(case.name)
     owner = fingerprint([actor.practice_id, actor.office_id, actor.roster_id, actor.party_id])
     binding = (fingerprint(user), owner, receipt.evidence)
     existing = db.execute(
-        "SELECT login,actor,evidence,work,requested FROM correction_requests WHERE submission=? AND charge=?", key,
+        "SELECT login,actor,upload_digest,work,requested FROM correction_requests WHERE submission=? AND charge=?", key,
     ).fetchone()
     if existing:
-        if tuple(existing[:3]) != binding:
-            raise RegistryAccessDenied()
-        token, requested = existing[3:]
+        token, requested = _saved(existing, binding)
     else:
         sources = _sources(db, peer, case.chart_revision)
         if not sources:

@@ -146,7 +146,7 @@ class Receiver:
                     scope TEXT, ref TEXT, issuer TEXT, event TEXT, successor TEXT, digest TEXT,
                     PRIMARY KEY(scope,ref,issuer,event));
                 CREATE TABLE IF NOT EXISTS correction_requests(
-                    submission TEXT, charge TEXT, login TEXT, actor TEXT, evidence TEXT, work TEXT,
+                    submission TEXT, charge TEXT, login TEXT, actor TEXT, upload_digest TEXT, work TEXT,
                     requested TEXT, PRIMARY KEY(submission,charge));
                 CREATE TABLE IF NOT EXISTS reason_counts(
                     tenant TEXT, day TEXT, total INTEGER, PRIMARY KEY(tenant,day));

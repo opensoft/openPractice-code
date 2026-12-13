@@ -25,7 +25,7 @@ ENC = "OC-MOCK-000001"
 class SignedCorrectionTests(TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "ledger.sqlite"
-        self.peer = Channel("SYN", "openchart-test", "openpractice-test", str(uuid4()), "SYN-P", "SYN-S",
+        self.peer = Channel("SYN", "openchart-test", "openpractice-test", str(uuid4()), "SYN-P", "BILLING-TEST-000001",
                             token_bytes(32), lambda: "active", "2.0", PINS["2.0"])
         self.payload = read_mock_response(ENC)["payload"]
         self.old = pointer("Condition", self.payload["conditions"][0])
@@ -121,6 +121,135 @@ class SignedCorrectionTests(TestCase):
         with self.assertRaises(RegistryAccessDenied):
             self.work(work_id=key, action="correct")
         self.assertEqual(self.sql("SELECT count(*) FROM correction_requests"), [(0,)])
+
+    def site_review(self):
+        import test_manual_release as manual
+        from signed_site_fixture import SiteReview
+
+        self.send()
+        h = manual.ManualReleaseTests()
+        self.addCleanup(h.doCleanups)
+        h.setUp()
+        h.use_exchange()
+        h.case.update(chart_encounter_ref=ENC, charge_source="Chart")
+        h.reader.return_value = replace(h.reader.return_value, revision=self.case.chart_revision)
+        h.draft()
+        h.submit()
+        h.release()
+        h.batch.update(portal_reference="synthetic-upload", upload_file_sha256=h.batch.file_sha256)
+        return SiteReview(h, self.peer, self.path)
+
+    def test_site_decision_and_batch_readback(self):
+        site = self.site_review()
+        h = site.h
+        original = h.download()
+        view = site.review()
+        self.assertEqual(view["actions"], ["correct"])
+        self.assertEqual(site.queue(), [])
+        with self.assertRaises(PermissionError):
+            site.review(work_id=view["id"], action="void")
+        self.assertEqual(site.saved(), [])
+        request = dict(work_id=view["id"], action="correct")
+        self.assertEqual(site.review(**request), {"status": "recorded"})
+        rows = site.saved()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(site.review(**request), {"status": "recorded"})
+        self.assertEqual(site.saved(), rows)
+        self.assertEqual(site.review()["decision"], "correct")
+        item, = site.queue()
+        self.assertEqual(item, dict(case=h.case.name, requested_at=rows[0][-1], action="correct",
+                                    reason="corrected", submitted=["Z23"]))
+        self.assertEqual(h.download(), original)
+
+    def test_site_rechecks_on_commit_and_rejects_stale_uploads(self):
+        site = self.site_review()
+        h = site.h
+        request = dict(work_id=site.review()["id"], action="correct")
+        site.gate.current.side_effect = ValueError("revoked")
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        self.assertEqual(site.saved(), [])
+        site.gate.current.side_effect = None
+        h.batch.portal_reference = "another-upload"
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        self.assertEqual(site.saved(), [])
+        h.batch.upload_file_sha256 = "x" * 64
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        self.assertEqual(site.saved(), [])
+
+    def test_site_assignment_and_live_session_required(self):
+        site = self.site_review()
+        h = site.h
+        request = dict(work_id=site.review()["id"], action="correct")
+        for field, value in (("practice_id", "other"), ("roster_id", "other"), ("office_id", "other")):
+            with self.subTest(field=field):
+                prior = site.route[field]
+                site.route[field] = value
+                with self.assertRaises(PermissionError):
+                    site.review(**request)
+                site.route[field] = prior
+        site.kind = "integration"
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        site.kind = "human"
+        site.grants.remove("billing.claim.review")
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        site.grants.add("billing.claim.review")
+        h.site.local.request.cookies.clear()
+        with self.assertRaises(PermissionError):
+            site.review(**request)
+        self.assertEqual(site.saved(), [])
+
+    def test_site_request_does_not_move_to_another_reviewer_or_case(self):
+        site = self.site_review()
+        h = site.h
+        site.review(work_id=site.review()["id"], action="correct")
+        site.route["roster_id"] = "someone-else"
+        with self.assertRaises(PermissionError):
+            site.queue()
+        site.route["roster_id"] = "assigned"
+        h.case.chart_revision = "another-revision"
+        with self.assertRaises(PermissionError):
+            site.queue()
+        self.assertEqual(len(site.saved()), 1)
+
+    def test_withdrawn_replacement_invalidates_the_pending_selection(self):
+        self.send()
+        key = self.work()["id"]
+        self.send(self.message(RETRACT, dict(resource_refs=[self.new], retraction_reason="withdrawn")))
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(work_id=key, action="correct")
+        self.assertEqual(self.sql("SELECT count(*) FROM correction_requests"), [(0,)])
+
+    def test_saved_request_requires_a_timestamp_and_valid_work_id(self):
+        self.send()
+        request = dict(work_id=self.work()["id"], action="correct")
+        self.work(**request)
+        self.sql("UPDATE correction_requests SET requested=NULL")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(**request)
+        self.sql("UPDATE correction_requests SET requested='2026-12-01T01:02:03+00:00',work='invalid'")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+
+    def test_site_action_requires_designation_and_actual_upload(self):
+        from unittest.mock import Mock
+
+        site = self.site_review()
+        case = site.h.case
+        case.set_onload = Mock()
+        site.route["roster_id"] = "other"
+        case.onload()
+        site.route["roster_id"] = "assigned"
+        site.h.batch.portal_reference = None
+        case.onload()
+        case.set_onload.assert_not_called()
+        site.h.batch.portal_reference = "synthetic-upload"
+        case.onload()
+        case.set_onload.assert_called_once_with("signed_claim_review", True)
 
     def test_exact_retry_preserves_original_decision_and_upload(self):
         self.send()

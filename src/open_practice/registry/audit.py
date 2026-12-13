@@ -476,6 +476,44 @@ def lifecycle_in_order(practice_id, patient_id, rows):
     return ordered
 
 
+def _own_proposals(practice_id, reviews):
+    """Authenticate a page of proposals without decrypting any patient values."""
+    if not reviews:
+        return {}
+    by_event = {review.proposal_event: review for review in reviews}
+    if len(by_event) != len(reviews) or not all(by_event):
+        raise AuditUnavailable("Ambiguous own-record proposal references.")
+    events = frappe.db.get_values(
+        _EVENT, filters={"practice": practice_id, "name": ["in", list(by_event)]}, fieldname=_FIELDS,
+        as_dict=True, order_by="sequence asc", limit=None, for_update=True,
+    )
+    if len(events) != len(reviews):
+        raise AuditUnavailable("Registry proposal evidence is unavailable.")
+    result = {}
+    for event in events:
+        metadata = _verify_event(practice_id, event, int(event["sequence"]))
+        row = by_event[event["name"]]
+        if (metadata.get("action") != "open_own_record"
+                or metadata.get("subjects") != [row.name, row.patient, row.subject_party]
+                or metadata.get("actor_id") != row.proposer_roster or metadata.get("role") != row.proposer_role
+                or "office_id" not in metadata or metadata["office_id"] not in (None, row.office)):
+            raise AuditUnavailable("Registry review authority failed verification.")
+        result[row.name] = metadata
+    return result
+
+
+def own_review_offices(practice_id, reviews):
+    return {name: event["office_id"] for name, event in _own_proposals(practice_id, reviews).items()}
+
+
+def read_own_proposal(review):
+    event = _own_proposals(review.practice, [review])[review.name]
+    after = event["values"].get("after")
+    if not after:
+        raise AuditUnavailable("Registry proposal values are unavailable.")
+    return _decrypt_value(review.practice, after), event["office_id"]
+
+
 def read_event_after(practice_id, event_id, *, action, subjects):
     """Read an authenticated payload for a previously scoped internal command."""
     row = frappe.db.get_value(

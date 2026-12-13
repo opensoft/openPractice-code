@@ -171,6 +171,25 @@ class RegistryAuditTests(TestCase):
                 audit.verify_audit_configuration()
 
     @skipUnless(find_spec("cryptography"), "Cryptography is exercised on the Frappe bench.")
+    def test_scoped_evidence_checks_original_actor_and_role_in_signed_metadata(self):
+        data = {"proposed_action": "synthetic"}
+        item = SimpleNamespace(name="review", practice=self.practice, office=self.actor.office_id,
+                               patient="patient", subject_party=self.actor.party_id,
+                               proposer_roster=self.actor.roster_id, proposer_role=self.actor.role)
+        item.proposal_event = audit.record_event(
+            self.actor, action="open_own_record", request_id="open",
+            subjects=[item.name, item.patient, item.subject_party], after=data,
+        )
+        audit.commit_and_anchor(self.practice)
+        self.assertEqual(audit.read_own_proposal(item), (data, self.actor.office_id))
+        with patch.object(audit, "_decrypt_value", side_effect=AssertionError("queue must not decrypt")):
+            self.assertEqual(audit.own_review_offices(self.practice, [item]), {"review": self.actor.office_id})
+        for field in ("proposer_roster", "proposer_role", "office", "patient"):
+            changed = SimpleNamespace(**{**vars(item), field: "other"})
+            with self.subTest(field=field), self.assertRaisesRegex(audit.AuditUnavailable, "authority"):
+                audit.read_own_proposal(changed)
+
+    @skipUnless(find_spec("cryptography"), "Cryptography is exercised on the Frappe bench.")
     def test_values_are_sealed_separately_with_attribution(self):
         before = {"display": "synthetic prior value"}
         after = {"display": "synthetic corrected value"}

@@ -12,6 +12,7 @@ class AuthorityMember:
     act_role: str | None = None
     accountant: bool = False
     sponsor: str | None = None
+    act_office: str | None = None
 
 
 @dataclass(frozen=True)

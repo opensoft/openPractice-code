@@ -67,7 +67,7 @@ def authority_roster(practice, office, *, may_act=None, practice_grant_first=Fal
             allowed.sort(key=lambda grant: bool(grant.office))
         # Human authorization also requires a unique active binding and account.
         can_act = row.actor_kind == "agent" or (row.user in enabled and occurrences[row.user] == 1)
-        role = next((grant.role for grant in allowed if may_act(grant)), None) if can_act else None
+        selected = next((grant for grant in allowed if may_act(grant)), None) if can_act else None
         roles = tuple(sorted({grant.role for grant in recipes}))
         accountant = (
             row.actor_kind == "human" and can_act and row.party_id and parties[row.party_id] == 1
@@ -76,7 +76,8 @@ def authority_roster(practice, office, *, may_act=None, practice_grant_first=Fal
         )
         roster.append(AuthorityMember(
             row.name, row.party_id if row.actor_kind == "human" else None, row.actor_kind, roles,
-            act_role=role, accountant=accountant, sponsor=row.sponsor_roster,
+            act_role=selected.role if selected else None, accountant=accountant, sponsor=row.sponsor_roster,
+            act_office=(selected.office or None) if selected else None,
         ))
     return roster
 
@@ -105,17 +106,18 @@ def capability(purpose):
     return guarantors.CAPABILITY if purpose == GUARANTOR_PURPOSE else CAPABILITY
 
 
-def _route(practice, office, proposer_id, subject_party, *, scope=None, proposer_role=None):
+def _route(practice, office, proposer_id, subject_party, *, proposer_role, proposer_office, scope=None):
     if scope is not None:
         roster = authority_roster(practice, office, may_act=lambda grant: grant.capability == guarantors.CAPABILITY,
                                   practice_grant_first=True)
         affected = guarantors.affected_parties(practice, scope)
     else:
-        roster = authority_roster(practice, office)
+        # The review API resolves a practice-wide grant before an office grant.
+        roster = authority_roster(practice, office, practice_grant_first=True)
         affected = same_person.protected_members(practice, subject_party)
     proposer = next((member for member in roster if member.roster_id == proposer_id), None)
     if (not proposer or proposer.kind != "human" or proposer.party_id not in affected or not proposer.act_role
-            or (proposer_role is not None and proposer.act_role != proposer_role)):
+            or proposer.act_role != proposer_role or proposer.act_office != proposer_office):
         raise ApiFault(409, "action_held")
     if scope is None:
         return route_own_review(proposer, roster, proposer_parties=affected)
@@ -175,7 +177,9 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id, t
     intent = tokens.fingerprint("own-review-proposal", proposed)
     prior = frappe.db.get_value(REVIEW, {"practice": practice, "name": name}, "*", as_dict=True, for_update=True)
     if prior:
-        if (prior.purpose or None) != purpose or not hmac.compare_digest(prior.intent_digest, intent):
+        if ((prior.purpose or None) != purpose or prior.proposer_role != actor.role
+                or audit.own_review_offices(practice, [prior])[prior.name] != actor.office_id
+                or not hmac.compare_digest(prior.intent_digest, intent)):
             raise ApiFault(409, "idempotency_conflict")
         return review_summary(prior)
     if opaque_id(proposed["expected_revision"]) != patient["revision"]:
@@ -184,11 +188,13 @@ def open_review(patient, actor, proposed, command, *, tokens, key, request_id, t
     scope = None
     if is_guarantor:
         scope = guarantors.scope_for_review(patient, today, fact)
-        route = _route(practice, office, actor.roster_id, patient["party_id"], scope=scope, proposer_role=actor.role)
+        route = _route(practice, office, actor.roster_id, patient["party_id"], scope=scope,
+                       proposer_role=actor.role, proposer_office=actor.office_id)
         guarantors.validate_review(patient, fact, tokens=tokens)
     else:
         coverage.validate_own_review(patient, fact, actor, tokens)
-        route = _route(practice, office, actor.roster_id, patient["party_id"])
+        route = _route(practice, office, actor.roster_id, patient["party_id"],
+                       proposer_role=actor.role, proposer_office=actor.office_id)
     data = {"proposed_action": proposed, "route": route.mode, "subject_role": "patient"}
     if scope is not None:
         data.update(guarantor_scope=scope, proposer_roster=actor.roster_id, proposer_role=actor.role)
@@ -215,10 +221,7 @@ def review_actor(practice, review_id, *, authorize, purpose=None):
 
 
 def _proposal_data(review, tokens):
-    payload = audit.read_event_after(
-        review.practice, review.proposal_event, action="open_own_record",
-        subjects=[review.name, review.patient, review.subject_party],
-    )
+    payload, original_office = audit.read_own_proposal(review)
     proposed = payload["proposed_action"]
     if not hmac.compare_digest(tokens.fingerprint("own-review-proposal", proposed), review.intent_digest):
         raise audit.AuditUnavailable("Registry review proposal failed verification.")
@@ -228,7 +231,7 @@ def _proposal_data(review, tokens):
         payload.get("proposer_roster"), payload.get("proposer_role")
     ) != (review.proposer_roster, review.proposer_role):
         raise audit.AuditUnavailable("Registry review authority failed verification.")
-    return payload
+    return {**payload, "proposer_office": original_office}
 
 
 def _proposal(review, tokens):
@@ -241,7 +244,7 @@ def _can_decide(route, actor):
 
 def list_coverage_reviews(actor, *, after, request_id):
     """Find pending work for this proposer or the current eligible owner."""
-    roster = authority_roster(actor.practice_id, actor.office_id)
+    roster = authority_roster(actor.practice_id, actor.office_id, practice_grant_first=True)
     groups = {}
     routes = {}
     for member in roster:
@@ -249,8 +252,10 @@ def list_coverage_reviews(actor, *, after, request_id):
             continue
         group = same_person.protected_members(actor.practice_id, member.party_id)
         groups[member.roster_id] = group
-        routes[member.roster_id] = route_own_review(member, roster, proposer_parties=group)
-    visible_proposers = {actor.roster_id, *(key for key, route in routes.items() if route.owner == actor.roster_id)}
+        grant = (member.roster_id, member.act_role, member.act_office)
+        routes[grant] = route_own_review(member, roster, proposer_parties=group)
+    visible_proposers = {actor.roster_id}
+    visible_proposers.update(grant[0] for grant, route in routes.items() if route.owner == actor.roster_id)
     filters = {
         "practice": actor.practice_id, "office": actor.office_id, "state": "pending",
         "purpose": ["is", "not set"],
@@ -259,12 +264,17 @@ def list_coverage_reviews(actor, *, after, request_id):
     if after is not None:
         filters["name"] = [">", opaque_id(after)]
     records = frappe.get_all(
-        REVIEW, filters=filters, fields=["name", "state", "due_at", "proposer_roster", "subject_party"],
+        REVIEW, filters=filters,
+        fields=["name", "state", "due_at", "proposer_roster", "proposer_role", "subject_party", "patient",
+                "office", "proposal_event"],
         order_by="name asc", limit_page_length=26,
     )
+    offices = audit.own_review_offices(actor.practice_id, records[:25])
     items = []
     for row in records[:25]:
-        route = routes.get(row.proposer_roster) if row.subject_party in groups.get(row.proposer_roster, ()) else None
+        route = None
+        if row.subject_party in groups.get(row.proposer_roster, ()):
+            route = routes.get((row.proposer_roster, row.proposer_role, offices[row.name]))
         if row.proposer_roster != actor.roster_id and not _can_decide(route, actor):
             continue
         items.append({
@@ -281,7 +291,8 @@ def list_coverage_reviews(actor, *, after, request_id):
 def guarantor_queue_item(review, actor, tokens, today):
     data = _proposal_data(review, tokens)
     route = _route(review.practice, review.office, review.proposer_roster, review.subject_party,
-                   scope=data["guarantor_scope"], proposer_role=review.proposer_role)
+                   scope=data["guarantor_scope"], proposer_role=review.proposer_role,
+                   proposer_office=data["proposer_office"])
     if actor.roster_id != review.proposer_roster and not _can_decide(route, actor):
         raise ApiFault(404, "not_found")
     patient = _subject(review)
@@ -336,7 +347,7 @@ def read_review(review, actor, *, tokens, request_id, today=None):
     route = None
     if review.state == "pending":
         route = _route(review.practice, review.office, review.proposer_roster, review.subject_party, scope=scope,
-                       proposer_role=review.proposer_role if scope is not None else None)
+                       proposer_role=review.proposer_role, proposer_office=data["proposer_office"])
     owner = route.owner if route else review.owner_roster
     if actor.roster_id not in {review.proposer_roster, owner, review.decider_roster}:
         raise ApiFault(404, "not_found")
@@ -397,7 +408,7 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
     data = _proposal_data(review, tokens)
     scope = data.get("guarantor_scope")
     route = _route(review.practice, review.office, review.proposer_roster, review.subject_party, scope=scope,
-                   proposer_role=review.proposer_role if scope is not None else None)
+                   proposer_role=review.proposer_role, proposer_office=data["proposer_office"])
     if actor.roster_id not in {review.proposer_roster, route.owner}:
         raise ApiFault(404, "not_found")
     if actor.roster_id != route.owner or route.mode not in {"independent", "one_person"}:

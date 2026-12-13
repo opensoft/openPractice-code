@@ -1,5 +1,6 @@
 """Registry own-record review rules with synthetic roster evidence."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -52,11 +53,11 @@ class OwnRecordAuthorityTests(TestCase):
             reviews.guarantors, "affected_parties", return_value={"staff-party"},
         ), patch.object(reviews.same_person, "protected_members", return_value={"staff-party"}):
             route = reviews._route("practice", "office", "staff", "staff-party",
-                                   scope={"patient": "staff-party"}, proposer_role="practice_manager")
+                                   scope={"patient": "staff-party"}, proposer_role="practice_manager", proposer_office=None)
             self.assertEqual(route.mode, "awaiting_accountant")
             with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
                 reviews._route("practice", "office", "staff", "staff-party",
-                               scope={"patient": "staff-party"}, proposer_role="office_staff")
+                               scope={"patient": "staff-party"}, proposer_role="office_staff", proposer_office=None)
 
     def test_guarantor_proposal_cannot_move_to_another_recorded_role(self):
         review = SimpleNamespace(practice="practice", proposal_event="event", name="review", patient="patient",
@@ -65,11 +66,121 @@ class OwnRecordAuthorityTests(TestCase):
         data = {"proposed_action": {}, "guarantor_scope": {}, "proposer_roster": "staff", "proposer_role": "verified-role"}
         tokens = Mock()
         tokens.fingerprint.return_value = "digest"
-        with patch.object(reviews.audit, "read_event_after", return_value=data):
+        with patch.object(reviews.audit, "read_own_proposal", return_value=(data, None)):
             with self.assertRaisesRegex(reviews.audit.AuditUnavailable, "authority failed verification"):
                 reviews._proposal_data(review, tokens)
             review.proposer_role = "verified-role"
-            self.assertEqual(reviews._proposal_data(review, tokens), data)
+            self.assertEqual(reviews._proposal_data(review, tokens), {**data, "proposer_office": None})
+
+    def test_coverage_reads_the_original_actor_and_role_from_the_signed_event(self):
+        review = SimpleNamespace(practice="practice", proposal_event="event", name="review", patient="patient",
+                                 subject_party="party", purpose=None, intent_digest="digest",
+                                 proposer_roster="staff", proposer_role="front_desk")
+        tokens = Mock()
+        tokens.fingerprint.return_value = "digest"
+        data = {"proposed_action": {}, "subject_role": "patient"}
+        with patch.object(reviews.audit, "read_own_proposal", return_value=(data, None)) as read:
+            self.assertEqual(reviews._proposal_data(review, tokens), {**data, "proposer_office": None})
+        read.assert_called_once_with(review)
+
+    def test_coverage_uses_the_same_practice_role_as_the_proposal(self):
+        bindings = [SimpleNamespace(name="staff", user="user", party_id="self", actor_kind="human",
+                                    sponsor_roster=None)]
+        grants = [SimpleNamespace(roster_binding="staff", role=role, office=office, capability=reviews.CAPABILITY)
+                  for role, office in (("front_desk", "office"), ("manager", None))]
+        db = Mock()
+        db.get_values.side_effect = lambda kind, *a, **kw: {
+            "Registry Roster Binding": bindings, "Registry Staff Grant": grants, "User": [("user",)],
+        }[kind]
+        with patch.object(reviews, "frappe", SimpleNamespace(db=db)), patch.object(
+            reviews.same_person, "protected_members", return_value={"self"},
+        ):
+            route = reviews._route("practice", "office", "staff", "self", proposer_role="manager", proposer_office=None)
+            self.assertEqual(route.mode, "awaiting_accountant")
+            grants.pop()
+            with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+                reviews._route("practice", "office", "staff", "self", proposer_role="manager", proposer_office=None)
+
+    def test_coverage_queue_detail_and_commit_recheck_the_original_role(self):
+        review = SimpleNamespace(name="review", practice="practice", office="office", patient="patient",
+                                 state="pending", revision="rev", due_at=reviews.review_due(), purpose=None,
+                                 proposer_roster="staff", proposer_role="front_desk", subject_party="covered-party")
+        actor = SimpleNamespace(practice_id="practice", office_id="office", roster_id="staff", role="front_desk")
+        api = Mock()
+        api.get_all.return_value = [review]
+        apply_change = Mock()
+        with (
+            patch.object(reviews, "frappe", api),
+            patch.object(reviews, "authority_roster") as roster,
+            patch.object(reviews.audit, "own_review_offices", return_value={"review": None}),
+            patch.object(reviews.same_person, "protected_members", return_value={"covered-party"}),
+            patch.object(reviews, "_subject", return_value={"active": True, "revision": "revision"}),
+            patch.object(reviews, "_proposal_data", return_value={
+                "subject_role": "patient", "proposer_office": None, "proposed_action": {"expected_revision": "revision"},
+            }),
+            patch.object(reviews.audit, "record_event"),
+            patch.object(reviews, "_command", return_value={}),
+            patch.object(reviews, "create_accountant_notice") as notice,
+            patch.object(reviews, "finish_review") as finish,
+        ):
+            for changed in (replace(PROPOSER, act_role="manager"), replace(PROPOSER, act_office="office")):
+                roster.return_value = [changed, ACCOUNTANT]
+                actor.role = changed.act_role
+                actor.office_id = changed.act_office
+                items = reviews.list_coverage_reviews(actor, after=None, request_id="list")["items"]
+                self.assertEqual([row["can_decide"] for row in items], [False])
+                with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+                    reviews.read_review(review, actor, tokens=Mock(), request_id="read")
+                with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+                    reviews.decide_review(review, actor, tokens=Mock(), revision="rev", decision="approve",
+                                          request_id="approve", apply_change=apply_change)
+                apply_change.assert_not_called()
+                notice.assert_not_called()
+                finish.assert_not_called()
+            roster.return_value = [PROPOSER, ACCOUNTANT]
+            actor.role, actor.office_id = PROPOSER.act_role, None
+            reviews.decide_review(review, actor, tokens=Mock(), revision="rev", decision="approve",
+                                  request_id="retry", apply_change=apply_change)
+            apply_change.assert_called_once()
+            notice.assert_called_once()
+            finish.assert_called_once()
+
+    def test_open_retry_is_bound_to_original_role_and_office(self):
+        patient = {"active": True, "patient_id": "pat", "party_id": "party", "office_id": "office",
+                   "practice_id": "practice"}
+        prior = SimpleNamespace(name="review", revision="rev", state="pending", purpose=None, owner_roster="staff",
+                                proposer_role="front_desk", intent_digest="digest", route="one_person",
+                                due_at=reviews.review_due())
+        api, tokens = Mock(), Mock()
+        tokens.fingerprint.return_value = "digest"
+        api.db.get_value.return_value = prior
+        actor = SimpleNamespace(roster_id="staff", party_id="party", role="front_desk", office_id="office")
+
+        def retry():
+            return reviews.open_review(patient, actor, {}, {"fact_kind": "coverage"}, tokens=tokens,
+                                       key="same-request", request_id="replay")
+
+        with (
+            patch.object(reviews, "frappe", api),
+            patch.object(reviews.same_person, "protected_members", return_value={"party"}),
+            patch.object(reviews.audit, "own_review_offices", return_value={"review": "office"}),
+        ):
+            for role, office in (("manager", "office"), ("front_desk", None)):
+                actor.role, actor.office_id = role, office
+                with self.assertRaisesRegex(reviews.ApiFault, "idempotency_conflict"):
+                    retry()
+            actor.role, actor.office_id = "front_desk", "office"
+            self.assertEqual(retry()["review_id"], "review")
+            api.get_doc.assert_not_called()
+
+    def test_patient_proposal_needs_accountant_if_only_staff_member_holds_the_grant(self):
+        route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK])
+        self.assertEqual(route.mode, "awaiting_accountant")
+        self.assertFalse(reviews._can_decide(route, PROPOSER))
+        route = route_own_review(PROPOSER, [PROPOSER, FRONT_DESK, ACCOUNTANT])
+        self.assertEqual((route.mode, route.accountant), ("one_person", ACCOUNTANT.roster_id))
+        self.assertTrue(reviews._can_decide(route, PROPOSER))
+        self.assertFalse(reviews._can_decide(route, ACCOUNTANT))
 
     def test_another_eligible_human_owns_the_review_even_if_an_accountant_exists(self):
         route = route_own_review(PROPOSER, [PROPOSER, REVIEWER, ACCOUNTANT])
@@ -131,6 +242,9 @@ class OwnRecordAuthorityTests(TestCase):
         )
         self.assertEqual((confirming_own_authority.mode, confirming_own_authority.owner),
                          ("independent", REVIEWER.roster_id))
+        self.assertFalse(reviews._can_decide(confirming_own_authority, representative))
+        self.assertTrue(reviews._can_decide(confirming_own_authority, REVIEWER))
+        self.assertFalse(reviews._can_decide(confirming_own_authority, ACCOUNTANT))
         route = route_own_review(PROPOSER, [PROPOSER, representative, REVIEWER, ACCOUNTANT],
                                  excluded_parties={"representative-party"})
         self.assertEqual((route.mode, route.owner), ("independent", REVIEWER.roster_id))

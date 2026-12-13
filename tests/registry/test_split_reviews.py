@@ -16,6 +16,7 @@ with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict(
 ):
     charges = import_module("open_practice.registry.charge_reconciliation")
     split = import_module("open_practice.registry.split_reviews")
+    retirement = import_module("open_practice.registry.duplicate_retirement")
 
 
 class SplitPairTests(TestCase):
@@ -60,6 +61,67 @@ class SplitPairTests(TestCase):
             supplied["charge_policy"] = "return_for_finalization"
         affected["charge_history_status"] = "ready"
         self.assertEqual(split._disposition(request, affected), supplied)
+
+    def test_only_approved_retirements_crossing_the_split_are_selected_in_either_direction(self):
+        forward = SimpleNamespace(party_a="a", party_b="c")
+        reverse = SimpleNamespace(party_a="d", party_b="b")
+        rows = [forward, SimpleNamespace(party_a="a", party_b="b"), reverse,
+                SimpleNamespace(party_a="c", party_b="d")]
+        with patch.object(retirement.frappe.db, "get_values", return_value=rows) as query:
+            actual = retirement.crossing_retirements("office-practice", {"a", "b"}, {"c", "d"})
+        self.assertEqual(actual, [forward, reverse])
+        self.assertEqual(query.call_args.args[1], {
+            "practice": "office-practice", "state": "approved", "kind": "duplicate_retirement",
+            "party_a": ["in", ["a", "b", "c", "d"]], "party_b": ["in", ["a", "b", "c", "d"]],
+        })
+        self.assertTrue(query.call_args.kwargs["for_update"])
+
+    def test_retirement_compares_signed_role_ownership_and_requires_relationship_evidence(self):
+        review = SimpleNamespace(name="prior", practice="scope", party_a="a", party_b="b", decision_event="signed")
+        roles = [SimpleNamespace(name="old", party="a"), SimpleNamespace(name="staying", party="b")]
+        action = {"duplicate_patient_id": "old", "staying_patient_id": "staying", "effective_on": "2025-05-06"}
+        saved = {"action": action, "relationship_work": "work"}
+        receipt = dict(action, relationship_work_id="work", status="approved", reason_code="duplicate", review_id="prior")
+        with patch.object(retirement, "_read_proposal", return_value=saved), patch.object(
+            retirement.audit, "read_event_after", return_value={"receipt": receipt},
+        ) as audit_read, patch.object(retirement, "_work_state", return_value="open") as state:
+            self.assertEqual(retirement.split_retirement(review, roles, None), {
+                "review_id": "prior", "retired_party_id": "a", "effective_on": "2025-05-06",
+                "relationship_state": "open",
+            })
+            audit_read.assert_called_once_with("scope", "signed", action="retire_duplicate",
+                                               subjects=["prior", "old", "staying", "work"])
+            for which in ("work_missing", "work_unknown", "changed_receipt", "different_patient"):
+                state.return_value = {"work_missing": None, "work_unknown": "unknown"}.get(which, "resolved")
+                receipt["relationship_work_id"] = "other" if which == "changed_receipt" else "work"
+                with self.assertRaises(ApiFault) as refusal:
+                    retirement.split_retirement(review, roles[1:] if which == "different_patient" else roles, None)
+                self.assertEqual(refusal.exception.code, "action_held")
+
+    def test_retirement_requires_an_explicit_decision_for_each_signed_review(self):
+        affected = {"contact_reviews": [], "role_holds": [], "charge_work": [],
+                    "retirement_work": [{"review_id": "first"}, {"review_id": "second"}]}
+        first = {"review_id": "first", "decision": "preserve_and_recheck"}
+        second = {**first, "review_id": "second"}
+        for decision, policy in (("retain", "retain"), ("release", "apply_remaining")):
+            supplied = {"contact_work": [], "role_work": [], "contact_policy": "keep_for_recheck",
+                        "role_policy": "recheck_registration", "charge_policy": "retain",
+                        "restriction_policy": policy}
+            payload = {"decision": decision, "dispositions": supplied}
+            for entries in (None, [], [first], [first, first], [first, dict(second, review_id="other")]):
+                if entries is not None:
+                    supplied["retirement_work"] = entries
+                with self.assertRaises(ApiFault) as refusal:
+                    split._disposition(payload, affected)
+                self.assertEqual(refusal.exception.code, "incomplete_disposition")
+            for invalid in ("first", [first, "second"], [first, dict(second, decision="reactivate")],
+                            [first, dict(second, notes="unexpected")]):
+                supplied["retirement_work"] = invalid
+                with self.assertRaises(ApiFault) as refusal:
+                    split._disposition(payload, affected)
+                self.assertEqual(refusal.exception.code, "invalid_request")
+            supplied["retirement_work"] = [second, first]
+            self.assertEqual(split._disposition(payload, affected), supplied)
 
     def test_alternate_path_creates_no_crossing_pairs(self):
         self.assertEqual(separated_pairs({"a", "b", "c"}, {"a", "b", "c"}), [])

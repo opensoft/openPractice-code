@@ -230,6 +230,39 @@ def _work_state(practice, saved):
     }, "state", for_update=True)
 
 
+def crossing_retirements(practice, first, second):
+    """Only signed retirements whose two parties were separated by this split."""
+    parties = sorted(first | second)
+    rows = frappe.db.get_values(REVIEW, {
+        "practice": practice, "kind": KIND, "state": "approved",
+        "party_a": ["in", parties], "party_b": ["in", parties],
+    }, ["name", "practice", "party_a", "party_b", "proposal_event", "decision_event", "intent_digest"],
+        as_dict=True, order_by="name asc", for_update=True)
+    return [row for row in rows if (row.party_a in first) != (row.party_b in first)]
+
+
+def split_retirement(review, patients, tokens):
+    """Verify the decision without projecting retirement evidence into the split UI."""
+    saved = _read_proposal(review, tokens)
+    action = saved["action"]
+    duplicate, staying = action["duplicate_patient_id"], action["staying_patient_id"]
+    roles = {row.name: row.party for row in patients}
+    if (roles.get(duplicate), roles.get(staying)) != (review.party_a, review.party_b):
+        raise ApiFault(409, "action_held")
+    receipt = audit.read_event_after(
+        review.practice, review.decision_event, action="retire_duplicate",
+        subjects=[review.name, duplicate, staying, saved["relationship_work"]],
+    )["receipt"]
+    state = _work_state(review.practice, saved)
+    expected = {"review_id": review.name, "status": "approved", "reason_code": "duplicate",
+                "duplicate_patient_id": duplicate, "staying_patient_id": staying,
+                "relationship_work_id": saved["relationship_work"], "effective_on": action["effective_on"]}
+    if state not in ("open", "resolved") or any(receipt.get(key) != value for key, value in expected.items()):
+        raise ApiFault(409, "action_held")
+    return {"review_id": review.name, "retired_party_id": review.party_a,
+            "effective_on": action["effective_on"], "relationship_state": state}
+
+
 def _parallel_reviews(review, route, offices, affected, edges):
     # Each party has one unique patient role. Only pending retirement requests
     # for these two parties can share the refused decision's relationship work.

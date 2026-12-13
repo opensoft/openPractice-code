@@ -693,6 +693,15 @@ void main() {
                 'affected_work': {
                   'contact_work': ['synthetic-contact-hold'],
                   'role_work': ['synthetic-role-hold'],
+                  if (returnChargeWork)
+                    'retirement_work': [
+                      {
+                        'review_id': 'synthetic-prior-retirement',
+                        'retired_party_id': 'synthetic-party-a',
+                        'effective_on': '2025-03-11',
+                        'relationship_state': 'open',
+                      },
+                    ],
                   'charge_work': ['synthetic-charge-hold'],
                 },
               });
@@ -725,6 +734,26 @@ void main() {
             findsOneWidget,
           );
           await tap(tester, 'Return the listed charge work to finalization');
+          expect(find.textContaining('2025-03-11'), findsOneWidget);
+          for (final label in [
+            'Release pair protections',
+            'Keep pair protections',
+          ]) {
+            expect(
+              tester
+                  .widget<ButtonStyleButton>(
+                    find.ancestor(
+                      of: find.text(label),
+                      matching: find.byWidgetPredicate(
+                        (widget) => widget is ButtonStyleButton,
+                      ),
+                    ),
+                  )
+                  .onPressed,
+              isNull,
+            );
+          }
+          await tap(tester, 'Keep the retirement and recheck the relationship');
         } else {
           expect(
             find.textContaining('Charge history is unavailable'),
@@ -746,6 +775,13 @@ void main() {
           'restriction_policy': 'apply_remaining',
           'contact_policy': 'keep_for_recheck',
           'role_policy': 'recheck_registration',
+          if (returnChargeWork)
+            'retirement_work': [
+              {
+                'review_id': 'synthetic-prior-retirement',
+                'decision': 'preserve_and_recheck',
+              },
+            ],
           'charge_work': ['synthetic-charge-hold'],
           'charge_policy': returnChargeWork
               ? 'return_for_finalization'

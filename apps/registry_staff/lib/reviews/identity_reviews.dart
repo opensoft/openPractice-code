@@ -295,6 +295,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
   bool busy = true;
   bool confirmed = false;
   bool returnChargeWork = false;
+  final reviewedRetirements = <String>{};
   final evidence = TextEditingController();
   var retirementKey = newRequestKey();
 
@@ -337,6 +338,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         details = null;
         confirmed = false;
         returnChargeWork = false;
+        reviewedRetirements.clear();
         evidence.clear();
         error = switch (failure.code) {
           'stale_revision' || 'refresh_search' || 'incomplete_disposition' =>
@@ -361,6 +363,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     if (!mounted) return;
     setState(() {
       details = row;
+      reviewedRetirements.clear();
       if (retirement) retirementKey = newRequestKey();
       confirmed = false;
       returnChargeWork = false;
@@ -422,6 +425,11 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
           'restriction_policy': release ? 'apply_remaining' : 'retain',
           'contact_policy': 'keep_for_recheck',
           'role_policy': 'recheck_registration',
+          if (reviewedRetirements.isNotEmpty)
+            'retirement_work': [
+              for (final id in reviewedRetirements)
+                {'review_id': id, 'decision': 'preserve_and_recheck'},
+            ],
           if (chargeWork.isNotEmpty) 'charge_work': chargeWork,
           'charge_policy': release && returnChargeWork
               ? 'return_for_finalization'
@@ -494,6 +502,36 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         : 'Link ended. An active path still connects these records.';
   }
 
+  Widget _retirementDecision(
+    Record action,
+    List<Record> parties,
+    bool enabled,
+  ) {
+    final id = action['review_id'] as String;
+    final retired = parties.singleWhere(
+      (party) => party['party_id'] == action['retired_party_id'],
+    );
+    final state = action['relationship_state'] == 'open' ? 'open' : 'resolved';
+    return CheckboxListTile(
+      value: reviewedRetirements.contains(id),
+      title: const Text('Keep the retirement and recheck the relationship'),
+      subtitle: Text(
+        '${patientName(retired)} was retired on ${action['effective_on']} '
+        '(review ${_shortRef(id)}). Relationship review is $state. '
+        'This decision leaves both patient records unchanged.',
+      ),
+      onChanged: !enabled || busy
+          ? null
+          : (value) => setState(() {
+              if (value == true) {
+                reviewedRetirements.add(id);
+              } else {
+                reviewedRetirements.remove(id);
+              }
+            }),
+    );
+  }
+
   List<Widget> _comparison(Record row) {
     final canDecide =
         row['can_decide'] == true &&
@@ -501,6 +539,10 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         receipt == null;
     final affected = row['affected_work'] as Record?;
     final chargeWork = affected?['charge_work'] as List? ?? const [];
+    final retirements = _rows(affected, 'retirement_work');
+    final retirementPending = retirements.any(
+      (entry) => !reviewedRetirements.contains(entry['review_id']),
+    );
     final history = row['charge_history_status'];
     final canReturnCharges = history == null || history == 'ready';
     return [
@@ -543,6 +585,8 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         Text(
           'Registration holds kept for recheck · ${(affected['role_work'] as List).length}',
         ),
+        for (final action in retirements)
+          _retirementDecision(action, _rows(row, 'parties'), canDecide),
         if (row['charge_state'] == 'held') const Text('Charge protection held'),
         if (chargeWork.isNotEmpty)
           Text('Charge reviews · ${chargeWork.length}'),
@@ -598,6 +642,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
               onPressed:
                   busy ||
                       !confirmed ||
+                      retirementPending ||
                       (split && !_reference.hasMatch(evidence.text.trim()))
                   ? null
                   : () => _decide(split ? 'release' : 'approve'),
@@ -612,7 +657,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
               ),
             ),
             OutlinedButton(
-              onPressed: busy
+              onPressed: busy || retirementPending
                   ? null
                   : () => _decide(split ? 'retain' : 'reject'),
               child: Text(

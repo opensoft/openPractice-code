@@ -78,7 +78,12 @@ def record_ending(actor, edge, review_id, event_id, reason, *, request_id):
     if not pairs:
         audit.record_held_work(actor, work, request_id=request_id)
         return revision, None
+    from . import duplicate_retirement
+
     affected = _affected_registry_work(practice, first | second)
+    affected["retirement_reviews"] = [
+        row.name for row in duplicate_retirement.crossing_retirements(practice, first, second)
+    ]
 
     item = frappe.get_doc({
         "doctype": REVIEW, "practice": practice, "edge": edge.name, "ending_review": review_id,
@@ -219,6 +224,12 @@ def _pair_comparison(actor, case, pair, parties, patients, tokens):
                 "birth_date": str(row.birth_date) if row.birth_date else None} for row in rows]
     affected = _affected_registry_work(case.practice, parties)
     _authorize_offices(actor.practice_id, affected["work_offices"])
+    from . import duplicate_retirement
+
+    retirements = duplicate_retirement.crossing_retirements(case.practice, {pair.party_a}, {pair.party_b})
+    affected["retirement_work"] = [
+        duplicate_retirement.split_retirement(review, patients, tokens) for review in retirements
+    ]
     affected["charge_work"], history = charge_reconciliation.pair_work(case.practice, patients)
     if history is not None:
         affected["charge_history_status"] = history
@@ -270,7 +281,7 @@ def read_review(payload, practice, request_id, *, tokens):
     return {
         **_summary(case, tokens), **_pair_summary(pair), "parties": details,
         "affected_work": {"contact_work": affected["contact_reviews"], "role_work": affected["role_holds"],
-                          "charge_work": affected["charge_work"]},
+                          "charge_work": affected["charge_work"], "retirement_work": affected["retirement_work"]},
         "charge_history_status": affected.get("charge_history_status"),
         "restriction_codes": affected["restriction_codes"],
         "can_decide": can_decide,
@@ -280,10 +291,24 @@ def read_review(payload, practice, request_id, *, tokens):
     }
 
 
+def _check_retirements(entries, retirements):
+    if not isinstance(entries, list):
+        raise ApiFault(400, "invalid_request")
+    reviewed = []
+    for entry in entries:
+        closed_fields(entry, {"review_id", "decision"})
+        if entry["decision"] != "preserve_and_recheck":
+            raise ApiFault(400, "invalid_request")
+        reviewed.append(opaque_id(entry["review_id"]))
+    if sorted(reviewed) != sorted(item["review_id"] for item in retirements):
+        raise ApiFault(409, "incomplete_disposition")
+
+
 def _disposition(payload, affected):
     supplied = payload["dispositions"]
     closed_fields(supplied, {"contact_work", "role_work", "restriction_policy",
-                            "contact_policy", "role_policy", "charge_policy"}, {"charge_work"})
+                            "contact_policy", "role_policy", "charge_policy"}, {"charge_work", "retirement_work"})
+    _check_retirements(supplied.get("retirement_work", []), affected.get("retirement_work", []))
     releasing = payload["decision"] == "release"
     policy = "apply_remaining" if releasing else "retain"
     charge_policy = supplied["charge_policy"]
@@ -355,6 +380,7 @@ def decide_review(payload, practice, request_id, *, tokens):
         reason_code=payload["reason_code"], after={
             "receipt": receipt, "evidence_ref": evidence_ref, "comparison_basis": basis,
             "instruction_versions": affected["instruction_versions"], "dispositions": dispositions,
+            "retirement_work": affected["retirement_work"],
         },
     )
     before = {}

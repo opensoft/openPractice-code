@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import threading
@@ -6,7 +7,8 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 
 from .sandbox import Handler, MAX_BYTES, example, simulate
-from .x837p import parse
+from .synthetic import TEST_SUBSCRIBERS, synthetic_claim, synthetic_interchange
+from .x837p import build, parse
 
 
 class SandboxTest(unittest.TestCase):
@@ -40,6 +42,23 @@ class SandboxTest(unittest.TestCase):
         results = simulate(edi)["claim_ack"]["claims"]
         self.assertEqual(len(results), 25)
         self.assertTrue(all(claim["status"] == "accepted" for claim in results))
+
+    def test_original_260_member_roster_still_replays(self):
+        # Digest of the original (member, given name, surname, DOB) rows, sorted by member.
+        historical = [
+            (member, row["first"].removeprefix("DEMO-"), row["last"], row["dob"])
+            for member, row in sorted(TEST_SUBSCRIBERS.items())
+        ]
+        encoded = json.dumps(historical, separators=(",", ":")).encode("ascii")
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         "43e4bfe736aaca21a5af426dbd64d9ed3002099a316d02a7935af866da04b02e")
+        for member, given, _, _ in historical:
+            with self.subTest(member=member):
+                lines = [{"cpt": "G0008", "charge": 30, "date": "20261120"}]
+                claim = synthetic_claim(member, "CLAB-REPLAY", lines)
+                claim["patient"]["first"] = given
+                original = build(synthetic_interchange([claim])).encode("ascii")
+                self.assertTrue(simulate(original)["accepted"])
 
     def test_demo_given_names_and_historical_replays(self):
         current = example("accepted-25.837")

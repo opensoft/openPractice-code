@@ -8,10 +8,10 @@ chart pointer or journal is selected by the browser.
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
-import json
 
 from open_practice.billing import _payer_sex
 from open_practice.claim_follow_up import Submission
+from open_practice.frozen_837p import load_frozen_json
 from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import get_test_subscriber
 from open_practice.mock_openchart import _linked_patient, read_mock_billing_facts, read_mock_source
@@ -155,7 +155,13 @@ def before_upload(batch, *, portal_reference=None):
             frappe.throw("The recorded transmission does not match this submission.")
         yield
         return
-    commitment = json.loads(batch.frozen_billing).get(STAMP)
+    try:
+        frozen = load_frozen_json(batch.frozen_billing)
+    except ValueError:
+        frappe.throw(HELD)
+    if not isinstance(frozen, dict):
+        frappe.throw(HELD)
+    commitment = frozen.get(STAMP)
     if not commitment:
         if frappe.db.exists("OpenPractice Billing Case", {"claim_batch": batch.name, STAMP: ["is", "set"]}):
             frappe.throw(HELD)

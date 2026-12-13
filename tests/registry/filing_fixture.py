@@ -3,6 +3,7 @@
 from dataclasses import asdict
 import json
 
+from open_practice.frozen_837p import load_frozen_json
 from open_practice.registry.filing_review import FilingVisit
 from ehr_link_fixture import LinkJournal
 
@@ -117,7 +118,7 @@ class FilingJournal(LinkJournal):
         self.db.execute("INSERT INTO releases VALUES (?,?)", (ref, json.dumps(data)))
 
     def billing(self, ref):
-        return json.loads(self._one("SELECT body FROM releases WHERE id=?", ref))
+        return load_frozen_json(self._one("SELECT body FROM releases WHERE id=?", ref))
 
     def move(self, transition):
         thread = self.filing_thread(transition["thread_id"])

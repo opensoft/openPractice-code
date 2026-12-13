@@ -519,6 +519,7 @@ class FilingTests(TestCase):
         release = json.loads(body)
         invalid = {
             "invalid JSON": "{",
+            "duplicate field": '{"segments":["SYNTHETIC"],' + body[1:],
             "invalid pointer": json.dumps({**release, "snapshot": []}),
             "unexpected field": json.dumps({**release, "patient": "SYNTHETIC"}),
             "wrong metadata": json.dumps({**release, "registry_scope": []}),

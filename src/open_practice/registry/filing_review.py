@@ -7,7 +7,6 @@ link, work, alerts and both frozen records together. No HTTP route or sender.
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-import json
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -15,7 +14,7 @@ from cryptography.fernet import InvalidToken
 
 from open_practice import billing, manual_charge
 from open_practice.ehr_contract import load_validator
-from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+from open_practice.frozen_837p import freeze_837p, load_frozen_json, render_frozen_837p
 from .context import RegistryAccessDenied
 from .patients import parse_identity
 from .tokens import canonical_json
@@ -137,7 +136,7 @@ class FilingReview:
 
     def _open(self, purpose, key, value):
         try:
-            tag, ref, body = json.loads(self.tokens.cipher.decrypt(value))
+            tag, ref, body = load_frozen_json(self.tokens.cipher.decrypt(value))
         except (InvalidToken, ValueError, TypeError):
             raise ApiFault(409, "action_held") from None
         if (tag, ref) != (purpose, key):

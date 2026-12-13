@@ -11,7 +11,7 @@ from unittest.mock import patch
 from claimlab.x837p import parse, validate
 from open_practice.billing import build_test_batch, prepare_test_batch, validate_test_batch
 from open_practice.charting import read_billing_facts
-from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+from open_practice.frozen_837p import freeze_837p, load_frozen_json, render_frozen_837p
 from open_practice.mock_openchart import (
     desk_encounter_reference, read_mock_billing_facts, read_mock_response, registry_flu_encounter_reference,
 )
@@ -92,6 +92,11 @@ class FrozenSplitTest(TestCase):
         options = {"control_number": 121, "now": NOW}
         batch = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("01")], **options)
         self.billing, self.phi = freeze_837p(batch, **options)
+
+    def test_rejects_nested_duplicate_keys_and_excessive_nesting(self):
+        for raw in ('{"roster":{"key":"SYNTHETIC","key":"valid"}}', "[" * 2000 + "]" * 2000):
+            with self.assertRaisesRegex(ValueError, "^Invalid frozen record[.]$"):
+                load_frozen_json(raw)
 
     def test_rejects_protected_values_moved_into_billing_even_with_identical_bytes(self):
         # Replacing a gap with its value keeps the outbound digest unchanged.

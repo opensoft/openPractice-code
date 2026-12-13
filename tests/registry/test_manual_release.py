@@ -209,6 +209,32 @@ class ManualReleaseTests(TestCase):
         with self.assertRaises(PermissionError):
             self.draft()
 
+    def test_reconstruction_rejects_ambiguous_json_and_changed_office_scope(self):
+        self.draft()
+        self.submit()
+        self.release()
+        original = self.batch.frozen_billing
+        billing = json.loads(original)
+        unscoped = dict(billing)
+        del unscoped["registry_scope"]
+        for reason, raw in (
+            ("duplicate", '{"segments":["SYNTHETIC"],' + original[1:]),
+            ("escaped duplicate", r'{"\u0073egments":[],' + original[1:]),
+            ("shape", json.dumps({**billing, "registry_scope": {"patient": "SYNTHETIC"}})),
+            ("changed", json.dumps({**billing, "registry_scope": [["other", "office"]]})),
+            ("removed", json.dumps(unscoped)),
+        ):
+            with self.subTest(case=reason), patch.dict(self.batch, frozen_billing=raw):
+                with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                    self.batches._read_frozen_pair(self.batch)
+        phi = self.snapshot.frozen_phi
+        first = next(iter(json.loads(phi)))
+        duplicate = "{" + json.dumps(first) + ":null," + phi[1:]
+        with patch.dict(self.snapshot, frozen_phi=duplicate):
+            with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                self.download()
+        self.assertEqual(self.events, [])
+
     def test_replaced_or_removed_provenance_blocks_download_and_audit(self):
         self.draft()
         self.submit()

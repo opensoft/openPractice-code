@@ -1,5 +1,6 @@
 """Split the submission's ordered X12 elements and render the stored v1 format."""
 
+import json
 import re
 
 from claimlab import x837p
@@ -19,6 +20,20 @@ def _visible_v1(fields):
     if tag in CONTROL_SEGMENTS:
         return range(len(fields))
     return REDACTED_ELEMENTS.get(tag, {0})
+
+
+def load_frozen_json(raw):
+    """Reject ambiguous records before any duplicate field can disappear."""
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("Duplicate frozen field.")
+        return record
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique_fields)
+    except (RecursionError, TypeError, ValueError):
+        raise ValueError("Invalid frozen record.") from None
 
 
 def freeze_837p(data, *, control_number, now):

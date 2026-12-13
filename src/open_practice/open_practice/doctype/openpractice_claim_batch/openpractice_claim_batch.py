@@ -13,7 +13,7 @@ from open_practice import clinical_billing, manual_charge
 from open_practice.claim_follow_up import Submission
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
-from open_practice.frozen_837p import freeze_837p, render_frozen_837p, submitted_diagnoses
+from open_practice.frozen_837p import freeze_837p, load_frozen_json, render_frozen_837p, submitted_diagnoses
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX, compare_mock_diagnoses
 from open_practice.novitas_ack import MAX_REPORT_BYTES, correlate_acknowledgment, correlate_with_claims
 from open_practice.registry.context import RegistryAccessDenied
@@ -264,14 +264,21 @@ def _scope_digest(scope):
     return sha256(json.dumps(scope, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _valid_frozen_scope(scope, sealed):
+    return (isinstance(scope, list)
+            and all(isinstance(pair, (list, tuple)) and len(pair) == 2
+                    and all(isinstance(value, str) and value for value in pair) for pair in scope)
+            and (not sealed or sealed == _scope_digest(scope)))
+
+
 def _verified_offices(batch, snapshot_name, submission, sealed, legacy_lookup=None):
     if not batch.phi_snapshot_ref or snapshot_name != batch.phi_snapshot_ref or submission != batch.name:
         raise RegistryAccessDenied()
-    frozen = json.loads(batch.frozen_billing)
+    frozen = load_frozen_json(batch.frozen_billing)
     if not isinstance(frozen, dict):
         raise RegistryAccessDenied()
     scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch, legacy_lookup)
-    if not isinstance(scope, list) or (sealed and sealed != _scope_digest(scope)):
+    if not _valid_frozen_scope(scope, sealed):
         raise RegistryAccessDenied()
     # A complete legacy list lookup has already checked every case binding.
     # An explicit empty scope still needs an independent check.
@@ -281,9 +288,6 @@ def _verified_offices(batch, snapshot_name, submission, sealed, legacy_lookup=No
     }):
         raise RegistryAccessDenied()
     for pair in scope:
-        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
-                or not all(isinstance(value, str) and value for value in pair)):
-            raise RegistryAccessDenied()
         yield tuple(pair)
 
 
@@ -432,9 +436,11 @@ _BATCH_METADATA = {
 }
 
 
-def _check_billing_metadata(billing):
+def _check_billing_metadata(billing, sealed):
     if not isinstance(billing, dict):
         raise ValueError("Invalid frozen billing record.")
+    if ("registry_scope" in billing or sealed) and not _valid_frozen_scope(billing.get("registry_scope"), sealed):
+        raise ValueError("Invalid frozen registry scope.")
     for key in _BATCH_METADATA.intersection(billing):
         if key.endswith("_sha256") and not re.fullmatch(r"[0-9a-f]{64}", billing[key]):
             raise ValueError("Invalid frozen billing commitment.")
@@ -451,8 +457,8 @@ def _read_frozen_pair(batch, *, released=False):
     if snapshot.submission != batch.name:
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
-        billing = json.loads(batch.frozen_billing)
-        _check_billing_metadata(billing)
+        billing = load_frozen_json(batch.frozen_billing)
+        _check_billing_metadata(billing, snapshot.registry_scope_sha256)
         if ("clinical_snapshot_sha256" in billing
                 and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
             raise ValueError("The frozen clinical snapshot reference changed.")
@@ -468,7 +474,7 @@ def _read_frozen_pair(batch, *, released=False):
         if released:
             _check_approved_versions(batch, references)
             _check_manual_entries(batch, provenance)
-        return render_frozen_837p(billing, json.loads(snapshot.frozen_phi), metadata_keys=_BATCH_METADATA)
+        return render_frozen_837p(billing, load_frozen_json(snapshot.frozen_phi), metadata_keys=_BATCH_METADATA)
     except (ValueError, KeyError, TypeError):
         frappe.throw("The stored submission could not be reconstructed.")
 

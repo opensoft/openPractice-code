@@ -6,7 +6,7 @@ from unicodedata import normalize
 
 import frappe
 
-from open_practice import frappe_session_desk as desk
+from open_practice import frappe_session_desk as desk, signed_visits
 from open_practice.desk_billing import (
     BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers, unique_subscribers,
 )
@@ -212,7 +212,8 @@ def _apply_billing_status(sessions, practice, office):
     wrapped = [row for row in sessions if row["stage"] == "wrapped" and row["mode"] == "in-person"]
     if not wrapped:
         return
-    subscribers = {} if "ehr_exchange" in frappe.conf else registry_mock_subscribers(practice)
+    signed = "ehr_exchange" in frappe.conf
+    subscribers = registry_mock_subscribers(practice) if not signed or signed_visits.enabled(frappe.conf) else {}
     if not subscribers or not _can_read_patient(practice, office):
         # Scheduling alone grants no chart read. Do not disclose which visits have a link.
         config = frappe.conf.get("open_practice_novitas_registry")
@@ -232,7 +233,7 @@ def _apply_billing_status(sessions, practice, office):
         return
     cases = frappe.get_all(
         BILLING_CASE, filters={"source_appointment": ["in", [row["appointment_id"] for row in eligible]]},
-        fields=["name", "source_appointment", "claim_batch", "charge_source", "docstatus",
+        fields=["name", "source_appointment", "claim_batch", "charge_source", "docstatus", "chart_encounter_ref",
                 "manual_visit_ref", "subscriber_ref", "service_date", "registry_binding_sha256"],
     )
     by_appointment = {case.source_appointment: case for case in cases}
@@ -246,6 +247,23 @@ def _apply_billing_status(sessions, practice, office):
                 or (binding and binding != registry_binding_fingerprint(practice, row["patient_id"]))):
             row.update(ready_for_billing=False, billing_check_required=True)
             continue
+        if signed:
+            try:
+                encounter = signed_visits.mapped_encounter(
+                    visit, subscriber, row["day"], (practice, office, row["patient_id"]),
+                )
+            except ValueError:
+                row.update(ready_for_billing=False, billing_check_required=True)
+                continue
+            if case and (case.chart_encounter_ref != encounter or str(case.service_date) != str(row["day"])):
+                row.update(ready_for_billing=False, billing_check_required=True)
+                continue
+            if not case or case.docstatus == 0:
+                # Prepare is an explicit capability check. Listing never presumes final documentation.
+                row.update(ready_for_billing=False, billing_check_required=True)
+                check = (row["patient_id"], str(row["day"]), encounter)
+                pending.append((row, case, case and case.charge_source == "Manual", check))
+                continue
         if case and getattr(case, "charge_source", None) == "Manual" and case.docstatus == 1:
             row.update(manual_billing=True)
         elif not case or not case.claim_batch:
@@ -283,7 +301,8 @@ def _can_read_patient(practice, office):
 def prepare_mock_billing(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
     office, actor = _scope(payload, practice)
-    if "ehr_exchange" in frappe.conf or not registry_mock_subscribers(practice):
+    signed = "ehr_exchange" in frappe.conf
+    if (signed and not signed_visits.enabled(frappe.conf)) or not registry_mock_subscribers(practice):
         raise ApiFault(403, "permission_denied")
     authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
     visit = _visit(practice, office, opaque_id(payload["appointment_id"]))
@@ -297,7 +316,8 @@ def prepare_mock_billing(payload, practice, request_id):
         raise ApiFault(409, "action_held") from None
     audit.record_event(
         actor, action="prepare_mock_billing" if created else "read_mock_billing_case", request_id=request_id,
-        subjects=[visit.registry_patient, visit.name, case], reason_code="manual_charge" if manual else "mock_openchart",
+        subjects=[visit.registry_patient, visit.name, case],
+        reason_code="manual_charge" if manual else ("signed_chart" if signed else "mock_openchart"),
     )
     return {"billing_case_id": case}
 

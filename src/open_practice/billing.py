@@ -185,7 +185,7 @@ def _claim_from_facts(case, facts, *, today, roster, registry_identity):
         raise ValueError("Total claim charges exceed Medicare's limit.")
 
     pos = case.get("place_of_service") or ""
-    flu = (encounter_ref or "").startswith(FLU_ENCOUNTER_PREFIX)
+    flu = (encounter_ref or "").startswith(FLU_ENCOUNTER_PREFIX) or bool(registry_identity and case.get("source_appointment"))
     if is_manual:
         flu = flu or bool(case.get("source_appointment")) or pos in ("01", "60") or any(
             line["cpt"] == "G0008" for line in lines

@@ -72,7 +72,14 @@ def eligibility(case, config):
         if case.get("chart_encounter_ref") or visit.startswith("OC-MOCK-"):
             raise ValueError("A superbill on an unlinked site cannot identify a chart encounter.")
         return UNLINKED
-    if "ehr_exchange" not in config and config.get(MODE) == "linked" and case.get("chart_encounter_ref") == visit:
+    if config.get(MODE) == "linked" and case.get("chart_encounter_ref") == visit:
+        if "ehr_exchange" in config:
+            from .signed_visits import capability
+
+            _, supported = capability(case.get("source_appointment"), visit, subscriber, day)
+            if supported is False:
+                return UNSUPPORTED
+            raise ValueError("The linked chart now supports billing. Review the signed chart for this visit.")
         try:
             if mock_openchart.unsupported_visit(visit, config) == (subscriber, day):
                 return UNSUPPORTED

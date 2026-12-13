@@ -26,6 +26,41 @@ The initial QA run on December 12, 2026 used openPractice-code `9c9faa5` and ope
 
 The adapter suite uses a synthetic clinician source. The separate installed-site exercise below covers native billing, the outbox and cutover controls. Neither test grants permission to enable real clinical traffic. Qualify identity bindings, storage, retention, payload limits and recovery in the target environment before activation.
 
+## Manual charges on a signed test link (EB-17)
+
+The practice operator turns on `open_practice_manual_charge_entry = "linked"`
+only on the synthetic test site. Under the verified link, map each exact
+encounter from `encounters` in `billing_visits`. Use an explicit date from
+the authorized appointment. Never infer a visit from a day or patient alone.
+
+```json
+{
+  "billing_visits": {
+    "synthetic-encounter-1": {
+      "appointment_id": "visit-synthetic-1",
+      "service_date": "2026-11-20",
+      "practice_id": "practice-synthetic",
+      "office_id": "office-synthetic",
+      "patient_id": "patient-synthetic"
+    }
+  }
+}
+```
+
+These are private practice-side test identifiers. No change to either wire
+contract is required. On an unbooked test site without a registry, use only
+`service_date` under the exact encounter and enter that reference on the
+manual case. Keep the verified subscriber and encounter on the same link.
+
+On a wrapped registry visit, **Prepare flu test claim** checks support on
+demand. The list makes no chart calls. A signed negative capability opens an
+empty manual draft. Enter codes from clinician-signed documentation and
+confirm finality before saving charges. Each save and approval checks the
+capability again. A positive result routes a new visit to the signed chart
+and leaves service lines for the biller. Lack of diagnoses, a timeout, or
+an unsigned response never enables manual entry. Approved manual evidence
+remains manual after a capability change.
+
 ## Staff review of a signed correction (EB-15)
 
 Migrate the practice site before accepting signed corrections. The receipt and

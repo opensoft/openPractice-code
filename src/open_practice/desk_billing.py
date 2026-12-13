@@ -4,7 +4,7 @@ import json
 
 import frappe
 
-from open_practice import manual_charge
+from open_practice import manual_charge, signed_visits
 from open_practice.documentation import documentation_hold
 from open_practice.mock_openchart import (
     DESK_ENCOUNTER_PREFIX, REGISTRY_FLU_PREFIX, desk_encounter_reference, registry_flu_encounter_reference,
@@ -208,9 +208,15 @@ def validate_manual_source(case):
             raise ValueError("This encounter requires its original appointment.")
         return
     visit, subscriber = _registry_visit(case.source_appointment)
-    expected = case.source_appointment if manual_charge.unlinked(frappe.conf) else registry_flu_encounter_reference(
-        case.source_appointment, visit.day, visit.slot, subscriber,
-    )
+    if "ehr_exchange" in frappe.conf:
+        expected = signed_visits.mapped_encounter(
+            case.source_appointment, subscriber, visit.day,
+            (visit.registry_practice, visit.registry_office, visit.registry_patient),
+        )
+    elif manual_charge.unlinked(frappe.conf):
+        expected = case.source_appointment
+    else:
+        expected = registry_flu_encounter_reference(case.source_appointment, visit.day, visit.slot, subscriber)
     if (case.manual_visit_ref != expected or case.subscriber_ref != subscriber
             or str(case.service_date) != str(visit.day)):
         raise ValueError("The manual charge must match the wrapped visit.")
@@ -230,6 +236,9 @@ def registry_billing_path(source, day, slot, subscriber, case=None):
 
 def _current_registry_path(source, day, slot, subscriber):
     """Return the permitted route or the existing hold. A transport failure never enables entry."""
+    if "ehr_exchange" in frappe.conf:
+        ref, supported = signed_visits.capability(source, None, subscriber, day)
+        return None if supported else manual_charge.UNSUPPORTED, ref, None
     if manual_charge.unlinked(frappe.conf):
         return manual_charge.UNLINKED, None, None
     encounter = registry_flu_encounter_reference(source, day, slot, subscriber)
@@ -266,19 +275,29 @@ def _require_documentation(source, encounter):
 
 def prepare_registry_mock_billing(source, *, actor, request_id):
     """Use a scoped, locked booking and leave coverage and POS for biller review."""
-    if "ehr_exchange" in frappe.conf:
-        raise ValueError("This site uses a linked chart.")
+    signed = "ehr_exchange" in frappe.conf
+    if signed and not signed_visits.enabled(frappe.conf):
+        raise ValueError(signed_visits.HELD)
     visit, subscriber = _registry_visit(source)
     if case := frappe.db.get_value(BILLING_CASE, {"source_appointment": source},
                                    ("name", "chart_encounter_ref", "subscriber_ref", "charge_source",
                                     "manual_visit_ref", "service_date", "docstatus"),
                                    as_dict=True, for_update=True):
         is_manual = getattr(case, "charge_source", None) == "Manual"
-        if case.subscriber_ref != subscriber or (not is_manual and case.chart_encounter_ref !=
-                registry_flu_encounter_reference(source, visit.day, visit.slot, subscriber)):
+        if case.subscriber_ref != subscriber:
+            raise ValueError("The billing subscriber changed.")
+        if signed:
+            if str(case.service_date) != str(visit.day) or not case.chart_encounter_ref:
+                raise ValueError(signed_visits.HELD)
+            signed_visits.mapped_encounter(
+                source, subscriber, visit.day, (visit.registry_practice, visit.registry_office, visit.registry_patient),
+                encounter=case.chart_encounter_ref,
+            )
+        elif not is_manual and case.chart_encounter_ref != registry_flu_encounter_reference(
+                source, visit.day, visit.slot, subscriber):
             raise ValueError("The existing case no longer matches the synthetic billing handoff.")
         frappe.get_doc(BILLING_CASE, case.name).check_permission("read")
-        if is_manual and case.docstatus == 0:
+        if (is_manual or signed) and case.docstatus == 0:
             _, _, hold = registry_billing_path(source, visit.day, visit.slot, subscriber, case)
             if hold:
                 raise ValueError("Verify signed clinical documentation before preparing charges.")
@@ -302,6 +321,12 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
             charge_source="Manual", manual_visit_ref=encounter or source, subscriber_ref=subscriber,
             service_date=visit.day, charges=[],
         )
+    elif signed:
+        # Read the signed diagnosis on insert. No procedure or charge is inferred from an appointment.
+        case = frappe.get_doc(
+            doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
+            charge_source="Chart", subscriber_ref=subscriber, service_date=visit.day, charges=[],
+        )
     else:
         case = frappe.get_doc(
             doctype=BILLING_CASE, source_appointment=source, chart_encounter_ref=encounter,
@@ -314,8 +339,18 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
 
 
 def validate_mock_source(source, encounter_ref):
-    if source and "ehr_exchange" in frappe.conf:
-        raise ValueError("A rehearsal appointment cannot authorize a linked chart read.")
+    if "ehr_exchange" in frappe.conf:
+        if source:
+            visit, subscriber = _registry_visit(source)
+            if not encounter_ref:
+                raise ValueError(signed_visits.HELD)
+            signed_visits.mapped_encounter(
+                source, subscriber, visit.day, (visit.registry_practice, visit.registry_office, visit.registry_patient),
+                encounter=encounter_ref,
+            )
+            return subscriber, str(visit.day)
+        if signed_visits.requires_session(encounter_ref):
+            raise ValueError("Start this signed visit from its wrapped registry session.")
     if (encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         if not source or _registry_mock_encounter(source)[0] != encounter_ref:
             raise ValueError("The mock encounter does not match this registry appointment.")

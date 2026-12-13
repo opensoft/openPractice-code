@@ -46,14 +46,21 @@ class OpenPracticeBillingCase(Document):
             if source != "Chart" or any(self.get(k) for k in MANUAL_FIELDS):
                 raise ValueError("Chart cases cannot carry a manual entry.")
             self.manual_visit_ref = None
-            if not self.get("charges"):
+            if (self.is_new() and self.source_appointment and "ehr_exchange" in frappe.conf
+                    and self.flags.get("registry_handoff") is not REGISTRY_HANDOFF_CREATION):
+                frappe.throw("Start this case from the wrapped session.", frappe.PermissionError)
+            linked = validate_mock_source(self.source_appointment, self.chart_encounter_ref)
+            if not self.get("charges") and not (linked and self.docstatus == 0):
                 raise ValueError("A chart case requires service lines.")
-            validate_mock_source(self.source_appointment, self.chart_encounter_ref)
+            if linked and self.docstatus == 1 and (self.subscriber_ref, str(self.service_date)) != linked:
+                raise ValueError("The signed case must match the wrapped visit.")
         except ValueError as error:
             frappe.throw(str(error))
         if self.docstatus == 0:
             try:
                 facts, self.clinical_review_sha256 = clinical_billing.capture(self.as_dict())
+                if linked and (facts.subscriber_ref, str(facts.service_date)) != linked:
+                    raise ValueError("The signed chart does not match the wrapped visit.")
                 binding = registry_draft_binding(facts.subscriber_ref, facts.service_date) if "ehr_exchange" in frappe.conf else None
                 if previous and previous.registry_binding_sha256 and previous.registry_binding_sha256 != binding:
                     raise ValueError("The saved registry binding changed.")
@@ -88,7 +95,11 @@ class OpenPracticeBillingCase(Document):
             raise ValueError("The saved visit, subscriber, date and billing source are fixed.")
         self.manual_reason = reason
         self.claim_batch = self.synthetic_roster_sha256 = None
-        self.registry_binding_sha256 = self.registry_coverage_sha256 = None
+        self.registry_coverage_sha256 = None
+        binding = registry_draft_binding(self.subscriber_ref, self.service_date) if "ehr_exchange" in frappe.conf else None
+        if previous and previous.registry_binding_sha256 and previous.registry_binding_sha256 != binding:
+            raise ValueError("The saved registry binding changed.")
+        self.registry_binding_sha256 = binding
         if not self.manual_diagnoses and not self.get("charges") and self.docstatus == 0:
             # The wrapped session can create an empty draft, never a diagnosis or a service line.
             self.manual_actor = self.manual_at = self.manual_digest = None

@@ -66,9 +66,9 @@ class ClinicalChangeTests(TestCase):
         })
         self.trial.patients[SUBSCRIBER] = dict(
             self.trial.patients.pop("patient-1"), patient_id=SUBSCRIBER, birth_date="1950-01-01",
-            legal_name={"given": ["EXAMPLE"], "family": "PATIENT1"},
+            legal_name={"given": ["EXAMPLE"], "family": "DEMO-PATIENT1"},
         )
-        self.trial.chart.patients["OC-1"].update(name="EXAMPLE PATIENT1", birth_date="1950-01-01")
+        self.trial.chart.patients["OC-1"].update(name="EXAMPLE DEMO-PATIENT1", birth_date="1950-01-01")
         self.restart()
         self.db.db.executemany("INSERT INTO staff VALUES ('practice','office',?,?)",
                                [("registrar-1", 0), ("cover-1", 0), ("operator", 1)])
@@ -500,7 +500,7 @@ class ClinicalChangeTests(TestCase):
         self.stage()
         other_id = "BILLING-TEST-000002"
         self.trial.patients[other_id] = dict(self.trial.patients[SUBSCRIBER], patient_id=other_id,
-                                              legal_name={"given": ["EXAMPLE"], "family": "PATIENT2"})
+                                              legal_name={"given": ["EXAMPLE"], "family": "DEMO-PATIENT2"})
         view = self.links.preview({"mode": "create_new", "patient_id": other_id})
         other = self.links.confirm({"comparison": view["comparison"], "confirmed": True})["link_id"]
         peer = LinkedVisit(self.trial, other)

@@ -45,14 +45,14 @@ class ClinicalReleaseTests(TestCase):
         h.site.session.user = trial.user
         trial.patients[SUBSCRIBER] = dict(
             trial.patients.pop("patient-1"), patient_id=SUBSCRIBER, birth_date="1950-01-01",
-            legal_name={"given": ["EXAMPLE"], "family": "PATIENT1"},
+            legal_name={"given": ["EXAMPLE"], "family": "DEMO-PATIENT1"},
         )
         trial.chart = ChartDouble(chart.ISSUER, PATIENT)
         trial.chart.route = replace(trial.chart.route, practice_issuer="openpractice-test")
         self.link = chart._linked_patient(REF)
         target = self.link.ehr_patient[2]
         trial.chart.patients[target] = dict(trial.chart.patients.pop("OC-1"), id=target,
-                                            name="EXAMPLE PATIENT1", birth_date="1950-01-01")
+                                            name="EXAMPLE DEMO-PATIENT1", birth_date="1950-01-01")
         self.channels = {}
         self.restart()
         self.db.db.execute("INSERT INTO staff VALUES ('practice','office','registrar-1',0)")
@@ -162,6 +162,7 @@ class ClinicalReleaseTests(TestCase):
         h = self.h
         h.release()
         original = h.download()
+        self.assertIn(b"NM1*IL*1*DEMO-PATIENT1*EXAMPLE*", original)
         self.assertIn(b"SV1*HC:G0008", original)
         self.assertIn(b"HI*ABK:Z23", original)
         self.assertEqual(sha256(original).hexdigest(), h.batch.file_sha256)
@@ -280,6 +281,16 @@ class ClinicalReleaseTests(TestCase):
         with self.assertRaisesRegex(ValueError, "clinical"):
             self.h.release()
         self.assertIsNone(self.h.snapshot)
+
+    def test_legacy_rehearsal_name_is_not_an_alias_at_release(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+
+        self.approve()
+        self.trial.patients[SUBSCRIBER]["legal_name"]["family"] = LEGACY_DEMO_FAMILY
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.h.release()
+        self.assertIsNone(self.h.snapshot)
+        self.assertIsNone(self.h.batch.frozen_billing)
 
     def test_clinical_patient_must_still_match_the_synthetic_subscriber(self):
         self.approve()

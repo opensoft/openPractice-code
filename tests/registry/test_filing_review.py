@@ -49,7 +49,7 @@ class FilingTests(TestCase):
         })
         self.chart = self.trial.chart = ReviewChart("chart-test", LINK)
         self.trial.patients["patient-1"].update(
-            legal_name={"given": ["EXAMPLE"], "family": "PATIENT1"}, birth_date="1950-01-01",
+            legal_name={"given": ["EXAMPLE"], "family": "DEMO-PATIENT1"}, birth_date="1950-01-01",
         )
         self.chart.patients["OC-1"]["name"] = "Other Synthetic"
         self.settings = dict(FLU_SETTINGS)
@@ -447,7 +447,7 @@ class FilingTests(TestCase):
                     self.assertIsInstance(body, bytes)
                     self.assertTrue(urlsafe_b64encode(urlsafe_b64decode(body)) == body, table)
                     self.assertTrue(self.gate._open(*protected[table], body), table)
-                for marker in ("1950-01-01", "PATIENT1", "G0008", "Z23", "BILLING-TEST-", "two_identifiers"):
+                for marker in ("1950-01-01", "DEMO-PATIENT1", "G0008", "Z23", "BILLING-TEST-", "two_identifiers"):
                     self.assertFalse(marker in str(row), f"Unexpected private value in {table}")
         self.assertNotIn(self.visit.link, redacted[0])
         self.assertNotIn(self.visit.owner, redacted[0])

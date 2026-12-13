@@ -20,6 +20,8 @@ from open_practice.test_subscriber_roster import ApprovedSyntheticRoster, load_a
 
 
 NOW = datetime(2026, 11, 26, 10, 30)
+# Historical rehearsal value used only to reproduce frozen evidence from before PR-14.
+LEGACY_DEMO_FAMILY = "PATIENT1"
 # Format-only fixture for the private CSV loader. Never a payer approval.
 SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
 SYNTHETIC_ROSTER_CSV = (
@@ -252,9 +254,28 @@ class BillingTest(TestCase):
         payload = build_test_batch(street, [case], **options)
         self.assertIn(b"N3*100 BOX CANYON SYNTHETIC RD~", payload)
 
+    def test_rehearsal_names_mark_both_fields_and_preserve_historical_bytes(self):
+        options = {"control_number": 121, "now": NOW}
+        cases = [sample_case(i) for i in range(1, 26)]
+        payload = build_test_batch(SETTINGS, cases, **options)
+        people = [s for s in parse(payload.decode("ascii")) if s[:2] == ["NM1", "IL"]]
+        self.assertEqual([(s[9], s[3], s[4]) for s in people], [
+            (f"SYNTH{i:06d}", f"DEMO-PATIENT{i}", "EXAMPLE") for i in range(1, 26)
+        ])
+
+        historical = prepare_test_batch(SETTINGS, cases, **options)
+        for claim in historical["claims"]:
+            claim["patient"]["last"] = claim["patient"]["last"].removeprefix("DEMO-")
+        redacted, restricted = freeze_837p(historical, **options)
+        with patch("open_practice.billing.get_test_subscriber", side_effect=AssertionError("live lookup")):
+            restored = render_frozen_837p(redacted, restricted)
+        self.assertEqual(sha256(restored).hexdigest(),
+                         "a8a021ed5c5b9317442a6e861effc5c764c205c5e36f9c64b253cfe0462c8b27")
+
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_address_validation(self):
         options = {"control_number": 121, "now": NOW}
         data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["claims"][0]["patient"]["last"] = LEGACY_DEMO_FAMILY
         data["billing_provider"]["address"] = "P.O. BOX 200"
         billing, restricted = freeze_837p(data, **options)
 
@@ -266,6 +287,7 @@ class BillingTest(TestCase):
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_npi_validation(self):
         options = {"control_number": 121, "now": NOW}
         data = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("60")], **options)
+        data["claims"][0]["patient"]["last"] = LEGACY_DEMO_FAMILY
         data["claims"][0]["claim"]["rendering_provider"]["npi"] = "1111111111"
         billing, restricted = freeze_837p(data, **options)
         reconstructed = render_frozen_837p(billing, restricted)
@@ -287,6 +309,8 @@ class BillingTest(TestCase):
         reference = case["subscriber_ref"]
         payload = build_test_batch(FLU_SETTINGS, [case], registry_identities={reference: identity}, **options)
         self.assertIn(b"DMG*D8*19500101*F~", payload)
+        self.assertIn(b"NM1*IL*1*ROSTERTEST*EXAMPLE*", payload)
+        self.assertNotIn(b"DEMO-PATIENT", payload)
         for updated, problem in (
             ({"administrative_sex": "other"}, "administrative sex"),
             ({"administrative_sex": "unknown"}, "administrative sex"),

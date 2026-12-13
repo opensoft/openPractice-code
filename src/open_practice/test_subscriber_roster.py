@@ -77,7 +77,7 @@ def get_test_subscriber(subscriber_ref):
     number = match.group(1)
     return {
         "patient_first_name": "EXAMPLE",
-        "patient_last_name": f"PATIENT{int(number)}",
+        "patient_last_name": f"DEMO-PATIENT{int(number)}",
         "date_of_birth": "1950-01-01",
         "administrative_sex": "F",
         "address": "20 EXAMPLE AVE",

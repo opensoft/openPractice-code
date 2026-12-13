@@ -146,10 +146,10 @@ class Receiver:
                     scope TEXT, ref TEXT, issuer TEXT, event TEXT, successor TEXT, digest TEXT,
                     PRIMARY KEY(scope,ref,issuer,event));
                 CREATE TABLE IF NOT EXISTS withdrawal_targets(
-                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, digest TEXT, reason TEXT,
+                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, digest TEXT, reason TEXT, proof TEXT,
                     PRIMARY KEY(scope,ref,issuer,event));
                 CREATE TABLE IF NOT EXISTS withdrawal_choices(
-                    submission TEXT, charge TEXT, choice TEXT NOT NULL, reason TEXT NOT NULL,
+                    submission TEXT, charge TEXT, choice TEXT NOT NULL, reason TEXT NOT NULL, basis TEXT NOT NULL,
                     PRIMARY KEY(submission,charge));
                 CREATE TABLE IF NOT EXISTS correction_requests(
                     submission TEXT, charge TEXT, login TEXT, actor TEXT, upload_digest TEXT, work TEXT,
@@ -345,7 +345,7 @@ class Receiver:
         if message["message_type"] == CORRECT:
             index_correction(db, self.peer.scope, issuer, event, content, message["payload"])
         elif message["message_type"] == RETRACT:
-            index_withdrawal(db, self.peer.scope, issuer, event, content, message["payload"])
+            index_withdrawal(db, self.peer.scope, issuer, event, content, message["payload"], now.isoformat())
         return outcome
 
     def _apply(self, db, kind, payload):

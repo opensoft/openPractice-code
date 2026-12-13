@@ -6,7 +6,7 @@ import frappe
 
 from .claim_corrections import correction_work, requested_cases
 from .clinical_billing import REVIEW, STAMP, exchange_digest
-from .ehr_admission import locked, pair_id
+from .ehr_admission import locked
 from .ehr_history import fingerprint
 from .ehr_site import _require_evidence
 from .ehr_store import SiteLedger
@@ -63,16 +63,19 @@ def can_review(case):
     """Desk visibility hint only. Reauthorize and verify the frozen pair on POST."""
     try:
         cfg, uid, practice, office, reviewer = _route(case)
-        if cfg["links"][uid]["billing_access"] != "active":
-            return False
-        if frappe.db.sql("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (pair_id(cfg), uid)):
-            return False
         resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=office, capability="patient.read")
         actor = resolve_staff_actor(frappe.session.user, practice_id=practice, office_id=office, capability=REVIEW)
         if actor.roster_id != reviewer:
             return False
         batch = frappe.get_doc(BATCH, case.claim_batch)
         batch.check_permission("read")
+        # Scope is version independent. This local visibility hint never locks or contacts the chart.
+        peer = channel(cfg, uid, "2.0", dispatching=True)
+        if _access(peer) != "active" and not frappe.db.sql(
+            """SELECT 1 FROM ehr_evidence e JOIN ehr_withdrawal_targets t ON t.scope=e.scope AND t.ref=e.ref
+               WHERE e.scope=%s AND e.revision=%s LIMIT 1""", (peer.scope, case.chart_revision),
+        ):
+            return False
         return bool(batch.docstatus == 1 and batch.portal_reference and batch.file_sha256
                     and batch.file_sha256 == batch.upload_file_sha256 and batch.phi_snapshot_ref
                     and load_frozen_json(batch.frozen_billing).get("exchange_review_sha256"))
@@ -97,21 +100,30 @@ def _assignment(case, user):
     return cfg, uid, actor
 
 
+def _access(peer):
+    # The transport returns an ended state only with explicit historical entitlement.
+    state = peer.authorize()
+    if state not in ("active", "revoked", "superseded"):
+        raise RegistryAccessDenied()
+    return state
+
+
 @contextmanager
 def _reviewer(case, user):
     """Lock in the same order as release. Recheck authority before returning or committing."""
     cfg, uid, actor = _assignment(case, user)
     gate = locked(cfg)
     peer = channel(cfg, uid, gate.version())
-    peer.require("read")
+    access = _access(peer)
     _require_evidence(peer, case.chart_encounter_ref, case.chart_revision)
-    yield peer, actor
+    yield peer, actor, access
     frappe.only_for("OpenPractice Test Biller")
     frappe.only_for("OpenPractice Billing Evidence")
     case.check_permission("read")
     if require_staff_session() != user or _assignment(case, user) != (cfg, uid, actor):
         raise RegistryAccessDenied()
-    peer.require("read")
+    if _access(peer) != access:
+        raise RegistryAccessDenied()
     gate.current()
 
 
@@ -125,9 +137,10 @@ def review(case, work_id, action):
         batch = frappe.get_doc(BATCH, case.claim_batch, for_update=True)
         batch.check_permission("read")
         _binding(case, batch, _cases(batch))
-        with _reviewer(case, user) as (peer, actor):
+        with _reviewer(case, user) as (peer, actor, access):
             receipt = case_submission(case)
-            work = correction_work(db, peer, case, receipt, user, actor, work_id=work_id, action=action)
+            work = correction_work(db, peer, case, receipt, user, actor, work_id=work_id, action=action,
+                                   withdrawal_only=access != "active")
             batch.check_permission("read")
         if work is None:
             return {"status": "none"}
@@ -151,8 +164,8 @@ def assigned(receipt):
                 continue
             case = frappe.get_doc(CASE, name)
             _binding(case, batch, rows)
-            peer, actor = guards.enter_context(_reviewer(case, user))
-            work = correction_work(db, peer, case, receipt, user, actor)
+            peer, actor, access = guards.enter_context(_reviewer(case, user))
+            work = correction_work(db, peer, case, receipt, user, actor, withdrawal_only=access != "active")
             if not work or work["decision"] not in ("correct", "void"):
                 raise RegistryAccessDenied()
             result.append(dict(case=name, action=work["decision"], reason=work["reason"],

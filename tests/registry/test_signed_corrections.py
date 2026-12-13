@@ -241,6 +241,70 @@ class SignedCorrectionTests(TestCase):
         self.assertEqual(item["submitted"], ["Z23"])
         self.assertEqual(site.review()["actions"], [])
 
+    def test_saved_void_still_requires_accepted_receipt_and_target(self):
+        site = self.site_review(self.withdraw())
+        request = dict(work_id=site.review()["id"], action="void")
+        site.review(**request)
+        for table in ("receipts", "withdrawal_targets", "withdrawal_choices"):
+            with self.subTest(table=table):
+                site.conn.execute("SAVEPOINT retained")
+                site.conn.execute(f"DELETE FROM ehr_{table}")
+                with self.assertRaises(PermissionError):
+                    site.queue()
+                with self.assertRaises(PermissionError):
+                    site.review(**request)
+                site.conn.execute("ROLLBACK TO retained")
+                self.assertEqual(site.queue()[0]["action"], "void")
+        site.conn.execute("DELETE FROM ehr_correction_requests")
+        with self.assertRaises(PermissionError):
+            site.review()
+
+    def test_changed_valid_reason_or_date_is_refused_before_review(self):
+        self.send(self.withdraw())
+        self.sql("UPDATE withdrawal_targets SET reason='entered_in_error'")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+        self.sql("UPDATE withdrawal_targets SET reason='withdrawn'")
+        self.sql("UPDATE receipts SET accepted='2026-01-01T00:00:00+00:00'")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+
+    def test_historical_access_requires_a_withdrawal_and_never_reads_the_chart(self):
+        from unittest.mock import Mock
+        from open_practice.ehr_admission import pair_id
+
+        site = self.site_review(self.withdraw())
+        site.h.reader.reset_mock()
+        site.h.case.set_onload = Mock()
+        site.conn.execute("INSERT INTO ehr_revoked VALUES(?,?)", (pair_id(site.cfg), self.peer.link))
+        with self.assertRaises(PermissionError):
+            site.review()
+        site.link["historical_withdrawals"] = True
+        site.h.case.onload()
+        site.h.case.set_onload.assert_called_once_with("signed_claim_review", True)
+        req = dict(action="void", work_id=site.review()["id"])
+        self.assertEqual(site.review(**req), {"status": "recorded"})
+        site.conn.execute("DELETE FROM ehr_revoked")
+        site.link["billing_access"] = "superseded"
+        self.assertEqual(site.queue()[0]["action"], "void")
+        site.link["billing_access"] = "paused"
+        with self.assertRaises(PermissionError):
+            site.queue()
+        site.h.reader.assert_not_called()
+
+    def test_historical_entitlement_cannot_reveal_or_decide_a_correction(self):
+        site = self.site_review()
+        req = dict(action="correct", work_id=site.review()["id"])
+        site.link.update(historical_withdrawals=True, billing_access="revoked")
+        with self.assertRaises(PermissionError):
+            site.review(**req)
+        self.assertFalse(site.saved())
+        site.link["billing_access"] = "active"
+        site.review(**req)
+        site.link["billing_access"] = "revoked"
+        with self.assertRaises(PermissionError):
+            site.queue()
+
     def test_site_withdrawn_fact_can_be_corrected(self):
         site = self.site_review(self.withdraw())
         req = dict(action="correct", work_id=site.review()["id"])

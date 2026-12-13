@@ -45,7 +45,10 @@ Use **Review clinical change** on the uploaded case, select **Request correction
 and confirm. **Claim follow-up** on the batch shows the submitted diagnoses
 for the recorded request. This creates staff work only. It sends nothing,
 offers no void for a correction and never changes the submitted file.
-The reviewer needs an active link. A withdrawal of a fact on this submission
+A signed correction requires an active link. On an ended link, only an
+explicit historical withdrawal entitlement permits local review of an
+accepted withdrawal. A paused link denies both. No chart read is made.
+A withdrawal of a fact on this submission
 takes precedence over an undecided correction. Staff may then request either
 a correction or a void. A later event never replaces a recorded decision.
 The original signed receipt and matching withdrawn pointer remain necessary

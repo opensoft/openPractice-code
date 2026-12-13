@@ -160,7 +160,7 @@ class ClinicalChanges:
         if prior:
             if prior["digest"] != digest:
                 raise EhrRefusal("version_content_conflict")
-            return prior["outcome"]
+            return "outcome_retired" if prior["retired"] else prior["outcome"]
 
         scope = self._scope(link)
         now = self._time()
@@ -432,12 +432,25 @@ class ClinicalChanges:
                 if self.row(row["link_id"]) != row or self._staff(REVIEW, row) != actor:
                     raise RegistryAccessDenied()
 
+    def _operator(self):
+        actor = self._staff(OPERATE)
+        if self.store.operator(self.route.practice_id) != actor.roster_id:
+            raise RegistryAccessDenied()
+        return actor
+
+    def retire_withdrawal(self, message_id, signatures):
+        """Keep the clinical event supporting work and suppress its replay result."""
+        require_uuid(message_id)
+        with self.store.transaction():
+            actor = self._operator()
+            self.store.retire_withdrawal(self.route, message_id.lower(), signatures, actor.roster_id)
+            if self._operator() != actor:
+                raise RegistryAccessDenied()
+
     def exceptions(self):
         with self.store.transaction():
-            actor = self._staff(OPERATE)
-            if self.store.operator(self.route.practice_id) != actor.roster_id:
-                raise RegistryAccessDenied()
+            actor = self._operator()
             counts = self.store.counts(self.route.practice_id)
-            if self._staff(OPERATE) != actor:
+            if self._operator() != actor:
                 raise RegistryAccessDenied()
             return counts

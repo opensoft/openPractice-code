@@ -280,7 +280,7 @@ class Receiver:
         # The immutable receipt counts only proven matches at acceptance time.
         return False
 
-    def receive(self, packet):
+    def receive(self, packet, *, on_withdrawal=None):
         peer = self.peer
         message = peer.unpack("notify", packet)
         peer.validate(message)
@@ -306,6 +306,8 @@ class Receiver:
                 outcome = json.loads(previous[1])
             else:
                 outcome = self._first_delivery(db, issuer, message, content, unknown)
+                if kind == RETRACT and on_withdrawal is not None:
+                    on_withdrawal(peer, message)
             peer.require(kind)
             return peer.pack("receipt/" + event, outcome)
 

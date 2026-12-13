@@ -8,7 +8,9 @@ from uuid import uuid4
 from open_practice import billing
 from open_practice.claim_follow_up import Submission
 from open_practice.charting import read_billing_facts
+from open_practice.ehr_admission import retirement_proof
 from open_practice.ehr_contract import EhrRefusal
+from open_practice.ehr_wire import Refused, encode
 from open_practice.frozen_837p import freeze_837p, render_frozen_837p
 from open_practice.novitas_ack import correlate_acknowledgment
 from open_practice.registry.context import RegistryAccessDenied
@@ -21,7 +23,8 @@ from ehr_link_fixture import LinkJournal
 
 
 class ClinicalJournal(LinkJournal):
-    def __init__(self, path, tokens, channels):
+    def __init__(self, path, tokens, channels, *, retention=None):
+        self.retention = retention
         super().__init__(path)
         self.tokens = tokens
         self.channels = channels
@@ -30,6 +33,8 @@ class ClinicalJournal(LinkJournal):
             CREATE TABLE IF NOT EXISTS clinical_events(
                 practice,issuer,message,digest,scope,outcome UNIQUE,reason,issued,received,
                 PRIMARY KEY(practice,issuer,message));
+            CREATE TABLE IF NOT EXISTS retired_replies(
+                event PRIMARY KEY,operator,proof);
             CREATE TABLE IF NOT EXISTS mismatches(
                 practice,issuer,message,link,PRIMARY KEY(practice,issuer,message,link));
             CREATE TABLE IF NOT EXISTS counts(practice,period,total,PRIMARY KEY(practice,period));
@@ -67,8 +72,30 @@ class ClinicalJournal(LinkJournal):
 
     def acceptance(self, key):
         return self.db.execute(
-            "SELECT digest,outcome FROM clinical_events WHERE practice=? AND issuer=? AND message=?", key,
+            """SELECT digest,outcome,r.event IS NOT NULL AS retired FROM clinical_events c
+               LEFT JOIN retired_replies r ON r.event=c.outcome
+               WHERE practice=? AND issuer=? AND message=?""", key,
         ).fetchone()
+
+    def retire_withdrawal(self, route, mid, signatures, operator):
+        cfg = self.retention
+        if not cfg or (cfg["tenant"], cfg["practice"], cfg["chart"]) != (
+            route.practice_id, route.practice_issuer, route.ehr_issuer
+        ):
+            raise EhrRefusal()
+        row = self.db.execute(
+            """SELECT digest,outcome,received FROM clinical_events
+               WHERE practice=? AND issuer=? AND message=? AND reason IN ('withdrawn','entered_in_error')""",
+            (route.practice_id, route.ehr_issuer, mid),
+        ).fetchone()
+        if not row:
+            raise EhrRefusal()
+        try:
+            proof = retirement_proof(cfg, "registry", mid, row["digest"], row["received"], signatures)
+        except Refused:
+            raise EhrRefusal() from None
+        self.db.execute("INSERT INTO retired_replies VALUES (?,?,?) ON CONFLICT(event) DO NOTHING",
+                        (row["outcome"], operator, encode(proof)))
 
     def accept(self, key, digest, scope, event, reason, issued, received):
         self.db.execute("INSERT INTO clinical_events VALUES (?,?,?,?,?,?,?,?,?)",

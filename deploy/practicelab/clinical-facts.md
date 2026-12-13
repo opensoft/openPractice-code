@@ -61,6 +61,20 @@ Use `withdraw` with `reason="entered_in_error"` only for a single current Condit
 
 Patient-link revocations retry independently. The first revocation stores its effective end in Unix seconds. If a pre-existing row has no recorded time, reconcile it against historical evidence before relying on that date.
 
+## Retire a withdrawal reply
+
+Keep the full reply by default. Eight failures, a held row, elapsed time or a missing queue are insufficient. The openChart custodian verifies the exact scoped original message ID and sanitized binding in its own durable outbox, status `accepted`, acceptance time present, lease and envelope cleared, with no remaining retry, redrive or recovery obligation. The practice custodian compares the local receipt and retains the closure independently for recovery. Resolve uncertainty under the original ID before signing. A legacy inventory entry must also be closed as accepted in the current checkpoint.
+
+Both custodians sign the bytes `ehr-withdrawal-retirement-v1` followed by one NUL and canonical `ehr_wire.encode` of a record with exactly these fields.
+
+- `pair` is the existing admission pair digest. `ledger` is `site` (or `registry` for the separate isolated journal).
+- `event` is the canonical lowercase message UUID. `content` is the local sanitized comparison digest and `accepted` the verbatim UTC receipt timestamp.
+- `disposition` is `accepted_retry_and_redrive_closed`.
+
+Use the separate Ed25519 admission authorities. Never provide private keys to either application. A practice operator calls `open_practice.ehr_site.retire_withdrawal(event, signatures)` locally with only the two base64 signatures keyed by `chart` and `practice`. Commit the receipt and audit together or roll back on error. The signatures attest to the custodians’ checks. The receiver makes no remote queue query. Reconcile the independent retirement evidence and reapply missing retirements to a restored ledger before allowing traffic.
+
+An admitted equivalent retry then gets only `{"action":"outcome_retired"}`. An unexpected retry from an outstanding sender requires reconciliation. Never mark this code as a fresh acceptance. Keep the original receipt identity, sanitized comparison, acceptance time, clinical guards and billing review evidence. Never delete the acceptance row or reuse its identity.
+
 ## Isolated qualification
 
 Run `deploy/practicelab/ehr_site_qa.py` from the practice code package only in a disposable QA bench. It requires the two freshly migrated and unbound localhost sites named in the script, an empty exchange ledger, normal Python execution without optimization, both packages importable, local MariaDB and Redis, a private temporary `/qa` directory and `QA_EHR_DISPOSABLE=1`. It checks both sites before creating the local tables. It provisions synthetic actors and keys, writes local test configuration, runs both HTTP sites and starts a separate sender process. Use a fresh bench for another run. Do not run this script on a shared site. It grants no real peer admission.

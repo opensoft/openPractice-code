@@ -1,12 +1,13 @@
 """Clinical facts in the practice site's own transaction. No claim writes on receipt."""
 
+import json
 import time
 from uuid import UUID
 
 import frappe
 
 from .clinical_facts import Receiver
-from .ehr_admission import binding, check, locked
+from .ehr_admission import binding, check, locked, pair_id, retirement_proof
 from .ehr_history import fingerprint
 from .ehr_store import SiteLedger
 from .ehr_transport import (
@@ -18,7 +19,7 @@ from .ehr_transport import (
     require,
     response,
 )
-from .ehr_wire import RETRACT, Refused, identity
+from .ehr_wire import Refused, encode, identity
 
 
 def _unpack_clinical(peer, route, packet):
@@ -49,12 +50,43 @@ def receive(uid, version, wire=None):
         ),
         "event_conflict",
     )
-    result = Receiver(peer, SiteLedger()).receive(packet)
-    if message["message_type"] == RETRACT:
-        _record_review(peer, message)
+    result = Receiver(peer, SiteLedger()).receive(packet, on_withdrawal=_record_review)
     # Recheck inside the transaction. Expiry loses even to a replay in flight.
     gate.admit(peer, message)
     return response(result)
+
+
+def retire_withdrawal(event, signatures):
+    """Local custodian only. Serialize with admission and delivery in the caller's transaction."""
+    cfg = config("practice")
+    require(cfg)
+    check(event == str(UUID(event)), "invalid_event")
+    gate = locked(cfg)
+    if event in gate.record["entries"]:
+        check(gate.record["closed"].get(event) == "accepted", "retry_open")
+    issuer = fingerprint([cfg["tenant"], cfg["chart"]])
+    rows = frappe.db.sql(
+        "SELECT content,accepted,outcome FROM ehr_receipts WHERE issuer=%s AND event=%s FOR UPDATE",
+        (issuer, event),
+    )
+    check(rows, "missing_receipt")
+    content, accepted, outcome = rows[0]
+    proof = retirement_proof(cfg, "site", event, content, accepted, signatures)
+    action = json.loads(outcome)["action"]
+    check(action in ("review_withdrawal", "outcome_retired"), "not_withdrawal")
+    if action == "review_withdrawal":
+        frappe.db.sql(
+            "UPDATE ehr_receipts SET outcome=%s WHERE issuer=%s AND event=%s",
+            (encode({"action": "outcome_retired"}).decode(), issuer, event),
+        )
+        check(frappe.db._cursor.rowcount == 1, "missing_receipt")
+        proof["operator"] = fingerprint(frappe.session.user)
+        frappe.db.sql(
+            "INSERT INTO ehr_audit VALUES(%s,%s,%s,%s,%s)",
+            (fingerprint(proof["record"]), pair_id(cfg), "retire_reply", int(time.time()), encode(proof).decode()),
+        )
+    require(cfg)
+    gate.current()
 
 
 def _record_review(peer, message):

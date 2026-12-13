@@ -30,6 +30,46 @@ class DiagnosticChecks(TestCase):
                 self.assertNotIn(value, str(error.exception))
                 self.assertNotIn(encoded, str(error.exception))
 
+    def test_payer_preferred_name_reaches_both_diagnostic_scans(self):
+        self._check_diagnostic_markers(("Synthetic Staff Alias", "synthetic staff alias"), (PATIENT,))
+
+    def test_payer_projection_rejects_misplaced_fields_and_language_outside_the_subscriber_loop(self):
+        from claimlab.x837p import parse
+        from open_practice.billing import prepare_test_batch
+        from open_practice.frozen_837p import freeze_837p, render_frozen_837p
+        from open_practice.test_subscriber_roster import load_approved_synthetic_roster
+        from open_practice.tests.test_billing import FLU_SETTINGS, NOW, SYNTHETIC_ROSTER_CSV, sample_flu_case
+
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "roster.csv"
+            path.write_text(SYNTHETIC_ROSTER_CSV, encoding="utf-8")
+            roster = load_approved_synthetic_roster(path, "LOCAL-IDENTITY-ACCEPTANCE")
+        case = {**sample_flu_case("60"), "synthetic_roster_sha256": roster.sha256}
+        options = {"control_number": 121, "now": NOW}
+        data = prepare_test_batch(FLU_SETTINGS, [case], roster=roster, **options)
+        billing, private = freeze_837p(data, **options)
+        segments = parse(render_frozen_837p(billing, private).decode("ascii"))
+
+        def verify(rows):
+            bench._check_frozen_subscriber(rows, billing, private, bench.SYNTHETIC_ROSTER_MBI)
+
+        verify(segments)
+        for code in ("ES", "es"):
+            with self.assertRaises(AssertionError):
+                verify([*segments, ["LUI", "LD", code]])
+        for record in (billing, private):
+            with patch.dict(record, {"language": "es"}), self.assertRaises(AssertionError):
+                verify(segments)
+        index = next(i for i, row in enumerate(segments) if row[0] == "DMG")
+        with patch.dict(private, {str(index): ["D8", "19500101", "M"]}), self.assertRaises(AssertionError):
+            verify(segments)
+        billing["segments"][index][-1] = "F"
+        with self.assertRaises(AssertionError):
+            verify(segments)
+        private[str(index)].pop()
+        with self.assertRaises(AssertionError):
+            verify(segments)
+
     def test_duplicate_and_lifecycle_markers_reach_both_diagnostic_scans(self):
         extra = tuple(f"opaque-qa-{i}" for i in range(4))
         refs = (PATIENT, *extra)

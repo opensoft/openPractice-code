@@ -4257,11 +4257,12 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
         **identity, "office_id": scope["office_id"], "registration_mode": "new_party", "match_check": match["match_check"],
         "administrative_sex": "female", "gender_identity": "SYNTHETIC-STAFF-IDENTITY",
         "pronouns": "SYNTHETIC-STAFF-PRONOUNS", "preferred_language": "es",
+        "preferred_name": "Synthetic Staff Alias",
     }, key="synthetic-payer-identity")
     staff_record = api_ok(registrar, "read_patient", {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]})
     assert staff_record["administrative_sex"] == "female" and staff_record["preferred_language"] == "es"
-    markers = [staff_record["gender_identity"], staff_record["pronouns"]]
-    assert markers == ["SYNTHETIC-STAFF-IDENTITY", "SYNTHETIC-STAFF-PRONOUNS"]
+    markers = [staff_record[key] for key in ("gender_identity", "pronouns", "preferred_name")]
+    assert markers == ["SYNTHETIC-STAFF-IDENTITY", "SYNTHETIC-STAFF-PRONOUNS", "Synthetic Staff Alias"]
 
     frappe.init(site=registrar.site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
@@ -4419,14 +4420,15 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 download_837p(batch.name)
                 payload = frappe.local.response["filecontent"]
                 segments = parse(payload.decode("ascii"))
-                assert [row for row in segments if row[0] == "DMG"] == [["DMG", "D8", "19500101", "F"]]
                 assert segments[0][15] == "T" and ["HI", "ABK:Z23"] in segments
                 assert any(row[:2] == ["SV1", "HC:G0008"] for row in segments)
                 assert hashlib.sha256(payload).hexdigest() == batch.file_sha256
                 protected = frappe.db.get_value("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref, "frozen_phi")
-                for marker in markers:
-                    assert marker not in batch.frozen_billing and marker not in protected
-                    assert marker.encode() not in payload
+                _check_frozen_subscriber(
+                    segments, json.loads(batch.frozen_billing), json.loads(protected), SYNTHETIC_ROSTER_MBI,
+                )
+                for text in (batch.frozen_billing, protected, payload.decode("ascii")):
+                    assert all(marker.casefold() not in text.casefold() for marker in markers)
 
                 with TestCase().assertRaisesRegex(frappe.ValidationError, "control number range is exhausted"):
                     overflow.submit()
@@ -4444,6 +4446,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 print("PASS: Earlier drafts did not consume the reserved control, and the next released only after extension")
 
                 frappe.db.set_value("Registry Patient Role", patient["patient_id"], "administrative_sex", "male")
+                frappe.local.response = frappe._dict()
                 with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
                     download_837p(batch.name)
                 assert frappe.local.response["filecontent"] == payload
@@ -4459,6 +4462,26 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
         frappe.destroy()
     print("PASS: Wrapped in-person registry session produced one reviewable mock openChart claim on retry")
     print("PASS: The frozen Colorado 837P uses registry administrative sex and excludes staff-only identity")
+
+
+def _check_frozen_subscriber(segments, redacted, protected, member_id):
+    """Check the exact roster projection and where each subscriber element is stored."""
+    start, = [i for i, row in enumerate(segments) if row[:2] == ["NM1", "IL"]]
+    subscriber = [
+        ["NM1", "IL", "1", "ROSTERTEST", "EXAMPLE", "", "", "", "MI", member_id],
+        ["N3", "20 EXAMPLE AVE"],
+        ["N4", "DENVER", "CO", "80201"],
+        ["DMG", "D8", "19500101", "F"],
+    ]
+    # This fixture records Spanish. Match the whole tag, never substrings of other values.
+    assert all(value.casefold() != "es" for row in segments for value in row)
+    for record in (redacted, protected):
+        assert '"es"' not in json.dumps(record).casefold()
+    assert segments[start:start + len(subscriber)] == subscriber
+    assert [row for row in segments if row[0] == "DMG"] == [subscriber[-1]]
+    for index, row in enumerate(subscriber, start):
+        assert redacted["segments"][index] == [row[0]] + [None] * (len(row) - 1)
+        assert protected[str(index)] == row[1:]
 
 
 def _wrap_flu_visit(biller, scope, patient, day, slot):
@@ -8703,6 +8726,7 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         "proposed member ID": "SYNTHETIC-STAFF-REVIEW-1234",
         "gender identity": "SYNTHETIC-STAFF-IDENTITY",
         "pronouns": "SYNTHETIC-STAFF-PRONOUNS",
+        "roster preferred name": "Synthetic Staff Alias",
         "identity review name": BROWSER_REVIEW_NAME["single"],
         "duplicate patient name": BROWSER_DUPLICATE_NAME,
         "staying patient name": BROWSER_STAYING_NAME,

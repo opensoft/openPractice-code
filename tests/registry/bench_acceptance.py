@@ -32,6 +32,7 @@ from urllib.request import (
 FIXTURE_MANIFEST_PATH = Path(os.environ.get(
     "REGISTRY_BENCH_FIXTURE_MANIFEST", Path(__file__).with_name("fixtures") / "standalone.json",
 ))
+SEED_USER_FAMILY = "Registry Demo"
 BROWSER_PATIENT_GIVEN = "Synthetic Juniper"
 BROWSER_PATIENT_FAMILY = "Synthetic Fieldmark"
 BROWSER_PATIENT_NAME = f"{BROWSER_PATIENT_GIVEN} {BROWSER_PATIENT_FAMILY}"
@@ -67,6 +68,11 @@ def check_browser_patient_fixture():
             raise ValueError("Browser patient fixture values must be distinct.")
 
 
+def check_fixture_actor(email):
+    if not isinstance(email, str) or not re.fullmatch(r"synthetic\.[a-z0-9][a-z0-9.-]*@registry\.test", email):
+        raise ValueError("Registry fixture actors must use reserved registry.test addresses.")
+
+
 def load_fixture_manifest(path):
     def unique_fields(pairs):
         result = dict(pairs)
@@ -90,8 +96,8 @@ def load_fixture_manifest(path):
     for practice in practices:
         fields(practice, scoped_fields | {"user"})
     users = [practice["user"] for practice in practices]
-    if not matches(r"synthetic\.[a-z0-9][a-z0-9.-]*@registry\.test", users):
-        raise ValueError("Registry fixture actors must use reserved registry.test addresses.")
+    for email in users:
+        check_fixture_actor(email)
 
     dependencies = manifest["dependencies"]
     fields(dependencies, {"payer_party", "openhr_site", "openhr_company", "lifetime_overrides"})
@@ -279,10 +285,12 @@ def insert_fixture(frappe, doctype, name, **fields):
 def seed_user(frappe, email, password, *, role=None, api_token=False):
     from frappe.utils.password import update_password
 
+    # The upgrade and recovery fixtures also seed actors outside the manifest.
+    check_fixture_actor(email)
     fields = {
         "email": email,
         "first_name": "Synthetic",
-        "last_name": "Registry",
+        "last_name": SEED_USER_FAMILY,
         "enabled": 1,
         "send_welcome_email": 0,
     }
@@ -8672,6 +8680,7 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         patient_ids = (patient_ids,)
     assert patient_ids and all(ref.strip() for ref in patient_ids), "Missing diagnostic test patient ID"
     markers = {
+        "seeded user surname": SEED_USER_FAMILY,
         "given name": BROWSER_PATIENT_GIVEN,
         "family name": BROWSER_PATIENT_FAMILY,
         "preferred name": BROWSER_PATIENT_PREFERRED,

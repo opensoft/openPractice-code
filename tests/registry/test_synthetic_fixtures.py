@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch, sentinel
 from urllib.parse import quote_plus
 
 import bench_acceptance as bench
@@ -48,6 +48,51 @@ class SyntheticFixtureTests(unittest.TestCase):
                     path.write_text(json.dumps(manifest), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, message):
                         load_fixture_manifest(path)
+
+    def test_seeded_user_fields_roles_and_email_side_effects(self):
+        for email, role, token in (
+            (bench.REGISTRAR, None, True),
+            (bench.SETUP_ONLY, bench.SETUP_ROLE, False),
+            (bench.SYSTEM_MANAGER, "System Manager", False),
+            (bench.DESK_ONLY, "OpenPractice Scheduler", False),
+            ("synthetic.upgrade-biller@registry.test", "OpenPractice Test Biller", False),
+            (bench.OTHER_REGISTRAR, None, False),
+        ):
+            with self.subTest(role=role, token=token):
+                frappe, passwords = Mock(), Mock()
+                frappe.get_doc.return_value.insert.return_value.name = email
+                with patch.dict("sys.modules", {"frappe.utils.password": passwords}), patch.object(
+                    bench, "credentials", return_value=(sentinel.key, sentinel.secret),
+                ) as credentials:
+                    bench.seed_user(frappe, email, sentinel.password, role=role, api_token=token)
+                fields = {"doctype": "User", "email": email, "first_name": "Synthetic",
+                          "last_name": "Registry Demo", "enabled": 1, "send_welcome_email": 0}
+                if role:
+                    fields["roles"] = [{"role": role}]
+                if token:
+                    fields.update(api_key=sentinel.key, api_secret=sentinel.secret)
+                    credentials.assert_called_once_with(sentinel.password)
+                else:
+                    credentials.assert_not_called()
+                frappe.get_doc.assert_called_once_with(fields)
+                frappe.get_doc.return_value.insert.assert_called_once_with(ignore_permissions=True)
+                passwords.update_password.assert_called_once_with(email, sentinel.password)
+
+    def test_direct_seed_rejects_unmarked_or_external_accounts_before_writing(self):
+        frappe, passwords = Mock(), Mock()
+        with patch.dict("sys.modules", {"frappe.utils.password": passwords}), patch.object(
+            bench, "credentials", return_value=(sentinel.key, sentinel.secret),
+        ) as credentials:
+            for index, value in enumerate((None, "", "person@registry.test", "synthetic.staff@example.invalid",
+                                           "synthetic.staff@registry.test.example.invalid", bench.REGISTRAR + "\n")):
+                with self.subTest(index=index):
+                    with self.assertRaises(ValueError) as error:
+                        bench.seed_user(frappe, value, sentinel.password, role="System Manager", api_token=True)
+                    self.assertEqual(str(error.exception),
+                                     "Registry fixture actors must use reserved registry.test addresses.")
+        credentials.assert_not_called()
+        frappe.get_doc.assert_not_called()
+        passwords.update_password.assert_not_called()
 
     def test_browser_patient_fields_carry_their_own_markers(self):
         for field in ("GIVEN", "FAMILY", "PREFERRED"):

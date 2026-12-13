@@ -42,6 +42,9 @@ class DiagnosticChecks(TestCase):
         )
         self._check_diagnostic_markers(markers, refs)
 
+    def test_seeded_surname_reaches_both_diagnostic_scans(self):
+        self._check_diagnostic_markers(("Registry Demo", "Synthetic Registry Demo"), (PATIENT,))
+
     def test_generated_roster_and_rehearsal_fields_reach_both_diagnostic_scans(self):
         markers = (
             *(f"9AA0AA0AA{i:02d}" for i in range(1, 26)),

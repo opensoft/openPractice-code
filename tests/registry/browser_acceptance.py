@@ -1731,7 +1731,11 @@ def main():
         context.close()
         diagnostic_ids = (patient["patient_id"], *lifecycle_ids)
         require_browser_patient_ids(diagnostic_ids)
-        browser.check(diagnostic_ids)
+        # The Python test driver uses the disposable manager. No inventory is sent to Chromium.
+        manager = HttpSession(BASE, SITE)
+        manager.login(SYSTEM_MANAGER, os.environ["REGISTRY_TEST_PASSWORD"])
+        inventory = run_audit_fixture(manager, "diagnostic-accounts", patient_id=diagnostic_ids[0])
+        browser.check(diagnostic_ids, account_digests=inventory.get("digests"))
         print("PASS: Chromium console and page errors omit synthetic patient data")
         if diagnostic_file := os.environ.get("REGISTRY_DIAGNOSTIC_PATIENT_FILE"):
             Path(diagnostic_file).write_text("\n".join(diagnostic_ids), encoding="ascii")

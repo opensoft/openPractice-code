@@ -1166,6 +1166,8 @@ if __name__ == PROBE_MODULE:
         require_disposable_site(frappe)
         if frappe.session.user != SYSTEM_MANAGER:
             raise frappe.PermissionError("Only the disposable manager can run this fixture.")
+        if action == "diagnostic-accounts":
+            return {"passed": True, "digests": diagnostic_account_digests(frappe, audit, patient_id)}
         path = audit._anchor_path(PRACTICE_A)
         held = path.with_name(path.name + ".fixture-held")
         if action == "pause":
@@ -8674,6 +8676,90 @@ def check_audit_publication_retry(registrar, password, sites_path):
     return resumed
 
 
+# Unlike generated numbers, named fixture accounts are recognizable after row removal.
+FIXTURE_ACCOUNT_PREFIXES = (
+    GUARANTOR_ACCOUNT, AUTHORITY_DEPENDENT + "-account", SAFE_GUARANTOR + "-account",
+    BROWSER_REVIEW_GUARANTOR + "-account", LINK_RACE_PARTY + "-account", LINKED_GUARANTOR + "-account",
+    "synthetic-paged-account-", "synthetic-staff-parent-account", "synthetic-redaction-guarantor-account",
+)
+
+
+def _account_digest(number):
+    return hashlib.sha256(number.casefold().encode("ascii")).hexdigest()
+
+
+def _registered_self_account(frappe, patient_id):
+    # The primary browser registration explicitly accepted self after a parent.
+    role = frappe.db.get_value("Registry Patient Role", patient_id, ["practice", "party", "self_account_ref"])
+    if not role or not all(role) or not re.fullmatch(r"[0-9a-f]{32}", role[2]):
+        raise AssertionError("Missing diagnostic self account reservation")
+    practice, party, number = role
+    issued = {"practice": practice, "party": party, "name": number}
+    assigned = {
+        "practice": practice, "patient": patient_id, "guarantor_party": party,
+        "relationship": "self", "account_ref": number,
+    }
+    if not (frappe.db.exists("Registry Guarantor Account", issued)
+            and frappe.db.exists("Registry Guarantor Assignment", assigned)):
+        raise AssertionError("Missing diagnostic self account history")
+    return practice, number
+
+
+def _removed_accounts(audit, practice):
+    # The standalone removal test deletes all three live rows before the log scan.
+    # Use only account names from verified removal frames. Never decrypt audit values.
+    with audit._open_anchor(audit._anchor_path(practice)) as stream:
+        removals = audit._independent_frames(stream, practice)["removals"]
+    numbers = {
+        name for frame in removals.values() for doctype, name in frame["tombstone"]["removed_rows"]
+        if doctype == "Registry Guarantor Account"
+    }
+    if not numbers:
+        raise AssertionError("Missing diagnostic standalone account removal")
+    return numbers
+
+
+def diagnostic_account_digests(frappe, audit, patient_id):
+    """Fingerprint the disposable site's reserved, issued and historical numbers off-browser."""
+    require_disposable_site(frappe)
+    if not isinstance(patient_id, str) or not patient_id:
+        raise AssertionError("Missing diagnostic registration")
+    practice, primary = _registered_self_account(frappe, patient_id)
+    removed = _removed_accounts(audit, practice)
+    reserved = frappe.get_all("Registry Patient Role", pluck="self_account_ref")
+    issued = frappe.get_all("Registry Guarantor Account", pluck="name")
+    assigned = frappe.get_all("Registry Guarantor Assignment", pluck="account_ref")
+    if primary not in reserved or primary not in issued or primary not in assigned:
+        raise AssertionError("Missing diagnostic self account history")
+
+    digests = set()
+    # Some legacy patient fixtures have no reservation. Issued and assigned numbers are mandatory.
+    for number in {*filter(None, reserved), *issued, *assigned, *removed}:
+        if isinstance(number, str) and number.casefold().startswith(FIXTURE_ACCOUNT_PREFIXES):
+            continue
+        if not isinstance(number, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", number):
+            raise AssertionError("Unrecognized diagnostic account format")
+        digests.add(_account_digest(number))
+    return sorted(digests)
+
+
+def require_account_digests(values):
+    if not isinstance(values, list) or not values or any(
+        not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in values
+    ):
+        raise AssertionError("Invalid diagnostic account fingerprints")
+    return frozenset(values)
+
+
+def _contains_account(folded, digests):
+    if any(prefix in folded for prefix in FIXTURE_ACCOUNT_PREFIXES):
+        return True
+    # Check overlapping windows too, including tokens next to other hexadecimal text.
+    return bool(digests) and any(
+        _account_digest(match[1]) in digests for match in re.finditer(r"(?=([0-9a-f]{32}))", folded)
+    )
+
+
 class DiagnosticBrowser:
     """Observe every staff context, including Desk and pages opened after registration."""
 
@@ -8703,9 +8789,12 @@ class DiagnosticBrowser:
     def _error(self, event):
         self.messages.extend([str(event.error), event.error.stack or ""])
 
-    def check(self, patient_ids):
-        check_diagnostic_text("Chromium console and page errors", "\n".join(self.messages), patient_ids)
-        check_diagnostic_text("Chromium request and navigation URLs", "\n".join(self.urls), patient_ids)
+    def check(self, patient_ids, *, account_digests):
+        digests = require_account_digests(account_digests)
+        check_diagnostic_text("Chromium console and page errors", "\n".join(self.messages), patient_ids,
+                              account_digests=digests)
+        check_diagnostic_text("Chromium request and navigation URLs", "\n".join(self.urls), patient_ids,
+                              account_digests=digests)
         assert not self.unreadable, "Chromium emitted unreadable console arguments."
 
 
@@ -8716,7 +8805,7 @@ def require_browser_patient_ids(refs):
         raise AssertionError("Expected five distinct synthetic patient references")
 
 
-def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
+def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None, account_digests=frozenset()):
     if isinstance(patient_ids, str):
         patient_ids = (patient_ids,)
     assert patient_ids and all(ref.strip() for ref in patient_ids), "Missing diagnostic test patient ID"
@@ -8781,6 +8870,8 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         # Cover the generated Colorado rows and local rehearsal IDs on every decoding pass.
         if re.search(r"9aa0aa0aa[0-9]{2}|synth[0-9]{5,6}", folded):
             raise AssertionError(f"{surface} exposed a synthetic generated member ID")
+        if _contains_account(folded, account_digests):
+            raise AssertionError(f"{surface} exposed a synthetic guarantor account")
         if any(ref.casefold() in folded for ref in patient_ids):
             raise AssertionError(f"{surface} exposed a synthetic patient ID")
         for label, marker in markers.items():
@@ -8792,10 +8883,12 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         content = decoded
 
 
-def scan_diagnostics(sites_path, site, patient_ids, audit_key, http, proxy, records):
+def scan_diagnostics(sites_path, site, patient_ids, audit_key, http, proxy, records, *, account_digests):
     """Return counts of nonempty sources. A quiet error channel provides no sample."""
+    digests = require_account_digests(account_digests)
+
     def checked(surface, content):
-        check_diagnostic_text(surface, content, patient_ids, audit_key=audit_key)
+        check_diagnostic_text(surface, content, patient_ids, audit_key=audit_key, account_digests=digests)
         return int(bool(content.strip()))
 
     assert "/api/method/open_practice.registry.api.v1.register_patient" in http, (
@@ -8834,6 +8927,7 @@ def inspect_diagnostics(site, sites_path, patient_ref_file):
         samples = scan_diagnostics(
             Path(sites_path), site, patient_ids, audit_key, http_log, sys.stdin.read(),
             frappe.get_all("Error Log", fields=["method", "error"]),
+            account_digests=diagnostic_account_digests(frappe, audit, patient_ids[0]),
         )
     finally:
         frappe.destroy()

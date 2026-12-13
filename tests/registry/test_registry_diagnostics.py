@@ -1,13 +1,14 @@
 """Synthetic controls for the browser, proxy and Frappe diagnostic checks."""
 
 from contextlib import redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote_plus
 
 import bench_acceptance as bench
@@ -15,6 +16,14 @@ import open_practice.registry as registry
 
 
 PATIENT = "synthetic-protected-patient"
+SELF_NUMBER = "f9b28c01d6c5461380f9dc8580cea4a8"
+RESERVED_ONLY = "1" * 32
+ISSUED_ONLY = "2" * 32
+HISTORY_ONLY = "3" * 32
+REMOVED_ONLY = "5" * 32
+DIGESTS = sorted(sha256(value.encode()).hexdigest() for value in (
+    SELF_NUMBER, RESERVED_ONLY, ISSUED_ONLY, HISTORY_ONLY, REMOVED_ONLY,
+))
 TRAFFIC = "POST /api/method/open_practice.registry.api.v1.register_patient 200"
 
 
@@ -106,12 +115,113 @@ class DiagnosticChecks(TestCase):
                     capture = bench.DiagnosticBrowser(Mock())
                     capture.urls.append("https://registry.test/?unexpected=" + payload)
                     with self.assertRaises(AssertionError) as browser_error:
-                        capture.check(refs)
+                        capture.check(refs, account_digests=DIGESTS)
                     with self.assertRaises(AssertionError) as server_error:
                         self._scan(proxy=payload, patient_ids=refs)
                     for error in (browser_error, server_error):
                         self.assertNotIn(marker, str(error.exception))
                         self.assertNotIn(payload, str(error.exception))
+
+    def _inventory(self, frappe, audit, records=()):
+        frappe.local.site = bench.SITE
+        frappe.conf = {"registry_bench_acceptance": 1}
+        frappe.db.get_value.return_value = ("practice", "party", SELF_NUMBER)
+        frappe.db.exists.side_effect = lambda doctype, filters: filters == {
+            "Registry Guarantor Account": {"practice": "practice", "party": "party", "name": SELF_NUMBER},
+            "Registry Guarantor Assignment": {
+                "practice": "practice", "patient": PATIENT, "guarantor_party": "party",
+                "relationship": "self", "account_ref": SELF_NUMBER,
+            },
+        }[doctype]
+        audit._open_anchor.return_value = MagicMock()
+        audit._independent_frames.return_value = {"removals": {"receipt": {"tombstone": {"removed_rows": [
+            ["Registry Patient Role", "removed-role"], ["Registry Guarantor Account", REMOVED_ONLY],
+        ]}}}}
+        rows = {
+            ("Registry Patient Role", "self_account_ref"): [None, "", SELF_NUMBER, RESERVED_ONLY],
+            ("Registry Guarantor Account", "name"): [SELF_NUMBER, ISSUED_ONLY, bench.GUARANTOR_ACCOUNT],
+            ("Registry Guarantor Assignment", "account_ref"): [SELF_NUMBER, HISTORY_ONLY, "synthetic-paged-account-01"],
+            ("Error Log", None): records,
+        }
+        frappe.get_all.side_effect = lambda doctype, **kw: rows[doctype, kw.get("pluck")]
+        return rows
+
+    def test_disposable_inventory_fingerprints_reserved_issued_and_historical_accounts(self):
+        frappe, audit = Mock(), Mock()
+        rows = self._inventory(frappe, audit)
+        self.assertEqual(bench.diagnostic_account_digests(frappe, audit, PATIENT), DIGESTS)
+        frappe.db.get_value.assert_called_once_with("Registry Patient Role", PATIENT,
+                                                    ["practice", "party", "self_account_ref"])
+        for values in rows.values():
+            if SELF_NUMBER in values:
+                values.remove(SELF_NUMBER)
+                with self.assertRaisesRegex(AssertionError, "self account history"):
+                    bench.diagnostic_account_digests(frappe, audit, PATIENT)
+                values.append(SELF_NUMBER)
+        rows["Registry Guarantor Account", "name"].append("unrecognized-number")
+        with self.assertRaisesRegex(AssertionError, "account format") as error:
+            bench.diagnostic_account_digests(frappe, audit, PATIENT)
+        self.assertNotIn("unrecognized-number", str(error.exception))
+        frappe.local.site = "other.test"
+        frappe.PermissionError = PermissionError
+        frappe.get_all.reset_mock()
+        with self.assertRaises(PermissionError):
+            bench.diagnostic_account_digests(frappe, audit, PATIENT)
+        frappe.get_all.assert_not_called()
+
+    def test_site_wide_matches_do_not_prove_the_registered_patients_self_assignment(self):
+        frappe, audit = Mock(), Mock()
+        self._inventory(frappe, audit)
+        for unrelated in ("Registry Guarantor Account", "Registry Guarantor Assignment"):
+            frappe.db.exists.side_effect = lambda doctype, filters: doctype != unrelated
+            with self.assertRaisesRegex(AssertionError, "self account history"):
+                bench.diagnostic_account_digests(frappe, audit, PATIENT)
+        frappe.get_all.assert_not_called()
+
+    def test_removed_account_in_a_rotated_log_is_detected_from_verified_removal_only(self):
+        frappe, audit = Mock(), Mock()
+        rows = self._inventory(frappe, audit)
+        self.assertFalse(any(REMOVED_ONLY in values for values in rows.values()))
+        digests = bench.diagnostic_account_digests(frappe, audit, PATIENT)
+        with self.assertRaisesRegex(AssertionError, "synthetic guarantor account") as error:
+            self._scan(rotated=REMOVED_ONLY, digests=digests)
+        self.assertNotIn(REMOVED_ONLY, str(error.exception))
+        audit._decrypt_value.assert_not_called()
+        audit._independent_frames.return_value = {"removals": {}}
+        with self.assertRaisesRegex(AssertionError, "standalone account removal"):
+            bench.diagnostic_account_digests(frappe, audit, PATIENT)
+
+    def test_account_inventory_cannot_silently_disappear_or_send_raw_numbers(self):
+        for invalid in (None, [], [SELF_NUMBER], [DIGESTS[0], None], DIGESTS[0], ["z" * 64]):
+            with self.assertRaisesRegex(AssertionError, "account fingerprints"):
+                bench.DiagnosticBrowser(Mock()).check(PATIENT, account_digests=invalid)
+            with self.assertRaisesRegex(AssertionError, "account fingerprints"):
+                self._scan(digests=invalid)
+
+    def test_account_numbers_reach_both_scans_without_flagging_unrelated_request_ids(self):
+        self._check_diagnostic_markers((
+            SELF_NUMBER, SELF_NUMBER.upper(), RESERVED_ONLY, ISSUED_ONLY, HISTORY_ONLY,
+            "abc" + SELF_NUMBER + "def", bench.GUARANTOR_ACCOUNT + "-browser", "synthetic-paged-account-01",
+        ), (PATIENT,))
+        safe = "request=" + "4" * 32 + " synthetic-accountant-conflict"
+        browser = bench.DiagnosticBrowser(Mock())
+        browser.urls.append("https://registry.test/?" + safe)
+        browser.check(PATIENT, account_digests=DIGESTS)
+        self.assertEqual(self._scan(app=safe)["bench_logs"], 1)
+
+    def test_account_numbers_in_nested_console_and_page_error_stack(self):
+        for event, data in (
+            ("console", SimpleNamespace(text="object", args=[Mock(json_value=lambda: {"nested": [RESERVED_ONLY]})])),
+            ("weberror", SimpleNamespace(error=SimpleNamespace(stack="at synthetic " + SELF_NUMBER))),
+        ):
+            with self.subTest(event=event):
+                capture = bench.DiagnosticBrowser(Mock())
+                hooks = {name: fn for (name, fn), _ in capture.new_context().on.call_args_list}
+                hooks[event](data)
+                with self.assertRaisesRegex(AssertionError, "synthetic guarantor account") as error:
+                    capture.check(PATIENT, account_digests=DIGESTS)
+                for marker in (SELF_NUMBER, RESERVED_ONLY, *DIGESTS):
+                    self.assertNotIn(marker, str(error.exception))
 
     def test_native_handoff_rejects_missing_repeated_and_blank_patient_references(self):
         refs = (PATIENT, "opaque-qa-1", "opaque-qa-2", "opaque-qa-3", "opaque-qa-4")
@@ -122,9 +232,7 @@ class DiagnosticChecks(TestCase):
 
     def test_driver_scans_each_line_of_the_synthetic_patient_reference_file(self):
         frappe, audit = Mock(), Mock()
-        frappe.local.site = bench.SITE
-        frappe.conf = {"registry_bench_acceptance": 1}
-        frappe.get_all.return_value = []
+        self._inventory(frappe, audit)
         audit.verify_audit_configuration.return_value = {"key_source": "mounted_file", "anchor_access": "private_writable"}
         audit._master_key.return_value = bytes(range(32))
         refs = [PATIENT, "opaque-qa-1", "opaque-qa-2", "opaque-qa-3", "opaque-qa-4"]
@@ -152,7 +260,7 @@ class DiagnosticChecks(TestCase):
                 hooks = {name: fn for (name, fn), _ in second.on.call_args_list}
                 hooks[event](data)
                 with self.assertRaisesRegex(AssertionError, "synthetic patient ID") as error:
-                    browser.check(PATIENT)
+                    browser.check(PATIENT, account_digests=DIGESTS)
                 self.assertNotIn(PATIENT, str(error.exception))
 
     def test_unreadable_console_argument_cannot_count_as_checked(self):
@@ -162,14 +270,12 @@ class DiagnosticChecks(TestCase):
         arg.json_value.side_effect = RuntimeError(PATIENT)
         hooks["console"](SimpleNamespace(text="object", args=[arg]))
         with self.assertRaisesRegex(AssertionError, "unreadable") as error:
-            browser.check(PATIENT)
+            browser.check(PATIENT, account_digests=DIGESTS)
         self.assertNotIn(PATIENT, str(error.exception))
 
     def test_driver_reports_counts_and_preserves_the_native_scan_receipt(self):
         frappe, audit = Mock(), Mock()
-        frappe.local.site = bench.SITE
-        frappe.conf = {"registry_bench_acceptance": 1}
-        frappe.get_all.return_value = [{"method": "route", "error": "safe"}]
+        self._inventory(frappe, audit, [{"method": "route", "error": "safe"}])
         audit.verify_audit_configuration.return_value = {"key_source": "mounted_file", "anchor_access": "private_writable"}
         audit._master_key.return_value = bytes(range(32))
         output = StringIO()
@@ -185,7 +291,8 @@ class DiagnosticChecks(TestCase):
                          {"http": 1, "proxy": 0, "bench_logs": 0, "site_logs": 0, "error_records": 1})
         self.assertNotIn(PATIENT, line)
 
-    def _scan(self, *, patient_ids=PATIENT, http=TRAFFIC, proxy="", app="", rotated="", site="", records=()):
+    def _scan(self, *, patient_ids=PATIENT, http=TRAFFIC, proxy="", app="", rotated="", site="", records=(),
+              digests=DIGESTS):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             sites = root / "sites"
@@ -195,7 +302,8 @@ class DiagnosticChecks(TestCase):
                 logs = folder / "logs"
                 logs.mkdir(parents=True, exist_ok=True)
                 (logs / name).write_text(contents, encoding="utf-8")
-            return bench.scan_diagnostics(sites, "qa", patient_ids, "synthetic-audit-key", http, proxy, records)
+            return bench.scan_diagnostics(sites, "qa", patient_ids, "synthetic-audit-key", http, proxy, records,
+                                          account_digests=digests)
 
     def test_empty_surfaces_are_distinct_from_populated_controls(self):
         self.assertEqual(self._scan(), {"http": 1, "proxy": 0, "bench_logs": 0, "site_logs": 0, "error_records": 0})
@@ -207,10 +315,12 @@ class DiagnosticChecks(TestCase):
 
     def test_each_log_path_fails_without_repeating_marker(self):
         for channel in ("http", "proxy", "app", "rotated", "site", "method", "error"):
-            with self.subTest(channel=channel):
-                args = {channel: TRAFFIC + " " + PATIENT}
-                if channel in {"method", "error"}:
-                    args = {"records": [{"method": "", "error": "", channel: PATIENT}]}
-                with self.assertRaisesRegex(AssertionError, "synthetic patient ID") as error:
-                    self._scan(**args)
-                self.assertNotIn(PATIENT, str(error.exception))
+            for marker, label in ((PATIENT, "patient ID"), (SELF_NUMBER, "guarantor account")):
+                with self.subTest(channel=channel, label=label):
+                    args = {channel: TRAFFIC + " " + marker}
+                    if channel in {"method", "error"}:
+                        args = {"records": [{"method": "", "error": "", channel: marker}]}
+                    with self.assertRaisesRegex(AssertionError, "synthetic " + label) as error:
+                        self._scan(**args)
+                    for value in (marker, *DIGESTS):
+                        self.assertNotIn(value, str(error.exception))

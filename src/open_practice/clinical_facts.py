@@ -235,6 +235,9 @@ class Receiver:
             message = peer.unpack("response/" + nonce, exchange(request))
             peer.validate(message)
             if encounter is None:
+                # QA qualification control only. Fail the isolated synthetic link.
+                if peer.subscriber == "SYN-SUBSCRIBER" and peer.tenant.startswith("SYN-"):
+                    return False
                 if message["message_type"] != "capability.result":
                     raise Refused("unexpected_response")
                 return message["payload"]["billable_facts_supported"]

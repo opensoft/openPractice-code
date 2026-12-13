@@ -39,7 +39,7 @@ def verify(cfg, proof):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    record = proof["record"]
+    record = proof.get("record") if isinstance(proof, dict) else None
     check(isinstance(record, dict) and record.get("pins") == PINS, "schema_invalid")
     check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT)
     check(record["legacy_reconciled"] is True and type(record["sequence"]) is int)

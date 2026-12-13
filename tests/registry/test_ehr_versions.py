@@ -25,7 +25,7 @@ class SiteVersionTests(TestCase):
         self.session = SimpleNamespace(user="synthetic-peer")
         frappe = SimpleNamespace(
             conf={"ehr_exchange": self.cfg}, local=SimpleNamespace(site="practice.localhost"),
-            session=self.session, whitelist=lambda **kwargs: lambda fn: fn,
+            session=self.session, db=SimpleNamespace(sql=Mock(return_value=[])), whitelist=lambda **kwargs: lambda fn: fn,
         )
         self.enterContext(patch.dict("sys.modules", {
             "frappe": frappe, "frappe.utils.password": SimpleNamespace(decrypt=Mock(), encrypt=Mock()),
@@ -112,8 +112,9 @@ class SiteVersionTests(TestCase):
             parser.loads.assert_not_called()
         for version in ("1.0", "2.0"):
             for bad in (body, b"\n" + body, packet):
-                with self.subTest(version=version):
+                with self.subTest(version=version), patch("open_practice.ehr_wire.json.loads") as loads:
                     self.check_packet(self.facts, version, bad)
+                    loads.assert_not_called()
 
     def test_link_pin_and_canonical_bytes_required(self):
         packet = self.revoke_packet()
@@ -130,15 +131,30 @@ class SiteVersionTests(TestCase):
     def test_clinical_schema_required_before_lock(self):
         self.addCleanup(validator.cache_clear)
         for version in ("1.0", "2.0"):
+            peer = channel(self.cfg, self.link, version)
+            packet = peer.pack("notify", self.clinical_message(peer))
             for content in (b"{}", FileNotFoundError()):
                 with self.subTest(version=version, content=content):
                     validator.cache_clear()
                     with patch("pathlib.Path.read_bytes", side_effect=[content]):
-                        self.check_packet(self.facts, version, b"unused")
+                        with self.assertRaisesRegex(Refused, "^schema_invalid$"):
+                            self.facts.receive(self.link, version, b64encode(packet).decode("ascii"))
+                    self.facts.decode_wire.assert_not_called()
+                    self.facts.locked.assert_not_called()
+            with (
+                patch.object(self.facts, "decode_wire", decode_wire),
+                patch.object(self.facts, "locked", side_effect=LookupError("admission reached")) as lock,
+                self.assertRaisesRegex(LookupError, "admission reached"),
+            ):
+                self.facts.receive(self.link, version, b64encode(packet).decode("ascii"))
+            lock.assert_called_once_with(self.cfg)
 
     def test_missing_or_disagreeing_clinical_pins_are_schema_failures(self):
         cfg = self.cfg
         record = {"contract": CONTRACT, "pair": pair_id(cfg)}
+        for proof in ({}, None, [], {"record": None}, {"record": []}):
+            with self.subTest(proof=proof), self.assertRaisesRegex(Refused, "^schema_invalid$"):
+                verify(cfg, proof)
         for pins in (None, {"1.0": "0" * 64}):
             if pins is not None:
                 record["pins"] = pins
@@ -148,16 +164,28 @@ class SiteVersionTests(TestCase):
     def test_response_from_another_read_is_refused_before_observation(self):
         peer = channel(self.cfg, self.link, "2.0")
         gate = Mock()
-        stale = peer.pack("response/" + "0" * 32, {"unexpected": True})
+        message = self.clinical_message(peer)
+        message.update(message_type="facts.result", payload={"result": "no_billable_facts"})
+        stale = peer.pack("response/" + "0" * 32, message)
+        matching = peer.pack("response/" + "1" * 32, message)
 
         def read(exchange, encounter):
             return exchange(peer.pack("read", {"nonce": "1" * 32, "encounter": encounter}))
 
-        with patch.object(self.facts, "Receiver") as receiver, patch.object(self.facts, "exchange", return_value=stale):
+        with (
+            patch.object(self.facts, "Receiver") as receiver,
+            patch.object(self.facts, "exchange", side_effect=[stale, matching]),
+            patch.object(type(peer), "validate", wraps=peer.validate) as validate,
+        ):
             receiver.return_value.read.side_effect = read
             with self.assertRaisesRegex(Refused, "^schema_invalid$"):
                 self.facts._read_projection("SYN-E", self.cfg, self.link, gate, peer)
-        gate.observe.assert_not_called()
+            validate.assert_not_called()
+            gate.observe.assert_not_called()
+            self.assertEqual(self.facts._read_projection("SYN-E", self.cfg, self.link, gate, peer), matching)
+            validate.assert_called_once_with(message)
+            gate.observe.assert_called_once_with(message)
+            gate.current.assert_called_once_with()
 
     def test_existing_link_body_needs_a_matching_digest_and_canonical_encoding(self):
         packet = self.revoke_packet()
@@ -175,16 +203,20 @@ class SiteVersionTests(TestCase):
         tag = digest(bytes.fromhex(key), encode(metadata) + b"\n" + body, "sha256")
         return tag.hex().encode() + b"\n" + body
 
+    def clinical_message(self, peer):
+        message = {
+            "contract": CONTRACT, "contract_version": peer.version, "message_type": "encounter.documentation_final",
+            "link_id": self.link, "issuer": peer.chart, "subject": peer.subject, "message_id": str(uuid4()),
+            "issued_at": "2026-11-20T15:00:00Z",
+            "payload": {"resource_refs": [{"resource_type": "Encounter", "id": "SYN-E", "version": 1}]},
+        }
+        self.assertTrue(validator(peer.version).is_valid(message))
+        return message
+
     def test_digest_binding_on_both_clinical_versions(self):
         for version in ("1.0", "2.0"):
             peer = channel(self.cfg, self.link, version)
-            message = {
-                "contract": CONTRACT, "contract_version": version, "message_type": "encounter.documentation_final",
-                "link_id": self.link, "issuer": peer.chart, "subject": peer.subject, "message_id": str(uuid4()),
-                "issued_at": "2026-11-20T15:00:00Z",
-                "payload": {"resource_refs": [{"resource_type": "Encounter", "id": "SYN-E", "version": 1}]},
-            }
-            self.assertTrue(validator(version).is_valid(message))
+            message = self.clinical_message(peer)
             body = encode(message)
             for selection in ([], ["0" * 64]):
                 meta = [CONTRACT, version, *selection, peer.scope, "billing", "notify"]

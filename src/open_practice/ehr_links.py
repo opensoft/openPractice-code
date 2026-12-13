@@ -7,9 +7,7 @@ import json
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
-from hashlib import sha256
 from hmac import compare_digest, digest
-from pathlib import Path
 from uuid import UUID, uuid4
 
 import frappe
@@ -19,7 +17,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from .ehr_admission import check, pair_id
 from .ehr_history import fingerprint
 from .ehr_transport import channel, config, decode_wire, exchange, require, require_link_version, response
-from .ehr_wire import encode
+from .ehr_wire import Refused, encode, pinned_schema
 
 NAME = "openpractice-ehr-patient-link"
 PIN = "82d87592de7101a5aa0ac4a4c926a4c5ebced906f48508ca4961685905f600a3"
@@ -29,24 +27,36 @@ OTHER = "practice" if ROLE == "chart" else "chart"
 
 @lru_cache(maxsize=1)
 def schema():
-    raw = (Path(__file__).parent / "ehr_contracts" / (NAME + "-1.0.schema.json")).read_bytes()
-    check(sha256(raw).hexdigest() == PIN)
-    return Draft202012Validator(json.loads(raw), format_checker=FormatChecker())
+    document = pinned_schema(NAME + "-1.0.schema.json", PIN)
+    return Draft202012Validator(document, format_checker=FormatChecker())
 
 
-def _pack(cfg, uid, message):
-    check(cfg["patient_link_pin"] == PIN and schema().is_valid(message), "schema_invalid")
+def _tag(cfg, uid, body):
+    check(cfg.get("patient_link_pin") == PIN, "schema_invalid")
     key = bytes.fromhex(cfg["link_key"])
     check(len(key) >= 32 and key != bytes.fromhex(cfg["transport_key"]))
     meta = [cfg["tenant"], cfg["chart"], cfg["practice"], uid, NAME, "1.0", PIN]
+    return digest(key, encode(meta) + b"\n" + body, "sha256").hex().encode()
+
+
+def _pack(cfg, uid, message):
+    check(schema().is_valid(message), "schema_invalid")
     body = encode(message)
-    return digest(key, encode(meta) + b"\n" + body, "sha256").hex().encode() + b"\n" + body
+    return _tag(cfg, uid, body) + b"\n" + body
 
 
 def _unpack(cfg, uid, packet, kind):
-    check(len(packet) <= 8192 and b"\n" in packet)
-    msg = json.loads(packet.split(b"\n", 1)[1])
-    check(compare_digest(_pack(cfg, uid, msg), packet))
+    check(len(packet) <= 8192, "schema_invalid")
+    tag, separator, body = packet.partition(b"\n")
+    check(separator and compare_digest(_tag(cfg, uid, body), tag), "schema_invalid")
+    # Verify the original bytes first. Require the same canonical representation as the sender.
+    validator = schema()
+    try:
+        msg = json.loads(body)
+        valid = encode(msg) == body and validator.is_valid(msg)
+    except (ValueError, RecursionError):
+        raise Refused("schema_invalid") from None
+    check(valid, "schema_invalid")
     check(msg["issuer"] == cfg[OTHER] and msg["subject"] == channel(cfg, uid, "1.0").subject)
     check(msg["link_id"] == uid and msg["message_type"] == kind)
     return msg
@@ -110,7 +120,7 @@ def revoke(uid, event, reason):
 
 
 @frappe.whitelist(methods=["POST"])
-def receive(uid, version, wire):
+def receive(uid, version, wire=None):
     cfg = config(ROLE)
     require(cfg, integration=True)
     require_link_version(cfg, uid, version, ("1.0",))

@@ -40,7 +40,8 @@ def verify(cfg, proof):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     record = proof["record"]
-    check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT and record["pins"] == PINS)
+    check(isinstance(record, dict) and record.get("pins") == PINS, "schema_invalid")
+    check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT)
     check(record["legacy_reconciled"] is True and type(record["sequence"]) is int)
     keys = [base64.b64decode(cfg["approvers"][role], validate=True) for role in ("chart", "practice")]
     check(keys[0] != keys[1] and all(k != bytes.fromhex(cfg["transport_key"]) for k in keys))

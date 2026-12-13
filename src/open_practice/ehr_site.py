@@ -18,17 +18,27 @@ from .ehr_transport import (
     require,
     response,
 )
-from .ehr_wire import RETRACT, identity
+from .ehr_wire import RETRACT, Refused, identity
+
+
+def _unpack_clinical(peer, route, packet):
+    """Translate transport failures to EB-10 reasons only at the site boundary."""
+    try:
+        return peer.unpack(route, packet)
+    except Refused as error:
+        if error.args != ("invalid_binding",):
+            raise
+    raise Refused("schema_invalid")
 
 
 @frappe.whitelist(methods=["POST"])
-def receive(uid, version, wire):
+def receive(uid, version, wire=None):
     cfg = config("practice")
     require(cfg, integration=True)
     peer = channel(cfg, uid, version)
-    gate = locked(cfg)
     packet = decode_wire(wire)
-    message = peer.unpack("notify", packet)
+    message = _unpack_clinical(peer, "notify", packet)
+    gate = locked(cfg)
     gate.admit(peer, message)
     gate.observe(message)
     mid = str(UUID(message["message_id"]))
@@ -105,7 +115,7 @@ def _read_projection(encounter, cfg, uid, gate, peer):
     def transport(packet):
         nonce = peer.unpack("read", packet)["nonce"]
         result = exchange(cfg, uid, peer.version, packet)
-        message = peer.unpack("response/" + nonce, result)
+        message = _unpack_clinical(peer, "response/" + nonce, result)
         peer.validate(message)
         gate.observe(message)
         return result

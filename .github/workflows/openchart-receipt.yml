@@ -1,0 +1,83 @@
+name: Confirm the hosted OpenChart receipt
+
+# Executed from the default branch. Never check out the candidate, read PR artifacts
+# or interpolate PR-controlled text into this program.
+on:
+  workflow_run:
+    workflows: ["OpenPractice clinical integration"]
+    types: [completed]
+
+permissions:
+  statuses: write
+
+jobs:
+  receipt:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Publish the independently checked outcome on the tested commit
+        shell: python
+        env:
+          STATUS_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, time, urllib.request, uuid
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          http = urllib.request.build_opener(NoRedirect)
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              event = json.load(source)
+          job = event["workflow_run"]
+          if (event["repository"]["id"] != 1458083582 or job["event"] != "pull_request"
+                  or job["path"] != ".github/workflows/openchart-billing.yml"):
+              raise SystemExit("Unexpected upstream workflow")
+          head, run, attempt = job["head_sha"], job["id"], job["run_attempt"]
+          if not re.fullmatch("[a-f0-9]{40}", head):
+              raise SystemExit("Unexpected commit")
+          audience = "api://opensoft-qa/openchart-billing"
+          uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{audience}/1458083582/{run}/{attempt}/{head}"))
+          host = "https://codexfactory.opensoft.dev"
+          link = f"{host}/portfolio/#/openchart/runs/{uid}"
+
+          def verified():
+              with http.open(f"{host}/qaframework/ci/openchart/runs/{uid}/{head}", timeout=15) as response:
+                  row = json.loads(response.read(32768))
+              result, = row["results"]
+              proof = result["result"]
+              checks = ("created", "capability", "otherEncounterEmpty", "otherLinkDenied",
+                        "afterReleaseGone", "databaseRemoved", "databaseUserRemoved",
+                        "siteDirectoryRemoved", "providerVerified", "workerParked")
+              return ((row["id"],row["head"],row["run"],row["attempt"]) == (uid,head,run,attempt)
+                      and row["status"] == result["status"] == "completed"
+                      and result["test"] == "completed-office-visit" and proof["head"] == head
+                      and re.fullmatch("[a-f0-9]{64}", row["fingerprint"])
+                      and proof["fingerprint"] == row["fingerprint"]
+                      and proof["version"] == "2.0" and proof["diagnoses"] == ["E11.9", "I10"]
+                      and proof["serviceDate"] == "2026-11-20" and proof["workerPods"] == 0
+                      and all(proof.get(k) is True for k in checks))
+
+          passed = False
+          if job["conclusion"] == "success":
+              for retry in range(3):
+                  try:
+                      passed = bool(verified())
+                      break
+                  except (OSError, ValueError, KeyError, TypeError):
+                      time.sleep(4)
+          state = "success" if passed else "failure"
+          description = ("Verified signed billing facts, patient isolation and cleanup" if passed
+                         else "No successful verified receipt for this PR commit and run")
+          data = json.dumps(dict(state=state, context="QA Framework / OpenChart billing facts",
+                                 description=description, target_url=link)).encode()
+          url = f"https://api.github.com/repos/opensoft/openPractice-code/statuses/{head}"
+          request = urllib.request.Request(url, data=data, headers={
+              "Authorization": "Bearer " + os.environ["STATUS_TOKEN"], "Content-Type": "application/json"})
+          with http.open(request, timeout=20) as response:
+              if response.status != 201:
+                  raise SystemExit("Could not report verification")
+          print(f"{head} {state} {link}")
+          if not passed:
+              raise SystemExit(description)

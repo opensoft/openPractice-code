@@ -287,12 +287,18 @@ class SignedCorrectionTests(TestCase):
         site.conn.execute("DELETE FROM ehr_revoked")
         site.link["billing_access"] = "superseded"
         self.assertEqual(site.queue()[0]["action"], "void")
+        site.h.case.set_onload.reset_mock()
+        site.h.case.onload()
+        site.h.case.set_onload.assert_called_once_with("signed_claim_review", True)
         site.link["billing_access"] = "paused"
         with self.assertRaises(PermissionError):
             site.queue()
         site.h.reader.assert_not_called()
 
     def test_historical_entitlement_cannot_reveal_or_decide_a_correction(self):
+        from unittest.mock import Mock
+        from open_practice.ehr_store import SiteLedger
+
         site = self.site_review()
         req = dict(action="correct", work_id=site.review()["id"])
         site.link.update(historical_withdrawals=True, billing_access="revoked")
@@ -301,7 +307,14 @@ class SignedCorrectionTests(TestCase):
         self.assertFalse(site.saved())
         site.link["billing_access"] = "active"
         site.review(**req)
+        Receiver(self.peer, SiteLedger()).receive(self.peer.pack("notify", self.withdraw()))
+        self.assertEqual(site.conn.execute("SELECT count(*) FROM ehr_withdrawal_targets").fetchone(), (1,))
         site.link["billing_access"] = "revoked"
+        site.h.case.set_onload = Mock()
+        site.h.case.onload()
+        site.h.case.set_onload.assert_not_called()
+        with self.assertRaises(PermissionError):
+            site.review()
         with self.assertRaises(PermissionError):
             site.queue()
 

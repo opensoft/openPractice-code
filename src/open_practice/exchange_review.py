@@ -59,6 +59,22 @@ def _route(case):
     return cfg, uid, practice, office, reviewer
 
 
+def _historical_hint(peer, case):
+    # A later withdrawal cannot turn an already recorded correction into withdrawal work.
+    return bool(frappe.db.sql(
+        """SELECT 1 FROM ehr_evidence e
+           JOIN ehr_withdrawal_targets t ON t.scope=e.scope AND t.ref=e.ref
+           JOIN ehr_receipts r ON r.issuer=t.issuer AND r.event=t.event AND r.content=t.digest
+           WHERE e.scope=%s AND e.revision=%s AND t.issuer=%s AND NOT EXISTS (
+               SELECT 1 FROM ehr_correction_requests c
+               LEFT JOIN ehr_withdrawal_choices w ON w.submission=c.submission AND w.charge=c.charge
+               WHERE c.submission=%s AND c.charge=%s AND (w.charge IS NULL OR c.login<>%s)
+           ) LIMIT 1""",
+        (peer.scope, case.chart_revision, fingerprint([peer.tenant, peer.chart]),
+         fingerprint(case.claim_batch), fingerprint(case.name), fingerprint(frappe.session.user)),
+    ))
+
+
 def can_review(case):
     """Desk visibility hint only. Reauthorize and verify the frozen pair on POST."""
     try:
@@ -71,10 +87,7 @@ def can_review(case):
         batch.check_permission("read")
         # Scope is version independent. This local visibility hint never locks or contacts the chart.
         peer = channel(cfg, uid, "2.0", dispatching=True)
-        if _access(peer) != "active" and not frappe.db.sql(
-            """SELECT 1 FROM ehr_evidence e JOIN ehr_withdrawal_targets t ON t.scope=e.scope AND t.ref=e.ref
-               WHERE e.scope=%s AND e.revision=%s LIMIT 1""", (peer.scope, case.chart_revision),
-        ):
+        if _access(peer) != "active" and not _historical_hint(peer, case):
             return False
         return bool(batch.docstatus == 1 and batch.portal_reference and batch.file_sha256
                     and batch.file_sha256 == batch.upload_file_sha256 and batch.phi_snapshot_ref

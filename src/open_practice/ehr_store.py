@@ -1,0 +1,117 @@
+"""Frappe MariaDB backend for the clinical ledger. All writes join the caller's transaction."""
+
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+# Fixed identifiers only. Every key compared by the adapters is case sensitive.
+_TABLES = {
+    "fact_history": """scope CHAR(64), ref CHAR(64), resource CHAR(64), encounter CHAR(64),
+        previous CHAR(64), content CHAR(64), retired INT DEFAULT 0, withdrawn INT DEFAULT 0,
+        active_marker INT AS (IF(retired=0,1,NULL)) PERSISTENT,
+        PRIMARY KEY(scope,ref), UNIQUE(scope,resource,active_marker), UNIQUE(scope,previous), KEY(scope,encounter)""",
+    "pending": "scope CHAR(64), nonce CHAR(32) PRIMARY KEY, encounter CHAR(64)",
+    "provisional": "nonce CHAR(32), ref CHAR(64), PRIMARY KEY(nonce,ref)",
+    "evidence": "scope CHAR(64), revision CHAR(64), ref CHAR(64), PRIMARY KEY(scope,revision,ref), KEY(scope,ref)",
+    "received_versions": "scope CHAR(64),ref CHAR(64),resource CHAR(64),ordinal TEXT,PRIMARY KEY(scope,ref),KEY(scope,resource)",
+    "pending_edges": "scope CHAR(64),ref CHAR(64),previous CHAR(64),PRIMARY KEY(scope,ref),UNIQUE(scope,previous)",
+    "pending_deliveries": "issuer CHAR(64),event CHAR(36),content CHAR(64),PRIMARY KEY(issuer,event)",
+    "receipts": "issuer CHAR(64),event CHAR(36),content CHAR(64),outcome TEXT,accepted VARCHAR(48),PRIMARY KEY(issuer,event)",
+    "reason_counts": "tenant CHAR(64),day CHAR(10),total BIGINT,PRIMARY KEY(tenant,day)",
+    "unresolved_withdrawals": "scope CHAR(64),ref CHAR(64),PRIMARY KEY(scope,ref)",
+    "read_requests": "scope CHAR(64),nonce CHAR(32),PRIMARY KEY(scope,nonce)",
+    "deliveries": "scope CHAR(64),event CHAR(36),message_id CHAR(36) UNIQUE,issued_at VARCHAR(48),checksum CHAR(64),PRIMARY KEY(scope,event)",
+}
+_EXTRA = {
+    "control": """pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, record_json LONGTEXT NOT NULL,
+        incompatible INT NOT NULL DEFAULT 0""",
+    "staged": "pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, proof LONGTEXT NOT NULL",
+    "aborts": "revision CHAR(64) PRIMARY KEY, prior CHAR(64), recorded BIGINT, actor CHAR(64)",
+    "withdrawal_review": """scope CHAR(64),ref CHAR(64),event CHAR(36),content CHAR(64),
+        actor CHAR(64),evidence CHAR(36),resolved BIGINT,PRIMARY KEY(scope,ref,event)""",
+    "expired_corrections": """issuer CHAR(64),event CHAR(36),content CHAR(64),revision CHAR(64),
+        PRIMARY KEY(issuer,event)""",
+    "outbox": """seq BIGINT AUTO_INCREMENT PRIMARY KEY, pair CHAR(64), scope CHAR(64),
+        message_id CHAR(36) UNIQUE, source_event CHAR(36), wire_version CHAR(3),
+        binding CHAR(64), envelope MEDIUMTEXT, status VARCHAR(16), attempts INT DEFAULT 0,
+        next_due BIGINT, lease CHAR(36), last_code VARCHAR(40), accepted BIGINT,
+        UNIQUE(scope,source_event), KEY(pair,status,next_due)""",
+    "encounters": """scope CHAR(64), encounter CHAR(64), snapshot MEDIUMTEXT,
+        PRIMARY KEY(scope,encounter)""",
+    "events": """scope CHAR(64),source_event CHAR(36),intent CHAR(64),message_id CHAR(36),
+        PRIMARY KEY(scope,source_event)""",
+    "revoked": "pair CHAR(64),uid CHAR(36),effective_end BIGINT,PRIMARY KEY(pair,uid)",
+    "links": """issuer CHAR(64),event CHAR(36),uid CHAR(36),digest CHAR(64),body MEDIUMTEXT,
+        state VARCHAR(12),due BIGINT,PRIMARY KEY(issuer,event),KEY(state,due)""",
+    "audit": """revision CHAR(64) PRIMARY KEY, pair CHAR(64), phase VARCHAR(12), recorded BIGINT, proof LONGTEXT""",
+}
+_NAME = re.compile(r"\b(" + "|".join(_TABLES) + r")\b")
+
+
+def install_tables():
+    import frappe
+
+    if frappe.conf.get("ehr_exchange"):
+        create_tables()
+
+
+def create_tables():
+    """Also used to bootstrap an explicitly isolated, unbound QA pair."""
+    import frappe
+
+    for name, columns in {**_TABLES, **_EXTRA}.items():
+        frappe.db.sql_ddl(
+            f"CREATE TABLE IF NOT EXISTS ehr_{name} ({columns}) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin"
+        )
+    # Do not invent an end time for pre-existing revocations.
+    frappe.db.sql_ddl("ALTER TABLE ehr_revoked ADD COLUMN IF NOT EXISTS effective_end BIGINT")
+
+
+@dataclass
+class Rows:
+    data: tuple
+    rowcount: int
+
+    def __iter__(self):
+        return iter(self.data)
+
+    def fetchone(self):
+        return self.data[0] if self.data else None
+
+    def fetchall(self):
+        return self.data
+
+
+class SiteLedger:
+    """Adapt the two existing SQLite ledgers' fixed queries, never caller-supplied SQL."""
+
+    @contextmanager
+    def transaction(self):
+        from uuid import uuid4
+
+        import frappe
+
+        savepoint = "ehr_" + uuid4().hex
+        frappe.db.savepoint(savepoint)
+        try:
+            yield self
+        except Exception:
+            frappe.db.rollback(save_point=savepoint)
+            raise
+
+    def execute(self, query, args=()):
+        import frappe
+
+        if query == "BEGIN IMMEDIATE":
+            return  # The site entry point already holds the peer lock.
+        sql = _NAME.sub(r"ehr_\1", query).replace("?", "%s")
+        sql = sql.replace("INSERT OR IGNORE", "INSERT IGNORE")
+        sql = sql.replace("ON CONFLICT(tenant,day) DO UPDATE SET", "ON DUPLICATE KEY UPDATE")
+        if sql.lstrip().startswith("SELECT"):
+            sql += " FOR UPDATE"
+        data = frappe.db.sql(sql, tuple(args))
+        return Rows(data, frappe.db._cursor.rowcount)
+
+    def executemany(self, query, rows):
+        for row in rows:
+            self.execute(query, row)

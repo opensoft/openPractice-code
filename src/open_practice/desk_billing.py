@@ -19,7 +19,7 @@ def rehearsal_enabled():
 
 
 def can_start_mock_billing():
-    return rehearsal_enabled() and "OpenPractice Test Biller" in frappe.get_roles()
+    return 'ehr_exchange' not in frappe.conf and rehearsal_enabled() and "OpenPractice Test Biller" in frappe.get_roles()
 
 
 def validate_mock_source(source, encounter_ref):

@@ -32,7 +32,7 @@
       "reqd": 1,
       "unique": 1,
       "in_list_view": 1,
-      "description": "Use OC-MOCK for office visits or OC-MOCK-FLU for flu administration, numbered 000001 through 000025."
+      "description": "Enter the linked chart encounter reference. Demo references work only on a standalone rehearsal site."
     },
     {
       "fieldname": "source_appointment",

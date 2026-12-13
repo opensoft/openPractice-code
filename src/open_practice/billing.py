@@ -92,11 +92,28 @@ def _charge(line, service_date, diagnosis_count):
     }
 
 
+def billing_facts(encounter_ref):
+    """An installed site's configured exchange always wins, even on failure."""
+    try:
+        import frappe
+    except ModuleNotFoundError as exc:
+        if exc.name != "frappe":
+            raise
+    else:
+        if getattr(frappe.local, "site", None):
+            if "ehr_exchange" in frappe.conf:
+                from .ehr_site import read_facts
+                return read_facts(encounter_ref)
+            if frappe.conf.get("open_practice_novitas_test") != 1:
+                raise ValueError("No authorized clinical facts source.")
+    return read_mock_billing_facts(encounter_ref)
+
+
 def case_to_claim(case, *, today, roster=None):
     if not case.get("coverage_verified"):
         raise ValueError("Verify primary Medicare Part B coverage for the date of service.")
     encounter_ref = case.get("chart_encounter_ref")
-    facts = read_mock_billing_facts(encounter_ref)
+    facts = billing_facts(encounter_ref)
     if (case.get("subscriber_ref"), case.get("chart_revision")) != (facts.subscriber_ref, facts.revision):
         raise ValueError("The charting handoff changed. Review the latest facts before release.")
     subscriber = roster.get_subscriber(facts.subscriber_ref) if roster else get_test_subscriber(facts.subscriber_ref)

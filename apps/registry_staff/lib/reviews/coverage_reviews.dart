@@ -63,10 +63,10 @@ class _CoverageReviewsState extends State<CoverageReviews> {
       if (!mounted) return;
       setState(() {
         error = failure.message;
-        // A decision may be held, or may have succeeded before a failed
-        // refresh. Retry must read the queue without repeating the decision.
+        // Authority can change before opening or deciding a review. A decision
+        // can also succeed before a failed refresh. Retry only reads the queue.
         if (failure.accessLost) accessLost = true;
-        if (accessLost || selected != null) {
+        if (accessLost || selected != null || failure.code == 'action_held') {
           selected = null;
           items = [];
           nextCursor = null;

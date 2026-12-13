@@ -113,10 +113,12 @@ void main() {
     },
   );
 
-  for (final held in [true, false]) {
+  for (final scenario in ['held read', 'held decision', 'failed refresh']) {
     testWidgets(
-      'retry only reloads the queue after a ${held ? 'held decision' : 'failed refresh'}',
+      'retry only reloads the queue after a $scenario',
       (tester) async {
+        final held = scenario != 'failed refresh';
+        final readHeld = scenario == 'held read';
         var loads = 0;
         var decisions = 0;
         await openOffice(tester, {'can_review_coverage': true}, (
@@ -125,8 +127,13 @@ void main() {
         ) {
           switch (operation) {
             case 'list_coverage_reviews':
+              expect(payload, {
+                'practice_id': 'synthetic-practice',
+                'office_id': 'synthetic-office',
+              });
               loads++;
               if (!held && loads == 2) return http.Response('', 503);
+              if (!held && loads > 2) return {'items': []};
               return {
                 'items': [
                   {
@@ -138,6 +145,9 @@ void main() {
                 if (loads == 1) 'next_cursor': 'old-page',
               };
             case 'read_review':
+              if (readHeld) {
+                return http.Response('{"message":{"code":"action_held"}}', 409);
+              }
               return {
                 'review_id': 'synthetic-review',
                 'review_revision': 'synthetic-revision',
@@ -162,7 +172,7 @@ void main() {
         for (final label in [
           'Coverage reviews',
           'View coverage review',
-          'Approve coverage change',
+          if (!readHeld) 'Approve coverage change',
         ]) {
           await tester.tap(find.text(label));
           await tester.pumpAndSettle();
@@ -183,8 +193,15 @@ void main() {
         await tester.tap(find.text('Retry'));
         await tester.pumpAndSettle();
         expect(loads, held ? 2 : 3);
-        expect(decisions, 1);
-        expect(find.text('View coverage review'), findsOneWidget);
+        expect(decisions, readHeld ? 0 : 1);
+        expect(
+          find.text('View coverage review'),
+          held ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.text('No open coverage reviews.'),
+          held ? findsNothing : findsOneWidget,
+        );
         expect(find.text('Approve coverage change'), findsNothing);
         expect(find.text('Retry'), findsNothing);
       },

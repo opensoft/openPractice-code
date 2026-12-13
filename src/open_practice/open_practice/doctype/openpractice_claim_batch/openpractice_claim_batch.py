@@ -107,8 +107,11 @@ class OpenPracticeClaimBatch(Document):
             provenance = json.dumps({name: entry.provenance() for name, entry in entries.items()},
                                     sort_keys=True, separators=(",", ":"))
             billing["manual_provenance_sha256"] = sha256(provenance.encode()).hexdigest()
+        if "ehr_exchange" in frappe.conf and len(entries) < len(cases):
+            billing["exchange_review_sha256"] = clinical_billing.exchange_digest(cases)
         snapshot = frappe.get_doc(
             doctype="OpenPractice Claim PHI Snapshot",
+            exchange_review_sha256=billing.get("exchange_review_sha256"),
             submission=self.name,
             frozen_phi=json.dumps(phi, separators=(",", ":")),
             coverage_versions=references,
@@ -454,7 +457,7 @@ def _check_manual_entries(batch, provenance):
 
 _BATCH_METADATA = {
     "registry_scope", "synthetic_roster", "coverage_versions_sha256", "manual_provenance_sha256",
-    "clinical_snapshot_sha256", clinical_billing.STAMP,
+    "clinical_snapshot_sha256", "exchange_review_sha256", clinical_billing.STAMP,
 }
 
 
@@ -489,6 +492,8 @@ def _read_frozen_pair(batch, *, released=False, checked_scope=None):
         if ("clinical_snapshot_sha256" in billing
                 and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
             raise ValueError("The frozen clinical snapshot reference changed.")
+        if snapshot.get("exchange_review_sha256") != billing.get("exchange_review_sha256"):
+            raise ValueError("The linked chart review does not match the submission.")
         provenance = snapshot.get("manual_provenance")
         if (sha256(provenance.encode()).hexdigest() if provenance else None) != billing.get("manual_provenance_sha256"):
             raise ValueError("The manual provenance does not match the submission.")
@@ -687,6 +692,10 @@ def compare_submitted_diagnoses(name: str):
         validate_mock_source(case.source_appointment, case.chart_encounter_ref)
     except ValueError:
         return unavailable
+    if "ehr_exchange" in frappe.conf:
+        if case.get(clinical_billing.STAMP):
+            return unavailable
+        return {"submitted": submitted, **clinical_billing.compare_exchange(case, submitted)}
     with clinical_billing.comparing(case, batch) as allowed:
         if not allowed:
             return unavailable

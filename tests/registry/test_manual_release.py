@@ -107,7 +107,11 @@ class ManualReleaseTests(TestCase):
         self.assertEqual(kind, "OpenPractice Billing Case")
         self.assertEqual(filters["claim_batch"], self.case.claim_batch)
         if filters.get("charge_source") == "Manual":
+            if self.case.charge_source != "Manual":
+                return []
             return [Document({k: self.case[k] for k in fields})]
+        if "chart_revision" in fields:
+            return [Document({k: self.case.get(k) for k in fields})]
         self.assertIn("registry_coverage_sha256", filters)
         return []
 
@@ -129,6 +133,223 @@ class ManualReleaseTests(TestCase):
         self.site.local.response.clear()
         self.batches.download_837p(self.batch.name)
         return self.site.local.response["filecontent"]
+
+    def use_exchange(self):
+        from open_practice.charting import BillingFacts
+
+        self.site.conf = {"open_practice_novitas_test": 1, "ehr_exchange": {}}
+        self.site.local.site = "practice.localhost"
+        self.reader = Mock(return_value=BillingFacts(
+            "BILLING-TEST-000001", NOW.date(), ("Z23",), "f" * 64,
+        ))
+        self.peer = SimpleNamespace(read_facts=self.reader, require_current=Mock(),
+                                    comparison_facts=Mock(return_value=self.reader.return_value))
+        self.enterContext(patch.dict(sys.modules, {"open_practice.ehr_site": self.peer}))
+        self.case = self.cases.OpenPracticeBillingCase(
+            name=self.case.name, flags={}, docstatus=0, chart_encounter_ref="authorized-visit",
+            coverage_verified=1, charges=[{"procedure_code": "99213", "charge": 25,
+                                           "units": 1, "diagnosis_pointers": "1"}],
+        )
+
+    def test_exchange_controls_draft_approval_release_and_replay(self):
+        self.use_exchange()
+        self.site.conf.update(open_practice_mock_clinical_review=1, open_practice_mock_clinical_facts={})
+        self.draft()
+        self.assertEqual(self.case.chart_revision, "f" * 64)
+        self.assertIsNone(self.case.clinical_review_sha256)
+        self.submit()
+        self.reader.side_effect = ValueError("exchange offline")
+        with self.assertRaisesRegex(ValueError, "exchange offline"):
+            self.release()
+        self.assertIsNone(self.snapshot)
+        self.assertIsNone(self.case.claim_batch)
+        self.reader.side_effect = None
+        self.release()
+        self.assertEqual([c.args for c in self.reader.call_args_list], [("authorized-visit",)] * 4)
+        self.reader.side_effect = AssertionError("reconstruction must not read a live chart")
+        original = self.download()
+        self.assertEqual(sha256(original).hexdigest(), self.batch.file_sha256)
+        self.batch.update(portal_reference="simulated-only", upload_file_sha256=self.batch.file_sha256)
+        self.assertEqual(original, self.download())
+        self.assertEqual(len(self.events), 2)
+        self.reader.side_effect = None
+        with patch.object(self.batches, "compare_mock_diagnoses", side_effect=AssertionError("mock comparison")):
+            compare = self.batches.compare_submitted_diagnoses
+            self.assertEqual(compare(self.case.name), {"submitted": ["Z23"], "status": "unchanged", "current": ["Z23"]})
+            from dataclasses import replace
+            facts = self.reader.return_value
+            self.peer.comparison_facts.return_value = replace(facts, diagnoses=("E119",))
+            self.assertEqual(compare(self.case.name), {"submitted": ["Z23"], "status": "changed", "current": ["E11.9"]})
+            self.peer.comparison_facts.return_value = replace(facts, subscriber_ref="wrong")
+            self.assertEqual(compare(self.case.name)["status"], "unavailable")
+            self.peer.comparison_facts.return_value = None
+            self.assertEqual(compare(self.case.name)["status"], "no_billable_facts")
+            self.peer.comparison_facts.side_effect = ValueError("unknown revision")
+            self.reader.side_effect = AssertionError("unverified revision")
+            self.assertEqual(compare(self.case.name), {"submitted": ["Z23"], "status": "unavailable", "current": []})
+
+    def test_disabled_exchange_cannot_use_a_valid_mock_visit_or_manual_entry(self):
+        self.site.local.site = "practice.localhost"
+        self.site.conf["ehr_exchange"] = None
+        with self.assertRaises(ValueError):
+            self.draft()
+        self.use_exchange()
+        self.case.chart_encounter_ref = REF
+        self.reader.side_effect = ValueError("exchange disabled")
+        with self.assertRaisesRegex(ValueError, "exchange disabled"):
+            self.draft()
+        self.reader.assert_called_once_with(REF)
+        self.assertIsNone(self.case.chart_revision)
+
+    def test_exchange_withdrawal_blocks_unsent_file_but_keeps_transmitted_history(self):
+        self.use_exchange()
+        self.draft()
+        self.submit()
+        self.release()
+        self.assertEqual(self.snapshot.exchange_review_sha256,
+                         json.loads(self.batch.frozen_billing)["exchange_review_sha256"])
+        self.assertEqual(len(self.snapshot.exchange_review_sha256), 64)
+        initial = self.download()
+        self.peer.require_current.side_effect = ValueError("hold for review")
+        with self.assertRaises(ValueError):
+            self.download()
+        self.batch.previous = Document(deepcopy(dict(self.batch)))
+        self.batch.portal_reference = "simulated-only"
+        with patch.object(self.batches, "_recorded_acknowledgments", return_value={}):
+            with self.assertRaises(ValueError):
+                self.batch.before_update_after_submit()
+            self.assertIsNone(self.batch.upload_file_sha256)
+            self.peer.require_current.side_effect = None
+            self.batch.before_update_after_submit()
+        self.assertEqual(self.batch.upload_file_sha256, self.batch.file_sha256)
+        self.peer.require_current.side_effect = AssertionError("must use only the frozen pair")
+        self.site.conf.pop("ehr_exchange")
+        self.assertEqual(initial, self.download())
+        self.assertEqual(len(self.events), 2)
+
+    def test_untransmitted_exchange_case_requires_its_original_evidence_and_site(self):
+        self.use_exchange()
+        self.draft()
+        self.submit()
+        self.release()
+        original = self.batch.frozen_billing
+        with patch.dict(self.case, chart_revision="b" * 64), self.assertRaises(ValueError):
+            self.download()
+        with patch.dict(self.snapshot, exchange_review_sha256=None), self.assertRaises(ValueError):
+            self.download()
+        self.site.conf.pop("ehr_exchange")
+        with self.assertRaises(ValueError):
+            self.download()
+        self.assertEqual(self.batch.frozen_billing, original)
+        self.assertEqual(self.events, [])
+
+    def test_unbooked_exchange_draft_uses_only_its_bound_registry_office(self):
+        self.use_exchange()
+        self.site.conf.update(
+            open_practice_novitas_registry={"practice_id": "clinic", "subscribers": {"BILLING-TEST-000001": "pat"}},
+            open_practice_practicelab=1, open_practice_novitas_roster_mode="approved-synthetic",
+        )
+        desk = import_module("open_practice.desk_billing")
+        configuration = import_module("open_practice.site")
+        link = ("clinic", "pat", Document(office="assigned"), None)
+        with patch.object(configuration, "_registry_link", return_value=link) as lookup:
+            self.draft()
+            lookup.assert_called_with(self.case.subscriber_ref, (self.case.service_date,))
+        self.assertEqual(self.case.registry_binding_sha256, desk.registry_binding_fingerprint("clinic", "pat"))
+        self.site.db.get_value.side_effect = None
+        self.site.db.get_value.return_value = "assigned"
+        self.site.db.escape.side_effect = lambda value: "'" + value + "'"
+        self.site.get_all = Mock(return_value=["assigned", "different"])
+        roles = {ACTOR: "assigned", "other@example.invalid": "different"}
+        with patch.object(desk, "_can_read_billing_office", side_effect=lambda user, practice, office: roles[user] == office):
+            self.assertIsNone(desk.registry_case_has_permission(self.case, ACTOR, "read"))
+            self.assertIs(desk.registry_case_has_permission(self.case, "other@example.invalid", "read"), False)
+            for user, office in roles.items():
+                clause = desk.registry_case_permission_query(user)
+                self.assertIn("role_row.office IN ('" + office + "')", clause)
+                self.assertIn(self.case.registry_binding_sha256, clause)
+        with patch.object(configuration, "_registry_link", return_value=None), self.assertRaises(ValueError):
+            self.draft()
+
+    def test_exchange_failed_final_witness_preserves_only_the_reconstruction_audit(self):
+        self.use_exchange()
+        self.draft()
+        self.submit()
+        self.release()
+        self.batch.update(portal_reference="simulated-only", upload_file_sha256=self.batch.file_sha256)
+        sys.modules.pop("open_practice.ehr_site", None)
+        exchange = import_module("open_practice.ehr_site")
+        gate = Mock()
+        gate.current.side_effect = ValueError("stale_witness")
+        peer = SimpleNamespace(scope="bound")
+        self.site.db.sql.return_value = [(1,)]
+        with closing(sqlite3.connect(":memory:")) as db, \
+                patch.object(exchange, "_billing_peer", return_value=({}, "link", gate, peer)), \
+                patch.object(exchange, "_transmitted", side_effect=AssertionError("batch relock")), \
+                patch.object(exchange, "Receiver") as receiver:
+            db.execute("CREATE TABLE evidence (kind TEXT)")
+            self.site.db.savepoint.side_effect = lambda key: db.execute("SAVEPOINT " + key)
+            self.site.db.rollback.side_effect = lambda save_point: db.execute("ROLLBACK TO " + save_point)
+            insert = self.site.get_doc
+
+            def audit(*args, **kw):
+                if kw.get("doctype") == "OpenPractice Reconstruction Event":
+                    db.execute("INSERT INTO evidence VALUES ('reconstruction')")
+                return insert(*args, **kw)
+
+            self.site.get_doc = audit
+            receiver.return_value.read.side_effect = lambda *_: db.execute("INSERT INTO evidence VALUES ('tentative')")
+            result = self.batches.compare_submitted_diagnoses(self.case.name)
+            self.assertEqual(result, {"submitted": ["Z23"], "current": [], "status": "unavailable"})
+            self.assertEqual(db.execute("SELECT kind FROM evidence").fetchall(), [("reconstruction",)])
+            self.site.db.rollback.assert_called_once()
+            gate.current.assert_called_once()
+            receiver.return_value.review_action.return_value = "hold_for_review"
+            with self.assertRaisesRegex(ValueError, "hold_for_review"):
+                exchange.require_current(self.case.chart_encounter_ref, self.case.chart_revision)
+
+    def test_linked_subscriber_must_have_the_same_unique_desk_mapping_before_chart_access(self):
+        self.use_exchange()
+        sys.modules.pop("open_practice.ehr_site", None)
+        exchange = import_module("open_practice.ehr_site")
+        self.site.conf.update(
+            open_practice_novitas_registry={"practice_id": "clinic", "subscribers": {"member": "patient"}},
+            open_practice_novitas_roster_mode="approved-synthetic",
+        )
+        cfg = {"links": {"entry": {"subscriber": "member", "encounters": ["visit"]}}}
+        with patch.object(exchange, "config", return_value=cfg), patch.object(exchange, "require"), \
+                patch.object(exchange, "locked", side_effect=AssertionError("peer access")):
+            with self.assertRaisesRegex(ValueError, "unique"):
+                exchange.read_facts("visit")
+            self.site.conf["open_practice_practicelab"] = 1
+            self.site.conf["open_practice_novitas_registry"]["subscribers"]["other"] = "patient"
+            with self.assertRaisesRegex(ValueError, "unique"):
+                exchange.read_facts("visit")
+        self.site.db.get_value.assert_not_called()
+
+    def test_standalone_review_takes_billing_locks_before_exchange_control(self):
+        self.site.conf["ehr_exchange"] = {}
+        sys.modules.pop("open_practice.ehr_site", None)
+        exchange = import_module("open_practice.ehr_site")
+        order = []
+        cfg = {"links": {"entry": {"encounters": ["visit"]}}}
+        gate = Mock()
+        with patch.object(exchange, "config", return_value=cfg), patch.object(exchange, "require"), \
+                patch.object(exchange, "_transmitted", side_effect=lambda *_: order.append("billing") or True), \
+                patch.object(exchange, "locked", side_effect=lambda _: order.append("exchange") or gate), \
+                patch.object(exchange, "channel"), patch.object(exchange, "_require_evidence"), \
+                patch.object(exchange, "Receiver") as receiver:
+            exchange.review_status("visit", "revision")
+        self.assertEqual(order, ["billing", "exchange"])
+        receiver.return_value.review_action.assert_called_once_with("revision", submitted=True)
+        gate.current.assert_called_once()
+
+    def test_previously_tracked_case_cannot_lose_its_review_on_cutover(self):
+        self.use_exchange()
+        self.case.previous = Document(clinical_review_sha256="c" * 64)
+        with self.assertRaisesRegex(ValueError, "clinical review"):
+            self.draft()
+        self.reader.assert_not_called()
 
     def test_unlinked_draft_approval_release_and_audited_read_after_patient_and_exporter_change(self):
         self.case.update(manual_actor="forged", manual_reason="forged", manual_digest="forged", manual_at="forged")

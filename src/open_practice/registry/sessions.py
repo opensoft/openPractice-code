@@ -212,7 +212,7 @@ def _apply_billing_status(sessions, practice, office):
     wrapped = [row for row in sessions if row["stage"] == "wrapped" and row["mode"] == "in-person"]
     if not wrapped:
         return
-    subscribers = registry_mock_subscribers(practice)
+    subscribers = {} if "ehr_exchange" in frappe.conf else registry_mock_subscribers(practice)
     if not subscribers or not _can_read_patient(practice, office):
         # Scheduling alone grants no chart read. Do not disclose which visits have a link.
         config = frappe.conf.get("open_practice_novitas_registry")
@@ -283,7 +283,7 @@ def _can_read_patient(practice, office):
 def prepare_mock_billing(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
     office, actor = _scope(payload, practice)
-    if not registry_mock_subscribers(practice):
+    if "ehr_exchange" in frappe.conf or not registry_mock_subscribers(practice):
         raise ApiFault(403, "permission_denied")
     authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
     visit = _visit(practice, office, opaque_id(payload["appointment_id"]))

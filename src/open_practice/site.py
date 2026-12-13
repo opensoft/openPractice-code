@@ -71,6 +71,13 @@ def _registry_link(subscriber_ref, service_dates):
     except ApiFault:
         raise ValueError("The selected subscriber needs an explicit synthetic registry binding.") from None
 
+    if "ehr_exchange" in frappe.conf:
+        from open_practice.desk_billing import registry_mock_subscribers, unique_subscribers
+
+        # Match the exact list and document permission rule before contacting the peer.
+        if unique_subscribers(registry_mock_subscribers(practice)).get(patient) != subscriber_ref:
+            raise ValueError("The exchange needs a unique authorized registry subscriber.")
+
     if not frappe.db.get_value("Registry Practice", {"name": practice, "active": 1}, "name", for_update=True):
         frappe.throw("The linked billing subscriber is unavailable in your registry scope.", frappe.PermissionError)
     role = frappe.db.get_value(
@@ -87,6 +94,12 @@ def _registry_link(subscriber_ref, service_dates):
     if any(not lifecycle.allows_activity(practice, patient, day, office=role.office) for day in service_dates):
         raise ValueError("The registry patient is inactive for the date of service.")
     return practice, patient, role, payer
+
+
+def registry_draft_binding(subscriber, service_date):
+    """Bind a linked draft before saving it, without requiring coverage approval."""
+    link = _registry_link(subscriber, (service_date,))
+    return registry_binding_fingerprint(*link[:2]) if link else None
 
 
 def matches_registry_link(case):

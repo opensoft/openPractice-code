@@ -40,7 +40,7 @@ def unlinked(config):
     if config.get(MODE) != "unlinked":
         return False
     if (config.get("open_practice_novitas_test") != 1
-            or any(key in config for key in ("open_practice_mock_clinical_facts",
+            or any(key in config for key in ("ehr_exchange", "open_practice_mock_clinical_facts",
                                               "open_practice_mock_inactive_links",
                                               "open_practice_mock_unsigned_encounters"))):
         raise ValueError("The no-EHR setting conflicts with the chart configuration.")
@@ -72,7 +72,7 @@ def eligibility(case, config):
         if case.get("chart_encounter_ref") or visit.startswith("OC-MOCK-"):
             raise ValueError("A superbill on an unlinked site cannot identify a chart encounter.")
         return UNLINKED
-    if config.get(MODE) == "linked" and case.get("chart_encounter_ref") == visit:
+    if "ehr_exchange" not in config and config.get(MODE) == "linked" and case.get("chart_encounter_ref") == visit:
         try:
             if mock_openchart.unsupported_visit(visit, config) == (subscriber, day):
                 return UNSUPPORTED

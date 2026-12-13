@@ -8,7 +8,9 @@ from open_practice import clinical_billing, manual_charge
 from open_practice.billing import case_to_claim, coverage_digest, registry_coverage_version
 from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_manual_source, validate_mock_source
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
-from open_practice.site import load_site_registry_identity, load_site_roster, lock_billing_practice, require_test_site
+from open_practice.site import (
+    load_site_registry_identity, load_site_roster, lock_billing_practice, registry_draft_binding, require_test_site,
+)
 
 
 MANUAL_FIELDS = ("manual_visit_ref", "manual_diagnoses", "manual_final", "manual_reason",
@@ -23,6 +25,7 @@ class OpenPracticeBillingCase(Document):
             frappe.throw("Prepare this case from its wrapped registry session.", frappe.PermissionError)
         previous = self.get_doc_before_save()
         self.clinical_review_sha256 = previous.get("clinical_review_sha256") if previous else None
+        self.registry_binding_sha256 = previous.get("registry_binding_sha256") if previous else None
         try:
             if previous and previous.source_appointment != self.source_appointment:
                 raise ValueError("The source appointment is fixed for this billing case.")
@@ -43,6 +46,9 @@ class OpenPracticeBillingCase(Document):
         if self.docstatus == 0:
             try:
                 facts, self.clinical_review_sha256 = clinical_billing.capture(self.as_dict())
+                binding = registry_draft_binding(facts.subscriber_ref, facts.service_date) if "ehr_exchange" in frappe.conf else None
+                if previous and previous.registry_binding_sha256 and previous.registry_binding_sha256 != binding:
+                    raise ValueError("The saved registry binding changed.")
             except ValueError as error:
                 frappe.throw(str(error))
             if previous and previous.chart_revision != facts.revision:
@@ -52,7 +58,7 @@ class OpenPracticeBillingCase(Document):
             self.diagnosis_count = len(facts.diagnoses)
             self.chart_revision = facts.revision
             self.claim_batch = None
-            self.registry_binding_sha256 = None
+            self.registry_binding_sha256 = binding
             self.registry_coverage_sha256 = None
 
     def _manual(self, previous):
@@ -102,6 +108,8 @@ class OpenPracticeBillingCase(Document):
             roster = load_site_roster()
             case = self.as_dict()
             identity = load_site_registry_identity(self.subscriber_ref, cases=[case], roster=roster)
+            if self.registry_binding_sha256 and (not identity or self.registry_binding_sha256 != identity["binding_sha256"]):
+                raise ValueError("The saved registry binding changed.")
             entry = manual_charge.approved(case) if case.get("charge_source") == "Manual" else None
             with clinical_billing.releasing([case]):
                 case_to_claim(case, today=getdate(), roster=roster, registry_identity=identity, manual_entry=entry)

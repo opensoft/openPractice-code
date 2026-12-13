@@ -85,7 +85,7 @@ async function compareSubmittedDiagnoses(frm) {
                 <ol class="pl-3 mb-0">${codes(message.submitted)}</ol>
             </div>
             <div class="col-sm-6 mb-3">
-                <strong>${__("Current mock openChart")}</strong>
+                <strong>${__("Current chart diagnoses")}</strong>
                 ${chart}
             </div>
         </div>

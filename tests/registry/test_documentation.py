@@ -103,6 +103,22 @@ class SignedHandoffTest(TestCase):
     def reload_visit(self):
         return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
 
+    def test_exchange_blocks_registry_rehearsal_including_a_stale_prepare_request(self):
+        self.site.conf["open_practice_mock_unsigned_encounters"] = []
+        self.wrap()
+        self.assertTrue(self.reload_visit()["can_prepare_mock_billing"])
+        for setting in (None, {}, {"role": "practice"}):
+            with self.subTest(setting=setting), patch.dict(self.site.conf, ehr_exchange=setting), \
+                    patch.object(desk_billing, "documentation_hold", side_effect=AssertionError("mock read")):
+                visit = self.reload_visit()
+                self.assertFalse(visit["ready_for_billing"])
+                self.assertTrue(visit["billing_check_required"])
+                self.assertNotIn("can_prepare_mock_billing", visit)
+                with self.assertRaises(ApiFault) as denied:
+                    sessions.prepare_mock_billing(self.selected, "clinic", "after-cutover")
+                self.assertEqual(denied.exception.status, 403)
+                self.site.get_doc.assert_not_called()
+
     def test_unsigned_at_wrap_and_on_reload_cannot_create_case_even_after_expiry(self):
         with patch.object(documentation, "datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2027, 1, 1, tzinfo=timezone.utc)

@@ -10,12 +10,12 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
 from open_practice import test_subscriber_roster as rehearsal
-from open_practice.billing import _payer_sex
+from open_practice.billing import _payer_sex, billing_facts
 from open_practice.claim_follow_up import Submission
 from open_practice.frozen_837p import load_frozen_json
 from open_practice.registry.patients import parse_identity
 from open_practice.test_subscriber_roster import RehearsalRoster
-from open_practice.mock_openchart import _linked_patient, read_mock_billing_facts, read_mock_source
+from open_practice.mock_openchart import _linked_patient, read_mock_source
 from open_practice.registry.clinical_changes import CAPTURE, REVIEW, SUBMIT, ClinicalChanges
 from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.tokens import canonical_json
@@ -32,7 +32,7 @@ def _journal():
 
     config = frappe.conf
     changes = getattr(frappe.local, "clinical_changes", None)
-    if (config.get("open_practice_novitas_test") != 1 or config.get(OPTION) != 1
+    if ("ehr_exchange" in config or config.get("open_practice_novitas_test") != 1 or config.get(OPTION) != 1
             or "open_practice_mock_clinical_facts" not in config or not isinstance(changes, ClinicalChanges)
             or changes.links.session()[0] != frappe.session.user
             or config.get("open_practice_novitas_registry") is not None
@@ -45,7 +45,10 @@ def _journal():
 def _tracked(case):
     import frappe
 
-    return bool(case.get(STAMP)) or (case.get("charge_source") != "Manual" and OPTION in frappe.conf)
+    # Never strip an existing review binding on cutover. New reads belong to the exchange.
+    return bool(case.get(STAMP)) or (
+        case.get("charge_source") != "Manual" and "ehr_exchange" not in frappe.conf and OPTION in frappe.conf
+    )
 
 
 def _authorized_link(changes, reference, capability, roster):
@@ -109,7 +112,7 @@ def capture(case):
         with _locked() as changes:
             facts, binding = _check(changes, case, capture=True)
             return facts, binding[2]
-    return read_mock_billing_facts(case["chart_encounter_ref"]), None
+    return billing_facts(case["chart_encounter_ref"]), None
 
 
 @contextmanager
@@ -170,6 +173,51 @@ def _bound_roster(batch_name, commitment):
     return roster, rows
 
 
+def exchange_digest(cases):
+    """Commit only a digest to the redacted record, never the linked chart references."""
+    linked = sorted(
+        [case["name"], case["chart_encounter_ref"], case["chart_revision"], case["subscriber_ref"]]
+        for case in cases if case.get("charge_source") != "Manual"
+    )
+    if not linked:
+        raise ValueError(HELD)
+    return sha256(canonical_json(linked)).hexdigest()
+
+
+def _check_exchange(batch, expected):
+    import frappe
+
+    if "ehr_exchange" not in frappe.conf:
+        raise ValueError(HELD)
+    from .ehr_site import require_current
+
+    cases = frappe.get_all(
+        "OpenPractice Billing Case", filters={"claim_batch": batch.name, "docstatus": 1},
+        fields=["name", "charge_source", "chart_encounter_ref", "chart_revision", "subscriber_ref"],
+    )
+    if len(cases) != batch.claim_count or exchange_digest(cases) != expected:
+        raise ValueError(HELD)
+    for case in cases:
+        if case.get("charge_source") != "Manual":
+            require_current(case.chart_encounter_ref, case.chart_revision)
+
+
+def compare_exchange(case, submitted):
+    from .ehr_site import comparison_facts
+
+    unavailable = {"status": "unavailable", "current": []}
+    try:
+        facts = comparison_facts(case.chart_encounter_ref, case.chart_revision)
+    except (ValueError, OSError):
+        return unavailable
+    if facts is None:
+        return {"status": "no_billable_facts", "current": []}
+    if facts.subscriber_ref != case.subscriber_ref:
+        return unavailable
+    current = [code if len(code) == 3 or "." in code else code[:3] + "." + code[3:] for code in facts.diagnoses]
+    return {"current": current, "status": "unchanged" if submitted == current else "changed"}
+
+
 @contextmanager
 def before_upload(batch, *, portal_reference=None):
     """Recheck a frozen file until the first portal reference. Historical reads stay independent."""
@@ -187,6 +235,13 @@ def before_upload(batch, *, portal_reference=None):
     if not isinstance(frozen, dict):
         frappe.throw(HELD)
     commitment = frozen.get(STAMP)
+    if "exchange_review_sha256" in frozen:
+        _check_exchange(batch, frozen["exchange_review_sha256"])
+    elif "ehr_exchange" in frappe.conf and frappe.db.exists(
+        "OpenPractice Billing Case", {"claim_batch": batch.name, "chart_revision": ["is", "set"]},
+    ):
+        # A pre-cutover unsent file must not inherit authorization from the new link.
+        raise ValueError(HELD)
     if not commitment:
         if frappe.db.exists("OpenPractice Billing Case", {"claim_batch": batch.name, STAMP: ["is", "set"]}):
             frappe.throw(HELD)

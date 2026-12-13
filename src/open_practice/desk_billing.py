@@ -31,7 +31,7 @@ def rehearsal_enabled():
 
 
 def can_start_mock_billing():
-    return rehearsal_enabled() and "OpenPractice Test Biller" in frappe.get_roles()
+    return 'ehr_exchange' not in frappe.conf and rehearsal_enabled() and "OpenPractice Test Biller" in frappe.get_roles()
 
 
 def registry_mock_subscribers(practice, user=None):
@@ -266,6 +266,8 @@ def _require_documentation(source, encounter):
 
 def prepare_registry_mock_billing(source, *, actor, request_id):
     """Use a scoped, locked booking and leave coverage and POS for biller review."""
+    if "ehr_exchange" in frappe.conf:
+        raise ValueError("This site uses a linked chart.")
     visit, subscriber = _registry_visit(source)
     if case := frappe.db.get_value(BILLING_CASE, {"source_appointment": source},
                                    ("name", "chart_encounter_ref", "subscriber_ref", "charge_source",
@@ -312,6 +314,8 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
 
 
 def validate_mock_source(source, encounter_ref):
+    if source and "ehr_exchange" in frappe.conf:
+        raise ValueError("A rehearsal appointment cannot authorize a linked chart read.")
     if (encounter_ref or "").startswith(REGISTRY_FLU_PREFIX):
         if not source or _registry_mock_encounter(source)[0] != encounter_ref:
             raise ValueError("The mock encounter does not match this registry appointment.")

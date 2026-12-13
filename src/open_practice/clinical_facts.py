@@ -116,6 +116,8 @@ class Receiver:
         self.peer = channel
         self.database = database
         self.authorize_review = authorize_review
+        if hasattr(database, "transaction"):
+            return  # Site migrations own the relational schema.
         with self._transaction() as db:
             initialize(db)
             db.executescript("""
@@ -147,6 +149,10 @@ class Receiver:
 
     @contextmanager
     def _transaction(self):
+        if hasattr(self.database, "transaction"):
+            with self.database.transaction() as db:
+                yield db
+            return
         db = sqlite3.connect(self.database, timeout=10)
         try:
             with db:

@@ -19,6 +19,7 @@ after_migrate = [
     "open_practice.private_doctypes.reconcile",
     "open_practice.frappe_session_desk.seed",
     "open_practice.frappe_session_desk.seed_workspace",
+    "open_practice.ehr_store.install_tables",
 ]
 
 get_website_user_home_page = "open_practice.www.home.home_page"
@@ -51,3 +52,5 @@ on_login = [
     "open_practice.frappe_keycloak.require_bound_user_sso",
     "open_practice.frappe_account_signup.set_signup_login_destination",
 ]
+
+scheduler_events = {"cron": {"* * * * *": ["open_practice.ehr_links.dispatch"]}}

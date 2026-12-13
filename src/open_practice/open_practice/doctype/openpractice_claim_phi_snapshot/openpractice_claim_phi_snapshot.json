@@ -8,6 +8,7 @@
     "frozen_phi",
     "coverage_versions",
     "manual_provenance",
+    "exchange_review_sha256",
     "registry_scope_sha256"
   ],
   "fields": [
@@ -37,6 +38,13 @@
       "fieldname": "manual_provenance",
       "label": "Restricted manual charge provenance by claim",
       "fieldtype": "Long Text",
+      "read_only": 1,
+      "no_copy": 1
+    },
+    {
+      "fieldname": "exchange_review_sha256",
+      "label": "Linked chart review digest",
+      "fieldtype": "Data",
       "read_only": 1,
       "no_copy": 1
     },

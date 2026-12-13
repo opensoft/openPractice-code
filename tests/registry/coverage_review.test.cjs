@@ -118,7 +118,7 @@ test("the submission comparison requires both roles and only sends the case name
     const state = comparisonHarness({status: "changed", submitted: ["Z23"], current: ["I10"]});
     await state.click();
     assert.deepEqual(state.calls, [["compare_submitted_diagnoses", {name: "CASE-1"}]]);
-    assert.match(state.markup, /As submitted on the 837P.*Z23.*Current mock openChart.*I10.*differ/s);
+    assert.match(state.markup, /As submitted on the 837P.*Z23.*Current chart diagnoses.*I10.*differ/s);
     state.dialog.onhide();
     assert.equal(state.markup, "");
 });
@@ -128,7 +128,7 @@ test("unverified reads never show the historical diagnosis as current", async ()
         const state = comparisonHarness({status, submitted: ["Z23"], current: []});
         await state.click();
         assert.equal(state.markup.match(/Z23/g).length, 1);
-        assert.match(state.markup, /Current mock openChart.*Unavailable/s);
+        assert.match(state.markup, /Current chart diagnoses.*Unavailable/s);
         assert.match(state.markup, status === "unavailable" ? /could not be verified/ : /no billable facts/);
     }
 });

@@ -131,6 +131,23 @@ def coverage_digest(version):
     return sha256(version.encode("ascii")).hexdigest() if version else None
 
 
+def billing_facts(encounter_ref):
+    """An installed site's configured exchange always wins, even on failure."""
+    try:
+        import frappe
+    except ModuleNotFoundError as exc:
+        if exc.name != "frappe":
+            raise
+    else:
+        if "ehr_exchange" in getattr(frappe, "conf", {}):
+            from .ehr_site import read_facts
+            return read_facts(encounter_ref)
+        if (getattr(getattr(frappe, "local", None), "site", None)
+                and frappe.conf.get("open_practice_novitas_test") != 1):
+            raise ValueError("No authorized clinical facts source.")
+    return read_mock_billing_facts(encounter_ref)
+
+
 def case_to_claim(case, *, today, roster=None, registry_identity=None, manual_entry=None):
     if not case.get("coverage_verified"):
         raise ValueError("Verify primary Medicare Part B coverage for the date of service.")
@@ -143,7 +160,7 @@ def case_to_claim(case, *, today, roster=None, registry_identity=None, manual_en
     else:
         if manual_entry is not None or case.get("charge_source") not in (None, "", "Chart") or case.get("manual_digest"):
             raise ValueError("The case does not match its charge source.")
-        facts = read_mock_billing_facts(encounter_ref)
+        facts = billing_facts(encounter_ref)
         if (case.get("subscriber_ref"), case.get("chart_revision")) != (facts.subscriber_ref, facts.revision):
             raise ValueError("The charting handoff changed. Review the latest facts before release.")
     return _claim_from_facts(case, facts, today=today, roster=roster, registry_identity=registry_identity)

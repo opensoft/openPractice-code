@@ -334,7 +334,12 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
             charges=[{"procedure_code": "G0008", "charge": "25.00", "units": 1, "diagnosis_pointers": "1"}],
         )
     case.flags.registry_handoff = REGISTRY_HANDOFF_CREATION
-    case.insert()
+    try:
+        case.insert()
+    except frappe.ValidationError:
+        # Restore the registry API's ordinary held response. Its outer handler rolls back the transaction.
+        frappe.clear_messages()
+        raise ValueError("Review the visit before preparing charges.") from None
     return case.name, True, bool(reason)
 
 

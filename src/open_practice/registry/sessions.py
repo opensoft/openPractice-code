@@ -237,6 +237,7 @@ def _apply_billing_status(sessions, practice, office):
                 "manual_visit_ref", "subscriber_ref", "service_date", "registry_binding_sha256"],
     )
     by_appointment = {case.source_appointment: case for case in cases}
+    signed_refs = signed_visits.listed_encounters(eligible, links, practice, office) if signed else {}
     pending = []
     for row in eligible:
         visit = row["appointment_id"]
@@ -248,11 +249,8 @@ def _apply_billing_status(sessions, practice, office):
             row.update(ready_for_billing=False, billing_check_required=True)
             continue
         if signed:
-            try:
-                encounter = signed_visits.mapped_encounter(
-                    visit, subscriber, row["day"], (practice, office, row["patient_id"]),
-                )
-            except ValueError:
+            encounter = signed_refs.get(visit)
+            if not encounter:
                 row.update(ready_for_billing=False, billing_check_required=True)
                 continue
             if case and (case.chart_encounter_ref != encounter or str(case.service_date) != str(row["day"])):
@@ -261,6 +259,7 @@ def _apply_billing_status(sessions, practice, office):
             if not case or case.docstatus == 0:
                 # Prepare is an explicit capability check. Listing never presumes final documentation.
                 row.update(ready_for_billing=False, billing_check_required=True)
+            if not case or not case.claim_batch:
                 check = (row["patient_id"], str(row["day"]), encounter)
                 pending.append((row, case, case and case.charge_source == "Manual", check))
                 continue

@@ -4,11 +4,9 @@ from importlib import import_module
 import json
 from pathlib import Path
 from secrets import token_bytes
-import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 from open_practice import manual_charge, signed_visits
@@ -141,3 +139,133 @@ class SignedManualTests(TestCase):
         with self.assertRaisesRegex(ValueError, "Confirm final"):
             self.h.draft()
         self.assertFalse(self.h.case.manual_digest)
+
+    def test_replacing_link_during_capability_check_denies_manual_entry(self):
+        original = self.site.link
+        for change in (dict(patient="other"), dict(billing_access="revoked")):
+            def replace_link(*args):
+                packet = self.exchange(*args)
+                self.site.cfg["links"][self.peer.link] = dict(original, **change)
+                return packet
+            self.site.cfg["links"][self.peer.link] = original
+            self.read.side_effect = replace_link
+            with self.assertRaises(ValueError):
+                self.h.draft()
+        self.assertFalse(self.h.case.manual_digest)
+
+    def test_invalid_visit_map_is_a_controlled_refusal(self):
+        for bad in (None, {REF: None}, {REF: []}):
+            self.site.link["billing_visits"] = bad
+            with self.assertRaises(ValueError):
+                signed_visits.requires_session(REF)
+            with self.assertRaises(ValueError):
+                self.h.draft()
+        self.read.assert_not_called()
+
+
+class SignedSessionTests(TestCase):
+    def setUp(self):
+        h = self.h = documentation.SignedHandoffTest()
+        self.addCleanup(h.doCleanups)
+        h.setUp()
+        h.site.local.site = "practice.localhost"
+        self.uid = str(uuid4())
+        self.visit = dict(**h.scope, appointment_id=h.source, service_date=h.visit.day, patient_id="patient")
+        self.link = dict(encounters=[REF], patient="chart-patient", subscriber=SUB, billing_access="active",
+                         billing_visits={REF: self.visit})
+        h.site.conf.pop("open_practice_mock_unsigned_encounters")
+        h.site.conf.update(open_practice_manual_charge_entry="linked", ehr_exchange=dict(
+            role="practice", local_site=h.site.local.site, peer_site="chart.localhost", practice="practice",
+            tenant="synthetic", chart="chart", integration_user="service", operator_role="OpenPractice Test Biller",
+            operators={h.site.session.user: "operator"}, links={self.uid: self.link}, transport_key=token_bytes(32).hex(),
+        ))
+        self.check = self.enterContext(patch.object(signed_visits, "capability", return_value=(REF, False)))
+        self.enterContext(patch.object(documentation.desk_billing, "documentation_hold",
+                                       side_effect=AssertionError("rehearsal read")))
+
+    def prepare(self):
+        return documentation.sessions.prepare_mock_billing(self.h.selected, "clinic", "signed")
+
+    def test_wrapped_visit_only_checks_support_on_explicit_prepare(self):
+        h = self.h
+        for row in (h.wrap(), h.reload_visit()):
+            self.assertTrue(row["can_prepare_mock_billing"])
+            self.assertFalse(row["ready_for_billing"])
+            self.assertTrue(row["billing_check_required"])
+        self.check.assert_not_called()
+        self.assertEqual(self.prepare()["billing_case_id"], h.case.name)
+        self.check.assert_called_once_with(h.source, None, SUB, h.visit.day)
+        self.assertEqual((h.case.charge_source, h.case.chart_encounter_ref, h.case.charges), ("Manual", REF, []))
+        self.assertTrue(h.reload_visit()["manual_billing"])
+        self.assertEqual(self.prepare()["billing_case_id"], h.case.name)
+        self.check.return_value = REF, True
+        with self.assertRaises(ApiFault):
+            self.prepare()
+        h.case.insert.assert_called_once()
+
+    def test_new_supported_visit_uses_chart_and_infers_no_charge(self):
+        self.h.wrap()
+        self.check.return_value = REF, True
+        self.prepare()
+        self.assertEqual(self.h.case.charge_source, "Chart")
+        self.assertEqual(self.h.case.charges, [])
+        self.assertEqual(self.h.audit.call_args.kwargs["reason_code"], "signed_chart")
+
+    def test_wrong_patient_office_date_or_duplicate_mapping_is_hidden(self):
+        h = self.h
+        h.wrap()
+        for field in self.visit:
+            with self.subTest(field=field), patch.dict(self.visit, {field: "wrong"}):
+                self.assertNotIn("can_prepare_mock_billing", h.reload_visit())
+        with patch.dict(self.link["billing_visits"], other=self.visit):
+            self.assertNotIn("can_prepare_mock_billing", h.reload_visit())
+        self.link["billing_access"] = "revoked"
+        self.assertNotIn("can_prepare_mock_billing", h.reload_visit())
+        self.check.assert_not_called()
+
+    def test_approved_unbatched_chart_stays_local_on_reload(self):
+        self.h.wrap()
+        self.check.return_value = REF, True
+        self.prepare()
+        self.h.case.docstatus = 1
+        self.check.side_effect = AssertionError("passive capability call")
+        self.assertEqual(self.h.reload_visit()["billing_case_id"], self.h.case.name)
+
+    def test_insert_validation_failure_is_a_held_action(self):
+        class ValidationError(Exception):
+            pass
+
+        self.h.wrap()
+        self.h.site.ValidationError = ValidationError
+        def reject(*args, **values):
+            doc = self.h.get_document(*args, **values)
+            doc.insert.side_effect = ValidationError("private details")
+            return doc
+        self.h.site.get_doc.side_effect = reject
+        self.h.audit.reset_mock()
+        with self.assertRaises(ApiFault) as caught:
+            self.prepare()
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, "action_held"))
+        self.h.site.clear_messages.assert_called_once_with()
+        self.h.audit.assert_not_called()
+
+    def test_large_listing_batches_revocations_and_preserves_ambiguity(self):
+        h = self.h
+        other_uid = str(uuid4())
+        other = dict(self.link, encounters=[], billing_visits={})
+        h.site.conf["ehr_exchange"]["links"][other_uid] = other
+        rows = []
+        for i in range(100):
+            ref, source = f"signed-{i}", f"visit-{i}"
+            link = other if i == 99 else self.link
+            link["encounters"].append(ref)
+            link["billing_visits"][ref] = dict(self.visit, appointment_id=source)
+            rows.append(dict(stage="wrapped", mode="in-person", day=h.visit.day, time=h.visit.slot,
+                             appointment_id=source, patient_id="patient"))
+        other["encounters"].append("signed-1")
+        other["billing_visits"]["duplicate"] = dict(self.visit, appointment_id="visit-2")
+        h.site.db.sql.side_effect = lambda sql, *a, **kw: [(other_uid,)] if "ehr_revoked" in sql else []
+        documentation.sessions._apply_billing_status(rows, "clinic", "office")
+        self.assertEqual(h.site.db.sql.call_count, 2)
+        self.assertEqual([i for i, row in enumerate(rows) if not row.get("can_prepare_mock_billing")], [1, 2, 99])
+        self.check.assert_not_called()

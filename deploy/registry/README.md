@@ -33,6 +33,12 @@ Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setu
 
 The registry CI source-to-candidate rehearsal builds the pinned PracticeLab source revision and the registry candidate as separate images. The source container completes synthetic signup and setup on a disposable site. The candidate container mounts the same sites volume, migrates and replays the migration, then tests the explicitly granted registrar, setup-only denial and second-practice denial. The job records both image IDs. For a candidate branch outside the regular upgrade runs, dispatch the **Registry pinned Frappe acceptance** workflow with `registry_upgrade` enabled. Hosted T049 records the approved source and target registry digests on the dedicated site.
 
+### Staff release fixtures
+
+The web build checks the Flutter output and the staged public folder for the three required entry files and known synthetic fixture markers. Run the same check on an existing build with `python3 -B deploy/registry/verify_image_source.py --staff-build src/open_practice/public/registry_staff`. Keep the isolated EHR preview in its own test output folder. A failed check leaves the files available for inspection. Rebuild in a clean output folder before packaging.
+
+The upgrade verifier also checks each packaged staff asset for the same literal markers, including the preview's test-only API placeholder. This check detects accidental inclusion of known fixtures. The release owner still verifies the complete image digest and the data reviewer checks fixture provenance and artifacts.
+
 ### Rehearsal with published images
 
 Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.

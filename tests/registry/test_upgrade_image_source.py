@@ -1,4 +1,8 @@
 from io import BytesIO
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import tarfile
 from unittest import TestCase
 from unittest.mock import patch
@@ -64,6 +68,43 @@ class UpgradeImageSourceTest(TestCase):
         packaged = [(f"./{path}", content) for path, content in files]
         packaged.append(("src/open_practice/public/registry_staff/main.dart.js", b"built separately"))
         self.assertEqual(verify_packaged_source(archive(files), archive(packaged)), 2)
+
+    def test_preview_and_fixture_markers_are_held_in_generated_staff_assets(self):
+        source = [("pyproject.toml", b"source")]
+        prefix = "src/open_practice/public/registry_staff/"
+        for marker in (b"synthetic-only", b"@REGISTRY.TEST", b"Registry Demo", b"Synthetic Juniper",
+                       b"DEMO-PATIENT", b"Synthetic Fieldmark"):
+            # Split each signature across two reads, including in secondary assets.
+            body = b"x" * (65536 - 3) + marker + b"suffix"
+            for leaf in ("main.dart.js", "assets/assets.json"):
+                with self.subTest(leaf=leaf):
+                    with self.assertRaisesRegex(ValueError, "test fixture") as error:
+                        verify_packaged_source(archive(source), archive(source + [(prefix + leaf, body)]))
+                    self.assertNotIn(marker.decode().lower(), str(error.exception).lower())
+
+    def test_committed_staff_file_also_cannot_ship_the_preview(self):
+        files = [("src/open_practice/public/registry_staff/main.dart.js", b"synthetic-only")]
+        with self.assertRaisesRegex(ValueError, "test fixture"):
+            verify_packaged_source(archive(files), archive(files))
+
+    def test_staff_folder_command_checks_the_actual_build_without_echo(self):
+        script = Path(__file__).resolve().parents[2] / "deploy/registry/verify_image_source.py"
+        with TemporaryDirectory() as folder:
+            def check():
+                return subprocess.run([sys.executable, "-B", str(script), "--staff-build", folder],
+                                      capture_output=True, timeout=20)
+
+            self.assertNotEqual(check().returncode, 0)
+            for name in ("index.html", "flutter_bootstrap.js", "main.dart.js"):
+                (Path(folder) / name).write_bytes(b"release asset")
+            self.assertEqual(check().returncode, 0)
+            extra = Path(folder) / "assets" / "preview.data"
+            extra.parent.mkdir()
+            extra.write_bytes(b"payload: synthetic-only")
+            failure = check()
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn(b"test fixture", failure.stderr)
+            self.assertNotIn(b"synthetic-only", failure.stdout + failure.stderr)
 
     def test_mislabeled_image_and_incomplete_or_ambiguous_files_are_refused(self):
         path = "src/claimlab/x837p.py"

@@ -3,7 +3,8 @@ frappe.ui.form.on("OpenPractice Billing Case", {
         if (![0, 1].includes(frm.doc.docstatus) || !frappe.user.has_role("OpenPractice Test Biller")) {
             return;
         }
-        if (frm.doc.clinical_review_sha256 && frm.doc.charge_source !== "Manual" &&
+        const uploadedChart = frm.doc.docstatus === 1 && frm.doc.claim_batch && frm.doc.chart_revision;
+        if ((frm.doc.clinical_review_sha256 || uploadedChart) && frm.doc.charge_source !== "Manual" &&
                 frappe.user.has_role("OpenPractice Billing Evidence")) {
             frm.add_custom_button(__("Review clinical change"), () => reviewClinicalChange(frm));
         }
@@ -98,12 +99,14 @@ async function compareSubmittedDiagnoses(frm) {
 
 // These are requests for follow-up. Only the claim workflow can send a replacement or void.
 async function reviewClinicalChange(frm) {
-    const {name, claim_batch, clinical_review_sha256} = frm.doc;
+    const {name, claim_batch, clinical_review_sha256, chart_revision} = frm.doc;
+    const user = frappe.session.user;
     const active = () => {
         const [view, doctype, current] = frappe.get_route();
         return view === "Form" && doctype === "OpenPractice Billing Case" && current === name &&
             frm.doc.name === name && frm.doc.claim_batch === claim_batch &&
-            frm.doc.clinical_review_sha256 === clinical_review_sha256;
+            frm.doc.clinical_review_sha256 === clinical_review_sha256 && frm.doc.chart_revision === chart_revision &&
+            user === frappe.session.user && !frm.is_dirty?.();
     };
     const method = "open_practice.open_practice.doctype.openpractice_billing_case.openpractice_billing_case.review_clinical_change";
     const {message} = await frappe.call({method, args: {name}, freeze: true});

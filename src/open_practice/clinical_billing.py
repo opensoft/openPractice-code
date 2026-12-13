@@ -266,6 +266,10 @@ def review(case, work_id=None, action=None):
     import frappe
 
     try:
+        if "ehr_exchange" in frappe.conf:
+            from .exchange_review import review as exchange_review
+
+            return exchange_review(case, work_id, action)
         changes = _journal()
         link = _linked_patient(case.chart_encounter_ref)
         if (case.docstatus not in (0, 1) or not case.get(STAMP) or case.charge_source == "Manual"
@@ -302,6 +306,12 @@ def assigned_requests(receipt):
     """Resolve the cases on the server and disclose only the biller's own work."""
     import frappe
 
+    if "ehr_exchange" in frappe.conf:
+        from .exchange_review import assigned
+
+        with assigned(receipt) as requests:
+            yield requests
+        return
     changes = _journal()
     with changes.follow_ups(receipt) as rows:
         for item in rows:

@@ -65,7 +65,8 @@ function canReviewResults(doc) {
 function canReviewClaimRequests(doc) {
     if (!canReviewBatch(doc)) return false;
     try {
-        return Boolean(JSON.parse(doc.frozen_billing).clinical_review_sha256);
+        const frozen = JSON.parse(doc.frozen_billing);
+        return Boolean(frozen.clinical_review_sha256 || frozen.exchange_review_sha256);
     } catch {
         return false;
     }

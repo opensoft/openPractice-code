@@ -150,9 +150,10 @@ test("the comparison escapes values and reports unchanged codes", async () => {
     assert.match(state.markup, /same diagnoses/);
 });
 
-function clinicalHarness(message, {manual = false, biller = true, evidence = true, stale = false, draft = false} = {}) {
+function clinicalHarness(message, {manual = false, biller = true, evidence = true, stale = false, draft = false, signed = false} = {}) {
     const state = {calls: [], reloads: 0};
-    const doc = {name: "CASE-1", docstatus: draft ? 0 : 1, claim_batch: "BATCH-1", clinical_review_sha256: "stamp",
+    const doc = {name: "CASE-1", docstatus: draft ? 0 : 1, claim_batch: "BATCH-1", clinical_review_sha256: signed ? null : "stamp",
+        chart_revision: signed ? "revision" : null,
         charge_source: manual ? "Manual" : "Chart"};
     const frm = {
         doc,
@@ -179,9 +180,29 @@ function clinicalHarness(message, {manual = false, biller = true, evidence = tru
         },
         msgprint: text => { state.notice = text; },
     };
+    state.changeRevision = () => { doc.chart_revision = "different"; };
     runInNewContext(formScript, {frappe, __: text => text});
     return state;
 }
+
+test("signed chart correction permits only an explicit request on the same revision", async () => {
+    const message = {kind: "correction", reason: "corrected", id: "work", actions: ["correct"]};
+    for (const options of [{manual: true}, {evidence: false}, {draft: true}]) {
+        assert.equal(clinicalHarness(message, {signed: true, ...options}).open, undefined);
+    }
+    const state = clinicalHarness(message, {signed: true});
+    await state.open();
+    await state.dialog.primary_action({action: "void"});
+    assert.equal(state.calls.length, 1);
+    state.changeRevision();
+    await state.dialog.primary_action({action: "correct"});
+    assert.equal(state.calls.length, 1);
+    const fresh = clinicalHarness(message, {signed: true});
+    await fresh.open();
+    await fresh.dialog.primary_action({action: "correct"});
+    assert.deepEqual(fresh.calls, [{name: "CASE-1"}, {name: "CASE-1", work_id: "work", action: "correct"}]);
+    assert.equal(fresh.reloads, 1);
+});
 
 test("review requires a chart, both billing roles and the current case", async () => {
     for (const options of [{manual: true}, {biller: false}, {evidence: false}]) {
@@ -273,6 +294,16 @@ function claimHarness(rows, overrides = {}) {
     runInNewContext(batchScript, {document, frappe, __: text => text});
     return state;
 }
+
+test("exchange batch opens the recorded request for the affected case", async () => {
+    const row = {case: "CASE-2", action: "correct", reason: "corrected", submitted: ["Z23"], requested_at: "UTC"};
+    const state = claimHarness([row], {frozen_billing: JSON.stringify({exchange_review_sha256: "binding"})});
+    await state.open();
+    assert.deepEqual(state.calls, [{name: "BATCH-1"}]);
+    assert.match(state.nodes.map(n => n.textContent).join(" "), /Correction requested.*Z23.*CASE-2/);
+    state.nodes.find(n => n.tag === "button").onclick();
+    assert.deepEqual(state.path, ["Form", "OpenPractice Billing Case", "CASE-2"]);
+});
 
 test("claim queue requires a saved tracked upload and both roles", () => {
     for (const change of [{docstatus: 0}, {portal_reference: null}, {upload_file_sha256: "other"},

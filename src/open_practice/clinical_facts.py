@@ -11,6 +11,7 @@ import sqlite3
 from uuid import UUID, uuid4
 
 from .charting import _project_billing_facts
+from .claim_corrections import index_correction
 from .ehr_history import History, fingerprint as _hash, initialize, snapshot_rows
 from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predecessors
 
@@ -141,6 +142,12 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS receipts(
                     issuer TEXT, event TEXT, content TEXT, outcome TEXT, accepted TEXT,
                     PRIMARY KEY(issuer,event));
+                CREATE TABLE IF NOT EXISTS correction_targets(
+                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, successor TEXT, digest TEXT,
+                    PRIMARY KEY(scope,ref,issuer,event));
+                CREATE TABLE IF NOT EXISTS correction_requests(
+                    submission TEXT, charge TEXT, login TEXT, actor TEXT, evidence TEXT, work TEXT,
+                    requested TEXT, PRIMARY KEY(submission,charge));
                 CREATE TABLE IF NOT EXISTS reason_counts(
                     tenant TEXT, day TEXT, total INTEGER, PRIMARY KEY(tenant,day));
                 CREATE TABLE IF NOT EXISTS unresolved_withdrawals(
@@ -329,6 +336,8 @@ class Receiver:
         db.execute("DELETE FROM pending_deliveries WHERE issuer=? AND event=?", (issuer, event))
         db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
                    (issuer, event, content, json.dumps(outcome), now.isoformat()))
+        if message["message_type"] == CORRECT:
+            index_correction(db, self.peer.scope, issuer, event, content, message["payload"])
         return outcome
 
     def _apply(self, db, kind, payload):

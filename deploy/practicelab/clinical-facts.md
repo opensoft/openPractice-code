@@ -26,6 +26,27 @@ The initial QA run on December 12, 2026 used openPractice-code `9c9faa5` and ope
 
 The adapter suite uses a synthetic clinician source. The separate installed-site exercise below covers native billing, the outbox and cutover controls. Neither test grants permission to enable real clinical traffic. Qualify identity bindings, storage, retention, payload limits and recovery in the target environment before activation.
 
+## Staff review of a signed correction (EB-15)
+
+Migrate the practice site before accepting signed corrections. The receipt and
+its exact superseded and replacement pointer hashes are stored together.
+Earlier receipts have no verified pointer index. Never infer one from a
+diagnosis comparison or the general hold status.
+
+For a linked test case, the practice designates a reviewer in the server-side
+link's `claim_review` object with `practice_id`, `office_id` and `roster_id`.
+The roster must have current `patient.read` and `billing.claim.review` grants
+for that office. The reviewer also needs the normal billing roles, site
+operator permission and access to this uploaded case and its frozen pair.
+When a registry subscriber is bound, the office and practice must match it.
+Missing authority keeps the action closed.
+
+Use **Review clinical change** on the uploaded case, select **Request correction**
+and confirm. **Claim follow-up** on the batch shows the submitted diagnoses
+for the recorded request. This creates staff work only. It sends nothing,
+offers no void for a correction and never changes the submitted file.
+The exchange needs an active link. An existing withdrawal takes precedence.
+
 ## Private integration exceptions (EB-15, F-2 proposed)
 
 On the practice site only, bind `ehr_exchange.exception_scope` to the configured

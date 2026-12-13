@@ -500,6 +500,20 @@ class FilingTests(TestCase):
         self.gate.cancel(KEY)
         self.assertFalse(self.gate.inbox())
 
+    def test_reconstruction_holds_a_repartitioned_segment_without_recording_success(self):
+        self.stage()
+        self.expire_window()
+        self.gate.advance(KEY)
+        body, = self.rows("SELECT body FROM releases")[0]
+        release = json.loads(body)
+        control = next(row for row in release["segments"] if row[0] == "HL")
+        control[-2:] = ["*".join(control[-2:])]
+        self.db.db.execute("UPDATE releases SET body=?", (json.dumps(release),))
+        with self.assertRaises(ApiFault) as refused:
+            self.gate.reconstruct(KEY)
+        self.assertEqual((refused.exception.status, refused.exception.code), (409, "action_held"))
+        self.assertFalse(self.rows("SELECT kind FROM history WHERE kind='reconstructed'"))
+
     def test_historical_reconstruction_survives_new_policy_and_review(self):
         self.stage()
         self.expire_window()

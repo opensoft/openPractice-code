@@ -423,14 +423,17 @@ class FilingReview:
         self._write(visit, work, now, "released")
 
     def _reconstruct(self, submission, redacted):
-        ref = redacted["snapshot"]
-        sealed = self.store.restricted(ref)
-        if not sealed or sha256(sealed).hexdigest() != redacted["snapshot_sha256"]:
-            raise ApiFault(409, "action_held")
-        private = self._open("snapshot", ref, sealed)
-        if private["submission"] != submission:
-            raise ApiFault(409, "action_held")
-        return render_frozen_837p(redacted, private["phi"]), private
+        try:
+            ref = redacted["snapshot"]
+            sealed = self.store.restricted(ref)
+            if not sealed or sha256(sealed).hexdigest() != redacted["snapshot_sha256"]:
+                raise ApiFault(409, "action_held")
+            private = self._open("snapshot", ref, sealed)
+            if private["submission"] != submission:
+                raise ApiFault(409, "action_held")
+            return render_frozen_837p(redacted, private["phi"]), private
+        except (KeyError, TypeError, ValueError):
+            raise ApiFault(409, "action_held") from None
 
     def reconstruct(self, key):
         with self.store.transaction():

@@ -87,6 +87,42 @@ def sample_flu_case(place_of_service):
     }
 
 
+class FrozenSplitTest(TestCase):
+    def setUp(self):
+        options = {"control_number": 121, "now": NOW}
+        batch = prepare_test_batch(FLU_SETTINGS, [sample_flu_case("01")], **options)
+        self.billing, self.phi = freeze_837p(batch, **options)
+
+    def test_rejects_protected_values_moved_into_billing_even_with_identical_bytes(self):
+        # Replacing a gap with its value keeps the outbound digest unchanged.
+        for tag, value in (("NM1", "SYNTH000001"), ("HI", "ABK:Z23"), ("CLM", "OPC-000000001"), ("SV1", "HC:G0008")):
+            with self.subTest(segment=tag):
+                billing, phi = deepcopy(self.billing), deepcopy(self.phi)
+                key = next(k for k, row in phi.items() if value in row)
+                fields = billing["segments"][int(key)]
+                offset = phi[key].index(value)
+                gaps = [pos for pos, item in enumerate(fields) if item is None]
+                fields[gaps[offset]] = phi[key].pop(offset)
+                if not phi[key]:
+                    del phi[key]
+                with self.assertRaises(ValueError) as error:
+                    render_frozen_837p(billing, phi)
+                self.assertNotIn(value, str(error.exception))
+
+    def test_rejects_hidden_boundaries_and_wrong_container_types(self):
+        key = next(k for k, row in self.phi.items() if len(row) == 1)
+        one = self.phi[key][0]
+        for invalid in ({one: None}, None, [None], [one + "~"], ["*" + one]):
+            with self.assertRaises(ValueError):
+                render_frozen_837p(self.billing, {**self.phi, key: invalid})
+        with self.assertRaises(ValueError):
+            render_frozen_837p({**self.billing, "version": True}, self.phi)
+        control = next(row for row in self.billing["segments"] if row[0] == "HL")
+        control[-2:] = ["*".join(control[-2:])]
+        with self.assertRaises(ValueError):
+            render_frozen_837p(self.billing, self.phi)
+
+
 class BillingTest(TestCase):
     def test_ready_demo_office_appointment_freezes_its_booked_service_date(self):
         appointment = {

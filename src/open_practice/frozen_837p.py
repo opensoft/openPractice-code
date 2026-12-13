@@ -10,15 +10,23 @@ CONTROL_SEGMENTS = {"ISA", "GS", "ST", "BHT", "HL", "LX", "SE", "GE", "IEA"}
 REDACTED_ELEMENTS = {"CLM": {0, 2}, "SV1": {0, 2, 3, 4}}
 
 
+def _visible_v1(fields):
+    if not isinstance(fields, list) or not fields or not isinstance(fields[0], str):
+        raise ValueError("Invalid frozen 837P segment.")
+    tag = fields[0]
+    if not re.fullmatch(r"[A-Z][A-Z0-9]{1,2}", tag):
+        raise ValueError("Invalid frozen 837P segment.")
+    if tag in CONTROL_SEGMENTS:
+        return range(len(fields))
+    return REDACTED_ELEMENTS.get(tag, {0})
+
+
 def freeze_837p(data, *, control_number, now):
     redacted = []
     protected = {}
     for index, segment in enumerate(x837p.build_segments(data, ctrl=control_number, test=True, now=now)):
         fields = segment.removesuffix("~").split("*")
-        if fields[0] in CONTROL_SEGMENTS:
-            redacted.append(fields)
-            continue
-        visible_positions = REDACTED_ELEMENTS.get(fields[0], {0})
+        visible_positions = _visible_v1(fields)
         redacted.append([field if pos in visible_positions else None for pos, field in enumerate(fields)])
         concealed = [field for pos, field in enumerate(fields) if pos not in visible_positions]
         if concealed:
@@ -26,22 +34,39 @@ def freeze_837p(data, *, control_number, now):
     return {**FORMAT_V1, "segments": redacted}, protected
 
 
+def _restore_v1(fields, protected):
+    # The outbound digest alone cannot detect a value moved to the redacted record.
+    visible = _visible_v1(fields)
+    if not isinstance(protected, list) or fields.count(None) != len(protected):
+        raise ValueError("The billing and PHI snapshots do not match.")
+    values = iter(protected)
+    elements = []
+    for pos, field in enumerate(fields):
+        if (field is not None) != (pos in visible):
+            raise ValueError("Invalid frozen 837P redaction.")
+        value = field if pos in visible else next(values)
+        if not isinstance(value, str) or "*" in value or "~" in value:
+            raise ValueError("Invalid frozen 837P element.")
+        elements.append(value)
+    return FORMAT_V1["separator"].join(elements)
+
+
 def render_frozen_837p(billing, phi):
     # Keep v1 independent of the current exporter so old submissions remain reproducible.
-    if {key: billing.get(key) for key in FORMAT_V1} != FORMAT_V1:
+    if (not isinstance(billing, dict) or type(billing.get("version")) is not int
+            or {key: billing.get(key) for key in FORMAT_V1} != FORMAT_V1):
         raise ValueError("Unsupported frozen 837P format.")
+    rows = billing.get("segments")
+    if not isinstance(rows, list) or not rows or not isinstance(phi, dict):
+        raise ValueError("Invalid frozen 837P records.")
     segments = []
     used = set()
-    for index, fields in enumerate(billing["segments"]):
+    for index, fields in enumerate(rows):
         key = str(index)
         protected = phi.get(key, [])
-        if fields.count(None) != len(protected):
-            raise ValueError("The billing and PHI snapshots do not match.")
+        segments.append(_restore_v1(fields, protected))
         if protected:
             used.add(key)
-        values = iter(protected)
-        elements = [next(values) if field is None else field for field in fields]
-        segments.append(billing["separator"].join(elements))
     if used != set(phi):
         raise ValueError("The billing and PHI snapshots do not match.")
     return (billing["terminator"].join(segments) + billing["terminator"]).encode(billing["encoding"])

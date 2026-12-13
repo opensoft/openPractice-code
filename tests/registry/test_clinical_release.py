@@ -282,6 +282,58 @@ class ClinicalReleaseTests(TestCase):
             self.h.release()
         self.assertIsNone(self.h.snapshot)
 
+    def freeze_original(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+        from open_practice.test_subscriber_roster import RehearsalRoster
+
+        self.trial.patients[SUBSCRIBER]["legal_name"]["family"] = LEGACY_DEMO_FAMILY
+        with patch("open_practice.test_subscriber_roster.CURRENT", RehearsalRoster.ORIGINAL):
+            self.approve()
+            self.h.release()
+            original = self.h.download()
+            self.assertIn(b"NM1*IL*1*PATIENT1*EXAMPLE*", original)
+        self.restart()
+        return original
+
+    def test_original_frozen_rehearsal_keeps_its_first_upload_and_both_reports(self):
+        original = self.freeze_original()
+        pair = self.frozen()[:4]
+        self.assertEqual(self.h.download(), original)
+        self.record()
+        self.assertEqual(self.h.batch.upload_file_sha256, sha256(original).hexdigest())
+        self.acknowledge(original)
+        self.restart()
+        self.assertEqual(self.frozen()[:4], pair)
+        self.assertEqual(self.h.download(), original)
+
+    def test_original_frozen_rehearsal_still_checks_identity_and_withdrawal(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+
+        self.freeze_original()
+        name = self.trial.patients[SUBSCRIBER]["legal_name"]
+        name["family"] = "DEMO-PATIENT1"
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.h.download()
+        name["family"] = LEGACY_DEMO_FAMILY
+        self.withdraw()
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.h.download()
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.record()
+        self.assertIsNone(self.h.batch.upload_file_sha256)
+
+    def test_marked_frozen_rehearsal_cannot_fall_back_to_the_old_name(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+
+        self.approve()
+        self.h.release()
+        self.trial.patients[SUBSCRIBER]["legal_name"]["family"] = LEGACY_DEMO_FAMILY
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.h.download()
+        with self.assertRaisesRegex(ValueError, "clinical"):
+            self.record()
+        self.assertIsNone(self.h.batch.upload_file_sha256)
+
     def test_legacy_rehearsal_name_is_not_an_alias_at_release(self):
         from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
 

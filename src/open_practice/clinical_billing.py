@@ -9,11 +9,12 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
+from open_practice import test_subscriber_roster as rehearsal
 from open_practice.billing import _payer_sex
 from open_practice.claim_follow_up import Submission
 from open_practice.frozen_837p import load_frozen_json
 from open_practice.registry.patients import parse_identity
-from open_practice.test_subscriber_roster import get_test_subscriber
+from open_practice.test_subscriber_roster import RehearsalRoster
 from open_practice.mock_openchart import _linked_patient, read_mock_billing_facts, read_mock_source
 from open_practice.registry.clinical_changes import CAPTURE, REVIEW, SUBMIT, ClinicalChanges
 from open_practice.registry.context import RegistryAccessDenied
@@ -47,12 +48,12 @@ def _tracked(case):
     return bool(case.get(STAMP)) or (case.get("charge_source") != "Manual" and OPTION in frappe.conf)
 
 
-def _authorized_link(changes, reference, capability):
+def _authorized_link(changes, reference, capability, roster):
     link = _linked_patient(reference)
     patient = changes.active_patient(link, capability)
     try:
         identity = parse_identity(patient["legal_name"], patient["birth_date"])
-        _payer_sex(get_test_subscriber(link.practice_patient[2]), {
+        _payer_sex(roster.get_subscriber(link.practice_patient[2]), {
             "legal_name_key": identity["match_key"], "birth_date": identity["birth_date"],
             "administrative_sex": patient["administrative_sex"],
         })
@@ -61,9 +62,10 @@ def _authorized_link(changes, reference, capability):
     return link
 
 
-def _check(changes, case, *, capture=False):
+def _check(changes, case, *, capture=False, roster=None):
+    roster = roster or rehearsal.CURRENT
     reference = case["chart_encounter_ref"]
-    expected = _authorized_link(changes, reference, CAPTURE if capture else SUBMIT)
+    expected = _authorized_link(changes, reference, CAPTURE if capture else SUBMIT, roster)
     facts, message, link = read_mock_source(reference)
     if link != expected or case.get("charge_source") == "Manual":
         raise RegistryAccessDenied()
@@ -80,6 +82,8 @@ def _check(changes, case, *, capture=False):
     if procedures and [(line[0], line[1]) for line in lines] != [(code, str(qty)) for code, qty in facts.procedures]:
         raise RegistryAccessDenied()
     inputs = [reference, facts.revision, case.get("source_appointment") or "", case.get("place_of_service") or "", lines]
+    if roster is not RehearsalRoster.ORIGINAL:
+        inputs.append(roster.value)
     binding = changes.check_charge(link, case["name"], payload, procedures or [None] * len(lines), inputs,
                                    case.get(STAMP), capture=capture)
     return facts, binding
@@ -121,7 +125,7 @@ def comparing(case):
         return
     with changes.store.transaction():
         try:
-            link = _authorized_link(changes, case.chart_encounter_ref, REVIEW)
+            link = _authorized_link(changes, case.chart_encounter_ref, REVIEW, rehearsal.CURRENT)
             allowed = link.practice_patient[2] == case.subscriber_ref
         except (ApiFault, RegistryAccessDenied, ValueError):
             allowed = False
@@ -138,11 +142,14 @@ def releasing(cases):
     with _locked() as changes:
         for case in selected:
             _check(changes, case)
-        yield _commitment(selected)
+        yield _commitment(selected, rehearsal.CURRENT)
 
 
-def _commitment(cases):
-    return sha256(canonical_json(sorted((c["name"], c[STAMP]) for c in cases))).hexdigest()
+def _commitment(cases, roster):
+    # Preserve the original digest only for batches frozen before the name marker.
+    rows = sorted((c["name"], c[STAMP]) for c in cases)
+    value = rows if roster is RehearsalRoster.ORIGINAL else [roster.value, rows]
+    return sha256(canonical_json(value)).hexdigest()
 
 
 @contextmanager
@@ -170,14 +177,16 @@ def before_upload(batch, *, portal_reference=None):
     with _locked() as changes:
         rows = frappe.get_all("OpenPractice Billing Case",
                               filters={"claim_batch": batch.name, STAMP: ["is", "set"]}, fields=["name", STAMP])
-        if not rows or _commitment(rows) != commitment:
+        # Choose the roster from the frozen commitment, never from a supplied name.
+        roster = next((r for r in RehearsalRoster if _commitment(rows, r) == commitment), None)
+        if not rows or roster is None:
             raise RegistryAccessDenied()
         for row in rows:
             case = frappe.get_doc("OpenPractice Billing Case", row.name, for_update=True)
             case.check_permission("read")
             if case.docstatus != 1 or case.claim_batch != batch.name or case.get(STAMP) != row[STAMP]:
                 raise RegistryAccessDenied()
-            _, binding = _check(changes, case.as_dict())
+            _, binding = _check(changes, case.as_dict(), roster=roster)
             if portal_reference:
                 changes.store.mark_submitted(*binding, batch.name)
                 receipt = Submission.recorded(batch.name, batch.file_sha256, batch.phi_snapshot_ref, portal_reference)

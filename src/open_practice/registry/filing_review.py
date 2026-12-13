@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from cryptography.fernet import InvalidToken
 
-from open_practice import billing, manual_charge
+from open_practice import billing, manual_charge, test_subscriber_roster as rehearsal
 from open_practice.ehr_contract import load_validator
 from open_practice.frozen_837p import freeze_837p, load_frozen_json, render_frozen_837p
 from .context import RegistryAccessDenied
@@ -105,11 +105,22 @@ def _entry(visit, payload, actor, now):
     }
 
 
-def _claim(case, attestation, now):
+def _roster(work):
+    # The encrypted journal predates roster versions. Only those first entries
+    # omit the edition. A live patient edit must never select a different one.
+    if work is None:
+        return rehearsal.CURRENT
+    try:
+        return rehearsal.RehearsalRoster(work.get("rehearsal_roster", "original"))
+    except ValueError:
+        raise ApiFault(409, "action_held") from None
+
+
+def _claim(case, attestation, now, work):
     digest = sha256(canonical_json(attestation)).hexdigest()
     entry = manual_charge._capture(case, review_digest=digest)
     claim = billing._claim_from_facts(
-        case, entry, today=now.astimezone(ZONE).date(), roster=None, registry_identity=None,
+        case, entry, today=now.astimezone(ZONE).date(), roster=_roster(work), registry_identity=None,
     )
     return entry, claim
 
@@ -162,11 +173,11 @@ class FilingReview:
             raise RegistryAccessDenied()
         return patient
 
-    def _match_subscriber(self, visit):
+    def _match_subscriber(self, visit, work):
         patient = self._patient(visit)
         try:
             identity = parse_identity(patient["legal_name"], patient["birth_date"])
-            billing._payer_sex(billing.get_test_subscriber(visit.subscriber), {
+            billing._payer_sex(_roster(work).get_subscriber(visit.subscriber), {
                 "legal_name_key": identity["match_key"], "birth_date": identity["birth_date"],
                 "administrative_sex": patient["administrative_sex"],
             })
@@ -181,7 +192,7 @@ class FilingReview:
             raise RegistryAccessDenied()
         return visit
 
-    def _current(self, visit):
+    def _current(self, visit, work):
         row = self.store.entry(visit.link)
         route = self.links.route
         if (not row or row["state"] != "identity_review" or row["review_id"] != visit.review
@@ -189,7 +200,7 @@ class FilingReview:
                 or row["practice_id"] != visit.practice or row["practice_issuer"] != route.practice_issuer
                 or row["ehr_issuer"] != route.ehr_issuer):
             raise ApiFault(409, "action_held")
-        self._match_subscriber(visit)
+        self._match_subscriber(visit, work)
         for ref in (visit.owner, visit.cover, visit.manager):
             if not self.store.active_member(visit.practice, visit.office, ref):
                 raise RegistryAccessDenied()
@@ -282,20 +293,22 @@ class FilingReview:
                 self._write(visit, work, now, "expired", raise_work=True)
                 return self._view(visit, work, now)
             try:
-                blocked = self._current(visit)
+                blocked = self._current(visit, work)
             except (ApiFault, RegistryAccessDenied):
                 if not work:
                     raise
                 self._write(visit, {"state": "stopped"}, now, "review_changed", raise_work=True)
                 return self._view(visit, {"state": "stopped"}, now)
+            roster = _roster(work)
+            edition = {} if roster is rehearsal.RehearsalRoster.ORIGINAL else {"rehearsal_roster": roster.value}
             if not work:
                 work = {"state": "waiting"}
             if blocked:
                 if work["state"] != "held":
-                    work = {"state": "held"}
+                    work = {"state": "held", **edition}
                     self._write(visit, work, now, "other_hold", raise_work=True)
             elif work["state"] in ("waiting", "held"):
-                work = {"state": "needs_attestation"}
+                work = {"state": "needs_attestation", **edition}
                 self._write(visit, work, now, "threshold_reached")
             elif work["state"] == "queued" and now >= datetime.fromisoformat(work["cancel_until"]):
                 self._release(visit, work, now)
@@ -305,7 +318,7 @@ class FilingReview:
         work = self._work(visit)
         threshold, deadline = visit.clocks()
         if (not work or work["state"] not in states or not threshold <= now < deadline
-                or now < datetime.fromisoformat(work["updated"]) or self._current(visit)):
+                or now < datetime.fromisoformat(work["updated"]) or self._current(visit, work)):
             raise ApiFault(409, "action_held")
         return work
 
@@ -359,7 +372,7 @@ class FilingReview:
                 self._write(visit, {"state": "stopped"}, now, "no_cancel_window", raise_work=True)
                 return self._view(visit, {"state": "stopped"}, now)
             case = _entry(visit, entry, actor, now)
-            charge, _ = _claim(case, proof, now)
+            charge, _ = _claim(case, proof, now, work)
             work.update(state="queued", case=case, charge={"id": str(uuid4()), **charge.provenance()},
                         cancel_until=until.isoformat(), queued_at=now.isoformat(),
                         profile=self.tokens.fingerprint("filing_profile", self.settings))
@@ -384,7 +397,7 @@ class FilingReview:
 
     def _release(self, visit, work, now):
         proof = self._decision(visit, work)
-        charge, claim = _claim(work["case"], proof, now)
+        charge, claim = _claim(work["case"], proof, now, work)
         if ({"id": work["charge"]["id"], **charge.provenance()} != work["charge"]
                 or self.tokens.fingerprint("filing_profile", self.settings) != work["profile"]
                 or not self.store.window_recorded(visit.thread, visit.owner, work["queued_at"], work["cancel_until"])):

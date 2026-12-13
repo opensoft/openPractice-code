@@ -316,6 +316,43 @@ class FilingTests(TestCase):
         self.assertEqual(self.db.entry(self.visit.link)["state"], "revoked")
         self.empty()
 
+    def stage_original(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+        from open_practice.test_subscriber_roster import RehearsalRoster
+
+        self.trial.patients["patient-1"]["legal_name"]["family"] = LEGACY_DEMO_FAMILY
+        with patch("open_practice.test_subscriber_roster.CURRENT", RehearsalRoster.ORIGINAL):
+            self.assertEqual(self.stage()["state"], "queued")
+            self.assertNotIn("rehearsal_roster", self.gate._work(self.visit))
+        self.restart()
+
+    def test_original_queue_keeps_cancel_window_and_exact_subscriber(self):
+        self.stage_original()
+        self.assertTrue(self.gate.advance(KEY)["can_cancel"])
+        self.empty()
+        self.expire_window()
+        self.assertEqual(self.gate.advance(KEY)["state"], "released")
+        self.restart()
+        payload, digest, _ = self.gate.reconstruct(KEY)
+        self.assertIn(b"NM1*IL*1*PATIENT1*EXAMPLE*", payload)
+        self.assertEqual(sha256(payload).hexdigest(), digest)
+
+    def test_original_queue_stops_if_subscriber_changes_to_marked_name(self):
+        self.stage_original()
+        self.trial.patients["patient-1"]["legal_name"]["family"] = "DEMO-PATIENT1"
+        self.expire_window()
+        self.assertEqual(self.gate.advance(KEY)["state"], "stopped")
+        self.empty()
+
+    def test_marked_queue_stops_if_subscriber_changes_to_original_name(self):
+        from open_practice.tests.test_billing import LEGACY_DEMO_FAMILY
+
+        self.stage()
+        self.trial.patients["patient-1"]["legal_name"]["family"] = LEGACY_DEMO_FAMILY
+        self.expire_window()
+        self.assertEqual(self.gate.advance(KEY)["state"], "stopped")
+        self.empty()
+
     def test_new_patient_identity_while_queued_stops_the_old_release(self):
         self.stage()
         self.trial.patients["patient-1"]["birth_date"] = "1950-02-02"

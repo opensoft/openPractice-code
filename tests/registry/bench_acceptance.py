@@ -8698,6 +8698,7 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None):
         "duplicate patient name": BROWSER_DUPLICATE_NAME,
         "staying patient name": BROWSER_STAYING_NAME,
         "roster surname": "ROSTERTEST",
+        "rehearsal surname": "DEMO-PATIENT",
         "coverage version surname": "VERSIONTEST",
         "guarantor surname": "FAMILYTEST",
         "survivor surname": "SURVIVORTEST",

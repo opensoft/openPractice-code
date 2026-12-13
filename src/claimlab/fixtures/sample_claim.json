@@ -21,7 +21,7 @@
   "claims": [
     {
       "patient": {
-        "first": "TAYLOR",
+        "first": "DEMO-TAYLOR",
         "last": "DEMO",
         "dob": "19600101",
         "member_id": "SYNTH00001",

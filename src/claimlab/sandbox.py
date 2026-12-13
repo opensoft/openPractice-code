@@ -108,6 +108,13 @@ def validate_file(edi, segments):
     return [issue("837P_RULE", message) for message in x837p.validate(edi, novitas=True)]
 
 
+def _matches_demographics(subscriber, first, last, dob):
+    # Historical ClaimLab files used the same roster without the given-name marker.
+    expected = subscriber["first"]
+    return (last == subscriber["last"] and dob == subscriber["dob"]
+            and first in (expected, expected.removeprefix("DEMO-")))
+
+
 def simulate_claims(segments):
     claims = []
     subscriber_id = first = last = dob = ""
@@ -132,7 +139,7 @@ def simulate_claims(segments):
                 issues.append(issue("SUBSCRIBER_REQUIRED", "Place the claim under a self-subscriber HL."))
             elif subscriber is None:
                 issues.append(issue("TEST_MEMBER_UNKNOWN", f"Use SYNTH00001 through SYNTH{MEMBER_COUNT:05d} in Loop 2010BA NM109."))
-            elif {"first": first, "last": last, "dob": dob} != subscriber:
+            elif not _matches_demographics(subscriber, first, last, dob):
                 issues.append(issue("TEST_DEMOGRAPHICS_MISMATCH", "Use the name and DOB from the ClaimLab synthetic roster for this member."))
             claim = {"number": len(claims) + 1, "issues": issues, "total": Decimal(segment[2]), "line_total": None}
             claims.append(claim)

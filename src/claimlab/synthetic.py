@@ -6,11 +6,14 @@ REPEAT_MEMBER_COUNT = 10
 MEMBER_COUNT = WIDE_MEMBER_COUNT + REPEAT_MEMBER_COUNT
 
 TEST_SUBSCRIBERS = {
-    member_id: {"first": "TAYLOR", "last": "DEMO", "dob": f"196001{day:02d}"}
+    member_id: {"first": "DEMO-TAYLOR", "last": "DEMO", "dob": f"196001{day:02d}"}
     for day, member_id in enumerate(DEMO_MEMBER_IDS, 1)
 }
 
-first_names = ("ALEX", "CASEY", "JAMIE", "JORDAN", "MORGAN", "RILEY", "ROWAN", "SKYLER")
+first_names = (
+    "DEMO-ALEX", "DEMO-CASEY", "DEMO-JAMIE", "DEMO-JORDAN",
+    "DEMO-MORGAN", "DEMO-RILEY", "DEMO-ROWAN", "DEMO-SKYLER",
+)
 last_names = ("ASH", "BROOK", "DALE", "FIELD", "GLEN", "HILL", "LAKE", "VALE")
 for ordinal in range(len(DEMO_MEMBER_IDS) + 1, MEMBER_COUNT + 1):
     TEST_SUBSCRIBERS[f"SYNTH{ordinal:05d}"] = {

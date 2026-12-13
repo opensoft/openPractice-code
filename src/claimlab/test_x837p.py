@@ -33,12 +33,14 @@ class X837PTests(unittest.TestCase):
         self.assertEqual(segments[0][15], "T")
         subscriber, = [row for row in segments if row[:2] == ["NM1", "IL"]]
         self.assertTrue(subscriber[9] == patient["member_id"])
+        self.assertTrue(subscriber[4].startswith("DEMO-"))
 
     def test_sandbox_members_have_demo_names_and_synthetic_ids(self):
         self.assertEqual(len(TEST_SUBSCRIBERS), MEMBER_COUNT)
         for member, patient in TEST_SUBSCRIBERS.items():
             self.assertTrue(re.fullmatch(r"SYNTH[0-9]{5}", member))
             self.assertTrue(patient["last"].startswith("DEMO"))
+            self.assertRegex(patient["first"], r"^DEMO-[A-Z]+$")
 
     def test_diff_detects_change(self):
         base = _built()

@@ -41,6 +41,26 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(len(results), 25)
         self.assertTrue(all(claim["status"] == "accepted" for claim in results))
 
+    def test_demo_given_names_and_historical_replays(self):
+        current = example("accepted-25.837")
+        subscribers = [row for row in parse(current.decode("ascii")) if row[:2] == ["NM1", "IL"]]
+        self.assertEqual(len(subscribers), 25)
+        self.assertTrue(all(row[4].startswith("DEMO-") for row in subscribers))
+        historical = current.replace(b"NM1*IL*1*DEMO*DEMO-", b"NM1*IL*1*DEMO*")
+        self.assertNotEqual(current, historical)
+        self.assertTrue(simulate(historical)["accepted"])
+
+        for payload in (current, historical):
+            for original, wrong in ((b"TAYLOR", b"OTHER"), (b"*DEMO*", b"*DEMO-WRONG*"),
+                                    (b"19600101", b"19600102")):
+                with self.subTest(historical=payload is historical, field=original):
+                    result = simulate(payload.replace(original, wrong, 1))
+                    self.assertFalse(result["accepted"])
+                    claims = result["claim_ack"]["claims"]
+                    self.assertEqual([issue["code"] for issue in claims[0]["issues"]],
+                                     ["TEST_DEMOGRAPHICS_MISMATCH"])
+                    self.assertEqual([c["status"] for c in claims[1:]], ["accepted"] * 24)
+
     def test_mismatched_interchange_controls_return_ta1_code_001(self):
         result = simulate(example("file-rejected.837"))
         self.assertEqual(result["interchange_ack"]["issues"][0]["ta105"], "001")

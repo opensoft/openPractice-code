@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from .carrier_profile import CarrierProfile, build_profile, load_profile
-from .corpus import CLAIM_FAULTS, bulk_batches, generate, render_batch, verify
+from .corpus import CLAIM_FAULTS, ClaimCase, bulk_batches, generate, render_batch, verify
+from .sandbox import simulate
 
 
 class CorpusTest(unittest.TestCase):
@@ -76,6 +77,17 @@ class CorpusTest(unittest.TestCase):
         first = next(bulk_batches(837))
         self.assertEqual(first, next(bulk_batches(837)))
         self.assertNotEqual(first, next(bulk_batches(838)))
+
+    def test_varied_member_replays_only_the_matching_historical_name(self):
+        lines = [{"cpt": "G0008", "charge": 30, "date": "20261120"}]
+        case = ClaimCase("SYNTH00026", "CLAB-TEST-26", lines)
+        payload = render_batch(1, [case], None)
+        self.assertIn(b"*DEMO-FIELD*DEMO-JAMIE*", payload)
+        self.assertTrue(simulate(payload)["accepted"])
+        original = payload.replace(b"*DEMO-JAMIE*", b"*JAMIE*")
+        self.assertTrue(simulate(original)["accepted"])
+        wrong = simulate(original.replace(b"*JAMIE*", b"*TAYLOR*"))
+        self.assertEqual(wrong["claim_ack"]["claims"][0]["issues"][0]["code"], "TEST_DEMOGRAPHICS_MISMATCH")
 
     def test_bulk_renders_office_services_from_the_packaged_profile(self):
         _, control, cases, fault = next(bulk_batches(837))

@@ -170,7 +170,7 @@ void main() {
                   if (signed && hold == null && savedCase == null)
                     'filing_clock': {
                       'deadline_at': '2026-12-01T10:00:00Z',
-                      'remaining_seconds': 62,
+                      'remaining_seconds': denied ? 37 : 62,
                     },
                   'manual_billing': manual && hold == null,
                   'billing_case_id': savedCase,
@@ -321,9 +321,14 @@ void main() {
       expect(find.textContaining('1m 00s left'), findsOneWidget);
       final check = find.text('Prepare flu test claim');
       await tester.ensureVisible(check);
+      final readsBeforeCheck = sessionReads;
       await tester.tap(check);
       await tester.pumpAndSettle();
       expect(denied, isTrue);
+      expect(sessionReads, readsBeforeCheck + 1);
+      expect(find.textContaining('0m 37s left'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.textContaining('0m 35s left'), findsOneWidget);
       expect(savedCase, isNull);
       expect(find.text('Waiting for chart verification'), findsOneWidget);
       expect(find.text('Enter charges manually'), findsNothing);

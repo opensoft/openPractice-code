@@ -314,7 +314,7 @@ def create_person(practice_id, data):
 def create_patient(practice_id, office_id, data):
     """Create a new party and one patient role in the caller's transaction."""
     party = create_person(practice_id, data)
-    return _create_patient_role(practice_id, office_id, party.name, data)
+    return _create_patient_role(practice_id, office_id, party.name, data, new_party=True)
 
 
 def reuse_patient_party(practice_id, office_id, party_id, data):
@@ -326,11 +326,14 @@ def reuse_patient_party(practice_id, office_id, party_id, data):
     return _create_patient_role(practice_id, office_id, party_id, data)
 
 
-def _create_patient_role(practice_id, office_id, party_id, data):
+def _create_patient_role(practice_id, office_id, party_id, data, *, new_party=False):
     import frappe
+
+    from .guarantors import reserve_self_number
 
     patient = frappe.get_doc({
         "doctype": "Registry Patient Role",
+        "self_account_ref": uuid4().hex if new_party else reserve_self_number(practice_id, party_id),
         "practice": practice_id,
         "party": party_id,
         "office": office_id,

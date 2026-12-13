@@ -81,22 +81,62 @@ def names(practice, party_ids):
     return {row.name: json.loads(row.legal_name_json) for row in rows}
 
 
-def _account(practice, party, contact=None, *, require_contact=False):
+def consistent_account_number(previous, assigned):
+    """Preserve an issued number or hold if the history is ambiguous."""
+    if len(assigned) > 1 or (assigned and not assigned[0]):
+        raise ApiFault(409, "action_held")
+    if previous and assigned and previous != assigned[0]:
+        raise ApiFault(409, "action_held")
+    return previous or (assigned[0] if assigned else None)
+
+
+def _issued_numbers(practice, party):
     previous = frappe.db.get_value(ACCOUNT, {"practice": practice, "party": party}, "name", for_update=True)
-    if previous:
-        return previous
-    # Keep legacy assignments attached to their original account.
+    # Older assignments may predate the separate account record.
     assigned = frappe.get_all(
         ASSIGNMENT, filters={"practice": practice, "guarantor_party": party},
         pluck="account_ref", distinct=True, order_by="account_ref asc", limit_page_length=2,
     )
-    if len(assigned) > 1 or (require_contact and not assigned and contact is None):
+    return previous, consistent_account_number(previous, assigned)
+
+
+def reserve_self_number(practice, party):
+    """Give implicit self a number without inventing an assignment or a second role."""
+    _, issued = _issued_numbers(practice, party)
+    return issued or uuid4().hex
+
+
+def _ensure_contact(account, verified):
+    kind, value = frappe.db.get_value(
+        ACCOUNT, account, ["contact_kind", "contact_value"], for_update=True,
+    )
+    if kind and value:
+        return
+    if kind or value or not verified:
+        raise ApiFault(409, "action_held")
+    # A former self-only account may first need a contact for a dependent.
+    frappe.db.set_value(ACCOUNT, account, {"contact_kind": verified[0], "contact_value": verified[1]})
+
+
+def _account(practice, party, contact=None, *, require_contact=False):
+    previous, issued = _issued_numbers(practice, party)
+    reserved = frappe.db.get_value(
+        "Registry Patient Role", {"practice": practice, "party": party}, "self_account_ref", for_update=True,
+    )
+    if reserved and issued and reserved != issued:
+        raise ApiFault(409, "action_held")
+    if previous:
+        if require_contact:
+            _ensure_contact(previous, contact)
+        return previous
+    # A reservation alone is not a verified contact for a dependent.
+    if require_contact and contact is None:
         raise ApiFault(409, "action_held")
     kind, value = contact if contact else (None, None)
     return frappe.get_doc({
         "doctype": ACCOUNT, "practice": practice, "party": party,
         "contact_kind": kind, "contact_value": value,
-    }).insert(ignore_permissions=True, set_name=assigned[0] if assigned else uuid4().hex).name
+    }).insert(ignore_permissions=True, set_name=issued or reserved or uuid4().hex).name
 
 
 def _contact(contact):

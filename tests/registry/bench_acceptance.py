@@ -2316,6 +2316,13 @@ if __name__ == PROBE_MODULE:
             assert saved["actor_id"] == "synthetic-registered-practice-roster"
             assert proof.source_ref == "synthetic-existing-guarantor-evidence"
             audit.verify_practice(practice)
+        elif action == "inspect-default-guarantor":
+            patient = frappe.get_doc("Registry Patient Role", patient_id)
+            assert patient.self_account_ref and not frappe.db.exists(
+                "Registry Guarantor Assignment", {"practice": patient.practice, "patient": patient_id},
+            )
+            assert not frappe.db.exists("Registry Guarantor Account", patient.self_account_ref)
+            return {"passed": True, "digest": hashlib.sha256(patient.self_account_ref.encode()).hexdigest()}
         elif action == "inspect-guarantor-assignment":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             rows = frappe.get_all(
@@ -2325,6 +2332,10 @@ if __name__ == PROBE_MODULE:
             )
             parent, self_signed = rows
             assert parent.relationship == "parent" and self_signed.relationship == "self"
+            assert self_signed.account_ref != parent.account_ref
+            assert self_signed.account_ref == frappe.db.get_value(
+                "Registry Patient Role", patient_id, "self_account_ref",
+            )
             assert parent.effective_through is None
             account = frappe.get_doc("Registry Guarantor Account", parent.account_ref)
             assert (account.party, account.contact_kind, account.contact_value) == (
@@ -2334,6 +2345,7 @@ if __name__ == PROBE_MODULE:
                 self_signed.guarantor_party
             )
             audit.verify_practice(practice)
+            return {"passed": True, "digest": hashlib.sha256(self_signed.account_ref.encode()).hexdigest()}
         elif action == "inspect-subscriber-reactivation":
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name")
             facts = frappe.get_all(
@@ -7047,6 +7059,7 @@ def check_guarantor_assignment(registrar, read_only, manager, sites_path):
     }, key="synthetic-assignment-child")
     selection = {"practice_id": scope["practice_id"], "patient_id": patient["patient_id"]}
     assert patient["guarantor"] == {"party_id": patient["party_id"], "relationship": "self"}
+    original = run_audit_fixture(manager, "inspect-default-guarantor", patient_id=patient["patient_id"])
     proposed = fact_request(selection, patient["revision"], "guarantor_assignment", "2025-01-01",
         values={"relationship": "parent", "new_guarantor": {
             "legal_name": {"single": "Synthetic Assignment Parent"},
@@ -7087,7 +7100,8 @@ def check_guarantor_assignment(registrar, read_only, manager, sites_path):
     at = lambda day: api_ok(registrar, "read_patient", {
         **selection, "as_of": day, "include_history": True,
     })
-    assert at("2024-12-31")["guarantor"]["relationship"] == "self"
+    before = at("2024-12-31")
+    assert before["guarantor"]["relationship"] == "self"
     feb = at("2025-02-28")
     mar = at("2025-03-01")
     assert feb["guarantor"]["party_id"] == parent["party_id"]
@@ -7096,7 +7110,10 @@ def check_guarantor_assignment(registrar, read_only, manager, sites_path):
     assert old["version_id"] == parent["version_id"] and old["effective_through"] == "2025-02-28"
     assert current["effective_on"] == "2025-03-01" and current["effective_through"] is None
     assert "guarantors" not in api_ok(registrar, "search_candidates", parent_match)
-    run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
+    final = run_audit_fixture(manager, "inspect-guarantor-assignment", patient_id=patient["patient_id"])
+    assert original["digest"] == final["digest"]
+    for response in (patient, created, replaced, before, feb, mar):
+        assert "account_ref" not in json.dumps(response)
     print("PASS: A synthetic parent assignment was replaced with self, preserving both dates and history")
 
     return old["party_id"], old["version_id"]
@@ -8512,6 +8529,7 @@ def run_audit_fixture(manager, action, *, patient_id=None):
     )
     check_status(f"disposable audit fixture {action}", status, 200)
     assert body.get("message", {}).get("passed") is True
+    return body["message"]
 
 
 def check_audit_boundary(registrar, manager, selection, updated):

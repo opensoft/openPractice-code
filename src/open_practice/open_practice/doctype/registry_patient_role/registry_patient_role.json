@@ -9,6 +9,7 @@
     "practice",
     "office",
     "party",
+    "self_account_ref",
     "active",
     "deactivated_on",
     "deactivation_reason",
@@ -43,6 +44,15 @@
       "label": "Party",
       "options": "Registry Party",
       "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "self_account_ref",
+      "fieldtype": "Data",
+      "label": "Self guarantor account number",
+      "hidden": 1,
+      "read_only": 1,
+      "no_copy": 1,
       "unique": 1
     },
     {

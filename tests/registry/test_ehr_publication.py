@@ -255,24 +255,33 @@ class PublicationTests(TestCase):
         self.assertEqual(len(self.trial.links.queue()), 1)
 
     def test_invalid_demographic_payload_returns_one_coded_rejection_without_retry(self):
+        def add_private_note(message):
+            message["payload"]["snapshot"]["private_note"] = "Synthetic undisclosed content"
+
+        self.assert_rejected_delivery(add_private_note, "schema_invalid")
+
+    def test_unsupported_demographic_major_keeps_its_own_rejection_code(self):
+        self.assert_rejected_delivery(lambda msg: msg.update(contract_version="2.0"), "unsupported_major_version")
+
+    def assert_rejected_delivery(self, change, expected):
         self.trial.move("3 Synthetic Way")
         job, = self.trial.links.queue()
         mid = job["message_id"]
         original = deepcopy(self.peer.applied)
         receive = self.peer.publish
-        marker = "Synthetic undisclosed content"
 
         def send_invalid_copy(message):
             # Simulate incompatible peer data after the worker validates its sealed job.
             damaged = deepcopy(message)
-            damaged["payload"]["snapshot"]["private_note"] = marker
+            change(damaged)
             reply = receive(damaged)
             self.assertEqual(reply["payload"], {
                 "acked_message_id": mid, "demographic_version": job["version"],
-                "result": "rejected", "reject_reason": "schema_invalid",
+                "result": "rejected", "reject_reason": expected,
             })
             self.assertEqual((reply["link_id"], reply["correlation_id"]), (self.key, mid))
-            self.assertNotIn(marker, str(reply))
+            self.assertNotIn("Synthetic undisclosed content", str(reply))
+            self.assertNotIn("3 Synthetic Way", str(reply))
             return reply
 
         with patch.object(self.peer, "publish", side_effect=send_invalid_copy) as send:
@@ -282,22 +291,23 @@ class PublicationTests(TestCase):
             send.assert_called_once()
         record, = logs.records
         self.assertEqual(json.loads(record.getMessage()), {
-            "message_id": mid, "link_id": self.key, "reject_reason": "schema_invalid",
+            "message_id": mid, "link_id": self.key, "reject_reason": expected,
         })
         self.assertIsNone(record.exc_info)
-        self.assertNotIn(marker, str(vars(record)))
+        self.assertNotIn("Synthetic undisclosed content", str(vars(record)))
+        self.assertNotIn("3 Synthetic Way", str(vars(record)))
         self.assertEqual(self.peer.applied, original)
         self.assertEqual(self.peer.versions[self.key], 1)
         self.assertFalse(self.peer.updates or self.peer.accepted or self.peer.holds)
         self.trial.reopen()
         self.assertEqual(self.trial.publisher().drain(limit=1), [])
         alert, = self.trial.publisher().patient_alerts("patient-1")
-        self.assertEqual((alert["result"], alert["reason"]), ("rejected", "schema_invalid"))
+        self.assertEqual((alert["result"], alert["reason"]), ("rejected", expected))
         receipt, = self.trial.links.acks()
         self.assertEqual((receipt["original"], receipt["result"], receipt["reason"]),
-                         (mid, "rejected", "schema_invalid"))
-        self.assertNotIn(marker, str((alert, receipt)))
-        self.assertNotIn(marker, "".join(self.trial.links.db.iterdump()))
+                         (mid, "rejected", expected))
+        self.assertNotIn("Synthetic undisclosed content", str((alert, receipt)))
+        self.assertNotIn("Synthetic undisclosed content", "".join(self.trial.links.db.iterdump()))
         self.trial.edit({"preferred_name": "Synthetic Next"})
         self.assertEqual(self.trial.deliver_last(), "applied")
         self.assertEqual(self.peer.versions[self.key], 3)

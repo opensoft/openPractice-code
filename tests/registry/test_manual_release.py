@@ -215,14 +215,12 @@ class ManualReleaseTests(TestCase):
         self.release()
         original = self.batch.frozen_billing
         billing = json.loads(original)
-        unscoped = dict(billing)
-        del unscoped["registry_scope"]
         for reason, raw in (
             ("duplicate", '{"segments":["SYNTHETIC"],' + original[1:]),
             ("escaped duplicate", r'{"\u0073egments":[],' + original[1:]),
             ("shape", json.dumps({**billing, "registry_scope": {"patient": "SYNTHETIC"}})),
             ("changed", json.dumps({**billing, "registry_scope": [["other", "office"]]})),
-            ("removed", json.dumps(unscoped)),
+            ("null", json.dumps({**billing, "registry_scope": None})),
         ):
             with self.subTest(case=reason), patch.dict(self.batch, frozen_billing=raw):
                 with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
@@ -233,6 +231,43 @@ class ManualReleaseTests(TestCase):
         with patch.dict(self.snapshot, frozen_phi=duplicate):
             with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
                 self.download()
+        self.assertEqual(self.events, [])
+
+    def test_legacy_scope_requires_original_case_evidence_matching_the_seal(self):
+        self.draft()
+        self.submit()
+        self.release()
+        original = self.batches._read_frozen_pair(self.batch)
+        billing = json.loads(self.batch.frozen_billing)
+        del billing["registry_scope"]
+        self.batch.frozen_billing = json.dumps(billing)
+        self.snapshot.registry_scope_sha256 = self.batches._scope_digest([["clinic", "west"]])
+        booking = Document(registry_practice="clinic", registry_office="west", registry_patient="patient")
+        case = Document(source_appointment="visit", registry_binding_sha256=None)
+        cases = {self.batch.name: [case]}
+        with patch.object(self.batches, "_legacy_scope_rows") as lookup:
+            lookup.return_value = cases, {"visit": booking}, {}
+            self.assertEqual(self.batches._read_frozen_pair(self.batch), original)
+            lookup.assert_called_once_with([self.batch.name])
+            incomplete = Document(registry_practice="clinic")
+            for missing in (({}, {}, {}), (cases, {}, {}), (cases, {"visit": incomplete}, {})):
+                lookup.return_value = missing
+                with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                    self.batches._read_frozen_pair(self.batch)
+            lookup.return_value = cases, {"visit": booking}, {}
+            booking.registry_office = "east"
+            with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                self.batches._read_frozen_pair(self.batch)
+            case.update(source_appointment=None, registry_binding_sha256="original-binding")
+            lookup.return_value = cases, {}, {"original-binding": ("clinic", "west")}
+            self.assertEqual(self.batches._read_frozen_pair(self.batch), original)
+            lookup.return_value = cases, {}, {"another-binding": ("clinic", "west")}
+            with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                self.batches._read_frozen_pair(self.batch)
+            self.batch.frozen_billing = json.dumps({**billing, "registry_scope": [["clinic", "west"]]})
+            lookup.reset_mock()
+            self.assertEqual(self.batches._read_frozen_pair(self.batch), original)
+            lookup.assert_not_called()
         self.assertEqual(self.events, [])
 
     def test_replaced_or_removed_provenance_blocks_download_and_audit(self):

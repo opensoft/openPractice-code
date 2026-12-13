@@ -271,15 +271,20 @@ def _valid_frozen_scope(scope, sealed):
             and (not sealed or sealed == _scope_digest(scope)))
 
 
+def _frozen_scope(batch, frozen, sealed, legacy_lookup=None):
+    scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch, legacy_lookup)
+    if not _valid_frozen_scope(scope, sealed):
+        raise RegistryAccessDenied()
+    return scope
+
+
 def _verified_offices(batch, snapshot_name, submission, sealed, legacy_lookup=None):
     if not batch.phi_snapshot_ref or snapshot_name != batch.phi_snapshot_ref or submission != batch.name:
         raise RegistryAccessDenied()
     frozen = load_frozen_json(batch.frozen_billing)
     if not isinstance(frozen, dict):
         raise RegistryAccessDenied()
-    scope = frozen["registry_scope"] if "registry_scope" in frozen else _legacy_registry_scope(batch, legacy_lookup)
-    if not _valid_frozen_scope(scope, sealed):
-        raise RegistryAccessDenied()
+    scope = _frozen_scope(batch, frozen, sealed, legacy_lookup)
     # A complete legacy list lookup has already checked every case binding.
     # An explicit empty scope still needs an independent check.
     recovered = legacy_lookup is not None and "registry_scope" not in frozen
@@ -436,11 +441,15 @@ _BATCH_METADATA = {
 }
 
 
-def _check_billing_metadata(billing, sealed):
+def _check_billing_metadata(batch, billing, sealed):
     if not isinstance(billing, dict):
         raise ValueError("Invalid frozen billing record.")
-    if ("registry_scope" in billing or sealed) and not _valid_frozen_scope(billing.get("registry_scope"), sealed):
-        raise ValueError("Invalid frozen registry scope.")
+    if "registry_scope" in billing or sealed:
+        # A legacy release may carry the seal only. Recover its original case bindings.
+        try:
+            _frozen_scope(batch, billing, sealed)
+        except RegistryAccessDenied:
+            raise ValueError("Invalid frozen registry scope.") from None
     for key in _BATCH_METADATA.intersection(billing):
         if key.endswith("_sha256") and not re.fullmatch(r"[0-9a-f]{64}", billing[key]):
             raise ValueError("Invalid frozen billing commitment.")
@@ -458,7 +467,7 @@ def _read_frozen_pair(batch, *, released=False):
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
         billing = load_frozen_json(batch.frozen_billing)
-        _check_billing_metadata(billing, snapshot.registry_scope_sha256)
+        _check_billing_metadata(batch, billing, snapshot.registry_scope_sha256)
         if ("clinical_snapshot_sha256" in billing
                 and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
             raise ValueError("The frozen clinical snapshot reference changed.")

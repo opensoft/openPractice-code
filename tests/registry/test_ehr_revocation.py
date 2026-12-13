@@ -101,7 +101,7 @@ class RevocationTests(TestCase):
             "acked_message_id": self.mid, "result": "rejected", "reject_reason": "schema_invalid",
         })
         self.assertEqual(ack["correlation_id"], self.mid)
-        self.assertNotEqual(ack["message_id"], self.mid)
+        self.assertNotEqual(ack["message_id"].lower(), self.mid.lower())
         self.assertNotIn(PRIVATE, str((vars(record), ack)))
         self.assertEqual(self.db.total_changes, before)
         good = self.signed(msg)

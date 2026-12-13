@@ -1,0 +1,7 @@
+{
+  "application": "openchart",
+  "fixture": "completed-office-visit",
+  "contract": "openpractice-ehr-clinical-facts",
+  "version": "2.0",
+  "teardown": "always"
+}

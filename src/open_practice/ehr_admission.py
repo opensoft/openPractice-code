@@ -5,6 +5,7 @@ import json
 import time
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -86,6 +87,17 @@ def transition(previous, record):
     if old == "frozen":
         check(not closed)
     check(all(s in ("accepted", "expired") for s in closed.values()))
+    recovered = record.get("recovered", {})
+    check(isinstance(recovered, dict) and set(recovered) <= set(closed))
+    if previous:
+        check(previous.get("recovered", {}).items() <= recovered.items())
+    for event, accepted in recovered.items():
+        check(closed[event] == "accepted" and isinstance(accepted, str))
+        stamp = datetime.fromisoformat(accepted)
+        check(stamp.tzinfo is not None and stamp.timestamp() < entries[event]["until"], "receipt_mismatch")
+    for event, status in closed.items():
+        if status == "expired":
+            check(entries[event]["until"] <= time.time(), "still_eligible")
     if phase == "retired":
         check(closed.keys() == entries.keys())
 
@@ -263,26 +275,47 @@ def install(proof):
                 check(pending(pair) == expected, "inventory_changed")
             for event, status in record["closed"].items():
                 row = frappe.db.sql(
-                    "SELECT status FROM ehr_outbox WHERE pair=%s AND message_id=%s FOR UPDATE",
+                    """SELECT status,scope,binding,attempts FROM ehr_outbox
+                    WHERE pair=%s AND message_id=%s AND wire_version='1.0' FOR UPDATE""",
                     (pair, event),
                 )
-                check(row and (row[0][0] == status or status == "expired" and row[0][0] != "accepted"))
+                check(row and tuple(row[0][1:3]) == expected[event], "inventory_changed")
+                prior = row[0][0]
+                if status == "accepted":
+                    check(
+                        prior == "accepted"
+                        or (prior != "expired" and row[0][3] > 0 and event in record.get("recovered", {})),
+                        "missing_receipt",
+                    )
+                else:
+                    check(prior != "accepted", "receipt_mismatch")
             if record["phase"] == "retired":
                 check(set(pending(pair)) <= set(record["closed"]))
         else:
             issuer = fingerprint([cfg["tenant"], cfg["chart"]])
             for event, (_, content) in expected.items():
                 receipt = frappe.db.sql(
-                    "SELECT content FROM ehr_receipts WHERE issuer=%s AND event=%s FOR UPDATE",
+                    "SELECT content,accepted FROM ehr_receipts WHERE issuer=%s AND event=%s FOR UPDATE",
                     (issuer, event),
                 )
                 status = record["closed"].get(event)
                 check(not receipt or receipt[0][0] == content and status != "expired")
                 check(status != "accepted" or receipt, "missing_receipt")
-            for event, digest in frappe.db.sql("SELECT event,content FROM ehr_pending_deliveries FOR UPDATE"):
-                check(event in expected and expected[event][1] == digest and event not in record["closed"])
-            if record["phase"] == "retired":
-                check(not frappe.db.sql("SELECT 1 FROM ehr_pending_edges LIMIT 1 FOR UPDATE"))
+                if event in record.get("recovered", {}):
+                    check(receipt and receipt[0][1] == record["recovered"][event], "receipt_mismatch")
+            # Freeze inventories all pending 1.0 work. After publication only
+            # listed 1.0 events can be admitted, so new IDs belong to 2.0.
+            for event, digest in frappe.db.sql(
+                "SELECT event,content FROM ehr_pending_deliveries WHERE issuer=%s FOR UPDATE", (issuer,)
+            ):
+                if record["phase"] != "frozen" and event not in expected:
+                    continue
+                check(
+                    event in expected
+                    and expected[event][1] == digest
+                    and record["closed"].get(event) != "accepted",
+                    "inventory_changed",
+                )
     if previous:
         rev = fingerprint(record)
         check(not frappe.db.sql("SELECT 1 FROM ehr_aborts WHERE revision=%s", (rev,)), "aborted_candidate")
@@ -305,10 +338,32 @@ def _commit(proof, record):
         "INSERT INTO ehr_audit VALUES(%s,%s,%s,%s,%s)",
         (rev, pair, record["phase"], int(time.time()), encode(proof).decode()),
     )
+    issuer = fingerprint([frappe.conf["ehr_exchange"]["tenant"], frappe.conf["ehr_exchange"]["chart"]])
     for event, status in record["closed"].items():
         if status == "expired":
+            # The signed disposition closes transport only. Keep pending
+            # lineage and retired evidence until a verified read resolves it.
+            content = record["entries"][event]["digest"]
+            frappe.db.sql(
+                """INSERT IGNORE INTO ehr_expired_corrections
+                SELECT issuer,event,content,%s FROM ehr_pending_deliveries
+                WHERE issuer=%s AND event=%s AND content=%s""",
+                (rev, issuer, event, content),
+            )
+            frappe.db.sql(
+                "DELETE FROM ehr_pending_deliveries WHERE issuer=%s AND event=%s AND content=%s",
+                (issuer, event, content),
+            )
             frappe.db.sql(
                 """UPDATE ehr_outbox SET status='expired',lease=NULL,envelope=NULL
                 WHERE message_id=%s AND pair=%s AND status!='accepted'""",
                 (event, pair),
+            )
+        elif event in record.get("recovered", {}):
+            accepted = int(datetime.fromisoformat(record["recovered"][event]).timestamp())
+            frappe.db.sql(
+                """UPDATE ehr_outbox SET status='accepted',lease=NULL,envelope=NULL,
+                last_code='reconciled',accepted=%s WHERE message_id=%s AND pair=%s
+                AND wire_version='1.0' AND status!='accepted'""",
+                (accepted, event, pair),
             )

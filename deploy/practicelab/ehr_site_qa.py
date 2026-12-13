@@ -233,7 +233,18 @@ def request(role, method, token, *, deny=False, **payload):
             allow_redirects=False,
         )
     if deny:
-        assert resp.status_code >= 400, ("accepted unexpected request", role, method)
+        kind = (
+            resp.json().get("exc_type")
+            if resp.headers.get("Content-Type", "").startswith("application/json")
+            else None
+        )
+        assert resp.status_code >= 400 and kind == "Refused", (
+            "unexpected refusal",
+            role,
+            method,
+            resp.status_code,
+            kind,
+        )
         return
     if resp.status_code != 200:
         raise AssertionError(
@@ -346,40 +357,54 @@ def installation_limit(keys, original):
     print("1,000-entry installation rolled back on both sites, 1,001 refused")
 
 
-def billing_review(revision):
-    # Synthetic persisted database shapes only. Never generate or transmit a claim.
+def billing_review(visit, revision, target):
+    """Exercise actual case/batch submission in a rollback-only transaction."""
+    from open_practice.ehr_store import SiteLedger
+    from open_practice.ehr_transport import channel
+
+    from open_practice.clinical_facts import Receiver
+    from open_practice.tests.test_billing import SETTINGS
+
     with site("practice"):
-        frappe.set_user(ACTOR["practice"])
         frappe.db.savepoint("case_fixture")
         try:
+            settings = frappe.get_single("OpenPractice EDI Settings")
+            settings.update({**SETTINGS, "first_interchange_control": 500001})
+            settings.save()
+            frappe.set_user(ACTOR["practice"])
             case = frappe.get_doc(
                 doctype="OpenPractice Billing Case",
-                name="QA-SYN-CASE",
-                chart_encounter_ref=EVENT,
-                chart_revision=revision,
-            )
-            case.db_insert()
-            assert receiver.review_status(EVENT, revision) == "hold_for_review"
+                chart_encounter_ref=visit,
+                coverage_verified=1,
+                charges=[
+                    {"procedure_code": "99213", "charge": "149.90", "units": 1, "diagnosis_pointers": "1"}
+                ],
+            ).insert()
+            assert case.chart_revision == revision
+            case.submit()
             batch = frappe.get_doc(
-                doctype="OpenPractice Claim Batch",
-                name="QA-SYN-BATCH",
-                docstatus=1,
-                file_sha256="b" * 64,
-                frozen_billing="synthetic",
-            )
-            batch.db_insert()
-            batch.append("billing_cases", {"billing_case": case.name}).db_insert()
-            frappe.db.set_value(case.doctype, case.name, {"docstatus": 1, "claim_batch": batch.name})
-            assert receiver.review_status(EVENT, revision) == "hold_for_review"
-            frappe.db.set_value(
-                batch.doctype, batch.name, {"portal_reference": "SYN-SENT", "upload_file_sha256": "b" * 64}
-            )
-            assert receiver.review_status(EVENT, revision) == "review_correction_or_void"
-            assert frappe.db.get_value(batch.doctype, batch.name, "frozen_billing") == "synthetic"
+                doctype="OpenPractice Claim Batch", billing_cases=[{"billing_case": case.name}]
+            ).insert()
+            batch.submit()
+            assert case.reload().claim_batch == batch.name and not batch.reload().billing_cases
+            frozen = batch.frozen_billing, batch.file_sha256, batch.phi_snapshot_ref
+            assert receiver.review_status(visit, revision) == "unchanged"
+            peer = channel(frappe.conf.ehr_exchange, LINK, "2.0")
+            ledger = SiteLedger()
+            assert Receiver(peer, ledger)._withdraw(ledger, target)
+            assert receiver.review_status(visit, revision) == "hold_for_review"
+            # Local synthetic transmission evidence only. No outbound claim.
+            batch.portal_reference = "SYN-SENT"
+            batch.save()
+            assert receiver.review_status(visit, revision) == "review_correction_or_void"
+            batch.reload()
+            assert frozen == (batch.frozen_billing, batch.file_sha256, batch.phi_snapshot_ref)
             refuse(lambda: receiver.review_status(OTHER, revision))
         finally:
             frappe.db.rollback(save_point="case_fixture")
-    print("case and batch evidence, wrong encounter refusal and submitted review passed")
+    print(
+        "real synthetic case and batch submit, pre/post portal evidence, unchanged frozen copy and rollback passed"
+    )
 
 
 def early_withdrawal(users, retire):
@@ -415,6 +440,16 @@ def partial_withdrawal(users):
         data["encounter"]["id"] = data["conditions"][0]["encounter_ref"] = visit
         data["conditions"][0]["id"] = "SYN-THIRD-DX"
         if v == 1:
+            data["conditions"][0]["rank"] = 2
+            data["conditions"].insert(
+                0,
+                dict(
+                    data["conditions"][0],
+                    id="SYN-FIRST",
+                    rank=1,
+                    code={"system": "http://hl7.org/fhir/sid/icd-10-cm", "code": "E11.9"},
+                ),
+            )
             data["procedures"] = [
                 {
                     "id": "SYN-P",
@@ -429,8 +464,10 @@ def partial_withdrawal(users):
         assert dispatch() == 1
 
     sign_version(1)
-    rev = request("practice", "review", users["practice"], encounter=visit)["revision"]
     target = {"resource_type": "Procedure", "id": "SYN-P", "version": 1}
+    unmatched_reviews(target)
+    rev = request("practice", "review", users["practice"], encounter=visit)["revision"]
+    billing_review(visit, rev, target)
     event = str(uuid4())
     mid = request(
         "chart",
@@ -453,7 +490,18 @@ def partial_withdrawal(users):
         assert json.loads(outcome)["reason"] == "entered_in_error"
         peer = channel(frappe.conf.ehr_exchange, LINK, "2.0")
         assert Receiver(peer, SiteLedger()).affected_revisions(target) == [rev]
-    assert request("practice", "review", users["practice"], encounter=visit)["diagnosis_count"] == 1
+    assert request("practice", "review", users["practice"], encounter=visit)["diagnosis_count"] == 2
+    request(
+        "chart",
+        "withdraw",
+        users["chart"],
+        encounter=visit,
+        event=str(uuid4()),
+        targets=[{"resource_type": "Condition", "id": "SYN-FIRST", "version": 1}],
+        reason="entered_in_error",
+    )
+    assert dispatch() == 1
+    request("practice", "review", users["practice"], deny=True, encounter=visit)
     sign_version(2)
     assert request("practice", "review", users["practice"], encounter=visit)["revision"] != rev
     print("procedure-only error, affected revisions, surviving diagnosis and next correction passed")
@@ -510,11 +558,94 @@ def receipt_recovery(leased, gate, mid):
         with patch.object(source, "exchange", side_effect=late):
             assert source._send(cfg, job) == "accepted"
             assert clock.time.return_value > deadline
-    with patch.object(source, "time") as clock, patch.object(source, "exchange", wraps=original) as lookup:
-        clock.time.return_value = deadline + 1
-        assert source._send(cfg, job) == "accepted" and lookup.call_args.kwargs["receipt_only"]
-        refuse(lambda: source._send(cfg, (*job[:2], "0" * 64, *job[3:])))
-    print("late reply and authenticated receipt-only recovery without clinical replay passed")
+    print("late acknowledgement accepted without permitting an expired redelivery")
+
+
+def dispositions(keys, mid, unseen):
+    from unittest.mock import patch
+
+    with site("practice"):
+        accepted = frappe.db.sql("SELECT accepted FROM ehr_receipts WHERE event=%s", (mid,))[0][0]
+    proof = next_record(
+        "retired", keys, closed={mid: "accepted", unseen: "expired"}, recovered={mid: accepted}
+    )
+    changed = next_record(
+        "retired",
+        keys,
+        closed={mid: "accepted", unseen: "expired"},
+        recovered={mid: "2020-01-01T00:00:00+00:00"},
+    )
+    record = proof["record"]
+    other = str(uuid4())
+    for role, control in CONTROL.items():
+        with site(role):
+            frappe.db.savepoint("disposition")
+            cfg = frappe.conf.ehr_exchange
+            if role == "practice":
+                issuer = fingerprint([cfg["tenant"], cfg["chart"]])
+                for event, digest in (
+                    (unseen, record["entries"][unseen]["digest"]),
+                    (other, fingerprint(other)),
+                ):
+                    frappe.db.sql(
+                        "INSERT INTO ehr_pending_deliveries VALUES(%s,%s,%s)", (issuer, event, digest)
+                    )
+                frappe.db.sql(
+                    "INSERT INTO ehr_pending_edges VALUES(%s,%s,%s)",
+                    (record["entries"][unseen]["scope"], fingerprint(unseen), fingerprint(other)),
+                )
+            refuse(lambda: control.install(proof))
+            with patch.object(control, "time") as clock:
+                clock.time.return_value = max(row["until"] for row in record["entries"].values()) + 1
+                if role == "practice":
+                    refuse(lambda: control.install(changed))
+                control.install(proof)
+                with patch.object(control, "witness", return_value=record):
+                    assert control.locked(cfg).phase == "retired"
+                if role == "practice":
+                    assert frappe.db.sql("SELECT event FROM ehr_pending_deliveries")[0][0] == other
+                    assert frappe.db.sql("SELECT event FROM ehr_expired_corrections")[0][0] == unseen
+                    assert frappe.db.sql("SELECT 1 FROM ehr_pending_edges")
+                else:
+                    assert dict(frappe.db.sql("SELECT message_id,status FROM ehr_outbox"))[mid] == "accepted"
+                    assert (
+                        dict(frappe.db.sql("SELECT message_id,status FROM ehr_outbox"))[unseen] == "expired"
+                    )
+            frappe.db.rollback(save_point="disposition")
+    print(
+        "signed receipt reconciliation, pending expiry with preserved clinical edges and separate 2.0 work passed"
+    )
+
+
+def unmatched_reviews(target):
+    # Identifiers alone must not block a future, independently signed read.
+    from open_chart.ehr_transport import channel
+    from open_chart.ehr_wire import RETRACT
+
+    with site("chart"):
+        peer = channel(frappe.conf.ehr_exchange, LINK, "2.0")
+        pub = source.Publisher(peer, source.SiteLedger())
+        messages = [
+            pub._message(RETRACT, {"resource_refs": [target], "retraction_reason": "withdrawn"})
+            for _ in range(2)
+        ]
+        packets = [b64(peer.pack("notify", m)) for m in messages]
+    with site("practice"):
+        frappe.db.savepoint("unmatched")
+        try:
+            for wire in [*packets, packets[0]]:
+                frappe.set_user(INTEGRATION)
+                receiver.receive(LINK, "2.0", wire)
+            frappe.set_user(ACTOR["practice"])
+            for i, m in enumerate(messages):
+                receiver.resolve_unseen(LINK, m["message_id"], target, str(uuid4()))
+                assert bool(frappe.db.sql("SELECT 1 FROM ehr_unresolved_withdrawals")) == (i == 0)
+            assert receiver.review("SYN-THIRD")["diagnosis_count"] == 2
+        finally:
+            frappe.db.rollback(save_point="unmatched")
+    print(
+        "two distinct unseen withdrawals and duplicate delivery audited independently without a false guard"
+    )
 
 
 def qualify():
@@ -631,6 +762,7 @@ def qualify():
     stage(drain)
     publish(drain)
     stage(drain)
+    dispositions(keys, mid, unseen)
     with site("chart"):
         gate = chart_control.locked(frappe.conf.ehr_exchange)
         from frappe.utils.password import decrypt
@@ -713,7 +845,6 @@ def qualify():
     assert review() == after and status(after["revision"]) == "unchanged"
     print("2.0 withdrawal of historical 1.0 version preserves corrected revision")
     retire = next_record("retired", keys, closed={mid: "accepted", unseen: "accepted"})
-    billing_review(before["revision"])
     early_withdrawal(users, retire)
     stage(retire)
     publish(retire)
@@ -750,7 +881,7 @@ def qualify():
     assert dispatch() == 1
     assert status(after["revision"]) == "hold_for_review"
     request("practice", "review", users["practice"], deny=True, encounter=EVENT)
-    assert counts("practice", "receipts") == 9
+    assert counts("practice", "receipts") == 10
     for table in (
         "pending",
         "pending_deliveries",

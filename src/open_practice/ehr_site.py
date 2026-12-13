@@ -1,8 +1,6 @@
 """Clinical facts in the practice site's own transaction. No claim writes on receipt."""
 
-import json
 import time
-from datetime import datetime
 from uuid import UUID
 
 import frappe
@@ -21,7 +19,6 @@ from .ehr_transport import (
     response,
 )
 from .ehr_wire import RETRACT, identity
-from .ehr_wire import facts as pointers
 
 
 @frappe.whitelist(methods=["POST"])
@@ -34,44 +31,20 @@ def receive(uid, version, wire):
     message = peer.unpack("notify", packet)
     gate.admit(peer, message)
     gate.observe(message)
+    mid = str(UUID(message["message_id"]))
+    check(
+        not frappe.db.sql(
+            "SELECT 1 FROM ehr_expired_corrections WHERE issuer=%s AND event=%s FOR UPDATE",
+            (fingerprint([peer.tenant, peer.chart]), mid),
+        ),
+        "event_conflict",
+    )
     result = Receiver(peer, SiteLedger()).receive(packet)
     if message["message_type"] == RETRACT:
         _record_review(peer, message)
     # Recheck inside the transaction. Expiry loses even to a replay in flight.
     gate.admit(peer, message)
     return response(result)
-
-
-@frappe.whitelist(methods=["POST"])
-def confirm_receipt(uid, version, wire):
-    """Proof of an existing receipt only. Never deliver or reapply a message."""
-    cfg = config("practice")
-    require(cfg, integration=True)
-    gate = locked(cfg)
-    check(version == "1.0" and gate.phase == "drain", "receipt_unavailable")
-    peer = channel(cfg, uid, version)
-    query = peer.unpack("receipt.lookup", decode_wire(wire))
-    mid = str(UUID(query["event"]))
-    entry = gate.record["entries"].get(mid)
-    check(
-        entry
-        and mid not in gate.record["closed"]
-        and entry["scope"] == peer.scope
-        and query == {"event": mid, "entry": entry, "revision": fingerprint(gate.record)},
-        "receipt_mismatch",
-    )
-    rows = frappe.db.sql(
-        "SELECT content,outcome,accepted FROM ehr_receipts WHERE issuer=%s AND event=%s FOR UPDATE",
-        (fingerprint([cfg["tenant"], cfg["chart"]]), mid),
-    )
-    check(
-        rows
-        and rows[0][0] == entry["digest"]
-        and datetime.fromisoformat(rows[0][2]).timestamp() < entry["until"],
-        "receipt_unavailable",
-    )
-    gate.current()
-    return response(peer.pack("receipt.confirm/" + mid, {"query": query, "ack": json.loads(rows[0][1])}))
 
 
 def _record_review(peer, message):
@@ -87,7 +60,7 @@ def _record_review(peer, message):
 
 
 def resolve_unseen(uid, event, target, evidence):
-    """Local billing operator records an external review UUID. Retain the pointer hold."""
+    """Record identifiers-only investigation evidence, never invent a clinical guard."""
     cfg = config("practice")
     require(cfg)
     gate = locked(cfg)
@@ -101,19 +74,18 @@ def resolve_unseen(uid, event, target, evidence):
         AND r.scope=%s AND r.ref=%s AND r.event=%s AND r.resolved IS NULL FOR UPDATE""",
         (fingerprint([cfg["tenant"], cfg["chart"]]), scope, ref, mid),
     )
-    check(
-        row
-        and not frappe.db.sql(
-            "SELECT 1 FROM ehr_evidence WHERE scope=%s AND ref=%s FOR UPDATE", (scope, ref)
-        ),
-        "review_required",
-    )
-    frappe.db.sql("DELETE FROM ehr_unresolved_withdrawals WHERE scope=%s AND ref=%s", (scope, ref))
-    check(frappe.db._cursor.rowcount == 1, "unknown_withdrawal")
+    check(row, "review_required")
     frappe.db.sql(
-        """UPDATE ehr_withdrawal_review SET actor=%s,evidence=%s,resolved=%s WHERE scope=%s AND ref=%s""",
-        (fingerprint(frappe.session.user), str(evidence), int(time.time()), scope, ref),
+        """UPDATE ehr_withdrawal_review SET actor=%s,evidence=%s,resolved=%s
+        WHERE scope=%s AND ref=%s AND event=%s AND resolved IS NULL""",
+        (fingerprint(frappe.session.user), str(evidence), int(time.time()), scope, ref, mid),
     )
+    if not frappe.db.sql(
+        "SELECT 1 FROM ehr_withdrawal_review WHERE scope=%s AND ref=%s AND resolved IS NULL FOR UPDATE",
+        (scope, ref),
+    ):
+        frappe.db.sql("DELETE FROM ehr_unresolved_withdrawals WHERE scope=%s AND ref=%s", (scope, ref))
+        check(frappe.db._cursor.rowcount == 1, "unknown_withdrawal")
     gate.current()
 
 
@@ -130,15 +102,6 @@ def read_facts(encounter):
         message = peer.unpack("response/" + nonce, result)
         peer.validate(message)
         gate.observe(message)
-        if message["payload"].get("result") == "facts":
-            for ref in pointers(message["payload"], encounter):
-                check(
-                    not frappe.db.sql(
-                        "SELECT 1 FROM ehr_withdrawal_review WHERE scope=%s AND ref=%s FOR UPDATE",
-                        (peer.scope, fingerprint(identity(ref))),
-                    ),
-                    "withdrawn_fact",
-                )
         return result
 
     facts = Receiver(peer, SiteLedger()).read(transport, encounter)
@@ -193,8 +156,17 @@ def _transmitted(encounter, revision):
             continue
         batch = frappe.get_doc("OpenPractice Claim Batch", case.claim_batch, for_update=True)
         batch.check_permission("read")
-        check(any(item.billing_case == name for item in batch.billing_cases), "invalid_batch")
-        if batch.docstatus == 1 and batch.portal_reference:
+        # Submission clears draft child rows and writes the authoritative
+        # reverse link to each submitted case in the same transaction.
+        check(
+            batch.docstatus == 1
+            and batch.name == case.claim_batch
+            and batch.claim_count
+            and batch.phi_snapshot_ref
+            and batch.frozen_billing,
+            "invalid_batch",
+        )
+        if batch.portal_reference:
             check(batch.file_sha256 and batch.upload_file_sha256 == batch.file_sha256, "invalid_batch")
             sent = True
     return sent

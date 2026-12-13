@@ -218,13 +218,14 @@ class SignedSessionTests(TestCase):
         }
         from datetime import datetime, timezone
 
-        with patch.object(documentation.documentation, "datetime", wraps=datetime) as clock:
-            clock.now.return_value = datetime(2026, 12, 1, 9, 59, 58, tzinfo=timezone.utc)
+        render = documentation.sessions.filing_clock
+        now = datetime(2026, 12, 1, 9, 59, 58, tzinfo=timezone.utc)
+        with patch.object(documentation.sessions, "filing_clock", side_effect=lambda due: render(due, now=now)):
             wrapped = h.wrap()
             self.assertNotIn("filing_clock", h.audit.call_args.kwargs["after"])
             self.assertEqual(wrapped["filing_clock"], {"deadline_at": "2026-12-01T10:00:00Z", "remaining_seconds": 2})
             self.assertNotIn("documentation_hold", wrapped)
-            clock.now.return_value = datetime(2026, 12, 1, 10, 0, 1, tzinfo=timezone.utc)
+            now = datetime(2026, 12, 1, 10, 0, 1, tzinfo=timezone.utc)
             row = h.reload_visit()
         self.assertEqual(row["filing_clock"]["remaining_seconds"], 0)
         self.assertFalse(row["ready_for_billing"])

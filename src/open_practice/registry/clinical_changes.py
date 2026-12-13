@@ -16,7 +16,7 @@ from open_practice.charting import CONTRACT
 from open_practice.claim_follow_up import request_review, verify_request
 from open_practice.clinical_handoff import ClinicalLink, SCHEMA_SHA256, read_final_visit
 from open_practice.ehr_contract import EhrRefusal, load_validator, require_uuid, require_version
-from .context import RegistryAccessDenied
+from .context import RegistryAccessDenied, authorize_registry_action
 from .exception_counts import OPERATE, period_count
 from .ehr_link import LinkRoute
 from .ehr_review import LinkReviews
@@ -432,25 +432,31 @@ class ClinicalChanges:
                 if self.row(row["link_id"]) != row or self._staff(REVIEW, row) != actor:
                     raise RegistryAccessDenied()
 
-    def _operator(self):
-        actor = self._staff(OPERATE)
-        if self.store.operator(self.route.practice_id) != actor.roster_id:
+    def _designated(self, actor):
+        if self.store.operator(actor.practice_id) != actor.roster_id:
             raise RegistryAccessDenied()
         return actor
+
+    def _exception_operator(self):
+        # Practice aggregates require no patient access or office selection.
+        user, grant = self.links.session()
+        actor = authorize_registry_action(user, grant, practice_id=self.route.practice_id, capability=OPERATE)
+        return self._designated(actor)
 
     def retire_withdrawal(self, message_id, signatures):
         """Keep the clinical event supporting work and suppress its replay result."""
         require_uuid(message_id)
         with self.store.transaction():
-            actor = self._operator()
+            actor = self._designated(self._staff(OPERATE))
             self.store.retire_withdrawal(self.route, message_id.lower(), signatures, actor.roster_id)
-            if self._operator() != actor:
+            if self._designated(self._staff(OPERATE)) != actor:
                 raise RegistryAccessDenied()
 
     def exceptions(self):
         with self.store.transaction():
-            actor = self._operator()
-            counts = self.store.counts(self.route.practice_id)
-            if self._operator() != actor:
+            actor = self._exception_operator()
+            counts = self.store.counts(actor.practice_id)
+            result = [period_count(row.get("period"), row.get("total")) for row in counts]
+            if self._exception_operator() != actor:
                 raise RegistryAccessDenied()
-            return [period_count(row.get("period"), row.get("total")) for row in counts]
+            return result

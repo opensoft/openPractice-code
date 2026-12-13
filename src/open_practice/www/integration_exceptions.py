@@ -56,7 +56,7 @@ def get_context(context):
     if not user or user.casefold() in {"guest", "administrator"}:
         raise frappe.DoesNotExistError
     try:
-        _scope(user)
+        _operator(user)
     except RegistryAccessDenied:
         raise frappe.DoesNotExistError from None
     context.csrf_token = escape(get_csrf_token(), quote=True)

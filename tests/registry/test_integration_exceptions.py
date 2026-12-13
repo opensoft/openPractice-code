@@ -1,6 +1,7 @@
 """Synthetic site binding, current staff authority and EB-15 disclosure."""
 
 import sqlite3
+from importlib import import_module
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -13,8 +14,8 @@ with patch.dict("sys.modules", {
     "frappe": SimpleNamespace(whitelist=lambda **kw: lambda fn: fn),
     "frappe.sessions": SimpleNamespace(get_csrf_token=lambda: "csrf"),
 }):
-    from open_practice.registry import frappe_context
-    from open_practice.www import integration_exceptions as page
+    frappe_context = import_module("open_practice.registry.frappe_context")
+    page = import_module("open_practice.www.integration_exceptions")
 
 
 class SiteOperatorTests(TestCase):
@@ -146,6 +147,8 @@ class SiteOperatorTests(TestCase):
         page.get_context(context)
         self.assertEqual(vars(context), {"csrf_token": "csrf"})
         self.assertEqual(self.reads, 0)
-        self.session.user = "service"
-        with self.assertRaises(LookupError):
-            page.get_context(context)
+        for user in ("service", "other", "staff", "second", "Administrator", "Guest"):
+            self.session.user = user
+            with self.assertRaises(LookupError):
+                page.get_context(context)
+        self.assertEqual(self.reads, 0)

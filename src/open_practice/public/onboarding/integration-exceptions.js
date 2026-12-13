@@ -39,6 +39,12 @@
     }
   }
 
+  function syncVisibility() {
+    if (document.hidden) clearCounts();
+    else if (!request || request.signal.aborted) refresh();
+  }
+
   window.addEventListener("pagehide", clearCounts);
-  window.addEventListener("pageshow", refresh);
+  window.addEventListener("pageshow", syncVisibility);
+  document.addEventListener("visibilitychange", syncVisibility);
 }

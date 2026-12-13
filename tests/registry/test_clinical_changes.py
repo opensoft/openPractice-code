@@ -295,6 +295,9 @@ class ClinicalChangeTests(TestCase):
         self.assertEqual(before, (self.work(), self.evidence(), self.rows("SELECT * FROM counts")))
         self.assertEqual(self.db.reconstruct(submission), payload)
 
+    def operator_grant(self):
+        return replace(self.trial.grant, roster_id="operator", office_ids=None, capabilities=frozenset({OPERATE}))
+
     def test_exception_access_tracks_the_only_current_practice_operator(self):
         self.notice["payload"]["retraction_reason"] = "unmapped_reason"
         self.receive()
@@ -302,8 +305,8 @@ class ClinicalChangeTests(TestCase):
         run = self.db.db.execute
         run("INSERT INTO staff VALUES ('other','office','cover-1',1)")
         run("INSERT INTO staff VALUES ('practice','branch','operator',1)")
-        operator = replace(self.trial.grant, roster_id="operator")
-        cover = replace(self.trial.grant, roster_id="cover-1")
+        operator = self.operator_grant()
+        cover = replace(operator, roster_id="cover-1")
 
         def denied(grant):
             with patch.object(self.trial, "grant", grant), patch.object(self.db, "counts") as read:
@@ -312,6 +315,8 @@ class ClinicalChangeTests(TestCase):
                 read.assert_not_called()
 
         denied(cover)
+        denied(replace(self.trial.grant, roster_id="operator"))
+        denied(replace(operator, practice_id="other"))
         denied(replace(operator, actor_kind="integration"))
         denied(replace(operator, capabilities=operator.capabilities - {OPERATE}))
         with patch.object(self.trial, "grant", operator):
@@ -328,7 +333,7 @@ class ClinicalChangeTests(TestCase):
 
     def test_exception_access_rechecked_after_read_and_fields_projected(self):
         row = {"period": "2026-12-10", "total": 1, "message": "private"}
-        self.enterContext(patch.object(self.trial, "grant", replace(self.trial.grant, roster_id="operator")))
+        self.enterContext(patch.object(self.trial, "grant", self.operator_grant()))
         with patch.object(self.db, "counts", return_value=[row]):
             self.assertEqual(self.changes.exceptions(), [{"period": "2026-12-10", "total": 1}])
         with patch.object(self.db, "operator", side_effect=["operator", "cover-1"]):
@@ -350,7 +355,7 @@ class ClinicalChangeTests(TestCase):
         self.assertEqual(self.receive(), event)
         self.assertEqual(self.work()[0]["reason"], "withdrawn by the EHR")
         self.assertNotIn(unknown, "\n".join(self.db.db.iterdump()))
-        with patch.object(self.trial, "grant", replace(self.trial.grant, roster_id="operator")):
+        with patch.object(self.trial, "grant", self.operator_grant()):
             self.assertEqual(self.changes.exceptions(), [{"period": "2026-12-10", "total": 1}])
 
     def test_diagnosis_correction_offers_only_correction_and_never_changes_submitted_bytes(self):

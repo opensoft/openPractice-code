@@ -683,7 +683,10 @@ void main() {
               return reply({
                 ...pair,
                 'status': 'pending',
-                'parties': parties,
+                'parties': [
+                  parties.first,
+                  {...parties.first, 'party_id': 'synthetic-party-b'},
+                ],
                 'review_revision': 'synthetic-split-revision',
                 'comparison': 'synthetic-pair-proof',
                 'charge_history_status': returnChargeWork
@@ -697,8 +700,8 @@ void main() {
                     'retirement_work': [
                       {
                         'review_id': 'synthetic-prior-retirement',
-                        'retired_party_id': 'synthetic-party-a',
-                        'effective_on': '2025-03-11',
+                        'retired_party_id': 'synthetic-party-b',
+                        'effective_on': '2099-03-11',
                         'relationship_state': 'open',
                       },
                     ],
@@ -734,7 +737,14 @@ void main() {
             findsOneWidget,
           );
           await tap(tester, 'Return the listed charge work to finalization');
-          expect(find.textContaining('2025-03-11'), findsOneWidget);
+          expect(find.text('Synthetic Patient Identity'), findsNWidgets(2));
+          expect(find.text('Record 1'), findsOneWidget);
+          expect(find.text('Record 2'), findsOneWidget);
+          expect(
+            find.textContaining('Record 2 · Retirement effective 2099-03-11'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('Patient record null'), findsNothing);
           for (final label in [
             'Release pair protections',
             'Keep pair protections',

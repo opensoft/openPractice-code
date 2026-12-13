@@ -508,15 +508,15 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
     bool enabled,
   ) {
     final id = action['review_id'] as String;
-    final retired = parties.singleWhere(
-      (party) => party['party_id'] == action['retired_party_id'],
+    final (index, _) = parties.indexed.singleWhere(
+      (entry) => entry.$2['party_id'] == action['retired_party_id'],
     );
     final state = action['relationship_state'] == 'open' ? 'open' : 'resolved';
     return CheckboxListTile(
       value: reviewedRetirements.contains(id),
       title: const Text('Keep the retirement and recheck the relationship'),
       subtitle: Text(
-        '${patientName(retired)} was retired on ${action['effective_on']} '
+        'Record ${index + 1} · Retirement effective ${action['effective_on']} '
         '(review ${_shortRef(id)}). Relationship review is $state. '
         'This decision leaves both patient records unchanged.',
       ),
@@ -559,6 +559,7 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
         labels: retirement
             ? const ['Record to retire', 'Record to keep']
             : null,
+        numberRecords: retirements.isNotEmpty,
         restrictions: row['restriction_codes'] as Record?,
       ),
       if (retirement) ...[
@@ -727,7 +728,14 @@ class _IdentityComparisonState extends State<_IdentityComparison> {
 }
 
 class _IdentitySides extends StatelessWidget {
-  const _IdentitySides({required this.parties, this.restrictions, this.labels});
+  const _IdentitySides({
+    required this.parties,
+    this.restrictions,
+    this.labels,
+    this.numberRecords = false,
+  });
+
+  final bool numberRecords;
 
   final List<Record> parties;
   final Record? restrictions;
@@ -752,6 +760,7 @@ class _IdentitySides extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (numberRecords) Text('Record ${index + 1}'),
                       if (labels case final headings?) Text(headings[index]),
                       Text(
                         patientName(party),

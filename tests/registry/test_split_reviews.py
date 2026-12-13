@@ -123,6 +123,66 @@ class SplitPairTests(TestCase):
             supplied["retirement_work"] = [second, first]
             self.assertEqual(split._disposition(payload, affected), supplied)
 
+    def test_split_decision_requires_current_retirement_work_and_preserves_patient_roles(self):
+        actor = SimpleNamespace(practice_id="practice", roster_id="independent")
+        case = SimpleNamespace(name="case", practice="practice", revision="revision", state="pending")
+        pair = SimpleNamespace(name="pair", party_a="a", party_b="b", state="open", charge_state="held")
+        people = [SimpleNamespace(name=p, legal_name_json='{"single":"Synthetic"}', birth_date=None, modified=1)
+                  for p in ("a", "b")]
+        roles = [SimpleNamespace(name="staying", party="a", active=1), SimpleNamespace(name="old", party="b", active=0)]
+        request = {"practice_id": case.practice, "kind": split.KIND, "review_id": case.name, "pair_id": pair.name}
+        tokens = Mock()
+        tokens.fingerprint.side_effect = lambda purpose, data: repr((purpose, data))
+        tokens.seal.side_effect = lambda kind, scope, data: data
+        tokens.open.side_effect = lambda data, kind, scope: data
+        work = {"review_id": "prior", "retired_party_id": "b", "effective_on": "2025-05-06",
+                "relationship_state": "open"}
+        with (
+            patch.object(split, "authorize_request", return_value=actor),
+            patch.object(split, "_load", return_value=(case, set())),
+            patch.object(split, "_pair_rows", return_value=[pair]),
+            patch.object(split, "_pair_parties", return_value=({"a", "b"}, roles)),
+            patch.object(split, "_affected_registry_work", return_value={
+                "contact_reviews": [], "role_holds": [], "restriction_codes": {}, "instruction_versions": [],
+                "work_offices": [],
+            }),
+            patch.object(split, "_authorize_offices"),
+            patch.object(split, "same_person", PAIR_PROTECTION="Registry Pair Protection"),
+            patch.object(split, "audit") as audit,
+            patch.object(split.frappe, "db") as db,
+            patch.object(charges, "pair_work", return_value=([], None)),
+            patch.object(registry, "duplicate_retirement", retirement, create=True),
+            patch.object(retirement, "crossing_retirements", return_value=["prior"]),
+            patch.object(retirement, "split_retirement", side_effect=lambda *_: dict(work)),
+        ):
+            db.get_values.return_value = people
+            db.exists.return_value = False
+            view = split.read_review(request, case.practice, "read", tokens=tokens)
+            self.assertEqual(view["affected_work"]["retirement_work"], [work])
+            choices = {"contact_work": [], "role_work": [], "restriction_policy": "retain",
+                       "contact_policy": "keep_for_recheck", "role_policy": "recheck_registration",
+                       "charge_policy": "retain"}
+            command = dict(request, decision="retain", reason_code="retain_protection", dispositions=choices,
+                           comparison=view["comparison"], review_revision=view["review_revision"])
+            with self.assertRaises(ApiFault) as missing:
+                split.decide_review(command, case.practice, "omit", tokens=tokens)
+            self.assertEqual(missing.exception.code, "incomplete_disposition")
+            choices["retirement_work"] = [{"review_id": "prior", "decision": "preserve_and_recheck"}]
+            work["relationship_state"] = "resolved"
+            with self.assertRaises(ApiFault) as stale:
+                split.decide_review(command, case.practice, "stale", tokens=tokens)
+            self.assertEqual(stale.exception.code, "stale_revision")
+            db.set_value.assert_not_called()
+            current = split.read_review(request, case.practice, "refresh", tokens=tokens)
+            command["comparison"] = current["comparison"]
+            receipt = split.decide_review(command, case.practice, "sign", tokens=tokens)
+            self.assertEqual(receipt["pair_state"], "retained")
+            after = audit.record_event.call_args.kwargs["after"]
+            self.assertEqual(after["retirement_work"], [work])
+            self.assertEqual(after["dispositions"], choices)
+            self.assertEqual([call.args[:2] for call in db.set_value.call_args_list],
+                             [("Registry Pair Protection", "pair"), (split.REVIEW, "case")])
+
     def test_alternate_path_creates_no_crossing_pairs(self):
         self.assertEqual(separated_pairs({"a", "b", "c"}, {"a", "b", "c"}), [])
 

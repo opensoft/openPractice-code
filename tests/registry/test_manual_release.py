@@ -270,6 +270,32 @@ class ManualReleaseTests(TestCase):
             lookup.assert_not_called()
         self.assertEqual(self.events, [])
 
+    def test_legacy_download_reuses_one_lookup_and_rechecks_snapshot_seal(self):
+        self.draft()
+        self.submit()
+        self.release()
+        billing = json.loads(self.batch.frozen_billing)
+        del billing["registry_scope"]
+        self.batch.frozen_billing = json.dumps(billing)
+        original = self.batches._scope_digest([["clinic", "west"]])
+        self.snapshot.registry_scope_sha256 = original
+        case = Document(registry_binding_sha256="binding")
+        rows = ({self.batch.name: [case]}, {}, {"binding": ("clinic", "west")})
+        with patch.object(self.batches, "_legacy_scope_rows", return_value=rows) as lookup, \
+                patch.object(self.batches, "resolve_staff_actor") as authorize:
+            self.assertEqual(sha256(self.download()).hexdigest(), self.batch.file_sha256)
+            lookup.assert_called_once_with([self.batch.name])
+            self.assertEqual(authorize.call_args.kwargs["office_id"], "west")
+
+            def changed(*args, **kwargs):
+                self.snapshot.registry_scope_sha256 = self.batches._scope_digest([["clinic", "east"]])
+
+            authorize.side_effect = changed
+            with self.assertRaisesRegex(ValueError, "could not be reconstructed"):
+                self.download()
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(len(self.events), 1)
+
     def test_replaced_or_removed_provenance_blocks_download_and_audit(self):
         self.draft()
         self.submit()

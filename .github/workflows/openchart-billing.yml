@@ -20,7 +20,7 @@ jobs:
       - name: Request an isolated test and verify the exact receipt
         shell: python
         run: |
-          import json, os, re, time, urllib.error, urllib.parse, urllib.request, uuid
+          import json, os, re, socket, time, urllib.error, urllib.parse, urllib.request, uuid
 
           base = "https://codexfactory.opensoft.dev/qaframework/ci/openchart/runs"
           audience = "api://opensoft-qa/openchart-billing"
@@ -62,23 +62,33 @@ jobs:
 
           deadline = time.monotonic() + 1900
           accepted = False
+          reconcile = False
+          before_send = False
           errors = 0
           while time.monotonic() < deadline:
               try:
-                  row = fetch(f"{base}/{key}/{head}") if accepted else submit()
+                  row = fetch(f"{base}/{key}/{head}") if accepted or reconcile else submit()
               except urllib.error.HTTPError as err:
                   if err.code == 409 and not accepted:
                       time.sleep(12)
                       continue
-                  if err.code in (502, 503, 504):
-                      accepted = True  # reconcile the original request, never launch a duplicate
+                  if err.code == 404 and reconcile and before_send and not accepted:
+                      # No request reached the server. Reuse this run and attempt.
+                      reconcile = before_send = False
+                  elif err.code in (502, 503, 504) and not accepted:
+                      reconcile = True
                   if err.code not in (403, 404, 429, 502, 503, 504) or errors >= 7:
                       raise SystemExit(f"QA Framework refused the request (HTTP {err.code})")
                   errors += 1
                   time.sleep(8)
                   continue
-              except (urllib.error.URLError, TimeoutError):
-                  accepted = True
+              except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                  if not accepted and not reconcile:
+                      # Lost replies and timeouts can follow a successful submission.
+                      # Retry only the lookup unless connection setup itself failed.
+                      before_send = isinstance(getattr(err, "reason", err),
+                                               (ConnectionRefusedError, socket.gaierror))
+                      reconcile = True
                   if errors >= 7:
                       raise
                   errors += 1

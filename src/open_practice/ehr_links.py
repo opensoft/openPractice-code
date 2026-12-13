@@ -15,6 +15,7 @@ from frappe.utils.password import decrypt, encrypt
 from jsonschema import Draft202012Validator, FormatChecker
 
 from .ehr_admission import check, pair_id
+from .ehr_contract import log_rejection
 from .ehr_history import fingerprint
 from .ehr_transport import channel, config, decode_wire, exchange, require, require_link_version, response
 from .ehr_wire import Refused, encode, pinned_schema
@@ -45,20 +46,29 @@ def _pack(cfg, uid, message):
     return _tag(cfg, uid, body) + b"\n" + body
 
 
-def _unpack(cfg, uid, packet, kind):
+def _inspect(cfg, uid, packet, kind):
+    """Only a signed, canonical envelope on the configured route can receive a reply."""
     check(len(packet) <= 8192, "schema_invalid")
     tag, separator, body = packet.partition(b"\n")
     check(separator and compare_digest(_tag(cfg, uid, body), tag), "schema_invalid")
-    # Verify the original bytes first. Require the same canonical representation as the sender.
     validator = schema()
     try:
         msg = json.loads(body)
-        valid = encode(msg) == body and validator.is_valid(msg)
+        check(encode(msg) == body, "schema_invalid")
+        valid = validator.is_valid(msg)
+        if not valid:
+            envelope = validator.evolve(schema=validator.schema["$defs"]["envelope"])
+            check(envelope.is_valid(msg), "schema_invalid")
     except (ValueError, RecursionError):
         raise Refused("schema_invalid") from None
-    check(valid, "schema_invalid")
     check(msg["issuer"] == cfg[OTHER] and msg["subject"] == channel(cfg, uid, "1.0").subject)
     check(msg["link_id"] == uid and msg["message_type"] == kind)
+    return msg, valid
+
+
+def _unpack(cfg, uid, packet, kind):
+    msg, valid = _inspect(cfg, uid, packet, kind)
+    check(valid, "schema_invalid")
     return msg
 
 
@@ -124,7 +134,15 @@ def receive(uid, version, wire=None):
     cfg = config(ROLE)
     require(cfg, integration=True)
     require_link_version(cfg, uid, version, ("1.0",))
-    msg = _unpack(cfg, uid, decode_wire(wire), "link.revoked")
+    msg, valid = _inspect(cfg, uid, decode_wire(wire), "link.revoked")
+    if not valid:
+        # No replay lookup or application write for a rejected delivery.
+        payload = dict(acked_message_id=msg["message_id"], result="rejected", reject_reason="schema_invalid")
+        ack = _message(cfg, uid, "message.ack", payload, str(uuid4()))
+        ack["correlation_id"] = msg["message_id"]
+        packet = _pack(cfg, uid, ack)
+        log_rejection(msg["message_id"], uid, "schema_invalid")
+        return response(packet)
     _lock(cfg)
     issuer = fingerprint([cfg["tenant"], cfg[OTHER]])
     mid = str(UUID(msg["message_id"]))
@@ -136,12 +154,33 @@ def receive(uid, version, wire=None):
         ack = json.loads(decrypt(saved[0][1]))
     else:
         _revoke(cfg, uid)
-        ack = _message(cfg, uid, "message.ack", dict(acked_message_id=mid, result="received"), str(uuid4()))
+        ack = _message(cfg, uid, "message.ack", dict(acked_message_id=msg["message_id"], result="received"), str(uuid4()))
+        ack["correlation_id"] = msg["message_id"]
         frappe.db.sql(
             "INSERT INTO ehr_links VALUES(%s,%s,%s,%s,%s,'received',0)",
             (issuer, mid, uid, fingerprint(msg), encrypt(encode(ack).decode())),
         )
     return response(_pack(cfg, uid, ack))
+
+
+def _deliver(cfg, uid, mid, encrypted):
+    msg = json.loads(decrypt(encrypted))
+    check(msg["message_id"] == mid and msg["link_id"] == uid and msg["message_type"] == "link.revoked")
+    check(msg["issuer"] == cfg[ROLE] and msg["subject"] == channel(cfg, uid, "1.0").subject)
+    reply = exchange(cfg, uid, "1.0", _pack(cfg, uid, msg), patient_link=True)
+    ack = _unpack(cfg, uid, reply, "message.ack")
+    payload = ack["payload"]
+    # The original 1.0 sender only sets acked_message_id. A supplied correlation must agree.
+    check(payload["acked_message_id"] == mid and ack.get("correlation_id", mid) == mid)
+    check(UUID(ack["message_id"]) != UUID(mid))
+    rejected = payload["result"] == "rejected"
+    check(rejected == ("reject_reason" in payload))
+    if not rejected:
+        return "accepted", None, None
+    # Keep the original local event encrypted for reconciliation. Never save the peer's raw reply.
+    reason = payload["reject_reason"]
+    record = dict(message=msg, ack_id=ack["message_id"], reject_reason=reason)
+    return "rejected", encrypt(encode(record).decode()), reason
 
 
 def dispatch():
@@ -154,27 +193,35 @@ def dispatch():
         AND due<=%s ORDER BY due LIMIT 10 FOR UPDATE""",
         (issuer, int(time.time())),
     )
+    lease = int(time.time()) + 180
     for mid, _, _ in rows:
         frappe.db.sql(
             "UPDATE ehr_links SET due=%s WHERE issuer=%s AND event=%s",
-            (int(time.time()) + 180, issuer, mid),
+            (lease, issuer, mid),
         )
     frappe.db.commit()
     sent = 0
     for mid, uid, encrypted in rows:
         try:
-            packet = _pack(cfg, uid, json.loads(decrypt(encrypted)))
-            reply = exchange(cfg, uid, "1.0", packet, patient_link=True)
-            ack = _unpack(cfg, uid, reply, "message.ack")
-            check(ack["payload"] == {"acked_message_id": mid, "result": "received"})
+            state, body, reason = _deliver(cfg, uid, mid, encrypted)
         except Exception:
             # Keep this row's original encrypted event and retry lease. Do not
             # log peer responses or stop delivery of unrelated revocations.
             frappe.db.rollback()
             continue
+        # A different worker may have taken over while we waited on the peer.
+        if not frappe.db.sql(
+            "SELECT 1 FROM ehr_links WHERE issuer=%s AND event=%s AND state='queued' AND due=%s FOR UPDATE",
+            (issuer, mid, lease),
+        ):
+            frappe.db.rollback()
+            continue
         frappe.db.sql(
-            "UPDATE ehr_links SET state='accepted',body=NULL WHERE issuer=%s AND event=%s", (issuer, mid)
+            "UPDATE ehr_links SET state=%s,body=%s WHERE issuer=%s AND event=%s", (state, body, issuer, mid)
         )
         frappe.db.commit()
-        sent += 1
+        if reason:
+            log_rejection(mid, uid, reason)
+        else:
+            sent += 1
     return sent

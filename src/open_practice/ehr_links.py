@@ -72,7 +72,10 @@ def _lock(cfg):
 
 
 def _revoke(cfg, uid):
-    frappe.db.sql("INSERT IGNORE INTO ehr_revoked VALUES(%s,%s)", (pair_id(cfg), uid))
+    frappe.db.sql(
+        "INSERT IGNORE INTO ehr_revoked(pair,uid,effective_end) VALUES(%s,%s,%s)",
+        (pair_id(cfg), uid, int(time.time())),
+    )
 
 
 @frappe.whitelist(methods=["POST"])
@@ -149,10 +152,16 @@ def dispatch():
     frappe.db.commit()
     sent = 0
     for mid, uid, encrypted in rows:
-        packet = _pack(cfg, uid, json.loads(decrypt(encrypted)))
-        reply = exchange(cfg, uid, "1.0", packet, patient_link=True)
-        ack = _unpack(cfg, uid, reply, "message.ack")
-        check(ack["payload"] == {"acked_message_id": mid, "result": "received"})
+        try:
+            packet = _pack(cfg, uid, json.loads(decrypt(encrypted)))
+            reply = exchange(cfg, uid, "1.0", packet, patient_link=True)
+            ack = _unpack(cfg, uid, reply, "message.ack")
+            check(ack["payload"] == {"acked_message_id": mid, "result": "received"})
+        except Exception:
+            # Keep this row's original encrypted event and retry lease. Do not
+            # log peer responses or stop delivery of unrelated revocations.
+            frappe.db.rollback()
+            continue
         frappe.db.sql(
             "UPDATE ehr_links SET state='accepted',body=NULL WHERE issuer=%s AND event=%s", (issuer, mid)
         )

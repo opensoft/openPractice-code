@@ -46,9 +46,7 @@ def verify(cfg, proof):
     for role, key in zip(("chart", "practice"), keys, strict=True):
         try:
             signature = base64.b64decode(proof[role], validate=True)
-            Ed25519PublicKey.from_public_bytes(key).verify(
-                signature, b"ehr-admission-v1\0" + encode(record)
-            )
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, b"ehr-admission-v1\0" + encode(record))
         except (ValueError, InvalidSignature):
             raise Refused("approval_invalid") from None
     entries = record["entries"]
@@ -146,16 +144,71 @@ class Gate:
             frappe.db.sql("UPDATE ehr_control SET incompatible=1 WHERE pair=%s", (self.record["pair"],))
 
 
-def locked(cfg):
+def _control(cfg):
     import frappe
 
+    pair = pair_id(cfg)
     rows = frappe.db.sql(
-        "SELECT revision,record_json FROM ehr_control WHERE pair=%s FOR UPDATE", (pair_id(cfg),)
+        "SELECT revision,record_json,incompatible FROM ehr_control WHERE pair=%s FOR UPDATE", (pair,)
     )
-    check(len(rows) == 1, "not_installed")
-    record = witness(cfg)
-    check(rows[0][0] == fingerprint(record) and json.loads(rows[0][1]) == record, "stale_checkpoint")
+    if not rows:
+        return None, False
+    rev, data, incompatible = rows[0]
+    active = json.loads(data)
+    check(rev == fingerprint(active), "stale_checkpoint")
+    staged = _candidate(pair)
+    current = witness(cfg)
+    if staged:
+        revision, raw = staged
+        proof = json.loads(raw)
+        # Publication is irrevocable. A published freeze can be observed after
+        # its deadline, so do not revalidate the original staging time here.
+        check(
+            verify(cfg, proof) == current and revision == fingerprint(current) and current["previous"] == rev,
+            "stale_checkpoint",
+        )
+        _commit(proof, current)
+        frappe.db.sql("DELETE FROM ehr_staged WHERE pair=%s", (pair,))
+    else:
+        check(current == active, "stale_checkpoint")
+    return current, incompatible
+
+
+def _candidate(pair):
+    import frappe
+
+    rows = frappe.db.sql("SELECT revision,proof FROM ehr_staged WHERE pair=%s FOR UPDATE", (pair,))
+    return rows[0] if rows else None
+
+
+def locked(cfg):
+    record, _ = _control(cfg)
+    check(record is not None, "not_installed")
     return Gate(cfg, record)
+
+
+def abort_stage(proof):
+    """Local custodian only, while publication is suspended on both peers."""
+    import frappe
+
+    cfg = frappe.conf["ehr_exchange"]
+    record = verify(cfg, proof)
+    pair = record["pair"]
+    rows = frappe.db.sql("SELECT revision,record_json FROM ehr_control WHERE pair=%s FOR UPDATE", (pair,))
+    candidate = _candidate(pair)
+    rev = fingerprint(record)
+    check(rows and candidate and candidate[0] == rev, "wrong_candidate")
+    current = witness(cfg)
+    check(
+        rows[0][0] == fingerprint(current) == record["previous"] and json.loads(rows[0][1]) == current,
+        "stale_checkpoint",
+    )
+    frappe.db.sql(
+        "INSERT INTO ehr_aborts VALUES(%s,%s,%s,%s)",
+        (rev, record["previous"], int(time.time()), fingerprint(frappe.session.user)),
+    )
+    frappe.db.sql("DELETE FROM ehr_staged WHERE pair=%s AND revision=%s", (pair, rev))
+    check(witness(cfg) == current, "stale_checkpoint")
 
 
 def pending(pair):
@@ -176,16 +229,19 @@ def install(proof):
     cfg = frappe.conf["ehr_exchange"]
     record = verify(cfg, proof)
     pair = record["pair"]
-    rows = frappe.db.sql(
-        "SELECT record_json,incompatible FROM ehr_control WHERE pair=%s FOR UPDATE", (pair,)
-    )
-    previous = json.loads(rows[0][0]) if rows else None
+    # Idempotent staging before the external witness advances.
+    rows = frappe.db.sql("SELECT revision FROM ehr_control WHERE pair=%s FOR UPDATE", (pair,))
+    candidate = _candidate(pair)
+    if rows and candidate and candidate[0] == fingerprint(record) and witness(cfg) != record:
+        check(rows[0][0] == record["previous"] == fingerprint(witness(cfg)), "stale_checkpoint")
+        return
+    previous, incompatible = _control(cfg)
     if previous == record:
         return
     transition(previous, record)
     if previous:
         check(witness(cfg) == previous, "stale_checkpoint")
-        check(not rows[0][1], "legacy_incompatible")
+        check(not incompatible, "legacy_incompatible")
         check(cfg["role"] in ("chart", "practice") and cfg["local_site"] == frappe.local.site)
     else:
         check(witness(cfg) == record, "stale_checkpoint")
@@ -223,12 +279,22 @@ def install(proof):
                 status = record["closed"].get(event)
                 check(not receipt or receipt[0][0] == content and status != "expired")
                 check(status != "accepted" or receipt, "missing_receipt")
-            for event, digest in frappe.db.sql(
-                "SELECT event,content FROM ehr_pending_deliveries FOR UPDATE"
-            ):
+            for event, digest in frappe.db.sql("SELECT event,content FROM ehr_pending_deliveries FOR UPDATE"):
                 check(event in expected and expected[event][1] == digest and event not in record["closed"])
             if record["phase"] == "retired":
                 check(not frappe.db.sql("SELECT 1 FROM ehr_pending_edges LIMIT 1 FOR UPDATE"))
+    if previous:
+        rev = fingerprint(record)
+        check(not frappe.db.sql("SELECT 1 FROM ehr_aborts WHERE revision=%s", (rev,)), "aborted_candidate")
+        frappe.db.sql("INSERT INTO ehr_staged VALUES(%s,%s,%s)", (pair, rev, encode(proof).decode()))
+    else:
+        _commit(proof, record)
+
+
+def _commit(proof, record):
+    import frappe
+
+    pair = record["pair"]
     rev = fingerprint(record)
     frappe.db.sql(
         """INSERT INTO ehr_control(pair,revision,record_json) VALUES(%s,%s,%s)

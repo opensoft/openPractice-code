@@ -25,6 +25,10 @@ _TABLES = {
 _EXTRA = {
     "control": """pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, record_json LONGTEXT NOT NULL,
         incompatible INT NOT NULL DEFAULT 0""",
+    "staged": "pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, proof LONGTEXT NOT NULL",
+    "aborts": "revision CHAR(64) PRIMARY KEY, prior CHAR(64), recorded BIGINT, actor CHAR(64)",
+    "withdrawal_review": """scope CHAR(64),ref CHAR(64),event CHAR(36),content CHAR(64),
+        actor CHAR(64),evidence CHAR(36),resolved BIGINT,PRIMARY KEY(scope,ref)""",
     "outbox": """seq BIGINT AUTO_INCREMENT PRIMARY KEY, pair CHAR(64), scope CHAR(64),
         message_id CHAR(36) UNIQUE, source_event CHAR(36), wire_version CHAR(3),
         binding CHAR(64), envelope MEDIUMTEXT, status VARCHAR(16), attempts INT DEFAULT 0,
@@ -34,7 +38,7 @@ _EXTRA = {
         PRIMARY KEY(scope,encounter)""",
     "events": """scope CHAR(64),source_event CHAR(36),intent CHAR(64),message_id CHAR(36),
         PRIMARY KEY(scope,source_event)""",
-    "revoked": "pair CHAR(64),uid CHAR(36),PRIMARY KEY(pair,uid)",
+    "revoked": "pair CHAR(64),uid CHAR(36),effective_end BIGINT,PRIMARY KEY(pair,uid)",
     "links": """issuer CHAR(64),event CHAR(36),uid CHAR(36),digest CHAR(64),body MEDIUMTEXT,
         state VARCHAR(12),due BIGINT,PRIMARY KEY(issuer,event),KEY(state,due)""",
     "audit": """revision CHAR(64) PRIMARY KEY, pair CHAR(64), phase VARCHAR(12), recorded BIGINT, proof LONGTEXT""",
@@ -45,18 +49,29 @@ _NAME = re.compile(r"\b(" + "|".join(_TABLES) + r")\b")
 def install_tables():
     import frappe
 
-    if not frappe.conf.get("ehr_exchange"):
-        return
+    if frappe.conf.get("ehr_exchange"):
+        create_tables()
+
+
+def create_tables():
+    """Also used to bootstrap an explicitly isolated, unbound QA pair."""
+    import frappe
+
     for name, columns in {**_TABLES, **_EXTRA}.items():
         frappe.db.sql_ddl(
             f"CREATE TABLE IF NOT EXISTS ehr_{name} ({columns}) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin"
         )
+    # Do not invent an end time for pre-existing revocations.
+    frappe.db.sql_ddl("ALTER TABLE ehr_revoked ADD COLUMN IF NOT EXISTS effective_end BIGINT")
 
 
 @dataclass
 class Rows:
     data: tuple
     rowcount: int
+
+    def __iter__(self):
+        return iter(self.data)
 
     def fetchone(self):
         return self.data[0] if self.data else None

@@ -47,9 +47,23 @@ The `ehr_admission` module verifies two Ed25519 signatures over the canonical re
 3. The external authority may publish a checkpoint only after independently verifying both installations. In the frozen state new work queues for 2.0 but cannot dispatch. A separately approved drain record enables that work and admits only eligible original 1.0 deliveries. Patient-link revocations and receipts use their own version and key.
 4. Retirement requires a signed disposition for every member and matching local evidence. After recovery compare both peers with the authoritative checkpoint, reconcile any missing post-backup receipts, and verify matching outbox IDs before reopening traffic. A checkpoint digest alone cannot establish that a same-phase snapshot contains every later delivery.
 
+## Recovery and review on an installed site
+
+Both custodians stage the signed candidate with `ehr_admission.install(proof)`. The pending proof is separate from the current checkpoint. A staged site pauses clinical traffic until the external record matches. Once published, call install again on both sites to commit the checkpoint and verify the audit entries. A site operation observing publication can also complete this step.
+
+If membership changes before publication, suspend external publication on both peers. With the previous witness still current, a local custodian calls `abort_stage(proof)` for the exact pending candidate on each staged site. Confirm the prior phase and the recorded abort, inventory both peers again and obtain fresh signatures on a new candidate. The aborted revision cannot be staged again. Never roll back a published checkpoint.
+
+A receipt arriving after the deadline can confirm an earlier acceptance. During drain an expired retry can ask for proof of an existing receipt only. It cannot deliver the clinical message. The proof must match the checkpoint, event, scope, digest and version. The receiving site verifies acceptance before the deadline. Keep unmatched deliveries under review until the signed disposition matches both sites.
+
+A withdrawal can be accepted for transport while its clinical review is open. Before clearing an unseen pointer, a billing operator must confirm that there is no related billing evidence and document the review. Run `open_practice.ehr_site.resolve_unseen(uid, event, target, evidence)` locally as that operator, passing the original link ID, wire event ID, exact pointer and the separate review record UUID. The operation requires the matching receipt. Commit and verify the retained pointer, operator hash, evidence UUID and resolution time. The pointer remains ineligible after closure. A pointer with billing evidence requires the billing workflow.
+
+Use `withdraw` with `reason="entered_in_error"` only for a single current Condition or Procedure entered in error on an active link. All other withdrawals use `withdrawn`. Retain the same event and reason on retry. A partial withdrawal preserves the other signed facts. A billing review checks the encounter, revision, accessible cases and evidence of portal transmission. Staff decide how to handle an affected submission.
+
+Patient-link revocations retry independently. The first revocation stores its effective end in Unix seconds. If a pre-existing row has no recorded time, reconcile it against historical evidence before relying on that date.
+
 ## Isolated qualification
 
-Run `deploy/practicelab/ehr_site_qa.py` from the practice code package only in a disposable QA bench. It requires the two freshly migrated localhost sites named in the script, an empty exchange ledger, both packages importable, local MariaDB and Redis, a private temporary `/qa` directory and `QA_EHR_DISPOSABLE=1`. It provisions synthetic actors and keys, writes local test configuration, runs both HTTP sites and starts a separate sender process. Use a fresh bench for another run. Do not run this script on a shared site. It grants no real peer admission.
+Run `deploy/practicelab/ehr_site_qa.py` from the practice code package only in a disposable QA bench. It requires the two freshly migrated and unbound localhost sites named in the script, an empty exchange ledger, normal Python execution without optimization, both packages importable, local MariaDB and Redis, a private temporary `/qa` directory and `QA_EHR_DISPOSABLE=1`. It checks both sites before creating the local tables. It provisions synthetic actors and keys, writes local test configuration, runs both HTTP sites and starts a separate sender process. Use a fresh bench for another run. Do not run this script on a shared site. It grants no real peer admission.
 
 
 ## Ledger and retry behavior

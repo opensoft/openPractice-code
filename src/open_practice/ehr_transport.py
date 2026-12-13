@@ -88,12 +88,15 @@ def response(packet):
     return b64encode(packet).decode("ascii")
 
 
-def exchange(cfg, uid, version, packet, *, patient_link=False):
+def exchange(cfg, uid, version, packet, *, patient_link=False, receipt_only=False):
     import requests
 
     chart = cfg["role"] == "chart"
     target = cfg["peer_site"]
     method = "open_practice.ehr_site.receive" if chart else "open_chart.ehr_site.read"
+    if receipt_only:
+        check(chart and not patient_link and version == "1.0")
+        method = "open_practice.ehr_site.confirm_receipt"
     if patient_link:
         method = ("open_practice" if chart else "open_chart") + ".ehr_links.receive"
     origin = cfg["origin"]

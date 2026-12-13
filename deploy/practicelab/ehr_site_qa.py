@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import secrets
+import sys
 import time
 from contextlib import contextmanager
 from copy import deepcopy
@@ -23,6 +24,7 @@ from open_chart import ehr_site as source
 
 from open_practice import ehr_admission as practice_control
 from open_practice import ehr_links as plinks
+from open_practice import ehr_site as receiver
 from open_practice.ehr_history import fingerprint
 from open_practice.ehr_wire import CONTRACT, PINS, encode
 
@@ -33,6 +35,7 @@ CONTROL = {"chart": chart_control, "practice": practice_control}
 ORIGIN = "http://127.0.0.1:18245"
 EVENT = "SYN-VISIT-01"
 OTHER = "SYN-VISIT-02"
+SPARE2 = "a8af2511-fb73-41df-84ce-71fd99a941fc"
 SPARE = "b8402c38-e903-4091-a58c-349009bd6acc"
 LINK = "f16ae50b-2840-4cf2-83ba-e150e2a10701"
 CURRENT = RUN / "witness.json"
@@ -40,21 +43,36 @@ ACTOR = {"chart": "ehr-clinician@example.com", "practice": "ehr-biller@example.c
 INTEGRATION = "ehr-integration@example.com"
 
 
+def guard(ok):
+    if not ok:
+        raise RuntimeError("Refusing non-disposable or non-empty EHR qualification")
+
+
+def opt_in():
+    guard(__debug__ and os.environ.get("QA_EHR_DISPOSABLE") == "1")
+
+
 @contextmanager
 def site(role):
-    assert Path.cwd() == SITES and os.environ.get("QA_EHR_DISPOSABLE") == "1"
+    opt_in()
+    guard(Path.cwd() == SITES and SITES.resolve() == SITES and not (SITES / HOST[role]).is_symlink())
     host = HOST[role]
     frappe.init(host, sites_path=str(SITES))
     try:
-        assert frappe.conf.db_host == "127.0.0.1" and frappe.conf.redis_queue.startswith(
-            "redis://127.0.0.1:"
+        guard(
+            frappe.conf.db_host == "127.0.0.1"
+            and all(
+                str(frappe.conf.get(key)).startswith("redis://127.0.0.1:")
+                for key in ("redis_queue", "redis_cache", "redis_socketio")
+            )
         )
         frappe.connect()
-        assert frappe.local.site == host and "open_" + role in frappe.get_installed_apps()
+        guard(frappe.local.site == host and "open_" + role in frappe.get_installed_apps())
         yield
         frappe.db.commit()
     except BaseException:
-        frappe.db.rollback()
+        if frappe.db:
+            frappe.db.rollback()
         raise
     finally:
         frappe.destroy()
@@ -100,14 +118,41 @@ def publish(proof):
     tmp.replace(CURRENT)
 
 
+def bootstrap():
+    guard(RUN.is_dir() and not RUN.is_symlink() and not CURRENT.exists())
+    databases = set()
+    for role in HOST:
+        with site(role):
+            guard("ehr_exchange" not in frappe.conf and frappe.conf.db_name not in databases)
+            databases.add(frappe.conf.db_name)
+            for (table,) in frappe.db.sql(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()"
+            ):
+                if table.startswith("ehr_"):
+                    guard(
+                        table.replace("_", "").isalnum()
+                        and not frappe.db.sql(f"SELECT 1 FROM `{table}` LIMIT 1")
+                    )
+    # Neither site is bound yet. Ordinary migrations intentionally skip this schema.
+    from open_chart import ehr_store as chart_store
+
+    from open_practice import ehr_store as practice_store
+
+    for role, store in (("chart", chart_store), ("practice", practice_store)):
+        with site(role):
+            store.create_tables()
+
+
 def provision():
     tokens, operators = {}, {}
     keys = {name: Ed25519PrivateKey.generate() for name in HOST}
     for role in HOST:
         with site(role):
-            assert not frappe.db.sql("SELECT 1 FROM ehr_control")
+            guard(not frappe.db.sql("SELECT 1 FROM ehr_control"))
             tokens[role] = provision_user(INTEGRATION)
             operators[role] = provision_user(ACTOR[role], "Synthetic " + role)
+            if role == "practice":
+                frappe.get_doc("User", ACTOR[role]).add_roles("OpenPractice Test Biller")
     cfg = dict(
         chart="SYN-CHART",
         practice="SYN-PRACTICE",
@@ -122,11 +167,14 @@ def provision():
         patient_link_pin=clinks.PIN,
         links={
             LINK: dict(
-                encounters=[EVENT, OTHER],
+                encounters=[EVENT, OTHER, "SYN-THIRD"],
                 patient="SYN-EHR",
                 subscriber="BILLING-TEST-000001",
                 billing_access="active",
                 historical_withdrawals=True,
+            ),
+            SPARE2: dict(
+                encounters=[], patient="SYN-FIFTH", subscriber="BILLING-TEST-000005", billing_access="active"
             ),
             SPARE: dict(
                 encounters=[],
@@ -298,15 +346,184 @@ def installation_limit(keys, original):
     print("1,000-entry installation rolled back on both sites, 1,001 refused")
 
 
+def billing_review(revision):
+    # Synthetic persisted database shapes only. Never generate or transmit a claim.
+    with site("practice"):
+        frappe.set_user(ACTOR["practice"])
+        frappe.db.savepoint("case_fixture")
+        try:
+            case = frappe.get_doc(
+                doctype="OpenPractice Billing Case",
+                name="QA-SYN-CASE",
+                chart_encounter_ref=EVENT,
+                chart_revision=revision,
+            )
+            case.db_insert()
+            assert receiver.review_status(EVENT, revision) == "hold_for_review"
+            batch = frappe.get_doc(
+                doctype="OpenPractice Claim Batch",
+                name="QA-SYN-BATCH",
+                docstatus=1,
+                file_sha256="b" * 64,
+                frozen_billing="synthetic",
+            )
+            batch.db_insert()
+            batch.append("billing_cases", {"billing_case": case.name}).db_insert()
+            frappe.db.set_value(case.doctype, case.name, {"docstatus": 1, "claim_batch": batch.name})
+            assert receiver.review_status(EVENT, revision) == "hold_for_review"
+            frappe.db.set_value(
+                batch.doctype, batch.name, {"portal_reference": "SYN-SENT", "upload_file_sha256": "b" * 64}
+            )
+            assert receiver.review_status(EVENT, revision) == "review_correction_or_void"
+            assert frappe.db.get_value(batch.doctype, batch.name, "frozen_billing") == "synthetic"
+            refuse(lambda: receiver.review_status(OTHER, revision))
+        finally:
+            frappe.db.rollback(save_point="case_fixture")
+    print("case and batch evidence, wrong encounter refusal and submitted review passed")
+
+
+def early_withdrawal(users, retire):
+    # OTHER was delivered but its clinical data was never read.
+    refs = [
+        {"resource_type": "Encounter", "id": OTHER, "version": 1},
+        {"resource_type": "Condition", "id": "SYN-DX-OTHER", "version": 1},
+    ]
+    request(
+        "chart", "withdraw", users["chart"], deny=True, encounter=OTHER, event=str(uuid4()), targets=refs[:1]
+    )
+    mid = request("chart", "withdraw", users["chart"], encounter=OTHER, event=str(uuid4()), targets=refs)
+    assert dispatch() == 1 and counts("practice", "unresolved_withdrawals") == 2
+    refuse(lambda: stage(retire, ("practice",)))
+    with site("practice"):
+        frappe.set_user(ACTOR["practice"])
+        refuse(lambda: receiver.resolve_unseen(LINK, str(uuid4()), refs[0], str(uuid4())))
+        for ref in refs:
+            receiver.resolve_unseen(LINK, mid, ref, str(uuid4()))
+        refuse(lambda: receiver.resolve_unseen(LINK, mid, refs[1], str(uuid4())))
+        assert (
+            frappe.db.sql("SELECT COUNT(*) FROM ehr_withdrawal_review WHERE resolved IS NOT NULL")[0][0] == 2
+        )
+    request("practice", "review", users["practice"], deny=True, encounter=OTHER)
+    print("whole encounter, early withdrawal, audited resolution and continued ineligibility passed")
+
+
+def partial_withdrawal(users):
+    visit = "SYN-THIRD"
+
+    def sign_version(v):
+        data = snapshot(v)
+        data["encounter"]["id"] = data["conditions"][0]["encounter_ref"] = visit
+        data["conditions"][0]["id"] = "SYN-THIRD-DX"
+        if v == 1:
+            data["procedures"] = [
+                {
+                    "id": "SYN-P",
+                    "version": 1,
+                    "encounter_ref": visit,
+                    "code": {"system": "urn:synthetic", "code": "TEST"},
+                }
+            ]
+        else:
+            data["conditions"][0]["supersedes"]["id"] = "SYN-THIRD-DX"
+        request("chart", "sign", users["chart"], encounter=visit, event=str(uuid4()), snapshot=data)
+        assert dispatch() == 1
+
+    sign_version(1)
+    rev = request("practice", "review", users["practice"], encounter=visit)["revision"]
+    target = {"resource_type": "Procedure", "id": "SYN-P", "version": 1}
+    event = str(uuid4())
+    mid = request(
+        "chart",
+        "withdraw",
+        users["chart"],
+        encounter=visit,
+        event=event,
+        targets=[target],
+        reason="entered_in_error",
+    )
+    request("chart", "withdraw", users["chart"], deny=True, encounter=visit, event=event, targets=[target])
+    assert dispatch() == 1
+    with site("practice"):
+        from open_practice.ehr_store import SiteLedger
+        from open_practice.ehr_transport import channel
+
+        from open_practice.clinical_facts import Receiver
+
+        outcome = frappe.db.sql("SELECT outcome FROM ehr_receipts WHERE event=%s", (mid,))[0][0]
+        assert json.loads(outcome)["reason"] == "entered_in_error"
+        peer = channel(frappe.conf.ehr_exchange, LINK, "2.0")
+        assert Receiver(peer, SiteLedger()).affected_revisions(target) == [rev]
+    assert request("practice", "review", users["practice"], encounter=visit)["diagnosis_count"] == 1
+    sign_version(2)
+    assert request("practice", "review", users["practice"], encounter=visit)["revision"] != rev
+    print("procedure-only error, affected revisions, surviving diagnosis and next correction passed")
+
+
+def link_batch(users):
+    from unittest.mock import patch
+
+    for uid in (SPARE, SPARE2):
+        request("chart", "revoke", users["chart"], uid=uid, event=str(uuid4()), reason="peer_request")
+    with site("chart"):
+        original = clinks.exchange
+        tried = []
+
+        def fail_first(cfg, uid, *args, **kwargs):
+            tried.append(uid)
+            if len(tried) == 1:
+                raise TimeoutError
+            return original(cfg, uid, *args, **kwargs)
+
+        with patch.object(clinks, "exchange", side_effect=fail_first):
+            assert clinks.dispatch() == 1
+        assert set(tried) == {SPARE, SPARE2}
+        frappe.db.sql("UPDATE ehr_links SET due=0 WHERE state='queued'")
+        assert clinks.dispatch() == 1
+    with site("practice"):
+
+        def effective_end():
+            return frappe.db.sql("SELECT effective_end FROM ehr_revoked WHERE uid=%s", (SPARE,))[0][0]
+
+        end = effective_end()
+        with patch.object(plinks, "time") as clock:
+            clock.time.return_value = end + 10
+            plinks._revoke(frappe.conf.ehr_exchange, SPARE)
+        assert end and effective_end() == end
+    print("two independent revocations, isolated retry and first effective end passed")
+
+
+def receipt_recovery(leased, gate, mid):
+    from unittest.mock import patch
+
+    cfg = frappe.conf.ehr_exchange
+    job = (*leased[:-1], gate)
+    deadline = gate.record["entries"][mid]["until"]
+    original = source.exchange
+    with patch.object(chart_control, "time") as clock:
+        clock.time.return_value = deadline - 1
+
+        def late(*args, **kwargs):
+            result = original(*args, **kwargs)
+            clock.time.return_value = deadline + 1
+            return result
+
+        with patch.object(source, "exchange", side_effect=late):
+            assert source._send(cfg, job) == "accepted"
+            assert clock.time.return_value > deadline
+    with patch.object(source, "time") as clock, patch.object(source, "exchange", wraps=original) as lookup:
+        clock.time.return_value = deadline + 1
+        assert source._send(cfg, job) == "accepted" and lookup.call_args.kwargs["receipt_only"]
+        refuse(lambda: source._send(cfg, (*job[:2], "0" * 64, *job[3:])))
+    print("late reply and authenticated receipt-only recovery without clinical replay passed")
+
+
 def qualify():
     keys, users, integrations = provision()
     print("site control installed at 1.0 with separate test identities", flush=True)
     event = str(uuid4())
 
     def sign(v, identity):
-        return request(
-            "chart", "sign", users["chart"], encounter=EVENT, event=identity, snapshot=snapshot(v)
-        )
+        return request("chart", "sign", users["chart"], encounter=EVENT, event=identity, snapshot=snapshot(v))
 
     def review():
         return request("practice", "review", users["practice"], encounter=EVENT)
@@ -338,13 +555,31 @@ def qualify():
         assert row[0:2] == (1, "ready") and row[2] > time.time() and row[3] == event
         frappe.db.sql("UPDATE ehr_outbox SET next_due=0 WHERE message_id=%s", (mid,))
     print("transport timeout retained the original event for a delayed retry")
+    partial = next_record("frozen", keys, entries=inventory())
+    stage(partial, ("practice",))
     # A second visit has never reached the receiver when we freeze.
     other = snapshot()
     other["encounter"]["id"] = other["conditions"][0]["encounter_ref"] = OTHER
     other["conditions"][0]["id"] = "SYN-DX-OTHER"
     unseen = request("chart", "sign", users["chart"], encounter=OTHER, event=str(uuid4()), snapshot=other)
     assert len(inventory()) == 2
+    refuse(lambda: stage(partial, ("chart",)))
+    request("practice", "review", users["practice"], deny=True, encounter=EVENT)
+    with site("practice"):
+        refuse(lambda: practice_control.abort_stage(next_record("frozen", keys, entries={})))
+        practice_control.abort_stage(partial)
+        refuse(lambda: practice_control.install(partial))
+    assert counts("practice", "aborts") == 1
+    print("inventory changed during staging, stale candidate aborted before publication")
     before = review()
+    request(
+        "practice",
+        "review_status",
+        users["practice"],
+        deny=True,
+        encounter=OTHER,
+        revision=before["revision"],
+    )
     assert before["diagnosis_count"] == 1 and status(before["revision"]) == "unchanged"
     with site("practice"):
         frappe.set_user(ACTOR["practice"])
@@ -395,6 +630,7 @@ def qualify():
     drain = next_record("drain", keys)
     stage(drain)
     publish(drain)
+    stage(drain)
     with site("chart"):
         gate = chart_control.locked(frappe.conf.ehr_exchange)
         from frappe.utils.password import decrypt
@@ -403,6 +639,7 @@ def qualify():
         peer = channel(frappe.conf.ehr_exchange, LINK, "1.0")
         original = json.loads(decrypt(leased[3]))
         gate.admit(peer, original)
+        receipt_recovery(leased, gate, mid)
         altered = deepcopy(original)
         altered["message_id"] = str(uuid4())
         refuse(lambda: gate.admit(peer, altered))
@@ -430,10 +667,8 @@ def qualify():
         assert clock.time.call_count == 2
     assert counts("practice", "receipts") == 1
     print("expiry during acceptance rolled back before the receipt committed", flush=True)
-    request("chart", "revoke", users["chart"], uid=SPARE, event=str(uuid4()), reason="peer_request")
-    with site("chart"):
-        assert clinks.dispatch() == 1
-    assert counts("practice", "revoked") == 1
+    link_batch(users)
+    assert counts("practice", "revoked") == 2
     with site("chart"):
         from open_chart.ehr_wire import RETRACT
 
@@ -446,10 +681,9 @@ def qualify():
     start = time.monotonic()
     # A fresh worker has no access to this process's lease, HTTP client or keys.
     import subprocess
-    import sys
 
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", "from ehr_site_qa import dispatch; assert dispatch()==3"],
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--worker"],
         capture_output=True,
         timeout=90,
     )
@@ -462,9 +696,7 @@ def qualify():
             unseen: 1,
             corrected: 1,
         }
-        assert not frappe.db.sql(
-            "SELECT 1 FROM ehr_outbox WHERE status!='accepted' OR envelope IS NOT NULL"
-        )
+        assert not frappe.db.sql("SELECT 1 FROM ehr_outbox WHERE status!='accepted' OR envelope IS NOT NULL")
     after = review()
     assert before["revision"] != after["revision"] and status(before["revision"]) == "hold_for_review"
     assert status(after["revision"]) == "unchanged"
@@ -481,8 +713,11 @@ def qualify():
     assert review() == after and status(after["revision"]) == "unchanged"
     print("2.0 withdrawal of historical 1.0 version preserves corrected revision")
     retire = next_record("retired", keys, closed={mid: "accepted", unseen: "accepted"})
+    billing_review(before["revision"])
+    early_withdrawal(users, retire)
     stage(retire)
     publish(retire)
+    stage(retire)
     with site("chart"):
         refuse(lambda: source._send(frappe.conf.ehr_exchange, leased))
         refuse(lambda: chart_control.locked(frappe.conf.ehr_exchange).admit(peer, original))
@@ -494,13 +729,14 @@ def qualify():
         )
         refuse(lambda: practice_control.locked(frappe.conf.ehr_exchange))
         frappe.db.rollback(save_point="stale_site")
+    partial_withdrawal(users)
     publish(legacy)
     request("practice", "review", users["practice"], deny=True, encounter=EVENT)
     publish(retire)
     request("practice", "revoke", users["practice"], uid=LINK, event=str(uuid4()), reason="peer_request")
     with site("practice"):
         assert plinks.dispatch() == 1
-    assert counts("chart", "revoked") == 2
+    assert counts("chart", "revoked") == 3
     request("practice", "review", users["practice"], deny=True, encounter=EVENT)
     print("patient-link 1.0 after retirement and ended-link read denial passed", flush=True)
     request(
@@ -514,7 +750,7 @@ def qualify():
     assert dispatch() == 1
     assert status(after["revision"]) == "hold_for_review"
     request("practice", "review", users["practice"], deny=True, encounter=EVENT)
-    assert counts("practice", "receipts") == 5
+    assert counts("practice", "receipts") == 9
     for table in (
         "pending",
         "pending_deliveries",
@@ -535,8 +771,13 @@ def main():
     from frappe.app import application
     from werkzeug.serving import make_server
 
-    assert os.environ.get("QA_EHR_DISPOSABLE") == "1" and __debug__
+    opt_in()
     os.chdir(SITES)
+    if sys.argv[1:] == ["--worker"]:
+        guard(CURRENT.is_file() and dispatch() == 3)
+        return
+    guard(len(sys.argv) == 1)
+    bootstrap()
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     server = make_server("127.0.0.1", 18245, application, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)

@@ -85,12 +85,15 @@ class SplitPairTests(TestCase):
         with patch.object(retirement, "_read_proposal", return_value=saved), patch.object(
             retirement.audit, "read_event_after", return_value={"receipt": receipt},
         ) as audit_read, patch.object(retirement, "_work_state", return_value="open") as state:
-            self.assertEqual(retirement.split_retirement(review, roles, None), {
-                "review_id": "prior", "retired_party_id": "a", "effective_on": "2025-05-06",
-                "relationship_state": "open",
-            })
-            audit_read.assert_called_once_with("scope", "signed", action="retire_duplicate",
-                                               subjects=["prior", "old", "staying", "work"])
+            for status in ("open", "resolved"):
+                state.return_value = status
+                audit_read.reset_mock()
+                self.assertEqual(retirement.split_retirement(review, roles, None), {
+                    "review_id": "prior", "retired_party_id": "a", "effective_on": "2025-05-06",
+                    "relationship_state": status,
+                })
+                audit_read.assert_called_once_with("scope", "signed", action="retire_duplicate",
+                                                   subjects=["prior", "old", "staying", "work"])
             for which in ("work_missing", "work_unknown", "changed_receipt", "different_patient"):
                 state.return_value = {"work_missing": None, "work_unknown": "unknown"}.get(which, "resolved")
                 receipt["relationship_work_id"] = "other" if which == "changed_receipt" else "work"

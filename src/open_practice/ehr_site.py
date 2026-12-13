@@ -25,8 +25,8 @@ from .ehr_wire import RETRACT, identity
 def receive(uid, version, wire):
     cfg = config("practice")
     require(cfg, integration=True)
-    gate = locked(cfg)
     peer = channel(cfg, uid, version)
+    gate = locked(cfg)
     packet = decode_wire(wire)
     message = peer.unpack("notify", packet)
     gate.admit(peer, message)

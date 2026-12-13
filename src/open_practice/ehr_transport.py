@@ -36,8 +36,9 @@ def link_for(cfg, encounter):
     return matches[0]
 
 
-def require_wire_version(version, supported):
-    """Classify the authenticated version marker before decoding the payload."""
+def require_link_version(cfg, uid, version, supported):
+    """Check the configured link and version before locking or decoding a receipt."""
+    check(isinstance(uid, str) and uid in cfg["links"], "binding_required")
     check(isinstance(version, str), "schema_invalid")
     check(re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version), "schema_invalid")
     major = version.partition(".")[0]
@@ -46,8 +47,7 @@ def require_wire_version(version, supported):
 
 
 def channel(cfg, uid, version, *, dispatching=False):
-    check(uid in cfg["links"], "binding_required")
-    require_wire_version(version, PINS)
+    require_link_version(cfg, uid, version, PINS)
     link = cfg["links"][uid]
     check(link["billing_access"] in ("active", "revoked", "superseded", "paused"), "not_authorized")
 

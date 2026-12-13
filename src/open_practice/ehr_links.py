@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from .ehr_admission import check, pair_id
 from .ehr_history import fingerprint
-from .ehr_transport import channel, config, decode_wire, exchange, require, require_wire_version, response
+from .ehr_transport import channel, config, decode_wire, exchange, require, require_link_version, response
 from .ehr_wire import encode
 
 NAME = "openpractice-ehr-patient-link"
@@ -113,7 +113,7 @@ def revoke(uid, event, reason):
 def receive(uid, version, wire):
     cfg = config(ROLE)
     require(cfg, integration=True)
-    require_wire_version(version, ("1.0",))
+    require_link_version(cfg, uid, version, ("1.0",))
     msg = _unpack(cfg, uid, decode_wire(wire), "link.revoked")
     _lock(cfg)
     issuer = fingerprint([cfg["tenant"], cfg[OTHER]])

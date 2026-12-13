@@ -15,7 +15,7 @@ class SiteVersionTests(TestCase):
         self.cfg = {
             "role": "practice", "tenant": "SYN", "chart": "chart", "practice": "practice",
             "local_site": "practice.localhost", "peer_site": "chart.localhost",
-            "operators": {}, "integration_user": "synthetic-peer", "transport_key": "ab" * 32,
+            "operators": {"synthetic-operator": "SYN-OPERATOR"}, "integration_user": "synthetic-peer", "transport_key": "ab" * 32,
             "links": {self.link: {"patient": "SYN-P", "subscriber": "SYN-S", "billing_access": "active"}},
         }
         self.session = SimpleNamespace(user="synthetic-peer")
@@ -55,6 +55,16 @@ class SiteVersionTests(TestCase):
             for marker in ("1.1", "1", "03.0", "3.01", "3.0\n", "٣.0", None, [], {}, False):
                 self.refused(controller, marker, "schema_invalid")
 
+        self.facts.locked.assert_not_called()
+
+    def test_unbound_links_fail_before_accessing_the_ledger(self):
+        for invalid in ([], {}, None, str(uuid4())):
+            self.link = invalid
+            for controller in (self.links, self.facts):
+                for marker in ("1.0", "3.0"):
+                    self.refused(controller, marker, "binding_required")
+        self.facts.locked.assert_not_called()
+
     def test_supported_versions_continue_to_payload_authentication(self):
         for controller, version in ((self.links, "1.0"), (self.facts, "1.0"), (self.facts, "2.0")):
             with self.subTest(contract=controller.__name__, version=version):
@@ -62,9 +72,12 @@ class SiteVersionTests(TestCase):
                     controller.receive(self.link, version, "unused")
                 controller.decode_wire.assert_called_once_with("unused")
                 controller.decode_wire.reset_mock()
+        self.assertEqual(self.facts.locked.call_count, 2)
 
     def test_unauthorized_sender_fails_before_version_classification(self):
-        self.session.user = "Guest"
-        for controller in (self.links, self.facts):
-            self.refused(controller, "3.0", "not_authorized")
+        for user in ("Guest", "synthetic-operator", "synthetic-other"):
+            self.session.user = user
+            for controller in (self.links, self.facts):
+                with self.subTest(user=user):
+                    self.refused(controller, "3.0", "not_authorized")
         self.facts.locked.assert_not_called()

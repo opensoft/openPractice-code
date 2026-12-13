@@ -60,14 +60,16 @@ def _route(source, encounter, subscriber, day, registry):
 
     cfg = _authorized_config()
     if source:
+        match = _local_index(cfg).get(source)
+        check(match is not None)
+        uid, ref, item = match
         expected = _visit(source, day, registry)
     else:
         check(frappe.conf.get("open_practice_novitas_registry") is None and encounter)
+        matches = [entry for entry in _mappings(cfg["links"]) if entry[1] == encounter]
+        check(len(matches) == 1)
+        uid, ref, item = matches[0]
         expected = dict(service_date=str(day))
-    matches = [(uid, ref, item) for uid, ref, item in _mappings(cfg["links"])
-               if (source and item.get("appointment_id") == source) or (encounter and ref == encounter)]
-    check(len(matches) == 1)
-    uid, ref, item = matches[0]
     check((encounter is None or ref == encounter) and item == expected and link_for(cfg, ref) == uid)
     check(cfg["links"][uid]["subscriber"] == subscriber)
     return cfg, uid, ref
@@ -79,13 +81,16 @@ def _local_index(cfg):
     links = cfg["links"]
     refs = {uid: set(link["encounters"]) for uid, link in links.items()}
     owners = Counter(ref for entries in refs.values() for ref in entries)
+    mapped = list(_mappings(links))
+    appointments = Counter(ref for _, ref, _ in mapped)
     result = {}
-    for uid, ref, item in _mappings(links):
+    for uid, ref, item in mapped:
         source = item.get("appointment_id")
         if not source:
             continue
         link = links[uid]
-        if source in result or owners[ref] != 1 or ref not in refs[uid] or link["billing_access"] != "active":
+        if (source in result or owners[ref] != 1 or appointments[ref] != 1
+                or ref not in refs[uid] or link["billing_access"] != "active"):
             result[source] = None
         else:
             result[source] = (uid, ref, item)

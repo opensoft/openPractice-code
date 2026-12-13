@@ -249,6 +249,19 @@ class SignedSessionTests(TestCase):
         self.h.site.clear_messages.assert_called_once_with()
         self.h.audit.assert_not_called()
 
+    def test_ambiguous_encounter_cannot_be_listed_or_sent_to_the_peer(self):
+        h = self.h
+        h.wrap()
+        cfg = h.site.conf["ehr_exchange"]
+        other = dict(self.visit, appointment_id="other")
+        cfg["links"][str(uuid4())] = dict(self.link, encounters=[], billing_visits={REF: other})
+        rows = [dict(appointment_id=source, day=h.visit.day, patient_id="patient") for source in (h.source, "other")]
+        self.assertEqual(signed_visits.listed_encounters(rows, {"patient": SUB}, "clinic", "office"), {})
+        for source in (h.source, "other"):
+            with self.assertRaises(ValueError):
+                signed_visits.mapped_encounter(source, SUB, h.visit.day, ("clinic", "office", "patient"))
+        self.check.assert_not_called()
+
     def test_large_listing_batches_revocations_and_preserves_ambiguity(self):
         h = self.h
         other_uid = str(uuid4())
@@ -266,6 +279,10 @@ class SignedSessionTests(TestCase):
         other["billing_visits"]["duplicate"] = dict(self.visit, appointment_id="visit-2")
         h.site.db.sql.side_effect = lambda sql, *a, **kw: [(other_uid,)] if "ehr_revoked" in sql else []
         documentation.sessions._apply_billing_status(rows, "clinic", "office")
+        from open_practice.ehr_admission import pair_id
         self.assertEqual(h.site.db.sql.call_count, 2)
+        query, values = h.site.db.sql.call_args_list[0].args
+        self.assertIn("FROM ehr_revoked WHERE pair=%s AND uid IN (%s, %s)", query)
+        self.assertEqual(values, (pair_id(h.site.conf["ehr_exchange"]), *sorted([other_uid, self.uid])))
         self.assertEqual([i for i, row in enumerate(rows) if not row.get("can_prepare_mock_billing")], [1, 2, 99])
         self.check.assert_not_called()

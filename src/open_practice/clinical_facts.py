@@ -11,7 +11,7 @@ import sqlite3
 from uuid import UUID, uuid4
 
 from .charting import _project_billing_facts
-from .claim_corrections import index_correction
+from .claim_corrections import index_correction, index_withdrawal, withdrawal_refs
 from .ehr_history import History, fingerprint as _hash, initialize, snapshot_rows
 from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predecessors
 
@@ -145,6 +145,12 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS correction_targets(
                     scope TEXT, ref TEXT, issuer TEXT, event TEXT, successor TEXT, digest TEXT,
                     PRIMARY KEY(scope,ref,issuer,event));
+                CREATE TABLE IF NOT EXISTS withdrawal_targets(
+                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, digest TEXT, reason TEXT,
+                    PRIMARY KEY(scope,ref,issuer,event));
+                CREATE TABLE IF NOT EXISTS withdrawal_choices(
+                    submission TEXT, charge TEXT, choice TEXT NOT NULL, reason TEXT NOT NULL,
+                    PRIMARY KEY(submission,charge));
                 CREATE TABLE IF NOT EXISTS correction_requests(
                     submission TEXT, charge TEXT, login TEXT, actor TEXT, upload_digest TEXT, work TEXT,
                     proof TEXT, requested TEXT, PRIMARY KEY(submission,charge));
@@ -338,6 +344,8 @@ class Receiver:
                    (issuer, event, content, json.dumps(outcome), now.isoformat()))
         if message["message_type"] == CORRECT:
             index_correction(db, self.peer.scope, issuer, event, content, message["payload"])
+        elif message["message_type"] == RETRACT:
+            index_withdrawal(db, self.peer.scope, issuer, event, content, message["payload"])
         return outcome
 
     def _apply(self, db, kind, payload):
@@ -360,8 +368,7 @@ class Receiver:
                 raise Refused("unexpected_predecessor")
             return {"action": "read_final_facts"}
         reason = payload["retraction_reason"]
-        extras = old if reason == "withdrawn" else []
-        targets = {identity(ref): ref for ref in refs + extras}
-        count = sum(self._withdraw(db, ref) for ref in targets.values())
+        targets = withdrawal_refs(payload)
+        count = sum(self._withdraw(db, ref) for ref in targets)
         return {"action": "review_withdrawal", "reason": reason, "count": count,
-                "reconcile": count != len(targets) or bool(old and not extras)}
+                "reconcile": count != len(targets) or bool(old and reason != "withdrawn")}

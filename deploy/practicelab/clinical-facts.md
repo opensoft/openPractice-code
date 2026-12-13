@@ -45,7 +45,12 @@ Use **Review clinical change** on the uploaded case, select **Request correction
 and confirm. **Claim follow-up** on the batch shows the submitted diagnoses
 for the recorded request. This creates staff work only. It sends nothing,
 offers no void for a correction and never changes the submitted file.
-The exchange needs an active link. An existing withdrawal takes precedence.
+The reviewer needs an active link. A withdrawal of a fact on this submission
+takes precedence over an undecided correction. Staff may then request either
+a correction or a void. A later event never replaces a recorded decision.
+The original signed receipt and matching withdrawn pointer remain necessary
+even after the sender and receiver retire the replay response. Migrate before
+enabling this feature. Unindexed historical holds require separate review.
 
 ## Private integration exceptions (EB-15, F-2 proposed)
 

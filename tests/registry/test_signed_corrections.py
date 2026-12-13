@@ -122,11 +122,92 @@ class SignedCorrectionTests(TestCase):
             self.work(work_id=key, action="correct")
         self.assertEqual(self.sql("SELECT count(*) FROM correction_requests"), [(0,)])
 
-    def site_review(self):
+    def withdraw(self, *refs, reason="withdrawn"):
+        return self.message(RETRACT, dict(resource_refs=list(refs or [self.old]), retraction_reason=reason))
+
+    def test_withdrawn_exact_target_can_be_voided_once_after_reply_retirement(self):
+        message = self.withdraw()
+        first = self.send(message)
+        before = self.work()
+        self.assertEqual(before["actions"], ["correct", "void"])
+        self.assertEqual(self.send(message), first)
+        self.assertEqual(self.sql("SELECT count(*) FROM withdrawal_targets"), [(1,)])
+        self.sql("""UPDATE receipts SET outcome='{"action":"outcome_retired"}'""")
+        self.assertEqual(self.send(message), {"action": "outcome_retired"})
+        self.assertEqual(self.work(), before)
+        request = dict(work_id=before["id"], action="void")
+        saved = self.work(**request)
+        self.assertEqual(saved["decision"], "void")
+        self.assertEqual(self.work(**request), saved)
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(**dict(request, action="correct"))
+        self.send(self.withdraw())
+        self.assertEqual(self.work(), saved)
+        self.sql("UPDATE withdrawal_choices SET choice='correct'")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+        self.sql("DELETE FROM withdrawal_choices")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+
+    def test_only_the_submitted_version_of_the_same_case_can_offer_a_void(self):
+        self.send(self.withdraw(dict(self.old, id="not-this-condition")))
+        self.assertIsNone(self.work())
+        self.assertEqual(self.sql("SELECT count(*) FROM withdrawal_targets"), [(0,)])
+        self.send()
+        self.send(self.withdraw(self.new))
+        self.assertIsNone(self.work())
+        self.send(self.withdraw())
+        request = dict(work_id=self.work()["id"], action="void")
+        self.case.name = "another-case"
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(**request)
+        self.case.chart_revision = "other-revision"
+        self.assertIsNone(self.work())
+
+    def test_withdrawal_cannot_replace_a_recorded_correction(self):
+        self.send()
+        decision = self.work(work_id=self.work()["id"], action="correct")
+        self.send(self.withdraw())
+        self.assertEqual(self.work(), decision)
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(work_id=decision["id"], action="void")
+
+    def test_withdrawal_needs_authenticated_receipt_and_bound_target(self):
+        self.send(self.withdraw())
+        self.sql("UPDATE receipts SET content='wrong'")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+        self.sql("DELETE FROM withdrawal_targets")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work()
+
+    def test_withdrawal_index_failure_rolls_back_the_receipt_and_hold(self):
+        self.sql("""CREATE TRIGGER stop_index BEFORE INSERT ON withdrawal_targets
+                    BEGIN SELECT RAISE(ABORT,'test failure'); END""")
+        message = self.withdraw()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.send(message)
+        self.assertTrue(Receiver(self.peer, self.path).eligible(self.old))
+        self.assertEqual(self.sql("SELECT count(*) FROM receipts"), [(0,)])
+        self.sql("DROP TRIGGER stop_index")
+        self.send(message)
+        self.assertEqual(self.work()["reason"], "withdrawn")
+
+    def test_withdrawal_precedence_invalidates_stale_choice_and_preserves_neutral_reason(self):
+        self.send(self.withdraw(reason="entered_in_error"))
+        old = self.work()
+        self.assertEqual(old["reason"], "entered_in_error")
+        self.send(self.withdraw(reason="withdrawn"))
+        self.assertEqual(self.work()["reason"], "withdrawn")
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(work_id=old["id"], action="void")
+
+    def site_review(self, notice=None):
         import test_manual_release as manual
         from signed_site_fixture import SiteReview
 
-        self.send()
+        self.send(notice)
         h = manual.ManualReleaseTests()
         self.addCleanup(h.doCleanups)
         h.setUp()
@@ -138,6 +219,35 @@ class SignedCorrectionTests(TestCase):
         h.release()
         h.batch.update(portal_reference="synthetic-upload", upload_file_sha256=h.batch.file_sha256)
         return SiteReview(h, self.peer, self.path)
+
+    def test_site_withdrawal_choice_rolls_back_and_reopens_only_the_final_decision(self):
+        site = self.site_review(self.withdraw(reason="entered_in_error"))
+        view = site.review()
+        self.assertEqual(view["actions"], ["correct", "void"])
+        req = dict(action="void", work_id=view["id"])
+        site.gate.current.side_effect = ValueError("denied")
+        with self.assertRaises(PermissionError):
+            site.review(**req)
+        self.assertEqual(site.saved(), [])
+        self.assertEqual(site.conn.execute("SELECT * FROM ehr_withdrawal_choices").fetchall(), [])
+        site.gate.current.side_effect = None
+        self.assertEqual(site.review(**req), {"status": "recorded"})
+        self.assertEqual(site.review(**req), {"status": "recorded"})
+        with self.assertRaises(PermissionError):
+            site.review(**dict(req, action="correct"))
+        item, = site.queue()
+        self.assertEqual(item["action"], "void")
+        self.assertEqual(item["reason"], "entered_in_error")
+        self.assertEqual(item["submitted"], ["Z23"])
+        self.assertEqual(site.review()["actions"], [])
+
+    def test_site_withdrawn_fact_can_be_corrected(self):
+        site = self.site_review(self.withdraw())
+        req = dict(action="correct", work_id=site.review()["id"])
+        self.assertEqual(site.review(**req), {"status": "recorded"})
+        item, = site.queue()
+        self.assertEqual(item["action"], "correct")
+        self.assertEqual(item["reason"], "withdrawn")
 
     def test_site_decision_and_batch_readback(self):
         site = self.site_review()

@@ -153,9 +153,10 @@ def assigned(receipt):
             _binding(case, batch, rows)
             peer, actor = guards.enter_context(_reviewer(case, user))
             work = correction_work(db, peer, case, receipt, user, actor)
-            if not work or work["decision"] != "correct":
+            if not work or work["decision"] not in ("correct", "void"):
                 raise RegistryAccessDenied()
-            result.append(dict(case=name, action="correct", reason="corrected", requested_at=work["requested_at"]))
+            result.append(dict(case=name, action=work["decision"], reason=work["reason"],
+                               requested_at=work["requested_at"]))
         if len(result) != len(selected):
             raise RegistryAccessDenied()
         yield result

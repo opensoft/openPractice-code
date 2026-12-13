@@ -18,7 +18,7 @@ const scope = {
 Future<void> openOffice(
   WidgetTester tester,
   Record flags,
-  Record Function(String, Record) dispatch,
+  Object Function(String, Record) dispatch,
 ) async {
   final api = RegistryApi(
     MockClient((request) async {
@@ -31,6 +31,7 @@ Future<void> openOffice(
               ],
             }
           : dispatch(operation, payload);
+      if (result is http.Response) return result;
       return http.Response(
         jsonEncode({
           'message': {'status': 'ok', 'result': result},
@@ -111,6 +112,84 @@ void main() {
       expect(find.text('No open coverage reviews.'), findsOneWidget);
     },
   );
+
+  for (final held in [true, false]) {
+    testWidgets(
+      'retry only reloads the queue after a ${held ? 'held decision' : 'failed refresh'}',
+      (tester) async {
+        var loads = 0;
+        var decisions = 0;
+        await openOffice(tester, {'can_review_coverage': true}, (
+          operation,
+          payload,
+        ) {
+          switch (operation) {
+            case 'list_coverage_reviews':
+              loads++;
+              if (!held && loads == 2) return http.Response('', 503);
+              return {
+                'items': [
+                  {
+                    'review_id': 'synthetic-review',
+                    'route': 'independent',
+                    'can_decide': loads == 1,
+                  },
+                ],
+                if (loads == 1) 'next_cursor': 'old-page',
+              };
+            case 'read_review':
+              return {
+                'review_id': 'synthetic-review',
+                'review_revision': 'synthetic-revision',
+                'route': 'independent',
+                'can_decide': true,
+                'proposed_action': {
+                  'action': 'revise',
+                  'effective_on': '2026-06-01',
+                  'values': {'member_id_suffix': '0199'},
+                },
+              };
+            case 'decide_review':
+              decisions++;
+              if (held) {
+                return http.Response('{"message":{"code":"action_held"}}', 409);
+              }
+              return {'status': 'approved'};
+            default:
+              throw StateError('Unexpected operation: $operation');
+          }
+        });
+        for (final label in [
+          'Coverage reviews',
+          'View coverage review',
+          'Approve coverage change',
+        ]) {
+          await tester.tap(find.text(label));
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('Member ID ending in 0199'), findsNothing);
+        expect(find.text('Approve coverage change'), findsNothing);
+        expect(find.text('Reject coverage change'), findsNothing);
+        expect(find.text('View coverage review'), findsNothing);
+        expect(find.text('Load more'), findsNothing);
+        expect(
+          find.text(
+            held
+                ? 'The registry held this action for review.'
+                : 'The registry is unavailable. Try again.',
+          ),
+          findsOneWidget,
+        );
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+        expect(loads, held ? 2 : 3);
+        expect(decisions, 1);
+        expect(find.text('View coverage review'), findsOneWidget);
+        expect(find.text('Approve coverage change'), findsNothing);
+        expect(find.text('Retry'), findsNothing);
+      },
+    );
+  }
 
   testWidgets(
     'the proposer can view the case while the independent decision stays unavailable',

@@ -13,6 +13,7 @@ from open_practice.test_subscriber_roster import get_test_subscriber
 
 
 PAYER_ID = "04112"
+CHART_SOURCES = (None, "", "Chart")
 _BILLING_BOX_ADDRESS = re.compile(r"(?:P\.? *O\.? *BOX|POST[ -]+OFFICE +BOX|LOCK[ -]*(?:BOX|BIN))\b")
 
 
@@ -158,7 +159,7 @@ def case_to_claim(case, *, today, roster=None, registry_identity=None, manual_en
             raise ValueError("A manual case requires its approved staff entry.")
         facts = manual_entry
     else:
-        if manual_entry is not None or case.get("charge_source") not in (None, "", "Chart") or case.get("manual_digest"):
+        if manual_entry is not None or case.get("charge_source") not in CHART_SOURCES or case.get("manual_digest"):
             raise ValueError("The case does not match its charge source.")
         facts = billing_facts(encounter_ref)
         if (case.get("subscriber_ref"), case.get("chart_revision")) != (facts.subscriber_ref, facts.revision):

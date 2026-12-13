@@ -217,10 +217,17 @@ class Receiver:
         refs = facts(payload, encounter)
         scope = self.peer.scope
         history = _ReceivedHistory(db, scope)
+        # A newer request cannot establish membership for an earlier provisional
+        # withdrawal. Defer it until an original candidate confirms or clears it.
+        pending = {row[0] for row in db.execute(
+            """SELECT p.ref FROM provisional p JOIN pending q ON p.nonce=q.nonce
+               WHERE q.scope=? AND q.encounter=?""", (scope, _hash(encounter)))}
         blocked = False
         for ref, content, previous in snapshot_rows(payload):
             key = _hash(identity(ref))
             guarded = db.execute("SELECT 1 FROM provisional WHERE nonce=? AND ref=?", (nonce, key)).fetchone()
+            if key in pending and not guarded:
+                raise Refused("pending_withdrawal")
             if not history.observe(ref, _hash(encounter), content, previous, guarded=bool(guarded)):
                 blocked = True
         if blocked:
@@ -369,6 +376,11 @@ class Receiver:
             return {"action": "read_final_facts"}
         reason = payload["retraction_reason"]
         targets = withdrawal_refs(payload)
+        if old and reason == "entered_in_error":
+            # Legacy extra pointers require reconciliation only. They must
+            # never install a guard or become evidence for a claim action.
+            for key in {_hash(identity(ref)) for ref in old}:
+                db.execute("INSERT OR IGNORE INTO unresolved_withdrawals VALUES(?,?)", (self.peer.scope, key))
         count = sum(self._withdraw(db, ref) for ref in targets)
         return {"action": "review_withdrawal", "reason": reason, "count": count,
                 "reconcile": count != len(targets) or bool(old and reason != "withdrawn")}

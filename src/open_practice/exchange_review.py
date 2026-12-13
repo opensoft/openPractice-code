@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 
 import frappe
 
+from .billing import CHART_SOURCES
 from .claim_corrections import correction_work, requested_cases
 from .clinical_billing import REVIEW, STAMP, exchange_digest
 from .ehr_admission import locked
@@ -31,7 +32,7 @@ def _cases(batch):
     if (len(cases) != batch.claim_count or len({c["name"] for c in cases}) != len(cases)
             or exchange_digest(cases) != frozen.get("exchange_review_sha256")):
         raise RegistryAccessDenied()
-    return {c["name"]: c for c in cases if c.get("charge_source") == "Chart"}
+    return {c["name"]: c for c in cases if c.get("charge_source") in CHART_SOURCES}
 
 
 def _binding(case, batch, rows):

@@ -5,7 +5,7 @@ from frappe.model.document import Document
 from frappe.utils import getdate
 
 from open_practice import clinical_billing, manual_charge
-from open_practice.billing import case_to_claim, coverage_digest, registry_coverage_version
+from open_practice.billing import CHART_SOURCES, case_to_claim, coverage_digest, registry_coverage_version
 from open_practice.desk_billing import REGISTRY_HANDOFF_CREATION, validate_manual_source, validate_mock_source
 from open_practice.mock_openchart import REGISTRY_FLU_PREFIX
 from open_practice.site import (
@@ -20,7 +20,7 @@ MANUAL_FIELDS = ("manual_visit_ref", "manual_diagnoses", "manual_final", "manual
 class OpenPracticeBillingCase(Document):
     def onload(self):
         if (frappe.conf.get("ehr_exchange") and self.docstatus == 1 and self.claim_batch
-                and self.get("charge_source") == "Chart" and not self.get(clinical_billing.STAMP)):
+                and self.get("charge_source") in CHART_SOURCES and not self.get(clinical_billing.STAMP)):
             from open_practice.exchange_review import can_review
 
             if can_review(self):

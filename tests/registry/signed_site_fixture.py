@@ -8,7 +8,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from open_practice.ehr_store import _TABLES
+from open_practice.ehr_store import _EXTRA, _TABLES
 from open_practice.registry.clinical_changes import REVIEW
 
 
@@ -32,6 +32,8 @@ class SiteReview:
                                              headers={"X-Frappe-CSRF-Token": "synthetic"})
         self.conn = h.enterContext(closing(sqlite3.connect(":memory:")))
         self.conn.execute("CREATE TABLE ehr_revoked(pair,uid)")
+        for table in ("expired_corrections", "withdrawal_review", "control", "staged", "audit"):
+            self.conn.execute(f"CREATE TABLE ehr_{table} ({_EXTRA[table]})")
         with closing(sqlite3.connect(source)) as old:
             for table, definition in _TABLES.items():
                 fields = re.sub(r",\s*KEY\([^)]+\)", "", definition)
@@ -76,9 +78,43 @@ class SiteReview:
         self.conn.execute("ROLLBACK TO " + save_point)
 
     def sql(self, query, args=()):
+        query = query.replace("INSERT IGNORE", "INSERT OR IGNORE")
+        query = query.replace("ON DUPLICATE KEY UPDATE", "ON CONFLICT(tenant,day) DO UPDATE SET")
         cursor = self.conn.execute(query.replace(" FOR UPDATE", "").replace("%s", "?"), args)
         self.h.site.db._cursor = cursor
         return cursor.fetchall()
+
+    def deliver(self, peer, message, *, phase="legacy", at_receipt=None):
+        """Run the site's authenticated notification and dual admission checks on SQLite."""
+        from base64 import b64decode, b64encode
+        from time import time
+        from open_practice.ehr_admission import Gate, binding, pair_id
+
+        api = import_module("open_practice.ehr_site")
+        event = message["message_id"]
+        row = dict(scope=peer.scope, digest=binding(peer, message), until=int(time()) + 300)
+        record = dict(pair=pair_id(self.cfg), phase=phase, entries={event: row}, closed={})
+        gate = Gate(self.cfg, record)
+        packet = b64encode(peer.pack("notify", message)).decode()
+        site = self.h.site
+        with self.conn, patch.object(site.session, "user", self.cfg["integration_user"]), \
+                patch.object(site.local, "response", SimpleNamespace()), \
+                patch.object(api, "locked", return_value=gate), \
+                patch("open_practice.ehr_admission.witness", return_value=record):
+            self.conn.execute("BEGIN")
+            if at_receipt:
+                accept = api.Receiver.receive
+
+                def interrupt(*args, **kwargs):
+                    result = accept(*args, **kwargs)
+                    at_receipt()
+                    return result
+
+                with patch.object(api.Receiver, "receive", new=interrupt):
+                    result = api.receive(peer.link, peer.version, packet)
+            else:
+                result = api.receive(peer.link, peer.version, packet)
+            return peer.unpack("receipt/" + event, b64decode(result))
 
     def review(self, **args):
         return self.h.cases.review_clinical_change(self.h.case.name, **args)

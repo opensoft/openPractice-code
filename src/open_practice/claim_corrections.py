@@ -73,8 +73,7 @@ def _sources(db, peer, revision):
     # A hold or a changed read alone can never authorize a correction request.
     args = (peer.scope, revision)
     if db.execute("""SELECT 1 FROM evidence e JOIN fact_history h ON h.scope=e.scope AND h.ref=e.ref
-                     LEFT JOIN fact_history n ON n.scope=h.scope AND n.previous=h.ref
-                     WHERE e.scope=? AND e.revision=? AND (h.withdrawn=1 OR n.withdrawn=1) LIMIT 1""", args).fetchone():
+                     WHERE e.scope=? AND e.revision=? AND h.withdrawn=1 LIMIT 1""", args).fetchone():
         return []
     return db.execute(
         """SELECT t.ref,t.successor,t.event,t.digest,r.accepted
@@ -82,7 +81,7 @@ def _sources(db, peer, revision):
            JOIN correction_targets t ON t.scope=e.scope AND t.ref=e.ref
            JOIN receipts r ON r.issuer=t.issuer AND r.event=t.event AND r.content=t.digest
            JOIN fact_history h ON h.scope=t.scope AND h.ref=t.ref AND h.retired=1
-           JOIN fact_history n ON n.scope=h.scope AND n.previous=h.ref AND n.ref=t.successor
+           JOIN fact_history n ON n.scope=h.scope AND n.previous=h.ref AND n.ref=t.successor AND n.withdrawn=0
            WHERE e.scope=? AND e.revision=? AND t.issuer=?
            ORDER BY t.ref,t.event""",
         (*args, fingerprint([peer.tenant, peer.chart])),

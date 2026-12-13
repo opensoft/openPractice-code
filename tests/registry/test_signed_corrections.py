@@ -14,7 +14,7 @@ from open_practice.claim_corrections import correction_work, requested_cases
 from open_practice.claim_follow_up import Submission
 from open_practice.clinical_facts import Receiver
 from open_practice.ehr_history import fingerprint
-from open_practice.ehr_wire import Channel, CONTRACT, CORRECT, PINS, RETRACT, identity, pointer
+from open_practice.ehr_wire import Channel, CONTRACT, CORRECT, PINS, RETRACT, Refused, identity, pointer
 from open_practice.mock_openchart import read_mock_response
 from open_practice.registry.context import RegistryAccessDenied, RegistryActor
 
@@ -150,6 +150,53 @@ class SignedCorrectionTests(TestCase):
         with self.assertRaises(RegistryAccessDenied):
             self.work()
 
+    def test_later_read_cannot_bill_during_an_earlier_unresolved_withdrawal(self):
+        # The target was never read. Only the earlier request can prove membership.
+        self.path = self.path.with_name("unread.sqlite")
+        receiver = Receiver(self.peer, self.path)
+
+        def first(request):
+            self.assertEqual(self.send(self.withdraw())["count"], 0)
+            with self.assertRaisesRegex(Refused, "pending_withdrawal"):
+                self.read()
+            self.assertFalse(receiver.eligible(self.old))
+            nonce = self.peer.unpack("read", request)["nonce"]
+            return self.peer.pack("response/" + nonce, self.message("facts.result", self.payload))
+
+        self.assertIsNone(receiver.read(first, ENC))
+        self.assertFalse(receiver.eligible(self.old))
+        self.assertIsNone(self.read())
+        self.assertEqual(self.sql("SELECT count(*) FROM evidence"), [(0,)])
+
+    def test_later_read_recovers_if_earlier_read_did_not_confirm_target(self):
+        self.path = self.path.with_name("unread.sqlite")
+
+        def first(request):
+            self.send(self.withdraw())
+            with self.assertRaisesRegex(Refused, "pending_withdrawal"):
+                self.read()
+            nonce = self.peer.unpack("read", request)["nonce"]
+            empty = self.message("facts.result", {"result": "no_billable_facts"})
+            return self.peer.pack("response/" + nonce, empty)
+
+        self.assertIsNone(Receiver(self.peer, self.path).read(first, ENC))
+        self.assertEqual(self.sql("SELECT count(*) FROM unresolved_withdrawals"), [(1,)])
+        self.assertIsNotNone(self.read())
+        self.assertTrue(Receiver(self.peer, self.path).eligible(self.old))
+
+    def test_withdrawing_one_successor_keeps_an_independent_correction(self):
+        prior = pointer("Condition", self.payload["conditions"][1])
+        self.send()
+        self.send(self.message(CORRECT, dict(resource_refs=[dict(prior, version=2)], supersedes=[prior])))
+        key = self.work()["id"]
+        self.send(self.withdraw(self.new))
+        current = self.work()
+        self.assertEqual(current["actions"], ["correct"])
+        self.assertNotEqual(current["id"], key)
+        with self.assertRaises(RegistryAccessDenied):
+            self.work(work_id=key, action="correct")
+        self.assertEqual(self.work(work_id=current["id"], action="correct")["decision"], "correct")
+
     def test_only_the_submitted_version_of_the_same_case_can_offer_a_void(self):
         self.send(self.withdraw(dict(self.old, id="not-this-condition")))
         self.assertIsNone(self.work())
@@ -203,16 +250,17 @@ class SignedCorrectionTests(TestCase):
         with self.assertRaises(RegistryAccessDenied):
             self.work(work_id=old["id"], action="void")
 
-    def site_review(self, notice=None):
+    def site_review(self, notice=None, *, source="Chart", deliver=True):
         import test_manual_release as manual
         from signed_site_fixture import SiteReview
 
-        self.send(notice)
+        if deliver:
+            self.send(notice)
         h = manual.ManualReleaseTests()
         self.addCleanup(h.doCleanups)
         h.setUp()
         h.use_exchange()
-        h.case.update(chart_encounter_ref=ENC, charge_source="Chart")
+        h.case.update(chart_encounter_ref=ENC, charge_source=source)
         h.reader.return_value = replace(h.reader.return_value, revision=self.case.chart_revision)
         h.draft()
         h.submit()
@@ -240,6 +288,89 @@ class SignedCorrectionTests(TestCase):
         self.assertEqual(item["reason"], "entered_in_error")
         self.assertEqual(item["submitted"], ["Z23"])
         self.assertEqual(site.review()["actions"], [])
+
+    def test_drain_accepts_listed_legacy_union_but_still_checks_the_wire_version(self):
+        site = self.site_review(deliver=False)
+        peer = replace(self.peer, version="1.0", pin=PINS["1.0"])
+        visit = pointer("Encounter", self.payload["encounter"])
+        message = dict(self.withdraw(visit), contract_version="1.0")
+        message["payload"].update(supersedes=[self.old, self.old])
+        reply = site.deliver(peer, message, phase="drain")
+        self.assertEqual(reply["count"], 2)
+        self.assertEqual(site.deliver(peer, message, phase="drain"), reply)
+        self.assertEqual(site.conn.execute("SELECT count(*) FROM ehr_withdrawal_targets").fetchone(), (2,))
+        self.assertEqual(site.review()["actions"], ["correct", "void"])
+        site.conn.commit()
+        invalid = dict(message, contract_version="2.0")
+        with self.assertRaisesRegex(Refused, "schema_invalid"):
+            site.deliver(self.peer, invalid, phase="drain")
+
+    def test_legacy_extra_pointer_has_durable_review_and_no_guard(self):
+        site = self.site_review(deliver=False)
+        peer = replace(self.peer, version="1.0", pin=PINS["1.0"])
+        visit = pointer("Encounter", self.payload["encounter"])
+        message = dict(self.withdraw(reason="entered_in_error"), contract_version="1.0")
+        message["payload"].update(supersedes=[visit, visit])
+        reply = site.deliver(peer, message)
+        self.assertEqual(reply["count"], 1)
+        self.assertTrue(reply["reconcile"])
+        self.assertEqual(site.deliver(peer, message), reply)
+        site.conn.execute("UPDATE ehr_receipts SET outcome=?", ('{"action":"outcome_retired"}',))
+        site.conn.commit()
+        self.assertEqual(site.deliver(peer, message), {"action": "outcome_retired"})
+        ref = fingerprint(identity(visit))
+        row = site.conn.execute("SELECT scope,ref,event FROM ehr_withdrawal_review").fetchall()
+        self.assertEqual(row, [(peer.scope, ref, message["message_id"])])
+        self.assertEqual(site.conn.execute("SELECT withdrawn FROM ehr_fact_history WHERE ref=?", (ref,)).fetchone(), (0,))
+        self.assertEqual(site.conn.execute("SELECT count(*) FROM ehr_withdrawal_targets").fetchone(), (1,))
+
+    def test_current_link_is_rechecked_on_first_acceptance(self):
+        site = self.site_review(deliver=False)
+        msg = self.withdraw(reason="future_code")
+        paused = dict(site.link, billing_access="paused")
+        with self.assertRaises(Refused):
+            site.deliver(self.peer, msg, phase="drain",
+                         at_receipt=lambda: site.cfg["links"].update({self.peer.link: paused}))
+        for table in ("receipts", "reason_counts", "withdrawal_targets"):
+            self.assertEqual(site.conn.execute(f"SELECT count(*) FROM ehr_{table}").fetchone(), (0,))
+        site.cfg["links"][self.peer.link] = site.link
+        self.assertEqual(site.deliver(self.peer, msg, phase="drain")["count"], 1)
+
+    def test_integration_user_change_withholds_an_existing_receipt(self):
+        site = self.site_review(deliver=False)
+        msg = self.withdraw(reason="future_code")
+        first = site.deliver(self.peer, msg, phase="drain")
+        self.assertEqual(first["reason"], "withdrawn")
+        with self.assertRaises(Refused):
+            site.deliver(self.peer, msg, phase="drain",
+                         at_receipt=lambda: site.cfg.update(integration_user="new-service"))
+        self.assertEqual(site.conn.execute("SELECT total FROM ehr_reason_counts").fetchall(), [(1,)])
+        self.assertNotIn("future_code", "\n".join(site.conn.iterdump()))
+
+    def check_legacy_source(self, source):
+        from unittest.mock import Mock
+
+        site = self.site_review(self.withdraw(), source=source)
+        case = site.h.case
+        case.set_onload = Mock()
+        case.onload()
+        case.set_onload.assert_called_once_with("signed_claim_review", True)
+        view = site.review()
+        self.assertEqual(view["actions"], ["correct", "void"])
+        site.review(work_id=view["id"], action="void")
+        self.assertEqual(site.queue()[0]["action"], "void")
+        case.charge_source = "Unknown"
+        case.set_onload.reset_mock()
+        case.onload()
+        case.set_onload.assert_not_called()
+        with self.assertRaises(PermissionError):
+            site.queue()
+
+    def test_legacy_null_chart_source_keeps_review(self):
+        self.check_legacy_source(None)
+
+    def test_legacy_empty_chart_source_keeps_review(self):
+        self.check_legacy_source("")
 
     def test_saved_void_still_requires_accepted_receipt_and_target(self):
         site = self.site_review(self.withdraw())

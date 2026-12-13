@@ -327,12 +327,25 @@ class ManualReleaseTests(TestCase):
                 exchange.read_facts("visit")
         self.site.db.get_value.assert_not_called()
 
+    def test_status_without_a_case_requires_current_subscriber_access(self):
+        self.use_exchange()
+        sys.modules.pop("open_practice.ehr_site", None)
+        exchange = import_module("open_practice.ehr_site")
+        cfg = {"links": {"entry": {"subscriber": "member", "encounters": ["visit"]}}}
+        with patch.object(exchange, "config", return_value=cfg), patch.object(exchange, "require"), \
+                patch.object(exchange, "_transmitted", return_value=False), \
+                patch.object(exchange, "locked", side_effect=AssertionError("peer access")), \
+                patch("open_practice.site._registry_link", side_effect=PermissionError) as check:
+            with self.assertRaises(PermissionError):
+                exchange.review_status("visit", "prior")
+        check.assert_called_once_with("member", ())
+
     def test_standalone_review_takes_billing_locks_before_exchange_control(self):
         self.site.conf["ehr_exchange"] = {}
         sys.modules.pop("open_practice.ehr_site", None)
         exchange = import_module("open_practice.ehr_site")
         order = []
-        cfg = {"links": {"entry": {"encounters": ["visit"]}}}
+        cfg = {"links": {"entry": {"subscriber": "member", "encounters": ["visit"]}}}
         gate = Mock()
         with patch.object(exchange, "config", return_value=cfg), patch.object(exchange, "require"), \
                 patch.object(exchange, "_transmitted", side_effect=lambda *_: order.append("billing") or True), \

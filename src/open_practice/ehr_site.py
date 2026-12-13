@@ -51,8 +51,13 @@ def receive(uid, version, wire=None):
         "event_conflict",
     )
     result = Receiver(peer, SiteLedger()).receive(packet, on_withdrawal=_record_review)
-    # Recheck inside the transaction. Expiry loses even to a replay in flight.
-    gate.admit(peer, message)
+    # Re-resolve both the sender and the link before disclosing a replay or
+    # committing the first receipt. An earlier channel can close over a stale link.
+    current = config("practice")
+    require(current, integration=True)
+    bound = channel(current, uid, version)
+    check(bound.scope == peer.scope and bound.key == peer.key, "not_authorized")
+    gate.admit(bound, message)
     return response(result)
 
 
@@ -96,12 +101,14 @@ def retire_withdrawal(event, signatures):
 def _record_review(peer, message):
     # Site reads and deliveries serialize on the peer control row.
     payload = message["payload"]
-    for target in payload["resource_refs"] + payload.get("supersedes", []):
-        ref = fingerprint(identity(target))
+    event = str(UUID(message["message_id"]))
+    content = binding(peer, message)
+    pointers = payload["resource_refs"] + payload.get("supersedes", [])
+    for ref in sorted({fingerprint(identity(target)) for target in pointers}):
         frappe.db.sql(
             """INSERT IGNORE INTO ehr_withdrawal_review(scope,ref,event,content)
             SELECT scope,ref,%s,%s FROM ehr_unresolved_withdrawals WHERE scope=%s AND ref=%s""",
-            (str(UUID(message["message_id"])), binding(peer, message), peer.scope, ref),
+            (event, content, peer.scope, ref),
         )
 
 
@@ -206,12 +213,15 @@ def review(encounter):
 
 @frappe.whitelist(methods=["POST"])
 def review_status(encounter, revision):
+    from .site import _registry_link
+
     cfg = config("practice")
     require(cfg)
     uid = link_for(cfg, encounter)
     # Never hold exchange control while waiting for a batch being updated
     # by an acknowledgment or a portal reference.
     submitted = _transmitted(encounter, revision)
+    _registry_link(cfg["links"][uid]["subscriber"], ())
     gate = locked(cfg)
     peer = channel(cfg, uid, gate.version())
     # A billing operator may inspect an existing hold on an ended link.

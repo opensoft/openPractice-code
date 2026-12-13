@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
 from open_practice import test_subscriber_roster as rehearsal
-from open_practice.billing import _payer_sex, billing_facts
+from open_practice.billing import CHART_SOURCES, _payer_sex, billing_facts
 from open_practice.claim_follow_up import Submission
 from open_practice.frozen_837p import load_frozen_json
 from open_practice.registry.patients import parse_identity
@@ -175,6 +175,8 @@ def _bound_roster(batch_name, commitment):
 
 def exchange_digest(cases):
     """Commit only a digest to the redacted record, never the linked chart references."""
+    if any(c.get("charge_source") not in (*CHART_SOURCES, "Manual") for c in cases):
+        raise ValueError(HELD)
     linked = sorted(
         [case["name"], case["chart_encounter_ref"], case["chart_revision"], case["subscriber_ref"]]
         for case in cases if case.get("charge_source") != "Manual"

@@ -171,7 +171,13 @@ class Gate:
     def observe(self, message):
         # Track incompatibilities even on subsequently ended links. Never
         # reconstruct a legacy identity from a hash, round it, or edit it.
-        if not validator("2.0").is_valid(dict(message, contract_version="2.0")):
+        probe = dict(message, contract_version="2.0")
+        if message["contract_version"] == "1.0" and message["message_type"] == RETRACT:
+            # The legacy envelope was validated by admit(). Probe every identity,
+            # including extra pointers, without imposing 2.0 target placement.
+            payload = message["payload"]
+            probe["payload"] = {"resource_refs": payload["resource_refs"] + payload.get("supersedes", [])}
+        if not validator("2.0").is_valid(probe):
             check(self.phase == "legacy", "legacy_incompatible")
             import frappe
 

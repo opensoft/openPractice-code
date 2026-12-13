@@ -109,6 +109,11 @@ class FrozenSplitTest(TestCase):
                     render_frozen_837p(billing, phi)
                 self.assertNotIn(value, str(error.exception))
 
+    def test_rejects_restricted_copy_in_unrecognized_metadata(self):
+        with self.assertRaises(ValueError) as failure:
+            render_frozen_837p({**self.billing, "patient": self.phi}, self.phi)
+        self.assertNotIn("SYNTH000001", str(failure.exception))
+
     def test_rejects_hidden_boundaries_and_wrong_container_types(self):
         key = next(k for k, row in self.phi.items() if len(row) == 1)
         one = self.phi[key][0]

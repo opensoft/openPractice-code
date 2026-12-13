@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import InvalidToken
@@ -405,7 +405,7 @@ class FilingReview:
         redacted.update(snapshot=snapshot, snapshot_sha256=sha256(sealed).hexdigest())
         self.store.snapshot(snapshot, sealed)
         self.store.redacted(submission, redacted)
-        payload, _ = self._reconstruct(submission, self.store.billing(submission))
+        payload, _ = self._reconstruct(submission)
         billing.validate_test_batch(payload)
         transition = {
             "record_kind": "transition", "contract": "openpractice-thread", "contract_version": "1.0",
@@ -422,16 +422,20 @@ class FilingReview:
         work.update(state="released", submission=submission, sha256=sha256(payload).hexdigest())
         self._write(visit, work, now, "released")
 
-    def _reconstruct(self, submission, redacted):
+    def _reconstruct(self, submission):
         try:
+            redacted = self.store.billing(submission)
             ref = redacted["snapshot"]
+            if not isinstance(ref, str) or str(UUID(ref)) != ref:
+                raise ApiFault(409, "action_held")
             sealed = self.store.restricted(ref)
             if not sealed or sha256(sealed).hexdigest() != redacted["snapshot_sha256"]:
                 raise ApiFault(409, "action_held")
             private = self._open("snapshot", ref, sealed)
             if private["submission"] != submission:
                 raise ApiFault(409, "action_held")
-            return render_frozen_837p(redacted, private["phi"]), private
+            payload = render_frozen_837p(redacted, private["phi"], metadata_keys=("snapshot", "snapshot_sha256"))
+            return payload, private
         except (KeyError, TypeError, ValueError):
             raise ApiFault(409, "action_held") from None
 
@@ -443,7 +447,7 @@ class FilingReview:
             if not work or work["state"] != "released":
                 raise ApiFault(409, "action_held")
             submission = work["submission"]
-            payload, private = self._reconstruct(submission, self.store.billing(submission))
+            payload, private = self._reconstruct(submission)
             if (sha256(payload).hexdigest() != work["sha256"] or private["charge"] != work["charge"]
                     or private["attestation"] != work["attestation"]):
                 raise ApiFault(409, "action_held")

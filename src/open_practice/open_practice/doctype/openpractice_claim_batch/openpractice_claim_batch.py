@@ -426,12 +426,33 @@ def _check_manual_entries(batch, provenance):
         raise ValueError("The frozen manual entry does not match the approved case.")
 
 
+_BATCH_METADATA = {
+    "registry_scope", "synthetic_roster", "coverage_versions_sha256", "manual_provenance_sha256",
+    "clinical_snapshot_sha256", clinical_billing.STAMP,
+}
+
+
+def _check_billing_metadata(billing):
+    if not isinstance(billing, dict):
+        raise ValueError("Invalid frozen billing record.")
+    for key in _BATCH_METADATA.intersection(billing):
+        if key.endswith("_sha256") and not re.fullmatch(r"[0-9a-f]{64}", billing[key]):
+            raise ValueError("Invalid frozen billing commitment.")
+    if "synthetic_roster" in billing:
+        roster = billing["synthetic_roster"]
+        if (not isinstance(roster, dict) or set(roster) != {"approval_reference", "sha256"}
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}", roster["approval_reference"])
+                or not re.fullmatch(r"[0-9a-f]{64}", roster["sha256"])):
+            raise ValueError("Invalid frozen roster reference.")
+
+
 def _read_frozen_pair(batch, *, released=False):
     snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
     if snapshot.submission != batch.name:
         frappe.throw("The restricted snapshot belongs to a different submission.")
     try:
         billing = json.loads(batch.frozen_billing)
+        _check_billing_metadata(billing)
         if ("clinical_snapshot_sha256" in billing
                 and billing["clinical_snapshot_sha256"] != _scope_digest([batch.name, snapshot.name])):
             raise ValueError("The frozen clinical snapshot reference changed.")
@@ -447,7 +468,7 @@ def _read_frozen_pair(batch, *, released=False):
         if released:
             _check_approved_versions(batch, references)
             _check_manual_entries(batch, provenance)
-        return render_frozen_837p(billing, json.loads(snapshot.frozen_phi))
+        return render_frozen_837p(billing, json.loads(snapshot.frozen_phi), metadata_keys=_BATCH_METADATA)
     except (ValueError, KeyError, TypeError):
         frappe.throw("The stored submission could not be reconstructed.")
 

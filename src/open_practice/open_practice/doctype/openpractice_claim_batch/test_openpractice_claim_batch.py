@@ -12,7 +12,7 @@ from claimlab import x837p
 from open_practice.billing import build_test_batch
 from open_practice.mock_openchart import read_mock_response
 from open_practice.open_practice.doctype.openpractice_claim_batch.openpractice_claim_batch import (
-    compare_submitted_diagnoses, download_837p, record_novitas_acknowledgment,
+    _read_frozen_pair, compare_submitted_diagnoses, download_837p, record_novitas_acknowledgment,
 )
 from open_practice.patches.archive_manual_novitas_acknowledgments import execute as archive_manual_acks
 from open_practice.patches.close_277ca_after_rejected_999 import execute as close_historical_rejections
@@ -146,6 +146,16 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertRegex(batch.phi_snapshot_ref, r"^[0-9a-f]{32}$")
         snapshot = frappe.get_doc("OpenPractice Claim PHI Snapshot", batch.phi_snapshot_ref)
         self.assertEqual(snapshot.submission, batch.name)
+        frozen = json.loads(batch.frozen_billing)
+        for invalid in (
+            {"patient": "SYNTHETIC"},
+            {"snapshot": batch.phi_snapshot_ref},
+            {"synthetic_roster": {**frozen["synthetic_roster"], "patient": "SYNTHETIC"}},
+            {"clinical_review_sha256": "SYNTHETIC"},
+        ):
+            with patch.object(batch, "frozen_billing", json.dumps({**frozen, **invalid})):
+                with self.assertRaisesRegex(frappe.ValidationError, "could not be reconstructed"):
+                    _read_frozen_pair(batch)
         with self.assertRaises(frappe.PermissionError):
             snapshot.check_permission("read")
 

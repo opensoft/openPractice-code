@@ -509,6 +509,28 @@ class FilingTests(TestCase):
         control = next(row for row in release["segments"] if row[0] == "HL")
         control[-2:] = ["*".join(control[-2:])]
         self.db.db.execute("UPDATE releases SET body=?", (json.dumps(release),))
+        self.assert_reconstruction_held()
+
+    def test_unreadable_release_and_invalid_snapshot_reference_hold_reconstruction(self):
+        self.stage()
+        self.expire_window()
+        self.gate.advance(KEY)
+        body, = self.rows("SELECT body FROM releases")[0]
+        release = json.loads(body)
+        invalid = {
+            "invalid JSON": "{",
+            "invalid pointer": json.dumps({**release, "snapshot": []}),
+            "unexpected field": json.dumps({**release, "patient": "SYNTHETIC"}),
+            "wrong metadata": json.dumps({**release, "registry_scope": []}),
+        }
+        for reason, damaged in invalid.items():
+            with self.subTest(reason=reason):
+                self.db.db.execute("UPDATE releases SET body=?", (damaged,))
+                self.assert_reconstruction_held()
+        self.db.db.execute("DELETE FROM releases")
+        self.assert_reconstruction_held()
+
+    def assert_reconstruction_held(self):
         with self.assertRaises(ApiFault) as refused:
             self.gate.reconstruct(KEY)
         self.assertEqual((refused.exception.status, refused.exception.code), (409, "action_held"))

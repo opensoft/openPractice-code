@@ -45,17 +45,19 @@ def _restore_v1(fields, protected):
         if (field is not None) != (pos in visible):
             raise ValueError("Invalid frozen 837P redaction.")
         value = field if pos in visible else next(values)
-        if not isinstance(value, str) or "*" in value or "~" in value:
+        if not isinstance(value, str) or FORMAT_V1["separator"] in value or FORMAT_V1["terminator"] in value:
             raise ValueError("Invalid frozen 837P element.")
         elements.append(value)
     return FORMAT_V1["separator"].join(elements)
 
 
-def render_frozen_837p(billing, phi):
+def render_frozen_837p(billing, phi, *, metadata_keys=()):
     # Keep v1 independent of the current exporter so old submissions remain reproducible.
     if (not isinstance(billing, dict) or type(billing.get("version")) is not int
             or {key: billing.get(key) for key in FORMAT_V1} != FORMAT_V1):
         raise ValueError("Unsupported frozen 837P format.")
+    if billing.keys() - FORMAT_V1.keys() - {"segments"} - set(metadata_keys):
+        raise ValueError("Unexpected frozen billing fields.")
     rows = billing.get("segments")
     if not isinstance(rows, list) or not rows or not isinstance(phi, dict):
         raise ValueError("Invalid frozen 837P records.")

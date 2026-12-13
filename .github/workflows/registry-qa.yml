@@ -77,6 +77,8 @@ jobs:
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           "$python" -m playwright install --with-deps chromium
           sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Check private EHR exception counts across tab and account changes
+        run: '"$RUNNER_TEMP/registry-tests/bin/python" tests/registry/operator_browser_acceptance.py'
       - name: Exercise synthetic patient comparisons in the isolated staff preview
         run: |
           (

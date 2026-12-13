@@ -1,9 +1,8 @@
-"""Render the actual operator page and assets with an intercepted synthetic API."""
+"""Check operator page visibility and reauthorization with an intercepted synthetic API."""
 
 from pathlib import Path
 from unittest import TestCase, main
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -15,12 +14,16 @@ API = ORIGIN + "/api/method/open_practice.www.integration_exceptions.read_counts
 
 class OperatorBrowserTests(TestCase):
     def test_hide_recheck_and_discard_late_response(self):
-        env = Environment(loader=FileSystemLoader(ROOT), undefined=StrictUndefined, autoescape=True)
-        html = env.get_template("www/integration-exceptions.html").render(
-            csrf_token="synthetic", frappe={"session": {"user": "operator@example.invalid"}},
+        # The portable browser job has no Frappe installation. Supply only the
+        # CSRF token and omit the unrelated account header from this fixture.
+        template = (ROOT / "www/integration-exceptions.html").read_text(encoding="utf-8")
+        html = template.replace("{{ csrf_token }}", "synthetic").replace(
+            '{% include "templates/includes/practicelab_header.html" %}', "",
         )
+        self.assertNotIn("{{", html)
+        self.assertNotIn("{%", html)
         assets = {ORIGIN + "/assets/open_practice/onboarding/" + name: ROOT / "public/onboarding" / name
-                  for name in ("account-menu.js", "integration-exceptions.js", "setup.css")}
+                  for name in ("integration-exceptions.js", "setup.css")}
         requests = []
         denied = False
 

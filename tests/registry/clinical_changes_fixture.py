@@ -70,8 +70,10 @@ class ClinicalJournal(LinkJournal):
                                (route.practice_id, route.office_id, actor)).fetchone() is not None
 
     def operator(self, practice):
-        row = self.db.execute("SELECT owner FROM staff WHERE practice=? AND operator=1", (practice,)).fetchone()
-        return row[0] if row else None
+        owners = self.db.execute(
+            "SELECT DISTINCT owner FROM staff WHERE practice=? AND operator=1 LIMIT 2", (practice,),
+        ).fetchall()
+        return owners[0][0] if len(owners) == 1 else None
 
     def acceptance(self, key):
         return self.db.execute(

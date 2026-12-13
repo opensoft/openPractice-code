@@ -17,6 +17,7 @@ from open_practice.claim_follow_up import request_review, verify_request
 from open_practice.clinical_handoff import ClinicalLink, SCHEMA_SHA256, read_final_visit
 from open_practice.ehr_contract import EhrRefusal, load_validator, require_uuid, require_version
 from .context import RegistryAccessDenied
+from .exception_counts import OPERATE, period_count
 from .ehr_link import LinkRoute
 from .ehr_review import LinkReviews
 from .tokens import canonical_json
@@ -28,7 +29,6 @@ CORRECT = "clinical_fact.corrected"
 CAPTURE = "billing.charge.capture"
 SUBMIT = "billing.test.submit"
 REVIEW = "billing.claim.review"
-OPERATE = "billing.integration.operate"
 
 
 @dataclass(frozen=True)
@@ -453,4 +453,4 @@ class ClinicalChanges:
             counts = self.store.counts(self.route.practice_id)
             if self._operator() != actor:
                 raise RegistryAccessDenied()
-            return counts
+            return [period_count(row.get("period"), row.get("total")) for row in counts]

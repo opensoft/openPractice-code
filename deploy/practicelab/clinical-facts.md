@@ -26,6 +26,24 @@ The initial QA run on December 12, 2026 used openPractice-code `9c9faa5` and ope
 
 The adapter suite uses a synthetic clinician source. The separate installed-site exercise below covers native billing, the outbox and cutover controls. Neither test grants permission to enable real clinical traffic. Qualify identity bindings, storage, retention, payload limits and recovery in the target environment before activation.
 
+## Private integration exceptions (EB-15, F-2 proposed)
+
+On the practice site only, bind `ehr_exchange.exception_scope` to the configured
+`tenant`, the `practice` issuer and the corresponding `registry_practice` ID.
+Use the same tenant and issuer values as the pair. Never reuse a ledger tenant
+for another practice. Without this binding the view is closed. The receiver
+continues to count independently of the operator assignment.
+
+Give exactly one active human Registry Roster Binding in that practice an
+active practice-wide `billing.integration.operate` grant (no office). Send
+that person the private path `/integration-exceptions`. A billing signer,
+office grant or service account alone gives no access. To transfer access,
+retire the previous grant and activate its replacement in one transaction.
+Conflicting assignees block disclosure. The page rechecks access on every
+read and shows only the stored period and count. Check the publisher's
+admitted codes if exceptions appear. This does not adopt a reporting period,
+change admission or enable any external traffic.
+
 ## Frappe site connection
 
 This integration is opt-in. With no `ehr_exchange` settings the background tasks do nothing. The site adapters require Frappe with MariaDB, its password encryption service, requests and cryptography with Ed25519 support. Configure only one ordered pair per site. Run the site migration after adding the binding so the site creates its own `ehr_*` tables. No clinical tables are shared. Keep the integration accounts, signing authority and billing staff separate.

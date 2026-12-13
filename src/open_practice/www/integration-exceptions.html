@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="practicelab-csrf" content="{{ csrf_token }}">
+  <title>Integration exceptions · openPractice</title>
+  <link rel="stylesheet" href="/assets/open_practice/onboarding/setup.css">
+  <script src="/assets/open_practice/onboarding/integration-exceptions.js" defer></script>
+</head>
+<body>
+  {% include "templates/includes/practicelab_header.html" %}
+  <main>
+    <h1>Integration exceptions</h1>
+    <p>Check the publisher's code set for retractions with an unrecognized reason.</p>
+    <p id="notice" role="status">Checking access…</p>
+    <table hidden>
+      <thead><tr><th scope="col">Period</th><th scope="col">Retractions</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </main>
+</body>
+</html>

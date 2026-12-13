@@ -295,6 +295,46 @@ class ClinicalChangeTests(TestCase):
         self.assertEqual(before, (self.work(), self.evidence(), self.rows("SELECT * FROM counts")))
         self.assertEqual(self.db.reconstruct(submission), payload)
 
+    def test_exception_access_tracks_the_only_current_practice_operator(self):
+        self.notice["payload"]["retraction_reason"] = "unmapped_reason"
+        self.receive()
+        expected = [{"period": "2026-12-10", "total": 1}]
+        run = self.db.db.execute
+        run("INSERT INTO staff VALUES ('other','office','cover-1',1)")
+        run("INSERT INTO staff VALUES ('practice','branch','operator',1)")
+        operator = replace(self.trial.grant, roster_id="operator")
+        cover = replace(self.trial.grant, roster_id="cover-1")
+
+        def denied(grant):
+            with patch.object(self.trial, "grant", grant), patch.object(self.db, "counts") as read:
+                with self.assertRaises(RegistryAccessDenied):
+                    self.changes.exceptions()
+                read.assert_not_called()
+
+        denied(cover)
+        denied(replace(operator, actor_kind="integration"))
+        denied(replace(operator, capabilities=operator.capabilities - {OPERATE}))
+        with patch.object(self.trial, "grant", operator):
+            self.assertEqual(self.changes.exceptions(), expected)
+        run("UPDATE staff SET operator=1 WHERE owner='cover-1' AND practice='practice'")
+        denied(operator)
+        denied(cover)
+        run("UPDATE staff SET operator=0 WHERE owner='operator'")
+        denied(operator)
+        with patch.object(self.trial, "grant", cover):
+            self.assertEqual(self.changes.exceptions(), expected)
+        run("UPDATE staff SET operator=0 WHERE practice='practice'")
+        denied(cover)
+
+    def test_exception_access_rechecked_after_read_and_fields_projected(self):
+        row = {"period": "2026-12-10", "total": 1, "message": "private"}
+        self.enterContext(patch.object(self.trial, "grant", replace(self.trial.grant, roster_id="operator")))
+        with patch.object(self.db, "counts", return_value=[row]):
+            self.assertEqual(self.changes.exceptions(), [{"period": "2026-12-10", "total": 1}])
+        with patch.object(self.db, "operator", side_effect=["operator", "cover-1"]):
+            with self.assertRaises(RegistryAccessDenied):
+                self.changes.exceptions()
+
     def test_unknown_code_is_sanitized_before_fingerprint_or_durable_write(self):
         self.stage()
         unknown = "unmapped_reason"

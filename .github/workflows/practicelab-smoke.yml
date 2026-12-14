@@ -48,6 +48,9 @@ jobs:
       - name: Verify signed-visit billing on both synthetic session desks
         run: python -m unittest discover -s tests/registry -p test_documentation.py -v
 
+      - name: Verify OpenChart receipt checks and recovery with offline replies
+        run: python -m unittest discover -s deploy/practicelab -p test_openchart_receipts.py -v
+
       - name: Verify hosted session cleanup retries
         shell: pwsh
         run: ./deploy/practicelab/test_hosted_staffing_qa_cleanup.ps1

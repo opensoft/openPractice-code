@@ -22,6 +22,8 @@ jobs:
         run: |
           import json, os, re, socket, time, urllib.error, urllib.parse, urllib.request, uuid
 
+          from http.client import IncompleteRead
+
           base = "https://codexfactory.opensoft.dev/qaframework/ci/openchart/runs"
           audience = "api://opensoft-qa/openchart-billing"
           run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
@@ -45,6 +47,10 @@ jobs:
               with client.open(req, timeout=45) as response:
                   return json.loads(response.read(32768))
 
+          # A dropped body may follow a successful submission. Only look up that run after a lost reply.
+          read_errors = (urllib.error.URLError, TimeoutError, ConnectionError, IncompleteRead,
+                         json.JSONDecodeError, UnicodeDecodeError)
+
           def submit():
               token = ""
               if os.environ["FORK"] != "true":
@@ -54,7 +60,7 @@ jobs:
                       try:
                           token = fetch(url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
                           break
-                      except (urllib.error.URLError, TimeoutError):
+                      except read_errors:
                           if retry == 3:
                               raise SystemExit("Could not acquire a GitHub Actions identity")
                           time.sleep(3)
@@ -82,7 +88,7 @@ jobs:
                   errors += 1
                   time.sleep(8)
                   continue
-              except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+              except read_errors as err:
                   if not accepted and not reconcile:
                       # Lost replies and timeouts can follow a successful submission.
                       # Retry only the lookup unless connection setup itself failed.
@@ -94,7 +100,8 @@ jobs:
                   errors += 1
                   time.sleep(8)
                   continue
-              if (row["id"], row["head"], row["run"], row["attempt"]) != (key, head, run, attempt):
+              if (type(row.get("run")) is not int or type(row.get("attempt")) is not int
+                      or (row["id"], row["head"], row["run"], row["attempt"]) != (key, head, run, attempt)):
                   raise SystemExit("Receipt does not match this PR head and workflow attempt")
               if not accepted:
                   deadline = time.monotonic() + 840
@@ -116,11 +123,11 @@ jobs:
                   and proof["head"] == head and proof["fingerprint"] == row["fingerprint"]
                   and re.fullmatch("[a-f0-9]{64}", row["fingerprint"])
                   and proof["diagnoses"] == ["E11.9", "I10"] and proof["serviceDate"] == "2026-11-20"
-                  and proof["version"] == "2.0" and proof["workerPods"] == 0
+                  and proof["version"] == "2.0"
+                  and type(proof.get("workerPods")) is int and proof["workerPods"] == 0
                   and all(proof.get(k) is True for k in flags)):
               raise SystemExit("Incomplete billing, isolation or teardown evidence")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print(f"[OpenChart billing facts]({link}) passed for {head}. "
                     "Signed clinical facts v2, patient isolation, database and site removal, "
                     "post-release denial and zero workers verified.", file=summary)
-          print(json.dumps(proof, sort_keys=True))

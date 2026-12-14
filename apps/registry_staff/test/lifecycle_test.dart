@@ -271,6 +271,90 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a delayed coverage check keeps the selected location in view', (
+    tester,
+  ) async {
+    const requirement = {
+      'role': 'RN',
+      'qualification': 'procedure-qualified',
+      'headcount': 1,
+      'starts_at': '2026-12-14T09:10-07:00',
+      'ends_at': '2026-12-14T09:20-07:00',
+      'staff_minutes': 10,
+    };
+    final response = {
+      'locations': [
+        for (final id in ['Clinic', 'Residence'])
+          {
+            'label': id,
+            'location': id,
+            'demand': [requirement],
+            'half_hour_demand': [
+              {...requirement, 'peak_headcount': 1},
+            ],
+          },
+      ],
+    };
+    final delayed = Completer<http.Response>();
+    final api = testApi((method, payload, _) {
+      if (method != 'session_demand')
+        return patientSearch(method, scheduling: true);
+      if (payload['coverage_location'] == null) return ok(response);
+      if (payload['coverage_location'] == 'Residence') return delayed.future;
+      expect(payload['coverage_location'], 'Clinic');
+      return ok({
+        'locations': [
+          {
+            'location': 'Residence',
+            'label': 'Residence',
+            'demand': [requirement],
+            'half_hour_demand': [],
+            'coverage': {
+              'published': [],
+              'revised': [],
+              'approved': [],
+              'unresolved_attendance_exceptions': 0,
+            },
+          },
+        ],
+      });
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, 'Staffing demand');
+    final check = find.text('Check openHR coverage').last;
+    await tester.ensureVisible(check);
+    await tester.pumpAndSettle();
+    await tester.tap(check);
+    await tester.pump();
+    expect(find.text('Residence').hitTestable(), findsOneWidget);
+    expect(find.textContaining('1 needed'), findsNWidgets(2));
+    expect(find.text('Checking openHR…'), findsOneWidget);
+    delayed.complete(ok(response));
+    await tester.pumpAndSettle();
+    expect(find.text('Residence').hitTestable(), findsOneWidget);
+    expect(find.textContaining('Coverage unknown'), findsOneWidget);
+    final clinic = find.text('Check openHR coverage').first;
+    await tester.ensureVisible(clinic);
+    await tester.pumpAndSettle();
+    await tester.tap(clinic);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Coverage unknown'), findsNothing);
+    expect(find.text('No shortfall.'), findsNothing);
+    expect(
+      find.textContaining('Could not read staffing demand'),
+      findsOneWidget,
+    );
+    await tester.drag(find.byType(ListView).last, const Offset(0, 550));
+    await tester.pumpAndSettle();
+    await tap(tester, 'Refresh demand');
+    expect(find.textContaining('Could not read staffing demand'), findsNothing);
+  });
+
   testWidgets('coverage reflects only the selected site and clears on outage', (
     tester,
   ) async {

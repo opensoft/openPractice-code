@@ -247,8 +247,12 @@ def session_demand(payload, practice, request_id, *, prepared=None):
         ("name", *desk.STAFFING_FIELDS), as_dict=True, for_update=True,
     )
     locations = {row.location_id: row.label for row in _location_rows(office)}
+
+    # A single native work date cannot attest to coverage for a previous day's procedure.
+    carry_in = any(row["location"] == selected and str(row["day"]) < day.isoformat() for row in bookings)
+
     def read(location, _day):
-        return evidence if location == selected else None
+        return evidence if location == selected and not carry_in else None
 
     report = staffing_report(bookings, day, read)
     subjects = set()
@@ -258,8 +262,16 @@ def session_demand(payload, practice, request_id, *, prepared=None):
         for interval in site["demand"]:
             # Only the audit journal needs to identify the underlying appointments.
             subjects.update(interval.pop("booking_ids"))
-    action = "session_coverage" if selected else "session_demand"
-    audit.record_event(actor, action=action, request_id=request_id, subjects=[office, *sorted(subjects)])
+    scope = [office, *sorted(subjects)]
+    if selected:
+        site = next((item for item in report if item["location"] == selected), None)
+        if site:
+            scope.append(site["location"])
+        available = site is not None and site["coverage"] is not None
+        audit.record_event(actor, action="session_coverage", request_id=request_id, subjects=scope,
+                           after={"day": day.isoformat(), "available": available})
+    else:
+        audit.record_event(actor, action="session_demand", request_id=request_id, subjects=scope)
     return {"locations": report}
 
 

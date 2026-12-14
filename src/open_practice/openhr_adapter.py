@@ -59,6 +59,29 @@ class FrappeClient:
         self._deadline = monotonic() + total_timeout if total_timeout is not None else None
         self._opener = build_opener(_NoRedirect)
 
+    def _time_left(self):
+        if self._deadline is None:
+            return self._timeout
+        remaining = self._deadline - monotonic()
+        if remaining <= 0:
+            raise OpenHRError("The openHR read exceeded its time budget.")
+        return min(self._timeout, remaining)
+
+    def _response_json(self, response):
+        if self._deadline is None:
+            return json.load(response)
+        body = bytearray()
+        while True:
+            self._time_left()
+            part = response.read1(65536)
+            if not part:
+                break
+            body.extend(part)
+        self._time_left()
+        result = json.loads(body)
+        self._time_left()
+        return result
+
     def request(self, path, *, method="GET", values=None, response_key="data"):
         if not path.startswith("/api/"):
             raise ValueError("Expected a Frappe API path.")
@@ -68,14 +91,9 @@ class FrappeClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(values).encode("utf-8")
         request = Request(self._url + path, data=body, method=method, headers=headers)
-        timeout = self._timeout
-        if self._deadline is not None:
-            timeout = min(timeout, self._deadline - monotonic())
-            if timeout <= 0:
-                raise OpenHRError("The openHR read exceeded its time budget.")
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                return json.load(response)[response_key]
+            with self._opener.open(request, timeout=self._time_left()) as response:
+                return self._response_json(response)[response_key]
         except HTTPError as error:
             with error:
                 raise FrappeHTTPError(error.code) from None

@@ -13,12 +13,12 @@ class CoverageRoute:
     office: str
     location: str
     day: str
-    site: str
+    url: str
+    site_name: str | None
     company: str
     series: str
 
-    def connected(self, db, *, for_update):
-        source = db.get_value(PRACTICE, self.practice, "setup_source", for_update=for_update)
+    def connected(self, db, source, *, for_update):
         if not source:
             return False
         setup = db.get_value(
@@ -26,7 +26,7 @@ class CoverageRoute:
             as_dict=True, for_update=for_update,
         )
         return bool(setup and setup.connection_status == CONNECTED
-                    and (setup.openhr_site, setup.openhr_company) == (self.site, self.company))
+                    and (setup.openhr_site, setup.openhr_company) == (self.site_name or self.url, self.company))
 
 
 def _route(conf, practice, office, location, day):
@@ -34,37 +34,45 @@ def _route(conf, practice, office, location, day):
     config = conf["open_practice_registry_openhr"][practice]
     series = config["series"][office][location][day]
     url = config["url"]
-    site = config.get("site_name") or url.rstrip("/")
+    site_name = config.get("site_name")
     company = config["company"]
+    if site_name is not None and (not isinstance(site_name, str) or not site_name.strip()):
+        raise ValueError("Invalid site.")
     if not all(isinstance(value, str) and value.strip() == value and value
-               for value in (series, company, url, site, config["api_key"], config["api_secret"])):
+               for value in (series, company, url, config["api_key"], config["api_secret"])):
         raise ValueError("Incomplete openHR configuration.")
-    return CoverageRoute(practice, office, location, day, site, company, series), config
+    return CoverageRoute(practice, office, location, day, url.rstrip("/"), site_name, company, series), config
 
 
 def fetch(frappe, practice, office, location, day):
     """No database locks during I/O. Never send booking or patient fields to HR."""
     try:
         route, config = _route(frappe.conf, practice, office, location, day)
-        if not route.connected(frappe.db, for_update=False):
+        source = frappe.db.get_value(PRACTICE, practice, "setup_source")
+        if not route.connected(frappe.db, source, for_update=False):
             return None
         client = FrappeClient(
             config["url"], config["api_key"], config["api_secret"], site_name=config.get("site_name"),
             timeout=2, total_timeout=6, allow_practicelab_qa=frappe.local.site == "practicelab.opensoft.dev",
         )
         evidence = OpenHRAdapter(client).get_staffing(route.series)
-        return route, evidence
-    except (OpenHRError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+    except (OpenHRError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
+    # Workflow hooks acquire Setup before Practice. Follow their order, but only after the provider I/O.
+    if not route.connected(frappe.db, source, for_update=True):
+        return None
+    return route, source, evidence
 
 
 def current(frappe, prepared, practice, office, location, day):
     """Discard a response when setup, practice, date or the selected route changed."""
     if prepared is None:
         return None
-    prior, evidence = prepared
+    prior, source, evidence = prepared
     try:
         route, _ = _route(frappe.conf, practice, office, location, day)
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
-    return evidence if route == prior and route.connected(frappe.db, for_update=True) else None
+    if route != prior or frappe.db.get_value(PRACTICE, practice, "setup_source", for_update=True) != source:
+        return None
+    return evidence if route.connected(frappe.db, source, for_update=True) else None

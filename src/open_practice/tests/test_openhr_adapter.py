@@ -7,7 +7,7 @@ from http.client import IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from unittest import TestCase, skipUnless
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -210,6 +210,36 @@ class OpenHRAdapterTest(TestCase):
                     client._opener.open.return_value.__enter__.return_value.read.side_effect = problem
                 with self.assertRaisesRegex(OpenHRError, "Could not reach openHR"):
                     client.get(ROSTER, "synthetic-revision")
+
+    def test_read_budget_runs_across_calls(self):
+        with patch("open_practice.openhr_adapter.monotonic", side_effect=[0, 5, 6]):
+            client = FrappeClient("https://hr.example.test", "fixture", "fixture", timeout=2, total_timeout=6)
+            client._opener = MagicMock()
+            client._opener.open.side_effect = OSError
+            with self.assertRaises(OpenHRError):
+                client.get(ROSTER, "synthetic")
+            self.assertEqual(client._opener.open.call_args.kwargs["timeout"], 1)
+            with self.assertRaises(OpenHRError):
+                client.get(ROSTER, "synthetic")
+            self.assertEqual(client._opener.open.call_count, 1)
+
+    def test_expired_final_response_and_slow_incremental_body_are_not_accepted(self):
+        for chunks in ([b'{"data":[]}', b''], [b'{"data":', b'[', b']}', b'']):
+            with self.subTest(chunks=chunks), patch("open_practice.openhr_adapter.monotonic") as clock:
+                clock.return_value = 0
+                client = FrappeClient("https://hr.example.test", "fixture", "fixture", total_timeout=6)
+                client._opener = MagicMock()
+                response = client._opener.open.return_value.__enter__.return_value
+                stream = iter(chunks)
+
+                def read(_size):
+                    clock.return_value += 3
+                    return next(stream)
+
+                response.read1.side_effect = read
+                with self.assertRaisesRegex(OpenHRError, "time budget"):
+                    client.get(ATTENDANCE, "synthetic")
+                self.assertEqual(response.read1.call_count, 2)
 
     def test_t26_workflow_over_loopback_frappe_rest(self):
         resources = TestResources({doctype: {} for doctype in (ROSTER, ATTENDANCE, REQUEST)}, [])

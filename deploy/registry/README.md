@@ -48,7 +48,7 @@ Staff with `session.schedule` can choose **Staffing demand** for an office date.
 
 Use a dedicated series for each practice, office, location and day. The openHR assignments must use the corresponding registry location ID. The operator owns this mapping. The legacy Desk's site-wide location map does not apply. Changing the selected location or refreshing demand clears the previous comparison.
 
-The display shows shortages against the published plan, latest confirmed plan and approved attendance. A requested replacement contributes no coverage until it appears on a submitted roster. Missing reconciliation leaves attendance pending. A missing mapping, changed Company, unavailable provider or mismatched assignment location leaves coverage unknown. Demand remains available. No names, staff identifiers or appointment references are displayed by this report. The check does not post shifts or approve time.
+The display shows shortages against the published plan, latest confirmed plan and approved attendance. A requested replacement contributes no coverage until it appears on a submitted roster. Missing reconciliation leaves attendance pending. A missing mapping, changed Company, unavailable provider or mismatched assignment location leaves coverage unknown. For a procedure carried into the next day, coverage at its location stays unknown on that next day because one roster series cannot attest to both work dates. Demand remains available. No names, staff identifiers or appointment references are displayed by this report. The check does not post shifts or approve time.
 
 ### Staff release fixtures
 

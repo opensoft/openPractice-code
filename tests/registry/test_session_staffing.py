@@ -268,18 +268,86 @@ class RegistryStaffingTest(TestCase):
                 self.check_hr(**item)
         self.reader.get_staffing.assert_not_called()
 
-    def test_openhr_read_budget_runs_across_calls(self):
-        connector = sessions.session_coverage
-        module = connector.FrappeClient.__init__.__globals__
-        clock = Mock(side_effect=[0, 5, 6])
-        with patch.dict(module, monotonic=clock):
-            client = connector.FrappeClient("https://hr.example.test", "fixture", "fixture",
-                                            timeout=2, total_timeout=6)
-            client._opener = Mock()
-            client._opener.open.side_effect = OSError
-            with self.assertRaises(connector.OpenHRError):
-                client.get("Roster", "synthetic")
-            self.assertEqual(client._opener.open.call_args.kwargs["timeout"], 1)
-            with self.assertRaises(connector.OpenHRError):
-                client.get("Roster", "synthetic")
-            self.assertEqual(client._opener.open.call_count, 1)
+    def test_audit_disambiguates_the_selected_location_and_outcome(self):
+        self.configure_hr()
+        self.check_hr()
+        clinic = self.audit.call_args.kwargs
+        self.check_hr(coverage_location="alf")
+        residence = self.audit.call_args.kwargs
+        self.assertEqual(clinic["subjects"][-1], "clinic")
+        self.assertEqual(residence["subjects"][-1], "alf")
+        self.assertEqual(clinic["subjects"][:-1], residence["subjects"][:-1])
+        self.assertEqual(clinic["after"], dict(day=self.scope["day"], available=True))
+        self.assertEqual(residence["after"], dict(day=self.scope["day"], available=False))
+
+    def test_url_change_with_stable_site_name_discards_the_response(self):
+        self.configure_hr()
+        self.config["site_name"] = self.setup.openhr_site = "hr.example.test"
+        payload = dict(self.scope, coverage_location="clinic")
+        evidence = sessions.prepare_coverage(payload, "practice")
+        self.assertIsNotNone(evidence)
+        self.config["url"] = "https://changed.example.test"
+        self.assertIsNone(self.finish_read(payload, evidence))
+
+    def test_daytime_roster_does_not_prove_a_shortage_for_a_carry_in_procedure(self):
+        self.configure_hr()
+        prior = "2026-12-13"
+        self.config["series"]["office"]["clinic"][prior] = "previous"
+        self.site.db.get_value.side_effect, lookup = (
+            lambda _, filters, *a, **kw: SimpleNamespace(**self.saved[filters["name"]]),
+            self.site.db.get_value.side_effect,
+        )
+        self.book(patient_id="midnight", day=prior, time="23:55", visit_type=PROCEDURE_VISIT)
+        self.site.db.get_value.side_effect = lookup
+        payload = dict(self.scope, coverage_location="clinic")
+        evidence = sessions.prepare_coverage(payload, "practice")
+        self.assertIsNotNone(evidence)
+        rows = sessions.session_demand(payload, "practice", "midnight", prepared=evidence)["locations"]
+        clinic, = [row for row in rows if row["location"] == "clinic"]
+        self.assertEqual(sorted(row["staff_minutes"] for row in clinic["demand"]), [5, 20])
+        self.assertIsNone(clinic["coverage"])
+
+    def test_endpoint_authorizes_then_fetches_then_locks_setup_before_practice(self):
+        self.configure_hr()
+        site = self.site
+        site.PermissionError = PermissionError
+        site.whitelist.side_effect = lambda **options: lambda handler: handler
+        site.request.args = {}
+        site.request.mimetype = "application/json"
+        site.request.get_json.return_value = {"request": dict(self.scope, coverage_location="clinic")}
+        site.local.response = {}
+        with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict(
+            "sys.modules", {"frappe": site, "frappe.utils": Mock()}
+        ):
+            api = import_module("open_practice.registry.api.v1")
+        for key, value in dict(frappe=site, sessions=sessions, require_staff_session=Mock()).items():
+            self.enterContext(patch.object(api, key, value))
+        commit = self.enterContext(patch.object(api.audit, "commit_and_anchor"))
+        preflight = self.enterContext(patch.object(api, "authorize_request", side_effect=PermissionError))
+        self.assertEqual(api.session_demand()["code"], "permission_denied")
+        self.reader.get_staffing.assert_not_called()
+        commit.assert_not_called()
+
+        order = []
+        lookup = site.db.get_value.side_effect
+
+        def observed(doctype, key, field, **kwargs):
+            if kwargs.get("for_update"):
+                order.append(doctype)
+            if field == "name" and doctype == "Registry Practice":
+                return "practice"
+            return lookup(doctype, key, field, **kwargs)
+
+        site.db.get_value.side_effect = observed
+        preflight.side_effect = lambda **kw: order.append("preflight")
+        self.authorize.side_effect = lambda **kw: order.append("reauthorized")
+        self.reader.get_staffing.side_effect = lambda series: order.append("provider") or self.confirmed
+        self.audit.side_effect = lambda *a, **kw: order.append("audit")
+        result = api.session_demand()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(order[:5], ["preflight", "provider", "OpenPractice Practice Setup",
+                                    "Registry Practice", "reauthorized"])
+        self.assertEqual(order[-1], "audit")
+        commit.assert_called_once_with("practice")
+        clinic, = [row for row in result["result"]["locations"] if row["location"] == "clinic"]
+        self.assertEqual(clinic["coverage"]["approved"][0]["staff_minutes"], 2)

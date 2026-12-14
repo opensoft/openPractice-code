@@ -103,7 +103,12 @@ class _StaffingDemandState extends State<StaffingDemand> {
     final onAccessLost = widget.onAccessLost;
     final day = _day.text.trim();
     setState(() {
-      _locations = null;
+      _checked = selected;
+      _locations = selected == null
+          ? null
+          : _locations
+                ?.map<Record>((site) => {...site, 'coverage': null})
+                .toList();
       _error = null;
       _busy = true;
     });
@@ -127,7 +132,9 @@ class _StaffingDemandState extends State<StaffingDemand> {
       if (failure.accessLost) {
         onAccessLost(failure);
       } else if (mounted) {
-        setState(() => _error = failure.message);
+        setState(() {
+          _error = failure.message;
+        });
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -176,7 +183,7 @@ class _StaffingDemandState extends State<StaffingDemand> {
                 ),
               ),
               if (_busy) const LinearProgressIndicator(),
-              if (_error != null)
+              if (_error != null && _checked == null)
                 Semantics(liveRegion: true, child: Text(_error!)),
               if (locations != null && locations.isEmpty)
                 Semantics(
@@ -248,7 +255,11 @@ class _StaffingDemandState extends State<StaffingDemand> {
           ],
           if (exceptions != null && exceptions > 0)
             Text('Unresolved attendance exceptions: $exceptions'),
-        ] else if (_checked == location)
+        ] else if (_checked == location && _busy)
+          const Text('Checking openHR…')
+        else if (_checked == location && _error != null)
+          Semantics(liveRegion: true, child: Text(_error!))
+        else if (_checked == location)
           const Text(
             'Coverage unknown. No usable openHR report for this location and date.',
           ),

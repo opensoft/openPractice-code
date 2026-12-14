@@ -16,7 +16,7 @@ from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _l
 from open_practice.session_desk_staffing import STANDARD_VISIT, staffing_date, staffing_report, visit_type
 from open_practice.site import registry_binding_fingerprint
 
-from . import audit, charge_reconciliation, lifecycle
+from . import audit, charge_reconciliation, lifecycle, session_coverage
 from .frappe_context import authorize_request
 from .practice_binding import CONNECTED, SESSION_LOCATION
 from .transport import ApiFault, closed_fields, opaque_id
@@ -203,14 +203,42 @@ def _allows_activity(practice, office, patient, day):
         raise ApiFault(409, "patient_inactive")
 
 
-def session_demand(payload, practice, request_id):
-    """Report saved office demand without loading patient details or a workforce roster."""
-    closed_fields(payload, SCOPE_FIELDS | {"day"})
-    office, actor = _scope(payload, practice)
+def _staffing_inputs(payload):
+    closed_fields(payload, SCOPE_FIELDS | {"day"}, {"coverage_location"})
+    location = opaque_id(payload["coverage_location"]) if "coverage_location" in payload else None
     try:
-        day = staffing_date(desk.session_date(payload["day"]))
+        return staffing_date(desk.session_date(payload["day"])), location
     except (TypeError, ValueError):
         raise ApiFault(400, "invalid_request") from None
+
+
+def prepare_coverage(payload, practice):
+    """Fetch a single day's series only on an explicit coverage request."""
+    day, location = _staffing_inputs(payload)
+    if not location or not desk.enabled():
+        return None
+    office = opaque_id(payload["office_id"])
+    if not frappe.db.get_value(desk.APPOINTMENT, {
+        "registry_practice": practice, "registry_office": office, "location": location,
+        **desk.dated_staffing_filters(day),
+    }, "name"):
+        return None
+    return session_coverage.fetch(frappe, practice, office, location, day.isoformat())
+
+
+def _redact_gaps(coverage):
+    if coverage is None:
+        return
+    for state in ("published", "revised", "approved"):
+        for gap in coverage[state] or ():
+            gap["affected_visits"] = len(gap.pop("booking_ids"))
+
+
+def session_demand(payload, practice, request_id, *, prepared=None):
+    """Compare current demand to one optional workforce read without exposing identities."""
+    day, selected = _staffing_inputs(payload)
+    office, actor = _scope(payload, practice)
+    evidence = session_coverage.current(frappe, prepared, practice, office, selected, day.isoformat())
     # Only legacy Desk bookings can predate staffing snapshots. Registry standard visits have no demand.
     # A booking may have committed while this request waited for the practice lock.
     bookings = frappe.db.get_values(
@@ -219,14 +247,19 @@ def session_demand(payload, practice, request_id):
         ("name", *desk.STAFFING_FIELDS), as_dict=True, for_update=True,
     )
     locations = {row.location_id: row.label for row in _location_rows(office)}
-    report = staffing_report(bookings, day)
+    def read(location, _day):
+        return evidence if location == selected else None
+
+    report = staffing_report(bookings, day, read)
     subjects = set()
     for site in report:
         site["label"] = locations.get(site["location"], f"Saved location ({site['location']})")
+        _redact_gaps(site["coverage"])
         for interval in site["demand"]:
             # Only the audit journal needs to identify the underlying appointments.
             subjects.update(interval.pop("booking_ids"))
-    audit.record_event(actor, action="session_demand", request_id=request_id, subjects=[office, *sorted(subjects)])
+    action = "session_coverage" if selected else "session_demand"
+    audit.record_event(actor, action=action, request_id=request_id, subjects=[office, *sorted(subjects)])
     return {"locations": report}
 
 

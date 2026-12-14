@@ -1,4 +1,4 @@
-"""The registry Session Desk must feed AP-10 without consulting a staff provider."""
+"""Registry demand remains local. Coverage requires an explicit, scoped openHR read."""
 
 from importlib import import_module
 from types import SimpleNamespace
@@ -153,3 +153,133 @@ class RegistryStaffingTest(TestCase):
             self.report()
         self.site.db.get_values.assert_not_called()
         self.audit.assert_not_called()
+
+    def configure_hr(self):
+        from datetime import datetime
+        from open_practice.staff_schedule_provider import StaffScheduleEvidence
+        from open_practice.staffing_variance import TimeWindow
+        from open_practice.tests.test_staffing_variance import rn_callout_scenario
+
+        for patient in ("alice", "bob"):
+            self.book(patient_id=patient, visit_type=PROCEDURE_VISIT)
+        self.book(patient_id="carol", location_id="alf", visit_type=PROCEDURE_VISIT)
+        window = TimeWindow(datetime.fromisoformat("2026-12-14T09:10-07:00"),
+                            datetime.fromisoformat("2026-12-14T09:20-07:00"))
+        baseline, callout, revised, worked, _ = rn_callout_scenario(window, "clinic")
+        self.pending = StaffScheduleEvidence(baseline, (callout,), None, ())
+        self.confirmed = StaffScheduleEvidence(baseline, (callout, revised), worked, ())
+        url = "https://hr.example.test"
+        self.setup = SimpleNamespace(connection_status="Company connected", openhr_site=url, openhr_company="Group")
+        self.config = dict(url=url, api_key="fixture", api_secret="fixture", company="Group",
+                           series={"office": {"clinic": {self.scope["day"]: "series-1"}}})
+        self.site.conf["open_practice_registry_openhr"] = {"practice": self.config}
+        self.site.local.site = "registry.localhost"
+
+        def lookup(doctype, key, *_args, **_kw):
+            if doctype == sessions.desk.APPOINTMENT:
+                self.assertEqual((key["registry_office"], key["registry_practice"]), ("office", "practice"))
+                return "booked"
+            if doctype == "Registry Practice":
+                return "setup"
+            self.assertEqual((doctype, key), ("OpenPractice Practice Setup", "setup"))
+            return self.setup
+
+        self.site.db.get_value.side_effect = lookup
+        self.reader = self.enterContext(patch.object(sessions.session_coverage, "OpenHRAdapter")).return_value
+        self.reader.get_staffing.return_value = self.confirmed
+
+    def check_hr(self, **kwargs):
+        payload = dict(self.scope, coverage_location="clinic")
+        payload.update(kwargs)
+        evidence = sessions.prepare_coverage(payload, "practice")
+        return self.finish_read(payload, evidence)
+
+    def finish_read(self, payload, evidence):
+        result = sessions.session_demand(payload, "practice", "synthetic-read", prepared=evidence)
+        locations = {row["location"]: row for row in result["locations"]}
+        self.assertIsNone(locations["alf"]["coverage"])
+        self.assertEqual(locations["clinic"]["demand"][0]["staff_minutes"], 20)
+        return locations["clinic"]["coverage"]
+
+    def test_readback_protects_identifiers_and_keeps_three_independent_states(self):
+        self.configure_hr()
+        self.reader.get_staffing.side_effect = [self.pending, self.confirmed]
+        pending = self.check_hr()
+        self.reader.get_staffing.assert_called_once_with("series-1")
+        self.assertEqual(pending["published"], [])
+        self.assertIsNone(pending["approved"])
+        gap, = pending["revised"]
+        self.assertEqual((gap["headcount"], gap["staff_minutes"], gap["affected_visits"]), (1, 10, 2))
+        actual = self.check_hr()
+        self.assertEqual((actual["published"], actual["revised"]), ([], []))
+        late, = actual["approved"]
+        self.assertEqual((late["starts_at"][11:16], late["ends_at"][11:16]), ("09:10", "09:12"))
+        self.assertEqual((late["staff_minutes"], late["affected_visits"]), (2, 2))
+        self.assertEqual(actual["unresolved_attendance_exceptions"], 0)
+        for value in ["booking_ids", "assigned-rn", "float-rn", "staff_id", *self.saved]:
+            self.assertNotIn(value, str([pending, actual]))
+        self.assertEqual(self.audit.call_args.kwargs["action"], "session_coverage")
+
+    def test_unmapped_series_wrong_company_or_wrong_site_never_calls_openhr(self):
+        self.configure_hr()
+        self.assertIsNone(sessions.prepare_coverage(self.scope, "practice"))
+        self.assertIsNone(self.check_hr(coverage_location="alf"))
+        self.assertIsNone(self.check_hr(day="2026-12-14", coverage_location="other"))
+        for item in [dict(company="Other"), dict(url="https://different.example.test"),
+                     dict(series={}), dict(api_key=None)]:
+            with self.subTest(item=item), patch.dict(self.config, item):
+                self.assertIsNone(self.check_hr())
+        self.reader.get_staffing.assert_not_called()
+
+    def test_changed_setup_or_route_while_reading_discards_the_result(self):
+        self.configure_hr()
+        payload = dict(self.scope, coverage_location="clinic")
+        evidence = sessions.prepare_coverage(payload, "practice")
+        self.assertIsNotNone(evidence)
+        with patch.object(self.setup, "openhr_company", "Other"):
+            self.assertIsNone(self.finish_read(payload, evidence))
+        with patch.dict(self.config["series"]["office"]["clinic"], {self.scope["day"]: "series-2"}):
+            self.assertIsNone(self.finish_read(payload, evidence))
+        self.assertIsNone(self.finish_read(dict(payload, coverage_location="alf"), evidence))
+        self.assertIsNone(self.finish_read(dict(payload, coverage_location="clinic"), None))
+
+    def test_provider_outage_does_not_claim_coverage_or_remove_demand(self):
+        self.configure_hr()
+        self.reader.get_staffing.side_effect = sessions.session_coverage.OpenHRError("unavailable")
+        self.assertIsNone(self.check_hr())
+        self.assertEqual(len(self.report()), 2)
+        self.reader.get_staffing.assert_called_once_with("series-1")
+
+    def test_office_access_revoked_while_openhr_reads_stops_the_response(self):
+        self.configure_hr()
+        self.audit.reset_mock()
+        payload = dict(self.scope, coverage_location="clinic")
+        evidence = sessions.prepare_coverage(payload, "practice")
+        self.authorize.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            self.finish_read(payload, evidence)
+        self.audit.assert_not_called()
+
+    def test_browser_cannot_choose_the_provider_or_series(self):
+        self.configure_hr()
+        for item in [dict(series="other"), dict(url="other"), dict(coverage_location=None),
+                     dict(coverage_location=[]), dict(coverage_location=""), dict(day="bad")]:
+            with self.subTest(item=item), self.assertRaises(ApiFault):
+                self.check_hr(**item)
+        self.reader.get_staffing.assert_not_called()
+
+    def test_openhr_read_budget_runs_across_calls(self):
+        connector = sessions.session_coverage
+        module = connector.FrappeClient.__init__.__globals__
+        clock = Mock(side_effect=[0, 5, 6])
+        with patch.dict(module, monotonic=clock):
+            client = connector.FrappeClient("https://hr.example.test", "fixture", "fixture",
+                                            timeout=2, total_timeout=6)
+            client._opener = Mock()
+            client._opener.open.side_effect = OSError
+            with self.assertRaises(connector.OpenHRError):
+                client.get("Roster", "synthetic")
+            self.assertEqual(client._opener.open.call_args.kwargs["timeout"], 1)
+            with self.assertRaises(connector.OpenHRError):
+                client.get("Roster", "synthetic")
+            self.assertEqual(client._opener.open.call_count, 1)

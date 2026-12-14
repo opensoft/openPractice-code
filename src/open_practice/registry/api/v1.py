@@ -1082,7 +1082,7 @@ def _list_owner_link_notices(payload, practice, request_id):
     return owner_links.list_notices(actor, after=payload.get("after"), request_id=request_id)
 
 
-def _response(handler, capability, *, office_required=False, preflight=None):
+def _response(handler, capability, *, office_required=False, preflight=None, prefetch=None):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
     conflict_fact_id = None
@@ -1107,11 +1107,13 @@ def _response(handler, capability, *, office_required=False, preflight=None):
             )
         else:
             _actors(practice, capability, for_update=False)
+        # An optional provider read must follow authorization and precede the practice lock.
+        options = {"prepared": prefetch(payload, practice)} if prefetch else {}
         if frappe.db.get_value(
             "Registry Practice", {"name": practice, "active": 1}, "name", for_update=True
         ) != practice:
             raise ApiFault(403, "permission_denied")
-        result = handler(payload, practice, request_id)
+        result = handler(payload, practice, request_id, **options)
         audit.commit_and_anchor(practice)
         if isinstance(result, charge_reconciliation.BillingHold):
             frappe.local.response["http_status_code"] = 409
@@ -1517,7 +1519,8 @@ def set_alf_agreement(request=None):
 
 @frappe.whitelist(methods=["POST"])
 def session_demand(request=None):
-    return _response(sessions.session_demand, sessions.CAPABILITY, office_required=True)
+    return _response(sessions.session_demand, sessions.CAPABILITY, office_required=True,
+                     prefetch=sessions.prepare_coverage)
 
 
 @frappe.whitelist(methods=["POST"])

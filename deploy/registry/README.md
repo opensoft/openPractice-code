@@ -33,6 +33,23 @@ Hosted signup-to-registry upgrade acceptance requires the qualified alpha.1 setu
 
 The registry CI source-to-candidate rehearsal builds the pinned PracticeLab source revision and the registry candidate as separate images. The source container completes synthetic signup and setup on a disposable site. The candidate container mounts the same sites volume, migrates and replays the migration, then tests the explicitly granted registrar, setup-only denial and second-practice denial. The job records both image IDs. For a candidate branch outside the regular upgrade runs, dispatch the **Registry pinned Frappe acceptance** workflow with `registry_upgrade` enabled. Hosted T049 records the approved source and target registry digests on the dedicated site.
 
+### Registry staffing and openHR
+
+Staff with `session.schedule` can choose **Staffing demand** for an office date. The report uses the saved procedure windows in Mountain Time. It makes no provider request on initial load or **Refresh demand**.
+
+**Check openHR coverage** reads one location and date. The site operator can opt in with the server-side `open_practice_registry_openhr` configuration. Key each entry by the registry practice ID. Set the following fields on that entry.
+
+| Key | Value |
+| --- | --- |
+| `company` | The exact openHR Company on the connected Practice Setup |
+| `url` and optional `site_name` | The openHR origin and optional Frappe site name used for this setup |
+| `api_key` and `api_secret` | Inject from site secrets for a read-only openHR account restricted to this Company |
+| `series` | Nested keys for registry office ID, location ID, then `YYYY-MM-DD`, with the openHR roster series as the value |
+
+Use a dedicated series for each practice, office, location and day. The openHR assignments must use the corresponding registry location ID. The operator owns this mapping. The legacy Desk's site-wide location map does not apply. Changing the selected location or refreshing demand clears the previous comparison.
+
+The display shows shortages against the published plan, latest confirmed plan and approved attendance. A requested replacement contributes no coverage until it appears on a submitted roster. Missing reconciliation leaves attendance pending. A missing mapping, changed Company, unavailable provider or mismatched assignment location leaves coverage unknown. Demand remains available. No names, staff identifiers or appointment references are displayed by this report. The check does not post shifts or approve time.
+
 ### Staff release fixtures
 
 The web build checks the Flutter output and the staged public folder for the three required entry files and known synthetic fixture markers. Run the same check on an existing build with `python3 -B deploy/registry/verify_image_source.py --staff-build src/open_practice/public/registry_staff`. Keep the isolated EHR preview in its own test output folder. A failed check leaves the files available for inspection. Rebuild in a clean output folder before packaging.

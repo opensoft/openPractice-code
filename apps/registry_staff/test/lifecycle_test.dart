@@ -271,6 +271,102 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('coverage reflects only the selected site and clears on outage', (
+    tester,
+  ) async {
+    const requirement = {
+      'role': 'RN',
+      'qualification': 'procedure-qualified',
+      'headcount': 2,
+      'starts_at': '2026-12-14T09:10-07:00',
+      'ends_at': '2026-12-14T09:20-07:00',
+      'staff_minutes': 20,
+    };
+    final gap = {
+      ...requirement,
+      'headcount': 1,
+      'staff_minutes': 10,
+      'affected_visits': 2,
+    };
+    final late = {
+      ...gap,
+      'staff_minutes': 2,
+      'ends_at': '2026-12-14T09:12-07:00',
+    };
+    final pending = {
+      'published': [],
+      'revised': [gap],
+      'approved': null,
+      'unresolved_attendance_exceptions': null,
+    };
+    final responses = [
+      null,
+      pending,
+      {
+        ...pending,
+        'revised': [],
+        'approved': [late],
+        'unresolved_attendance_exceptions': 1,
+      },
+      null,
+      {...pending, 'revised': null},
+    ];
+    final api = testApi((method, payload, _) {
+      if (method != 'session_demand')
+        return patientSearch(method, scheduling: true);
+      expect(
+        payload['coverage_location'],
+        responses.length == 5 ? null : 'clinic',
+      );
+      return ok({
+        'locations': [
+          {
+            'label': 'Main office',
+            'location': 'clinic',
+            'demand': [requirement],
+            'half_hour_demand': [
+              {...requirement, 'peak_headcount': 2},
+            ],
+            'coverage': responses.removeAt(0),
+          },
+        ],
+      });
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, 'Staffing demand');
+    expect(find.text('No shortfall.'), findsNothing);
+    await tap(tester, 'Check openHR coverage');
+    expect(find.textContaining('09:10–09:20 · 1 short'), findsOneWidget);
+    expect(find.textContaining('Awaiting approved attendance'), findsOneWidget);
+    await tap(tester, 'Check openHR coverage');
+    expect(find.textContaining('09:10–09:12 · 1 short'), findsOneWidget);
+    expect(
+      find.textContaining('2 staff-min · 2 visits affected'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Unresolved attendance exceptions: 1'),
+      findsOneWidget,
+    );
+    expect(find.text('No shortfall.'), findsNWidgets(2));
+    await tap(tester, 'Check openHR coverage');
+    expect(find.textContaining('Coverage unknown'), findsOneWidget);
+    expect(find.textContaining('2 needed'), findsOneWidget);
+    expect(find.text('No shortfall.'), findsNothing);
+    await tap(tester, 'Check openHR coverage');
+    expect(
+      find.textContaining('Could not read staffing demand'),
+      findsOneWidget,
+    );
+    expect(find.text('No shortfall.'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('scoped procedure booking and office staffing demand', (
     tester,
   ) async {

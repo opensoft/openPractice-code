@@ -1,6 +1,7 @@
 """Read the openHR scheduling projections over Frappe REST for AP-11."""
 
 import json
+from time import monotonic
 from http.client import HTTPException
 from datetime import datetime
 from urllib.error import HTTPError
@@ -36,7 +37,8 @@ class _NoRedirect(HTTPRedirectHandler):
 class FrappeClient:
     """Call a single Frappe origin with the caller's API token."""
 
-    def __init__(self, base_url, api_key, api_secret, *, timeout=10, site_name=None, allow_practicelab_qa=False):
+    def __init__(self, base_url, api_key, api_secret, *, timeout=10, total_timeout=None, site_name=None,
+                 allow_practicelab_qa=False):
         url = urlsplit(base_url)
         secure = url.scheme == "https" or (
             url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
@@ -54,6 +56,7 @@ class FrappeClient:
         if site_name:
             self._headers["X-Frappe-Site-Name"] = site_name
         self._timeout = timeout
+        self._deadline = monotonic() + total_timeout if total_timeout is not None else None
         self._opener = build_opener(_NoRedirect)
 
     def request(self, path, *, method="GET", values=None, response_key="data"):
@@ -65,8 +68,13 @@ class FrappeClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(values).encode("utf-8")
         request = Request(self._url + path, data=body, method=method, headers=headers)
+        timeout = self._timeout
+        if self._deadline is not None:
+            timeout = min(timeout, self._deadline - monotonic())
+            if timeout <= 0:
+                raise OpenHRError("The openHR read exceeded its time budget.")
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 return json.load(response)[response_key]
         except HTTPError as error:
             with error:

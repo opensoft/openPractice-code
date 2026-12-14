@@ -28,6 +28,7 @@ class _StaffingDemandState extends State<StaffingDemand> {
   List<Record>? _locations;
   bool _busy = false;
   String? _error;
+  String? _checked;
 
   @override
   void initState() {
@@ -41,37 +42,63 @@ class _StaffingDemandState extends State<StaffingDemand> {
     super.dispose();
   }
 
-  List<Record> _locationsFrom(Record reply) {
-    const invalid = RegistryFailure(
-      'Could not read staffing demand. Please refresh.',
-    );
+  static const _invalid = RegistryFailure(
+    'Could not read staffing demand. Please refresh.',
+  );
+
+  void _validateRows(dynamic rows, String count, {bool gaps = false}) {
+    if (rows is! List) throw _invalid;
+    for (final row in rows) {
+      if (row is! Record ||
+          row[count] is! int ||
+          (row[count] as int) < 1 ||
+          row['staff_minutes'] is! num ||
+          (row['staff_minutes'] as num) <= 0 ||
+          row['role'] is! String ||
+          row['qualification'] is! String ||
+          row['starts_at'] is! String ||
+          row['ends_at'] is! String ||
+          (gaps &&
+              (row['affected_visits'] is! int ||
+                  (row['affected_visits'] as int) < 1))) {
+        throw _invalid;
+      }
+    }
+  }
+
+  void _validateCoverage(dynamic coverage) {
+    if (coverage == null) return;
+    if (coverage is! Record ||
+        !coverage.containsKey('approved') ||
+        !coverage.containsKey('unresolved_attendance_exceptions'))
+      throw _invalid;
+    _validateRows(coverage['published'], 'headcount', gaps: true);
+    _validateRows(coverage['revised'], 'headcount', gaps: true);
+    final exceptions = coverage['unresolved_attendance_exceptions'];
+    if (coverage['approved'] == null) {
+      if (exceptions != null) throw _invalid;
+    } else {
+      if (exceptions is! int || exceptions < 0) throw _invalid;
+      _validateRows(coverage['approved'], 'headcount', gaps: true);
+    }
+  }
+
+  List<Record> _locationsFrom(Record reply, String? selected) {
     final sites = reply['locations'];
-    if (sites is! List) throw invalid;
+    if (sites is! List) throw _invalid;
     for (final site in sites) {
-      if (site is! Record || site['label'] is! String) throw invalid;
-      for (final (key, count) in const [
-        ('demand', 'headcount'),
-        ('half_hour_demand', 'peak_headcount'),
-      ]) {
-        final rows = site[key];
-        if (rows is! List) throw invalid;
-        for (final row in rows) {
-          if (row is! Record ||
-              row[count] is! int ||
-              row['staff_minutes'] is! num ||
-              row['role'] is! String ||
-              row['qualification'] is! String ||
-              row['starts_at'] is! String ||
-              row['ends_at'] is! String) {
-            throw invalid;
-          }
-        }
+      if (site is! Record || site['label'] is! String) throw _invalid;
+      _validateRows(site['demand'], 'headcount');
+      _validateRows(site['half_hour_demand'], 'peak_headcount');
+      if (site['coverage'] != null) {
+        if (selected == null || site['location'] != selected) throw _invalid;
+        _validateCoverage(site['coverage']);
       }
     }
     return sites.cast<Record>();
   }
 
-  Future<void> _load() async {
+  Future<void> _load([String? selected]) async {
     if (_busy) return;
     final onAccessLost = widget.onAccessLost;
     final day = _day.text.trim();
@@ -88,10 +115,14 @@ class _StaffingDemandState extends State<StaffingDemand> {
       final reply = await widget.api.call('session_demand', {
         ...widget.scope,
         'day': day,
+        if (selected != null) 'coverage_location': selected,
       });
       if (!mounted) return;
-      final locations = _locationsFrom(reply);
-      setState(() => _locations = locations);
+      final locations = _locationsFrom(reply, selected);
+      setState(() {
+        _checked = selected;
+        _locations = locations;
+      });
     } on RegistryFailure catch (failure) {
       if (failure.accessLost) {
         onAccessLost(failure);
@@ -120,7 +151,7 @@ class _StaffingDemandState extends State<StaffingDemand> {
               ),
               const SizedBox(height: 8),
               const Text(
-                'Staff needed for booked visits in Mountain Time. This view does not show shift coverage.',
+                'Staff needed in Mountain Time. Check one location at a time for roster and attendance gaps.',
               ),
               const SizedBox(height: 20),
               TextField(
@@ -179,13 +210,58 @@ class _StaffingDemandState extends State<StaffingDemand> {
             for (final bucket
                 in (site['half_hour_demand'] as List).cast<Record>())
               _line(bucket, offset, peak: true),
+            if (site['location'] is String) _coverage(site, offset),
           ],
         ),
       ),
     );
   }
 
-  Widget _line(Record row, bool offset, {required bool peak}) {
+  Widget _coverage(Record site, bool offset) {
+    final coverage = site['coverage'] as Record?;
+    final location = site['location'] as String;
+    final exceptions = coverage?['unresolved_attendance_exceptions'] as int?;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Divider(),
+        OutlinedButton(
+          onPressed: _busy ? null : () => _load(location),
+          child: const Text('Check openHR coverage'),
+        ),
+        const SizedBox(height: 8),
+        if (coverage != null) ...[
+          for (final (key, label) in const [
+            ('published', 'Published roster'),
+            ('revised', 'Confirmed roster'),
+            ('approved', 'Approved attendance'),
+          ]) ...[
+            Text(label, style: Theme.of(context).textTheme.labelLarge),
+            if (coverage[key] == null)
+              const Text('Awaiting approved attendance.')
+            else if ((coverage[key] as List).isEmpty)
+              const Text('No shortfall.')
+            else
+              for (final gap in (coverage[key] as List).cast<Record>())
+                _line(gap, offset, peak: false, gap: true),
+            const SizedBox(height: 8),
+          ],
+          if (exceptions != null && exceptions > 0)
+            Text('Unresolved attendance exceptions: $exceptions'),
+        ] else if (_checked == location)
+          const Text(
+            'Coverage unknown. No usable openHR report for this location and date.',
+          ),
+      ],
+    );
+  }
+
+  Widget _line(
+    Record row,
+    bool offset, {
+    required bool peak,
+    bool gap = false,
+  }) {
     String clock(String value) {
       final local = value.split('T').last;
       return offset ? local : local.split(RegExp(r'[+-]')).first;
@@ -195,14 +271,18 @@ class _StaffingDemandState extends State<StaffingDemand> {
       RegExp(r'\.0$'),
       '',
     );
+    final visits = row['affected_visits'];
+    final suffix = gap
+        ? " · $visits ${visits == 1 ? 'visit' : 'visits'} affected"
+        : '';
     final count = peak
         ? "Peak ${row['peak_headcount']}"
-        : "${row['headcount']} needed";
+        : "${row['headcount']} ${gap ? 'short' : 'needed'}";
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Text(
         "${clock(row['starts_at'])}–${clock(row['ends_at'])} · $count"
-        " · ${row['role']} (${row['qualification']}) · $minutes staff-min",
+        " · ${row['role']} (${row['qualification']}) · $minutes staff-min$suffix",
       ),
     );
   }

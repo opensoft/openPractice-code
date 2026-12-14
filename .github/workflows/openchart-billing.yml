@@ -1,0 +1,126 @@
+name: OpenPractice clinical integration
+
+on:
+  pull_request:
+
+permissions:
+  id-token: write
+
+jobs:
+  billing:
+    name: OpenChart billing facts
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      FORK: ${{ github.event.pull_request.head.repo.id != github.event.repository.id }}
+    steps:
+      # Do not check out, import or run any PR file on the credentialed runner.
+      - name: Request an isolated test and verify the exact receipt
+        shell: python
+        run: |
+          import json, os, re, socket, time, urllib.error, urllib.parse, urllib.request, uuid
+
+          base = "https://codexfactory.opensoft.dev/qaframework/ci/openchart/runs"
+          audience = "api://opensoft-qa/openchart-billing"
+          run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+          head = os.environ["HEAD_SHA"]
+          spec = dict(run=run, attempt=attempt, number=int(os.environ["PR_NUMBER"]), head=head)
+          key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{audience}/1458083582/{run}/{attempt}/{head}"))
+          link = f"https://codexfactory.opensoft.dev/portfolio/#/openchart/runs/{key}"
+          print(f"OpenPractice {head} | {link}", flush=True)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = urllib.request.build_opener(NoRedirect)
+          def fetch(url, token="", payload=None):
+              req = urllib.request.Request(url, data=payload)
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              if payload:
+                  req.add_header("Content-Type", "application/json")
+              with client.open(req, timeout=45) as response:
+                  return json.loads(response.read(32768))
+
+          def submit():
+              token = ""
+              if os.environ["FORK"] != "true":
+                  url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+                  url += "&" + urllib.parse.urlencode({"audience": audience})
+                  for retry in range(4):
+                      try:
+                          token = fetch(url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
+                          break
+                      except (urllib.error.URLError, TimeoutError):
+                          if retry == 3:
+                              raise SystemExit("Could not acquire a GitHub Actions identity")
+                          time.sleep(3)
+              return fetch(base, token, json.dumps(spec).encode())
+
+          deadline = time.monotonic() + 1900
+          accepted = False
+          reconcile = False
+          before_send = False
+          errors = 0
+          while time.monotonic() < deadline:
+              try:
+                  row = fetch(f"{base}/{key}/{head}") if accepted or reconcile else submit()
+              except urllib.error.HTTPError as err:
+                  if err.code == 409 and not accepted:
+                      time.sleep(12)
+                      continue
+                  if err.code == 404 and reconcile and before_send and not accepted:
+                      # No request reached the server. Reuse this run and attempt.
+                      reconcile = before_send = False
+                  elif err.code in (502, 503, 504) and not accepted:
+                      reconcile = True
+                  if err.code not in (403, 404, 429, 502, 503, 504) or errors >= 7:
+                      raise SystemExit(f"QA Framework refused the request (HTTP {err.code})")
+                  errors += 1
+                  time.sleep(8)
+                  continue
+              except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                  if not accepted and not reconcile:
+                      # Lost replies and timeouts can follow a successful submission.
+                      # Retry only the lookup unless connection setup itself failed.
+                      before_send = isinstance(getattr(err, "reason", err),
+                                               (ConnectionRefusedError, socket.gaierror))
+                      reconcile = True
+                  if errors >= 7:
+                      raise
+                  errors += 1
+                  time.sleep(8)
+                  continue
+              if (row["id"], row["head"], row["run"], row["attempt"]) != (key, head, run, attempt):
+                  raise SystemExit("Receipt does not match this PR head and workflow attempt")
+              if not accepted:
+                  deadline = time.monotonic() + 840
+              accepted = True
+              if row["status"] != "running":
+                  break
+              time.sleep(6)
+          else:
+              raise SystemExit("Timed out waiting for the Framework to verify cleanup")
+
+          if row["status"] != "completed" or len(row["results"]) != 1:
+              raise SystemExit("Sandbox failed. Inspect the hosted run above.")
+          result = row["results"][0]
+          proof = result["result"]
+          flags = ("created", "capability", "otherEncounterEmpty", "otherLinkDenied",
+                   "afterReleaseGone", "databaseRemoved", "databaseUserRemoved",
+                   "siteDirectoryRemoved", "providerVerified", "workerParked")
+          if not (result["test"] == "completed-office-visit" and result["status"] == "completed"
+                  and proof["head"] == head and proof["fingerprint"] == row["fingerprint"]
+                  and re.fullmatch("[a-f0-9]{64}", row["fingerprint"])
+                  and proof["diagnoses"] == ["E11.9", "I10"] and proof["serviceDate"] == "2026-11-20"
+                  and proof["version"] == "2.0" and proof["workerPods"] == 0
+                  and all(proof.get(k) is True for k in flags)):
+              raise SystemExit("Incomplete billing, isolation or teardown evidence")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"[OpenChart billing facts]({link}) passed for {head}. "
+                    "Signed clinical facts v2, patient isolation, database and site removal, "
+                    "post-release denial and zero workers verified.", file=summary)
+          print(json.dumps(proof, sort_keys=True))

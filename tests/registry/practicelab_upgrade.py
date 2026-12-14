@@ -23,7 +23,9 @@ from werkzeug.wrappers import Response
 from open_practice import frappe_practice_onboarding as onboarding
 from open_practice import qa_staffing_results as staffing
 
-from registry_bench_acceptance import HttpSession, api_error, api_ok, check_status, insert_fixture, seed_user
+from registry_bench_acceptance import (
+    REGISTRY_API, HttpSession, api_error, api_ok, check_status, insert_fixture, seed_user,
+)
 
 
 SITE = "practicelab.localhost"
@@ -424,6 +426,20 @@ def provision_target(password):
     return practice, office, other
 
 
+def verify_hidden_case(session, operation, payload, status):
+    # Compare the entire JSON body. Extra fields outside message can disclose case details too.
+    actual, body = session.request("POST", f"{REGISTRY_API}.{operation}", {"request": payload}, csrf=session.csrf)
+    check_status(operation, actual, status)
+    assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
+    request_id = body["message"]["request_id"]
+    assert re.fullmatch(r"[0-9a-f]{32}", request_id)
+    if status == 200:
+        expected = {"status": "ok", "result": {"items": [], "next_cursor": None}}
+    else:
+        expected = {"status": "error", "code": {403: "permission_denied", 404: "not_found"}[status]}
+    assert body == {"message": {**expected, "request_id": request_id}}, "Unexpected case response fields."
+
+
 def verify_review_isolation(password, scope, patient, registrar, owner, foreign, other):
     """Compare an actual pending case with denied list and detail responses."""
     practice = {"practice_id": scope["practice_id"]}
@@ -452,12 +468,11 @@ def verify_review_isolation(password, scope, patient, registrar, owner, foreign,
     assert detail["status"] == "pending" and detail["can_decide"] is True
     assert {side["party_id"] for side in detail["parties"]} == set(parties)
     for denied in (owner, foreign):
-        for operation, payload in (("list_identity_reviews", practice), ("read_review", target)):
-            error = api_error(denied, operation, payload, status=403, code="permission_denied")
-            assert set(error) == {"status", "code", "request_id"}
+        verify_hidden_case(denied, "list_identity_reviews", practice, 403)
+        verify_hidden_case(denied, "read_review", target, 403)
     # This registrar has review access in the second practice only.
-    assert api_ok(foreign, "list_identity_reviews", {"practice_id": other})["items"] == []
-    api_error(foreign, "read_review", {**target, "practice_id": other}, status=404, code="not_found")
+    verify_hidden_case(foreign, "list_identity_reviews", {"practice_id": other}, 200)
+    verify_hidden_case(foreign, "read_review", {**target, "practice_id": other}, 404)
     assert api_ok(reviewer, "read_review", target)["review_revision"] == detail["review_revision"]
     print("PASS: The assigned reviewer alone saw the pending case among the three readers")
     print("PASS: Setup-only and foreign case list and detail denied, foreign scope hid the case")

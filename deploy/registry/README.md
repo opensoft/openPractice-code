@@ -60,7 +60,7 @@ The upgrade verifier also checks each packaged staff asset for the same literal 
 
 On a site with the OpenPractice billing tables, check for approved G0008-only cases that have no released batch and lack a supported flu test place of service. Earlier versions could treat a signed encounter as an office visit and accept a blank value or 11. The test exporter now requires 01 or 60 for administration-only cases. Approval locks the field, so an affected case cannot be released after the upgrade.
 
-Run this read-only query against the source site's MariaDB database with billing writes paused. Keep writes paused through cutover. Record only the count. The query deliberately includes possible matches with extra characters or whitespace so that legacy padded codes receive review.
+Run this read-only query against the source site's MariaDB database with billing writes paused. Keep writes paused through cutover. Record only the count. The query deliberately includes possible matches with extra characters or whitespace so that legacy padded codes receive review. Compare the place of service byte for byte. MariaDB can treat trailing spaces and full-width digits as equivalent to the valid codes, but the exporter requires exactly 01 or 60.
 
 ```sql
 SELECT COUNT(*) AS cases_to_review
@@ -73,7 +73,7 @@ FROM (
      AND l.parentfield = 'charges'
     WHERE c.docstatus = 1
       AND COALESCE(c.claim_batch, '') = ''
-      AND COALESCE(c.place_of_service, '') NOT IN ('01', '60')
+      AND HEX(COALESCE(c.place_of_service, '')) NOT IN (HEX('01'), HEX('60'))
     GROUP BY c.name
     HAVING SUM(CASE WHEN INSTR(UPPER(COALESCE(l.procedure_code, '')), 'G0008') > 0
                     THEN 1 ELSE 0 END) = COUNT(*)

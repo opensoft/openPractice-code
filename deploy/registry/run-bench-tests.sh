@@ -298,6 +298,12 @@ if [[ -n $upgrade_revision ]]; then
     ../env/bin/python /tmp/practicelab_upgrade.py seed --sites-path "$PWD"
   ' _ "$upgrade_site"
 
+  docker cp tests/registry/billing_preflight.py "$upgrade_container:/tmp/billing_preflight.py"
+  docker exec -i "$upgrade_container" bash -euc '
+    cd sites
+    ../env/bin/python /tmp/billing_preflight.py
+  ' < deploy/registry/README.md
+
   docker cp "$upgrade_container:/tmp/practicelab-registry-upgrade.json" "$work/upgrade-receipt.json"
   docker rm -f "$upgrade_container" >/dev/null
   start_upgrade_container "$target_image_id"

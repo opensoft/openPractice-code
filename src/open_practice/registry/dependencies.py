@@ -60,6 +60,31 @@ def retirement_blocker(duplicate, staying, *, duplicate_active, staying_active, 
     return None
 
 
+def has_link_history(practice, patient):
+    """A local approval supersedes older absence evidence, even after disabling exchange."""
+    import frappe
+    from open_practice.site import registry_binding_fingerprint
+
+    if not frappe.conf.get("ehr_exchange") and not frappe.db.sql(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ehr_registry_link_index'"
+    ):
+        return False
+    return bool(frappe.db.sql(
+        """SELECT i.link_id FROM ehr_registry_link_index i LEFT JOIN ehr_patient_link j ON j.link_id=i.link_id
+           WHERE i.patient_key=%s AND (j.state IS NULL OR j.state NOT IN ('revision_rejected','refused'))
+           LIMIT 1 FOR UPDATE""",
+        (registry_binding_fingerprint(practice, patient),),
+    ))
+
+
+def retirement_decision_evidence(practice, patient, now):
+    """Keep independent link history from being overruled by an older fixture."""
+    evidence = retirement_evidence(practice, patient, now)
+    if evidence and has_link_history(practice, patient):
+        return None
+    return evidence
+
+
 def retirement_evidence(practice, patient, now):
     """Read the controlled source only on the isolated registry acceptance site."""
     import frappe

@@ -10,7 +10,7 @@ from open_practice.site import registry_binding_fingerprint
 
 from . import audit, effects, hard_delete_policy, identity_reviews, lifecycle, receipts, removal_scope, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
-from .dependencies import EVIDENCE
+from .dependencies import EVIDENCE, has_link_history
 from .fact_commands import practice_calendar_day
 from .transport import ApiFault, closed_fields, opaque_id
 
@@ -46,6 +46,8 @@ def _exists_on_side(doctype, fields, value, **filters):
 def _registry_history(patient):
     practice, patient_id, party = (patient[field] for field in ("practice_id", "patient_id", "party_id"))
     party_fields = ("party_a", "party_b")
+    if has_link_history(practice, patient_id):
+        yield "ehr_historical_link"
     if _exists(desk.APPOINTMENT, registry_practice=practice, registry_patient=patient_id):
         yield "appointment"
     if _exists("OpenPractice Billing Case", registry_binding_sha256=registry_binding_fingerprint(practice, patient_id)):

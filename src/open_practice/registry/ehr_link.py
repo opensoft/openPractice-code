@@ -168,7 +168,7 @@ class PatientLinks:
             raise EhrRefusal()
         return load_validator(self.schema_path, DIGEST)
 
-    def _read(self, selection):
+    def _projection(self, selection):
         patient_id = selection["patient_id"]
         patient, version = self.patient(self.route.practice_id, patient_id)
         if (patient["practice_id"] != self.route.practice_id or patient["office_id"] != self.route.office_id
@@ -176,7 +176,11 @@ class PatientLinks:
             raise RegistryAccessDenied("Registry access denied.")
         if type(version) is not int or version < 1:
             raise EhrRefusal()
-        snapshot = self.snapshot(patient)
+        return patient, version, self.snapshot(patient)
+
+    def _read(self, selection):
+        patient_id = selection["patient_id"]
+        patient, version, snapshot = self._projection(selection)
         target = selection.get("ehr_patient_id")
         chart = call_peer(self.peer.demographics, patient_id, target) if target else None
         if target and (not isinstance(chart, dict) or chart.get("id") != target
@@ -189,6 +193,11 @@ class PatientLinks:
         ])
         return snapshot, version, chart, fingerprint
 
+    def _verify_comparison(self, actor, patient_id):
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        self._admit(patient_id)
+
     def preview(self, request):
         closed_fields(request, {"patient_id", "mode"}, {"ehr_patient_id"})
         selection = {"mode": request["mode"], "patient_id": opaque_id(request["patient_id"])}
@@ -200,9 +209,7 @@ class PatientLinks:
         actor = self._actor()
         self._admit(selection["patient_id"])
         snapshot, version, chart, fingerprint = self._read(selection)
-        if self._actor() != actor:
-            raise RegistryAccessDenied("Registry access denied.")
-        self._admit(selection["patient_id"])
+        self._verify_comparison(actor, selection["patient_id"])
         ticket = self._comparison(selection, fingerprint, snapshot, version, actor)
         return {
             "comparison": ticket, "mode": selection["mode"], "practice": _display(snapshot),
@@ -265,9 +272,7 @@ class PatientLinks:
         snapshot, version, chart, digest = self._read(ticket["selection"])
         if digest != ticket["fingerprint"]:
             raise ApiFault(409, "refresh_search")
-        if self._actor() != actor:
-            raise RegistryAccessDenied("Registry access denied.")
-        self._admit(ticket["selection"]["patient_id"])
+        self._verify_comparison(actor, ticket["selection"]["patient_id"])
         return snapshot, version, chart
 
     def _exchange(self, sent, chart):

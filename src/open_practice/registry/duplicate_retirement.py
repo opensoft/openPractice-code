@@ -10,7 +10,7 @@ from open_practice import frappe_session_desk as desk
 
 from . import audit, effects, gateway_handoff, identity_reviews, owner_links, patients, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
-from .dependencies import retirement_blocker, retirement_evidence
+from .dependencies import retirement_blocker, retirement_decision_evidence
 from .fact_commands import parse_read_date, practice_calendar_day, practice_local_time
 from .frappe_context import authorize_request
 from .transport import ApiFault, closed_fields, opaque_id
@@ -80,8 +80,8 @@ def _current(practice, duplicate, staying, action, tokens):
     now = reviews.work_now()
     local_now = practice_local_time(practice, now=now.replace(tzinfo=timezone.utc))
     group = same_person.members(practice, duplicate["party_id"])
-    left = retirement_evidence(practice, duplicate["patient_id"], now)
-    right = retirement_evidence(practice, staying["patient_id"], now)
+    left = retirement_decision_evidence(practice, duplicate["patient_id"], now)
+    right = retirement_decision_evidence(practice, staying["patient_id"], now)
     future = _has_future_booking(practice, duplicate["patient_id"], local_now)
     affected = same_person.protected_members(practice, duplicate["party_id"])
     affected.update(same_person.protected_members(practice, staying["party_id"]))

@@ -5,13 +5,14 @@ PYTHONPATH=deploy/practicelab <bench-python> tests/registry/site_ehr_link.py
 instead of the ordinary clinical exchange test. Both sites must be unbound.
 
 This exercises the installed practice app with real independent MariaDB
-connections. The staff grant, registry projection and responding peer are
-synthetic. No patient link is added to clinical admission or billing.
+connections. The staff cases persist synthetic registry records and simulate
+browser request metadata. The responding peer is an in-process double. No patient link is added to clinical admission or billing.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 from secrets import token_bytes
@@ -117,6 +118,7 @@ def exercise(disposable_site, schema, report):
                sealed=True, wrong_key_held=True, wrong_office_held=True)
 
     _race(site, trial, key, report)
+    _registry(site, trial, key, report)
 
 
 def _race(site, trial, key, report):
@@ -173,6 +175,287 @@ def _same_request(site, trial, submit, index):
     with site("practice"):
         assert frappe.db.sql("SELECT COUNT(*) FROM ehr_patient_link")[0][0] == 3 + index
         assert trial.links.receipt(first["link_id"]) == first
+
+
+_USER = "synthetic-chart-staff@example.com"
+
+
+def _seed_staff(route):
+    from ehr_link_fixture import synthetic_legal_name
+    from open_practice.registry import audit, patients
+
+    def insert(doctype, **fields):
+        return frappe.get_doc(dict(doctype=doctype, **fields)).insert(ignore_permissions=True)
+
+    practice, office = route.practice_id, route.office_id
+    insert("User", email=_USER, first_name="Synthetic", enabled=1, send_welcome_email=0)
+    for doctype, name, fields in (
+        ("Registry Practice", practice, dict(time_zone="America/Denver")),
+        ("Registry Office", office, dict(practice=practice)),
+        ("Registry Office", "elsewhere", dict(practice=practice)),
+    ):
+        frappe.get_doc(dict(doctype=doctype, active=1, **fields)).insert(ignore_permissions=True, set_name=name)
+
+    def registration(name):
+        return patients.parse_registration(dict(legal_name=name, birth_date="1990-04-07", administrative_sex="female"))
+
+    staff = patients.create_person(practice, registration(dict(given=["Synthetic"], family="Registrar")))
+    binding = insert("Registry Roster Binding", practice=practice, user=_USER, party_id=staff.name,
+                     actor_kind="human", active=1)
+    grants = [
+        insert("Registry Staff Grant", roster_binding=binding.name, role="registrar", office=office,
+               capability=capability, active=1).name for capability in ("patient.read", "patient.ehr.link")
+    ]
+    ids = [patients.create_patient(practice, location, registration(synthetic_legal_name()))["patient_id"]
+           for location in (office, "elsewhere", office)]
+    audit.initialize_practice_anchor(practice)
+    frappe.db.commit()
+    return binding.name, grants, ids
+
+
+def _request():
+    from werkzeug.wrappers import Request
+
+    sid, csrf = uuid4().hex, uuid4().hex
+    frappe.set_user(_USER)
+    frappe.local.session = frappe._dict(user=_USER, sid=sid, data=frappe._dict(csrf_token=csrf))
+    frappe.local.request = Request.from_values(method="POST", headers={"Cookie": f"sid={sid}", "X-Frappe-CSRF-Token": csrf})
+
+
+def _edit(route, patient_id, preferred):
+    from open_practice.registry import patients
+
+    patient = patients.get_patient(route.practice_id, patient_id)
+    patients.update_patient(patient, {"preferred_name": preferred}, expected_revision=patient["revision"])
+    frappe.db.commit()
+
+
+def _authorize_cases(options, grants, selection, other):
+    from open_practice.registry import ehr_staff, recovery
+
+    check = TestCase()
+    with patch.object(options["peer"], "access", side_effect=AssertionError):
+        with check.assertRaises(frappe.PermissionError):
+            ehr_staff.preview(selection, **options)
+        _request()
+        with patch.dict(frappe.conf, registry_recovery_quarantine=1), check.assertRaises(recovery.RecoveryUnavailable):
+            ehr_staff.preview(selection, **options)
+        for grant in grants:
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+            frappe.db.commit()
+            with check.assertRaises(frappe.PermissionError):
+                ehr_staff.preview(selection, **options)
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+            frappe.db.commit()
+        with check.assertRaises(frappe.PermissionError):
+            ehr_staff.preview(dict(selection, patient_id=other), **options)
+        nonce = uuid4().hex
+        frappe.db.sql("INSERT INTO ehr_pending(nonce) VALUES(%s)", (nonce,))
+        with check.assertRaises(EhrRefusal):
+            ehr_staff.preview(selection, **options)
+        assert frappe.db.sql("SELECT 1 FROM ehr_pending WHERE nonce=%s", (nonce,))
+        frappe.db.rollback()
+        assert not frappe.db.sql("SELECT 1 FROM ehr_pending WHERE nonce=%s", (nonce,))
+
+
+def _activity(route, patient_id, *, seed=False):
+    from datetime import timedelta
+    from open_practice.registry import dependencies, hard_delete, hard_delete_policy, patients, reviews
+
+    practice = route.practice_id
+    person = patients.get_patient(practice, patient_id)
+    with patch.dict(frappe.conf, registry_bench_acceptance=1):
+        if seed:
+            frappe.get_doc(dict(
+                doctype=dependencies.EVIDENCE, practice=practice, patient=patient_id,
+                source_ref=uuid4().hex, valid_until=reviews.work_now() + timedelta(days=1),
+                ehr_state="none", activity_complete=1,
+                lifetime_activity_json=json.dumps(dict.fromkeys(hard_delete_policy.LIFETIME_SOURCES, "absent")),
+            )).insert(ignore_permissions=True)
+            assert hard_delete._assess(person).blocker is None
+            assert dependencies.retirement_decision_evidence(practice, patient_id, reviews.work_now())
+            frappe.db.commit()
+        else:
+            for enabled in (frappe.conf.ehr_exchange, None):
+                with patch.dict(frappe.conf, ehr_exchange=enabled):
+                    assert hard_delete._assess(person).blocker == "linked_activity"
+                    assert dependencies.retirement_decision_evidence(practice, patient_id, reviews.work_now()) is None
+                    assert dependencies.retirement_evidence(practice, patient_id, reviews.work_now()) is not None
+            frappe.db.rollback()
+
+
+def _effective_and_audit(options, selection):
+    from open_practice.registry import audit, ehr_staff
+
+    peer = options["peer"]
+    practice = options["route"].practice_id
+    patient = selection["patient_id"]
+
+    def lifecycle(active, cutoff=None, restored=None):
+        frappe.db.set_value("Registry Patient Role", patient, dict(
+            active=active, deactivated_on=cutoff, reactivated_on=restored,
+        ))
+        frappe.db.commit()
+
+    lifecycle(1, "2000-01-01", "2999-01-01")
+    with patch.object(peer, "access", side_effect=AssertionError), TestCase().assertRaises(frappe.PermissionError):
+        ehr_staff.preview(selection, **options)
+    lifecycle(0, "2999-01-01")
+    with patch.object(peer, "exchange", side_effect=AssertionError):
+        for target in ("OC-STAFF", "OC-1"):
+            ehr_staff.preview(dict(selection, ehr_patient_id=target), **options)
+    assert audit.verify_practice(practice) == 2
+    rows = frappe.db.get_values("Registry Audit Event", {"practice": practice}, ["metadata"])
+    assert len(rows) == 2 and all(value not in str(rows) for value in ("OC-STAFF", "OC-1", "Synthetic", "1990-04-07"))
+    targets = {json.loads(row[0])["subjects"][1] for row in rows}
+    assert len(targets) == 2 and all(len(target) == 64 for target in targets)
+    lifecycle(1)
+
+
+def _other_connection(site, change):
+    def run():
+        with site("practice"):
+            frappe.db.sql("SET SESSION innodb_lock_wait_timeout=3")
+            change()
+            frappe.db.commit()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(run).result(timeout=30)
+
+
+def _revoke_during_comparison(site, options, selection, grant):
+    from open_practice.registry import ehr_staff
+
+    peer = options["peer"]
+    access = peer.access
+    calls = []
+
+    def revoke(patient_id):
+        calls.append(patient_id)
+        if len(calls) == 2:
+            _other_connection(site, lambda: frappe.db.set_value("Registry Staff Grant", grant, "active", 0))
+        return access(patient_id)
+
+    consent = dict(comparison=ehr_staff.preview(selection, **options)["comparison"], confirmed=True)
+    with patch.object(peer, "access", revoke), patch.object(peer, "exchange", side_effect=AssertionError):
+        with TestCase().assertRaises(frappe.PermissionError):
+            ehr_staff.confirm(consent, **options)
+    assert len(calls) == 2
+    assert not frappe.db.sql("SELECT 1 FROM ehr_registry_link_index")
+    frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+    frappe.db.commit()
+
+
+def _preserve_savepoint(options, selection):
+    from open_practice.registry import ehr_staff
+
+    caller = frappe.local.db
+    nonce = uuid4().hex
+    caller.sql("INSERT INTO ehr_pending(nonce) VALUES(%s)", (nonce,))
+    caller.savepoint("keep_prior_write")
+    caller.rollback(save_point="keep_prior_write")
+    if caller.transaction_writes:
+        with TestCase().assertRaises(EhrRefusal):
+            ehr_staff.preview(selection, **options)
+    else:
+        assert ehr_staff.preview(selection, **options)["comparison"]
+    assert frappe.local.db is caller
+    assert caller.sql("SELECT 1 FROM ehr_pending WHERE nonce=%s", (nonce,))
+    caller.rollback()
+    assert not caller.sql("SELECT 1 FROM ehr_pending WHERE nonce=%s", (nonce,))
+
+
+def _staff_run(options, staff, selection):
+    from open_practice.registry import ehr_staff
+
+    check = TestCase()
+    route, peer = options["route"], options["peer"]
+    before = len(peer.requests)
+    view = ehr_staff.preview(selection, **options)
+    assert view["practice"] == view["ehr"]
+    consent = dict(comparison=view["comparison"], confirmed=True)
+    with check.assertRaises(ApiFault):
+        ehr_staff.confirm(dict(consent, confirmed=False), **options)
+    _edit(route, selection["patient_id"], "Synthetic-Preferred")
+    with check.assertRaisesRegex(ApiFault, "refresh_search"):
+        ehr_staff.confirm(consent, **options)
+    assert len(peer.requests) == before
+    new = ehr_staff.preview(selection, **options)
+    consent = dict(comparison=new["comparison"], confirmed=True)
+    receipt = ehr_staff.confirm(consent, **options)
+    assert receipt["status"] == "active" and len(peer.requests) == before + 1
+    sent = peer.requests[-1]
+    payload = sent["payload"]
+    assert sent["subject"]["openpractice_patient"]["value"] == selection["patient_id"]
+    assert payload["confirmed_by"] == staff and payload["demographic_version"] == 2
+    assert payload["snapshot"]["preferred_name"] == "Synthetic-Preferred"
+    assert {"telecom", "address", "confidential_communication"} <= payload["snapshot"].keys()
+    assert not {"guarantor", "coverages", "party_id", "revision"} & payload["snapshot"].keys()
+    return consent, receipt
+
+
+def _changed_during_exchange(site, options, patient_id):
+    from open_practice.registry import ehr_staff
+
+    route, peer = options["route"], options["peer"]
+    select = dict(mode="create_new", patient_id=patient_id)
+    consent = dict(comparison=ehr_staff.preview(select, **options)["comparison"], confirmed=True)
+    exchange = peer.exchange
+    before = len(peer.requests)
+
+    def changed(message, **kwargs):
+        reply = exchange(message, **kwargs)
+        _other_connection(site, lambda: _edit(route, patient_id, "Synthetic-Changed"))
+        return reply
+
+    check = TestCase()
+    with patch.object(peer, "exchange", changed), check.assertRaisesRegex(ApiFault, "refresh_search"):
+        ehr_staff.confirm(consent, **options)
+    journal = SiteLinkJournal(route, key=options["key"])
+    approval = journal.latest_attempt(route, patient_id)
+    assert approval["pending"] and journal.receipt(approval["link_id"]) is None
+    with check.assertRaises(EhrRefusal):
+        ehr_staff.preview(select, **options)
+    assert len(peer.requests) == before + 1 and journal.latest_attempt(route, patient_id) == approval
+
+
+def _registry(site, trial, key, report):
+    from open_practice.registry import audit, ehr_staff
+
+    peer = trial.chart
+    peer.patients["OC-STAFF"] = dict(peer.patients["OC-1"], id="OC-STAFF")
+    route = peer.route
+    options = dict(route=route, peer=peer, key=key)
+    with TemporaryDirectory() as directory:
+        config = dict(registry_audit_key=token_bytes(32).hex(), registry_audit_anchor_dir=directory)
+        with site("practice"), patch.dict(frappe.conf, **config):
+            staff, grants, (patient, other, changed) = _seed_staff(route)
+            selection = dict(patient_id=patient, mode="link_existing", ehr_patient_id="OC-STAFF")
+            _authorize_cases(options, grants, selection, other)
+            _effective_and_audit(options, selection)
+            _preserve_savepoint(options, selection)
+            _revoke_during_comparison(site, options, selection, grants[1])
+            _activity(route, patient, seed=True)
+            consent, receipt = _staff_run(options, staff, selection)
+            before = len(peer.requests)
+
+        with site("practice"), patch.dict(frappe.conf, **config):
+            _request()
+            with patch.object(peer, "exchange", side_effect=AssertionError):
+                assert ehr_staff.confirm(consent, **options) == receipt and len(peer.requests) == before
+            assert SiteLinkJournal(route, key=key).entry(receipt["link_id"])["actor"] == staff
+            _activity(route, patient)
+            _activity(route, changed, seed=True)
+            _changed_during_exchange(site, options, changed)
+            _activity(route, changed)
+            sequence = audit.verify_practice(route.practice_id)
+            assert sequence > 0
+            assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+            report("site-staff", human=True, grants=2, wrong_office_held=True, quarantine_held=True,
+                   stale_consent_held=True, snapshot_version=2, receipt_reopened=True, changed_after_delivery="pending",
+                   audit_events=sequence, distinct_audit_targets=2, dated_activation=True, independent_edits=True,
+                   revoked_grant_held=True, caller_savepoint_preserved=True,
+                   removal_blocked=["active", "pending"], billing_cases=0, claim_batches=0)
 
 
 if __name__ == "__main__":

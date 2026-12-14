@@ -1,0 +1,264 @@
+"""Frappe MariaDB journal for initial link decisions. No endpoint or billing grant.
+
+Use one instance per operation and a stable, private site key. The authenticated
+peer and registry session remain the responsibility of PatientLinks. Commit the
+approval before dispatch, independently of both the caller and the later result.
+"""
+
+import base64
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+from hashlib import sha256
+import hmac
+import json
+from uuid import UUID, uuid4
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from open_practice.ehr_admission import pair_id
+from open_practice.ehr_contract import EhrRefusal
+from open_practice.ehr_transport import config
+from .ehr_link import DIGEST
+from .tokens import canonical_json
+
+
+def _check(condition):
+    if not condition:
+        raise EhrRefusal("version_content_conflict")
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class SiteLinkJournal:
+    """Initial approvals, correlation and coded results only. Never store a snapshot."""
+
+    def __init__(self, route, *, key):
+        self.route = route
+        cfg = self._config()
+        _check(isinstance(key, bytes) and len(key) == 32 and key not in (
+            bytes.fromhex(cfg["link_key"]), bytes.fromhex(cfg["transport_key"]),
+        ))
+        self.channel = pair_id(cfg)
+        self.site = cfg["local_site"]
+        # The guard is stable across key and office changes. A new key must
+        # never make a pending approval invisible or allow a duplicate link.
+        self.pair = sha256(canonical_json([route.practice_issuer, route.ehr_issuer])).hexdigest()
+        self.index_key = hmac.digest(key, b"patient-link-index", "sha256")
+        self.cipher = Fernet(base64.urlsafe_b64encode(hmac.digest(key, b"patient-link-record", "sha256")))
+        self._stack = self._connection = self._cursor = None
+        self.locked = False
+
+    def _config(self):
+        cfg = config("practice")
+        _check(cfg["practice"] == self.route.practice_issuer and cfg["chart"] == self.route.ehr_issuer
+               and cfg.get("patient_link_pin") == DIGEST)
+        return cfg
+
+    def _index(self, kind, value):
+        return hmac.digest(self.index_key, canonical_json([self.pair, kind, value]), "sha256").hex()
+
+    @contextmanager
+    def transaction(self):
+        _check(self._stack is None)
+        with ExitStack() as self._stack:
+            try:
+                yield
+                if self._connection is not None:
+                    self._connection.commit()
+            finally:
+                # DB-API close rolls back any unfinished transaction.
+                self._stack = self._connection = self._cursor = None
+                self.locked = False
+
+    @property
+    def cursor(self):
+        # Do not occupy an extra DB session during remote comparison.
+        if self._cursor is None and self._stack is not None:
+            import frappe
+
+            cfg = self._config()
+            _check(cfg["local_site"] == self.site and pair_id(cfg) == self.channel)
+            self._connection = self._stack.enter_context(closing(frappe.db.get_connection()))
+            self._cursor = self._stack.enter_context(closing(self._connection.cursor()))
+            self._cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            self._cursor.execute("START TRANSACTION")
+        return self._cursor
+
+    def _guard(self):
+        # Acquire the pair lock only after the remote comparison, never across
+        # delivery. This also serializes two patients claiming the same target.
+        if self.locked:
+            return
+        tag = self._index("key", [self.channel, self.site])
+        self.cursor.execute(
+            "INSERT INTO ehr_patient_link_guard(pair,key_tag) VALUES(%s,'') ON DUPLICATE KEY UPDATE pair=pair",
+            (self.pair,),
+        )
+        self.cursor.execute("SELECT key_tag FROM ehr_patient_link_guard WHERE pair=%s FOR UPDATE", (self.pair,))
+        stored = self.cursor.fetchone()[0]
+        if not stored:
+            self._require_empty()
+            self.cursor.execute("UPDATE ehr_patient_link_guard SET key_tag=%s WHERE pair=%s", (tag, self.pair))
+        else:
+            _check(stored == tag)
+        self.locked = True
+
+    def _require_empty(self):
+        self.cursor.execute("SELECT 1 FROM ehr_patient_link WHERE pair=%s LIMIT 1", (self.pair,))
+        _check(not self.cursor.fetchone())
+
+    def _seal(self, row):
+        return self.cipher.encrypt(canonical_json(row)).decode("ascii")
+
+    def _read(self, link_id):
+        self.cursor.execute(
+            "SELECT request_id,state,evidence,patient_key,result_key,active_patient,active_target "
+            "FROM ehr_patient_link WHERE pair=%s AND link_id=%s",
+            (self.pair, link_id),
+        )
+        saved = self.cursor.fetchone()
+        if not saved:
+            return None
+        request_id, state, sealed, patient_key, result_key, active_patient, active_target = saved
+        try:
+            row = json.loads(self.cipher.decrypt(sealed.encode("ascii")))
+        except (ValueError, InvalidToken, UnicodeError):
+            raise EhrRefusal() from None
+        _check(row["channel"] == self.channel and row["site"] == self.site)
+        _check(row["route"] == asdict(self.route) and row["link_id"] == link_id
+               and row["message_id"] == request_id and row["state"] == state
+               and patient_key == self._index("patient", row["patient"]))
+        expected = self._index("reply", str(UUID(row["result_id"]))) if "result_id" in row else None
+        _check(result_key == expected)
+        if self._revoked(link_id):
+            row["state"] = "revoked"
+        elif state == "active":
+            _check(active_patient == patient_key and active_target == self._index("target", row["target"]))
+        else:
+            _check(active_patient is None and active_target is None)
+        return row
+
+    def latest_attempt(self, route, patient_id):
+        _check(self.route == route)
+        if self.cursor is None:
+            with self.transaction():
+                self.cursor.execute("SELECT key_tag FROM ehr_patient_link_guard WHERE pair=%s", (self.pair,))
+                guard = self.cursor.fetchone()
+                if guard:
+                    _check(guard[0] == self._index("key", [self.channel, self.site]))
+                else:
+                    self._require_empty()
+                return self._latest(patient_id)
+        self._guard()
+        return self._latest(patient_id)
+
+    def _latest(self, patient_id):
+        self.cursor.execute(
+            "SELECT link_id FROM ehr_patient_link WHERE pair=%s AND patient_key=%s ORDER BY seq DESC LIMIT 1",
+            (self.pair, self._index("patient", patient_id)),
+        )
+        match = self.cursor.fetchone()
+        if not match:
+            return None
+        row = self.entry(match[0])
+        _check(row and row["patient"] == patient_id)
+        return {**{k: row[k] for k in ("link_id", "message_id", "issued_at", "binding")},
+                "pending": row["state"] == "pending"}
+
+    def approve(self, sent, actor, digest, ehr_issuer, binding):
+        _check(self.locked)
+        _check(actor.practice_id == self.route.practice_id and actor.office_id == self.route.office_id
+               and ehr_issuer == self.route.ehr_issuer and sent["issuer"] == self.route.practice_issuer)
+        patient = sent["subject"]["openpractice_patient"]["value"]
+        row = dict(route=asdict(self.route), patient=patient, link_id=sent["link_id"],
+                   channel=self.channel, site=self.site,
+                   message_id=sent["message_id"], issued_at=sent["issued_at"], binding=binding,
+                   comparison=digest, actor=actor.roster_id, confirmed_at=_now(), state="pending",
+                   mode=sent["payload"]["mode"], version=sent["payload"]["demographic_version"])
+        self.cursor.execute(
+            "INSERT INTO ehr_patient_link(pair,patient_key,link_id,request_id,state,evidence) "
+            "VALUES(%s,%s,%s,%s,'pending',%s)",
+            (self.pair, self._index("patient", patient), row["link_id"], row["message_id"], self._seal(row)),
+        )
+
+    def entry(self, link_id):
+        """Internal readback. Tenant and office scope are authenticated inside the seal."""
+        if self.cursor is None:
+            with self.transaction():
+                return self.entry(link_id)
+        return self._read(link_id)
+
+    def _revoked(self, link_id):
+        self.cursor.execute("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (self.channel, link_id))
+        return bool(self.cursor.fetchone())
+
+    def receipt(self, link_id):
+        if self.cursor is not None:
+            # Serialize matching retries before deciding a receipt is absent.
+            self._guard()
+        row = self.entry(link_id)
+        if row and row["state"] not in ("pending", "revision_rejected"):
+            return {"link_id": link_id, "status": row["state"]}
+        return None
+
+    def _finish(self, row, result_key=None, target_key=None):
+        active = row["state"] == "active"
+        row["decided_at"] = _now()
+        self.cursor.execute(
+            "UPDATE ehr_patient_link SET state=%s,evidence=%s,result_key=%s,active_patient=%s,active_target=%s "
+            "WHERE pair=%s AND link_id=%s AND state='pending'",
+            (row["state"], self._seal(row), result_key, self._index("patient", row["patient"]) if active else None,
+             target_key if active else None, self.pair, row["link_id"]),
+        )
+        _check(self.cursor.rowcount == 1)
+
+    def reject_revision(self, link_id):
+        self._guard()
+        row = self._read(link_id)
+        _check(row and row["state"] == "pending")
+        row["state"] = "revision_rejected"
+        self._finish(row)
+
+    def _conflicts(self, patient_key, target_key):
+        self.cursor.execute(
+            "SELECT link_id,active_target FROM ehr_patient_link WHERE pair=%s "
+            "AND (active_target=%s OR active_patient=%s)",
+            (self.pair, target_key, patient_key),
+        )
+        active = set()
+        for uid, target in self.cursor.fetchall():
+            if self._revoked(uid):
+                # Keep the original decision, releasing only its unique slots.
+                self.cursor.execute(
+                    "UPDATE ehr_patient_link SET active_patient=NULL,active_target=NULL WHERE pair=%s AND link_id=%s",
+                    (self.pair, uid),
+                )
+            else:
+                active.add(target)
+        return active
+
+    def record(self, sent, reply, state):
+        _check(self.locked)
+        row = self.entry(sent["link_id"])
+        _check(row and row["state"] == "pending" and row["message_id"] == sent["message_id"])
+        result_key = self._index("reply", str(UUID(reply["message_id"])))
+        self.cursor.execute("SELECT 1 FROM ehr_patient_link WHERE result_key=%s", (result_key,))
+        _check(not self.cursor.fetchone())
+        target = reply["subject"].get("ehr_patient")
+        payload = reply["payload"]
+        row.update(state=state, result_id=reply["message_id"], target=target,
+                   resolver="ehr" if state == "identity_review" else None, review_id=payload.get("review_id"),
+                   reason=payload.get("review_reason") or payload.get("refuse_reason"))
+        target_key = self._index("target", target)
+        if state == "active":
+            patient_key = self._index("patient", row["patient"])
+            conflicts = self._conflicts(patient_key, target_key)
+            if conflicts:
+                duplicate = target_key in conflicts
+                row.update(state="identity_review", resolver="openpractice", review_id=str(uuid4()),
+                           reason="second_active_link_same_issuer" if duplicate else "issuer_value_active_elsewhere")
+        self._finish(row, result_key, target_key)
+        return self.receipt(row["link_id"])

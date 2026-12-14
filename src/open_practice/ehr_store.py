@@ -31,6 +31,15 @@ _TABLES = {
     "deliveries": "scope CHAR(64),event CHAR(36),message_id CHAR(36) UNIQUE,issued_at VARCHAR(48),checksum CHAR(64),PRIMARY KEY(scope,event)",
 }
 _EXTRA = {
+    "patient_link_guard": "pair CHAR(64) PRIMARY KEY, key_tag CHAR(64) NOT NULL",
+    "patient_link": """seq BIGINT AUTO_INCREMENT PRIMARY KEY,
+        pair CHAR(64) NOT NULL, patient_key CHAR(64) NOT NULL, link_id CHAR(36) NOT NULL UNIQUE,
+        request_id CHAR(36) NOT NULL UNIQUE, result_key CHAR(64) UNIQUE,
+        state VARCHAR(24) NOT NULL, evidence MEDIUMTEXT NOT NULL,
+        active_patient CHAR(64) UNIQUE, active_target CHAR(64) UNIQUE,
+        CHECK ((active_patient IS NULL) = (active_target IS NULL)),
+        CHECK (active_patient IS NULL OR (state='active' AND active_patient=patient_key)),
+        KEY(pair,patient_key,seq)""",
     "control": """pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, record_json LONGTEXT NOT NULL,
         incompatible INT NOT NULL DEFAULT 0""",
     "staged": "pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, proof LONGTEXT NOT NULL",

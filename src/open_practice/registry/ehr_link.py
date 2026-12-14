@@ -1,9 +1,9 @@
-"""Explicit EHR patient linking. Only the isolated contract double supplies this port."""
+"""Explicit EHR patient linking. Peer admission and journal storage are separate ports."""
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from open_practice.ehr_contract import VERSION, EhrRefusal, call_peer, load_validator, require_version
 
@@ -87,7 +87,7 @@ def _result(validator, route, sent, reply):
     target = reply["subject"].get("ehr_patient")
     selected = sent["subject"].get("ehr_patient")
     if (reply["issuer"] != route.ehr_issuer or reply["link_id"] != sent["link_id"]
-            or reply.get("correlation_id") != sent["message_id"] or reply["message_id"] == sent["message_id"]
+            or reply.get("correlation_id") != sent["message_id"] or UUID(reply["message_id"]) == UUID(sent["message_id"])
             or reply["subject"]["openpractice_patient"] != sent["subject"]["openpractice_patient"]
             or (selected and selected != target)
             or (target and (target["issuer"] != route.ehr_issuer or target["namespace"] != "openchart"))):

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../registry_api.dart';
@@ -22,36 +24,74 @@ class _EhrLinkState extends State<EhrLink> {
   bool checked = false;
   bool busy = false;
 
-  bool checkOnly = false;
+  bool recovering = false;
+  String? originalTicket;
+  bool canRetry = false;
+  late StreamSubscription<RegistryFailure> access;
 
   @override
   void initState() {
     super.initState();
-    _watchAccess(widget.api);
+    _watchAccess();
   }
 
-  void _watchAccess(RegistryApi api) {
-    api.lateAccessLoss.then((failure) {
-      if (mounted && widget.api == api) {
-        setState(() => _endSession(failure));
-      }
-    });
+  void _watchAccess() {
+    access = widget.api.lateAccessLoss.asStream().listen(_endSession);
   }
 
   void _endSession(RegistryFailure failure) {
+    if (!mounted) return;
+    setState(() {
+      reset();
+      target.clear();
+      outcome = failure.message;
+    });
+  }
+
+  @override
+  void didUpdateWidget(EhrLink oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final changed = !identical(widget.api, oldWidget.api);
+    if (changed) {
+      access.cancel();
+      _watchAccess();
+    }
+    if (changed || widget.patientId != oldWidget.patientId) {
+      reset();
+      target.clear();
+    }
+  }
+
+  @override
+  void dispose() {
+    access.cancel();
     reset();
     target.clear();
-    outcome = failure.message;
+    target.dispose();
+    super.dispose();
+  }
+
+  void reset({bool recovery = false}) {
+    generation++;
+    view = null;
+    originalTicket = null;
+    error = null;
+    outcome = null;
+    checked = false;
+    busy = false;
+    canRetry = false;
+    recovering = recovery;
   }
 
   void _showReceipt(Record result) {
-    reset();
     target.clear();
     if (result['status'] == 'pending') {
-      checkOnly = true;
+      recovering = true;
+      canRetry = originalTicket != null;
       error = 'The request is still pending. Check again later.';
       return;
     }
+    reset();
     outcome = switch (result['status']) {
       'active' => 'Patient linked',
       'identity_review' => 'Identity review required',
@@ -61,156 +101,143 @@ class _EhrLinkState extends State<EhrLink> {
     };
   }
 
-  Future<void> checkLatest() async {
-    if (busy || outcome != null) return;
-    final attempt = ++generation;
-    final patient = {'patient_id': widget.patientId};
-    setState(() {
-      target.clear();
-      checked = false;
-      view = null;
-      error = null;
-      busy = true;
-    });
-    try {
-      final receipt = await widget.api.call('reconcile_ehr_link', patient);
-      if (!mounted || generation != attempt) return;
-      if (receipt['status'] != 'comparison_required') {
-        setState(() => _showReceipt(receipt));
-        return;
-      }
-      // Read the original chart through its saved binding. Never use a
-      // chart ID from the search field or repeat the initial link request.
-      checkOnly = true;
-      final result = await widget.api.call(
-        'compare_recovered_ehr_link',
-        patient,
-      );
-      if (!mounted || generation != attempt) return;
-      if (result['mode'] != 'comparison_required' ||
-          result['comparison'] is! String ||
-          result['practice'] is! Record ||
-          result['ehr'] is! Record) {
-        throw const RegistryFailure('The current comparison is unavailable.');
-      }
-      setState(() {
-        busy = false;
-        view = result;
-      });
-    } on RegistryFailure catch (failure) {
-      if (!mounted || generation != attempt) return;
-      setState(() => _failure(failure));
+  void _showComparison(Record result, String mode) {
+    bool text(Object? value) => value is String && value.trim().isNotEmpty;
+    bool valid(Object? record, {bool chart = false}) =>
+        record is Record &&
+        text(record['name']) &&
+        ['birth_date', 'administrative_sex'].every(
+          (key) =>
+              text(record[key]) ||
+              chart && record.containsKey(key) && record[key] == null,
+        );
+    if (result['mode'] != mode ||
+        !text(result['comparison']) ||
+        !text(result['ehr_issuer']) ||
+        !valid(result['practice']) ||
+        !(mode == 'create_new'
+            ? result['ehr'] == null
+            : valid(result['ehr'], chart: true))) {
+      error = 'The current comparison is unavailable.';
+      return;
     }
+    view = result;
   }
 
   void _failure(RegistryFailure failure) {
-    busy = false;
-    if (failure.accessLost) {
-      _endSession(failure);
-    } else if (checkOnly) {
-      view = null;
-      checked = false;
-      error = switch (failure.code) {
-        'refresh_search' =>
-          'The records changed. Check the latest request and compare again.',
-        'action_held' => 'The link needs review. It has not been confirmed.',
-        _ => failure.message,
-      };
-    } else if (failure.code == 'refresh_search' ||
-        failure.code == 'not_found') {
-      reset();
-      error =
-          'The comparison is no longer available. Check the ID and compare again.';
+    final stale =
+        failure.code == 'refresh_search' || failure.code == 'not_found';
+    if (stale || failure.code == 'action_held') {
+      reset(recovery: recovering || failure.code == 'action_held');
+    } else if (originalTicket != null) {
+      // Ambiguous initial delivery. Only a pending receipt can enable a retry.
+      recovering = true;
+      target.clear();
+    }
+    if (stale) {
+      error = recovering
+          ? 'The records changed. Check the latest request and compare again.'
+          : 'The comparison is no longer available. Check the ID and compare again.';
     } else {
-      // The original ticket is still usable if the chart has no receipt.
       error = failure.message;
     }
   }
 
-  @override
-  void didUpdateWidget(EhrLink oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.api != oldWidget.api) _watchAccess(widget.api);
-    if (widget.patientId != oldWidget.patientId ||
-        widget.api != oldWidget.api) {
-      reset();
-      target.clear();
-    }
-  }
-
-  @override
-  void dispose() {
-    target.dispose();
-    super.dispose();
-  }
-
-  void reset() {
-    generation++;
-    checkOnly = false;
-    view = null;
-    error = null;
-    outcome = null;
-    checked = false;
-    busy = false;
-  }
-
-  Future<void> submit({bool create = false}) async {
-    if (busy || outcome != null) return;
-    final comparison = view;
-    final confirming = comparison != null;
-    if (confirming && !checked || !confirming && checkOnly) return;
-    final id = target.text.trim();
-    if (!confirming && !create && id.isEmpty) {
-      setState(() => error = 'Enter the patient ID from openChart.');
-      return;
-    }
+  Future<void> _request(
+    String operation,
+    Record body,
+    void Function(Record) receive,
+  ) async {
+    final api = widget.api;
     final attempt = ++generation;
     setState(() {
       busy = true;
+      checked = false;
+      canRetry = false;
+      view = null;
       error = null;
     });
     try {
-      final result = await widget.api.call(
-        !confirming
-            ? 'preview_ehr_link'
-            : checkOnly
-            ? 'confirm_recovered_ehr_link'
-            : 'confirm_ehr_link',
-        confirming
-            ? {'comparison': comparison['comparison'], 'confirmed': true}
-            : {
-                'mode': create ? 'create_new' : 'link_existing',
-                'patient_id': widget.patientId,
-                if (!create) 'ehr_patient_id': id,
-              },
-      );
+      final result = await api.call(operation, body);
       if (!mounted || generation != attempt) return;
       setState(() {
-        if (confirming) {
-          _showReceipt(result);
-        } else {
-          reset();
-          view = result;
-        }
+        busy = false;
+        receive(result);
       });
     } on RegistryFailure catch (failure) {
-      if (!mounted || generation != attempt) return;
-      setState(() => _failure(failure));
+      if (!mounted || !identical(widget.api, api)) return;
+      // A denied session also ends access after switching to another patient.
+      if (failure.accessLost) {
+        _endSession(failure);
+      } else if (generation == attempt) {
+        setState(() {
+          busy = false;
+          _failure(failure);
+        });
+      }
     }
+  }
+
+  void checkLatest() {
+    if (busy || outcome != null) return;
+    target.clear();
+    final patient = {'patient_id': widget.patientId};
+    _request('reconcile_ehr_link', patient, (receipt) {
+      if (receipt['status'] != 'comparison_required') {
+        _showReceipt(receipt);
+        return;
+      }
+      // The journal selects the original chart. A typed ID cannot override it.
+      recovering = true;
+      originalTicket = null;
+      _request(
+        'compare_recovered_ehr_link',
+        patient,
+        (result) => _showComparison(result, 'comparison_required'),
+      );
+    });
+  }
+
+  void preview({bool create = false}) {
+    if (busy || recovering || outcome != null) return;
+    final id = target.text.trim();
+    if (!create && id.isEmpty) {
+      setState(() => error = 'Enter the patient ID from openChart.');
+      return;
+    }
+    final mode = create ? 'create_new' : 'link_existing';
+    _request('preview_ehr_link', {
+      'mode': mode,
+      'patient_id': widget.patientId,
+      if (!create) 'ehr_patient_id': id,
+    }, (result) => _showComparison(result, mode));
+  }
+
+  void confirm() {
+    if (busy || outcome != null) return;
+    if (!canRetry && !checked) return;
+    final ticket = canRetry ? originalTicket : view?['comparison'];
+    if (ticket == null) return;
+    final recheck = recovering && !canRetry;
+    if (!recheck) originalTicket = ticket;
+    _request(recheck ? 'confirm_recovered_ehr_link' : 'confirm_ehr_link', {
+      'comparison': ticket,
+      'confirmed': true,
+    }, _showReceipt);
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final comparison = view;
-    final existing = checkOnly || comparison?['mode'] == 'link_existing';
+    final existing = recovering || comparison?['mode'] == 'link_existing';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
           outcome ??
               (comparison == null
-                  ? checkOnly
+                  ? recovering
                         ? 'Check a link request'
                         : 'Link a patient'
                   : existing
@@ -221,7 +248,7 @@ class _EhrLinkState extends State<EhrLink> {
           ),
         ),
         const SizedBox(height: 12),
-        if (outcome == null && comparison == null && !checkOnly) ...[
+        if (outcome == null && comparison == null && !recovering) ...[
           Text('Select the openChart record for patient ${widget.patientId}.'),
           const SizedBox(height: 20),
           TextField(
@@ -234,20 +261,22 @@ class _EhrLinkState extends State<EhrLink> {
               labelText: 'openChart patient ID',
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (_) => submit(),
+            onSubmitted: (_) => preview(),
           ),
           const SizedBox(height: 20),
           FilledButton(
-            onPressed: busy ? null : () => submit(),
+            onPressed: busy ? null : () => preview(),
             child: const Text('Compare records'),
           ),
           TextButton(
-            onPressed: busy ? null : () => submit(create: true),
+            onPressed: busy ? null : () => preview(create: true),
             child: const Text('Create a new openChart patient'),
           ),
         ] else if (comparison != null) ...[
           Text(
-            existing
+            recovering
+                ? 'The records changed after your request. Compare them again to confirm the original link.'
+                : existing
                 ? 'Check the name, date of birth and administrative sex before linking.'
                 : 'This will create a separate patient record in openChart.',
           ),
@@ -255,7 +284,7 @@ class _EhrLinkState extends State<EhrLink> {
           _Records(
             comparison,
             widget.patientId,
-            checkOnly
+            recovering
                 ? 'Original chart'
                 : existing
                 ? target.text.trim()
@@ -280,17 +309,13 @@ class _EhrLinkState extends State<EhrLink> {
             spacing: 12,
             children: [
               FilledButton(
-                onPressed: checked && !busy ? () => submit() : null,
+                onPressed: checked && !busy ? confirm : null,
                 child: Text(existing ? 'Confirm link' : 'Create and link'),
               ),
               TextButton(
                 onPressed: busy
                     ? null
-                    : () => setState(() {
-                        final recovered = checkOnly;
-                        reset();
-                        checkOnly = recovered;
-                      }),
+                    : () => setState(() => reset(recovery: recovering)),
                 child: const Text('Cancel'),
               ),
             ],
@@ -300,6 +325,11 @@ class _EhrLinkState extends State<EhrLink> {
           TextButton(
             onPressed: busy ? null : checkLatest,
             child: const Text('Check latest request'),
+          ),
+        if (canRetry)
+          OutlinedButton(
+            onPressed: busy ? null : confirm,
+            child: const Text('Retry original request'),
           ),
         if (busy) const LinearProgressIndicator(),
         if (error != null)

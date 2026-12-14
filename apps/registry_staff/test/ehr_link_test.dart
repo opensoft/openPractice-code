@@ -254,4 +254,73 @@ void main() {
     expect(find.byType(Checkbox), findsNothing);
     expect(find.textContaining('access ended'), findsOneWidget);
   });
+
+  for (final replaceSession in [false, true]) {
+    testWidgets(
+      'a previous patient denial applies only to its session (replace=$replaceSession)',
+      (tester) async {
+        final first = Completer<http.Response>();
+        RegistryApi client() => RegistryApi(
+          MockClient((request) async {
+            final body = jsonDecode(request.body)['request'];
+            if (body['patient_id'] == 'patient-1') return first.future;
+            return switch (request.url.path.split('.').last) {
+              'reconcile_ehr_link' => success({
+                'status': 'comparison_required',
+              }),
+              'compare_recovered_ehr_link' => success(recovered),
+              _ => throw StateError('Unexpected operation'),
+            };
+          }),
+          'synthetic',
+        );
+        final api = client();
+        await tester.pumpWidget(widget(api, 'patient-1'));
+        await tester.tap(find.text('Check latest request'));
+        await tester.pump();
+        await tester.pumpWidget(
+          widget(replaceSession ? client() : api, 'patient-2'),
+        );
+        await tester.tap(find.text('Check latest request'));
+        await tester.pumpAndSettle();
+        expect(find.text('Synthetic Chart'), findsOneWidget);
+        first.complete(http.Response('', 403));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Synthetic Chart'),
+          replaceSession ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.byType(Checkbox),
+          replaceSession ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.textContaining('access ended'),
+          replaceSession ? findsNothing : findsOneWidget,
+        );
+      },
+    );
+  }
+  testWidgets('a missing record cannot become a comparison', (tester) async {
+    final api = RegistryApi(
+      MockClient((request) async {
+        return switch (request.url.path.split('.').last) {
+          'reconcile_ehr_link' => success({'status': 'comparison_required'}),
+          'compare_recovered_ehr_link' => success({
+            ...recovered,
+            'practice': {},
+          }),
+          _ => throw StateError('Unexpected operation'),
+        };
+      }),
+      'synthetic',
+    );
+    await tester.pumpWidget(widget(api, 'patient-1'));
+    await tester.tap(find.text('Check latest request'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.text('The current comparison is unavailable.'), findsOneWidget);
+    expect(find.text('Check latest request'), findsOneWidget);
+  });
 }

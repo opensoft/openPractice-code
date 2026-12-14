@@ -154,7 +154,7 @@ def exercise(browser, trial, width):
 
 
 def exercise_recovery(browser, fixture, width, *, create):
-    """Lose a chart reply, edit locally, reload twice and use the durable signer decision."""
+    """Interrupt delivery before and after acceptance, then recheck the original decision."""
     trial, db, key, _ = fixture
     chart = trial.chart
     original_exchange = chart.exchange
@@ -195,16 +195,40 @@ def exercise_recovery(browser, fixture, width, *, create):
         expect(target).to_have_value("OC-1")
         button("Compare records").click()
     page.get_by_role("checkbox").click()
-    with patch.object(chart, "exchange", lose_reply):
+    waiting = page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)
+    # Timeout before the peer receives anything. A failed lookup must not
+    # re-enable selection. Only a pending result permits an explicit retry.
+    with patch.object(chart, "exchange", side_effect=TimeoutError) as undelivered:
         button("Create and link" if create else "Confirm link").click()
-        expect(page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)).to_be_visible()
+        expect(waiting).to_be_visible()
+        undelivered.assert_called_once()
+        request, = undelivered.call_args.args
+    with patch.object(chart, "read_result", side_effect=TimeoutError) as lookup:
+        with page.expect_response(lambda r: r.url.endswith(".reconcile_ehr_link")) as response:
+            button("Check latest request").click()
+        assert response.value.status == 409
+        lookup.assert_called_once()
+        expect(waiting).to_be_visible()
+        expect(button("Retry original request")).to_have_count(0)
+        expect(button("Create a new openChart patient")).to_have_count(0)
+        expect(page.get_by_role("textbox")).to_have_count(0)
+    button("Check latest request").click()
+    expect(button("Retry original request")).to_be_visible()
+    assert not chart.requests
+    with patch.object(chart, "exchange", lose_reply):
+        button("Retry original request").click()
+        expect(waiting).to_be_visible()
     sent, = chart.requests
+    assert sent == request
     uid = sent["link_id"]
     assert trial.links.entry(uid)["state"] == "pending"
     trial.patients["patient-1"].update(legal_name=synthetic_legal_name(corrected=True), revision="rev-2")
     trial.version += 1
     with patch.object(chart, "exchange", side_effect=AssertionError("second link request")):
-        reopen()
+        if create:
+            reopen()
+        else:
+            button("Check latest request").click()
         compare_again()
         # An edit while staff compare must invalidate the opaque approval.
         trial.patients["patient-1"]["revision"] = "rev-3"
@@ -230,7 +254,7 @@ def exercise_recovery(browser, fixture, width, *, create):
     assert not db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchone()
     assert not errors
     page.close()
-    print(width, sent["payload"]["mode"], "lost reply, stale comparison, original link, signer, one update passed")
+    print(width, sent["payload"]["mode"], "same-ticket retry, lost reply, stale comparison, original link, signer, one update passed")
 
 
 def exercise_delivery(browser, trial, width):

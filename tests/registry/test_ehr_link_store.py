@@ -14,53 +14,24 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from open_practice.ehr_contract import EhrRefusal
-from open_practice.ehr_store import _EXTRA
-from open_practice.registry.ehr_link import DIGEST, RevisionRejected
+from open_practice.registry import ehr_staff
+from open_practice.registry.ehr_link import RevisionRejected
 from open_practice.registry.ehr_link_store import SiteLinkJournal
 from open_practice.registry.transport import ApiFault
-from ehr_link_fixture import ChartDouble, LinkTrial
-
-
-class Cursor(sqlite3.Cursor):
-    def execute(self, sql, values=()):
-        if sql.startswith("SET TRANSACTION"):
-            return self
-        sql = sql.replace("START TRANSACTION", "BEGIN IMMEDIATE").replace(" FOR UPDATE", "")
-        sql = sql.replace("ON DUPLICATE KEY UPDATE pair=pair", "ON CONFLICT(pair) DO NOTHING")
-        return super().execute(sql.replace("%s", "?"), values)
-
-
-class Database(sqlite3.Connection):
-    def cursor(self):
-        return super().cursor(Cursor)
+from ehr_link_fixture import ChartDouble
+from ehr_journal_fixture import Cursor, journal_site
 
 
 @skipUnless(os.getenv("RATIFIED_PATIENT_LINK_SCHEMA"), "requires the ratified patient-link schema")
 class NativeJournalTests(TestCase):
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
-        self.trial = LinkTrial(folder, os.environ["RATIFIED_PATIENT_LINK_SCHEMA"])
-        self.trial.close()
-        self.path = folder / "practice.sqlite"
-        db = sqlite3.connect(self.path)
-        self.addCleanup(db.close)
-        self.db = db
-        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox",
-                     "patient_update_receipt", "patient_review_receipt", "patient_correction", "control", "revoked"):
-            ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
-            ddl = ddl.replace(",\n        KEY(link_id,state), KEY(route_key,state,raised,due)", "")
-            db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
+        self.trial, self.db, self.key, self.site = self.enterContext(journal_site(folder))
+        self.cfg = self.site.conf["ehr_exchange"]
         self.peer = self.trial.chart
         self.route = self.peer.route
-        self.key = token_bytes(32)
-        self.cfg = dict(role="practice", tenant="synthetic", local_site="practice.example", peer_site="chart.example",
-                        practice=self.route.practice_issuer, chart=self.route.ehr_issuer, patient_link_pin=DIGEST,
-                        operators={}, integration_user="integration", link_key=token_bytes(32).hex(),
-                        transport_key=token_bytes(32).hex())
-        self.site = SimpleNamespace(conf={"ehr_exchange": self.cfg, "registry_ehr_journal_key": self.key.hex()}, local=SimpleNamespace(site="practice.example"),
-                                    db=SimpleNamespace(get_connection=lambda: Database(self.path)))
-        self.enterContext(patch.dict(sys.modules, frappe=self.site))
-        self.open_site()
+        self.journal = self.trial.links
+        self.service = self.trial.service()
 
     def open_site(self):
         self.trial.links = SiteLinkJournal(self.route, key=self.key)
@@ -1668,7 +1639,6 @@ class NativeJournalTests(TestCase):
         return uid, notice
 
     def _receive_review(self, notice, *, access=None):
-        from open_practice.registry import ehr_staff
         from open_practice.registry.ehr_hold_store import SiteReviews
 
         # Exercise the same decision and SQL journal. site_ehr_link tests
@@ -1698,7 +1668,6 @@ class NativeJournalTests(TestCase):
 
     def test_native_public_review_entry_uses_the_site_boundary(self):
         uid, notice = self._decision("reject")
-        from open_practice.registry import ehr_staff
 
         with patch.object(ehr_staff, "review_transaction", side_effect=EhrRefusal) as native:
             with self.assertRaises(EhrRefusal):

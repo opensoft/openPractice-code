@@ -92,4 +92,166 @@ void main() {
     expect(find.text('OC-1'), findsNothing);
     expect(find.textContaining('patient-2'), findsOneWidget);
   });
+
+  http.Response success(Record result) => http.Response(
+    jsonEncode({
+      'message': {'status': 'ok', 'result': result},
+    }),
+    200,
+  );
+
+  final recovered = {
+    'practice': patient,
+    'ehr': {...patient, 'name': 'Synthetic Chart'},
+    'ehr_issuer': 'chart-test',
+    'mode': 'comparison_required',
+    'comparison': 'new-ticket',
+  };
+
+  testWidgets('recover the saved request without reusing the typed chart ID', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final bodies = <Record>[];
+    final api = RegistryApi(
+      MockClient((request) async {
+        calls.add(request.url.path.split('.').last);
+        bodies.add(jsonDecode(request.body)['request'] as Record);
+        return switch (calls.length) {
+          1 => success({'status': 'pending'}),
+          2 => success({'status': 'comparison_required'}),
+          3 => success(recovered),
+          _ => success({'status': 'active'}),
+        };
+      }),
+      'synthetic',
+    );
+    await tester.pumpWidget(widget(api, 'patient-1'));
+    await tester.enterText(find.byType(TextField), 'UNRELATED-ID');
+    final check = find.text('Check latest request');
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('still pending'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('Create a new openChart patient'), findsNothing);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(find.text('UNRELATED-ID'), findsNothing);
+    expect(find.text('Synthetic Patient'), findsOneWidget);
+    expect(find.text('Synthetic Chart'), findsOneWidget);
+    final confirm = find.widgetWithText(FilledButton, 'Confirm link');
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.byType(Checkbox));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(confirm);
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(find.text('Patient linked'), findsOneWidget);
+    expect(find.text('Synthetic Chart'), findsNothing);
+    expect(calls, [
+      'reconcile_ehr_link',
+      'reconcile_ehr_link',
+      'compare_recovered_ehr_link',
+      'confirm_recovered_ehr_link',
+    ]);
+    expect(bodies, [
+      for (var i = 0; i < 3; ++i) {'patient_id': 'patient-1'},
+      {'comparison': 'new-ticket', 'confirmed': true},
+    ]);
+  });
+
+  testWidgets(
+    'a stale recheck discards the ticket and needs another comparison',
+    (tester) async {
+      final api = RegistryApi(
+        MockClient((request) async {
+          return switch (request.url.path.split('.').last) {
+            'reconcile_ehr_link' => success({'status': 'comparison_required'}),
+            'compare_recovered_ehr_link' => success(recovered),
+            'confirm_recovered_ehr_link' => http.Response(
+              '{"message":{"code":"refresh_search"}}',
+              409,
+            ),
+            _ => throw StateError('Unexpected operation'),
+          };
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      final check = find.text('Check latest request');
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      final confirm = find.widgetWithText(FilledButton, 'Confirm link');
+      await tester.ensureVisible(confirm);
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic Chart'), findsNothing);
+      expect(find.text('Create a new openChart patient'), findsNothing);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Synthetic Patient'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      expect(check, findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a patient switch while checking the receipt stops the next read',
+    (tester) async {
+      final pending = Completer<http.Response>();
+      var calls = 0;
+      final api = RegistryApi(
+        MockClient((_) {
+          calls++;
+          return pending.future;
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      await tester.tap(find.text('Check latest request'));
+      await tester.pump();
+      await tester.pumpWidget(widget(api, 'patient-2'));
+      pending.complete(success({'status': 'comparison_required'}));
+      await tester.pumpAndSettle();
+      expect(calls, 1);
+      expect(find.textContaining('patient-2'), findsOneWidget);
+    },
+  );
+
+  testWidgets('a late denial removes the recovered comparison', (tester) async {
+    final late = Completer<http.Response>();
+    final api = RegistryApi(
+      MockClient((request) async {
+        return switch (request.url.path.split('.').last) {
+          'read_patient' => late.future,
+          'reconcile_ehr_link' => success({'status': 'comparison_required'}),
+          'compare_recovered_ehr_link' => success(recovered),
+          _ => throw StateError('Unexpected operation'),
+        };
+      }),
+      'synthetic',
+      timeout: const Duration(seconds: 1),
+    );
+    await tester.pumpWidget(widget(api, 'patient-1'));
+    final request = expectLater(
+      api.call('read_patient', {'patient_id': 'patient-1'}),
+      throwsA(isA<RegistryFailure>()),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    await request;
+    await tester.tap(find.text('Check latest request'));
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic Chart'), findsOneWidget);
+    late.complete(http.Response('', 403));
+    await tester.pumpAndSettle();
+    expect(find.text('Synthetic Chart'), findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.textContaining('access ended'), findsOneWidget);
+  });
 }

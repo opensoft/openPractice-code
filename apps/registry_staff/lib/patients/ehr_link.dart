@@ -22,9 +22,115 @@ class _EhrLinkState extends State<EhrLink> {
   bool checked = false;
   bool busy = false;
 
+  bool checkOnly = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _watchAccess(widget.api);
+  }
+
+  void _watchAccess(RegistryApi api) {
+    api.lateAccessLoss.then((failure) {
+      if (mounted && widget.api == api) {
+        setState(() => _endSession(failure));
+      }
+    });
+  }
+
+  void _endSession(RegistryFailure failure) {
+    reset();
+    target.clear();
+    outcome = failure.message;
+  }
+
+  void _showReceipt(Record result) {
+    reset();
+    target.clear();
+    if (result['status'] == 'pending') {
+      checkOnly = true;
+      error = 'The request is still pending. Check again later.';
+      return;
+    }
+    outcome = switch (result['status']) {
+      'active' => 'Patient linked',
+      'identity_review' => 'Identity review required',
+      'refused' => 'Link refused',
+      'revoked' || 'superseded' => 'This link is no longer active',
+      _ => 'The link status is unavailable',
+    };
+  }
+
+  Future<void> checkLatest() async {
+    if (busy || outcome != null) return;
+    final attempt = ++generation;
+    final patient = {'patient_id': widget.patientId};
+    setState(() {
+      target.clear();
+      checked = false;
+      view = null;
+      error = null;
+      busy = true;
+    });
+    try {
+      final receipt = await widget.api.call('reconcile_ehr_link', patient);
+      if (!mounted || generation != attempt) return;
+      if (receipt['status'] != 'comparison_required') {
+        setState(() => _showReceipt(receipt));
+        return;
+      }
+      // Read the original chart through its saved binding. Never use a
+      // chart ID from the search field or repeat the initial link request.
+      checkOnly = true;
+      final result = await widget.api.call(
+        'compare_recovered_ehr_link',
+        patient,
+      );
+      if (!mounted || generation != attempt) return;
+      if (result['mode'] != 'comparison_required' ||
+          result['comparison'] is! String ||
+          result['practice'] is! Record ||
+          result['ehr'] is! Record) {
+        throw const RegistryFailure('The current comparison is unavailable.');
+      }
+      setState(() {
+        busy = false;
+        view = result;
+      });
+    } on RegistryFailure catch (failure) {
+      if (!mounted || generation != attempt) return;
+      setState(() => _failure(failure));
+    }
+  }
+
+  void _failure(RegistryFailure failure) {
+    busy = false;
+    if (failure.accessLost) {
+      _endSession(failure);
+    } else if (checkOnly) {
+      view = null;
+      checked = false;
+      error = switch (failure.code) {
+        'refresh_search' =>
+          'The records changed. Check the latest request and compare again.',
+        'action_held' => 'The link needs review. It has not been confirmed.',
+        _ => failure.message,
+      };
+    } else if (failure.code == 'refresh_search' ||
+        failure.code == 'not_found') {
+      reset();
+      error =
+          'The comparison is no longer available. Check the ID and compare again.';
+    } else {
+      // The original ticket is still usable if the chart has no receipt.
+      error = failure.message;
+    }
+  }
+
   @override
   void didUpdateWidget(EhrLink oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.api != oldWidget.api) _watchAccess(widget.api);
     if (widget.patientId != oldWidget.patientId ||
         widget.api != oldWidget.api) {
       reset();
@@ -40,6 +146,7 @@ class _EhrLinkState extends State<EhrLink> {
 
   void reset() {
     generation++;
+    checkOnly = false;
     view = null;
     error = null;
     outcome = null;
@@ -51,7 +158,7 @@ class _EhrLinkState extends State<EhrLink> {
     if (busy || outcome != null) return;
     final comparison = view;
     final confirming = comparison != null;
-    if (confirming && !checked) return;
+    if (confirming && !checked || !confirming && checkOnly) return;
     final id = target.text.trim();
     if (!confirming && !create && id.isEmpty) {
       setState(() => error = 'Enter the patient ID from openChart.');
@@ -64,7 +171,11 @@ class _EhrLinkState extends State<EhrLink> {
     });
     try {
       final result = await widget.api.call(
-        confirming ? 'confirm_ehr_link' : 'preview_ehr_link',
+        !confirming
+            ? 'preview_ehr_link'
+            : checkOnly
+            ? 'confirm_recovered_ehr_link'
+            : 'confirm_ehr_link',
         confirming
             ? {'comparison': comparison['comparison'], 'confirmed': true}
             : {
@@ -75,38 +186,16 @@ class _EhrLinkState extends State<EhrLink> {
       );
       if (!mounted || generation != attempt) return;
       setState(() {
-        reset();
         if (confirming) {
-          target.clear();
-          outcome = switch (result['status']) {
-            'active' => 'Patient linked',
-            'identity_review' => 'Identity review required',
-            'refused' => 'Link refused',
-            _ => 'Check the link status before retrying',
-          };
+          _showReceipt(result);
         } else {
+          reset();
           view = result;
         }
       });
     } on RegistryFailure catch (failure) {
       if (!mounted || generation != attempt) return;
-      setState(() {
-        busy = false;
-        if (failure.accessLost) {
-          reset();
-          target.clear();
-          outcome = failure.message;
-        } else if (failure.code == 'refresh_search' ||
-            failure.code == 'not_found') {
-          reset();
-          error =
-              'The comparison is no longer available. Check the ID and compare again.';
-        } else {
-          // Keep the same ticket on an ambiguous delivery. A retry must never
-          // mint a second link or create a second clinical patient.
-          error = failure.message;
-        }
-      });
+      setState(() => _failure(failure));
     }
   }
 
@@ -114,14 +203,16 @@ class _EhrLinkState extends State<EhrLink> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final comparison = view;
-    final existing = comparison?['mode'] == 'link_existing';
+    final existing = checkOnly || comparison?['mode'] == 'link_existing';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
           outcome ??
               (comparison == null
-                  ? 'Link a patient'
+                  ? checkOnly
+                        ? 'Check a link request'
+                        : 'Link a patient'
                   : existing
                   ? 'Compare records'
                   : 'Create a clinical record'),
@@ -130,7 +221,7 @@ class _EhrLinkState extends State<EhrLink> {
           ),
         ),
         const SizedBox(height: 12),
-        if (outcome == null && comparison == null) ...[
+        if (outcome == null && comparison == null && !checkOnly) ...[
           Text('Select the openChart record for patient ${widget.patientId}.'),
           const SizedBox(height: 20),
           TextField(
@@ -164,7 +255,11 @@ class _EhrLinkState extends State<EhrLink> {
           _Records(
             comparison,
             widget.patientId,
-            existing ? target.text.trim() : null,
+            checkOnly
+                ? 'Original chart'
+                : existing
+                ? target.text.trim()
+                : null,
           ),
           const SizedBox(height: 12),
           CheckboxListTile(
@@ -189,12 +284,23 @@ class _EhrLinkState extends State<EhrLink> {
                 child: Text(existing ? 'Confirm link' : 'Create and link'),
               ),
               TextButton(
-                onPressed: busy ? null : () => setState(reset),
+                onPressed: busy
+                    ? null
+                    : () => setState(() {
+                        final recovered = checkOnly;
+                        reset();
+                        checkOnly = recovered;
+                      }),
                 child: const Text('Cancel'),
               ),
             ],
           ),
         ],
+        if (outcome == null && (comparison == null || error != null))
+          TextButton(
+            onPressed: busy ? null : checkLatest,
+            child: const Text('Check latest request'),
+          ),
         if (busy) const LinearProgressIndicator(),
         if (error != null)
           Padding(

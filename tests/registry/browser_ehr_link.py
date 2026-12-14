@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
+from ehr_journal_fixture import journal_site
+from open_practice.registry.ehr_link_store import SiteLinkJournal
 from ehr_link_fixture import LinkTrial, synthetic_legal_name
 from ehr_correction_fixture import CorrectionTrial
 from ehr_publication_fixture import PublicationChart, PublicationTrial
@@ -55,7 +57,13 @@ def intercept(route, trial):
     elif path == API + "reassert_ehr_birth_date":
         handle = trial.publisher().reviews.reassert
     else:
-        handle = {"preview_ehr_link": service.preview, "confirm_ehr_link": service.confirm}[path.removeprefix(API)]
+        handle = {
+            "preview_ehr_link": service.preview,
+            "confirm_ehr_link": service.confirm,
+            "reconcile_ehr_link": service.reconcile,
+            "compare_recovered_ehr_link": service.compare_recovered,
+            "confirm_recovered_ehr_link": service.confirm_recovered,
+        }[path.removeprefix(API)]
     try:
         message = {"status": "ok", "result": handle(body)}
         status = 200
@@ -81,12 +89,14 @@ def exercise(browser, trial, width):
 
     original = "Synthetic-Ana Synthetic-María Synthetic-Example"
 
-    def compare(*, held=False, requests=0):
+    def compare(*, retained=False, held=False, requests=0):
         target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
         target.click()
         expect(target).to_be_focused()
         expect(target).to_have_attribute("autocomplete", "off")
-        target.fill("OC-1")
+        if not retained:
+            expect(target).to_have_value("")
+            target.fill("OC-1")
         expect(target).to_have_value("OC-1")
         button("Compare records").click()
         expect(page.locator('flt-text-editing-host form [autocomplete="on"]')).to_have_count(0)
@@ -109,11 +119,11 @@ def exercise(browser, trial, width):
 
     compare()
     button("Cancel").click()
-    compare()
+    compare(retained=True)
     trial.patients["patient-1"]["revision"] = "revision-b"
     sign()
     expect(page.locator("flt-semantics").get_by_text("The comparison is no longer available.", exact=False)).to_be_visible()
-    compare()
+    compare(retained=True)
     pending = page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)
     exchange = trial.chart.exchange
 
@@ -141,6 +151,86 @@ def exercise(browser, trial, width):
     assert not errors
     page.close()
     print(width, "side by side, cancel, stale comparison, lost reply, changed chart held, one signed link, durable readback passed")
+
+
+def exercise_recovery(browser, fixture, width, *, create):
+    """Lose a chart reply, edit locally, reload twice and use the durable signer decision."""
+    trial, db, key, _ = fixture
+    chart = trial.chart
+    original_exchange = chart.exchange
+    page = browser.new_page(viewport={"width": width, "height": 820}, service_workers="block")
+    page.set_default_timeout(10000)
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.route("**/*", lambda route: intercept(route, trial))
+    page.goto(ORIGIN + ROOT)
+
+    def button(label):
+        return page.get_by_role("button", name=label, exact=True)
+
+    def lose_reply(message, **kwargs):
+        original_exchange(message, **kwargs)
+        raise TimeoutError()
+
+    def reopen():
+        trial.links = SiteLinkJournal(chart.route, key=key)
+        page.reload()
+        button("Check latest request").click()
+
+    def compare_again():
+        expect(page.get_by_text("Synthetic-Ana Synthetic-María Synthetic-Corrected", exact=True)).to_be_visible()
+        expect(page.get_by_text("Synthetic-Ana Synthetic-María Synthetic-Example", exact=True)).to_be_visible()
+        expect(button("Confirm link")).to_be_disabled()
+        expect(button("Create a new openChart patient")).to_have_count(0)
+        expect(page.get_by_role("textbox")).to_have_count(0)
+        assert trial.links.entry(uid)["state"] == "comparison_required"
+        assert not db.execute("SELECT 1 FROM ehr_patient_link_outbox").fetchone()
+
+    if create:
+        button("Create a new openChart patient").click()
+    else:
+        target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
+        target.click()
+        target.fill("OC-1")
+        expect(target).to_have_value("OC-1")
+        button("Compare records").click()
+    page.get_by_role("checkbox").click()
+    with patch.object(chart, "exchange", lose_reply):
+        button("Create and link" if create else "Confirm link").click()
+        expect(page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)).to_be_visible()
+    sent, = chart.requests
+    uid = sent["link_id"]
+    assert trial.links.entry(uid)["state"] == "pending"
+    trial.patients["patient-1"].update(legal_name=synthetic_legal_name(corrected=True), revision="rev-2")
+    trial.version += 1
+    with patch.object(chart, "exchange", side_effect=AssertionError("second link request")):
+        reopen()
+        compare_again()
+        # An edit while staff compare must invalidate the opaque approval.
+        trial.patients["patient-1"]["revision"] = "rev-3"
+        page.get_by_role("checkbox").click()
+        button("Confirm link").click()
+        expect(page.locator("flt-semantics").get_by_text("The records changed.", exact=False)).to_be_visible()
+        expect(page.get_by_role("checkbox")).to_have_count(0)
+        reopen()
+        compare_again()
+        page.get_by_role("checkbox").click()
+        button("Confirm link").click()
+        expect(page.get_by_text("Patient linked", exact=True)).to_be_visible()
+        stored = trial.links.entry(uid)
+        assert stored["recovered"] and stored["state"] == "active"
+        assert stored["recheck"]["actor"] == trial.grant.roster_id
+        assert stored["result_id"] == chart.replies[sent["message_id"]][1]["message_id"]
+        reopen()
+        expect(page.get_by_text("Patient linked", exact=True)).to_be_visible()
+        assert trial.links.entry(uid) == stored
+    assert len(chart.requests) == len(chart.links) == 1 and len(chart.patients) == 1 + int(create)
+    assert db.execute("SELECT message_id,link_id,ordinal FROM ehr_patient_link_outbox").fetchall() == [
+        (stored["recheck"]["update_id"], uid, trial.version)]
+    assert not db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchone()
+    assert not errors
+    page.close()
+    print(width, sent["payload"]["mode"], "lost reply, stale comparison, original link, signer, one update passed")
 
 
 def exercise_delivery(browser, trial, width):
@@ -289,6 +379,9 @@ if __name__ == "__main__":
                     exercise(browser, fixture, size)
                 finally:
                     fixture.close()
+            for create in (False, True):
+                with TemporaryDirectory() as temp, journal_site(Path(temp)) as fixture:
+                    exercise_recovery(browser, fixture, size, create=create)
             with TemporaryDirectory() as temp:
                 delivery = PublicationTrial(Path(temp), os.environ["RATIFIED_PATIENT_LINK_SCHEMA"])
                 try:

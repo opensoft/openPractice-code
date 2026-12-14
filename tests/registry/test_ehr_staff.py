@@ -10,7 +10,7 @@ from open_practice.ehr_store import _EXTRA
 from open_practice.registry.ehr_staff import _clean, _version
 from open_practice.registry.tokens import RegistryTokens
 from open_practice.registry.transport import ApiFault
-from test_ehr_link_store import Database
+from ehr_journal_fixture import Database
 
 
 class ProjectionTests(TestCase):

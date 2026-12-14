@@ -147,6 +147,10 @@ class _StaffLinks(PatientLinks):
                            subjects=[approval["patient"], approval["link_id"]])
         audit.commit_and_anchor(self.route.practice_id)
 
+    def _verify_retry(self, actor, patient_id):
+        # _locked_patient rechecks the original signer and both grants.
+        self._locked_patient(patient_id)
+
     def _verify_recovery(self, actor, selection, chart, digest):
         # The staff comparison already rechecks the observed projection
         # under lock. Do not open another audit transaction before commit.
@@ -209,3 +213,11 @@ def confirm(request, *, route, peer, key):
 def reconcile(request, *, route, peer, key):
     """Read a stored result from the configured peer. Never accept a browser reply."""
     return _run(PatientLinks.reconcile, request, route=route, peer=peer, key=key)
+
+
+def compare_recovered(request, *, route, peer, key):
+    return _run(PatientLinks.compare_recovered, request, route=route, peer=peer, key=key)
+
+
+def confirm_recovered(request, *, route, peer, key):
+    return _run(PatientLinks.confirm_recovered, request, route=route, peer=peer, key=key)

@@ -295,6 +295,15 @@ class ChartDouble:
         with self.exchange_lock:
             return self._exchange(message, if_match)
 
+    def linked_demographics(self, patient_id, link_id, target):
+        """Read both references and the chart from a single synthetic peer state."""
+        with self.exchange_lock:
+            expected = ClinicalLink(link_id, (self.route.practice_issuer, "openpractice", patient_id),
+                                    (self.route.ehr_issuer, "openchart", target))
+            if self.links.get(link_id) != expected:
+                raise EhrRefusal()
+            return self.demographics(patient_id, target)
+
     def read_result(self, patient_id, link_id, message_id):
         """Simulate authenticated replay from the peer's existing results only."""
         with self.exchange_lock:

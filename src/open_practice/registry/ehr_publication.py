@@ -47,6 +47,21 @@ def _check_ack(message, sent):
     return body
 
 
+def demographic_message(row, snapshot, version, changed, actor_ref, *, source="staff", reason=None, request_id=None):
+    if reason is None:
+        reason = "status_change" if "administrative_status" in changed else "staff_correction"
+    body = {
+        "demographic_version": version, "changed_fields": changed,
+        "identity_significant": bool(set(IDENTITY_FIELDS).intersection(changed)),
+        "provenance": {"actor_ref": actor_ref, "source": source, "reason": reason},
+        "snapshot": snapshot,
+    }
+    if request_id:
+        body["correction_request_id"] = request_id
+        body["provenance"]["reason"] = "correction_request_accepted"
+    return _message(row, UPDATED, body)
+
+
 class Publications:
     """Internal registry transaction and background dispatch, never a browser-supplied snapshot."""
 
@@ -112,18 +127,8 @@ class Publications:
 
     def _enqueue(self, row, snapshot, version, changed, actor_ref, *, source="staff", reason=None, cause="",
                  request_id=None):
-        if reason is None:
-            reason = "status_change" if "administrative_status" in changed else "staff_correction"
-        body = {
-            "demographic_version": version, "changed_fields": changed,
-            "identity_significant": bool(set(IDENTITY_FIELDS).intersection(changed)),
-            "provenance": {"actor_ref": actor_ref, "source": source, "reason": reason},
-            "snapshot": snapshot,
-        }
-        if request_id:
-            body["correction_request_id"] = request_id
-            body["provenance"]["reason"] = "correction_request_accepted"
-        message = _message(row, UPDATED, body)
+        message = demographic_message(row, snapshot, version, changed, actor_ref, source=source, reason=reason,
+                                      request_id=request_id)
         try:
             _validate(load_validator(self.links.schema_path, DIGEST), message, UPDATED)
         except EhrRefusal:

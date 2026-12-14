@@ -172,25 +172,40 @@ class PatientLinks:
             raise EhrRefusal()
         return load_validator(self.schema_path, DIGEST)
 
-    def _projection(self, selection):
-        patient_id = selection["patient_id"]
+    def _patient_record(self, patient_id):
         patient, version = self.patient(self.route.practice_id, patient_id)
         if (patient["practice_id"] != self.route.practice_id or patient["office_id"] != self.route.office_id
                 or patient["patient_id"] != patient_id or patient["active"] is not True):
             raise RegistryAccessDenied("Registry access denied.")
+        return patient, version
+
+    def _projection(self, selection):
+        patient, version = self._patient_record(selection["patient_id"])
         if type(version) is not int or version < 1:
             raise EhrRefusal()
         return patient, version, self.snapshot(patient)
 
-    def _chart(self, selection):
+    def _chart(self, selection, *, linked=None):
         patient_id = selection["patient_id"]
         target = selection.get("ehr_patient_id")
-        chart = call_peer(self.peer.demographics, patient_id, target) if target else None
+        if linked is None:
+            chart = call_peer(self.peer.demographics, patient_id, target) if target else None
+        else:
+            lookup = getattr(self.peer, "linked_demographics", None)
+            if not callable(lookup) or not target:
+                raise EhrRefusal()
+            chart = call_peer(lookup, patient_id, linked, target)
         if target and (not isinstance(chart, dict) or chart.get("id") != target
                        or chart.get("issuer") != self.route.ehr_issuer or chart.get("namespace") != "openchart"
                        or not chart.get("revision") or not chart.get("name")
                        or "birth_date" not in chart or "administrative_sex" not in chart):
             raise EhrRefusal()
+        if target:
+            for key in ("name", "birth_date", "administrative_sex"):
+                if chart[key] is not None and not isinstance(chart[key], str):
+                    raise EhrRefusal()
+            if not chart["name"].strip() or type(chart["revision"]) not in (str, int):
+                raise EhrRefusal()
         return deepcopy(chart)
 
     def _read(self, selection):
@@ -221,8 +236,11 @@ class PatientLinks:
         snapshot, version, chart, fingerprint = self._read(selection)
         self._verify_comparison(actor, selection["patient_id"])
         ticket = self._comparison(selection, fingerprint, snapshot, version, actor)
+        return self._view(ticket, selection["mode"], snapshot, chart)
+
+    def _view(self, ticket, mode, snapshot, chart):
         return {
-            "comparison": ticket, "mode": selection["mode"], "practice": _display(snapshot),
+            "comparison": ticket, "mode": mode, "practice": _display(snapshot),
             "ehr": {k: chart[k] for k in ("name", "birth_date", "administrative_sex")} if chart else None,
             "ehr_issuer": self.route.ehr_issuer,
         }
@@ -390,3 +408,61 @@ class PatientLinks:
         with self.journal.transaction():
             self._verify_recovery(actor, selection, chart, digest)
             return self.journal.reconcile(approval, actor, reply, state, digest)
+
+    def compare_recovered(self, request):
+        """Show both current records for an already linked, locally held result."""
+        closed_fields(request, {"patient_id"})
+        return self._recompare(opaque_id(request["patient_id"]), self._actor(), None)
+
+    def confirm_recovered(self, request):
+        closed_fields(request, {"comparison", "confirmed"})
+        if request["confirmed"] is not True:
+            raise ApiFault(400, "invalid_request")
+        actor = self._actor()
+        ticket = self.tokens.open(request["comparison"], "ehr_link_recheck", [asdict(self.route), asdict(actor)])
+        return self._recompare(ticket["patient_id"], actor, ticket)
+
+    def _verify_retry(self, actor, patient_id):
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        self._patient_record(patient_id)
+
+    def _recompare(self, patient_id, actor, ticket):
+        self._recovery_admission(actor, patient_id)
+        with self.journal.transaction():
+            if ticket is not None:
+                # A saved decision needs current access, but reading it must
+                # not advance a projection or record a new comparison.
+                self._verify_retry(actor, patient_id)
+            row = self.journal.recheck_reference(patient_id, actor, ticket)
+            if row["state"] == "active":
+                return self.journal.receipt(row["link_id"])
+        selection = dict(patient_id=patient_id, mode="link_existing", ehr_patient_id=row["target"]["value"])
+        current = self._projection(selection)
+        _, version, snapshot = current
+        self._recovery_admission(actor, patient_id)
+        # Only use the original peer binding. A concurrent decision or a
+        # revocation can arrive while we prepare the current projection.
+        with self.journal.transaction():
+            self._verify_recovery(actor, selection, None, None)
+            current_row = self.journal.recheck_reference(patient_id, actor, ticket, original=row)
+            if current_row["state"] == "active":
+                return self.journal.receipt(current_row["link_id"])
+        chart = self._chart(selection, linked=row["link_id"])
+        validator = self._recovery_admission(actor, patient_id)
+        fingerprint = self._fingerprint(selection, *current, chart)
+        with self.journal.transaction():
+            self._verify_recovery(actor, selection, chart, fingerprint)
+            latest = self.journal.recheck_reference(patient_id, actor, ticket, original=row)
+            if ticket is not None:
+                if latest["state"] == "active":
+                    return self.journal.receipt(latest["link_id"])
+                if fingerprint != ticket["fingerprint"]:
+                    raise ApiFault(409, "refresh_search")
+                if not chart["birth_date"] or chart["birth_date"] != snapshot["birth_date"]:
+                    raise ApiFault(409, "action_held")
+                return self.journal.confirm_recovered(latest, ticket, actor, version, snapshot, validator)
+        content = dict(patient_id=patient_id, link_id=row["link_id"], binding=row["binding"],
+                       reply_digest=row["reply_digest"], fingerprint=fingerprint, decision_id=str(uuid4()))
+        handle = self.tokens.seal("ehr_link_recheck", [asdict(self.route), asdict(actor)], content)
+        return self._view(handle, "comparison_required", snapshot, chart)

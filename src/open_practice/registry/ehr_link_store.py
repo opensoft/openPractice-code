@@ -33,7 +33,7 @@ def _now():
 
 
 class SiteLinkJournal:
-    """Initial approvals, correlation and coded results only. Never store a snapshot."""
+    """Keep decisions snapshot-free. Encrypt queued updates separately."""
 
     def __init__(self, route, *, key):
         self.route = route
@@ -185,6 +185,7 @@ class SiteLinkJournal:
                    channel=self.channel, site=self.site,
                    message_id=sent["message_id"], issued_at=sent["issued_at"], binding=binding,
                    comparison=digest, actor=actor.roster_id, confirmed_at=_now(), state="pending",
+                   field_keys=self._field_keys(sent["payload"]["snapshot"]),
                    subject=sent["subject"], signer=self._index("signer", asdict(actor)),
                    mode=sent["payload"]["mode"], version=sent["payload"]["demographic_version"])
         self.cursor.execute(
@@ -257,14 +258,14 @@ class SiteLinkJournal:
         self.cursor.execute("DELETE FROM ehr_patient_link_hold WHERE target_key=%s AND link_id=%s", (target_key, held[0]))
         return False
 
-    def _conflicts(self, patient_key, target_key):
+    def _active_conflicts(self, patient_key, target_key):
         self.cursor.execute(
             "SELECT link_id,active_target FROM ehr_patient_link WHERE pair=%s "
             "AND (active_target=%s OR active_patient=%s)",
             (self.pair, target_key, patient_key),
         )
         rows = self.cursor.fetchall()
-        active = {target_key} if self._held_target(target_key) else set()
+        active = set()
         for uid, target in rows:
             if self._revoked(uid):
                 # Keep the original decision, releasing only its unique slots.
@@ -274,6 +275,12 @@ class SiteLinkJournal:
                 )
             else:
                 active.add(target)
+        return active
+
+    def _conflicts(self, patient_key, target_key):
+        active = self._active_conflicts(patient_key, target_key)
+        if self._held_target(target_key):
+            active.add(target_key)
         return active
 
     def recovery_reference(self, patient_id, actor):
@@ -330,3 +337,81 @@ class SiteLinkJournal:
                 row.update(state="comparison_required", reason="comparison_changed")
         self._finish(row, result_key, target_key)
         return self.receipt(row["link_id"])
+
+    def _field_keys(self, snapshot):
+        return {self._index("field-name", name): self._index("original-field", [name, value])
+                for name, value in snapshot.items()}
+
+    def recheck_reference(self, patient_id, actor, ticket, *, original=None):
+        """Only the original signer's recovered success can be re-compared."""
+        row = self.recovery_reference(patient_id, actor)
+        _check(row.get("recovered") and row.get("peer_result") == "linked" and row.get("target"))
+        for proof in (ticket, original):
+            if proof is not None:
+                _check(all(proof[k] == row[k] for k in ("link_id", "binding", "reply_digest")))
+        if row["state"] == "active" and ticket and row.get("recheck", {}).get("decision_id") == ticket["decision_id"]:
+            return row
+        _check(row["state"] == "comparison_required" and row["reason"] == "comparison_changed")
+        key = self._index("target", row["target"])
+        self.cursor.execute("SELECT link_id FROM ehr_patient_link_hold WHERE target_key=%s", (key,))
+        held = self.cursor.fetchone()
+        _check(held and held[0] == row["link_id"])
+        return row
+
+    def _queue_republication(self, row, actor, version, snapshot, validator):
+        from .ehr_link import _validate
+        from .ehr_publication import UPDATED, demographic_message
+        from .ehr_resumption import REPUBLISH
+
+        previous = row.get("field_keys")
+        _check(previous and version >= row["version"])
+        fields = self._field_keys(snapshot)
+        names = {self._index("field-name", field): field
+                 for field in validator.schema["$defs"]["demographicField"]["enum"]}
+        keys = fields.keys() | previous.keys()
+        _check(keys <= names.keys())
+        changed = sorted(names[k] for k in keys if fields.get(k) != previous.get(k))
+        if version == row["version"]:
+            _check(not changed)
+            return None
+        patient = row["subject"]["openpractice_patient"]
+        target = row["target"]
+        refs = dict(link_id=row["link_id"], practice_issuer=patient["issuer"], practice_namespace=patient["namespace"],
+                    patient=patient["value"], ehr_issuer=target["issuer"], ehr_namespace=target["namespace"],
+                    target=target["value"])
+        message = demographic_message(refs, snapshot, version, changed, actor.roster_id, reason=REPUBLISH)
+        _validate(validator, message, UPDATED)
+        self.cursor.execute(
+            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed) VALUES(%s,%s,%s,%s)",
+            (message["message_id"], row["link_id"], version, self._seal(message)),
+        )
+        return message["message_id"]
+
+    def confirm_recovered(self, row, ticket, actor, version, snapshot, validator):
+        # The registry snapshot and grants stay locked until the pair commits.
+        _check(self.locked)
+        uid = row["link_id"]
+        # Share the lock used by ehr_links.revoke and receive whenever the
+        # channel is provisioned. The isolated registry may be unbound.
+        self.cursor.execute("SELECT pair FROM ehr_control WHERE pair=%s FOR UPDATE", (self.channel,))
+        self.cursor.fetchone()
+        _check(row["state"] == "comparison_required" and not self._revoked(uid))
+        patient = self._index("patient", row["patient"])
+        target = self._index("target", row["target"])
+        _check(not self._active_conflicts(patient, target))
+        update = self._queue_republication(row, actor, version, snapshot, validator)
+        row.update(state="active", recheck=dict(
+            decision_id=ticket["decision_id"], actor=actor.roster_id, confirmed_at=_now(),
+            comparison=ticket["fingerprint"], version=version, update_id=update,
+        ))
+        self.cursor.execute(
+            "UPDATE ehr_patient_link SET state='active',evidence=%s,active_patient=%s,active_target=%s "
+            "WHERE pair=%s AND link_id=%s AND state='comparison_required'",
+            (self._seal(row), patient, target, self.pair, uid),
+        )
+        _check(self.cursor.rowcount == 1)
+        self.cursor.execute("DELETE FROM ehr_patient_link_hold WHERE target_key=%s AND link_id=%s", (target, uid))
+        _check(self.cursor.rowcount == 1 and not self._revoked(uid))
+        receipt = self.receipt(uid)
+        _check(receipt and receipt["status"] == "active")
+        return receipt

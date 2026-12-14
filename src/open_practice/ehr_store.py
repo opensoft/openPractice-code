@@ -34,6 +34,8 @@ _EXTRA = {
     "registry_link_index": """patient_key CHAR(64) NOT NULL, link_id CHAR(36) PRIMARY KEY, KEY(patient_key)""",
     "patient_projection": """patient_key CHAR(64) PRIMARY KEY, ordinal BIGINT NOT NULL,
         fingerprint CHAR(64) NOT NULL""",
+    "patient_link_outbox": """message_id CHAR(36) PRIMARY KEY, link_id CHAR(36) NOT NULL,
+        ordinal BIGINT NOT NULL, sealed MEDIUMTEXT NOT NULL, UNIQUE(link_id,ordinal)""",
     "patient_link_hold": "target_key CHAR(64) PRIMARY KEY, link_id CHAR(36) NOT NULL UNIQUE",
     "patient_link_guard": "pair CHAR(64) PRIMARY KEY, key_tag CHAR(64) NOT NULL",
     "patient_link": """seq BIGINT AUTO_INCREMENT PRIMARY KEY,

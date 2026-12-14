@@ -207,7 +207,7 @@ def _seed_staff(route):
                capability=capability, active=1).name for capability in ("patient.read", "patient.ehr.link")
     ]
     ids = [patients.create_patient(practice, location, registration(synthetic_legal_name()))["patient_id"]
-           for location in (office, "elsewhere", office, office)]
+           for location in (office, "elsewhere", office, office, office)]
     audit.initialize_practice_anchor(practice)
     frappe.db.commit()
     return binding.name, grants, ids
@@ -483,6 +483,141 @@ def _recover_after_change(site, options, config, staff, grant, changed, chart_ch
                claim_batches=0, audit_events=audit.verify_practice(route.practice_id))
 
 
+def _held_ticket(options, patient):
+    from open_practice.registry import ehr_staff
+
+    view = ehr_staff.compare_recovered(dict(patient_id=patient), **options)
+    assert view["mode"] == "comparison_required"
+    assert view["practice"] == view["ehr"] and set(view["ehr"]) == {"name", "birth_date", "administrative_sex"}
+    return dict(comparison=view["comparison"], confirmed=True)
+
+
+def _interrupt_comparison(site, options, changed, chart_changed, grant):
+    from open_practice.registry import ehr_staff
+
+    peer, route = options["peer"], options["route"]
+    check = TestCase()
+    ticket = _held_ticket(options, changed)
+    with check.assertRaises(ApiFault):
+        ehr_staff.confirm_recovered(dict(ticket, confirmed=False), **options)
+
+    lookup = peer.linked_demographics
+
+    def edit(*args):
+        _other_connection(site, lambda: _edit(route, changed, "Synthetic-Newest"))
+        return lookup(*args)
+
+    def revoke(*args):
+        _other_connection(site, lambda: frappe.db.set_value("Registry Staff Grant", grant, "active", 0))
+        return lookup(*args)
+
+    with patch.object(peer, "linked_demographics", edit), check.assertRaisesRegex(ApiFault, "refresh_search"):
+        ehr_staff.confirm_recovered(ticket, **options)
+    with check.assertRaisesRegex(ApiFault, "refresh_search"):
+        ehr_staff.confirm_recovered(ticket, **options)
+    stale = _held_ticket(options, chart_changed)
+    peer.patients["OC-EDIT"]["revision"] = "rev-3"
+    with check.assertRaisesRegex(ApiFault, "refresh_search"):
+        ehr_staff.confirm_recovered(stale, **options)
+    current = _held_ticket(options, chart_changed)
+    with patch.object(peer, "linked_demographics", revoke), check.assertRaises(frappe.PermissionError):
+        ehr_staff.confirm_recovered(current, **options)
+    frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+    frappe.db.commit()
+    assert not frappe.db.sql("SELECT 1 FROM ehr_patient_link_outbox")
+    assert frappe.db.sql("SELECT COUNT(*) FROM ehr_patient_link_hold")[0][0] == 2
+    frappe.db.rollback()
+
+
+def _confirm_after_change(site, options, config, staff, grant, changed, chart_changed, report):
+    from open_practice.registry import audit, ehr_staff
+
+    peer, route = options["peer"], options["route"]
+    before = len(peer.requests)
+    messages = peer.requests[-2:]
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _request()
+        journal = SiteLinkJournal(route, key=options["key"])
+        _interrupt_comparison(site, options, changed, chart_changed, grant)
+        originals = [journal.entry(sent["link_id"]) for sent in messages]
+        assert all(row["state"] == "comparison_required" for row in originals)
+        tickets = [_held_ticket(options, patient) for patient in (changed, chart_changed)]
+        second_tab = _held_ticket(options, changed)
+        receipts = [ehr_staff.confirm_recovered(ticket, **options) for ticket in tickets]
+        with TestCase().assertRaises(EhrRefusal):
+            ehr_staff.confirm_recovered(second_tab, **options)
+
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _request()
+        journal = SiteLinkJournal(route, key=options["key"])
+        _edit(route, changed, "Synthetic-Later")
+        sequence = audit.verify_practice(route.practice_id)
+        projections = frappe.db.sql("SELECT patient_key,ordinal FROM ehr_patient_projection ORDER BY patient_key")
+        # The audit reader takes the practice lock. Release it before
+        # replaying on the staff service's independent connection.
+        frappe.db.rollback()
+        for row, ticket, receipt, version in zip(originals, tickets, receipts, (3, 1), strict=True):
+            assert receipt == dict(link_id=row["link_id"], status="active")
+            assert ehr_staff.confirm_recovered(ticket, **options) == receipt
+            current = journal.entry(row["link_id"])
+            assert all(current[k] == value for k, value in row.items() if k != "state")
+            decision = current["recheck"]
+            assert decision["actor"] == staff and decision["version"] == version and decision["confirmed_at"]
+            assert bool(decision["update_id"]) == (version == 3)
+        frappe.db.rollback()
+        assert sequence == audit.verify_practice(route.practice_id)
+        assert projections == frappe.db.sql("SELECT patient_key,ordinal FROM ehr_patient_projection ORDER BY patient_key")
+        assert not frappe.db.sql("SELECT 1 FROM ehr_patient_link_hold")
+        job, = frappe.db.sql("SELECT link_id,ordinal,message_id,sealed FROM ehr_patient_link_outbox")
+        assert job[0] == messages[0]["link_id"] and job[1] == 3 and "Synthetic-Newest" not in job[3]
+        msg = json.loads(journal.cipher.decrypt(job[3].encode()))
+        assert msg["link_id"] == job[0] and msg["message_id"] == job[2]
+        assert msg["subject"] == peer.replies[messages[0]["message_id"]][1]["subject"]
+        assert msg["payload"]["changed_fields"] == ["preferred_name"]
+        assert msg["payload"]["snapshot"]["preferred_name"] == "Synthetic-Newest"
+        assert msg["payload"]["provenance"]["reason"] == "republish_after_review"
+        assert len(peer.requests) == before
+        assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+        report("site-recheck", explicit=True, preserved=2, decisions=2, stale_patient_blocked=True,
+               stale_chart_blocked=True, revoked_grant_blocked=True, competing_ticket_blocked=True,
+               reopened=2, redispatches=0, queued=1, queued_version=3, sealed=True, replay_after_edit=True,
+               billing_cases=0, claim_batches=0, audit_events=audit.verify_practice(route.practice_id))
+
+
+def _revoke_before_receipt(site, options, patient, report):
+    from open_practice.registry import ehr_staff
+
+    _request()
+    _changed_during_exchange(site, options, patient)
+    held = ehr_staff.reconcile(dict(patient_id=patient), **options)
+    assert held["status"] == "comparison_required"
+    ticket = _held_ticket(options, patient)
+    uid = held["link_id"]
+    receipt = SiteLinkJournal.receipt
+
+    def interrupted(journal, link_id, **kwargs):
+        assert link_id == uid
+        journal.cursor.execute("SELECT ordinal FROM ehr_patient_link_outbox WHERE link_id=%s", (uid,))
+        assert journal.cursor.fetchone()[0] == 2
+        # Simulate a terminal marker arriving on an independent connection
+        # during the last, still uncommitted receipt read.
+        _other_connection(site, lambda: frappe.db.sql(
+            "INSERT INTO ehr_revoked(pair,uid,effective_end) VALUES(%s,%s,1)", (journal.channel, uid)
+        ))
+        return receipt(journal, uid, **kwargs)
+
+    with patch.object(SiteLinkJournal, "receipt", interrupted), TestCase().assertRaises(EhrRefusal):
+        ehr_staff.confirm_recovered(ticket, **options)
+    frappe.db.rollback()
+    journal = SiteLinkJournal(options["route"], key=options["key"])
+    assert journal.receipt(uid)["status"] == "revoked"
+    assert frappe.db.sql("SELECT 1 FROM ehr_patient_link WHERE link_id=%s AND state='comparison_required' "
+                         "AND active_patient IS NULL AND active_target IS NULL", (uid,))
+    assert frappe.db.sql("SELECT 1 FROM ehr_patient_link_hold WHERE link_id=%s", (uid,))
+    assert not frappe.db.sql("SELECT 1 FROM ehr_patient_link_outbox WHERE link_id=%s", (uid,))
+    report("site-recheck-revoked", independent_connection=True, rolled_back=True, active=0, queued=0)
+
+
 def _registry(site, trial, key, report):
     from open_practice.registry import audit, ehr_staff
 
@@ -493,7 +628,7 @@ def _registry(site, trial, key, report):
     with TemporaryDirectory() as directory:
         config = dict(registry_audit_key=token_bytes(32).hex(), registry_audit_anchor_dir=directory)
         with site("practice"), patch.dict(frappe.conf, **config):
-            staff, grants, (patient, other, changed, chart_changed) = _seed_staff(route)
+            staff, grants, (patient, other, changed, chart_changed, terminal) = _seed_staff(route)
             selection = dict(patient_id=patient, mode="link_existing", ehr_patient_id="OC-STAFF")
             _authorize_cases(options, grants, selection, other)
             _effective_and_audit(options, selection)
@@ -524,6 +659,10 @@ def _registry(site, trial, key, report):
             _request()
             _changed_chart(options, chart_changed)
         _recover_after_change(site, options, config, staff, grants[1], changed, chart_changed, report)
+        with patch.object(peer, "exchange", side_effect=AssertionError), patch.object(peer, "read_result", side_effect=AssertionError):
+            _confirm_after_change(site, options, config, staff, grants[1], changed, chart_changed, report)
+        with site("practice"), patch.dict(frappe.conf, **config):
+            _revoke_before_receipt(site, options, terminal, report)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Portable link journal tests. site_ehr_link also exercises native MariaDB locks."""
 
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 from secrets import token_bytes
@@ -44,7 +45,7 @@ class NativeJournalTests(TestCase):
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
         self.db = db
-        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "revoked"):
+        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox", "control", "revoked"):
             ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
             db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
         self.peer = self.trial.chart
@@ -554,6 +555,267 @@ class NativeJournalTests(TestCase):
             self.service.confirm(self.compare("p2"))
         self.assertEqual(independent.requests, [])
         self.assertEqual(self.journal.receipt(sent["link_id"])["status"], "comparison_required")
+
+    def _hold_for_comparison(self, *, chart_only=False):
+        sent = self._lost_reply()
+        if chart_only:
+            self.peer.patients["OC-1"].update(revision="rev-2")
+        else:
+            self.trial.patients["patient-1"].update(preferred_name="Synthetic-Preferred", revision="rev-2")
+            self.trial.version += 1
+        self._held(sent)
+        self.enterContext(patch.object(self.peer, "read_result", side_effect=AssertionError("unexpected replay")))
+        return self.journal.entry(sent["link_id"])
+
+    def _recheck(self):
+        return self.service.compare_recovered({"patient_id": "patient-1"})
+
+    def _sign(self, view):
+        return self.service.confirm_recovered(dict(comparison=view["comparison"], confirmed=True))
+
+    def _jobs(self):
+        return self.db.execute("SELECT message_id,link_id,ordinal,sealed FROM ehr_patient_link_outbox").fetchall()
+
+    def _still_held(self, row):
+        self.assertEqual(self.journal.entry(row["link_id"]), row)
+        self.assertEqual(self.db.execute("SELECT link_id FROM ehr_patient_link_hold").fetchall(), [(row["link_id"],)])
+        self.assertEqual(self._jobs(), [])
+
+    def test_comparison_requires_explicit_signer_decision_and_no_target_input(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        self.assertEqual(view["mode"], "comparison_required")
+        self.assertEqual(view["practice"], view["ehr"])
+        self.assertEqual(set(view["practice"]), {"name", "birth_date", "administrative_sex"})
+        self.assertNotIn("Synthetic", view["comparison"])
+        for flag in (False, None, 1, "true"):
+            with self.assertRaises(ApiFault):
+                self.service.confirm_recovered(dict(comparison=view["comparison"], confirmed=flag))
+        with self.assertRaises(ApiFault):
+            self.service.confirm(dict(comparison=view["comparison"], confirmed=True))
+        for key in ("ehr_patient_id", "link_id", "actor", "patient_id_override", "snapshot"):
+            with self.assertRaises(ApiFault):
+                self.service.compare_recovered({"patient_id": "patient-1", key: "other"})
+            with self.assertRaises(ApiFault):
+                self.service.confirm_recovered({"comparison": view["comparison"], "confirmed": True, key: "other"})
+        self._still_held(row)
+
+    def test_recheck_retains_original_and_queues_only_current_version_once(self):
+        row = self._hold_for_comparison()
+        first, other = self._recheck(), self._recheck()
+        receipt = self._sign(first)
+        self.assertEqual(receipt, dict(link_id=row["link_id"], status="active"))
+        self.open_site()
+        self.assertEqual(self._sign(first), receipt)
+        with self.assertRaises(EhrRefusal):
+            self._sign(other)
+        fresh = self.journal.entry(row["link_id"])
+        for field, value in row.items():
+            if field != "state":
+                self.assertEqual(fresh[field], value, field)
+        decision = fresh["recheck"]
+        self.assertEqual(decision["version"], 2)
+        self.assertEqual(decision["actor"], self.trial.grant.roster_id)
+        self.assertNotEqual(decision["comparison"], row["comparison"])
+        self.assertTrue(decision["confirmed_at"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchone())
+        job, = self._jobs()
+        self.assertEqual(job[:3], (decision["update_id"], row["link_id"], 2))
+        self.assertNotIn("Synthetic", job[3])
+        self.assertNotIn("Synthetic", str(self.db.execute("SELECT * FROM ehr_patient_link").fetchall()))
+        message = json.loads(self.journal.cipher.decrypt(job[3].encode()))
+        self.assertEqual(message["message_id"], decision["update_id"])
+        self.assertEqual(message["subject"], row["subject"])
+        self.assertEqual(message["message_type"], "demographics.updated")
+        body = message["payload"]
+        self.assertEqual(body["demographic_version"], 2)
+        self.assertEqual(body["changed_fields"], ["preferred_name"])
+        self.assertEqual(body["provenance"]["reason"], "republish_after_review")
+        self.assertEqual(body["snapshot"]["preferred_name"], "Synthetic-Preferred")
+        self.assertFalse({"guarantor", "coverages", "notes"} & body["snapshot"].keys())
+        self.assertEqual(len(self.peer.requests), 1)
+
+    def test_chart_only_recheck_activates_without_a_duplicate_snapshot(self):
+        row = self._hold_for_comparison(chart_only=True)
+        self.assertEqual(self._sign(self._recheck())["status"], "active")
+        self.assertIsNone(self.journal.entry(row["link_id"])["recheck"]["update_id"])
+        self.assertFalse(self._jobs())
+
+    def test_recheck_rejects_edits_on_either_side_and_uses_fresh_data(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        self.peer.patients["OC-1"]["revision"] = "rev-3"
+        with self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self._sign(view)
+        view = self._recheck()
+        self.trial.patients["patient-1"].update(revision="rev-4", preferred_name="Synthetic-Latest")
+        self.trial.version += 1
+        with self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self._sign(view)
+        self._still_held(row)
+        self.assertEqual(self._sign(self._recheck())["status"], "active")
+        job, = self._jobs()
+        self.assertEqual(job[2], 3)
+        message = json.loads(self.journal.cipher.decrypt(job[3].encode()))
+        self.assertEqual(message["payload"]["snapshot"]["preferred_name"], "Synthetic-Latest")
+
+    def test_recheck_requires_current_reciprocal_link_and_exact_target(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        with patch.dict(self.peer.links, clear=True), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        with patch.object(self.peer, "linked_demographics", None), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        for field, value in (("id", "other"), ("namespace", "other"), ("issuer", "elsewhere")):
+            with patch.dict(self.peer.patients["OC-1"], {field: value}), self.assertRaises(EhrRefusal):
+                self._recheck()
+        self._still_held(row)
+
+    def test_recheck_token_expires_and_is_scoped_to_the_original_signer(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        with patch("cryptography.fernet.time.time", return_value=4102444800), self.assertRaises(ApiFault):
+            self._sign(view)
+        with self.assertRaises(ApiFault):
+            self._sign(dict(view, comparison=view["comparison"][1:]))
+        self.trial.grant = replace(self.trial.grant, party_id="different-human")
+        with self.assertRaises(ApiFault):
+            self._sign(view)
+        with self.assertRaises(EhrRefusal):
+            self._recheck()
+        self._still_held(row)
+
+    def test_recheck_revocation_during_final_peer_read_wins(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        read = self.peer.linked_demographics
+
+        def revoke(*args):
+            self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, row["link_id"], 1))
+            self.db.commit()
+            return read(*args)
+
+        with patch.object(self.peer, "linked_demographics", revoke), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        self.assertEqual(self.journal.receipt(row["link_id"])["status"], "revoked")
+        self.assertFalse(self._jobs())
+
+    def test_recheck_identity_review_never_enters_local_confirmation(self):
+        self.peer.patients["OC-1"]["birth_date"] = None
+        self._lost_reply()
+        self.assertEqual(self._recover()["status"], "identity_review")
+        with patch.object(self.peer, "linked_demographics", side_effect=AssertionError), self.assertRaises(EhrRefusal):
+            self._recheck()
+
+    def test_recheck_cannot_claim_success_if_approval_fields_are_missing(self):
+        row = self._hold_for_comparison()
+        row.pop("field_keys")
+        self.db.execute("UPDATE ehr_patient_link SET evidence=?", (self.journal._seal(row),))
+        self.db.commit()
+        with self.assertRaises(EhrRefusal):
+            self._sign(self._recheck())
+        self._still_held(row)
+
+    def test_recheck_cannot_bypass_missing_target_reservation(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        self.db.execute("DELETE FROM ehr_patient_link_hold")
+        self.db.commit()
+        with patch.object(self.peer, "linked_demographics", side_effect=AssertionError), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        self.assertEqual(self.journal.entry(row["link_id"]), row)
+        self.assertFalse(self._jobs())
+
+    def test_recheck_rollback_after_enqueuing_preserves_the_reservation(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        queue = self.journal._queue_republication
+
+        def interrupt(*args):
+            self.assertTrue(queue(*args))
+            raise RuntimeError()
+
+        with patch.object(self.journal, "_queue_republication", interrupt), self.assertRaises(RuntimeError):
+            self._sign(view)
+        self.open_site()
+        self._still_held(row)
+        self.assertEqual(self._sign(view)["status"], "active")
+        self.assertEqual(len(self._jobs()), 1)
+
+    def test_committed_recheck_retry_returns_original_receipt_after_an_edit(self):
+        held = self._hold_for_comparison()
+        view = self._recheck()
+        receipt = self._sign(view)
+        original = self.journal.entry(held["link_id"])
+        jobs = self._jobs()
+        self.open_site()
+        self.peer.patients["OC-1"]["revision"] = "later-chart"
+        self.trial.patients["patient-1"].update(preferred_name="Synthetic-Later", revision="rev-4")
+        self.trial.version += 1
+        with (patch.object(self.peer, "linked_demographics", side_effect=AssertionError),
+              patch.object(self.service, "_projection", side_effect=AssertionError)):
+            self.assertEqual(self._sign(view), receipt)
+            self.trial.grant = replace(self.trial.grant, active=False)
+            with self.assertRaises(PermissionError):
+                self._sign(view)
+        self.assertEqual(self.journal.entry(held["link_id"]), original)
+        self.assertEqual(self._jobs(), jobs)
+
+    def test_recheck_revalidates_peer_admission_after_lookup(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        lookup = self.peer.linked_demographics
+
+        def change_route(*args):
+            chart = lookup(*args)
+            self.peer.route = replace(self.route, office_id="elsewhere")
+            return chart
+
+        with patch.object(self.peer, "linked_demographics", change_route), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        self._still_held(row)
+
+    def test_recheck_rejects_non_scalar_display_fields(self):
+        row = self._hold_for_comparison()
+        for field in ("name", "birth_date", "administrative_sex", "revision"):
+            with patch.dict(self.peer.patients["OC-1"], {field: {"extra": "private"}}), self.assertRaises(EhrRefusal):
+                self._recheck()
+        self._still_held(row)
+
+    def test_recheck_does_not_authorize_an_empty_or_different_dob(self):
+        row = self._hold_for_comparison()
+        for dob in (None, "1990-04-08"):
+            with patch.dict(self.peer.patients["OC-1"], birth_date=dob):
+                view = self._recheck()
+                self.assertEqual(view["ehr"]["birth_date"], dob)
+                with self.assertRaisesRegex(ApiFault, "action_held"):
+                    self._sign(view)
+        self._still_held(row)
+
+    def test_terminal_receipt_rolls_back_activation_and_encrypted_job(self):
+        row = self._hold_for_comparison()
+        view = self._recheck()
+        revoked = dict(link_id=row["link_id"], status="revoked")
+        with patch.object(self.journal, "receipt", return_value=revoked), self.assertRaises(EhrRefusal):
+            self._sign(view)
+        self.open_site()
+        self._still_held(row)
+
+    def test_recheck_removed_field_is_listed_without_copying_its_previous_value(self):
+        self.trial.patients["patient-1"]["preferred_name"] = "Synthetic-Former"
+        sent = self._lost_reply()
+        self.trial.patients["patient-1"].pop("preferred_name")
+        self.trial.version += 1
+        self._held(sent)
+        row = self.journal.entry(sent["link_id"])
+        for key in ("birth_date", "preferred_name", "Synthetic-Former", "1990-04-07"):
+            self.assertNotIn(key, str(row))
+        self._sign(self._recheck())
+        job, = self._jobs()
+        msg = json.loads(self.journal.cipher.decrypt(job[3].encode()))
+        self.assertEqual(msg["payload"]["changed_fields"], ["preferred_name"])
+        self.assertNotIn("preferred_name", msg["payload"]["snapshot"])
+        self.assertNotIn("Synthetic-Former", str(msg))
 
     def test_office_cannot_reuse_the_same_key_on_another_site(self):
         uid = self.service.confirm(self.compare())["link_id"]

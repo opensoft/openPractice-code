@@ -179,7 +179,9 @@ class SignedSessionTests(TestCase):
             tenant="synthetic", chart="chart", integration_user="service", operator_role="OpenPractice Test Biller",
             operators={h.site.session.user: "operator"}, links={self.uid: self.link}, transport_key=token_bytes(32).hex(),
         ))
-        self.check = self.enterContext(patch.object(signed_visits, "capability", return_value=(REF, False)))
+        self.check = self.enterContext(patch.object(
+            documentation.desk_billing.signed_visits, "capability", return_value=(REF, False),
+        ))
         self.enterContext(patch.object(documentation.desk_billing, "documentation_hold",
                                        side_effect=AssertionError("rehearsal read")))
 

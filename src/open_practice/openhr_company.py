@@ -30,11 +30,17 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _company_id(row):
+def _company_id(row, *, linking=False):
     # Only an empty result set means no match. A partial row cannot justify a new create.
     name = row.get("name") if isinstance(row, dict) else None
     if not isinstance(name, str) or not name or name != name.strip() or len(name) > 140:
         raise CompanyUnavailable("The openHR Company identifier could not be verified.")
+    if row.get("is_group") is None or REQUEST_FIELD not in row:
+        raise CompanyUnavailable("The openHR Company details are incomplete.")
+    # A pre-existing Company may be unassigned. A lookup by request ID may not.
+    request = row[REQUEST_FIELD]
+    if not linking and (not isinstance(request, str) or not request.strip()):
+        raise CompanyUnavailable("The openHR request could not be verified.")
     return name
 
 
@@ -124,7 +130,7 @@ class CompanyConnector:
 
     def link(self, company_id, request_id):
         row = self._request("/" + quote(company_id, safe=""))
-        if _company_id(row) != company_id or row.get("is_group") != 0:
+        if _company_id(row, linking=True) != company_id or row.get("is_group") != 0:
             raise CompanyConflict("Select an operating Company on this openHR site.")
         if row.get(REQUEST_FIELD) not in (None, "", request_id):
             raise CompanyConflict("This Company already belongs to a different onboarding request.")

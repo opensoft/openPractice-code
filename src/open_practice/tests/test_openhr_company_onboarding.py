@@ -80,6 +80,9 @@ class CompanyConnectorTest(unittest.TestCase):
         valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: REQUEST_ID}
         invalid = [
             None, "incomplete", {"is_group": 0, REQUEST_FIELD: REQUEST_ID},
+            {"name": COMPANY, REQUEST_FIELD: REQUEST_ID}, {"name": COMPANY, "is_group": 0},
+            dict(valid, is_group=None),
+            *[{**valid, REQUEST_FIELD: value} for value in (None, "", " ", 7)],
             *[dict(valid, name=value) for value in ("", " ", " padded ", 7, None, "x" * 141)],
         ]
         for row in invalid:
@@ -109,8 +112,11 @@ class CompanyConnectorTest(unittest.TestCase):
         self.assertEqual([len(call.args) for call in send.call_args_list], [1, 2, 1, 1])
         self.assertEqual(send.call_args_list[1].args[1][REQUEST_FIELD], REQUEST_ID)
 
-    def test_non_record_link_response_is_unresolved(self):
-        for response in (None, [], "incomplete", {"is_group": 0}):
+    def test_incomplete_link_response_is_unresolved(self):
+        for response in (
+            None, [], "incomplete", {"is_group": 0}, {"name": COMPANY, "is_group": 0},
+            {"name": COMPANY, REQUEST_FIELD: None}, {"name": COMPANY, REQUEST_FIELD: None, "is_group": None},
+        ):
             with self.subTest(response=response):
                 self.connector._request = Mock(return_value=response)
                 with self.assertRaises(CompanyUnavailable):
@@ -119,7 +125,7 @@ class CompanyConnectorTest(unittest.TestCase):
 
     def test_conflicting_companies_still_require_review(self):
         valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: REQUEST_ID}
-        for rows in ([valid, valid], [dict(valid, is_group=1)], [dict(valid, custom_openpractice_request_id="other")]):
+        for rows in ([valid, valid], [dict(valid, is_group=1)], [{**valid, REQUEST_FIELD: "other"}]):
             with self.subTest(rows=rows):
                 self.connector._request = Mock(return_value=rows)
                 mark = Mock()
@@ -129,9 +135,21 @@ class CompanyConnectorTest(unittest.TestCase):
                 self.connector._request.assert_called_once()
 
     def test_link_uses_the_exact_id_and_does_not_write_to_openhr(self):
-        self.connector._request = Mock(return_value={"name": COMPANY, "is_group": 0})
-        self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
-        self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+        for owner in (None, "", REQUEST_ID):
+            with self.subTest(owner=owner):
+                row = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: owner}
+                self.connector._request = Mock(return_value=row)
+                self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
+                self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+
+    def test_link_conflicts_require_review_without_writing_to_openhr(self):
+        valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: None}
+        for response in (dict(valid, name="Other"), dict(valid, is_group=1), {**valid, REQUEST_FIELD: "other"}):
+            with self.subTest(response=response):
+                self.connector._request = Mock(return_value=response)
+                with self.assertRaises(CompanyConflict):
+                    self.connector.link(COMPANY, REQUEST_ID)
+                self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
 
 
 class PracticeDraftTest(unittest.TestCase):

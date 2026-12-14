@@ -207,9 +207,14 @@ class _EhrLinkState extends State<EhrLink> {
   void checkLatest() {
     if (busy || outcome != null) return;
     target.clear();
-    _request('reconcile_ehr_link', {
-      'patient_id': widget.patientId,
-    }, _showReceipt);
+    _request('reconcile_ehr_link', {'patient_id': widget.patientId}, (receipt) {
+      if (receipt['status'] == 'no_request') {
+        reset();
+        error = 'No saved request was found. Compare the records again.';
+      } else {
+        _showReceipt(receipt);
+      }
+    });
   }
 
   void reviewPending() {

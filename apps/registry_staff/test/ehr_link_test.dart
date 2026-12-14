@@ -486,4 +486,52 @@ void main() {
       expect(confirms, 3);
     },
   );
+  testWidgets(
+    'only an empty journal allows fresh selection after an offline expiry',
+    (tester) async {
+      var attempts = 0;
+      final api = RegistryApi(
+        MockClient((request) async {
+          switch (request.url.path.split('.').last) {
+            case 'preview_ehr_link':
+              return comparison;
+            case 'confirm_ehr_link':
+              if (++attempts == 1) throw http.ClientException('offline');
+              return http.Response(
+                '{"message":{"code":"refresh_search"}}',
+                409,
+              );
+            case 'reconcile_ehr_link':
+              return success({'status': 'no_request'});
+            default:
+              throw StateError('Unexpected operation');
+          }
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      await compare(tester);
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm link'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Retry original request'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      await tester.tap(find.text('Check latest request'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('No saved request'), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget);
+      await compare(tester);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'Confirm link'),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(attempts, 2);
+    },
+  );
 }

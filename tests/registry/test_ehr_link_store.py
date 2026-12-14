@@ -327,11 +327,28 @@ class NativeJournalTests(TestCase):
                 self.assertIsNone(self.journal.receipt(sent["link_id"]))
         self.assertEqual(self._recover()["status"], "active")
 
+    def test_no_request_after_expiry_requires_current_patient_access_and_empty_journal(self):
+        from open_practice.registry.context import RegistryAccessDenied
+
+        unsent = self.compare()
+        with patch("cryptography.fernet.time.time", return_value=4102444800), self.assertRaises(ApiFault):
+            self.service.confirm(unsent)
+        with patch.object(self.peer, "read_result", side_effect=AssertionError):
+            with patch.dict(self.trial.patients["patient-1"], active=False), self.assertRaises(RegistryAccessDenied):
+                self._recover()
+            self.assertEqual(self._recover(), {"status": "no_request"})
+        self.assertFalse(self.peer.requests)
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_link").fetchall())
+        self.assertEqual(self.service.confirm(self.compare())["status"], "active")
+        self.assertEqual(len(self.peer.requests), 1)
+
     def test_pending_comparison_reuses_only_the_signed_request(self):
         original = self.compare()
         with patch.object(self.peer, "exchange", side_effect=TimeoutError) as offline, self.assertRaises(TimeoutError):
             self.service.confirm(original)
         request, = offline.call_args.args
+        with patch("cryptography.fernet.time.time", return_value=4102444800), self.assertRaises(ApiFault):
+            self.service.confirm(original)
         self.open_site()
         saved = dict(patient_id="patient-1", link_id=request["link_id"])
         with patch.object(self.peer, "demographics", side_effect=AssertionError):

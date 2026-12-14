@@ -410,6 +410,11 @@ class PatientLinks:
         actor = self._actor()
         validator = self._recovery_admission(actor, patient_id)
         with self.journal.transaction():
+            # A confirmation may have timed out before it reached this site.
+            # Only a verified empty journal permits returning to selection.
+            if self.journal.latest_attempt(self.route, patient_id) is None:
+                self._verify_retry(actor, patient_id)
+                return {"status": "no_request"}
             approval = self.journal.recovery_reference(patient_id, actor)
 
         reply = state = None

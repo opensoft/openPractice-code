@@ -34,13 +34,16 @@ class RegistryStaffingTest(TestCase):
         self.site.db.get_values.return_value = []
         self.enterContext(patch.object(sessions.desk, "_insert", side_effect=self.insert))
         self.site.db.get_value.side_effect = lambda _, filters, *a, **kw: SimpleNamespace(**self.saved[filters["name"]])
-        self.site.get_all.side_effect = self.fetch
+        self.site.db.get_values.side_effect = self.fetch
 
     def insert(self, doctype, reference, **fields):
         self.assertEqual(doctype, sessions.desk.APPOINTMENT)
         self.saved[reference] = dict(fields, name=reference)
 
-    def fetch(self, doctype, *, filters, fields):
+    def fetch(self, doctype, filters, fields, *, as_dict, for_update):
+        self.assertTrue(as_dict and for_update)
+        if "slot" in filters:
+            return self.site.db.get_values.return_value
         self.assertEqual(doctype, sessions.desk.APPOINTMENT)
         self.assertEqual(filters["registry_practice"], "practice")
         self.assertEqual(filters["registry_office"], "office")
@@ -99,7 +102,8 @@ class RegistryStaffingTest(TestCase):
         site, = self.report()
         interval, = site["demand"]
         self.assertEqual((interval["headcount"], interval["staff_minutes"]), (1, 10))
-        self.site.get_all.assert_called_once()
+        self.assertEqual(sum("staffing_last_day" in call.args[1]
+                             for call in self.site.db.get_values.call_args_list), 1)
         sessions.desk._insert.assert_called_once()
 
     def test_procedure_spanning_midnight_counts_only_minutes_on_the_requested_day(self):
@@ -121,6 +125,14 @@ class RegistryStaffingTest(TestCase):
         self.site.db.sql.return_value = []
         self.assertEqual({row["label"] for row in self.report()}, {"Saved location (clinic)", "Saved location (alf)"})
 
+    def test_a_registered_label_cannot_mask_a_disambiguated_location(self):
+        self.site.db.sql.return_value[0].label = "Cliniqu\u00e9"
+        self.site.db.sql.return_value[1].label = "Cliniqu\u0065\u0301"
+        self.site.db.sql.return_value.append(SimpleNamespace(location_id="third", label="Cliniqu\u00e9 (clinic)"))
+        rows = sessions._location_rows("office")
+        self.assertEqual(len({sessions._location_key(row.label) for row in rows}), 3)
+        self.assertTrue(rows[1].label.endswith("(alf)"))
+
     def test_rejects_unbookable_types_and_nonexistent_procedure_times(self):
         for change in ({"visit_type": "unknown"}, {"visit_type": []}, {"staffing_windows": []},
                        {"visit_type": PROCEDURE_VISIT, "day": "9999-12-31", "time": "23:55"},
@@ -139,5 +151,5 @@ class RegistryStaffingTest(TestCase):
         self.authorize.side_effect = PermissionError
         with self.assertRaises(PermissionError):
             self.report()
-        self.site.get_all.assert_not_called()
+        self.site.db.get_values.assert_not_called()
         self.audit.assert_not_called()

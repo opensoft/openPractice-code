@@ -37,6 +37,10 @@ def _scope(payload, practice):
     )
 
 
+def _location_key(value):
+    return normalize("NFC", " ".join(value.casefold().split()))
+
+
 def _location_rows(office):
     rows = frappe.db.sql(
         """SELECT DISTINCT site.name AS location_id, site.label, site.kind
@@ -60,10 +64,13 @@ def _location_rows(office):
         (office, office, CONNECTED, office), as_dict=True,
     )
     # Distinct facilities can share a display name. Use the same label in both views.
-    counts = Counter(row.label.casefold() for row in rows)
+    counts = Counter(_location_key(row.label) for row in rows)
     for row in rows:
-        if counts[row.label.casefold()] > 1:
+        key = _location_key(row.label)
+        if counts[key] > 1 or key.startswith("saved location ("):
             row.label = f"{row.label} ({row.location_id})"
+            while _location_key(row.label) in counts:
+                row.label += f" ({row.location_id})"
     return rows
 
 
@@ -104,7 +111,7 @@ def register_alf_location(payload, practice, request_id):
     except ValueError:
         raise ApiFault(400, "invalid_request") from None
     status = _agreement_status(payload)
-    identity = [normalize("NFC", " ".join(value.casefold().split())) for value in (label, address)]
+    identity = [_location_key(value) for value in (label, address)]
     key = sha256(json.dumps(identity).encode()).hexdigest()
     # The versioned API holds the practice row lock until this write and its audit commit.
     existing = frappe.db.get_value(SESSION_LOCATION, {"office": office, "alf_key": key}, ALF_FIELDS,
@@ -205,8 +212,11 @@ def session_demand(payload, practice, request_id):
     except (TypeError, ValueError):
         raise ApiFault(400, "invalid_request") from None
     # Only legacy Desk bookings can predate staffing snapshots. Registry standard visits have no demand.
-    bookings = desk.dated_staffing_bookings(
-        day, scope={"registry_practice": practice, "registry_office": office},
+    # A booking may have committed while this request waited for the practice lock.
+    bookings = frappe.db.get_values(
+        desk.APPOINTMENT,
+        {"registry_practice": practice, "registry_office": office, **desk.dated_staffing_filters(day)},
+        ("name", *desk.STAFFING_FIELDS), as_dict=True, for_update=True,
     )
     locations = {row.location_id: row.label for row in _location_rows(office)}
     report = staffing_report(bookings, day)

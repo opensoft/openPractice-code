@@ -400,14 +400,12 @@ def _openhr_staffing(location, day):
 STAFFING_FIELDS = ("location", "day", "slot", "visit_type", "staffing_windows")
 
 
-def dated_staffing_bookings(day, *, scope):
-    return _all(APPOINTMENT, STAFFING_FIELDS, filters={
-        **scope, "staffing_first_day": ["<=", day], "staffing_last_day": [">=", day],
-    })
+def dated_staffing_filters(day):
+    return {"staffing_first_day": ["<=", day], "staffing_last_day": [">=", day]}
 
 
 def _staffing_bookings(day):
-    rows = dated_staffing_bookings(day, scope=LEGACY_APPOINTMENT)
+    rows = _all(APPOINTMENT, STAFFING_FIELDS, filters={**LEGACY_APPOINTMENT, **dated_staffing_filters(day)})
     without_dates = {**LEGACY_APPOINTMENT, "staffing_first_day": ["is", "not set"]}
     # Read earlier saved snapshots until they have report dates. They may include
     # windows outside the original, fixed visit-type definitions.

@@ -41,6 +41,36 @@ class _StaffingDemandState extends State<StaffingDemand> {
     super.dispose();
   }
 
+  List<Record> _locationsFrom(Record reply) {
+    const invalid = RegistryFailure(
+      'Could not read staffing demand. Please refresh.',
+    );
+    final sites = reply['locations'];
+    if (sites is! List) throw invalid;
+    for (final site in sites) {
+      if (site is! Record || site['label'] is! String) throw invalid;
+      for (final (key, count) in const [
+        ('demand', 'headcount'),
+        ('half_hour_demand', 'peak_headcount'),
+      ]) {
+        final rows = site[key];
+        if (rows is! List) throw invalid;
+        for (final row in rows) {
+          if (row is! Record ||
+              row[count] is! int ||
+              row['staff_minutes'] is! num ||
+              row['role'] is! String ||
+              row['qualification'] is! String ||
+              row['starts_at'] is! String ||
+              row['ends_at'] is! String) {
+            throw invalid;
+          }
+        }
+      }
+    }
+    return sites.cast<Record>();
+  }
+
   Future<void> _load() async {
     if (_busy) return;
     final onAccessLost = widget.onAccessLost;
@@ -60,7 +90,8 @@ class _StaffingDemandState extends State<StaffingDemand> {
         'day': day,
       });
       if (!mounted) return;
-      setState(() => _locations = (reply['locations'] as List).cast<Record>());
+      final locations = _locationsFrom(reply);
+      setState(() => _locations = locations);
     } on RegistryFailure catch (failure) {
       if (failure.accessLost) {
         onAccessLost(failure);
@@ -94,6 +125,7 @@ class _StaffingDemandState extends State<StaffingDemand> {
               const SizedBox(height: 20),
               TextField(
                 controller: _day,
+                autofillHints: null,
                 enabled: !_busy,
                 onChanged: (_) => setState(() {
                   _locations = null;

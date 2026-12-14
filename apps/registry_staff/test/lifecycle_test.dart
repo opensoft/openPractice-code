@@ -206,6 +206,47 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
 }
 
 void main() {
+  testWidgets('unreadable demand can be refreshed without stale counts', (
+    tester,
+  ) async {
+    final replies = <Record>[
+      {},
+      {
+        'locations': [
+          {
+            'label': 'Office',
+            'demand': [{}],
+            'half_hour_demand': [],
+          },
+        ],
+      },
+      {'locations': []},
+    ];
+    final api = testApi((method, payload, _) {
+      if (method == 'session_demand') return ok(replies.removeAt(0));
+      return patientSearch(method, scheduling: true);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, 'Staffing demand');
+    for (var attempt = 0; attempt < 2; attempt++) {
+      expect(
+        find.textContaining('Could not read staffing demand'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+      await tap(tester, 'Refresh demand');
+    }
+    expect(
+      find.text('No staffing requirements for this date.'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('a demand denial after Back still closes the workspace', (
     tester,
   ) async {

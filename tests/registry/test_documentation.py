@@ -192,6 +192,8 @@ class SignedHandoffTest(TestCase):
         self.assertTrue(self.reload_visit()["ready_for_billing"])
         receipt = sessions.prepare_mock_billing(self.selected, "clinic", "ready")
         self.assertEqual(sessions.prepare_mock_billing(self.selected, "clinic", "retry"), receipt)
+        self.site.get_doc.assert_called_with(desk_billing.BILLING_CASE, self.case.name, for_update=True)
+        self.case.check_permission.assert_called_once_with("read")
         self.case.insert.assert_called_once_with()
         self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
         self.assertEqual(self.reload_visit()["billing_case_id"], receipt["billing_case_id"])

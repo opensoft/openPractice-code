@@ -4332,7 +4332,9 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                     "POST", raw_create, {"source_appointment": visit["appointment_id"], "chart_encounter_ref": encounter},
                     csrf=registrar.csrf,
                 )[0], 403)
-                receipt = api_ok(registrar, "prepare_mock_billing", selected)
+                retry = HttpSession(registrar.base_url, registrar.site)
+                retry.login(REGISTRAR, password)
+                receipt = check_concurrent_billing_prepare(frappe, registrar, retry, selected)
                 assert api_ok(registrar, "prepare_mock_billing", selected) == receipt
                 listed, = api_ok(registrar, "list_sessions", request)["sessions"]
                 assert listed["billing_case_id"] == receipt["billing_case_id"]
@@ -5066,6 +5068,10 @@ def api_ok(session, operation, request, *, key=None):
         "POST", f"{REGISTRY_API}.{operation}", {"request": request},
         csrf=session.csrf, idempotency_key=key,
     )
+    return checked_api_result(session, operation, status, response)
+
+
+def checked_api_result(session, operation, status, response):
     check_status(f"registry {operation}", status, 200)
     assert "no-store" in session.last_headers.get("Cache-Control", "").lower()
     message = response.get("message", {})
@@ -7509,7 +7515,7 @@ def verify_appointment_minute_indexes(frappe, request):
     print("PASS: MariaDB EXPLAIN recognizes both scoped minute lookup indexes")
 
 
-def concurrent_session_requests(frappe, actors, operation, payload):
+def concurrent_session_requests(frappe, sessions, operation, payload):
     # Each request must pass preflight before either writer can proceed.
     practice = payload["practice_id"]
     assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
@@ -7518,12 +7524,25 @@ def concurrent_session_requests(frappe, actors, operation, payload):
             pending = [
                 pool.submit(session.request, "POST", f"{REGISTRY_API}.{operation}",
                             {"request": payload}, csrf=session.csrf)
-                for session, _, _ in actors
+                for session in sessions
             ]
             _wait_for_practice_locks(frappe, practice)
         finally:
             frappe.db.rollback()
         return [request.result() for request in pending]
+
+
+def check_concurrent_billing_prepare(frappe, registrar, retry, selected):
+    sessions = (registrar, retry)
+    operation = "prepare_mock_billing"
+    responses = concurrent_session_requests(frappe, sessions, operation, selected)
+    first, second = [
+        checked_api_result(session, operation, status, body)
+        for session, (status, body) in zip(sessions, responses, strict=True)
+    ]
+    assert len({body["message"]["request_id"] for _, body in responses}) == 2
+    assert first == second and first["billing_case_id"]
+    return first
 
 
 def check_concurrent_session_writes(registrar, office_staff, booking, transition, sites_path):
@@ -7548,7 +7567,8 @@ def check_concurrent_session_writes(registrar, office_staff, booking, transition
                 (office_staff, OFFICE_REGISTRAR, office_roster),
             )
             fresh = {**booking, "time": "09:11"}
-            bookings = concurrent_session_requests(frappe, actors, "book_session", fresh)
+            writers = tuple(session for session, _, _ in actors)
+            bookings = concurrent_session_requests(frappe, writers, "book_session", fresh)
             statuses = [status for status, _ in bookings]
             assert statuses == [200, 200], statuses
             first, second = [body["message"]["result"] for _, body in bookings]
@@ -7557,7 +7577,7 @@ def check_concurrent_session_writes(registrar, office_staff, booking, transition
             assert [event["stage"] for event in json.loads(scheduled)] == ["scheduled"]
             print("PASS: Both schedulers received the same new appointment and one scheduled event")
 
-            responses = concurrent_session_requests(frappe, actors, "advance_session", transition)
+            responses = concurrent_session_requests(frappe, writers, "advance_session", transition)
             assert sorted(status for status, _ in responses) == [200, 409]
             winner = next(index for index, (status, _) in enumerate(responses) if status == 200)
             _, user, roster = actors[winner]

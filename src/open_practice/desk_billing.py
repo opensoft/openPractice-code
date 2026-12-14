@@ -296,7 +296,9 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
         elif not is_manual and case.chart_encounter_ref != registry_flu_encounter_reference(
                 source, visit.day, visit.slot, subscriber):
             raise ValueError("The existing case no longer matches the synthetic billing handoff.")
-        frappe.get_doc(BILLING_CASE, case.name).check_permission("read")
+        # Preflight may have opened a snapshot before a concurrent prepare committed.
+        # Use a current read for the permission check as well as the lookup above.
+        frappe.get_doc(BILLING_CASE, case.name, for_update=True).check_permission("read")
         if (is_manual or signed) and case.docstatus == 0:
             _, _, hold = registry_billing_path(source, visit.day, visit.slot, subscriber, case)
             if hold:

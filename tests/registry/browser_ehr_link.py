@@ -12,6 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 from ehr_link_fixture import LinkTrial, synthetic_legal_name
 from ehr_correction_fixture import CorrectionTrial
 from ehr_publication_fixture import PublicationChart, PublicationTrial
+from open_practice.ehr_contract import EhrRefusal
 from open_practice.registry.transport import ApiFault, request_payload
 
 ORIGIN = "http://127.0.0.1:18198"
@@ -60,6 +61,10 @@ def intercept(route, trial):
         status = 200
     except ApiFault as exc:
         message, status = {"status": "error", "code": exc.code}, exc.status
+    except (TimeoutError, EhrRefusal) as exc:
+        if isinstance(exc, EhrRefusal) and exc.code != "version_content_conflict":
+            raise
+        message, status = {"status": "error", "code": "outcome_indeterminate"}, 409
     return route.fulfill(status=status, json={"message": message}, headers={"Cache-Control": "no-store"})
 
 
@@ -76,7 +81,7 @@ def exercise(browser, trial, width):
 
     original = "Synthetic-Ana Synthetic-María Synthetic-Example"
 
-    def compare():
+    def compare(*, held=False, requests=0):
         target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
         target.click()
         expect(target).to_be_focused()
@@ -85,13 +90,18 @@ def exercise(browser, trial, width):
         expect(target).to_have_value("OC-1")
         button("Compare records").click()
         expect(page.locator('flt-text-editing-host form [autocomplete="on"]')).to_have_count(0)
+        if held:
+            expect(pending).to_be_visible()
+            expect(button("Confirm link")).to_have_count(0)
+            expect(page.get_by_text(original, exact=True)).to_have_count(0)
+            return
         expect(button("Confirm link")).to_be_disabled()
         for field in (original, "1990-04-07", "female"):
             values = page.get_by_text(field, exact=True)
             expect(values).to_have_count(2)
             left, right = (values.nth(i).bounding_box() for i in (0, 1))
             assert left["x"] < right["x"] and abs(left["y"] - right["y"]) <= 1
-        assert not trial.chart.requests and not trial.links.rows()
+        assert len(trial.chart.requests) == requests and not trial.links.rows()
 
     def sign():
         page.get_by_role("checkbox").click()
@@ -104,6 +114,23 @@ def exercise(browser, trial, width):
     sign()
     expect(page.locator("flt-semantics").get_by_text("The comparison is no longer available.", exact=False)).to_be_visible()
     compare()
+    pending = page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)
+    exchange = trial.chart.exchange
+
+    def lose_reply(message, **kwargs):
+        exchange(message, **kwargs)
+        raise TimeoutError()
+
+    with patch.object(trial.chart, "exchange", lose_reply):
+        sign()
+        expect(pending).to_be_visible()
+    trial.reopen()
+    page.reload()
+    with patch.dict(trial.chart.patients["OC-1"], revision="rev-2"):
+        compare(held=True)
+    assert len(trial.chart.requests) == 1 and not trial.links.rows()
+    page.reload()
+    compare(requests=1)
     sign()
     expect(page.get_by_text("Patient linked", exact=True)).to_be_visible()
     expect(page.get_by_text(original, exact=True)).to_have_count(0)
@@ -113,7 +140,7 @@ def exercise(browser, trial, width):
     assert trial.links.active(row["link_id"]) == trial.chart.links[row["link_id"]]
     assert not errors
     page.close()
-    print(width, "side by side, cancel, stale comparison, one signed link, durable readback passed")
+    print(width, "side by side, cancel, stale comparison, lost reply, changed chart held, one signed link, durable readback passed")
 
 
 def exercise_delivery(browser, trial, width):

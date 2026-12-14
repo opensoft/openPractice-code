@@ -107,6 +107,15 @@ def _result(validator, route, sent, reply):
     raise EhrRefusal()
 
 
+class RevisionRejected(ApiFault):
+    """The admitted adapter proved the request never applied and cannot apply later."""
+
+    def __init__(self, link_id, message_id):
+        super().__init__(409, "refresh_search")
+        self.link_id = link_id
+        self.message_id = message_id
+
+
 class PatientLinks:
     """Registry staff actions for an explicitly configured synthetic route.
 
@@ -190,19 +199,52 @@ class PatientLinks:
 
         actor = self._actor()
         self._admit(selection["patient_id"])
-        snapshot, _, chart, fingerprint = self._read(selection)
+        snapshot, version, chart, fingerprint = self._read(selection)
         if self._actor() != actor:
             raise RegistryAccessDenied("Registry access denied.")
         self._admit(selection["patient_id"])
-        ticket = self.tokens.seal("ehr_link", [asdict(self.route), asdict(actor)], {
-            "selection": selection, "fingerprint": fingerprint, "link_id": str(uuid4()),
-            "message_id": str(uuid4()), "issued_at": datetime.now(timezone.utc).isoformat(),
-        })
+        ticket = self._comparison(selection, fingerprint, snapshot, version, actor)
         return {
             "comparison": ticket, "mode": selection["mode"], "practice": _display(snapshot),
             "ehr": {k: chart[k] for k in ("name", "birth_date", "administrative_sex")} if chart else None,
             "ehr_issuer": self.route.ehr_issuer,
         }
+
+    def _binding(self, sent, actor, fingerprint):
+        return self.tokens.fingerprint("ehr_link_approval", [
+            asdict(self.route), asdict(actor), fingerprint, DIGEST, sent,
+        ])
+
+    def _comparison(self, selection, fingerprint, snapshot, version, actor):
+        # A new five-minute comparison never grants a new delivery identity while
+        # the peer may already have committed the previous request.
+        last = self.journal.latest_attempt(self.route, selection["patient_id"])
+        ticket = {"selection": selection, "fingerprint": fingerprint, "previous": last and last["link_id"]}
+        if last and last["pending"]:
+            ticket.update({field: last[field] for field in ("link_id", "message_id", "issued_at")})
+            sent = self._request(ticket, snapshot, version, actor)
+            if last["binding"] != self._binding(sent, actor, fingerprint):
+                raise EhrRefusal("version_content_conflict")
+        else:
+            ticket.update(
+                link_id=str(uuid4()), message_id=str(uuid4()), issued_at=datetime.now(timezone.utc).isoformat(),
+            )
+        return self.tokens.seal("ehr_link", [asdict(self.route), asdict(actor)], ticket)
+
+    def _approve(self, ticket, sent, actor):
+        # The journal serializes this read and insert. Two tabs may have
+        # compared the same records before either signed.
+        last = self.journal.latest_attempt(self.route, ticket["selection"]["patient_id"])
+        binding = self._binding(sent, actor, ticket["fingerprint"])
+        if last and last["link_id"] == sent["link_id"]:
+            if not last["pending"]:
+                raise ApiFault(409, "refresh_search")
+            if last["binding"] != binding:
+                raise EhrRefusal("version_content_conflict")
+            return
+        if (last and last["pending"]) or ticket.get("previous") != (last and last["link_id"]):
+            raise ApiFault(409, "refresh_search")
+        self.journal.approve(sent, actor, ticket["fingerprint"], self.route.ehr_issuer, binding)
 
     def _request(self, ticket, snapshot, version, actor):
         selection = ticket["selection"]
@@ -228,6 +270,20 @@ class PatientLinks:
         self._admit(ticket["selection"]["patient_id"])
         return snapshot, version, chart
 
+    def _exchange(self, sent, chart):
+        try:
+            return call_peer(self.peer.exchange, deepcopy(sent), if_match=chart["revision"] if chart else None)
+        except RevisionRejected as rejection:
+            # A timeout, an uncorrelated error or an arbitrary 409 cannot clear
+            # the reservation. The adapter must guarantee a terminal no-write.
+            if (not chart or rejection.link_id != sent["link_id"]
+                    or rejection.message_id != sent["message_id"]):
+                raise EhrRefusal() from None
+            self._admit(sent["subject"]["openpractice_patient"]["value"])
+            with self.journal.transaction():
+                self.journal.reject_revision(sent["link_id"])
+            raise
+
     def confirm(self, request):
         closed_fields(request, {"comparison", "confirmed"})
         if request["confirmed"] is not True:
@@ -242,15 +298,17 @@ class PatientLinks:
                 return saved
             sent = self._request(ticket, snapshot, version, actor)
             _validate(validator, sent, "link.request")
-            # Confirmation survives a lost reply. Retrying reuses both message and link IDs.
-            self.journal.approve(sent, actor, ticket["fingerprint"])
+            self._approve(ticket, sent, actor)
 
         # The peer checks the displayed revision atomically with the link.
-        reply = call_peer(self.peer.exchange, deepcopy(sent), if_match=chart["revision"] if chart else None)
+        reply = self._exchange(sent, chart)
         self._admit(patient_id)
         state = _result(validator, self.route, sent, reply)
         with self.journal.transaction():
             self._current(ticket, actor)
             if saved := self.journal.receipt(ticket["link_id"]):
                 return saved
+            last = self.journal.latest_attempt(self.route, patient_id)
+            if not last or last["link_id"] != sent["link_id"] or not last["pending"]:
+                raise ApiFault(409, "refresh_search")
             return self.journal.record(sent, reply, state)

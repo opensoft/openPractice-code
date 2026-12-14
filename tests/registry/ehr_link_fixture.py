@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from secrets import token_bytes
 import sqlite3
+from threading import Lock
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from open_practice import mock_openchart
 from open_practice.ehr_contract import VERSION, EhrRefusal, load_validator
 from open_practice.registry.context import RegistryGrant
 from open_practice.registry.ehr_link import (
-    CONTRACT, DIGEST, LINK_CAPABILITY, LinkRoute, PatientLinks, PeerAccess,
+    CONTRACT, DIGEST, LINK_CAPABILITY, LinkRoute, PatientLinks, PeerAccess, RevisionRejected,
 )
 from open_practice.registry.tokens import RegistryTokens
 from open_practice.registry.transport import ApiFault
@@ -40,6 +41,13 @@ class LinkJournal:
                 actor TEXT NOT NULL, comparison TEXT NOT NULL, confirmed_at TEXT NOT NULL,
                 practice_id TEXT NOT NULL, office_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS link_attempts (
+                seq INTEGER PRIMARY KEY, link_id TEXT UNIQUE NOT NULL,
+                practice_issuer TEXT NOT NULL, patient TEXT NOT NULL, ehr_issuer TEXT NOT NULL,
+                issued_at TEXT NOT NULL, binding TEXT NOT NULL, revision_rejected INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS patient_attempts
+              ON link_attempts(practice_issuer,patient,ehr_issuer,seq);
             CREATE TABLE IF NOT EXISTS links (
                 link_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL,
                 practice_issuer TEXT, practice_namespace TEXT, patient TEXT,
@@ -69,6 +77,15 @@ class LinkJournal:
             CREATE UNIQUE INDEX IF NOT EXISTS active_chart
               ON links(ehr_issuer, ehr_namespace, target, practice_issuer) WHERE state='active';
         """)
+
+        # Old approvals lack a patient and peer key. Only the affected practice
+        # must reconcile an unknown outcome before issuing further requests.
+        self.unresolved_legacy = {row[0] for row in self.db.execute("""
+            SELECT DISTINCT a.practice_id FROM approvals a
+            LEFT JOIN link_attempts t USING(link_id)
+            LEFT JOIN links l USING(link_id)
+            WHERE t.link_id IS NULL AND l.link_id IS NULL
+        """)}
 
     @contextmanager
     def transaction(self):
@@ -105,14 +122,34 @@ class LinkJournal:
             return ClinicalLink(link_id, (row["practice_issuer"], row["practice_namespace"], row["patient"]),
                                 (row["ehr_issuer"], row["ehr_namespace"], row["target"]))
 
-    def approve(self, sent, actor, digest):
-        key = sent["link_id"], sent["message_id"], actor.roster_id, digest
-        self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?) ON CONFLICT(link_id) DO NOTHING",
-                        (*key, datetime.now(timezone.utc).isoformat(), actor.practice_id, actor.office_id))
-        if not self.db.execute(
-            "SELECT 1 FROM approvals WHERE link_id=? AND message_id=? AND actor=? AND comparison=?", key
-        ).fetchone():
-            raise EhrRefusal()
+    def reject_revision(self, link_id):
+        self.db.execute("""
+            UPDATE link_attempts SET revision_rejected=1
+            WHERE link_id=? AND NOT EXISTS (SELECT 1 FROM links WHERE link_id=?)
+        """, (link_id, link_id))
+
+    def latest_attempt(self, route, patient_id):
+        if route.practice_id in self.unresolved_legacy:
+            raise EhrRefusal("version_content_conflict")
+        return self.db.execute("""
+            SELECT t.link_id, a.message_id, t.issued_at, t.binding, l.link_id IS NULL AND NOT t.revision_rejected AS pending
+            FROM link_attempts t JOIN approvals a USING(link_id) LEFT JOIN links l USING(link_id)
+            WHERE t.practice_issuer=? AND t.patient=? AND t.ehr_issuer=?
+            ORDER BY t.seq DESC LIMIT 1
+        """, (route.practice_issuer, patient_id, route.ehr_issuer)).fetchone()
+
+    def approve(self, sent, actor, digest, ehr_issuer, binding):
+        self.db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?)", (
+            sent["link_id"], sent["message_id"], actor.roster_id, digest,
+            datetime.now(timezone.utc).isoformat(), actor.practice_id, actor.office_id,
+        ))
+        self.db.execute("""
+            INSERT INTO link_attempts (link_id,practice_issuer,patient,ehr_issuer,issued_at,binding)
+            VALUES (?,?,?,?,?,?)
+        """, (
+            sent["link_id"], sent["issuer"], sent["subject"]["openpractice_patient"]["value"],
+            ehr_issuer, sent["issued_at"], binding,
+        ))
 
     def record(self, sent, reply, state):
         source = sent["subject"]["openpractice_patient"]
@@ -226,6 +263,7 @@ class ChartDouble:
         }}
         self.requests = []
         self.replies = {}
+        self.exchange_lock = Lock()
         self.links = {}
 
     def access(self, patient_id):
@@ -250,6 +288,12 @@ class ChartDouble:
                 return "demographics_disagree"
 
     def exchange(self, message, *, if_match):
+        # Serialize the replay lookup, precondition check and mutation as one
+        # operation. A redelivery may already be waiting when the first commits.
+        with self.exchange_lock:
+            return self._exchange(message, if_match)
+
+    def _exchange(self, message, if_match):
         validator = load_validator(self.schema, DIGEST)
         if not validator.is_valid(message) or message["message_type"] != "link.request":
             raise EhrRefusal()
@@ -265,6 +309,8 @@ class ChartDouble:
             original, result = self.replies[identifier]
             if original != message:
                 raise EhrRefusal("version_content_conflict")
+            if result is None:
+                raise RevisionRejected(message["link_id"], identifier)
             return deepcopy(result)
 
         payload = message["payload"]
@@ -276,7 +322,8 @@ class ChartDouble:
             target = self.demographics(source["value"], selected["value"])
             if (_triple(selected) != (target["issuer"], target["namespace"], target["id"])
                     or target["revision"] != if_match):
-                raise ApiFault(409, "refresh_search")
+                self.replies[identifier] = (deepcopy(message), None)
+                raise RevisionRejected(message["link_id"], identifier)
         elif selected or "confirmed_by" in payload or if_match is not None:
             raise EhrRefusal()
 

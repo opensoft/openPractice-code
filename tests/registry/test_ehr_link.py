@@ -1,18 +1,21 @@
 """Isolated openPractice to openChart patient link contract checks."""
 
-from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy, deepcopy
 from dataclasses import replace
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from open_practice.ehr_contract import EhrRefusal
 from open_practice.registry.context import RegistryAccessDenied
+from open_practice.registry.ehr_link import RevisionRejected
 from open_practice.registry.transport import ApiFault
 from open_practice.clinical_handoff import read_final_visit
-from ehr_link_fixture import ChartDouble, LinkedVisit, LinkTrial
+from ehr_link_fixture import ChartDouble, LinkedVisit, LinkJournal, LinkTrial
 
 
 SCHEMA = os.getenv("RATIFIED_PATIENT_LINK_SCHEMA")
@@ -180,6 +183,47 @@ class ExplicitLinkTests(TestCase):
         with patch.object(self.peer, "exchange", race), self.assertRaisesRegex(ApiFault, "refresh_search"):
             self.confirm(view)
         self.assertFalse(self.trial.links.rows() or self.peer.links)
+        original, = self.peer.replies
+        self.trial.reopen()
+        self.service = self.trial.service()
+        with patch.dict(self.peer.patients["OC-1"], revision="rev-1"):
+            with self.assertRaisesRegex(ApiFault, "refresh_search"):
+                self.confirm(view)
+            with self.assertRaises(RevisionRejected):
+                exchange(self.peer.replies[original][0], if_match="rev-1")
+        self.assertEqual(self.confirm(self.preview())["status"], "active")
+        sent, = self.peer.requests
+        self.assertNotEqual(original, sent["message_id"])
+
+    def test_uncorrelated_or_generic_failure_does_not_release_the_approval(self):
+        view = self.preview()
+        def wrong_link(message, **kwargs):
+            raise RevisionRejected("unrelated", message["message_id"])
+
+        def wrong_message(message, **kwargs):
+            raise RevisionRejected(message["link_id"], "unrelated")
+
+        for error, expected in (
+            (ApiFault(409, "refresh_search"), ApiFault),
+            (wrong_link, EhrRefusal), (wrong_message, EhrRefusal),
+        ):
+            with patch.object(self.peer, "exchange", side_effect=error), self.assertRaises(expected):
+                self.confirm(view)
+            with patch.dict(self.peer.patients["OC-1"], revision="rev-2"):
+                with self.assertRaisesRegex(EhrRefusal, "version_content_conflict"):
+                    self.preview()
+        self.assertEqual(self.confirm(self.preview())["status"], "active")
+
+    def test_create_new_does_not_accept_revision_rejection(self):
+        view = self.service.preview({"mode": "create_new", "patient_id": "patient-1"})
+
+        def invalid(message, **kwargs):
+            raise RevisionRejected(message["link_id"], message["message_id"])
+
+        with patch.object(self.peer, "exchange", invalid), self.assertRaises(EhrRefusal):
+            self.confirm(view)
+        link_id, = self.trial.links.db.execute("SELECT link_id FROM approvals").fetchone()
+        self.assertEqual(self.confirm(view), {"link_id": link_id, "status": "active"})
 
     def test_schema_drift_unavailable_schema_and_unauthorized_channel_stop_before_send(self):
         view = self.preview()
@@ -230,8 +274,7 @@ class ExplicitLinkTests(TestCase):
         self.assertEqual(self.confirm(view)["status"], "active")
         self.assertEqual(len(self.peer.requests), 1)
 
-    def test_lost_reply_leaves_signed_approval_and_reuses_original_request_on_retry(self):
-        view = self.service.preview({"mode": "create_new", "patient_id": "patient-1"})
+    def lose_reply(self, view):
         exchange = self.peer.exchange
 
         def lost(message, **kwargs):
@@ -240,6 +283,139 @@ class ExplicitLinkTests(TestCase):
 
         with patch.object(self.peer, "exchange", lost), self.assertRaises(TimeoutError):
             self.confirm(view)
+
+    def test_fresh_comparison_recovers_the_original_approval_after_lost_reply(self):
+        selection = {"mode": "create_new", "patient_id": "patient-1"}
+        original = self.service.preview(selection)
+        self.lose_reply(original)
+        sent, = self.peer.requests
+        self.trial.reopen()
+        self.service = self.trial.service()
+        with patch("cryptography.fernet.time.time", return_value=4000000000):
+            with self.assertRaisesRegex(ApiFault, "refresh_search"):
+                self.confirm(original)
+            fresh = self.service.preview(selection)
+            self.assertEqual(len(self.peer.requests), 1)
+            with patch.object(self.peer, "exchange", wraps=self.peer.exchange) as dispatch:
+                result = self.confirm(fresh)
+                self.assertEqual(dispatch.call_args.args[0], sent)
+            self.assertEqual(result, {"link_id": sent["link_id"], "status": "active"})
+            self.assertEqual(self.confirm(fresh), result)
+        self.assertEqual(len(self.peer.patients), 2)
+        self.assertEqual(len(self.peer.requests), 1)
+        self.assertEqual(self.trial.links.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 1)
+
+    def test_existing_link_reconfirmation_preserves_the_exact_request_and_signer(self):
+        self.lose_reply(self.preview())
+        sent, = self.peer.requests
+        self.trial.reopen()
+        self.service = self.trial.service()
+        fresh = self.preview()
+        with self.assertRaises(ApiFault):
+            self.service.confirm({"comparison": fresh["comparison"], "confirmed": False})
+        self.assertFalse(self.trial.links.rows())
+        with patch.object(self.peer, "exchange", wraps=self.peer.exchange) as dispatch:
+            self.assertEqual(self.confirm(fresh), {"link_id": sent["link_id"], "status": "active"})
+            dispatch.assert_called_once_with(sent, if_match="rev-1")
+        row, = self.trial.links.rows()
+        self.assertEqual((row["actor"], row["message_id"]), (sent["payload"]["confirmed_by"], sent["message_id"]))
+        pending = dict(self.trial.links.db.execute("SELECT * FROM link_attempts").fetchone())
+        for value in (fresh["practice"]["name"], fresh["practice"]["birth_date"], "snapshot"):
+            self.assertNotIn(value, str(pending))
+
+    def test_unknown_outcome_cannot_be_replaced_after_a_material_change(self):
+        self.lose_reply(self.preview())
+        grant = self.trial.grant
+        for change in (
+            patch.dict(self.trial.patients["patient-1"], revision="revision-b"),
+            patch.dict(self.peer.patients["OC-1"], revision="rev-2"),
+            patch.object(self.trial, "version", 2),
+            patch.object(self.trial, "grant", replace(grant, roster_id="registrar-2")),
+            patch.object(self.trial, "grant", replace(grant, party_id="staff-2")),
+        ):
+            with change, self.assertRaisesRegex(EhrRefusal, "version_content_conflict"):
+                self.preview()
+        with self.assertRaisesRegex(EhrRefusal, "version_content_conflict"):
+            self.service.preview({"mode": "create_new", "patient_id": "patient-1"})
+        self.assertEqual(len(self.peer.requests), 1)
+        self.assertFalse(self.trial.links.rows())
+        self.assertIsNone(LinkedVisit(self.trial, self.peer.requests[0]["link_id"]).active_billing_session())
+
+    def test_other_peer_and_patient_remain_independent_after_timeout(self):
+        self.lose_reply(self.preview())
+        other = self.trial.service(ChartDouble("chart-second", SCHEMA))
+        view = other.preview(self.selection)
+        self.assertEqual(other.confirm({"comparison": view["comparison"], "confirmed": True})["status"], "active")
+        self.trial.patients["patient-2"] = {**self.trial.patients["patient-1"], "patient_id": "patient-2"}
+        view = self.service.preview({"mode": "create_new", "patient_id": "patient-2"})
+        self.assertEqual(self.confirm(view)["status"], "active")
+        self.assertEqual(self.confirm(self.preview())["link_id"], self.peer.requests[0]["link_id"])
+
+    def test_comparisons_opened_together_cannot_dispatch_two_requests(self):
+        first, stale = self.preview(), self.preview()
+        self.lose_reply(first)
+        with self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self.confirm(stale)
+        retry = self.preview()
+        receipt = self.confirm(first)
+        self.assertEqual(self.confirm(retry), receipt)
+        with self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self.confirm(stale)
+        self.assertEqual(len(self.peer.requests), 1)
+
+    def test_simultaneous_reconfirmation_reaches_one_peer_commit(self):
+        selection = {"mode": "create_new", "patient_id": "patient-1"}
+        first = self.service.preview(selection)
+        decided, retrying = Event(), Event()
+        decision, lock = self.peer._decision, self.peer.exchange_lock
+
+        def pause_first(*args):
+            result = decision(*args)
+            decided.set()
+            self.assertTrue(retrying.wait(10))
+            return result
+
+        class ObservedLock:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    retrying.set()
+                    if not lock.acquire(timeout=10):
+                        raise TimeoutError()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        def confirm_in_worker():
+            other = copy(self.trial)
+            other.links = LinkJournal(other.path)
+            try:
+                return other.service().confirm({"comparison": first["comparison"], "confirmed": True})
+            finally:
+                other.close()
+
+        with patch.object(self.peer, "_decision", pause_first), patch.object(self.peer, "exchange_lock", ObservedLock()):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(confirm_in_worker)
+                self.assertTrue(decided.wait(10))
+                result = self.confirm(self.service.preview(selection))
+                self.assertEqual(future.result(timeout=10), result)
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(len(self.peer.requests), 1)
+        self.assertEqual(len(self.peer.patients), 2)
+        self.assertEqual(len(self.trial.links.rows()), 1)
+
+    def test_unrecoverable_legacy_approval_cannot_be_silently_replaced(self):
+        self.lose_reply(self.preview())
+        self.trial.links.db.execute("DROP TABLE link_attempts")
+        self.trial.reopen()
+        self.service = self.trial.service()
+        with self.assertRaisesRegex(EhrRefusal, "version_content_conflict"):
+            self.preview()
+        self.assertEqual(len(self.peer.requests), 1)
+
+    def test_lost_reply_leaves_signed_approval_and_reuses_original_request_on_retry(self):
+        view = self.service.preview({"mode": "create_new", "patient_id": "patient-1"})
+        self.lose_reply(view)
         self.trial.reopen()
         self.service = self.trial.service()
         self.assertEqual(self.trial.links.rows(), [])

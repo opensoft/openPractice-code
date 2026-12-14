@@ -22,6 +22,24 @@ def _visible_v1(fields):
     return REDACTED_ELEMENTS.get(tag, {0})
 
 
+# Keep frozen snapshots and filing envelopes readable under the same depth
+# limit on every Python runtime, independent of the JSON decoder's recursion.
+_MAX_FROZEN_DEPTH = 64
+
+
+def _check_frozen_depth(value, remaining=_MAX_FROZEN_DEPTH):
+    if isinstance(value, dict):
+        children = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
+        return
+    if remaining == 0:
+        raise ValueError("Invalid frozen record.")
+    for child in children:
+        _check_frozen_depth(child, remaining - 1)
+
+
 def load_frozen_json(raw):
     """Reject ambiguous records before any duplicate field can disappear."""
     def unique_fields(pairs):
@@ -31,7 +49,9 @@ def load_frozen_json(raw):
         return record
 
     try:
-        return json.loads(raw, object_pairs_hook=unique_fields)
+        record = json.loads(raw, object_pairs_hook=unique_fields)
+        _check_frozen_depth(record)
+        return record
     except (RecursionError, TypeError, ValueError):
         raise ValueError("Invalid frozen record.") from None
 

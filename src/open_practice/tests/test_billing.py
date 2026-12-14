@@ -100,6 +100,16 @@ class FrozenSplitTest(TestCase):
             with self.assertRaisesRegex(ValueError, "^Invalid frozen record[.]$"):
                 load_frozen_json(raw)
 
+    def test_frozen_json_depth_counts_containers_in_text_and_bytes(self):
+        # A filing envelope may contain both objects and arrays.
+        limit = '{"rows":[' * 32 + '"[]{}"' + ']}' * 32
+        self.assertEqual(load_frozen_json(limit), json.loads(limit))
+        for raw in ('[' + limit + ']', '{"batch":' + limit + '}'):
+            for payload in (raw, raw.encode("utf-8")):
+                with self.subTest(container=raw[0], kind=type(payload).__name__):
+                    with self.assertRaisesRegex(ValueError, "^Invalid frozen record[.]$"):
+                        load_frozen_json(payload)
+
     def test_rejects_protected_values_moved_into_billing_even_with_identical_bytes(self):
         # Replacing a gap with its value keeps the outbound digest unchanged.
         for tag, value in (("NM1", "SYNTH000001"), ("HI", "ABK:Z23"), ("CLM", "OPC-000000001"), ("SV1", "HC:G0008")):

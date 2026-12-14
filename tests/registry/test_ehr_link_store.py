@@ -342,6 +342,28 @@ class NativeJournalTests(TestCase):
         self.assertEqual(self.service.confirm(self.compare())["status"], "active")
         self.assertEqual(len(self.peer.requests), 1)
 
+    def test_confirm_can_finish_before_empty_journal_read_without_inverting_locks(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        signed = self.compare()
+        with patch.object(self.trial, "links", SiteLinkJournal(self.route, key=self.key)):
+            other = self.trial.service()
+        verify = self.service._verify_retry
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            def concurrent_confirm(actor, patient_id):
+                # Site confirmation takes the patient lock before the journal.
+                # A status reader waiting on that patient must not hold the journal.
+                self.assertFalse(self.journal.locked)
+                self.assertIsNone(self.journal._connection)
+                receipt = workers.submit(other.confirm, signed).result(timeout=10)
+                self.assertEqual(receipt["status"], "active")
+                verify(actor, patient_id)
+
+            with patch.object(self.service, "_verify_retry", concurrent_confirm):
+                result = self._recover()
+        self.assertEqual(result, {"link_id": self.peer.requests[0]["link_id"], "status": "active"})
+        self.assertEqual(len(self.peer.requests), 1)
+
     def test_pending_comparison_reuses_only_the_signed_request(self):
         original = self.compare()
         with patch.object(self.peer, "exchange", side_effect=TimeoutError) as offline, self.assertRaises(TimeoutError):

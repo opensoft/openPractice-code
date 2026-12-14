@@ -81,7 +81,7 @@ class CompanyConnectorTest(unittest.TestCase):
         invalid = [
             None, "incomplete", {"is_group": 0, REQUEST_FIELD: REQUEST_ID},
             {"name": COMPANY, REQUEST_FIELD: REQUEST_ID}, {"name": COMPANY, "is_group": 0},
-            dict(valid, is_group=None),
+            *[dict(valid, is_group=value) for value in (None, "", {}, 2, 0.0)],
             *[{**valid, REQUEST_FIELD: value} for value in (None, "", " ", 7)],
             *[dict(valid, name=value) for value in ("", " ", " padded ", 7, None, "x" * 141)],
         ]
@@ -115,7 +115,9 @@ class CompanyConnectorTest(unittest.TestCase):
     def test_incomplete_link_response_is_unresolved(self):
         for response in (
             None, [], "incomplete", {"is_group": 0}, {"name": COMPANY, "is_group": 0},
-            {"name": COMPANY, REQUEST_FIELD: None}, {"name": COMPANY, REQUEST_FIELD: None, "is_group": None},
+            {"name": COMPANY, REQUEST_FIELD: None},
+            *[{"name": COMPANY, REQUEST_FIELD: None, "is_group": flag} for flag in (None, "", {}, 2, 0.0)],
+            *[{"name": COMPANY, REQUEST_FIELD: owner, "is_group": 0} for owner in (7, " ")],
         ):
             with self.subTest(response=response):
                 self.connector._request = Mock(return_value=response)

@@ -35,11 +35,14 @@ def _company_id(row, *, linking=False):
     name = row.get("name") if isinstance(row, dict) else None
     if not isinstance(name, str) or not name or name != name.strip() or len(name) > 140:
         raise CompanyUnavailable("The openHR Company identifier could not be verified.")
-    if row.get("is_group") is None or REQUEST_FIELD not in row:
+    group = row.get("is_group")
+    if not isinstance(group, int) or group not in (0, 1) or REQUEST_FIELD not in row:
         raise CompanyUnavailable("The openHR Company details are incomplete.")
     # A pre-existing Company may be unassigned. A lookup by request ID may not.
     request = row[REQUEST_FIELD]
-    if not linking and (not isinstance(request, str) or not request.strip()):
+    if linking and request in (None, ""):
+        return name
+    if not isinstance(request, str) or not request.strip():
         raise CompanyUnavailable("The openHR request could not be verified.")
     return name
 

@@ -31,18 +31,20 @@ _TABLES = {
     "deliveries": "scope CHAR(64),event CHAR(36),message_id CHAR(36) UNIQUE,issued_at VARCHAR(48),checksum CHAR(64),PRIMARY KEY(scope,event)",
 }
 _DELIVERY = (
-    "route_key CHAR(64)", "state VARCHAR(16) NOT NULL DEFAULT 'pending'",
+    "cause CHAR(36) NOT NULL DEFAULT ''", "route_key CHAR(64)", "state VARCHAR(16) NOT NULL DEFAULT 'pending'",
     "attempts INT NOT NULL DEFAULT 0", "lease CHAR(36)", "expires BIGINT",
     "dispatched INT NOT NULL DEFAULT 0", "held_for CHAR(36)", "owner VARCHAR(140)",
 )
 _EXTRA = {
+    "patient_review_receipt": """message_id CHAR(36) PRIMARY KEY, link_id CHAR(36) NOT NULL,
+        evidence MEDIUMTEXT NOT NULL""",
     "patient_update_receipt": """message_id CHAR(36) PRIMARY KEY, original CHAR(36) NOT NULL,
         digest CHAR(64) NOT NULL, result VARCHAR(24) NOT NULL, reason VARCHAR(80), review_id CHAR(36)""",
     "registry_link_index": """patient_key CHAR(64) NOT NULL, link_id CHAR(36) PRIMARY KEY, KEY(patient_key)""",
     "patient_projection": """patient_key CHAR(64) PRIMARY KEY, ordinal BIGINT NOT NULL,
         fingerprint CHAR(64) NOT NULL""",
     "patient_link_outbox": """message_id CHAR(36) PRIMARY KEY, link_id CHAR(36) NOT NULL,
-        ordinal BIGINT NOT NULL, sealed MEDIUMTEXT NOT NULL, """ + ", ".join(_DELIVERY) + ", UNIQUE(link_id,ordinal)",
+        ordinal BIGINT NOT NULL, sealed MEDIUMTEXT NOT NULL, """ + ", ".join(_DELIVERY) + ", CONSTRAINT ehr_update_cause UNIQUE(link_id,ordinal,cause)",
     "patient_link_hold": "target_key CHAR(64) PRIMARY KEY, link_id CHAR(36) NOT NULL UNIQUE",
     "patient_link_guard": "pair CHAR(64) PRIMARY KEY, key_tag CHAR(64) NOT NULL",
     "patient_link": """seq BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -97,6 +99,11 @@ def create_tables():
     frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox " + ", ".join(
         "ADD COLUMN IF NOT EXISTS " + column for column in _DELIVERY
     ))
+    # Original MariaDB unique index was auto-named for its first column.
+    # A review can explicitly require another message at the same ordinal.
+    frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox "
+                      "ADD UNIQUE INDEX IF NOT EXISTS ehr_update_cause (link_id,ordinal,cause), "
+                      "DROP INDEX IF EXISTS link_id")
     frappe.db.sql_ddl("CREATE INDEX IF NOT EXISTS ehr_ack_original ON ehr_patient_update_receipt(original,review_id)")
     frappe.db.sql_ddl("CREATE INDEX IF NOT EXISTS ehr_ready ON ehr_patient_link_outbox(route_key,state,expires)")
     # Do not invent an end time for pre-existing revocations.

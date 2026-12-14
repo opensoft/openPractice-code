@@ -139,7 +139,7 @@ class SiteLinkJournal:
     def _read(self, link_id):
         self.cursor.execute(
             "SELECT request_id,state,evidence,patient_key,result_key,active_patient,active_target "
-            "FROM ehr_patient_link WHERE pair=%s AND link_id=%s",
+            "FROM ehr_patient_link WHERE pair=%s AND link_id=%s FOR UPDATE",
             (self.pair, link_id),
         )
         saved = self.cursor.fetchone()
@@ -222,7 +222,7 @@ class SiteLinkJournal:
         return self._read(link_id)
 
     def _revoked(self, link_id):
-        self.cursor.execute("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (self.channel, link_id))
+        self.cursor.execute("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s FOR UPDATE", (self.channel, link_id))
         return bool(self.cursor.fetchone())
 
     def receipt(self, link_id, *, reply=None):
@@ -416,9 +416,13 @@ class SiteLinkJournal:
 
         self.cursor.execute(
             "SELECT message_id,ordinal,sealed FROM ehr_patient_link_outbox WHERE link_id=%s "
-            "AND sealed<>'' AND state NOT IN ('withheld','suppressed') ORDER BY ordinal DESC LIMIT 1 FOR UPDATE",
+            "AND sealed<>'' AND held_for IS NULL AND state NOT IN ('withheld','suppressed') "
+            "ORDER BY ordinal DESC LIMIT 1 FOR UPDATE",
             (row["link_id"],))
         prior = self.cursor.fetchone()
+        confirmed = row.get("confirmed")
+        if confirmed and (not prior or confirmed["version"] >= prior[1]):
+            return confirmed["fields"]
         if not prior:
             _check(row.get("field_keys"))
             return row["field_keys"]
@@ -439,11 +443,12 @@ class SiteLinkJournal:
     def route_key(self):
         return self._index("route", asdict(self.route))
 
-    def enqueue(self, message):
+    def enqueue(self, message, *, cause=""):
         self.cursor.execute(
-            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key) VALUES(%s,%s,%s,%s,%s)",
+            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key,cause) "
+            "VALUES(%s,%s,%s,%s,%s,%s)",
             (message["message_id"], message["link_id"], message["payload"]["demographic_version"],
-             self._seal(message), self.route_key()),
+             self._seal(message), self.route_key(), cause),
         )
 
     def confirm_recovered(self, row, ticket, actor, version, snapshot, validator):

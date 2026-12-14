@@ -46,7 +46,7 @@ class NativeJournalTests(TestCase):
         self.addCleanup(db.close)
         self.db = db
         for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox",
-                     "patient_update_receipt", "control", "revoked"):
+                     "patient_update_receipt", "patient_review_receipt", "control", "revoked"):
             ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
             db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
         self.peer = self.trial.chart
@@ -1038,6 +1038,198 @@ class NativeJournalTests(TestCase):
         self.assertEqual(self._worker().deliver(sent["message_id"]), "skipped")
         self.assertEqual(self._worker().drain(limit=1), [])
         self.assertEqual(len(self.peer.updates), 1)
+
+    def _decision(self, outcome="confirm"):
+        uid, key = self._pending_update()
+        self.peer.applied[uid]["birth_date"] = "1990-04-06"
+        self.assertEqual(self._worker().deliver(key), "identity_review")
+        sent = self.peer.updates[-1]
+        notice = self.peer.decide(self.peer.compare(uid), outcome)
+        self.snapshot = sent["payload"]["snapshot"]
+        self.version = sent["payload"]["demographic_version"]
+        return uid, notice
+
+    def _receive_review(self, notice, *, access=None):
+        from open_practice.registry import ehr_staff
+        from open_practice.registry.ehr_hold_store import SiteReviews
+
+        # Exercise the same decision and SQL journal. site_ehr_link tests
+        # the Frappe connection, staff grants and real projection separately.
+        with patch.object(ehr_staff, "current_projection", return_value=(self.snapshot, self.version)):
+            worker = self._worker()
+            with worker.store.transaction():
+                return SiteReviews(worker)._receive_locked(notice, access or self.peer.access("patient-1"))
+
+    def test_native_initial_identity_review_catches_up_without_a_delivery_hold(self):
+        from ehr_publication_fixture import PublicationChart
+
+        self.peer = self.trial.chart = PublicationChart(self.route.ehr_issuer, self.trial.schema)
+        self.peer.patients["OC-1"]["birth_date"] = None
+        self.open_site()
+        receipt = self.service.confirm(self.compare())
+        uid = receipt["link_id"]
+        self.assertEqual(receipt["status"], "identity_review")
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchone())
+        notice = self.peer.resolve(uid, "confirmed")
+        self.version = notice["payload"]["applied_version"] + 1
+        self.snapshot = dict(self.peer.applied[uid], preferred_name="Synthetic Since Link")
+        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        self.assertEqual(self._worker().drain(limit=2), ["applied"])
+        self.assertEqual(self.peer.applied[uid], self.snapshot)
+        self.assertEqual(self.peer.updates[-1]["payload"]["changed_fields"], ["preferred_name"])
+
+    def test_native_public_review_entry_uses_the_site_boundary(self):
+        uid, notice = self._decision("reject")
+        from open_practice.registry import ehr_staff
+
+        with patch.object(ehr_staff, "review_transaction", side_effect=EhrRefusal) as native:
+            with self.assertRaises(EhrRefusal):
+                self._worker().reviews.receive(notice, access=self.peer.access("patient-1"))
+        native.assert_called_once()
+        self.assertFalse(self.journal.entry(uid).get("rejection"))
+
+    def test_native_revoked_resolution_suppresses_subsequent_confirmation(self):
+        uid, notice = self._decision()
+        terminal = self.peer._send(uid, "link.review_resolved", dict(
+            review_id=notice["payload"]["review_id"], resolved_by="reviewer", outcome="revoked"))
+        self.assertEqual(self._receive_review(terminal), self._receive_review(terminal))
+        self.assertEqual(self.journal.receipt(uid)["status"], "revoked")
+        self.assertEqual(self._receive_review(notice)["payload"]["reject_reason"], "link_revoked")
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchall())
+
+    def test_native_resolution_activates_only_the_compared_version_and_replays_receipt(self):
+        uid, notice = self._decision()
+        ack = self._receive_review(notice)
+        self.assertEqual(ack["payload"]["result"], "received")
+        self.open_site()
+        self.assertEqual(self._receive_review(notice), ack)
+        self.assertEqual(self.journal.receipt(uid)["status"], "active")
+        self.assertEqual(len(self._jobs()), 1)
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(dict(notice, message_id=str(uuid4())))
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(dict(notice, payload=dict(notice["payload"], resolved_by="another")))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ehr_patient_review_receipt").fetchone(), (1,))
+
+    def test_native_resolution_refuses_wrong_sender_scope_review_link_or_version(self):
+        uid, notice = self._decision()
+        for key, value in [("issuer", "wrong-chart"), ("link_id", str(uuid4())),
+                           ("subject", dict(notice["subject"], ehr_patient=dict(
+                               notice["subject"]["ehr_patient"], value="OC-OTHER"))),
+                           ("payload", dict(notice["payload"], applied_version=self.version + 1)),
+                           ("payload", dict(notice["payload"], review_id=str(uuid4())))]:
+            with self.subTest(key=key), self.assertRaises(EhrRefusal):
+                self._receive_review(dict(notice, **{key: value}))
+        for change in (dict(subject="other"), dict(role="staff"), dict(route=replace(self.route, office_id="other"))):
+            with self.assertRaises(EhrRefusal):
+                self._receive_review(notice, access=replace(self.peer.access("patient-1"), **change))
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_review_receipt").fetchall())
+
+    def test_native_resolution_refuses_different_snapshot_at_same_ordinal(self):
+        uid, notice = self._decision()
+        self.snapshot = dict(self.snapshot, preferred_name="Synthetic Different")
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(notice)
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+        self.assertEqual(len(self._jobs()), 1)
+
+    def test_native_resolution_without_version_republishes_identical_snapshot_once(self):
+        uid, notice = self._decision()
+        del notice["payload"]["applied_version"]
+        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        first, second = self._jobs()
+        self.assertEqual(first[2], second[2])
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(self._worker().drain(limit=4), ["duplicate"])
+        self.assertEqual(self.peer.updates[-1]["payload"]["provenance"]["reason"], "republish_after_review")
+        self.assertEqual(self.journal.receipt(uid)["status"], "active")
+
+    def test_native_resolution_newer_birth_date_reopens_a_different_review(self):
+        uid, notice = self._decision()
+        self.version += 1
+        self.snapshot = dict(self.snapshot, birth_date="1990-04-09")
+        ack = self._receive_review(notice)
+        self.assertEqual(self._worker().drain(limit=3), ["identity_review"])
+        self.assertEqual(self._receive_review(notice), ack)
+        self.assertEqual(self.peer.updates[-1]["payload"]["changed_fields"], ["birth_date"])
+        self.assertNotEqual(self.journal.entry(uid)["review_id"], notice["payload"]["review_id"])
+        self.assertEqual(self.peer.versions[uid], self.version - 1)
+
+    def test_native_rejected_hold_stays_closed_to_confirmation_and_foreign_versions(self):
+        uid, notice = self._decision("reject")
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(dict(notice, payload=dict(notice["payload"], held_versions=[self.version + 1])))
+        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        work = self.journal.entry(uid)["rejection"]
+        self.assertEqual(work, dict(owner="registrar-1", versions=[self.version]))
+        late = self.peer._send(uid, "link.review_resolved", dict(
+            review_id=notice["payload"]["review_id"], outcome="confirmed", resolved_by="reviewer"))
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(late)
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+        self.assertEqual(self._worker().drain(limit=2), [])
+
+    def test_native_resolution_failure_after_enqueue_rolls_back_state_and_reservation(self):
+        from open_practice.registry.ehr_hold_store import ReviewJournal
+
+        uid, notice = self._decision()
+        self.version += 1
+        self.snapshot = dict(self.snapshot, preferred_name="Synthetic Updated")
+        with patch.object(ReviewJournal, "remember_review", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            self._receive_review(notice)
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+        self.assertEqual(len(self._jobs()), 1)
+        self.assertEqual(self.db.execute("SELECT link_id FROM ehr_patient_link_hold").fetchall(), [(uid,)])
+        self.assertEqual(self._receive_review(notice)["payload"]["result"], "received")
+        self.assertEqual(self._worker().drain(limit=2), ["applied"])
+
+    def test_native_resolution_loses_to_revocation_before_dispatch_and_replay(self):
+        uid, notice = self._decision()
+        self.version += 1
+        self.snapshot = dict(self.snapshot, preferred_name="Synthetic Updated")
+        self._receive_review(notice)
+        self._revoke_delivery(uid)
+        self.assertEqual(self._receive_review(notice)["payload"]["reject_reason"], "link_revoked")
+        self.assertEqual(self._worker().drain(limit=2), ["skipped"])
+        self.assertEqual(self._job_state(self._jobs()[-1][0])[0], "suppressed")
+        self.assertEqual(len(self.peer.updates), 1)
+
+    def test_native_resolution_missing_reservation_fails_closed(self):
+        uid, notice = self._decision()
+        self.db.execute("DELETE FROM ehr_patient_link_hold WHERE link_id=?", (uid,))
+        self.db.commit()
+        with self.assertRaises(EhrRefusal):
+            self._receive_review(notice)
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+
+    def test_native_resolution_earlier_comparison_republishes_unseen_inflight_version(self):
+        uid, key = self._pending_update()
+        self.peer.applied[uid]["birth_date"] = "1990-04-06"
+        worker = self._worker()
+        first, _, _ = worker._reserve(key)
+        answer = self.peer.publish(first)
+        compared = self.peer.compare(uid)
+        self.version = first["payload"]["demographic_version"] + 1
+        self.snapshot = dict(first["payload"]["snapshot"], preferred_name="Synthetic Unseen",
+                             confidential_communication=dict(restrictions=["no_email"]))
+        later = dict(first, message_id=str(uuid4()), payload=dict(
+            first["payload"], demographic_version=self.version, snapshot=self.snapshot))
+        with self.journal.transaction():
+            self.journal.enqueue(later)
+        second, _, _ = worker._reserve(later["message_id"])
+        following = self.peer.publish(second)
+        access = self.peer.access("patient-1")
+        for ack in (answer, following):
+            with worker.store.transaction():
+                worker.store._lock()
+                worker.store.record_dispatch(first if ack is answer else second)
+            worker.acknowledge(ack, access=access)
+        self._receive_review(self.peer.decide(compared, "confirm"))
+        self.assertEqual(self.peer.versions[uid], self.version - 1)
+        self.assertEqual(self._worker().drain(limit=4), ["applied"])
+        self.assertEqual(self.peer.applied[uid], self.snapshot)
+        self.assertEqual(len(self._jobs()), 3)
 
     def test_office_cannot_reuse_the_same_key_on_another_site(self):
         uid = self.service.confirm(self.compare())["link_id"]

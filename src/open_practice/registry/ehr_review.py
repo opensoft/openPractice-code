@@ -175,31 +175,34 @@ class LinkReviews:
     def receive(self, message, *, access):
         """One atomic transition and receipt, including after a dropped response."""
         with self.journal.transaction():
-            validator, row = self._incoming(message, access, (RESOLVED, REVOKED, HOLD_REJECTED))
-            kind, payload = message["message_type"], message["payload"]
-            digest = self.links.tokens.fingerprint("ehr_review", message)
-            replay = self.journal.replay(message, digest)
-            if row["state"] in TERMINAL:
-                if replay and payload.get("outcome") != "confirmed":
-                    return replay
-                return _ack(validator, row, message, TERMINAL[row["state"]])
-            if replay:
+            return self._receive_locked(message, access)
+
+    def _receive_locked(self, message, access):
+        validator, row = self._incoming(message, access, (RESOLVED, REVOKED, HOLD_REJECTED))
+        kind, payload = message["message_type"], message["payload"]
+        digest = self.links.tokens.fingerprint("ehr_review", message)
+        replay = self.journal.replay(message, digest)
+        if row["state"] in TERMINAL:
+            if replay and payload.get("outcome") != "confirmed":
                 return replay
-            if kind == HOLD_REJECTED:
-                self._reject_hold(row, message)
-                state, actor, reason = "identity_review", message["issuer"], payload["reason"]
-            elif kind == RESOLVED:
-                state = self._decision(row, "ehr", payload)
-                actor, reason = payload["resolved_by"], row["reason"]
-            else:
-                if row["state"] not in ("active", "identity_review"):
-                    raise EhrRefusal("link_unknown")
-                state, actor, reason = "revoked", payload["revoked_by"], payload["reason"]
-            ack = _ack(validator, row, message)
-            self.links._admit(row["patient"])
-            self.journal.transition(row, state, message, actor, reason)
-            self.journal.remember(message, digest, ack)
-            return ack
+            return _ack(validator, row, message, TERMINAL[row["state"]])
+        if replay:
+            return replay
+        if kind == HOLD_REJECTED:
+            self._reject_hold(row, message)
+            state, actor, reason = "identity_review", message["issuer"], payload["reason"]
+        elif kind == RESOLVED:
+            state = self._decision(row, "ehr", payload)
+            actor, reason = payload["resolved_by"], row["reason"]
+        else:
+            if row["state"] not in ("active", "identity_review"):
+                raise EhrRefusal("link_unknown")
+            state, actor, reason = "revoked", payload["revoked_by"], payload["reason"]
+        ack = _ack(validator, row, message)
+        self.links._admit(row["patient"])
+        self.journal.transition(row, state, message, actor, reason)
+        self.journal.remember(message, digest, ack)
+        return ack
 
     def outgoing(self, message_id):
         """Authorize the saved message again at each attempt, including retries."""

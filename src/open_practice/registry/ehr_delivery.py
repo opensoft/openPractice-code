@@ -8,13 +8,14 @@ from cryptography.fernet import InvalidToken
 
 from open_practice.ehr_contract import EhrRefusal, call_peer
 from .ehr_link import PatientLinks
-from .ehr_link_store import SiteLinkJournal, _check
+from .ehr_link_store import _check
+from .ehr_hold_store import ReviewJournal, SiteReviews
 from .ehr_publication import Delivery
 from .ehr_staff import _SCHEMA, _require_key
 from .tokens import RegistryTokens
 
 
-class _Jobs(SiteLinkJournal):
+class _Jobs(ReviewJournal):
     """One guarded transaction per reservation, authorization or receipt."""
 
     def __init__(self, route, key, owner):
@@ -29,8 +30,8 @@ class _Jobs(SiteLinkJournal):
     def entry(self, link_id):
         self._lock()
         row = self._read(link_id)
-        _check(row and row["target"] and row["peer_result"] == "linked")
-        return {**self.references(row), **row["route"], "state": row["state"],
+        _check(row and row["target"] and row["peer_result"] in ("linked", "identity_review"))
+        return {**self.references(row), **row["route"], "state": row["state"], "version": row["version"],
                 "review_id": row["review_id"], "reason": row["reason"], "resolver": row["resolver"]}
 
     def _adopt(self):
@@ -104,12 +105,6 @@ class _Jobs(SiteLinkJournal):
     def dispatched(self, key):
         return self.attempted(key)
 
-    def suppress(self, link_id):
-        self.cursor.execute(
-            "UPDATE ehr_patient_link_outbox SET state='suppressed',lease=NULL,expires=NULL "
-            "WHERE link_id=%s AND route_key=%s AND state IN ('pending','sending','work')",
-            (link_id, self.route_key()))
-
     def exhaust(self, key):
         self.cursor.execute(
             "UPDATE ehr_patient_link_outbox SET state='work',lease=NULL,expires=NULL,owner=%s "
@@ -131,6 +126,10 @@ class _Jobs(SiteLinkJournal):
         return self._job(key)["state"]
 
     def replay(self, message, digest):
+        if message["message_type"] != "demographics.ack":
+            return self.review_replay(message, digest)
+        self.cursor.execute("SELECT 1 FROM ehr_patient_review_receipt WHERE message_id=%s", (message["message_id"],))
+        _check(not self.cursor.fetchone())
         self.cursor.execute("SELECT digest,result FROM ehr_patient_update_receipt WHERE message_id=%s",
                             (message["message_id"],))
         saved = self.cursor.fetchone()
@@ -139,6 +138,8 @@ class _Jobs(SiteLinkJournal):
             return {"result": saved[1]}
 
     def remember(self, message, digest, reply):
+        if message["message_type"] != "demographics.ack":
+            return self.remember_review(message, digest, reply)
         body = message["payload"]
         self.cursor.execute(
             "INSERT INTO ehr_patient_update_receipt(message_id,original,digest,result,reason,review_id) "
@@ -172,10 +173,6 @@ class _Jobs(SiteLinkJournal):
             "WHERE link_id=%s AND pair=%s AND state='active'", (self._seal(saved), uid, self.pair))
         _check(self.cursor.rowcount == 1)
 
-    def rejection(self, row):
-        # This worker cannot decide or reject a held change.
-        return None
-
     def mark_held(self, key, review_id):
         self.cursor.execute("UPDATE ehr_patient_link_outbox SET held_for=%s WHERE message_id=%s AND route_key=%s",
                             (review_id, key, self.route_key()))
@@ -198,6 +195,21 @@ class SiteDelivery(Delivery):
                          tokens=RegistryTokens(key), schema_path=_SCHEMA)
         super().__init__(links, max_attempts=max_attempts, owner_roster=owner_roster)
         self.cipher = journal.cipher
+        self.reviews = SiteReviews(self)
+
+    def receive_review(self, message, *, access):
+        """An integration-only operation. No browser-supplied sender or patient record."""
+        from .ehr_review import HOLD_REJECTED, RESOLVED
+        from .ehr_staff import review_transaction
+
+        validator = self.links._admit_channel(access)
+        _check(isinstance(message, dict) and message.get("message_type") in (RESOLVED, HOLD_REJECTED))
+        _check(validator.is_valid(message) and call_peer(self.links.peer.access, access.subject) == access)
+        with review_transaction(self.store, access.subject) as binding:
+            self.store.cursor.execute("SELECT 1 FROM ehr_registry_link_index WHERE link_id=%s AND patient_key=%s FOR UPDATE",
+                                      (message["link_id"], binding))
+            _check(self.store.cursor.fetchone())
+            return self.reviews._receive_locked(message, access)
 
     def acknowledge(self, message, *, access):
         self.links._admit_channel(access)

@@ -222,12 +222,103 @@ def _run(action, request, *, route, peer, key):
             owned.close()
 
 
+def _bound_patient(route, uid):
+    from . import patients
+
+    patient = patients.get_patient(route.practice_id, uid)
+    if patient["office_id"] != route.office_id or patient["patient_id"] != uid:
+        raise EhrRefusal("unauthorized")
+    return patient
+
+
+def current_projection(row, route, *, read_only=False):
+    import frappe
+    from . import audit
+
+    patient = _bound_patient(route, row["patient"])
+    snapshot = registry_snapshot(patient, practice_calendar_day(route.practice_id))
+    version = _version(frappe.db, RegistryTokens(audit._master_key()), patient, snapshot, read_only=read_only)
+    return snapshot, version
+
+
+@contextmanager
+def review_transaction(journal, patient_id):
+    """Use an independent connection. Lock the practice before the channel, as registry edits do."""
+    import frappe
+    from open_practice.site import registry_binding_fingerprint
+    from .recovery import require_serving
+
+    caller = frappe.local.db
+    _clean(caller)
+    route = journal.route
+    try:
+        frappe.connect(set_admin_as_user=False)
+        db = frappe.local.db
+        if db is caller:
+            raise EhrRefusal()
+        require_serving()
+        if not db.get_value("Registry Practice", {"name": route.practice_id, "active": 1}, "name", for_update=True):
+            raise EhrRefusal("unauthorized")
+        _bound_patient(route, patient_id)
+        binding = registry_binding_fingerprint(route.practice_id, patient_id)
+        if not db.get_value("Registry Roster Binding", {
+                "name": journal.owner, "practice": route.practice_id, "active": 1, "actor_kind": "human",
+        }, "name", for_update=True):
+            raise EhrRefusal("unauthorized")
+        with journal.enlisted(db._cursor):
+            yield binding
+        db.commit()
+    finally:
+        owned = frappe.local.db
+        frappe.local.db = caller
+        if owned is not caller:
+            owned.close()
+
+
+def review_actor(patient):
+    import frappe
+    from .ehr_review import REVIEW_CAPABILITY
+    from .frappe_context import authorize_request
+
+    scope = dict(practice_id=patient["practice_id"], office_id=patient["office_id"], for_update=True)
+    reviewer = authorize_request(capability=REVIEW_CAPABILITY, **scope)
+    for capability in ("patient.read", "patient.update"):
+        actor = authorize_request(capability=capability, **scope)
+        if (actor.roster_id, actor.party_id) != (reviewer.roster_id, reviewer.party_id):
+            raise frappe.PermissionError()
+    return reviewer
+
+
+def reassert(patient, actor, request):
+    """The user can identify the alert and version, never supply a replacement value."""
+    import frappe
+    from .ehr_resumption import REASSERT
+
+    linked = _linked(patient)
+    if not linked:
+        raise ApiFault(409, "stale_revision")
+    journal, rows = linked
+    row = next((r for r in rows if r["link_id"] == request["link_id"] and r.get("rejection")
+                and r["review_id"] == request["review_id"]), None)
+    if not row:
+        raise ApiFault(409, "stale_revision")
+    snapshot, version = current_projection(row, journal.route, read_only=True)
+    expected = request["demographic_version"]
+    if type(expected) is not int or version != expected:
+        raise ApiFault(409, "stale_revision")
+    with journal.enlisted(frappe.db._cursor):
+        journal.reopen(row, snapshot, version, actor, REASSERT)
+    if review_actor(patient) != actor:
+        raise frappe.PermissionError()
+
+
 def _linked(patient):
     """Select authenticated links indexed to this patient, under the caller's registry lock."""
     import frappe
     from open_practice.ehr_transport import config
     from open_practice.site import registry_binding_fingerprint
     from .ehr_link import LinkRoute
+    from .ehr_hold_store import ReviewJournal
 
     if not frappe.conf.get("ehr_exchange") and not frappe.db.sql(
         "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ehr_registry_link_index'"
@@ -235,14 +326,12 @@ def _linked(patient):
         return None
     binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
     ids = frappe.db.sql(
-        "SELECT i.link_id FROM ehr_registry_link_index i LEFT JOIN ehr_patient_link j ON j.link_id=i.link_id "
-        "WHERE i.patient_key=%s AND (j.state IS NULL OR j.state NOT IN ('revision_rejected','refused')) "
-        "ORDER BY i.link_id FOR UPDATE", (binding,))
+        "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s ORDER BY link_id", (binding,))
     if not ids:
         return None
     cfg = config("practice")
     route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], cfg["chart"])
-    journal = SiteLinkJournal(route, key=_site_key())
+    journal = ReviewJournal(route, key=_site_key())
     with journal.enlisted(frappe.db._cursor):
         active = []
         for uid, in ids:
@@ -337,10 +426,11 @@ def _publishing(actor, affected, patient_reported):
         current = patients.get_patient(actor.practice_id, uid)
         after = _project(current, day)
         if before != after or before is None:
-            _publish_change(current, journal, rows, before, after, actor, patient_reported)
+            corrected = current["birth_date"] != affected[uid]["birth_date"]
+            _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected)
 
 
-def _publish_change(current, journal, rows, before, after, actor, patient_reported):
+def _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected):
     import frappe
     from . import audit
 
@@ -352,6 +442,8 @@ def _publish_change(current, journal, rows, before, after, actor, patient_report
             if version <= row.get("recheck", {}).get("version", row["version"]):
                 raise EhrRefusal("version_content_conflict")
             if row["state"] != "active":
+                if corrected and row.get("rejection"):
+                    journal.reopen(row, after, version, actor, "staff_correction")
                 continue
             if before is None and after is None and _already_blocked(journal, row, version):
                 continue
@@ -369,26 +461,53 @@ def publication_alerts(patient):
     """Read only coded outcomes for the already authorized and locked patient."""
     import frappe
     from open_practice.site import registry_binding_fingerprint
-    from open_practice.ehr_transport import config
-    from .ehr_link import LinkRoute
 
     if not frappe.conf.get("ehr_exchange") or not frappe.conf.get("registry_ehr_journal_key"):
         return []
-    cfg = config("practice")
-    route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], cfg["chart"])
-    journal = SiteLinkJournal(route, key=_site_key())
+    from open_practice.ehr_transport import config
+    from .ehr_link import LinkRoute
+
     binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
-    return list(frappe.db.sql(
+    cfg = config("practice")
+    issuer = cfg["chart"]
+    route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], issuer)
+    journal = SiteLinkJournal(route, key=_site_key())
+    alerts = list(frappe.db.sql(
         "SELECT DISTINCT %s AS ehr_issuer, o.ordinal AS version, o.owner, "
-        "CASE WHEN a.result IN ('rejected','identity_review') THEN a.result ELSE o.state END AS result, a.reason "
+        "CASE WHEN a.result='rejected' THEN a.result ELSE o.state END AS result, a.reason "
         "FROM ehr_registry_link_index i JOIN ehr_patient_link_outbox o ON i.link_id=o.link_id "
         "JOIN ehr_patient_link l ON l.link_id=o.link_id "
         "LEFT JOIN ehr_patient_update_receipt a ON o.message_id=a.original "
         "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=l.link_id "
         "WHERE i.patient_key=%s AND o.route_key=%s AND l.pair=%s AND r.uid IS NULL "
-        "AND (o.state IN ('work','blocked') OR a.result='rejected' OR "
-        "(a.result='identity_review' AND l.state='identity_review' AND o.held_for=a.review_id)) "
-        "ORDER BY version", (cfg["chart"], journal.channel, binding, journal.route_key(), journal.pair), as_dict=True))
+        "AND (o.state IN ('work','blocked') OR a.result='rejected') ORDER BY version",
+        (issuer, journal.channel, binding, journal.route_key(), journal.pair), as_dict=True))
+    # Avoid serializing ordinary reads on the issuer-pair writer lock.
+    holds = frappe.db.sql(
+        "SELECT l.link_id,l.evidence FROM ehr_registry_link_index i JOIN ehr_patient_link l ON l.link_id=i.link_id "
+        "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=l.link_id "
+        "WHERE i.patient_key=%s AND l.pair=%s AND l.state='identity_review' AND r.uid IS NULL",
+        (journal.channel, binding, journal.pair))
+    for uid, evidence in holds:
+        row = journal._decode(evidence)
+        if not row.get("delivery_hold"):
+            continue
+        from dataclasses import asdict
+        if (row["patient"] != patient["patient_id"] or row["link_id"] != uid or row["route"] != asdict(route)
+                or row["channel"] != journal.channel or row["site"] != journal.site or row["state"] != "identity_review"):
+            raise EhrRefusal()
+        from . import audit
+        from .ehr_publication import _project
+        day = practice_calendar_day(route.practice_id)
+        current = _bound_patient(route, patient["patient_id"])
+        version = _version(frappe.db, RegistryTokens(audit._master_key()), current, _project(current, day))
+        if rejected := row.get("rejection"):
+            alerts.append(dict(ehr_issuer=issuer, version=version, link_id=uid, review_id=row["review_id"],
+                               owner=rejected["owner"], result="hold_rejected", reason="date_of_birth_not_confirmed"))
+        else:
+            alerts.append(dict(ehr_issuer=issuer, version=version, owner=None, result="identity_review",
+                               reason=row["reason"]))
+    return alerts
 
 
 def preview(request, *, route, peer, key):

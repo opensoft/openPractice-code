@@ -292,6 +292,11 @@ def _read(payload, practice, request_id):
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
         if alerts := publication_alerts(patient):
             patient["ehr_delivery_alerts"] = alerts
+            if any(item["result"] == "hold_rejected" for item in alerts):
+                from ..ehr_staff import review_actor
+                with suppress(frappe.PermissionError):
+                    review_actor(patient)
+                    patient["staff_actions"].append("ehr_reassert")
         if {"guarantor_read", "guarantor_communication"}.intersection(patient["staff_actions"]) and "as_of" not in payload:
             patient["guarantor_relationship_id"] = selected_guarantor["version_id"]
         if ({"guarantor_update", "guarantor_review_request"}.intersection(patient["staff_actions"])
@@ -510,6 +515,18 @@ def _verify_guarantor(payload, practice, request_id):
     _record(actor, "verify_guarantor_match", request_id, [candidate["party"], verified.name],
             after={"source_ref": source}, reason_code=verified.method, value_owner=candidate["party"])
     return {"evidence_ref": verified.name}
+
+
+def _reassert_birth_date(payload, practice, request_id):
+    from .. import ehr_staff
+
+    closed_fields(payload, {"practice_id", "patient_id", "link_id", "review_id", "demographic_version"})
+    patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
+    actor = ehr_staff.review_actor(patient)
+    ehr_staff.reassert(patient, actor, payload)
+    _record(actor, "reassert_ehr_birth_date", request_id, [patient["patient_id"], payload["link_id"], payload["review_id"]],
+            after={"version": payload["demographic_version"]}, reason_code="reassertion_after_hold_rejected")
+    return {"status": "queued"}
 
 
 def _update(payload, practice, request_id):
@@ -1120,6 +1137,12 @@ def read_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def read_role_party(request=None):
     return _response(_read_role_party, guarantors.READ_CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def reassert_ehr_birth_date(request=None):
+    from ..ehr_review import REVIEW_CAPABILITY
+    return _response(_reassert_birth_date, REVIEW_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

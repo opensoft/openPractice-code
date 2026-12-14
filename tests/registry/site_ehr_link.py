@@ -64,6 +64,11 @@ def exercise(disposable_site, schema, report):
             route = trial.chart.route
             install_tables()
             assert not frappe.db.sql("SELECT 1 FROM ehr_patient_link")
+            # Recreate the previous uniqueness rule on this empty disposable table.
+            frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox DROP INDEX ehr_update_cause, "
+                              "DROP COLUMN cause, ADD UNIQUE INDEX link_id(link_id,ordinal)")
+            install_tables()
+            install_tables()
             trial.links = SiteLinkJournal(route, key=key)
             selection = dict(patient_id="patient-1", mode="link_existing", ehr_patient_id="OC-1")
             view = trial.service().preview(selection)
@@ -630,7 +635,8 @@ def _post(endpoint, body, *, key=None, fail=False):
     frappe.local.response = frappe._dict()
     result = endpoint()
     if fail:
-        assert result["status"] == "error" and result["code"] == "temporarily_unavailable"
+        expected = "temporarily_unavailable" if fail is True else fail
+        assert result["status"] == "error" and result["code"] == expected, result.get("code")
         return
     assert result["status"] == "ok", result.get("code")
     return result["result"]
@@ -894,6 +900,164 @@ def _edit_cases(options, patient, uid, staff, report):
            identity_review=True, held_edits_stopped=True, held_versions=2, billing_cases=0, claim_batches=0)
 
 
+def _held_decisions(options, patient, uid, staff, report):
+    from open_practice.registry import audit, patients
+    from open_practice.registry.api import v1
+    from open_practice.registry.ehr_delivery import SiteDelivery
+    from open_practice.registry.ehr_hold_store import ReviewJournal
+
+    route, chart = options["route"], options["peer"]
+    ids = dict(practice_id=route.practice_id, patient_id=patient)
+
+    def worker():
+        return SiteDelivery(**options, owner_roster=staff, max_attempts=3)
+
+    def receive(message):
+        return worker().receive_review(message, access=chart.access(patient))
+
+    def change(**fields):
+        frappe.db.rollback()
+        current = patients.get_patient(route.practice_id, patient)
+        return _post(v1.update_patient, dict(ids, expected_revision=current["revision"],
+                                             changes=fields, reason_code="verified_correction"))
+
+    def read():
+        frappe.db.rollback()
+        return _post(v1.read_patient, dict(ids, include_staff_actions=True))
+
+    def pending():
+        return [job[0] for job in _outbound(uid) if job[2] == "pending"]
+
+    ticket = chart.compare(uid)
+    original = _outbound(uid)
+    decision = chart.decide(ticket, "confirm")
+    # The EHR reviewed the held snapshot. The newer administrative edits
+    # must be sent separately, never implicitly applied by the confirmation.
+    assert chart.applied[uid]["preferred_name"] != "Synthetic-StillHeld"
+    with patch.object(ReviewJournal, "remember_review", side_effect=RuntimeError), TestCase().assertRaises(RuntimeError):
+        receive(decision)
+    assert _outbound(uid) == original
+    assert read()["ehr_delivery_alerts"][0]["result"] == "identity_review"
+    receipt = receive(decision)
+    assert receipt["payload"]["result"] == "received" and receipt["correlation_id"] == decision["message_id"]
+    assert receive(decision) == receipt
+    key, = pending()
+    assert len(_outbound(uid)) == len(original) + 1
+    assert worker().deliver(key) == "applied"
+    update = chart.updates[-1]["payload"]
+    assert update["demographic_version"] == ticket["version"] + 2
+    assert update["changed_fields"] == ["preferred_name"] and update["provenance"]["reason"] == "republish_after_review"
+    assert chart.applied[uid]["preferred_name"] == "Synthetic-StillHeld"
+    assert "ehr_delivery_alerts" not in read()
+    report("site-confirm", compared=ticket["version"], republished=update["demographic_version"],
+           rolled_back=True, replay=True, one_new_message=True, consumed=True)
+
+    # Reassert the original DOB after the peer has already confirmed a different DOB.
+    change(birth_date="1990-04-07")
+    key, = pending()
+    assert worker().deliver(key) == "identity_review"
+    rejection = chart.decide(chart.compare(uid), "reject")
+    ack = receive(rejection)
+    assert ack["payload"]["result"] == "received"
+    change(preferred_name="Synthetic-Newer")
+    assert receive(rejection) == ack
+    late = chart._send(uid, "link.review_resolved", dict(review_id=rejection["payload"]["review_id"],
+                       outcome="confirmed", resolved_by="chart-reviewer"))
+    with TestCase().assertRaises(EhrRefusal):
+        receive(late)
+    assert not pending()
+    record = read()
+    work, = record["ehr_delivery_alerts"]
+    assert work["result"] == "hold_rejected" and work["owner"] == staff
+    assert work["reason"] == "date_of_birth_not_confirmed"
+    assert work["version"] == update["demographic_version"] + 2 and "1990" not in str(work)
+    assert "ehr_reassert" not in record["staff_actions"]
+    request = dict(ids, link_id=uid, review_id=work["review_id"], demographic_version=work["version"])
+    command = v1.reassert_ehr_birth_date
+    _post(command, request, fail="permission_denied")
+    frappe.get_doc(dict(doctype="Registry Staff Grant", roster_binding=staff, role="reviewer",
+                        office=route.office_id, capability="patient.ehr.review", active=1)).insert(ignore_permissions=True)
+    frappe.db.commit()
+    assert "ehr_reassert" in read()["staff_actions"]
+    _post(command, dict(request, birth_date="1990-01-01"), fail="invalid_request")
+    _post(command, dict(request, demographic_version=work["version"] - 1), fail="stale_revision")
+    assert not pending()
+    before = audit.verify_practice(route.practice_id)
+    frappe.db.rollback()
+    with patch.object(v1, "_record", side_effect=RuntimeError):
+        _post(command, request, fail=True)
+    assert audit.verify_practice(route.practice_id) == before and not pending()
+    assert read()["ehr_delivery_alerts"] == [work]
+
+    # A contact becomes effective across a day boundary with no subsequent edit.
+    from open_practice.registry import ehr_staff
+
+    def address(action, date, values, **more):
+        current = patients.get_patient(route.practice_id, patient)
+        return _post(v1.change_patient_fact, dict(ids, expected_revision=current["revision"],
+                     fact_kind="postal_address", action=action, effective_on=date, values=values, **more))
+
+    destination = dict(use="mailing", lines=["3 Synthetic Way"], city="Denver", region="CO", country="US",
+                       postal_code="80202", preferred=False)
+    with patch.object(ehr_staff, "practice_calendar_day", return_value="2025-10-01"):
+        address("create", "2025-11-01", destination)
+        assert read()["ehr_delivery_alerts"][0]["version"] == request["demographic_version"]
+    with patch.object(ehr_staff, "practice_calendar_day", return_value="2025-11-02"):
+        _post(command, request, fail="refresh_search")
+        refreshed, = read()["ehr_delivery_alerts"]
+        assert refreshed["version"] == request["demographic_version"] + 1
+        _post(command, request, fail="stale_revision")
+        request["demographic_version"] = refreshed["version"]
+        before = audit.verify_practice(route.practice_id)
+        frappe.db.rollback()
+        assert _post(command, request) == {"status": "queued"}
+    assert audit.verify_practice(route.practice_id) == before + 1
+    frappe.db.rollback()
+    _post(command, request, fail="stale_revision")
+    key, = pending()
+    assert worker().deliver(key) == "identity_review"
+    assert chart.updates[-1]["payload"]["provenance"] == dict(
+        source="staff", actor_ref=staff, reason="reassertion_after_hold_rejected")
+    payload = chart.updates[-1]["payload"]
+    assert "birth_date" in payload["changed_fields"] and payload["identity_significant"]
+    assert len(payload["snapshot"]["address"]) == 3
+    assert receive(rejection) == ack
+    fresh, = read()["ehr_delivery_alerts"]
+    assert fresh["result"] == "identity_review" and not {"link_id", "review_id"} & fresh.keys()
+    assert chart.holds[uid]["review"] != work["review_id"]
+    report("site-reassert", rejection_owned=True, unrelated_still_held=True, late_confirmation_refused=True,
+           permission_checked=True, stale_blocked=True, one_audit=True, fresh_hold=True, old_replay_inert=True,
+           audit_rollback=True, rollover=True, mixed_grants=True, confirmed_baseline=True)
+
+    assert receive(chart.decide(chart.compare(uid), "reject"))["payload"]["result"] == "received"
+    change(birth_date="1990-04-07")
+    assert not pending()
+    invalid = address("create", "2025-12-01", dict(destination, use="work", lines=["4 Synthetic Way"]))
+    assert change(birth_date="1990-04-06")["birth_date"] == "1990-04-06"
+    assert not pending() and read()["ehr_delivery_alerts"][0]["result"] == "blocked"
+    address("revise", "2025-12-05", dict(destination, lines=["4 Synthetic Way"]), fact_id=invalid["fact"]["fact_id"])
+    key, = pending()
+    assert worker().deliver(key) == "applied"
+    assert chart.updates[-1]["payload"]["provenance"]["reason"] == "staff_correction"
+    assert chart.applied[uid]["birth_date"] == "1990-04-06"
+    assert "ehr_delivery_alerts" not in read()
+    change(birth_date="1990-04-04")
+    key, = pending()
+    assert worker().deliver(key) == "identity_review"
+    latest = chart.compare(uid)
+    unknown = chart.decide(latest, "confirm")
+    del unknown["payload"]["applied_version"]
+    assert receive(unknown) == receive(unknown)
+    again, = pending()
+    assert again != key and worker().deliver(again) == "duplicate"
+    assert chart.updates[-1]["payload"]["demographic_version"] == latest["version"]
+    assert not pending() and "ehr_delivery_alerts" not in read()
+    assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+    report("site-correction", same_value_held=True, corrected=True, work_closed=True, omitted_applied=True,
+           same_ordinal=True, duplicate=True, blocked_correction_saved=True, repaired_once=True,
+           billing_cases=0, claim_batches=0)
+
+
 def _publication_site(site, options, config, staff, patient, uid, report):
     with site("practice"), patch.dict(frappe.conf, **config):
         for capability in ("patient.update", "patient.lifecycle", "patient.contact.update", "patient.communication.update"):
@@ -906,6 +1070,8 @@ def _publication_site(site, options, config, staff, patient, uid, report):
         _dispatch_site(options, uid, staff, key, report)
     with site("practice"), patch.dict(frappe.conf, **config):
         _edit_cases(options, patient, uid, staff, report)
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _held_decisions(options, patient, uid, staff, report)
 
 
 def _registry(site, trial, key, report):

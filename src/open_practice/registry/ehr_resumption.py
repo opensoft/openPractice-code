@@ -51,7 +51,7 @@ class PublicationReviews(LinkReviews):
                 or self.journal.rejection(row)):
             raise EhrRefusal("unauthorized")
 
-    def _confirm(self, row, payload):
+    def _confirmed_version(self, row, payload):
         applied = payload.get("applied_version")
         if applied is not None and type(applied) is not int:
             raise EhrRefusal()
@@ -63,6 +63,10 @@ class PublicationReviews(LinkReviews):
         elif applied is not None and applied != row["version"]:
             raise EhrRefusal()
 
+        return applied
+
+    def _confirm(self, row, payload):
+        applied = self._confirmed_version(row, payload)
         patient, version = self.publisher._read(row["patient"], self.links.route)
         if applied is not None and applied > version:
             raise EhrRefusal()

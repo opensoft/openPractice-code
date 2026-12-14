@@ -121,6 +121,12 @@ class StaffingVariance:
         return self.revisions[-1] if self.revisions else self.published
 
 
+def assignment_gaps(demand, assignments, period):
+    """Compare independently confirmed assignments across work dates in one reporting period."""
+    relevant = (item for item in assignments if item.window.overlaps(period))
+    return _coverage_gaps(demand, _checked_assignments(relevant), period)
+
+
 def _coverage_gaps(demand, assignments, period):
     windows = defaultdict(list)
     for item in assignments:

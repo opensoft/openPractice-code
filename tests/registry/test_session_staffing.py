@@ -292,7 +292,6 @@ class RegistryStaffingTest(TestCase):
     def test_daytime_roster_does_not_prove_a_shortage_for_a_carry_in_procedure(self):
         self.configure_hr()
         prior = "2026-12-13"
-        self.config["series"]["office"]["clinic"][prior] = "previous"
         self.site.db.get_value.side_effect, lookup = (
             lambda _, filters, *a, **kw: SimpleNamespace(**self.saved[filters["name"]]),
             self.site.db.get_value.side_effect,
@@ -351,3 +350,46 @@ class RegistryStaffingTest(TestCase):
         commit.assert_called_once_with("practice")
         clinic, = [row for row in result["result"]["locations"] if row["location"] == "clinic"]
         self.assertEqual(clinic["coverage"]["approved"][0]["staff_minutes"], 2)
+
+    def test_overnight_staffing_covers_a_new_visit_and_previous_day_carry_in(self):
+        from dataclasses import replace
+        from datetime import datetime
+        from open_practice.staff_schedule_provider import StaffScheduleEvidence
+        from open_practice.staffing_variance import ApprovedAttendance, TimeWindow
+
+        self.configure_hr()
+        prior = "2026-12-13"
+        self.config["series"]["office"]["clinic"][prior] = "previous"
+        lookup = self.site.db.get_value.side_effect
+        self.site.db.get_value.side_effect = lambda _, filters, *a, **kw: SimpleNamespace(**self.saved[filters["name"]])
+        self.book(patient_id="midnight", day=prior, time="23:55", visit_type=PROCEDURE_VISIT)
+        self.book(patient_id="early", time="00:10", visit_type=PROCEDURE_VISIT)
+        self.site.db.get_value.side_effect = lookup
+        night = TimeWindow(datetime.fromisoformat("2026-12-13T23:00-07:00"),
+                           datetime.fromisoformat("2026-12-14T07:00-07:00"))
+        assignment = replace(self.confirmed.published.assignments[0], staff_id="night-rn", window=night)
+        roster = replace(self.confirmed.published, reference="previous-published", assignments=(assignment,))
+        worked = ApprovedAttendance(roster.reference, (assignment,))
+        previous = StaffScheduleEvidence(roster, (), worked, ())
+        self.reader.get_staffing.side_effect = [self.confirmed, previous]
+        payload = dict(self.scope, coverage_location="clinic")
+
+        def coverage():
+            evidence = sessions.prepare_coverage(payload, "practice")
+            rows = sessions.session_demand(payload, "practice", "midnight", prepared=evidence)["locations"]
+            clinic, = [row for row in rows if row["location"] == "clinic"]
+            self.assertEqual(sorted(row["staff_minutes"] for row in clinic["demand"]), [5, 10, 20])
+            return clinic["coverage"]
+
+        result = coverage()
+        self.assertEqual(result["published"], [])
+        self.assertEqual(result["revised"], [])
+        gap, = result["approved"]
+        self.assertEqual((gap["starts_at"][11:16], gap["staff_minutes"]), ("09:10", 2))
+        self.assertEqual([call.args[0] for call in self.reader.get_staffing.call_args_list], ["series-1", "previous"])
+        self.reader.get_staffing.side_effect = [self.confirmed, replace(previous, attendance=None)]
+        self.assertIsNone(coverage()["approved"])
+        self.reader.get_staffing.side_effect = [self.confirmed, self.confirmed]
+        self.assertIsNone(coverage())
+        self.reader.get_staffing.side_effect = [self.confirmed, sessions.session_coverage.OpenHRError("down")]
+        self.assertIsNone(coverage())

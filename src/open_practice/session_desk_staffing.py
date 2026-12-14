@@ -4,10 +4,12 @@ import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+from open_practice.staff_schedule_provider import StaffScheduleEvidence
 from open_practice.staffing_demand import BookedAppointment, StaffingWindow, calculate_demand, summarize_demand
-from open_practice.staffing_variance import TimeWindow, compare_staffing
+from open_practice.staffing_variance import TimeWindow, assignment_gaps, compare_staffing
 
 
 SCHEDULE_ZONE = ZoneInfo("America/Denver")
@@ -108,9 +110,52 @@ def _half_hour_demand(intervals, period):
     return buckets
 
 
+class AdjacentRosters(NamedTuple):
+    current: StaffScheduleEvidence
+    prior: StaffScheduleEvidence
+
+
+def _day_coverage(location, demand, period, rosters):
+    """Compare adjacent series without changing either published or confirmed history."""
+    for roster in rosters:
+        if any(item.location != location for plan in (roster.published, *roster.revisions)
+               for item in plan.assignments):
+            return None
+        if roster.attendance is not None and (
+            roster.attendance.roster_reference != roster.current.reference
+            or any(item.location != location for item in roster.attendance.worked_intervals)
+        ):
+            return None
+
+    def gaps(assignments):
+        return _intervals(assignment_gaps(demand, assignments, period))
+
+    current, prior = rosters
+    reports = [current.attendance]
+    if any(a.window.overlaps(period) for a in prior.current.assignments) or (
+        prior.attendance and any(a.window.overlaps(period) for a in prior.attendance.worked_intervals)
+    ):
+        reports.append(prior.attendance)
+    approved = exceptions = None
+    try:
+        if all(report is not None for report in reports):
+            approved = gaps(a for report in reports for a in report.worked_intervals)
+            exceptions = sum(len(report.unresolved_exceptions) for report in reports)
+        return {
+            "published": gaps(a for roster in rosters for a in roster.published.assignments),
+            "revised": gaps(a for roster in rosters for a in roster.current.assignments),
+            "approved": approved, "unresolved_attendance_exceptions": exceptions,
+        }
+    except ValueError:
+        # A worker appearing in overlapping series cannot be counted twice.
+        return None
+
+
 def _coverage(location, demand, period, evidence):
     if evidence is None:
         return None
+    if isinstance(evidence, AdjacentRosters):
+        return _day_coverage(location, demand, period, evidence)
     assignments = [row for snapshot in (evidence.published, *evidence.revisions) for row in snapshot.assignments]
     if evidence.attendance is not None:
         assignments.extend(evidence.attendance.worked_intervals)

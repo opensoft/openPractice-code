@@ -1,6 +1,7 @@
 """Read one explicitly configured registry location through the openHR adapter."""
 
 from dataclasses import dataclass
+from datetime import date, timedelta
 
 from open_practice.openhr_adapter import FrappeClient, OpenHRAdapter, OpenHRError
 
@@ -16,7 +17,7 @@ class CoverageRoute:
     url: str
     site_name: str | None
     company: str
-    series: str
+    series: tuple[str, ...]
 
     def connected(self, db, source, *, for_update):
         if not source:
@@ -32,14 +33,18 @@ class CoverageRoute:
 def _route(conf, practice, office, location, day):
     # The legacy Desk map is site-wide. Never infer a registry binding from it.
     config = conf["open_practice_registry_openhr"][practice]
-    series = config["series"][office][location][day]
+    days = config["series"][office][location]
+    previous = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    series = (days[day], days[previous]) if previous in days else (days[day],)
+    if len(series) == 2 and series[0] == series[1]:
+        raise ValueError("Work dates require distinct series.")
     url = config["url"]
     site_name = config.get("site_name")
     company = config["company"]
     if site_name is not None and (not isinstance(site_name, str) or not site_name.strip()):
         raise ValueError("Invalid site.")
     if not all(isinstance(value, str) and value.strip() == value and value
-               for value in (series, company, url, config["api_key"], config["api_secret"])):
+               for value in (*series, company, url, config["api_key"], config["api_secret"])):
         raise ValueError("Incomplete openHR configuration.")
     return CoverageRoute(practice, office, location, day, url.rstrip("/"), site_name, company, series), config
 
@@ -55,7 +60,8 @@ def fetch(frappe, practice, office, location, day):
             config["url"], config["api_key"], config["api_secret"], site_name=config.get("site_name"),
             timeout=2, total_timeout=6, allow_practicelab_qa=frappe.local.site == "practicelab.opensoft.dev",
         )
-        evidence = OpenHRAdapter(client).get_staffing(route.series)
+        adapter = OpenHRAdapter(client)
+        evidence = tuple(adapter.get_staffing(series) for series in route.series)
     except (OpenHRError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
     # Workflow hooks acquire Setup before Practice. Follow their order, but only after the provider I/O.

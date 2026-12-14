@@ -13,7 +13,7 @@ from open_practice.desk_billing import (
 )
 from open_practice.documentation import filing_clock
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
-from open_practice.session_desk_staffing import STANDARD_VISIT, staffing_date, staffing_report, visit_type
+from open_practice.session_desk_staffing import AdjacentRosters, STANDARD_VISIT, staffing_date, staffing_report, visit_type
 from open_practice.site import registry_binding_fingerprint
 
 from . import audit, charge_reconciliation, lifecycle, session_coverage
@@ -252,7 +252,11 @@ def session_demand(payload, practice, request_id, *, prepared=None):
     carry_in = any(row["location"] == selected and str(row["day"]) < day.isoformat() for row in bookings)
 
     def read(location, _day):
-        return evidence if location == selected and not carry_in else None
+        if location != selected or not evidence:
+            return None
+        if len(evidence) == 2:
+            return AdjacentRosters(*evidence)
+        return None if carry_in else evidence[0]
 
     report = staffing_report(bookings, day, read)
     subjects = set()

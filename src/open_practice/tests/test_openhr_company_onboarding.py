@@ -136,6 +136,19 @@ class CompanyConnectorTest(unittest.TestCase):
                 mark.assert_not_called()
                 self.connector._request.assert_called_once()
 
+    def test_ineligible_detail_stops_before_the_ownership_lookup(self):
+        for row, error in (
+            ({"name": COMPANY, "is_group": 0.0}, CompanyUnavailable),
+            ({"name": COMPANY, "is_group": 1}, CompanyConflict),
+            ({"name": COMPANY, "is_group": True}, CompanyConflict),
+            ({"name": "Another Company", "is_group": 0}, CompanyConflict),
+        ):
+            with self.subTest(row=row):
+                self.connector._request = Mock(return_value=row)
+                with self.assertRaises(error):
+                    self.connector.link(COMPANY, REQUEST_ID)
+                self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+
     def test_link_verifies_an_omitted_custom_field_by_exact_company_id(self):
         partial = {"name": COMPANY, "is_group": 0}
         for rows, error in (

@@ -30,21 +30,29 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _company_id(row, *, linking=False):
+def _operating_company_id(row):
     # Only an empty result set means no match. A partial row cannot justify a new create.
     name = row.get("name") if isinstance(row, dict) else None
     if not isinstance(name, str) or not name or name != name.strip() or len(name) > 140:
         raise CompanyUnavailable("The openHR Company identifier could not be verified.")
     group = row.get("is_group")
-    if not isinstance(group, int) or group not in (0, 1) or REQUEST_FIELD not in row:
+    if not isinstance(group, int) or group not in (0, 1):
+        raise CompanyUnavailable("The openHR Company details are incomplete.")
+    if group:
+        raise CompanyConflict("Select an operating Company on this openHR site.")
+    return name
+
+
+def _request_owner(row, *, linking=False):
+    if REQUEST_FIELD not in row:
         raise CompanyUnavailable("The openHR Company details are incomplete.")
     # A pre-existing Company may be unassigned. A lookup by request ID may not.
     request = row[REQUEST_FIELD]
     if linking and request in (None, ""):
-        return name
+        return None
     if not isinstance(request, str) or not request.strip():
         raise CompanyUnavailable("The openHR request could not be verified.")
-    return name
+    return request
 
 
 class CompanyConnector:
@@ -107,8 +115,8 @@ class CompanyConnector:
         row = self._lookup(REQUEST_FIELD, request_id, timeout=timeout)
         if row is None:
             return None
-        name = _company_id(row)
-        if row.get(REQUEST_FIELD) != request_id or row.get("is_group") != 0:
+        name = _operating_company_id(row)
+        if _request_owner(row) != request_id:
             raise CompanyConflict("The Company request has conflicting results.")
         return name
 
@@ -140,13 +148,14 @@ class CompanyConnector:
 
     def link(self, company_id, request_id):
         row = self._request("/" + quote(company_id, safe=""))
+        if _operating_company_id(row) != company_id:
+            raise CompanyConflict("The selected Company identifier does not match.")
         # Frappe can omit a null custom field from a document. Request that column
         # explicitly for this exact ID before treating an existing Company as unassigned.
-        if (isinstance(row, dict) and row.get("name") == company_id
-                and row.get("is_group") == 0 and REQUEST_FIELD not in row):
+        if REQUEST_FIELD not in row:
             row = self._lookup("name", company_id)
-        if _company_id(row, linking=True) != company_id or row.get("is_group") != 0:
-            raise CompanyConflict("Select an operating Company on this openHR site.")
-        if row.get(REQUEST_FIELD) not in (None, "", request_id):
+            if _operating_company_id(row) != company_id:
+                raise CompanyConflict("The selected Company identifier does not match.")
+        if _request_owner(row, linking=True) not in (None, request_id):
             raise CompanyConflict("This Company already belongs to a different onboarding request.")
         return company_id

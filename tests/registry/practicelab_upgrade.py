@@ -7,6 +7,7 @@ from datetime import timedelta
 from functools import partial
 from hashlib import sha256
 from html import unescape
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -132,7 +133,9 @@ def signup_and_setup(password):
 
     connector = Mock(site="synthetic-upgrade-openhr", create_or_recover=Mock(side_effect=create_company))
     with patch.object(onboarding, "_connector", return_value=connector):
-        connected = post(owner, f"{ONBOARDING}.connect_company", mode="Create Company")
+        # Seed both the published source and versions that require the saved entity.
+        fields = {"legal_entity_name": COMPANY} if "legal_entity_name" in signature(onboarding.connect_company).parameters else {}
+        connected = post(owner, f"{ONBOARDING}.connect_company", mode="Create Company", **fields)
     assert connected["connection_status"] == "Company connected"
     connector.create_or_recover.assert_called_once()
     return connector.create_or_recover.call_args.args[0]

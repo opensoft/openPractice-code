@@ -246,9 +246,9 @@ function render(record) {
 async function run(action) {
   if (busy) return;
   busy = true;
-  const buttons = [setup.querySelector('button[type="submit"]'), connect];
-  if (review) buttons.push(editDetails, createPractice);
-  buttons.forEach(button => { button.disabled = true; });
+  const controls = [setup.querySelector('button[type="submit"]'), connect, mode, companyId, confirmation];
+  if (review) controls.push(editDetails, createPractice);
+  controls.forEach(control => { control.disabled = true; });
   notice.textContent = "Working…";
   try {
     const record = await action();
@@ -258,7 +258,7 @@ async function run(action) {
     notice.textContent = error.message || "The request could not be completed. Try again.";
   } finally {
     busy = false;
-    buttons.forEach(button => { button.disabled = false; });
+    controls.forEach(control => { control.disabled = false; });
   }
 }
 
@@ -302,7 +302,7 @@ connection.addEventListener("submit", event => {
   if (busy || connected) return;
   if (legalEntity.value.trim() !== savedLegalEntity) {
     resetCompanyConfirmation();
-    notice.textContent = "Save the legal entity name before connecting a Company.";
+    notice.textContent = "Restore the saved legal entity name or reload practice setup before connecting a Company.";
     legalEntity.focus();
     return;
   }

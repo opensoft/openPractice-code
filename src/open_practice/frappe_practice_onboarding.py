@@ -199,9 +199,10 @@ def connect_company(mode, company_id=None, confirmed=False, legal_entity_name=No
     if mode not in ("Create Company", "Link existing Company"):
         frappe.throw("Choose how to connect the Company.")
     # Compare with the locked setup. A second tab may have saved another entity.
-    if mode == "Link existing Company" or legal_entity_name is not None:
-        if legal_entity_name != draft.legal_entity_name:
-            frappe.throw("Reload practice setup and check the saved legal entity before connecting a Company.")
+    # Older retries can only reconcile the existing, immutable create request.
+    retry = mode == "Create Company" and draft.create_submitted and legal_entity_name is None
+    if not retry and legal_entity_name != draft.legal_entity_name:
+        frappe.throw("Reload practice setup and check the saved legal entity before connecting a Company.")
     if mode == "Link existing Company":
         company_id = _required(company_id, 140)
         if confirmed not in (True, 1, "1", "true"):

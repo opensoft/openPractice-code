@@ -152,9 +152,25 @@ def confirm_existing_company(page, identifier):
     expect(confirm).not_to_be_checked()
     confirm.check()
     page.get_by_role("button", name="Connect Company").click()
-    expect(page.locator("#notice")).to_have_text("Save the legal entity name before connecting a Company.")
+    expect(page.locator("#notice")).to_contain_text("Restore the saved legal entity name")
     expect(confirm).not_to_be_checked()
     entity.fill(saved)
+    confirm.check()
+
+
+def verify_failed_link_needs_confirmation(page):
+    pending = []
+    page.route("**" + API + "connect_company", lambda route: pending.append(route), times=1)
+    confirm = page.get_by_label(re.compile("I confirm"))
+    with page.expect_request("**" + API + "connect_company"):
+        page.get_by_role("button", name="Connect Company").click()
+    expect(confirm).to_be_disabled()
+    request, = pending
+    assert request.request.post_data_json["legal_entity_name"] == "Synthetic Group LLC"
+    request.fulfill(status=503, json={})
+    expect(page.locator("#notice")).to_contain_text("Try again")
+    expect(confirm).to_be_enabled()
+    expect(confirm).not_to_be_checked()
     confirm.check()
 
 
@@ -196,6 +212,7 @@ def main():
         expect(group.get_by_label("Organization NPI")).to_have_value("")
         existing = company_record(native, "Synthetic Group LLC")
         confirm_existing_company(group, existing["name"])
+        verify_failed_link_needs_confirmation(group)
         group.get_by_role("button", name="Connect Company").click()
         expect_connected(group, existing["name"])
         assert company_record(native, existing["name"]) == existing
@@ -208,7 +225,14 @@ def main():
         original = company_record(native, "Synthetic Lost Response LLC")
         assert_one_request(native, original)
         lost.reload()
-        lost.get_by_role("button", name="Retry connection").click()
+        legal_entity = lost.get_by_label("Legal entity name")
+        expect(legal_entity).to_have_value("Synthetic Lost Response LLC")
+        legal_entity.fill("Synthetic unsaved entity")
+        retry = lost.get_by_role("button", name="Retry connection")
+        retry.click()
+        expect(lost.locator("#notice")).to_contain_text("Restore the saved legal entity name")
+        legal_entity.fill("Synthetic Lost Response LLC")
+        retry.click()
         expect_connected(lost, original["name"])
         assert company_record(native, original["name"]) == original
         assert_one_request(native, original)

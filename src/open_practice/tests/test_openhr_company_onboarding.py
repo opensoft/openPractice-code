@@ -262,11 +262,14 @@ class PracticeDraftTest(unittest.TestCase):
         link = "Link existing Company"
         for mode, entity, confirmed in (
             (link, None, True), (link, "Previous LLC", True),
-            (link, draft.legal_entity_name, False), ("Create Company", "Previous LLC", False),
+            (link, draft.legal_entity_name, False),
+            ("Create Company", "Previous LLC", False), ("Create Company", None, False),
         ):
-            with self.subTest(mode=mode, entity=entity, confirmed=confirmed), self.assertRaises(ValueError):
-                connect(mode, company_id=COMPANY, confirmed=confirmed, legal_entity_name=entity)
-            self.frappe.get_doc.assert_called_with("OpenPractice Practice Setup", "practice-a", for_update=True)
+            with self.subTest(mode=mode, entity=entity, confirmed=confirmed):
+                self.frappe.get_doc.reset_mock()
+                with self.assertRaises(ValueError):
+                    connect(mode, company_id=COMPANY, confirmed=confirmed, legal_entity_name=entity)
+                self.frappe.get_doc.assert_called_once_with("OpenPractice Practice Setup", "practice-a", for_update=True)
         runtime["_connector"].assert_not_called()
         draft.save.assert_not_called()
 

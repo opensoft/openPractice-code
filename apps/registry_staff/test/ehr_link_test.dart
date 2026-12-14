@@ -323,4 +323,167 @@ void main() {
     expect(find.text('The current comparison is unavailable.'), findsOneWidget);
     expect(find.text('Check latest request'), findsOneWidget);
   });
+
+  testWidgets(
+    'a saved hold returned by confirm needs a fresh unchecked comparison',
+    (tester) async {
+      final calls = <String>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          final op = request.url.path.split('.').last;
+          calls.add(op);
+          return switch (op) {
+            'preview_ehr_link' => comparison,
+            'confirm_ehr_link' => success({'status': 'comparison_required'}),
+            'compare_recovered_ehr_link' => success(recovered),
+            'confirm_recovered_ehr_link' => success({'status': 'active'}),
+            _ => throw StateError('Unexpected operation'),
+          };
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      await compare(tester);
+      final confirm = find.widgetWithText(FilledButton, 'Confirm link');
+      Future<void> sign() async {
+        await tester.tap(find.byType(Checkbox));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(confirm);
+        await tester.tap(confirm);
+        await tester.pumpAndSettle();
+      }
+
+      await sign();
+      expect(find.text('Synthetic Chart'), findsOneWidget);
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await sign();
+      expect(find.text('Patient linked'), findsOneWidget);
+      expect(calls, [
+        'preview_ehr_link',
+        'confirm_ehr_link',
+        'compare_recovered_ehr_link',
+        'confirm_recovered_ehr_link',
+      ]);
+    },
+  );
+  testWidgets(
+    'a confirmation lost before the registry can retry only the original ticket',
+    (tester) async {
+      final requests = <String>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          final op = request.url.path.split('.').last;
+          if (op == 'preview_ehr_link') return comparison;
+          if (op == 'reconcile_ehr_link')
+            return http.Response(
+              '{"message":{"code":"outcome_indeterminate"}}',
+              409,
+            );
+          expect(op, 'confirm_ehr_link');
+          requests.add(request.body);
+          if (requests.length == 1) throw http.ClientException('offline');
+          return success({'status': 'active'});
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      await compare(tester);
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm link'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Check latest request'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      expect(requests, hasLength(1));
+      await tester.tap(find.text('Retry original request'));
+      await tester.pumpAndSettle();
+      expect(requests, hasLength(2));
+      expect(requests.first, requests.last);
+      expect(find.text('Patient linked'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'an expired pending ticket requires a new comparison of that request',
+    (tester) async {
+      var confirms = 0;
+      var checks = 0;
+      final api = RegistryApi(
+        MockClient((request) async {
+          final body = jsonDecode(request.body)['request'];
+          switch (request.url.path.split('.').last) {
+            case 'preview_ehr_link':
+              return comparison;
+            case 'confirm_ehr_link':
+              confirms++;
+              expect(body, {
+                'comparison': confirms == 3 ? 'refreshed' : 'opaque',
+                'confirmed': true,
+              });
+              if (confirms == 1)
+                return http.Response(
+                  '{"message":{"code":"outcome_indeterminate"}}',
+                  409,
+                );
+              if (confirms == 2)
+                return http.Response(
+                  '{"message":{"code":"refresh_search"}}',
+                  409,
+                );
+              return success({'status': 'active'});
+            case 'reconcile_ehr_link':
+              return success(
+                ++checks == 1
+                    ? {}
+                    : {'status': 'pending', 'link_id': 'original-link'},
+              );
+            case 'compare_pending_ehr_link':
+              expect(body, {
+                'patient_id': 'patient-1',
+                'link_id': 'original-link',
+              });
+              return success({
+                ...recovered,
+                'comparison': 'refreshed',
+                'mode': 'link_existing',
+              });
+            default:
+              throw StateError('Unexpected operation');
+          }
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(widget(api, 'patient-1'));
+      await compare(tester);
+      final confirm = find.widgetWithText(FilledButton, 'Confirm link');
+      Future<void> sign() async {
+        await tester.tap(find.byType(Checkbox));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(confirm);
+        await tester.tap(confirm);
+        await tester.pumpAndSettle();
+      }
+
+      await sign();
+      final check = find.text('Check latest request');
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(find.text('Retry original request'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Retry original request'));
+      await tester.pumpAndSettle();
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(find.text('Retry original request'), findsNothing);
+      await tester.tap(find.text('Review original request'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await sign();
+      expect(find.text('Patient linked'), findsOneWidget);
+      expect(confirms, 3);
+    },
+  );
 }

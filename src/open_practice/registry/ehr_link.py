@@ -374,6 +374,35 @@ class PatientLinks:
             raise RegistryAccessDenied("Registry access denied.")
         return validator
 
+    @staticmethod
+    def _approved_selection(approval):
+        selection = {"patient_id": approval["patient"], "mode": approval["mode"]}
+        if selection["mode"] == "link_existing":
+            selection["ehr_patient_id"] = approval["subject"]["ehr_patient"]["value"]
+        return selection
+
+    def compare_pending(self, request):
+        """Reopen the signer's undelivered request after reload or ticket expiry."""
+        closed_fields(request, {"patient_id", "link_id"})
+        patient_id, link_id = opaque_id(request["patient_id"]), opaque_id(request["link_id"])
+        actor = self._actor()
+        self._recovery_admission(actor, patient_id)
+        with self.journal.transaction():
+            approval = self.journal.recovery_reference(patient_id, actor)
+            if approval["state"] != "pending" or approval["link_id"] != link_id:
+                raise ApiFault(409, "refresh_search")
+
+        selection = self._approved_selection(approval)
+        snapshot, version, chart, fingerprint = self._read(selection)
+        self._verify_comparison(actor, patient_id)
+        with self.journal.transaction():
+            # The peer read ran without the journal lock. A receipt may have
+            # arrived meanwhile. Never fall through to minting a new request.
+            if self.journal.current_approval(approval, actor)["state"] != "pending":
+                raise ApiFault(409, "refresh_search")
+            ticket = self._comparison(selection, fingerprint, snapshot, version, actor)
+        return self._view(ticket, selection["mode"], snapshot, chart)
+
     def reconcile(self, request):
         """Recover the latest initial decision by reference on a durable journal."""
         closed_fields(request, {"patient_id"})
@@ -391,9 +420,7 @@ class PatientLinks:
             if reply is not None:
                 state = _correlated_result(validator, self.route, approval, approval["version"], reply)
 
-        selection = {"patient_id": patient_id, "mode": approval["mode"]}
-        if selection["mode"] == "link_existing":
-            selection["ehr_patient_id"] = approval["subject"]["ehr_patient"]["value"]
+        selection = self._approved_selection(approval)
         current = self._projection(selection)
         self._recovery_admission(actor, patient_id)
         chart = digest = None

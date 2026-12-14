@@ -580,6 +580,10 @@ def reconcile(request, *, route, peer, key):
     return _run(PatientLinks.reconcile, request, route=route, peer=peer, key=key)
 
 
+def compare_pending(request, *, route, peer, key):
+    return _run(PatientLinks.compare_pending, request, route=route, peer=peer, key=key)
+
+
 def compare_recovered(request, *, route, peer, key):
     return _run(PatientLinks.compare_recovered, request, route=route, peer=peer, key=key)
 

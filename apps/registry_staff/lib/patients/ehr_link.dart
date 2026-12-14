@@ -26,6 +26,7 @@ class _EhrLinkState extends State<EhrLink> {
 
   bool recovering = false;
   String? originalTicket;
+  String? pendingLink;
   bool canRetry = false;
   late StreamSubscription<RegistryFailure> access;
 
@@ -80,25 +81,43 @@ class _EhrLinkState extends State<EhrLink> {
     checked = false;
     busy = false;
     canRetry = false;
+    pendingLink = null;
     recovering = recovery;
   }
 
   void _showReceipt(Record result) {
     target.clear();
+    if (result['status'] == 'comparison_required') {
+      // A second tab may have recovered the receipt while we were confirming.
+      recovering = true;
+      originalTicket = null;
+      _request('compare_recovered_ehr_link', {
+        'patient_id': widget.patientId,
+      }, (value) => _showComparison(value, 'comparison_required'));
+      return;
+    }
     if (result['status'] == 'pending') {
+      final uid = result['link_id'];
+      if (uid is String && uid.isNotEmpty) pendingLink = uid;
       recovering = true;
       canRetry = originalTicket != null;
       error = 'The request is still pending. Check again later.';
       return;
     }
-    reset();
-    outcome = switch (result['status']) {
+    final status = switch (result['status']) {
       'active' => 'Patient linked',
       'identity_review' => 'Identity review required',
       'refused' => 'Link refused',
       'revoked' || 'superseded' => 'This link is no longer active',
-      _ => 'The link status is unavailable',
+      _ => null,
     };
+    if (status == null) {
+      recovering = true;
+      error = 'The link status is unavailable. Check again.';
+      return;
+    }
+    reset();
+    outcome = status;
   }
 
   void _showComparison(Record result, String mode) {
@@ -124,13 +143,17 @@ class _EhrLinkState extends State<EhrLink> {
     view = result;
   }
 
-  void _failure(RegistryFailure failure) {
+  void _failure(RegistryFailure failure, String operation) {
     final stale =
         failure.code == 'refresh_search' || failure.code == 'not_found';
     if (stale || failure.code == 'action_held') {
       reset(recovery: recovering || failure.code == 'action_held');
     } else if (originalTicket != null) {
-      // Ambiguous initial delivery. Only a pending receipt can enable a retry.
+      // The registry itself may never have received the initial confirmation.
+      // Keep only the signed ticket. No automatic send or new selection.
+      if (operation == 'confirm_ehr_link' && failure.code == null) {
+        canRetry = true;
+      }
       recovering = true;
       target.clear();
     }
@@ -149,11 +172,13 @@ class _EhrLinkState extends State<EhrLink> {
     void Function(Record) receive,
   ) async {
     final api = widget.api;
+    final retryOnLookupFailure = operation == 'reconcile_ehr_link' && canRetry;
     final attempt = ++generation;
     setState(() {
       busy = true;
       checked = false;
       canRetry = false;
+      pendingLink = null;
       view = null;
       error = null;
     });
@@ -172,7 +197,8 @@ class _EhrLinkState extends State<EhrLink> {
       } else if (generation == attempt) {
         setState(() {
           busy = false;
-          _failure(failure);
+          _failure(failure, operation);
+          if (retryOnLookupFailure && originalTicket != null) canRetry = true;
         });
       }
     }
@@ -181,21 +207,26 @@ class _EhrLinkState extends State<EhrLink> {
   void checkLatest() {
     if (busy || outcome != null) return;
     target.clear();
-    final patient = {'patient_id': widget.patientId};
-    _request('reconcile_ehr_link', patient, (receipt) {
-      if (receipt['status'] != 'comparison_required') {
-        _showReceipt(receipt);
-        return;
-      }
-      // The journal selects the original chart. A typed ID cannot override it.
-      recovering = true;
-      originalTicket = null;
-      _request(
-        'compare_recovered_ehr_link',
-        patient,
-        (result) => _showComparison(result, 'comparison_required'),
-      );
-    });
+    _request('reconcile_ehr_link', {
+      'patient_id': widget.patientId,
+    }, _showReceipt);
+  }
+
+  void reviewPending() {
+    final link = pendingLink;
+    if (busy || link == null || canRetry) return;
+    _request(
+      'compare_pending_ehr_link',
+      {'patient_id': widget.patientId, 'link_id': link},
+      (result) {
+        final mode = result['mode'];
+        if (mode == 'create_new' || mode == 'link_existing') {
+          _showComparison(result, mode);
+        } else {
+          error = 'The current comparison is unavailable.';
+        }
+      },
+    );
   }
 
   void preview({bool create = false}) {
@@ -218,7 +249,7 @@ class _EhrLinkState extends State<EhrLink> {
     if (!canRetry && !checked) return;
     final ticket = canRetry ? originalTicket : view?['comparison'];
     if (ticket == null) return;
-    final recheck = recovering && !canRetry;
+    final recheck = view?['mode'] == 'comparison_required';
     if (!recheck) originalTicket = ticket;
     _request(recheck ? 'confirm_recovered_ehr_link' : 'confirm_ehr_link', {
       'comparison': ticket,
@@ -230,7 +261,7 @@ class _EhrLinkState extends State<EhrLink> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final comparison = view;
-    final existing = recovering || comparison?['mode'] == 'link_existing';
+    final existing = comparison?['mode'] != 'create_new';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -275,7 +306,7 @@ class _EhrLinkState extends State<EhrLink> {
         ] else if (comparison != null) ...[
           Text(
             recovering
-                ? 'The records changed after your request. Compare them again to confirm the original link.'
+                ? 'Review the original request again. Confirm only if the patient details are correct.'
                 : existing
                 ? 'Check the name, date of birth and administrative sex before linking.'
                 : 'This will create a separate patient record in openChart.',
@@ -325,6 +356,11 @@ class _EhrLinkState extends State<EhrLink> {
           TextButton(
             onPressed: busy ? null : checkLatest,
             child: const Text('Check latest request'),
+          ),
+        if (pendingLink != null && !canRetry)
+          OutlinedButton(
+            onPressed: busy ? null : reviewPending,
+            child: const Text('Review original request'),
           ),
         if (canRetry)
           OutlinedButton(

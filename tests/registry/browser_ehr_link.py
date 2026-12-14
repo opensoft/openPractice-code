@@ -61,6 +61,7 @@ def intercept(route, trial):
             "preview_ehr_link": service.preview,
             "confirm_ehr_link": service.confirm,
             "reconcile_ehr_link": service.reconcile,
+            "compare_pending_ehr_link": service.compare_pending,
             "compare_recovered_ehr_link": service.compare_recovered,
             "confirm_recovered_ehr_link": service.confirm_recovered,
         }[path.removeprefix(API)]
@@ -215,8 +216,19 @@ def exercise_recovery(browser, fixture, width, *, create):
     button("Check latest request").click()
     expect(button("Retry original request")).to_be_visible()
     assert not chart.requests
+    retry = button("Retry original request")
+    if create:
+        # No ticket persists in the browser. Reopen the saved selection
+        # and approve a fresh comparison without creating a second request.
+        reopen()
+        button("Review original request").click()
+        retry = button("Create and link")
+        expect(retry).to_be_disabled()
+        expect(button("Create a new openChart patient")).to_have_count(0)
+        assert not chart.requests
+        page.get_by_role("checkbox").click()
     with patch.object(chart, "exchange", lose_reply):
-        button("Retry original request").click()
+        retry.click()
         expect(waiting).to_be_visible()
     sent, = chart.requests
     assert sent == request
@@ -254,7 +266,8 @@ def exercise_recovery(browser, fixture, width, *, create):
     assert not db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchone()
     assert not errors
     page.close()
-    print(width, sent["payload"]["mode"], "same-ticket retry, lost reply, stale comparison, original link, signer, one update passed")
+    print(width, sent["payload"]["mode"], "fresh comparison" if create else "same-ticket retry",
+          "lost reply, stale comparison, original link, signer, one update passed")
 
 
 def exercise_delivery(browser, trial, width):

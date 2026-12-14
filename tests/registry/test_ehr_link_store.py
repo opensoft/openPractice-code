@@ -327,6 +327,55 @@ class NativeJournalTests(TestCase):
                 self.assertIsNone(self.journal.receipt(sent["link_id"]))
         self.assertEqual(self._recover()["status"], "active")
 
+    def test_pending_comparison_reuses_only_the_signed_request(self):
+        original = self.compare()
+        with patch.object(self.peer, "exchange", side_effect=TimeoutError) as offline, self.assertRaises(TimeoutError):
+            self.service.confirm(original)
+        request, = offline.call_args.args
+        self.open_site()
+        saved = dict(patient_id="patient-1", link_id=request["link_id"])
+        with patch.object(self.peer, "demographics", side_effect=AssertionError):
+            with self.assertRaises(ApiFault):
+                self.service.compare_pending(dict(saved, ehr_patient_id="OC-2"))
+            with self.assertRaises(ApiFault):
+                self.service.compare_pending(dict(saved, link_id=str(uuid4())))
+            with patch.object(self.trial, "grant", replace(self.trial.grant, party_id="other")):
+                with self.assertRaises(EhrRefusal):
+                    self.service.compare_pending(saved)
+        with patch.dict(self.peer.patients["OC-1"], revision="changed"):
+            with self.assertRaises(EhrRefusal):
+                self.service.compare_pending(saved)
+        with patch.dict(self.trial.patients["patient-1"], revision="changed"):
+            with self.assertRaises(EhrRefusal):
+                self.service.compare_pending(saved)
+        self.assertFalse(self.peer.requests)
+        view = self.service.compare_pending(saved)
+        self.assertEqual(view["mode"], "link_existing")
+        self.assertEqual(view["practice"], view["ehr"])
+        self.assertNotEqual(view["comparison"], original["comparison"])
+        with self.assertRaises(ApiFault):
+            self.service.confirm(dict(comparison=view["comparison"], confirmed=False))
+        self.assertFalse(self.peer.requests)
+        self.service.confirm(dict(comparison=view["comparison"], confirmed=True))
+        self.assertEqual(self.peer.requests, [request])
+        with self.assertRaises(ApiFault):
+            self.service.compare_pending(saved)
+
+    def test_pending_comparison_stops_if_a_receipt_arrives_during_read(self):
+        request = self._lost_reply()
+        saved = dict(patient_id="patient-1", link_id=request["link_id"])
+        read = self.peer.demographics
+
+        def resolve(*args):
+            with patch.object(self.peer, "demographics", read):
+                self.assertEqual(self._recover()["status"], "active")
+            return read(*args)
+
+        with patch.object(self.peer, "demographics", resolve), self.assertRaises(ApiFault):
+            self.service.compare_pending(saved)
+        self.assertEqual(len(self.peer.requests), 1)
+        self.assertEqual(self.journal.receipt(request["link_id"])["status"], "active")
+
     def test_lookup_is_restricted_to_the_approved_signer_and_server_selection(self):
         self._lost_reply()
         with patch.object(self.peer, "read_result", side_effect=AssertionError):

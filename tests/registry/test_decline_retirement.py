@@ -6,15 +6,20 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import open_practice
 import open_practice.registry as registry
 from open_practice.registry.authority import AuthorityMember
 from open_practice.registry.context import RegistryActor
+from open_practice.registry import dependencies
 from open_practice.registry.dependencies import RetirementEvidence
 from open_practice.registry.tokens import RegistryTokens
 from open_practice.registry.transport import ApiFault
 
 # Submodules imported against the fake bench must not shadow later test imports.
-with patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock(), "frappe.utils": Mock()}):
+with (
+    patch.dict(vars(open_practice)), patch.dict(vars(registry)),
+    patch.dict("sys.modules", {"frappe": Mock(), "frappe.utils": Mock()}),
+):
     from open_practice.registry.api import v1
     from open_practice.registry import duplicate_retirement as retirement, fact_commands
 
@@ -51,7 +56,8 @@ class DeclineRetirementTest(TestCase):
         bench = patch.dict("sys.modules", {"frappe": self.site, "frappe.utils": Mock()})
         bench.start()
         self.addCleanup(bench.stop)
-        self.override(retirement, "retirement_evidence", return_value=RetirementEvidence(ehr_state="none"))
+        self.evidence = self.override(dependencies, "retirement_evidence", return_value=RetirementEvidence(ehr_state="none"))
+        self.history = self.override(dependencies, "has_link_history", return_value=False)
         self.site.db.get_value.side_effect = lambda table, *args, **kw: (
             "America/Denver" if table == "Registry Practice" else self.site.db.get_value.return_value
         )
@@ -159,8 +165,18 @@ class DeclineRetirementTest(TestCase):
         # The scheduling owner supplies a refreshed view after rebooking on the staying record.
         rows[:] = [("b", "2026-03-13", "19:10")]
         self.assertTrue(v1._read_review(TARGET, PRACTICE, "rebooked")["can_decide"])
-        retirement.retirement_evidence.return_value = RetirementEvidence(ehr_state="none", uncharged_visit=True)
+        self.evidence.return_value = RetirementEvidence(ehr_state="none", uncharged_visit=True)
         self.assertEqual(v1._read_review(TARGET, PRACTICE, "other-work")["blocker"], "uncharged_visit")
+
+    def test_new_link_after_review_invalidates_the_earlier_absence_evidence(self):
+        self.assertTrue(self.detail["can_decide"])
+        for linked in ("a", "b"):
+            with self.subTest(patient=linked):
+                self.history.side_effect = lambda practice, patient: practice == PRACTICE and patient == linked
+                held = v1._read_review(TARGET, PRACTICE, "link-appeared")
+                self.assertEqual(held["blocker"], "dependency_unavailable")
+                self.assertFalse(held["can_decide"])
+                self.assertIsNone(held["comparison"])
 
     def test_only_a_future_slot_blocks_after_cancellation(self):
         rows = [("a", "2026-03-13", "17:10"), ("a", "2026-03-20", "09:10")]

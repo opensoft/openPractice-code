@@ -30,6 +30,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _company_id(row):
+    # Only an empty result set means no match. A partial row cannot justify a new create.
+    name = row.get("name") if isinstance(row, dict) else None
+    if not isinstance(name, str) or not name or name != name.strip() or len(name) > 140:
+        raise CompanyUnavailable("The openHR Company identifier could not be verified.")
+    return name
+
+
 class CompanyConnector:
     def __init__(self, url, token, *, allow_test_http=False, site_name=None, country="United States", currency="USD"):
         self.url = url.rstrip("/")
@@ -80,9 +88,13 @@ class CompanyConnector:
             raise CompanyUnavailable("Unexpected Company lookup result.")
         if not rows:
             return None
-        if len(rows) != 1 or rows[0].get(REQUEST_FIELD) != request_id or rows[0].get("is_group") != 0:
+        if len(rows) != 1:
             raise CompanyConflict("The Company request has conflicting results.")
-        return rows[0]["name"]
+        row = rows[0]
+        name = _company_id(row)
+        if row.get(REQUEST_FIELD) != request_id or row.get("is_group") != 0:
+            raise CompanyConflict("The Company request has conflicting results.")
+        return name
 
     def create_or_recover(self, request_id, legal_entity_name, *, submitted, mark_submitted):
         if submitted:
@@ -112,7 +124,7 @@ class CompanyConnector:
 
     def link(self, company_id, request_id):
         row = self._request("/" + quote(company_id, safe=""))
-        if row.get("name") != company_id or row.get("is_group") != 0:
+        if _company_id(row) != company_id or row.get("is_group") != 0:
             raise CompanyConflict("Select an operating Company on this openHR site.")
         if row.get(REQUEST_FIELD) not in (None, "", request_id):
             raise CompanyConflict("This Company already belongs to a different onboarding request.")

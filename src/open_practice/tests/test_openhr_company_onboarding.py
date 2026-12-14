@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from open_practice.openhr_company import REQUEST_FIELD, CompanyConnector, CompanyUnavailable
+from open_practice.openhr_company import REQUEST_FIELD, CompanyConflict, CompanyConnector, CompanyUnavailable
 
 
 REQUEST_ID = "bc7233537b4544e39a90db8bc5ccbc69"
@@ -75,6 +75,58 @@ class CompanyConnectorTest(unittest.TestCase):
         self.connector._request.assert_called_once()
         self.find(self.connector._request.call_args.args[0])
         mark_submitted.assert_not_called()
+
+    def test_unverified_lookup_cannot_authorize_creation_or_recovery(self):
+        valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: REQUEST_ID}
+        invalid = [
+            None, "incomplete", {"is_group": 0, REQUEST_FIELD: REQUEST_ID},
+            *[dict(valid, name=value) for value in ("", " ", " padded ", 7, None, "x" * 141)],
+        ]
+        for row in invalid:
+            for submitted in (False, True):
+                with self.subTest(row=row, submitted=submitted):
+                    send = Mock(return_value=[row])
+                    self.connector._request = send
+                    mark = Mock()
+                    with self.assertRaises(CompanyUnavailable):
+                        self.connector.create_or_recover(
+                            REQUEST_ID, COMPANY, submitted=submitted, mark_submitted=mark,
+                        )
+                    mark.assert_not_called()
+                    send.assert_called_once()
+                    self.find(*send.call_args.args)
+
+    def test_incomplete_readback_after_create_reconciles_without_a_second_write(self):
+        valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: REQUEST_ID}
+        send = Mock(side_effect=[[], valid, [dict(valid, name="")], [valid]])
+        self.connector._request = send
+        mark = Mock()
+        with self.assertRaises(CompanyUnavailable):
+            self.connector.create_or_recover(REQUEST_ID, COMPANY, submitted=False, mark_submitted=mark)
+        company = self.connector.create_or_recover(REQUEST_ID, COMPANY, submitted=True, mark_submitted=mark)
+        self.assertEqual(company, COMPANY)
+        mark.assert_called_once()
+        self.assertEqual([len(call.args) for call in send.call_args_list], [1, 2, 1, 1])
+        self.assertEqual(send.call_args_list[1].args[1][REQUEST_FIELD], REQUEST_ID)
+
+    def test_non_record_link_response_is_unresolved(self):
+        for response in (None, [], "incomplete", {"is_group": 0}):
+            with self.subTest(response=response):
+                self.connector._request = Mock(return_value=response)
+                with self.assertRaises(CompanyUnavailable):
+                    self.connector.link(COMPANY, REQUEST_ID)
+                self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+
+    def test_conflicting_companies_still_require_review(self):
+        valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: REQUEST_ID}
+        for rows in ([valid, valid], [dict(valid, is_group=1)], [dict(valid, custom_openpractice_request_id="other")]):
+            with self.subTest(rows=rows):
+                self.connector._request = Mock(return_value=rows)
+                mark = Mock()
+                with self.assertRaises(CompanyConflict):
+                    self.connector.create_or_recover(REQUEST_ID, COMPANY, submitted=False, mark_submitted=mark)
+                mark.assert_not_called()
+                self.connector._request.assert_called_once()
 
     def test_link_uses_the_exact_id_and_does_not_write_to_openhr(self):
         self.connector._request = Mock(return_value={"name": COMPANY, "is_group": 0})

@@ -226,6 +226,7 @@ class Receiver:
         """A capability query has no encounter. A response cannot complete a different read."""
         peer = self.peer
         peer.require("read")
+        # Bind the response to this read even when there is no encounter.
         nonce = uuid4().hex
         request = peer.pack("read", {"nonce": nonce, "encounter": encounter})
         if encounter is not None:

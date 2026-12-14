@@ -371,6 +371,10 @@ void main() {
       'headcount': 1,
       'staff_minutes': 10,
       'affected_visits': 2,
+      'affected_appointments': [
+        for (final ref in ['AAAA-1234-5678-EEEE', 'BBBB-1234-5678-FFFF'])
+          {'visit_ref': ref, 'day': '2026-12-14', 'time': '09:10'},
+      ],
     };
     final late = {
       ...gap,
@@ -394,13 +398,36 @@ void main() {
       },
       null,
       {...pending, 'revised': null},
+      {
+        ...pending,
+        'revised': [Map.of(gap)..remove('affected_appointments')],
+      },
+      {
+        ...pending,
+        'revised': [
+          {...gap, 'affected_visits': 1},
+        ],
+      },
     ];
     final api = testApi((method, payload, _) {
-      if (method != 'session_demand')
-        return patientSearch(method, scheduling: true);
+      if (method == 'staff_contexts') {
+        return ok({
+          'contexts': [
+            {
+              'practice_id': practice,
+              'practice_label': 'Synthetic Practice',
+              'office_id': office,
+              'office_label': 'Synthetic Office',
+              'can_search': false,
+              'can_schedule': true,
+            },
+          ],
+        });
+      }
+      expect(method, 'session_demand');
       expect(
         payload['coverage_location'],
-        responses.length == 5 ? null : 'clinic',
+        responses.length == 7 ? null : 'clinic',
       );
       return ok({
         'locations': [
@@ -426,6 +453,9 @@ void main() {
     expect(find.text('No shortfall.'), findsNothing);
     await tap(tester, 'Check openHR coverage');
     expect(find.textContaining('09:10–09:20 · 1 short'), findsOneWidget);
+    for (final ref in ['AAAA-1234-5678-EEEE', 'BBBB-1234-5678-FFFF']) {
+      expect(find.text('Visit $ref · 2026-12-14 at 09:10'), findsOneWidget);
+    }
     expect(find.textContaining('Awaiting approved attendance'), findsOneWidget);
     await tap(tester, 'Check openHR coverage');
     expect(find.textContaining('09:10–09:12 · 1 short'), findsOneWidget);
@@ -440,7 +470,9 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('No shortfall.'), findsNWidgets(2));
+    expect(find.textContaining('Visit AAAA-1234-5678-EEEE'), findsOneWidget);
     await tap(tester, 'Check openHR coverage');
+    expect(find.textContaining('Visit AAAA-1234-5678-EEEE'), findsNothing);
     expect(find.textContaining('Coverage unknown'), findsOneWidget);
     expect(find.textContaining('2 needed'), findsOneWidget);
     expect(find.text('No shortfall.'), findsNothing);
@@ -450,6 +482,15 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('No shortfall.'), findsNothing);
+    await tap(tester, 'Check openHR coverage');
+    expect(find.text('Visit references unavailable.'), findsOneWidget);
+    expect(find.textContaining('2 visits affected'), findsOneWidget);
+    await tap(tester, 'Check openHR coverage');
+    expect(
+      find.textContaining('Could not read staffing demand'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Visit AAAA-1234-5678-EEEE'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -474,6 +515,7 @@ void main() {
                   'mode': 'in-person',
                   'stage': 'scheduled',
                   'visit_type': 'procedure-rn-10',
+                  'visit_ref': 'AAAA-1234-5678-EEEE',
                 },
             ],
           });
@@ -532,6 +574,7 @@ void main() {
     await tap(tester, 'Book session');
     expect(booked, isTrue);
     expect(find.textContaining('RN procedure'), findsOneWidget);
+    expect(find.textContaining('Visit AAAA-1234-5678-EEEE'), findsOneWidget);
     await tap(tester, 'Staffing demand');
     expect(
       find.text(

@@ -351,6 +351,49 @@ class RegistryStaffingTest(TestCase):
         clinic, = [row for row in result["result"]["locations"] if row["location"] == "clinic"]
         self.assertEqual(clinic["coverage"]["approved"][0]["staff_minutes"], 2)
 
+    def test_affected_procedures_match_saved_session_cards_only_for_the_gap(self):
+        routine = self.book(patient_id="other")
+        self.assertNotIn("visit_ref", routine)
+        self.book(patient_id="later", time="10:10", visit_type=PROCEDURE_VISIT)
+        self.configure_hr()
+        alice = next(row for row in self.saved.values() if row["registry_patient"] == "alice")
+        alice["slot"] = "09:10-07:00"  # Legacy booking next to a canonical wall-clock slot.
+        self.site.get_all.return_value = [SimpleNamespace(**row) for row in self.saved.values()]
+        cards = sessions.list_sessions(self.scope, "practice", "review")["sessions"]
+        expected = sorted(card["visit_ref"] for card in cards if card["patient_id"] in {"alice", "bob"})
+        self.assertEqual(len(set(expected)), 2)
+        for ref in expected:
+            self.assertRegex(ref, r"^[0-9A-F]{4}(-[0-9A-F]{4}){3}$")
+        self.reader.get_staffing.side_effect = [self.pending, self.confirmed]
+        for gap in (self.check_hr()["revised"][0], self.check_hr()["approved"][0]):
+            self.assertEqual(gap["affected_appointments"], [
+                {"visit_ref": ref, "day": self.scope["day"], "time": "09:10"} for ref in expected
+            ])
+            self.assertEqual(gap["affected_visits"], 2)
+        self.assertNotIn("affected_appointments", str(self.report()))
+        self.assertEqual(alice["slot"], "09:10-07:00")
+
+    def test_reference_is_stable_after_arrival_and_outside_the_audit_snapshot(self):
+        visit = self.book(visit_type=PROCEDURE_VISIT)
+        self.assertNotIn("visit_ref", self.audit.call_args.kwargs["after"])
+        arrived = sessions.advance_session(
+            {"practice_id": "practice", "office_id": "office", "appointment_id": visit["appointment_id"],
+             "stage": visit["stage"]}, "practice", "advance",
+        )
+        self.assertEqual(arrived["stage"], "available")
+        self.assertEqual(arrived["visit_ref"], visit["visit_ref"])
+        for side in ("before", "after"):
+            self.assertNotIn("visit_ref", self.audit.call_args.kwargs[side])
+
+    def test_display_collision_keeps_the_gap_without_ambiguous_references(self):
+        self.configure_hr()
+        self.reader.get_staffing.return_value = self.pending
+        with patch.object(sessions, "_visit_ref", return_value="ABCD-0000-0000-0001"):
+            gap, = self.check_hr()["revised"]
+        self.assertEqual((gap["staff_minutes"], gap["affected_visits"]), (10, 2))
+        self.assertNotIn("affected_appointments", gap)
+        self.assertNotIn("booking_ids", gap)
+
     def test_next_native_work_date_covers_evening_mountain_visit(self):
         from dataclasses import replace
         from datetime import datetime
@@ -384,8 +427,8 @@ class RegistryStaffingTest(TestCase):
         self.config["series"]["office"]["clinic"][prior] = "previous"
         lookup = self.site.db.get_value.side_effect
         self.site.db.get_value.side_effect = lambda _, filters, *a, **kw: SimpleNamespace(**self.saved[filters["name"]])
-        self.book(patient_id="midnight", day=prior, time="23:55", visit_type=PROCEDURE_VISIT)
-        self.book(patient_id="early", time="00:10", visit_type=PROCEDURE_VISIT)
+        midnight = self.book(patient_id="midnight", day=prior, time="23:55", visit_type=PROCEDURE_VISIT)
+        early = self.book(patient_id="early", time="00:10", visit_type=PROCEDURE_VISIT)
         self.site.db.get_value.side_effect = lookup
         night = TimeWindow(datetime.fromisoformat("2026-12-13T23:00-07:00"),
                            datetime.fromisoformat("2026-12-14T07:00-07:00"))
@@ -426,7 +469,12 @@ class RegistryStaffingTest(TestCase):
         report = ApprovedAttendance(removed.reference, (), ("missing-clock-out",))
         historical = replace(previous, revisions=(removed,), attendance=report)
         self.reader.get_staffing.side_effect = [self.confirmed, historical]
-        self.assertEqual(coverage()["unresolved_attendance_exceptions"], 1)
+        missing = coverage()
+        self.assertEqual(missing["unresolved_attendance_exceptions"], 1)
+        for plan in ("revised", "approved"):
+            gaps = {gap["starts_at"][11:16]: gap["affected_appointments"] for gap in missing[plan]}
+            for start, card in (("00:00", midnight), ("00:10", early)):
+                self.assertEqual(gaps[start], [{key: card[key] for key in ("visit_ref", "day", "time")}])
         self.reader.get_staffing.side_effect = [self.confirmed, replace(previous, attendance=None)]
         self.assertIsNone(coverage()["approved"])
         self.reader.get_staffing.side_effect = [self.confirmed, self.confirmed]

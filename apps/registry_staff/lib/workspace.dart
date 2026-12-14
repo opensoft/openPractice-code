@@ -794,12 +794,14 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final locationName = locations
         .where((row) => row['location_id'] == visit['location_id'])
         .firstOrNull?['label'];
+    final reference = visitReference(visit['visit_ref']);
     final procedureLabel = visit['visit_type'] == 'procedure-rn-10'
         ? ' · RN procedure'
         : '';
+    final visitLabel = reference == null ? '' : '\nVisit $reference';
     final details =
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
-        " · ${locationName ?? 'Saved location'}$procedureLabel";
+        " · ${locationName ?? 'Saved location'}$procedureLabel$visitLabel";
     final hold = visit['documentation_hold'] as Record?;
     final clock = visit['filing_clock'] as Record?;
     if (hold == null && clock == null) {

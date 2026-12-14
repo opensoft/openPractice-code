@@ -2,6 +2,11 @@ import 'package:material_ui/material_ui.dart';
 
 import 'registry_api.dart';
 
+final _referencePattern = RegExp(r'^[0-9A-F]{4}(-[0-9A-F]{4}){3}$');
+
+String? visitReference(Object? value) =>
+    value is String && _referencePattern.hasMatch(value) ? value : null;
+
 /// Office demand is available even when no patient is selected or HR is offline.
 class StaffingDemand extends StatefulWidget {
   const StaffingDemand({
@@ -46,6 +51,30 @@ class _StaffingDemandState extends State<StaffingDemand> {
     'Could not read staffing demand. Please refresh.',
   );
 
+  void _validateAffected(Record gap) {
+    final count = gap['affected_visits'];
+    if (count is! int || count < 1) throw _invalid;
+    final visits = gap['affected_appointments'];
+    // Older servers and collisions provide only the count.
+    if (visits == null) return;
+    if (visits is! List || visits.length != count) throw _invalid;
+    final seen = <String>{};
+    for (final visit in visits) {
+      if (visit is! Record) throw _invalid;
+      final ref = visitReference(visit['visit_ref']);
+      final day = visit['day'];
+      final time = visit['time'];
+      if (ref == null ||
+          !seen.add(ref) ||
+          day is! String ||
+          DateTime.tryParse(day)?.toIso8601String().split('T').first != day ||
+          time is! String ||
+          !RegExp(r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$').hasMatch(time)) {
+        throw _invalid;
+      }
+    }
+  }
+
   void _validateRows(dynamic rows, String count, {bool gaps = false}) {
     if (rows is! List) throw _invalid;
     for (final row in rows) {
@@ -57,12 +86,10 @@ class _StaffingDemandState extends State<StaffingDemand> {
           row['role'] is! String ||
           row['qualification'] is! String ||
           row['starts_at'] is! String ||
-          row['ends_at'] is! String ||
-          (gaps &&
-              (row['affected_visits'] is! int ||
-                  (row['affected_visits'] as int) < 1))) {
+          row['ends_at'] is! String) {
         throw _invalid;
       }
+      if (gaps) _validateAffected(row);
     }
   }
 
@@ -250,7 +277,7 @@ class _StaffingDemandState extends State<StaffingDemand> {
               const Text('No shortfall.')
             else
               for (final gap in (coverage[key] as List).cast<Record>())
-                _line(gap, offset, peak: false, gap: true),
+                _gap(gap, offset),
             const SizedBox(height: 8),
           ],
           if (exceptions != null && exceptions > 0)
@@ -265,6 +292,27 @@ class _StaffingDemandState extends State<StaffingDemand> {
           const Text(
             'Coverage unknown. No usable openHR report for this location and date.',
           ),
+      ],
+    );
+  }
+
+  Widget _gap(Record gap, bool offset) {
+    final visits = (gap['affected_appointments'] as List?)?.cast<Record>();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _line(gap, offset, peak: false, gap: true),
+        if (visits == null)
+          const Text('Visit references unavailable.')
+        else
+          for (final visit in visits)
+            Padding(
+              padding: const EdgeInsets.only(left: 12, bottom: 4),
+              child: Text(
+                "Visit ${visit['visit_ref']} · ${visit['day']} at ${visit['time']}",
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
       ],
     );
   }

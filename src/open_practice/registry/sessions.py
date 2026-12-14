@@ -12,7 +12,7 @@ from open_practice.desk_billing import (
     BILLING_CASE, prepare_registry_mock_billing, registry_billing_path, registry_mock_subscribers, unique_subscribers,
 )
 from open_practice.documentation import filing_clock
-from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
+from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text, local_booking_minute
 from open_practice.session_desk_staffing import AdjacentRosters, STANDARD_VISIT, staffing_date, staffing_report, visit_type
 from open_practice.site import registry_binding_fingerprint
 
@@ -162,10 +162,16 @@ def set_alf_agreement(payload, practice, request_id):
     return result
 
 
+def _visit_ref(appointment):
+    """A display label for matching procedure cards, never a lookup or write key."""
+    value = sha256(f"registry-schedule-v1:{appointment}".encode()).hexdigest()[:16].upper()
+    return "-".join(value[i:i + 4] for i in range(0, len(value), 4))
+
+
 def _project(row, location_kind=None):
     events = json.loads(row.events)
     stage = events[-1]["stage"]
-    return {
+    result = {
         "appointment_id": row.name,
         "patient_id": row.registry_patient,
         "location_id": row.location,
@@ -177,13 +183,16 @@ def _project(row, location_kind=None):
         "stage": stage,
         "ready_for_billing": stage == "wrapped",
     }
+    if result["visit_type"] != STANDARD_VISIT:
+        result["visit_ref"] = _visit_ref(row.name)
+    return result
 
 
 def _session_event(row):
     # Retain the actual readiness decision, without the transient chart read or its deadline.
     return {key: value for key, value in row.items() if key not in {
         "can_prepare_mock_billing", "billing_case_id", "billing_check_required", "documentation_hold", "manual_billing",
-        "filing_clock",
+        "filing_clock", "visit_ref",
     }}
 
 
@@ -213,7 +222,7 @@ def _staffing_inputs(payload):
 
 
 def prepare_coverage(payload, practice):
-    """Fetch a single day's series only on an explicit coverage request."""
+    """Read the selected day and mapped adjacent rosters only for an explicit coverage request."""
     day, location = _staffing_inputs(payload)
     if not location or not desk.enabled():
         return None
@@ -226,12 +235,25 @@ def prepare_coverage(payload, practice):
     return session_coverage.fetch(frappe, practice, office, location, day.isoformat())
 
 
-def _redact_gaps(coverage):
+def _describe_gaps(coverage, bookings, location):
+    """Resolve exactly the engine's affected bookings from the same scoped snapshot."""
     if coverage is None:
         return
+    labels = {
+        row["name"]: {
+            "visit_ref": _visit_ref(row["name"]), "day": str(row["day"]), "time": local_booking_minute(row["slot"]),
+        }
+        for row in bookings if row["location"] == location
+    }
+    counts = Counter(label["visit_ref"] for label in labels.values())
     for state in ("published", "revised", "approved"):
         for gap in coverage[state] or ():
-            gap["affected_visits"] = len(gap.pop("booking_ids"))
+            ids = gap.pop("booking_ids")
+            gap["affected_visits"] = len(ids)
+            visits = [labels[key] for key in ids]
+            # Preserve the count but never suggest an ambiguous match.
+            if all(v["time"] and counts[v["visit_ref"]] == 1 for v in visits):
+                gap["affected_appointments"] = sorted(visits, key=lambda v: (v["day"], v["time"], v["visit_ref"]))
 
 
 def session_demand(payload, practice, request_id, *, prepared=None):
@@ -263,7 +285,7 @@ def session_demand(payload, practice, request_id, *, prepared=None):
     subjects = set()
     for site in report:
         site["label"] = locations.get(site["location"], f"Saved location ({site['location']})")
-        _redact_gaps(site["coverage"])
+        _describe_gaps(site["coverage"], bookings, site["location"])
         for interval in site["demand"]:
             # Only the audit journal needs to identify the underlying appointments.
             subjects.update(interval.pop("booking_ids"))
@@ -463,7 +485,7 @@ def advance_session(payload, practice, request_id):
         raise ApiFault(400, "invalid_request")
     row = _visit(practice, office, opaque_id(payload["appointment_id"]))
     _allows_activity(practice, office, row.registry_patient, row.day)
-    before = _project(row)
+    before = _session_event(_project(row))
     try:
         desk.advance_session_row(row, payload)
     except TransitionConflict:

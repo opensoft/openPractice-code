@@ -270,8 +270,8 @@ class PracticeDraftTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     connect(mode, company_id=COMPANY, confirmed=confirmed, legal_entity_name=entity)
                 self.frappe.get_doc.assert_called_once_with("OpenPractice Practice Setup", "practice-a", for_update=True)
-        runtime["_connector"].assert_not_called()
-        draft.save.assert_not_called()
+                runtime["_connector"].assert_not_called()
+                draft.save.assert_not_called()
 
         connector.link.return_value = COMPANY
         connect(link, company_id=COMPANY, confirmed=True, legal_entity_name=draft.legal_entity_name)

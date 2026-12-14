@@ -161,16 +161,20 @@ class SiteLinkJournal:
             _check(active_patient is None and active_target is None)
         return row
 
+    def check_key(self):
+        """Fail closed before querying indexes derived from the site's private key."""
+        self.cursor.execute("SELECT key_tag FROM ehr_patient_link_guard WHERE pair=%s", (self.pair,))
+        guard = self.cursor.fetchone()
+        if guard:
+            _check(guard[0] == self._index("key", [self.channel, self.site]))
+        else:
+            self._require_empty()
+
     def latest_attempt(self, route, patient_id):
         _check(self.route == route)
         if self.cursor is None:
             with self.transaction():
-                self.cursor.execute("SELECT key_tag FROM ehr_patient_link_guard WHERE pair=%s", (self.pair,))
-                guard = self.cursor.fetchone()
-                if guard:
-                    _check(guard[0] == self._index("key", [self.channel, self.site]))
-                else:
-                    self._require_empty()
+                self.check_key()
                 return self._latest(patient_id)
         self._guard()
         return self._latest(patient_id)

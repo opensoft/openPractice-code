@@ -95,6 +95,11 @@ def create_tables():
         frappe.db.sql_ddl(
             f"CREATE TABLE IF NOT EXISTS ehr_{name} ({columns}) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin"
         )
+    # Existing registry links become eligible for their first calendar check.
+    frappe.db.sql_ddl("ALTER TABLE ehr_registry_link_index "
+                      "ADD COLUMN IF NOT EXISTS calendar_due BIGINT NOT NULL DEFAULT 0, "
+                      "ADD COLUMN IF NOT EXISTS calendar_route CHAR(64), "
+                      "ADD INDEX IF NOT EXISTS ehr_calendar_due (calendar_route,calendar_due,link_id)")
     # Existing sealed recovery updates retain their message id and bytes.
     frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox " + ", ".join(
         "ADD COLUMN IF NOT EXISTS " + column for column in _DELIVERY

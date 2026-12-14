@@ -272,6 +272,38 @@ custody, a Frappe adapter, scheduled date changes, a running worker and live
 EHR acceptance remain open. There is no public method or live EHR credential
 in this test.
 
+#### Schedule registry changes on a native site
+
+The native registry checks dated contacts, confidential communications and
+administrative status once each practice day. Install or migrate the practice
+site with its EHR exchange configured so the link index and cron hook are
+present. Keep the existing site journal key stable and separate from the
+transport and link keys. Set `registry_ehr_calendar_owners` in the site's
+private configuration only for offices opting in. This synthetic example
+assigns blocked work to an active human roster entry with patient read access.
+
+```json
+{
+  "registry_ehr_calendar_owners": {
+    "practice-example": {"office-example": "roster-example"}
+  }
+}
+```
+
+With the Frappe scheduler enabled, `open_practice.registry.ehr_calendar.publish_due`
+runs every minute. Each pass indexes up to 64 legacy links and checks up to
+64 due links in configured offices. A backlog can take several passes. The next
+check follows local midnight, including daylight saving changes. The integration
+queues a sealed snapshot only when a version needs publication. During identity
+review it records the version locally. Missing or ambiguous destinations block
+unsafe updates. A `baseline_unavailable` alert means prior comparison evidence
+could not be verified. Restore the original evidence before retrying.
+
+The scheduler only writes local work. The separately operated `SiteDelivery`
+worker requires an admitted peer and an explicit retry policy. The native
+synthetic site test exercises this path with a chart double. No live exchange
+or credentials are required.
+
 #### Resume demographic delivery after a review
 
 Use the same synthetic setup and run

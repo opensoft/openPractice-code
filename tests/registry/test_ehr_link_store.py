@@ -841,6 +841,166 @@ class NativeJournalTests(TestCase):
         self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, uid, 1))
         self.db.commit()
 
+    def _calendar_version(self, uid, snapshot, ordinal):
+        from open_practice.registry.ehr_calendar import _publish_version
+
+        with self.journal.transaction():
+            return _publish_version(self.journal, self.journal.entry(uid), snapshot, ordinal, "registrar-1")
+
+    def test_calendar_retry_same_version_after_history_repair(self):
+        uid, key = self._pending_update()
+        self.assertEqual(self._worker().deliver(key), "applied")
+        saved = self._jobs()[0][3]
+        snapshot = dict(self.peer.applied[uid], preferred_name="Synthetic-Repaired")
+        self.db.execute("UPDATE ehr_patient_link_outbox SET sealed='invalid'")
+        self.db.commit()
+        for _ in range(2):
+            self.assertEqual(self._calendar_version(uid, snapshot, 3), "blocked")
+        self.assertEqual(len(self._jobs()), 2)
+        self.assertEqual(self._job_state(self._jobs()[-1][0]), ("blocked", 0, "registrar-1"))
+        self.db.execute("UPDATE ehr_patient_link_outbox SET sealed=? WHERE message_id=?", (saved, key))
+        self.db.commit()
+        self.assertEqual(self._calendar_version(uid, snapshot, 3), "queued")
+        self.assertEqual(self._calendar_version(uid, snapshot, 3), "unchanged")
+        self.assertEqual(self._worker().drain(limit=3), ["applied"])
+        self.assertEqual(self.peer.applied[uid], snapshot)
+
+    def test_calendar_skips_other_offices_before_limiting_the_page(self):
+        from open_practice.registry.ehr_calendar import _due
+
+        uid, _ = self._pending_update()
+        self.db.execute("CREATE TABLE ehr_registry_link_index (link_id TEXT PRIMARY KEY, calendar_due INTEGER, "
+                        "calendar_route TEXT)")
+        for n in range(65):
+            other = f"other-{n}"
+            self.db.execute("INSERT INTO ehr_patient_link(pair,patient_key,link_id,request_id,state,evidence) "
+                            "VALUES(?,?,?,?,?,?)", (self.journal.pair, other, other, other, "identity_review", ""))
+            self.db.execute("INSERT INTO ehr_registry_link_index VALUES (?,0,'elsewhere')", (other,))
+        self.db.execute("INSERT INTO ehr_registry_link_index VALUES (?,1,?)", (uid, self.journal.route_key()))
+        self.db.commit()
+        due = _due(self.journal, 1, [self.journal.route_key()])
+        self.assertEqual([r[0] for r in due], [uid])
+
+    def test_calendar_enabled_pass_crosses_midnight_and_refreshes_activity(self):
+        from contextlib import contextmanager
+        from datetime import datetime, timezone
+        from open_practice.registry import audit, ehr_calendar as calendar, recovery
+
+        uid, _ = self._pending_update()
+        original = self.journal._decode(self._jobs()[0][3])["payload"]["snapshot"]
+        self.db.execute("CREATE TABLE ehr_registry_link_index (link_id TEXT PRIMARY KEY, calendar_due INTEGER, "
+                        "calendar_route TEXT, patient_key TEXT)")
+        self.db.execute("INSERT INTO ehr_registry_link_index VALUES (?,0,?,?)",
+                        (uid, self.journal.route_key(), "binding"))
+        self.db.commit()
+        self.site.conf["registry_ehr_calendar_owners"] = {self.route.practice_id: {self.route.office_id: "registrar-1"}}
+        local = datetime(2026, 3, 8, tzinfo=timezone.utc)
+        clock = self.enterContext(patch.object(calendar, "time", return_value=int(local.timestamp()) - 1))
+        self.enterContext(patch.object(calendar.fact_commands, "practice_local_time", return_value=local))
+        self.enterContext(patch.object(recovery, "require_serving"))
+        self.enterContext(patch.object(audit, "_master_key", return_value=self.key))
+        self.enterContext(patch.object(calendar, "_version", return_value=3))
+        self.enterContext(patch.object(calendar, "_require_office"))
+        self.enterContext(patch.object(calendar, "_project", side_effect=lambda person, day: dict(
+            original, administrative_status="active" if person["active"] else "inactive")))
+        read = self.enterContext(patch.object(calendar, "_bound_patient", return_value=dict(
+            patient_id="patient-1", active=False)))
+
+        @contextmanager
+        def locked(route, patient, owner):
+            with self.db:
+                yield "binding", dict(patient_id=patient, active=True)
+
+        self.enterContext(patch.object(calendar, "registry_transaction", locked))
+        self.site.db.transaction_writes = 0
+        self.site.db._cursor = self.db.cursor(Cursor)
+        with patch.dict(sys.modules, frappe=self.site):
+            self.assertEqual(calendar.publish_due(), {"queued": 1})
+            read.assert_called_once_with(self.route, "patient-1")
+            clock.return_value += 2
+            self.assertEqual(calendar.publish_due(), {})
+        sent = self.journal._decode(self._jobs()[-1][3])["payload"]
+        self.assertEqual(sent["snapshot"]["administrative_status"], "inactive")
+        self.assertEqual(sent["changed_fields"], ["administrative_status"])
+
+    def test_calendar_off_by_default_does_not_require_exchange(self):
+        from open_practice.registry.ehr_calendar import publish_due
+
+        self.site.conf.clear()
+        self.assertEqual(publish_due(), {})
+
+    def test_calendar_requires_office_owner_and_private_site_key(self):
+        from open_practice.registry.ehr_calendar import _routes
+
+        for bad in (True, {"practice": {}}, {"practice": {"office": " "}}, {"practice": {"office": 123}}):
+            with self.subTest(bad=bad), self.assertRaises(EhrRefusal):
+                _routes(bad)
+        del self.site.conf["registry_ehr_journal_key"]
+        with self.assertRaises(EhrRefusal):
+            _routes({"practice": {"office": "registrar-1"}})
+
+    def test_calendar_versions_use_last_queued_envelope_and_skip_duplicate_ticks(self):
+        uid, _ = self._pending_update()
+        original = self.journal._decode(self._jobs()[0][3])["payload"]["snapshot"]
+        changed = {**original, "confidential_communication": {"restrictions": ["no_voicemail"]}}
+        self.assertEqual(self._calendar_version(uid, original, 2), "unchanged")
+        self.assertEqual(self._calendar_version(uid, changed, 3), "queued")
+        before = self._jobs()
+        self.open_site()
+        self.assertEqual(self._calendar_version(uid, changed, 3), "unchanged")
+        self.assertEqual(self._jobs(), before)
+        sent = self.journal._decode(before[-1][-1])["payload"]
+        self.assertEqual(sent["changed_fields"], ["confidential_communication"])
+        self.assertFalse(sent["identity_significant"])
+        self.assertEqual(sent["provenance"]["source"], "integration")
+        self.assertNotEqual(sent["provenance"]["actor_ref"], "registrar-1")
+
+    def test_calendar_prevents_regression_behind_queued_version(self):
+        uid, _ = self._pending_update()
+        with self.assertRaises(EhrRefusal):
+            self._calendar_version(uid, self.peer.applied[uid], 1)
+        self.assertEqual(len(self._jobs()), 1)
+
+    def test_calendar_conflict_blocks_prior_update_and_recovers_once(self):
+        uid, key = self._pending_update()
+        original = self.journal._decode(self._jobs()[0][3])["payload"]["snapshot"]
+        self.assertEqual(self._calendar_version(uid, None, 3), "blocked")
+        self.assertEqual(self._job_state(key)[0], "withheld")
+        self.assertEqual(self._job_state(self._jobs()[-1][0]), ("blocked", 0, "registrar-1"))
+        self.assertEqual(self._calendar_version(uid, None, 3), "unchanged")
+        self.assertEqual(self._calendar_version(uid, original, 4), "queued")
+        self.assertEqual(self._worker().drain(limit=10), ["applied"])
+        self.assertEqual(self.peer.applied[uid], original)
+        self.assertEqual(self._calendar_version(uid, original, 4), "unchanged")
+
+    def test_calendar_does_not_resolve_a_hold_or_a_rejection(self):
+        uid, decision = self._decision("reject")
+        before = self._jobs()
+        self.assertEqual(self._calendar_version(uid, self.snapshot, self.version + 1), "held")
+        self._receive_review(decision)
+        self.assertEqual(self._calendar_version(uid, self.snapshot, self.version + 2), "held")
+        self.assertEqual(self._jobs(), before)
+        self.assertTrue(self.journal.entry(uid)["rejection"])
+
+    def test_calendar_due_filter_and_retry_do_not_overwrite_completed_check(self):
+        from open_practice.registry.ehr_calendar import _defer, _due
+
+        uid, _ = self._pending_update()
+        self.db.execute("CREATE TABLE ehr_registry_link_index (link_id TEXT PRIMARY KEY, calendar_due INTEGER, calendar_route TEXT)")
+        self.db.execute("INSERT INTO ehr_registry_link_index VALUES (?,?,NULL)", (uid, 123))
+        from open_practice.registry.ehr_calendar import _adopt
+        routes = [self.journal.route_key()]
+        self.db.commit()
+        self.assertEqual(_adopt(self.journal, 123), 0)
+        self.assertFalse(_due(self.journal, 122, routes))
+        self.assertEqual([r[0] for r in _due(self.journal, 123, routes)], [uid])
+        _defer(self.journal, uid, 123)
+        _defer(self.journal, uid, 124)
+        self.assertFalse(_due(self.journal, 422, routes))
+        self.assertEqual(len(_due(self.journal, 423, routes)), 1)
+        self._revoke_delivery(uid)
+        self.assertFalse(_due(self.journal, 424, routes))
+
     def test_delivery_adopts_old_recovery_envelope_without_changing_bytes(self):
         uid, key = self._pending_update()
         before = self._jobs()

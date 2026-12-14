@@ -158,7 +158,7 @@ class ReviewJournal(SiteLinkJournal):
             # A valid local edit must survive an unrepresentable destination.
             # The ordinary publisher withholds it until the next repair.
             from .ehr_staff import _publish
-            _publish(self, saved, None, snapshot, version, actor, False)
+            _publish(self, saved, snapshot, version, actor.roster_id, False)
         else:
             self.queue_review(row, snapshot, version, actor.roster_id, reason)
         self.transition(row, "active", {"message_id": str(uuid4())}, actor.roster_id, reason)

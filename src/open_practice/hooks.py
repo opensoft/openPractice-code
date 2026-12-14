@@ -53,4 +53,9 @@ on_login = [
     "open_practice.frappe_account_signup.set_signup_login_destination",
 ]
 
-scheduler_events = {"cron": {"* * * * *": ["open_practice.ehr_links.dispatch"]}}
+scheduler_events = {
+    "cron": {"* * * * *": [
+        "open_practice.ehr_links.dispatch",
+        "open_practice.registry.ehr_calendar.publish_due",
+    ]}
+}

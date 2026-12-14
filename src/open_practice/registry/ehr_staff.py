@@ -60,8 +60,8 @@ class _StaffJournal(SiteLinkJournal):
         super().approve(sent, actor, digest, ehr_issuer, binding)
         patient_id = sent["subject"]["openpractice_patient"]["value"]
         self.cursor.execute(
-            "INSERT INTO ehr_registry_link_index(patient_key,link_id) VALUES(%s,%s)",
-            (registry_binding_fingerprint(actor.practice_id, patient_id), sent["link_id"]),
+            "INSERT INTO ehr_registry_link_index(patient_key,link_id,calendar_route) VALUES(%s,%s,%s)",
+            (registry_binding_fingerprint(actor.practice_id, patient_id), sent["link_id"], self.route_key()),
         )
 
     @contextmanager
@@ -243,6 +243,15 @@ def current_projection(row, route, *, read_only=False):
 
 @contextmanager
 def review_transaction(journal, patient_id):
+    import frappe
+
+    with registry_transaction(journal.route, patient_id, journal.owner) as (binding, _):
+        with journal.enlisted(frappe.db._cursor):
+            yield binding
+
+
+@contextmanager
+def registry_transaction(route, patient_id, owner):
     """Use an independent connection. Lock the practice before the channel, as registry edits do."""
     import frappe
     from open_practice.site import registry_binding_fingerprint
@@ -250,7 +259,6 @@ def review_transaction(journal, patient_id):
 
     caller = frappe.local.db
     _clean(caller)
-    route = journal.route
     try:
         frappe.connect(set_admin_as_user=False)
         db = frappe.local.db
@@ -259,14 +267,13 @@ def review_transaction(journal, patient_id):
         require_serving()
         if not db.get_value("Registry Practice", {"name": route.practice_id, "active": 1}, "name", for_update=True):
             raise EhrRefusal("unauthorized")
-        _bound_patient(route, patient_id)
+        patient = _bound_patient(route, patient_id)
         binding = registry_binding_fingerprint(route.practice_id, patient_id)
         if not db.get_value("Registry Roster Binding", {
-                "name": journal.owner, "practice": route.practice_id, "active": 1, "actor_kind": "human",
+                "name": owner, "practice": route.practice_id, "active": 1, "actor_kind": "human",
         }, "name", for_update=True):
             raise EhrRefusal("unauthorized")
-        with journal.enlisted(db._cursor):
-            yield binding
+        yield binding, patient
         db.commit()
     finally:
         owned = frappe.local.db
@@ -343,37 +350,69 @@ def _linked(patient):
     return journal, active
 
 
-def _publish(journal, row, before, after, version, actor, patient_reported):
+def _restore_fields(journal, row, patient, snapshot):
+    """Upgrade early link evidence only when the original projection can be proven."""
+    import frappe
+    from . import audit
+
+    if "field_keys" in row or snapshot is None:
+        return
+    try:
+        version = _version(frappe.db, RegistryTokens(audit._master_key()), patient, snapshot, read_only=True)
+    except ApiFault as exc:
+        if exc.code != "refresh_search":
+            raise
+        return
+    if row["version"] == version:
+        row["field_keys"] = journal._field_keys(snapshot)
+        journal.cursor.execute("UPDATE ehr_patient_link SET evidence=%s WHERE pair=%s AND link_id=%s",
+                               (journal._seal(row), journal.pair, row["link_id"]))
+
+
+def _block(journal, uid, version, owner, cause):
+    cursor = journal.cursor
+    cursor.execute("UPDATE ehr_patient_link_outbox SET state='withheld',lease=NULL,expires=NULL "
+                   "WHERE link_id=%s AND state IN ('pending','sending','work')", (uid,))
+    cursor.execute("SELECT 1 FROM ehr_patient_link_outbox "
+                   "WHERE link_id=%s AND ordinal=%s AND state='blocked' AND cause=%s FOR UPDATE",
+                   (uid, version, cause))
+    if not cursor.fetchone():
+        _resolve_block(journal, uid)
+        cursor.execute("INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key,state,owner,cause) "
+                       "VALUES(%s,%s,%s,'',%s,'blocked',%s,%s)",
+                       (str(uuid4()), uid, version, journal.route_key(), owner, cause))
+    return "blocked"
+
+
+def _resolve_block(journal, uid):
+    journal.cursor.execute("UPDATE ehr_patient_link_outbox SET state='resolved' "
+                           "WHERE link_id=%s AND state='blocked'", (uid,))
+
+
+def _publish(journal, row, after, version, owner, patient_reported, *, integration=None):
     """Persist a validated snapshot, or block stale delivery on an unrepresentable edit."""
     from open_practice.ehr_contract import load_validator
     from .ehr_link import DIGEST, _validate
     from .ehr_publication import UPDATED, demographic_message
 
     validator = load_validator(_SCHEMA, DIGEST)
-    # A locally valid address may be outside the chart contract. On repair
-    # compare against the last publishable version, including identity edits
-    # made during the block. Keep only one open alert for this link.
-    journal.cursor.execute("UPDATE ehr_patient_link_outbox SET state='resolved' "
-                           "WHERE link_id=%s AND state='blocked'", (row["link_id"],))
-    if (journal.cursor.rowcount or before is None) and after is not None:
-        changed = journal.changed_fields(journal.previous_fields(row), after, validator)
-    else:
-        changed = sorted(k for k in ((before or {}).keys() | (after or {}).keys())
-                         if (before or {}).get(k) != (after or {}).get(k))
+    # A dated change can precede a staff edit before the scheduled pass.
+    # Never guess which fields changed if history cannot be authenticated.
+    try:
+        changed = journal.changed_fields(journal.previous_fields(row), after, validator) if after is not None else []
+    except EhrRefusal:
+        return _block(journal, row["link_id"], version, owner, "baseline")
     reason = "patient_reported_change" if patient_reported else None
-    message = demographic_message(journal.references(row), after, version, changed, actor.roster_id, reason=reason)
+    message = demographic_message(journal.references(row), after, version, changed, integration or owner,
+                                  source="integration" if integration else "staff",
+                                  reason="status_change" if integration else reason)
     try:
         _validate(validator, message, UPDATED)
     except EhrRefusal:
-        journal.cursor.execute(
-            "UPDATE ehr_patient_link_outbox SET state='withheld',lease=NULL,expires=NULL "
-            "WHERE link_id=%s AND state IN ('pending','sending','work')", (row["link_id"],))
-        journal.cursor.execute(
-            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key,state,owner) "
-            "VALUES(%s,%s,%s,'',%s,'blocked',%s)",
-            (message["message_id"], row["link_id"], version, journal.route_key(), actor.roster_id))
-    else:
-        journal.enqueue(message)
+        return _block(journal, row["link_id"], version, owner, "")
+    _resolve_block(journal, row["link_id"])
+    journal.enqueue(message)
+    return "queued"
 
 
 @contextmanager
@@ -420,7 +459,15 @@ def _publishing(actor, affected, patient_reported):
         links = _linked(current)
         if links and links[1]:
             day = day or practice_calendar_day(actor.practice_id)
-            work.append((uid, *links, _project(current, day)))
+            before = _project(current, day)
+            journal, rows = links
+            if any("field_keys" not in row for row in rows):
+                import frappe
+
+                with journal.enlisted(frappe.db._cursor):
+                    for row in rows:
+                        _restore_fields(journal, row, current, before)
+            work.append((uid, journal, rows, before))
     yield
     for uid, journal, rows, before in work:
         current = patients.get_patient(actor.practice_id, uid)
@@ -447,7 +494,7 @@ def _publish_change(current, journal, rows, before, after, actor, patient_report
                 continue
             if before is None and after is None and _already_blocked(journal, row, version):
                 continue
-            _publish(journal, row, before, after, version, actor, patient_reported)
+            _publish(journal, row, after, version, actor.roster_id, patient_reported)
 
 
 def _already_blocked(journal, row, version):
@@ -474,7 +521,8 @@ def publication_alerts(patient):
     journal = SiteLinkJournal(route, key=_site_key())
     alerts = list(frappe.db.sql(
         "SELECT DISTINCT %s AS ehr_issuer, o.ordinal AS version, o.owner, "
-        "CASE WHEN a.result='rejected' THEN a.result ELSE o.state END AS result, a.reason "
+        "CASE WHEN a.result='rejected' THEN a.result ELSE o.state END AS result, "
+        "CASE WHEN o.cause='baseline' THEN 'baseline_unavailable' ELSE a.reason END AS reason "
         "FROM ehr_registry_link_index i JOIN ehr_patient_link_outbox o ON i.link_id=o.link_id "
         "JOIN ehr_patient_link l ON l.link_id=o.link_id "
         "LEFT JOIN ehr_patient_update_receipt a ON o.message_id=a.original "

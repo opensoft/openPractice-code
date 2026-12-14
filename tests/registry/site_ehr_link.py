@@ -1058,6 +1058,183 @@ def _held_decisions(options, patient, uid, staff, report):
            billing_cases=0, claim_batches=0)
 
 
+@contextmanager
+def _clock(hour, *, minute=0):
+    """Synthetic time in March 2026. Denver jumps forward on the eighth."""
+    from datetime import datetime, timezone, timedelta
+    from open_practice.registry import fact_commands, ehr_calendar
+
+    instant = datetime(2026, 3, 8, tzinfo=timezone.utc) + timedelta(hours=hour, minutes=minute)
+    local = fact_commands.practice_local_time
+    with patch.object(fact_commands, "practice_local_time", side_effect=lambda p: local(p, now=instant)), \
+            patch.object(ehr_calendar, "time", return_value=instant.timestamp()):
+        yield
+
+
+def _scheduled_pass():
+    """Drive the registered job through Frappe's Scheduled Job Type wrapper."""
+    from frappe.core.doctype.scheduled_job_type.scheduled_job_type import insert_events
+    from open_practice import hooks
+
+    method = "open_practice.registry.ehr_calendar.publish_due"
+    assert method in frappe.get_hooks("scheduler_events")["cron"]["* * * * *"]
+    frappe.set_user("Administrator")
+    insert_events(hooks.scheduler_events)
+    frappe.db.commit()
+    name = frappe.db.get_value("Scheduled Job Type", {"method": method}, "name")
+    assert name
+    job = frappe.get_doc("Scheduled Job Type", name)
+    assert job.frequency == "Cron" and job.cron_format == "* * * * *"
+    with patch.object(job, "log_status", wraps=job.log_status) as log:
+        job.execute()
+        assert [item.args[0] for item in log.call_args_list] == ["Start", "Complete"]
+    frappe.db.rollback()
+
+
+def _old_approval(journal):
+    # Recreate the original schema on the stable, unedited comparison.
+    candidates = frappe.db.sql("SELECT evidence FROM ehr_patient_link WHERE state='active'")
+    records = [journal._decode(item[0]) for item in candidates]
+    old, = [item for item in records if item.get("recheck", {}).get("version") == 1]
+    fields = old.pop("field_keys")
+    uid = old["link_id"]
+    frappe.db.sql("UPDATE ehr_patient_link SET evidence=%s WHERE link_id=%s", (journal._seal(old), uid))
+    frappe.db.sql("UPDATE ehr_registry_link_index SET calendar_route=NULL WHERE link_id=%s", (uid,))
+    frappe.db.commit()
+    return uid, fields
+
+
+def _calendar_site(options, patient, uid, staff, report):
+    from open_practice import hooks
+    from open_practice.registry import audit, ehr_calendar, patients
+    from open_practice.registry.api import v1
+    from open_practice.registry.ehr_delivery import SiteDelivery
+    from open_practice.site import registry_binding_fingerprint
+
+    route, peer = options["route"], options["peer"]
+    practice = route.practice_id
+    binding = registry_binding_fingerprint(practice, patient)
+    consumer = SiteDelivery(**options, owner_roster=staff, max_attempts=3)
+
+    def edit(endpoint, **changes):
+        current = patients.get_patient(practice, patient)
+        return _post(endpoint, dict(practice_id=practice, patient_id=patient,
+                                    expected_revision=current["revision"], **changes))
+
+    def ordinal():
+        frappe.db.rollback()
+        value = frappe.db.sql("SELECT ordinal FROM ehr_patient_projection WHERE patient_key=%s", (binding,))[0][0]
+        frappe.db.rollback()
+        return value
+
+    def pending():
+        return [x[0] for x in _outbound(uid) if x[2] == "pending"]
+
+    def run():
+        frappe.db.rollback()
+        return frappe.get_attr("open_practice.registry.ehr_calendar.publish_due")()
+
+    def deliver():
+        key, = pending()
+        assert consumer.deliver(key) == "applied"
+        return peer.updates[-1]["payload"]
+
+    assert "open_practice.registry.ehr_calendar.publish_due" in hooks.scheduler_events["cron"]["* * * * *"]
+    assert run() == {}
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    autumn = datetime(2026, 11, 1, tzinfo=ZoneInfo("America/Denver"))
+    assert ehr_calendar._next_day(autumn) - autumn.timestamp() == 25 * 3600
+    old, fields = _old_approval(consumer.store)
+    owners = {practice: {route.office_id: staff}}
+    address = dict(use="mailing", lines=["5 Synthetic Way"], city="Denver", region="CO", country="US",
+                   postal_code="80202", preferred=False)
+    version = ordinal()
+    before = len(peer.updates)
+    with _clock(6, minute=59):
+        edit(v1.change_patient_fact, fact_kind="postal_address", action="create", effective_on="2026-03-08",
+             effective_through="2026-03-08", values=address)
+        edit(v1.change_patient_fact, fact_kind="communication_instruction", action="create",
+             effective_on="2026-03-08", effective_through="2026-03-08",
+             values=dict(restrictions=["no_voicemail"], source_ref=uuid4().hex))
+        assert ordinal() == version and not pending()
+        with patch.dict(frappe.conf, registry_ehr_calendar_owners=owners):
+            with patch.dict(frappe.conf, registry_ehr_journal_key=token_bytes(32).hex()), TestCase().assertRaises(EhrRefusal):
+                run()
+            first = run()
+            checked = SiteLinkJournal(route, key=options["key"]).entry(old)
+            assert checked["field_keys"] == fields
+            # The independent recovery test left a later direct edit on a
+            # different linked patient. Catch it up without touching this one.
+            assert first == {"unchanged": 2, "queued": 1}, first
+            sibling, = frappe.db.sql(
+                "SELECT link_id,sealed FROM ehr_patient_link_outbox WHERE link_id<>%s AND ordinal=4", (uid,))
+            assert sibling[0] != uid
+            sent = consumer.store._decode(sibling[1])
+            assert sent["payload"]["snapshot"]["preferred_name"] == "Synthetic-Later"
+            assert sent["payload"]["changed_fields"] == ["preferred_name"]
+            assert not run()
+        assert ordinal() == version and not pending()
+    with patch.dict(frappe.conf, registry_ehr_calendar_owners=owners):
+        with _clock(7):
+            enqueue = SiteLinkJournal.enqueue
+
+            def interrupt(journal, message):
+                enqueue(journal, message)
+                raise RuntimeError("synthetic post-enqueue rollback")
+
+            with patch.object(SiteLinkJournal, "enqueue", interrupt), TestCase().assertRaises(RuntimeError):
+                run()
+            assert ordinal() == version and not pending()
+            assert not run()  # failed link backs off, other links progressed
+        with _clock(7, minute=5):
+            assert run()["queued"] == 1 and not run()
+            assert ordinal() == version + 1 and len(peer.updates) == before
+            start = deliver()
+            assert start["changed_fields"] == ["address", "confidential_communication"]
+            assert start["provenance"]["source"] == "integration" and start["provenance"]["actor_ref"] != staff
+            assert start["provenance"]["reason"] == "status_change"
+            assert "no_voicemail" in start["snapshot"]["confidential_communication"]["restrictions"]
+            assert any(row["lines"] == address["lines"] for row in start["snapshot"]["address"])
+        with _clock(29, minute=59):
+            assert not run() and not pending()
+        with _clock(30):
+            _scheduled_pass()
+            assert not run()
+            end = deliver()
+            assert end["changed_fields"] == start["changed_fields"] and ordinal() == version + 2
+            assert "no_voicemail" not in end["snapshot"]["confidential_communication"]["restrictions"]
+            assert not any(row["lines"] == address["lines"] for row in end["snapshot"]["address"])
+            # Staff edits after midnight must also include any unobserved date effects.
+            edit(v1.change_patient_fact, fact_kind="postal_address", action="create", effective_on="2026-03-10",
+                 effective_through="2026-03-10", values=address)
+            assert not pending()
+        with _clock(54):
+            edit(v1.update_patient, changes=dict(preferred_name="Synthetic-AfterMidnight"),
+                 reason_code="verified_correction")
+            assert "queued" not in run()
+            assert deliver()["changed_fields"] == ["address", "preferred_name"]
+            edit(v1.update_patient, changes=dict(birth_date="1990-04-03"), reason_code="verified_correction")
+            key, = pending()
+            assert consumer.deliver(key) == "identity_review"
+            held = ordinal()
+        with _clock(78):
+            assert run()["held"] == 1 and not run()
+            assert not pending() and ordinal() == held + 1
+            decision = peer.decide(peer.compare(uid), "confirm")
+            consumer.receive_review(decision, access=peer.access(patient))
+            caught_up = deliver()
+            assert caught_up["demographic_version"] == held + 1
+            assert caught_up["changed_fields"] == ["address"] and not pending()
+            assert audit.verify_practice(practice) > 0
+            assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+    report("site-calendar", scheduled_job=True, legacy_restored=True, wrong_key_refused=True,
+           sibling_caught_up=True, hook=True, off_by_default=True, before_midnight=True, rollback=True,
+           one_message=True, contact=True, privacy=True, no_inline_delivery=True, expiry=True, dst_hours=23, autumn_hours=25,
+           unchanged_repeat=True, edit_before_tick=True, held_locally=True, resumed_once=True,
+           billing_cases=0, claim_batches=0)
+
+
 def _publication_site(site, options, config, staff, patient, uid, report):
     with site("practice"), patch.dict(frappe.conf, **config):
         for capability in ("patient.update", "patient.lifecycle", "patient.contact.update", "patient.communication.update"):
@@ -1072,6 +1249,8 @@ def _publication_site(site, options, config, staff, patient, uid, report):
         _edit_cases(options, patient, uid, staff, report)
     with site("practice"), patch.dict(frappe.conf, **config):
         _held_decisions(options, patient, uid, staff, report)
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _calendar_site(options, patient, uid, staff, report)
 
 
 def _registry(site, trial, key, report):

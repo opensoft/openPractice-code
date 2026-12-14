@@ -8,6 +8,7 @@ import 'reviews/identity_reviews.dart';
 import 'reviews/owner_workspace.dart';
 import 'reviews/patient_lifecycle_reviews.dart';
 import 'session_locations.dart';
+import 'staffing_demand.dart';
 
 List<Record> rows(Record response, String field) =>
     (response[field] as List).cast<Record>();
@@ -71,6 +72,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   String? issuedEvidence;
   String? location;
   String mode = 'in-person';
+  bool procedure = false;
   String? loadedDay;
   bool singleName = false;
   bool busy = true;
@@ -122,6 +124,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   void _resetPatient() {
     _clearSearch();
     selected = null;
+    procedure = false;
     sessions = [];
     locations = [];
     location = null;
@@ -613,6 +616,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   Future<void> _select(Record patient) async {
     setState(() {
       selected = patient;
+      procedure = false;
       sessions = [];
       loadedDay = null;
     });
@@ -620,6 +624,22 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   bool get _canSchedule => scope?['can_schedule'] == true;
+
+  void _openDemand() {
+    final office = scope!;
+    final args = _scopeArgs;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => StaffingDemand(
+          api: widget.api,
+          scope: args,
+          officeLabel: office['office_label'] as String,
+          initialDay: day.text.trim(),
+          onAccessLost: _endSession,
+        ),
+      ),
+    );
+  }
 
   Future<void> _openLocations() async {
     final office = scope!;
@@ -691,6 +711,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         'patient_id': selected!['patient_id'],
         'location_id': location,
         'mode': mode,
+        if (procedure) 'visit_type': 'procedure-rn-10',
         'day': value,
         'time': start,
       });
@@ -773,9 +794,12 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final locationName = locations
         .where((row) => row['location_id'] == visit['location_id'])
         .firstOrNull?['label'];
+    final procedureLabel = visit['visit_type'] == 'procedure-rn-10'
+        ? ' · RN procedure'
+        : '';
     final details =
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
-        " · ${locationName ?? 'Saved location'}";
+        " · ${locationName ?? 'Saved location'}$procedureLabel";
     final hold = visit['documentation_hold'] as Record?;
     final clock = visit['filing_clock'] as Record?;
     if (hold == null && clock == null) {
@@ -935,12 +959,18 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   onChanged: busy ? null : _changeScope,
                 ),
                 if (_canSchedule)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton(
-                      onPressed: busy ? null : _openLocations,
-                      child: const Text('Manage assisted living facilities'),
-                    ),
+                  Wrap(
+                    spacing: 12,
+                    children: [
+                      TextButton(
+                        onPressed: busy ? null : _openLocations,
+                        child: const Text('Manage assisted living facilities'),
+                      ),
+                      TextButton(
+                        onPressed: busy ? null : _openDemand,
+                        child: const Text('Staffing demand'),
+                      ),
+                    ],
                   ),
                 if (scope?['can_review_coverage'] == true ||
                     scope?['can_review_guarantor'] == true ||
@@ -1290,6 +1320,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     if (locations.isNotEmpty) ...[
       DropdownButtonFormField<String>(
         key: ValueKey(location),
+        isExpanded: true,
+        itemHeight: null,
         initialValue: location,
         decoration: const InputDecoration(
           labelText: 'Location',
@@ -1319,6 +1351,12 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         onChanged: busy ? null : (value) => setState(() => mode = value!),
       ),
       const SizedBox(height: 12),
+      CheckboxListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Procedure with a qualified RN (10 minutes)'),
+        value: procedure,
+        onChanged: busy ? null : (value) => setState(() => procedure = value!),
+      ),
       _field('Start time (HH:MM)', time),
       const SizedBox(height: 12),
       Align(

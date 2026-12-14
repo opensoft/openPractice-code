@@ -90,6 +90,7 @@
       "fieldname": "staffing_last_day",
       "label": "Last Staffing Date",
       "fieldtype": "Date",
+      "search_index": 1,
       "read_only": 1,
       "hidden": 1
     },

@@ -1516,6 +1516,11 @@ def set_alf_agreement(request=None):
 
 
 @frappe.whitelist(methods=["POST"])
+def session_demand(request=None):
+    return _response(sessions.session_demand, sessions.CAPABILITY, office_required=True)
+
+
+@frappe.whitelist(methods=["POST"])
 def list_sessions(request=None):
     return _response(sessions.list_sessions, sessions.CAPABILITY, office_required=True)
 

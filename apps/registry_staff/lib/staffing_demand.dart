@@ -1,0 +1,177 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'registry_api.dart';
+
+/// Office demand is available even when no patient is selected or HR is offline.
+class StaffingDemand extends StatefulWidget {
+  const StaffingDemand({
+    required this.api,
+    required this.scope,
+    required this.officeLabel,
+    required this.initialDay,
+    required this.onAccessLost,
+    super.key,
+  });
+
+  final RegistryApi api;
+  final Record scope;
+  final String officeLabel;
+  final String initialDay;
+  final ValueChanged<RegistryFailure> onAccessLost;
+
+  @override
+  State<StaffingDemand> createState() => _StaffingDemandState();
+}
+
+class _StaffingDemandState extends State<StaffingDemand> {
+  late final _day = TextEditingController(text: widget.initialDay);
+  List<Record>? _locations;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _day.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    if (_busy) return;
+    final onAccessLost = widget.onAccessLost;
+    final day = _day.text.trim();
+    setState(() {
+      _locations = null;
+      _error = null;
+      _busy = true;
+    });
+    try {
+      if (DateTime.tryParse(day)?.toIso8601String().split('T').first != day) {
+        setState(() => _error = 'Enter a date in YYYY-MM-DD format.');
+        return;
+      }
+      final reply = await widget.api.call('session_demand', {
+        ...widget.scope,
+        'day': day,
+      });
+      if (!mounted) return;
+      setState(() => _locations = (reply['locations'] as List).cast<Record>());
+    } on RegistryFailure catch (failure) {
+      if (failure.accessLost) {
+        onAccessLost(failure);
+      } else if (mounted) {
+        setState(() => _error = failure.message);
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final locations = _locations;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Staffing demand')),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: ListView(
+            padding: const EdgeInsets.all(20),
+            children: [
+              Text(
+                widget.officeLabel,
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'Staff needed for booked visits in Mountain Time. This view does not show shift coverage.',
+              ),
+              const SizedBox(height: 20),
+              TextField(
+                controller: _day,
+                enabled: !_busy,
+                onChanged: (_) => setState(() {
+                  _locations = null;
+                  _error = null;
+                }),
+                onSubmitted: (_) => _load(),
+                decoration: const InputDecoration(
+                  labelText: 'Staffing date (YYYY-MM-DD)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: _busy ? null : _load,
+                  child: const Text('Refresh demand'),
+                ),
+              ),
+              if (_busy) const LinearProgressIndicator(),
+              if (_error != null)
+                Semantics(liveRegion: true, child: Text(_error!)),
+              if (locations != null && locations.isEmpty)
+                Semantics(
+                  liveRegion: true,
+                  child: const Text('No staffing requirements for this date.'),
+                ),
+              if (locations != null)
+                for (final site in locations) _site(context, site),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _site(BuildContext context, Record site) {
+    final style = Theme.of(context).textTheme;
+    final offset = site['clock_change'] == true;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(site['label'] as String, style: style.titleMedium),
+            const SizedBox(height: 8),
+            for (final interval in (site['demand'] as List).cast<Record>())
+              _line(interval, offset, peak: false),
+            const Divider(),
+            Text('Half-hour totals', style: style.labelLarge),
+            for (final bucket
+                in (site['half_hour_demand'] as List).cast<Record>())
+              _line(bucket, offset, peak: true),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _line(Record row, bool offset, {required bool peak}) {
+    String clock(String value) {
+      final local = value.split('T').last;
+      return offset ? local : local.split(RegExp(r'[+-]')).first;
+    }
+
+    final minutes = (row['staff_minutes'] as num).toString().replaceFirst(
+      RegExp(r'\.0$'),
+      '',
+    );
+    final count = peak
+        ? "Peak ${row['peak_headcount']}"
+        : "${row['headcount']} needed";
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Text(
+        "${clock(row['starts_at'])}–${clock(row['ends_at'])} · $count"
+        " · ${row['role']} (${row['qualification']}) · $minutes staff-min",
+      ),
+    );
+  }
+}

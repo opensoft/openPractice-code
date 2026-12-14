@@ -1,5 +1,6 @@
 """Practice-scoped scheduling for patients registered in the versioned registry."""
 
+from collections import Counter
 from hashlib import sha256
 import json
 from unicodedata import normalize
@@ -12,7 +13,7 @@ from open_practice.desk_billing import (
 )
 from open_practice.documentation import filing_clock
 from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _location_text
-from open_practice.session_desk_staffing import STANDARD_VISIT
+from open_practice.session_desk_staffing import STANDARD_VISIT, staffing_date, staffing_report, visit_type
 from open_practice.site import registry_binding_fingerprint
 
 from . import audit, charge_reconciliation, lifecycle
@@ -23,7 +24,7 @@ from .transport import ApiFault, closed_fields, opaque_id
 
 CAPABILITY = "session.schedule"
 SCOPE_FIELDS = {"practice_id", "office_id"}
-SESSION_FIELDS = ("name", "registry_patient", "location", "day", "slot", "mode", "events")
+SESSION_FIELDS = ("name", "registry_patient", "location", "day", "slot", "mode", "events", "visit_type")
 ALF_FIELDS = ("name", "alf_label", "alf_address", "alf_contract_status", "alf_revision")
 
 
@@ -37,7 +38,7 @@ def _scope(payload, practice):
 
 
 def _location_rows(office):
-    return frappe.db.sql(
+    rows = frappe.db.sql(
         """SELECT DISTINCT site.name AS location_id, site.label, site.kind
              FROM `tabRegistry Session Location` AS link
              INNER JOIN `tabOpenPractice Desk Facility` AS site ON site.name = link.facility
@@ -58,6 +59,12 @@ def _location_rows(office):
             ORDER BY label, location_id""",
         (office, office, CONNECTED, office), as_dict=True,
     )
+    # Distinct facilities can share a display name. Use the same label in both views.
+    counts = Counter(row.label.casefold() for row in rows)
+    for row in rows:
+        if counts[row.label.casefold()] > 1:
+            row.label = f"{row.label} ({row.location_id})"
+    return rows
 
 
 def _alf_result(row):
@@ -159,6 +166,7 @@ def _project(row, location_kind=None):
         "day": str(row.day),
         "time": row.slot,
         "mode": row.mode,
+        "visit_type": getattr(row, "visit_type", None) or STANDARD_VISIT,
         "stage": stage,
         "ready_for_billing": stage == "wrapped",
     }
@@ -186,6 +194,30 @@ def _visit(practice, office, appointment):
 def _allows_activity(practice, office, patient, day):
     if not lifecycle.allows_activity(practice, patient, day, office=office):
         raise ApiFault(409, "patient_inactive")
+
+
+def session_demand(payload, practice, request_id):
+    """Report saved office demand without loading patient details or a workforce roster."""
+    closed_fields(payload, SCOPE_FIELDS | {"day"})
+    office, actor = _scope(payload, practice)
+    try:
+        day = staffing_date(desk.session_date(payload["day"]))
+    except (TypeError, ValueError):
+        raise ApiFault(400, "invalid_request") from None
+    # Only legacy Desk bookings can predate staffing snapshots. Registry standard visits have no demand.
+    bookings = desk.dated_staffing_bookings(
+        day, scope={"registry_practice": practice, "registry_office": office},
+    )
+    locations = {row.location_id: row.label for row in _location_rows(office)}
+    report = staffing_report(bookings, day)
+    subjects = set()
+    for site in report:
+        site["label"] = locations.get(site["location"], f"Saved location ({site['location']})")
+        for interval in site["demand"]:
+            # Only the audit journal needs to identify the underlying appointments.
+            subjects.update(interval.pop("booking_ids"))
+    audit.record_event(actor, action="session_demand", request_id=request_id, subjects=[office, *sorted(subjects)])
+    return {"locations": report}
 
 
 def list_sessions(payload, practice, request_id):
@@ -331,7 +363,7 @@ def prepare_mock_billing(payload, practice, request_id):
 
 
 def book_session(payload, practice, request_id):
-    closed_fields(payload, SCOPE_FIELDS | {"patient_id", "location_id", "day", "time", "mode"})
+    closed_fields(payload, SCOPE_FIELDS | {"patient_id", "location_id", "day", "time", "mode"}, {"visit_type"})
     office, actor = _scope(payload, practice)
     patient = opaque_id(payload["patient_id"])
     location = opaque_id(payload["location_id"])
@@ -340,6 +372,9 @@ def book_session(payload, practice, request_id):
         raise ApiFault(404, "not_found")
     try:
         _, mode, day, slot = desk.session_slot({**payload, "location": location})
+        if payload.get("visit_type", STANDARD_VISIT) != STANDARD_VISIT:
+            staffing_date(day)
+        visit = visit_type(payload)
     except ValueError:
         raise ApiFault(400, "invalid_request") from None
     _allows_activity(practice, office, patient, day)
@@ -347,7 +382,7 @@ def book_session(payload, practice, request_id):
     booking = {
         "registry_practice": practice, "registry_office": office, "registry_patient": patient,
         "location": location, "mode": mode, "day": day, "slot": slot,
-        "roster": "[]", "visit_type": STANDARD_VISIT,
+        "roster": "[]", "visit_type": visit,
     }
     try:
         reference = desk.save_session_booking(reference, booking)

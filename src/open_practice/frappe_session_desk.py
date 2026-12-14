@@ -397,18 +397,24 @@ def _openhr_staffing(location, day):
         return None
 
 
-def _staffing_bookings(day):
-    fields = ("location", "day", "slot", "visit_type", "staffing_windows")
-    rows = _all(APPOINTMENT, fields, filters={
-        **LEGACY_APPOINTMENT, "staffing_first_day": ["<=", day], "staffing_last_day": [">=", day],
+STAFFING_FIELDS = ("location", "day", "slot", "visit_type", "staffing_windows")
+
+
+def dated_staffing_bookings(day, *, scope):
+    return _all(APPOINTMENT, STAFFING_FIELDS, filters={
+        **scope, "staffing_first_day": ["<=", day], "staffing_last_day": [">=", day],
     })
+
+
+def _staffing_bookings(day):
+    rows = dated_staffing_bookings(day, scope=LEGACY_APPOINTMENT)
     without_dates = {**LEGACY_APPOINTMENT, "staffing_first_day": ["is", "not set"]}
     # Read earlier saved snapshots until they have report dates. They may include
     # windows outside the original, fixed visit-type definitions.
-    rows.extend(_all(APPOINTMENT, fields, filters={
+    rows.extend(_all(APPOINTMENT, STAFFING_FIELDS, filters={
         **without_dates, "staffing_windows": ["not in", ["", "[]"]],
     }))
-    rows.extend(_all(APPOINTMENT, fields, filters={
+    rows.extend(_all(APPOINTMENT, STAFFING_FIELDS, filters={
         **without_dates, "staffing_windows": ["is", "not set"],
         "day": ["between", [day - timedelta(days=1), day]], "visit_type": ["!=", STANDARD_VISIT],
     }))

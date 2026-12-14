@@ -206,6 +206,125 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
 }
 
 void main() {
+  testWidgets('a demand denial after Back still closes the workspace', (
+    tester,
+  ) async {
+    final pending = Completer<http.Response>();
+    final api = testApi((method, payload, _) {
+      if (method == 'session_demand') return pending.future;
+      if (method == 'list_sessions')
+        return ok({'locations': [], 'sessions': []});
+      return patientSearch(method, scheduling: true);
+    });
+    await searchAndPick(tester, api);
+    await tester.tap(find.text('Staffing demand'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Open patient record'), findsOneWidget);
+    pending.complete(refused('permission_denied', status: 403));
+    await tester.pumpAndSettle();
+    expect(find.text('Return home to sign in'), findsOneWidget);
+    expect(find.text('Open patient record'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('scoped procedure booking and office staffing demand', (
+    tester,
+  ) async {
+    var booked = false;
+    final api = testApi((method, payload, _) {
+      switch (method) {
+        case 'list_sessions':
+          return ok({
+            'locations': [
+              {'location_id': 'room', 'label': 'Main office'},
+            ],
+            'sessions': [
+              if (booked)
+                {
+                  'location_id': 'room',
+                  'patient_id': patient,
+                  'day': payload['day'],
+                  'time': '09:10',
+                  'mode': 'in-person',
+                  'stage': 'scheduled',
+                  'visit_type': 'procedure-rn-10',
+                },
+            ],
+          });
+        case 'book_session':
+          expect(payload['visit_type'], 'procedure-rn-10');
+          expect(payload['time'], '09:10');
+          expect(payload['patient_id'], patient);
+          booked = true;
+          return ok({});
+        case 'session_demand':
+          expect(payload, {
+            'office_id': office,
+            'practice_id': practice,
+            'day': '2026-12-14',
+          });
+          const requirement = {
+            'role': 'RN',
+            'qualification': 'procedure-qualified',
+            'staff_minutes': 20.0,
+          };
+          return ok({
+            'locations': [
+              {
+                'label': 'Main office',
+                'demand': [
+                  {
+                    ...requirement,
+                    'headcount': 2,
+                    'starts_at': '2026-12-14T09:10-07:00',
+                    'ends_at': '2026-12-14T09:20-07:00',
+                  },
+                ],
+                'half_hour_demand': [
+                  {
+                    ...requirement,
+                    'peak_headcount': 2,
+                    'starts_at': '2026-12-14T09:00-07:00',
+                    'ends_at': '2026-12-14T09:30-07:00',
+                  },
+                ],
+              },
+            ],
+          });
+        default:
+          return patientSearch(method, scheduling: true);
+      }
+    });
+    await searchAndPick(tester, api);
+    await tester.enterText(
+      dateField('Session date (YYYY-MM-DD)'),
+      '2026-12-14',
+    );
+    await tap(tester, 'Load sessions');
+    await tap(tester, 'Procedure with a qualified RN (10 minutes)');
+    await tester.enterText(dateField('Start time (HH:MM)'), '09:10');
+    await tap(tester, 'Book session');
+    expect(booked, isTrue);
+    expect(find.textContaining('RN procedure'), findsOneWidget);
+    await tap(tester, 'Staffing demand');
+    expect(
+      find.text(
+        '09:10–09:20 · 2 needed · RN (procedure-qualified) · 20 staff-min',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('09:00–09:30 · Peak 2'), findsOneWidget);
+    await tester.enterText(
+      dateField('Staffing date (YYYY-MM-DD)'),
+      '2026-12-15',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('20 staff-min'), findsNothing);
+  });
+
   for (final duringRead in [true, false]) {
     testWidgets(
       'retirement dialog handles Back during ${duringRead ? "read" : "submit"}',

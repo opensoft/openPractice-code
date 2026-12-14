@@ -36,6 +36,12 @@ _DELIVERY = (
     "dispatched INT NOT NULL DEFAULT 0", "held_for CHAR(36)", "owner VARCHAR(140)",
 )
 _EXTRA = {
+    "patient_correction": """work_id CHAR(36) PRIMARY KEY, link_id CHAR(36) NOT NULL,
+        route_key CHAR(64) NOT NULL, request_key CHAR(64) NOT NULL UNIQUE,
+        state VARCHAR(24) NOT NULL, due BIGINT NOT NULL, raised INT NOT NULL,
+        resolution CHAR(36) UNIQUE, delivery VARCHAR(16), checked_at BIGINT NOT NULL DEFAULT 0,
+        evidence MEDIUMTEXT NOT NULL,
+        KEY(link_id,state), KEY(route_key,state,raised,due)""",
     "patient_review_receipt": """message_id CHAR(36) PRIMARY KEY, link_id CHAR(36) NOT NULL,
         evidence MEDIUMTEXT NOT NULL""",
     "patient_update_receipt": """message_id CHAR(36) PRIMARY KEY, original CHAR(36) NOT NULL,

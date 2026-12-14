@@ -54,8 +54,8 @@ def exercise(disposable_site, schema, report):
     with TemporaryDirectory() as folder:
         trial = LinkTrial(Path(folder), schema)
         trial.close()
-        from ehr_publication_fixture import PublicationChart
-        trial.chart = PublicationChart("chart-test", schema)
+        from ehr_correction_fixture import CorrectionChart
+        trial.chart = CorrectionChart("chart-test", schema)
         key = token_bytes(32)
         with site("practice"):
             cfg = frappe.conf.ehr_exchange
@@ -220,12 +220,12 @@ def _seed_staff(route):
     return binding.name, grants, ids
 
 
-def _request():
+def _request(user=_USER):
     from werkzeug.wrappers import Request
 
     sid, csrf = uuid4().hex, uuid4().hex
-    frappe.set_user(_USER)
-    frappe.local.session = frappe._dict(user=_USER, sid=sid, data=frappe._dict(csrf_token=csrf))
+    frappe.set_user(user)
+    frappe.local.session = frappe._dict(user=user, sid=sid, data=frappe._dict(csrf_token=csrf))
     frappe.local.request = Request.from_values(method="POST", headers={"Cookie": f"sid={sid}", "X-Frappe-CSRF-Token": csrf})
 
 
@@ -625,10 +625,10 @@ def _revoke_before_receipt(site, options, patient, report):
     report("site-recheck-revoked", independent_connection=True, rolled_back=True, active=0, queued=0)
 
 
-def _post(endpoint, body, *, key=None, fail=False):
+def _post(endpoint, body, *, key=None, fail=False, user=_USER):
     from werkzeug.wrappers import Request
 
-    _request()
+    _request(user)
     headers = dict(frappe.local.request.headers)
     headers["Idempotency-Key"] = key or uuid4().hex
     frappe.local.request = Request.from_values(method="POST", json={"request": body}, headers=headers)
@@ -1071,12 +1071,11 @@ def _clock(hour, *, minute=0):
         yield
 
 
-def _scheduled_pass():
+def _scheduled_pass(method="open_practice.registry.ehr_calendar.publish_due"):
     """Drive the registered job through Frappe's Scheduled Job Type wrapper."""
     from frappe.core.doctype.scheduled_job_type.scheduled_job_type import insert_events
     from open_practice import hooks
 
-    method = "open_practice.registry.ehr_calendar.publish_due"
     assert method in frappe.get_hooks("scheduler_events")["cron"]["* * * * *"]
     frappe.set_user("Administrator")
     insert_events(hooks.scheduler_events)
@@ -1235,6 +1234,215 @@ def _calendar_site(options, patient, uid, staff, report):
            billing_cases=0, claim_batches=0)
 
 
+def _recipient(route, role):
+    from open_practice.registry import patients
+
+    email = f"synthetic-chart-{role}@example.com"
+    frappe.get_doc(dict(doctype="User", email=email, first_name="Synthetic", enabled=1,
+                        send_welcome_email=0)).insert(ignore_permissions=True)
+    identity = patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=role),
+                                                 birth_date="1980-05-01", administrative_sex="female"))
+    person = patients.create_person(route.practice_id, identity)
+    binding = frappe.get_doc(dict(doctype="Registry Roster Binding", practice=route.practice_id, user=email,
+                                  party_id=person.name, actor_kind="human", active=1)).insert(ignore_permissions=True)
+    for capability in ("patient.read", "patient.update", "patient.ehr.review"):
+        grant = frappe.get_doc(dict(doctype="Registry Staff Grant", roster_binding=binding.name, role="reviewer",
+                                    office=route.office_id, capability=capability, active=1)).insert(ignore_permissions=True)
+    frappe.db.commit()
+    return binding.name, email, grant.name
+
+
+def _correction_site(options, patient, uid, staff, report):
+    from ehr_link_fixture import synthetic_legal_name
+    from open_practice.registry import audit, patients, ehr_correction_site as site
+    from open_practice.registry.api import v1
+    from open_practice.registry.ehr_correction_store import CorrectionJournal
+    from open_practice.registry.ehr_delivery import SiteDelivery
+
+    route, peer = options["route"], options["peer"]
+    practice = route.practice_id
+    ids = dict(practice_id=practice, patient_id=patient)
+    cover, cover_user, grant = _recipient(route, "cover")
+    controller, controller_user, _ = _recipient(route, "controller")
+    policy = dict(owner=staff, cover=cover, controller=controller, due_seconds=60)
+    consumer = SiteDelivery(**options, owner_roster=staff, max_attempts=3)
+    access = peer.access(patient)
+    decide = v1.decide_ehr_correction
+    name = synthetic_legal_name(corrected=True)
+
+    def work(user=_USER):
+        # Each staff request starts on a new database snapshot.
+        frappe.db.rollback()
+        record = _post(v1.read_patient, dict(ids, include_staff_actions=True), user=user)
+        items = record.get("ehr_corrections", [])
+        assert bool(items) == ("ehr_correction" in record["staff_actions"])
+        return items
+
+    def read():
+        frappe.db.rollback()
+        current = patients.get_patient(practice, patient)
+        # End this simulated staff read before the independent peer transaction.
+        frappe.db.rollback()
+        return current
+
+    def saved(key):
+        journal = CorrectionJournal(route, options["key"], staff)
+        with journal.transaction():
+            return journal.correction(key)
+
+    def verify_decision(work_id, reason):
+        last, = audit._event_rows(practice, last=True)
+        event = json.loads(last["metadata"])
+        assert event["action"] == "decide_ehr_correction" and event["actor_id"] == staff
+        assert event["subjects"] == [patient, work_id] and event["reason_code"] == reason
+
+    def submit(message):
+        return site.receive(message, route=route, peer=peer, access=access)
+
+    def hold(dob):
+        _post(v1.update_patient, dict(ids, expected_revision=read()["revision"],
+                                     changes=dict(birth_date=dob), reason_code="verified_correction"))
+        key, = [job[0] for job in _outbound(uid) if job[2] == "pending"]
+        assert consumer.deliver(key) == "identity_review"
+        return peer.compare(uid)
+
+    assert site.escalate_due() == 0
+    with patch.dict(frappe.conf, registry_ehr_corrections={practice: {route.office_id: policy}}), \
+            patch.object(site, "_now", return_value=1000) as clock:
+        ticket = hold("1990-04-08")
+        original = read()
+        proposal = peer.request(uid, dict(legal_name=name))
+        with patch.object(CorrectionJournal, "remember", side_effect=RuntimeError), TestCase().assertRaises(RuntimeError):
+            submit(proposal)
+        with patch.object(CorrectionJournal, "enlisted", side_effect=AssertionError):
+            assert work() == []
+        with patch.dict(policy, cover="missing-roster"), TestCase().assertRaises(EhrRefusal):
+            submit(proposal)
+        ack = submit(proposal)
+        request_id = proposal["payload"]["request_id"]
+        assert ack["message_type"] == "correction.ack" and ack["correlation_id"] == proposal["message_id"]
+        assert ack["payload"] == dict(request_id=request_id, result="received")
+        clock.return_value += 59
+        assert submit(proposal) == ack
+        retry = dict(proposal, message_id=str(uuid4()))
+        assert submit(retry)["correlation_id"] == retry["message_id"]
+        assert site.escalate_due() == 0
+        with patch.dict(frappe.conf, registry_ehr_journal_key=token_bytes(32).hex()):
+            frappe.db.rollback()
+            _post(v1.read_patient, dict(ids, include_staff_actions=True), fail=True)
+        assert not work(cover_user) and not work(controller_user)
+        held, = work()
+        key = held["work_id"]
+        assert held["link_state"] == "identity_review" and held["age_seconds"] == 59 and not held["overdue"]
+        assert not {"comparison", "current", "proposed"} & held.keys()
+        blocked = dict(ids, work_id=key, comparison="held", outcome="applied")
+        _post(decide, blocked, fail="stale_revision")
+        _post(decide, dict(blocked, outcome="declined", decline_reason="insufficient_evidence"), fail="stale_revision")
+        clock.return_value += 1
+        frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+        frappe.db.commit()
+        with TestCase().assertRaises(RuntimeError):
+            site.escalate_due()
+        assert not saved(key)["raised"]
+        frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+        frappe.db.commit()
+        _scheduled_pass("open_practice.registry.ehr_correction_site.escalate_due")
+        assert saved(key)["raised"] == {cover: 1060, controller: 1060}
+        for user in (cover_user, controller_user):
+            raised, = work(user)
+            assert raised["work_id"] == key and raised["overdue"] and "comparison" not in raised
+        assert site.escalate_due() == 0 and read()["revision"] == original["revision"]
+        assert consumer.receive_review(peer.decide(ticket, "confirm"), access=access)["payload"]["result"] == "received"
+        clock.return_value += 3
+        ready, = work()
+        assert ready["work_id"] == key and ready["age_seconds"] == 63 and ready["overdue"] and ready["can_apply"]
+        assert ready["current"]["legal_name"] == original["legal_name"] and ready["proposed"]["legal_name"] == name
+        command = dict(blocked, comparison=ready["comparison"])
+        _post(decide, dict(command, changes=dict(legal_name=name)), fail="invalid_request")
+        prior = _outbound(uid)
+        before = audit.verify_practice(practice)
+        frappe.db.rollback()
+        with patch.object(CorrectionJournal, "resolve_correction", side_effect=RuntimeError):
+            _post(decide, command, fail=True)
+        assert read()["revision"] == original["revision"] and _outbound(uid) == prior
+        assert saved(key)["state"] == "pending"
+        assert audit.verify_practice(practice) == before
+        frappe.db.rollback()
+        assert _post(decide, command) == dict(outcome="applied")
+        assert audit.verify_practice(practice) == before + 3
+        verify_decision(key, "verified_correction")
+        frappe.db.rollback()
+        _post(decide, command, fail="stale_revision")
+        assert read()["legal_name"] == name and not work()
+        job, = [row[0] for row in _outbound(uid) if row[2] == "pending"]
+        assert consumer.deliver(job) == "applied"
+        sent = peer.updates[-1]["payload"]
+        assert sent["correction_request_id"] == request_id and sent["snapshot"]["legal_name"] == name
+        assert sent["provenance"]["reason"] == "correction_request_accepted"
+        applied = saved(key)
+        assert applied["decider"] == staff and applied["delivery"] == "queued" and applied["audit"]
+        assert applied["notice"]["payload"] == dict(request_id=request_id, outcome="applied",
+                                                   demographic_version=sent["demographic_version"])
+        assert applied["notice"]["correlation_id"] == proposal["message_id"]
+        assert peer.accept(applied["notice"])["payload"]["result"] == "received"
+        assert submit(proposal) == ack and not work()
+
+        # The first alternate email was set by the earlier publication test.
+        conflict = _post(v1.change_patient_fact, dict(ids, expected_revision=read()["revision"],
+                         fact_kind="communication_instruction", action="create", effective_on="2026-03-01",
+                         values=dict(restrictions=["no_home_mail"], source_ref=uuid4().hex,
+                                     alternate_channels=dict(email=dict(address="blocked@example.invalid")))))
+        original, prior = read(), _outbound(uid)
+        assert prior[-1][2] == "blocked"
+        intake = peer.request(uid, dict(birth_date="1990-04-05"), source="intake_submission")
+        assert submit(intake)["payload"]["result"] == "received"
+        item, = work()
+        assert not item["can_apply"]
+        decline = dict(ids, work_id=item["work_id"], comparison=item["comparison"], outcome="declined")
+        record = _post(v1.read_patient, dict(ids, include_staff_actions=True))
+        assert record["ehr_delivery_alerts"][0]["result"] == "blocked"
+        _post(decide, dict(decline, outcome="applied"), fail="stale_revision")
+        _post(decide, decline, fail="invalid_request")
+        count = audit.verify_practice(practice)
+        frappe.db.rollback()
+        assert _post(decide, dict(decline, decline_reason="source_value_verified")) == dict(outcome="declined")
+        assert audit.verify_practice(practice) == count + 1
+        verify_decision(item["work_id"], "source_value_verified")
+        assert read()["revision"] == original["revision"] and _outbound(uid) == prior
+        declined = saved(item["work_id"])
+        assert declined["notice"]["payload"] == dict(request_id=intake["payload"]["request_id"], outcome="declined",
+                                                    decline_reason="source_value_verified")
+        assert peer.accept(declined["notice"])["payload"]["result"] == "received"
+
+        _post(v1.change_patient_fact, dict(ids, expected_revision=read()["revision"],
+              fact_kind="communication_instruction", fact_id=conflict["fact"]["fact_id"],
+              action="deactivate", effective_on="2026-03-02"))
+        repaired, = [job[0] for job in _outbound(uid) if job[2] == "pending"]
+        assert consumer.deliver(repaired) == "applied"
+        hold("1990-04-09")
+        late = peer.request(uid, dict(birth_date="1990-04-10"))
+        assert submit(late)["payload"]["result"] == "received"
+        waiting, = work()
+        ended = peer._send(uid, "link.review_resolved", dict(review_id=peer.holds[uid]["review"],
+                           resolved_by="chart-reviewer", outcome="revoked"))
+        assert consumer.receive_review(ended, access=access)["payload"]["result"] == "received"
+        clock.return_value += 61
+        assert site.escalate_due() == 0 and work() == []
+        closed = saved(waiting["work_id"])
+        assert closed["state"] == "closed_unapplied" and closed["reason"] == "revoked"
+        assert not closed["raised"] and "notice" not in closed
+        for decision in (applied, declined):
+            final = saved(decision["work_id"])
+            assert final["delivery"] == "suppressed" and final["state"] == decision["state"]
+            assert final["notice"] == decision["notice"] and final["audit"] == decision["audit"]
+        assert audit.verify_practice(practice) > before
+        assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+    report("site-eb09", received_once=True, no_auto_edit=True, receipt_rollback=True, hold_both=True,
+           key_checked=True, audit_rollback=True, decline_audited=True, grant_retry=True, two_staff_reads=True, privacy_block=True, suppressed=True,
+           scheduled_raise=True, age_seconds=63, applied=True, edit_rollback=True, audits=3, correlated=True,
+           declined=True, revoked_unapplied=True, simulated_notices=2, billing_cases=0, claim_batches=0)
+
+
 def _publication_site(site, options, config, staff, patient, uid, report):
     with site("practice"), patch.dict(frappe.conf, **config):
         for capability in ("patient.update", "patient.lifecycle", "patient.contact.update", "patient.communication.update"):
@@ -1251,6 +1459,8 @@ def _publication_site(site, options, config, staff, patient, uid, report):
         _held_decisions(options, patient, uid, staff, report)
     with site("practice"), patch.dict(frappe.conf, **config):
         _calendar_site(options, patient, uid, staff, report)
+    with site("practice"), patch.dict(frappe.conf, **config), _clock(78):
+        _correction_site(options, patient, uid, staff, report)
 
 
 def _registry(site, trial, key, report):

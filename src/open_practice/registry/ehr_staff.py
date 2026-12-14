@@ -389,7 +389,7 @@ def _resolve_block(journal, uid):
                            "WHERE link_id=%s AND state='blocked'", (uid,))
 
 
-def _publish(journal, row, after, version, owner, patient_reported, *, integration=None):
+def _publish(journal, row, after, version, owner, patient_reported, *, integration=None, request_id=None):
     """Persist a validated snapshot, or block stale delivery on an unrepresentable edit."""
     from open_practice.ehr_contract import load_validator
     from .ehr_link import DIGEST, _validate
@@ -405,7 +405,7 @@ def _publish(journal, row, after, version, owner, patient_reported, *, integrati
     reason = "patient_reported_change" if patient_reported else None
     message = demographic_message(journal.references(row), after, version, changed, integration or owner,
                                   source="integration" if integration else "staff",
-                                  reason="status_change" if integration else reason)
+                                  reason="status_change" if integration else reason, request_id=request_id)
     try:
         _validate(validator, message, UPDATED)
     except EhrRefusal:
@@ -416,7 +416,7 @@ def _publish(journal, row, after, version, owner, patient_reported, *, integrati
 
 
 @contextmanager
-def publishing(patient, actor, *, privacy_party=None, patient_reported=False):
+def publishing(patient, actor, *, privacy_party=None, patient_reported=False, correction=None):
     """Wrap an authorized registry command. No peer I/O and no new transaction."""
     import frappe
     from . import patients, same_person
@@ -430,7 +430,7 @@ def publishing(patient, actor, *, privacy_party=None, patient_reported=False):
         for uid in patients.roles_for_parties(practice, parties):
             if uid not in affected:
                 affected[uid] = patients.get_patient(practice, uid)
-    with _publishing(actor, affected, patient_reported):
+    with _publishing(actor, affected, patient_reported, correction=correction):
         yield
 
 
@@ -449,7 +449,7 @@ def publishing_group(actor, parties):
 
 
 @contextmanager
-def _publishing(actor, affected, patient_reported):
+def _publishing(actor, affected, patient_reported, *, correction=None):
     from . import patients
     from .ehr_publication import _project
 
@@ -468,16 +468,22 @@ def _publishing(actor, affected, patient_reported):
                     for row in rows:
                         _restore_fields(journal, row, current, before)
             work.append((uid, journal, rows, before))
+    if correction and not any(row["link_id"] == correction["link_id"] and row["state"] == "active"
+                              for _, _, rows, _ in work for row in rows):
+        raise ApiFault(409, "stale_revision")
     yield
     for uid, journal, rows, before in work:
         current = patients.get_patient(actor.practice_id, uid)
         after = _project(current, day)
+        if correction and (before == after or after is None):
+            raise ApiFault(409, "stale_revision")
         if before != after or before is None:
             corrected = current["birth_date"] != affected[uid]["birth_date"]
-            _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected)
+            _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected,
+                            correction=correction)
 
 
-def _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected):
+def _publish_change(current, journal, rows, before, after, actor, patient_reported, corrected, *, correction=None):
     import frappe
     from . import audit
 
@@ -494,7 +500,10 @@ def _publish_change(current, journal, rows, before, after, actor, patient_report
                 continue
             if before is None and after is None and _already_blocked(journal, row, version):
                 continue
-            _publish(journal, row, after, version, actor.roster_id, patient_reported)
+            request_id = correction["request_id"] if correction and row["link_id"] == correction["link_id"] else None
+            result = _publish(journal, row, after, version, actor.roster_id, patient_reported, request_id=request_id)
+            if request_id and result != "queued":
+                raise ApiFault(409, "stale_revision")
 
 
 def _already_blocked(journal, row, version):

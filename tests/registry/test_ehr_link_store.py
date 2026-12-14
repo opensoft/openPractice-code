@@ -46,8 +46,9 @@ class NativeJournalTests(TestCase):
         self.addCleanup(db.close)
         self.db = db
         for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox",
-                     "patient_update_receipt", "patient_review_receipt", "control", "revoked"):
+                     "patient_update_receipt", "patient_review_receipt", "patient_correction", "control", "revoked"):
             ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
+            ddl = ddl.replace(",\n        KEY(link_id,state), KEY(route_key,state,raised,due)", "")
             db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
         self.peer = self.trial.chart
         self.route = self.peer.route
@@ -840,6 +841,201 @@ class NativeJournalTests(TestCase):
     def _revoke_delivery(self, uid):
         self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, uid, 1))
         self.db.commit()
+
+    def _corrections(self, *, route=None):
+        from open_practice.registry.ehr_corrections import Corrections, CorrectionRoute
+        from open_practice.registry.ehr_correction_site import _Publisher
+
+        policy = CorrectionRoute("registrar-1", "synthetic-cover", "synthetic-controller", due_seconds=60)
+        return Corrections(_Publisher(route or self.route, policy, peer=self.peer), route=policy,
+                           now=lambda: self.now)
+
+    def _proposal(self):
+        from ehr_correction_fixture import CorrectionChart
+        from ehr_link_fixture import synthetic_legal_name
+
+        self.now = 1000
+        self.peer = self.trial.chart = CorrectionChart(self.route.ehr_issuer, self.trial.schema)
+        self.open_site()
+        uid = self.service.confirm(self.compare())["link_id"]
+        return self.peer.request(uid, dict(legal_name=synthetic_legal_name(corrected=True)))
+
+    def _submit(self, message):
+        return self._corrections().receive(message, access=self.peer.access("patient-1"))
+
+    def _queue(self):
+        journal = self._corrections().journal
+        with journal.transaction():
+            return list(journal.open_corrections(self.route, "patient-1"))
+
+    def test_native_correction_retries_keep_original_receipt_and_one_encrypted_assignment(self):
+        message = self._proposal()
+        ack = self._submit(message)
+        self.assertEqual(ack["payload"]["result"], "received")
+        self.now += 10
+        self.assertEqual(ack, self._submit(message))
+        retry = dict(message, message_id=str(uuid4()))
+        self.assertEqual(self._submit(retry)["correlation_id"], retry["message_id"])
+        row, = self._queue()
+        self.assertEqual((row["received"], row["due"], row["message_id"]), (1000, 1060, message["message_id"]))
+        self.assertEqual(self._corrections()._body(row), message["payload"])
+        for table in ("ehr_patient_correction", "ehr_patient_review_receipt"):
+            raw = str(self.db.execute(f"SELECT * FROM {table}").fetchall())
+            for private in ("Synthetic-Corrected", "registrar-1", "patient-1", "synthetic-controller"):
+                self.assertNotIn(private, raw)
+
+    def test_native_correction_different_body_cannot_replace_same_request(self):
+        message = self._proposal()
+        self._submit(message)
+        payload = dict(message["payload"], source="intake_submission")
+        for mid in (message["message_id"], str(uuid4())):
+            with self.assertRaises(EhrRefusal):
+                self._submit(dict(message, message_id=mid, payload=payload))
+        row, = self._queue()
+        self.assertEqual(self._corrections()._body(row), message["payload"])
+
+    def test_native_correction_cannot_move_office_or_patient(self):
+        self._submit(self._proposal())
+        row, = self._queue()
+        remote = replace(self.route, office_id="elsewhere")
+        journal = self._corrections(route=remote).journal
+        with journal.transaction():
+            self.assertIsNone(journal.correction(row["work_id"]))
+            self.assertFalse(list(journal.open_corrections(remote, "patient-1")))
+            with self.assertRaises(EhrRefusal):
+                journal.request_by_issuer(self.route.ehr_issuer, row["request_id"])
+        journal = self._corrections().journal
+        with journal.transaction():
+            self.assertFalse(list(journal.open_corrections(self.route, "patient-2")))
+
+    def test_native_correction_deadline_survives_reopen_and_raises_only_once(self):
+        self._submit(self._proposal())
+        self.now = 1059
+        self.assertEqual(self._corrections().escalate(), 0)
+        self.now += 1
+        self.assertEqual(self._corrections().escalate(), 1)
+        self.assertEqual(self._corrections().escalate(), 0)
+        row, = self._queue()
+        self.assertEqual(row["raised"], {"synthetic-cover": 1060, "synthetic-controller": 1060})
+
+    def test_native_correction_rollback_cannot_lose_one_recipient(self):
+        self._submit(self._proposal())
+        self.now += 60
+        service = self._corrections()
+        original = service.journal.raise_work
+
+        def interrupt(*args):
+            original(*args)
+            raise RuntimeError()
+
+        with patch.object(service.journal, "raise_work", interrupt), self.assertRaises(RuntimeError):
+            service.escalate()
+        self.assertFalse(self._queue()[0]["raised"])
+        self.assertEqual(self._corrections().escalate(), 1)
+
+    def test_native_correction_refuses_changed_timer_or_swapped_evidence(self):
+        self._submit(self._proposal())
+        self.db.execute("UPDATE ehr_patient_correction SET due=1")
+        self.db.commit()
+        with self.assertRaises(EhrRefusal):
+            self._corrections().escalate()
+        self.db.execute("UPDATE ehr_patient_correction SET evidence=(SELECT evidence FROM ehr_patient_link LIMIT 1)")
+        self.db.commit()
+        with self.assertRaises(EhrRefusal):
+            self._queue()
+
+    def test_native_correction_revocation_after_escalation_closes_without_notice(self):
+        message = self._proposal()
+        self._submit(message)
+        self.now += 61
+        self.assertEqual(self._corrections().escalate(), 1)
+        row, = self._queue()
+        self._revoke_delivery(message["link_id"])
+        self.assertFalse(self._queue())
+        self.assertEqual(self._corrections().escalate(), 0)
+        journal = self._corrections().journal
+        with journal.transaction():
+            closed = journal.correction(row["work_id"])
+        self.assertEqual((closed["state"], closed["reason"]), ("closed_unapplied", "revoked"))
+        self.assertNotIn("notice", closed)
+        after = self._submit(dict(message, message_id=str(uuid4())))
+        self.assertEqual(after["payload"]["reject_reason"], "link_revoked")
+
+    def test_native_correction_on_never_confirmed_link_closes_with_the_review(self):
+        from ehr_correction_fixture import CorrectionChart
+        from open_practice.registry.ehr_corrections import REQUEST
+
+        self.now = 1000
+        self.peer = self.trial.chart = CorrectionChart(self.route.ehr_issuer, self.trial.schema)
+        self.peer.patients["OC-1"]["birth_date"] = None
+        self.open_site()
+        receipt = self.service.confirm(self.compare())
+        self.assertEqual(receipt["status"], "identity_review")
+        uid = receipt["link_id"]
+        body = dict(request_id=str(uuid4()), fields=["birth_date"], source="ehr_staff_edit")
+        self.assertEqual(self._submit(self.peer._send(uid, REQUEST, body))["payload"]["result"], "received")
+        row, = self._queue()
+        self.now += 60
+        self.assertEqual(self._corrections().escalate(), 1)
+        notice = self.peer.resolve(uid, "revoked")
+        self.snapshot, self.version = {}, 1
+        self.assertEqual(self._receive_review(notice)["payload"]["result"], "received")
+        journal = self._corrections().journal
+        with journal.transaction():
+            closed = journal.correction(row["work_id"])
+        self.assertEqual(closed["reason"], "revoked")
+        self.assertNotIn("notice", closed)
+
+    def test_native_correction_batch_does_not_starve_the_next_eligible_item(self):
+        message = self._proposal()
+        self._submit(message)
+        service = self._corrections()
+        journal = service.journal
+        with journal.transaction():
+            row = journal.entry(message["link_id"])
+            for _ in range(100):
+                self.now += 1
+                service._record(row, dict(message, message_id=str(uuid4()),
+                                          payload=dict(message["payload"], request_id=str(uuid4()))))
+        with journal.transaction():
+            reads = []
+            journal.cursor.connection.set_trace_callback(reads.append)
+            items = list(journal.open_corrections(self.route, "patient-1"))
+            self.assertEqual(len(items), 101)
+            self.assertLessEqual(len(reads), 4)
+        self.now = 1200
+
+        def eligible(item):
+            if item["work_id"] == items[-1]["work_id"]:
+                return True
+            journal.defer(item["work_id"], self.now)
+            return False
+
+        self.assertEqual(service.escalate(eligible=eligible), 0)
+        self.now += 60
+        self.assertEqual(service.escalate(eligible=eligible), 1)
+        self.assertEqual(service.escalate(), 100)
+        self.assertEqual(service.escalate(), 0)
+        self.assertEqual([i["due"] for i in self._queue()], list(range(1060, 1161)))
+
+    def test_native_correction_external_withdrawal_preserves_decision_and_suppresses_delivery(self):
+        from open_practice.registry.ehr_review import CORRECTION, _message
+
+        message = self._proposal()
+        self._submit(message)
+        item, = self._queue()
+        journal = self._corrections().journal
+        with journal.transaction():
+            row = journal.entry(message["link_id"])
+            notice = _message(row, CORRECTION, dict(request_id=item["request_id"], outcome="declined",
+                              decline_reason="source_value_verified"), correlation=message["message_id"])
+            journal.resolve_correction(item["work_id"], notice, "registrar-1", self.now, "signature", None)
+        self._revoke_delivery(item["link_id"])
+        self.assertEqual(self._corrections().escalate(), 0)
+        with journal.transaction():
+            saved = journal.correction(item["work_id"])
+            self.assertEqual((saved["state"], saved["delivery"]), ("declined", "suppressed"))
+            self.assertEqual(saved["notice"], notice)
 
     def _calendar_version(self, uid, snapshot, ordinal):
         from open_practice.registry.ehr_calendar import _publish_version

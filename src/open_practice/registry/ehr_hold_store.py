@@ -27,7 +27,8 @@ class ReviewJournal(SiteLinkJournal):
 
     def remember_review(self, message, digest, reply):
         uid = message["link_id"]
-        if message["payload"].get("outcome") != "revoked":
+        if (message["payload"].get("outcome") != "revoked"
+                and reply.get("payload", {}).get("reject_reason") != "link_revoked"):
             _check(not self._revoked(uid))
         evidence = self._seal(dict(digest=digest, notice=message, reply=reply))
         self.cursor.execute(
@@ -92,6 +93,9 @@ class ReviewJournal(SiteLinkJournal):
                 target = self._index("target", saved["target"])
             else:
                 _check(state == "revoked")
+                from .ehr_correction_store import close_ended
+
+                close_ended(self, uid, state, int(time.time()))
                 self.suppress(uid)
                 self.cursor.execute("INSERT INTO ehr_revoked(pair,uid,effective_end) VALUES(%s,%s,%s)",
                                     (self.channel, uid, int(time.time())))

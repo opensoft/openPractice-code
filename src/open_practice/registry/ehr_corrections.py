@@ -123,6 +123,7 @@ class Corrections:
             if prior["fingerprint"] != fingerprint:
                 raise EhrRefusal("version_content_conflict")
             return
+        self._validate_assignment(row)
         received = self.now()
         self.journal.add_correction({
             "work_id": str(uuid4()), "link_id": row["link_id"], "issuer": row["ehr_issuer"],
@@ -131,6 +132,9 @@ class Corrections:
             "owner": self.route.owner, "cover": self.route.cover, "controller": self.route.controller,
             "received": received, "due": received + self.route.due_seconds, "tier": 2,
         })
+
+    def _validate_assignment(self, row):
+        """Native intake checks the proposed roster before creating work."""
 
     def _body(self, item):
         try:
@@ -157,12 +161,14 @@ class Corrections:
         if actor.party_id in same_person.protected_members(actor.practice_id, patient["party_id"]):
             raise RegistryAccessDenied("Registry access denied.")
 
-    def escalate(self):
+    def escalate(self, *, eligible=None):
         """A deadline worker calls this even when no one has opened the staff screen."""
         with self.journal.transaction():
             now = self.now()
             count = 0
             for item in self.journal.due_corrections(self.links.route, now):
+                if eligible is not None and not eligible(item):
+                    continue
                 for recipient in {item["cover"], item["controller"]}:
                     self.journal.raise_work(item["work_id"], recipient, now)
                 count += 1
@@ -184,10 +190,14 @@ class Corrections:
             now = self.now()
             self._require_independent(actor, patient)
             results = []
+            links = {}
             for item in self.journal.open_corrections(self.links.route, patient_id):
                 if not self._assigned(item, actor):
                     continue
-                row = self.publisher.reviews._row(item["link_id"])
+                uid = item["link_id"]
+                if uid not in links:
+                    links[uid] = self.publisher.reviews._row(uid)
+                row = links[uid]
                 body = self._body(item)
                 result = {
                     "work_id": item["work_id"], "owner": item["owner"], "tier": item["tier"],
@@ -244,7 +254,6 @@ class Corrections:
             _validate(load_validator(self.links.schema_path, DIGEST), message, CORRECTION)
             self.journal.resolve_correction(item["work_id"], message, actor.roster_id, self.now(),
                                             self.tokens.fingerprint("resolution", message), audit)
-            self.journal.enqueue(message)
             if self._staff() != actor:
                 raise RegistryAccessDenied("Registry access denied.")
             return {"outcome": outcome}
@@ -257,7 +266,7 @@ class Corrections:
         def write(current):
             return patients.update_patient(current, changes, expected_revision=patient["revision"])
 
-        updated = self.publisher._edit_locked(patient["patient_id"], "patient.update", write, actor, correction=item)
+        updated = self.publisher._edit_locked(patient["patient_id"], "patient.update", write, actor, correction={**item, "fields": changes})
         return self.tokens.cipher.encrypt(canonical_json({
             "work_id": item["work_id"], "reason": "verified_correction",
             "before": {k: patient[k] for k in changes}, "after": {k: updated[k] for k in changes},

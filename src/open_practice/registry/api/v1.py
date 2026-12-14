@@ -290,6 +290,8 @@ def _read(payload, practice, request_id):
     if payload.get("include_staff_actions"):
         from ..ehr_staff import publication_alerts
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
+        if "as_of" not in payload:
+            _include_ehr_work(patient, request_id)
         if alerts := publication_alerts(patient):
             patient["ehr_delivery_alerts"] = alerts
             if any(item["result"] == "hold_rejected" for item in alerts):
@@ -549,9 +551,21 @@ def _update(payload, practice, request_id):
     )
     if stored:
         return _replay(actor, practice, stored, "update_patient", request_id)
+
+    def write(patient):
+        return patients.update_patient(patient, changes, expected_revision=revision)
+
+    updated = _audited_update(current, actor, write, changes, reason, request_id)
+    receipts.record(receipt, intent, patient_id)
+    return updated
+
+
+def _audited_update(current, actor, write, changes, reason, request_id, *, correction=None):
     from ..ehr_staff import publishing
-    with publishing(current, actor, patient_reported=reason == "patient_reported"):
-        updated = patients.update_patient(current, changes, expected_revision=revision)
+
+    patient_id = current["patient_id"]
+    with publishing(current, actor, patient_reported=reason == "patient_reported", correction=correction):
+        updated = write(current)
     # Demographic changes do not disclose a dated coverage projection.
     current.pop("coverages", None)
     updated.pop("coverages", None)
@@ -563,8 +577,41 @@ def _update(payload, practice, request_id):
                 after={field: updated[field] for field in identity_fields}, reason_code=reason, value_owner=party)
     _record(actor, "update_patient", request_id, [patient_id], before=current, after=updated,
             reason_code=reason, value_owner=patient_id)
-    receipts.record(receipt, intent, patient_id)
     return updated
+
+
+def _include_ehr_work(patient, request_id):
+    from .. import ehr_correction_site, ehr_staff
+
+    settings = frappe.conf.get("registry_ehr_corrections") or {}
+    if patient["office_id"] not in settings.get(patient["practice_id"], {}):
+        return
+    try:
+        reviewer = ehr_staff.review_actor(patient)
+    except frappe.PermissionError:
+        return
+    work = ehr_correction_site.staff_work(patient, reviewer)
+    if work:
+        _record(reviewer, "list_ehr_corrections", request_id,
+                [patient["patient_id"], *(row["work_id"] for row in work)])
+        patient["ehr_corrections"] = work
+        patient["staff_actions"].append("ehr_correction")
+
+
+def _decide_ehr_work(payload, practice, request_id):
+    from .. import ehr_correction_site, ehr_staff
+
+    patient = patients.get_patient(practice, opaque_id(payload.get("patient_id")))
+    actor = ehr_staff.review_actor(patient)
+
+    def edit(current, decider, write, correction):
+        return _audited_update(current, decider, write, correction["fields"], "verified_correction",
+                               request_id, correction=correction)
+
+    result = ehr_correction_site.staff_work(patient, actor, decision=payload, edit=edit)
+    _record(actor, "decide_ehr_correction", request_id, [patient["patient_id"], payload["work_id"]],
+            reason_code=payload.get("decline_reason", "verified_correction"))
+    return result
 
 
 def _verify_coverage_subscriber(payload, practice, request_id):
@@ -1137,6 +1184,12 @@ def read_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def read_role_party(request=None):
     return _response(_read_role_party, guarantors.READ_CAPABILITY)
+
+
+@frappe.whitelist(methods=["POST"])
+def decide_ehr_correction(request=None):
+    from ..ehr_review import REVIEW_CAPABILITY
+    return _response(_decide_ehr_work, REVIEW_CAPABILITY)
 
 
 @frappe.whitelist(methods=["POST"])

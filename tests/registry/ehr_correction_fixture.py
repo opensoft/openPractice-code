@@ -92,6 +92,8 @@ class CorrectionJournal(PublicationJournal):
         if changed.rowcount != 1:
             raise ApiFault(409, "stale_revision")
 
+        self.enqueue(message)
+
     def signed_resolution(self, message, signature):
         return self.db.execute("""
             SELECT 1 FROM corrections WHERE link_id=? AND resolution=? AND signature=? AND state IN ('applied','declined')

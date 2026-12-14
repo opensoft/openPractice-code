@@ -348,8 +348,21 @@ a coded decline after reload. Approval updates the shared party, advances the
 patient version and queues the update and resolution together. Only the
 originating EHR receives the request ID. A decline leaves the patient unchanged.
 
-This test uses the SQLite journal, a synthetic EHR and an in-process staff
-assignment. The Frappe inbox, delivery worker and live EHR remain unverified.
+The Chromium case uses an intercepted API. For the native site case, run
+`tests/registry/site_ehr_link.py` on a disposable bench as described above.
+Migrate the site with EHR exchange enabled to create the correction journal.
+Set `registry_ehr_corrections` in site configuration, keyed by practice ID
+and then office ID, with `owner`, `cover` and `controller` roster binding IDs
+and a positive integer `due_seconds` (default 86400). Configure human staff
+with read, update and EHR review grants for the office. Work keeps the
+assignment and deadline captured at receipt. The minute job raises up to
+100 due items per office per pass, including items awaiting identity review.
+
+An integration supplies the admitted peer and access to
+`registry.ehr_correction_site.receive`. Staff decide using a fresh comparison
+from the patient record. Approval and coded decline both queue a sealed
+resolution. Native peer transport, acknowledgment replay and a browser
+against this site still need separate verification.
 
 #### Check EHR version admission and rejection privacy
 

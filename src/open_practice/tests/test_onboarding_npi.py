@@ -63,7 +63,11 @@ class OnboardingNpiTest(TestCase):
         self.http.assert_not_called()
 
     def test_disabled_practice_and_non_admin_cannot_look_up_identifiers(self):
-        for enabled, roles in ((False, ["OpenPractice Practice Administrator"]), (True, [])):
+        for enabled, roles in (
+            (False, ["OpenPractice Practice Administrator"]),
+            (True, ["All", "OpenPractice Scheduler"]),
+            (True, []),
+        ):
             self.enabled.return_value = enabled
             self.frappe.get_roles.return_value = roles
             for identifier in ("S1992677330", "S1992677331", "1992677330"):

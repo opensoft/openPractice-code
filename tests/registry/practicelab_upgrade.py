@@ -31,6 +31,8 @@ ORIGIN = "http://127.0.0.1:8000"
 OPERATOR = "synthetic.upgrade-admin@registry.test"
 REGISTRAR = "synthetic.upgrade-registrar@registry.test"
 APPROVER = "synthetic.upgrade-approver@registry.test"
+PROPOSER = "synthetic.upgrade-proposer@registry.test"
+REVIEWER = "synthetic.upgrade-reviewer@registry.test"
 FOREIGN = "synthetic.upgrade-foreign@registry.test"
 BILLER = "synthetic.upgrade-biller@registry.test"
 BILLING_REVIEWER = "synthetic.upgrade-billing-reviewer@registry.test"
@@ -392,6 +394,7 @@ def provision_target(password):
 
     for role, user, owner in (
         ("approver", APPROVER, practice), ("registrar", REGISTRAR, practice), ("foreign", FOREIGN, other),
+        ("proposer", PROPOSER, practice), ("reviewer", REVIEWER, practice),
     ):
         seed_user(frappe, user, password)
         name = parse_party_name({"single": f"Synthetic {role}"})
@@ -403,6 +406,12 @@ def provision_target(password):
     insert_fixture(frappe, "Registry Staff Grant", "synthetic-upgrade-foreign-search",
                    roster_binding="synthetic-upgrade-foreign-roster", role="registrar",
                    capability="patient.search", active=1)
+    for role, location in (("proposer", office), ("reviewer", office), ("foreign", other_office)):
+        roster = f"synthetic-upgrade-{role}-roster"
+        insert_fixture(frappe, "Registry Staff Grant", f"{roster}-identity-link",
+                       roster_binding=roster, role="identity_reviewer", capability="patient.identity.link", active=1)
+        insert_fixture(frappe, "Registry Staff Grant", f"{roster}-read",
+                       roster_binding=roster, role="identity_reviewer", capability="patient.read", office=location, active=1)
     frappe.db.commit()
     audit.initialize_practice_anchor(practice)
     audit.initialize_practice_anchor(other)
@@ -413,6 +422,45 @@ def provision_target(password):
     )
     assert "patient.register" in provision["grant_ids"]
     return practice, office, other
+
+
+def verify_review_isolation(password, scope, patient, registrar, owner, foreign, other):
+    """Compare an actual pending case with denied list and detail responses."""
+    practice = {"practice_id": scope["practice_id"]}
+    identity = {**practice, "legal_name": {"single": "Synthetic Upgrade Comparison"}, "birth_date": "1991-08-12"}
+    search = api_ok(registrar, "search_candidates", identity)
+    assert search["items"] == []
+    second = api_ok(registrar, "register_patient", {
+        **scope, **identity, "administrative_sex": "unknown", "registration_mode": "new_party",
+        "match_check": search["match_check"],
+    }, key="synthetic-upgrade-comparison")
+    parties = [patient["party_id"], second["party_id"]]
+    assert parties[0] != parties[1]
+
+    proposer = named_session(PROPOSER, password)
+    reviewer = named_session(REVIEWER, password)
+    kind = "same_person_link"
+    case = api_ok(proposer, "open_review", {
+        **practice, "kind": kind, "proposed_action": {
+            "party_ids": parties, "source_ref": "synthetic-upgrade-review",
+        },
+    }, key="synthetic-upgrade-review")
+    target = {**practice, "kind": kind, "review_id": case["review_id"]}
+    listed = api_ok(reviewer, "list_identity_reviews", practice)["items"]
+    assert any(row["review_id"] == case["review_id"] and row["kind"] == kind for row in listed)
+    detail = api_ok(reviewer, "read_review", target)
+    assert detail["status"] == "pending" and detail["can_decide"] is True
+    assert {side["party_id"] for side in detail["parties"]} == set(parties)
+    for denied in (owner, foreign):
+        for operation, payload in (("list_identity_reviews", practice), ("read_review", target)):
+            error = api_error(denied, operation, payload, status=403, code="permission_denied")
+            assert set(error) == {"status", "code", "request_id"}
+    # This registrar has review access in the second practice only.
+    assert api_ok(foreign, "list_identity_reviews", {"practice_id": other})["items"] == []
+    api_error(foreign, "read_review", {**target, "practice_id": other}, status=404, code="not_found")
+    assert api_ok(reviewer, "read_review", target)["review_revision"] == detail["review_revision"]
+    print("PASS: The assigned reviewer alone saw the pending case among the three readers")
+    print("PASS: Setup-only and foreign case list and detail denied, foreign scope hid the case")
 
 
 def verify_handoff(password, practice, office, other):
@@ -442,6 +490,7 @@ def verify_handoff(password, practice, office, other):
         api_error(denied, "read_patient", selected, status=403, code="permission_denied")
     print("PASS: An independently granted registrar registered a patient in the migrated signup practice")
     print("PASS: The signup owner and other-practice registrar could not read that patient")
+    verify_review_isolation(password, scope, patient, registrar, owner, foreign, other)
 
 
 @contextmanager

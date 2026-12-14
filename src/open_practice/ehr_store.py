@@ -110,6 +110,8 @@ def create_tables():
     frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox " + ", ".join(
         "ADD COLUMN IF NOT EXISTS " + column for column in _DELIVERY
     ))
+    frappe.db.sql_ddl("CREATE INDEX IF NOT EXISTS ehr_resolution_ready "
+                      "ON ehr_patient_correction(route_key,delivery,checked_at,due,work_id)")
     # Original MariaDB unique index was auto-named for its first column.
     # A review can explicitly require another message at the same ordinal.
     frappe.db.sql_ddl("ALTER TABLE ehr_patient_link_outbox "

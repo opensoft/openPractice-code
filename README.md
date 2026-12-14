@@ -361,8 +361,19 @@ assignment and deadline captured at receipt. The minute job raises up to
 An integration supplies the admitted peer and access to
 `registry.ehr_correction_site.receive`. Staff decide using a fresh comparison
 from the patient record. Approval and coded decline both queue a sealed
-resolution. Native peer transport, acknowledgment replay and a browser
-against this site still need separate verification.
+resolution. The same integration runs `SiteDelivery.resolutions.drain(limit=...)`
+separately from the demographic queue. Supply the office route, journal key,
+follow-up roster, attempt limit and admitted peer with `access` and `accept`.
+Only the worker sends a decision. Every attempt checks the link, subject and
+signed decision again. A new hold pauses retries. Revocation suppresses
+outstanding decisions. A crashed worker's lease expires after 30 seconds.
+A retry reuses the saved envelope. An exhausted attempt becomes roster-owned
+work. The integration reads open message IDs and their assigned roster IDs
+with `SiteDelivery.resolutions.follow_up()`. A blocked record is deferred
+for repair without rewriting its sealed evidence. A late authenticated `message.ack` can settle a dispatched decision via
+`SiteDelivery.resolutions.acknowledge`. The synthetic site test exercises
+these integration methods with a simulated peer. Native peer transport and a
+browser against this site still need separate verification.
 
 #### Check EHR version admission and rejection privacy
 

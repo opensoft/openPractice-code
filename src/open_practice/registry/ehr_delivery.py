@@ -197,6 +197,13 @@ class SiteDelivery(Delivery):
         self.cipher = journal.cipher
         self.reviews = SiteReviews(self)
 
+    @property
+    def resolutions(self):
+        """Run the decision queue separately from demographic updates."""
+        from .ehr_resolution_delivery import ResolutionDelivery
+
+        return ResolutionDelivery(self)
+
     def receive_review(self, message, *, access):
         """An integration-only operation. No browser-supplied sender or patient record."""
         from .ehr_review import HOLD_REJECTED, RESOLVED

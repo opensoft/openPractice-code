@@ -1252,6 +1252,24 @@ def _recipient(route, role):
     return binding.name, email, grant.name
 
 
+def _notice_query_plan(item):
+    """Check the twice-migrated MariaDB queue with mostly settled synthetic work."""
+    from open_practice.registry.ehr_resolution_delivery import _READY
+
+    frappe.db.rollback()
+    try:
+        # Temporary rows never leave this transaction. Only the query plan reads them.
+        frappe.db.sql(
+            "INSERT INTO ehr_patient_correction "
+            "(work_id,link_id,route_key,request_key,state,due,raised,resolution,delivery,evidence) "
+            "SELECT UUID(),%s,%s,SHA2(UUID(),256),'declined',seq,0,UUID(),'received','fixture' "
+            "FROM seq_1_to_1000", (item["link_id"], item["route_key"]))
+        plan = frappe.db.sql("EXPLAIN " + _READY, (item["route_key"], 2147483647, 10), as_dict=True)
+        assert any(row["table"] == "c" and row["key"] == "ehr_resolution_ready" for row in plan)
+    finally:
+        frappe.db.rollback()
+
+
 def _correction_site(options, patient, uid, staff, report):
     from ehr_link_fixture import synthetic_legal_name
     from open_practice.registry import audit, patients, ehr_correction_site as site
@@ -1384,7 +1402,39 @@ def _correction_site(options, patient, uid, staff, report):
         assert applied["notice"]["payload"] == dict(request_id=request_id, outcome="applied",
                                                    demographic_version=sent["demographic_version"])
         assert applied["notice"]["correlation_id"] == proposal["message_id"]
-        assert peer.accept(applied["notice"])["payload"]["result"] == "received"
+        # The peer durably accepts the original notice, then loses its reply.
+        def worker():
+            return SiteDelivery(**options, owner_roster=staff, max_attempts=3).resolutions
+
+        accept = peer.accept
+        mid = applied["resolution"]
+
+        def drop_reply(message):
+            assert message == applied["notice"]
+            accept(message)
+            raise TimeoutError()
+
+        with patch.object(peer, "accept", drop_reply):
+            assert worker().drain(limit=1) == ["queued"]
+        first, receipt = peer.receipts[mid]
+        assert first == applied["notice"] and saved(key)["delivery"] == "queued"
+        _notice_query_plan(applied)
+        # No further send while a new hold is outstanding.
+        ticket = hold("1990-04-11")
+        with patch.object(peer, "accept", side_effect=AssertionError):
+            assert worker().drain(limit=1) == []
+            assert worker().deliver(mid) == "skipped"
+        assert saved(key)["attempts"] == 1
+        assert consumer.receive_review(peer.decide(ticket, "confirm"), access=access)["payload"]["result"] == "received"
+        with patch.object(peer, "accept", wraps=accept) as delivered:
+            assert worker().drain(limit=1) == ["received"]
+            delivered.assert_called_once_with(first)
+        assert saved(key)["attempts"] == 2 and saved(key)["delivery"] == "received"
+        assert peer.receipts[mid] == (first, receipt)
+        assert worker().acknowledge(receipt, access=access) == "received"
+        with TestCase().assertRaises(EhrRefusal):
+            worker().acknowledge(dict(receipt, correlation_id=str(uuid4())), access=access)
+        assert worker().drain(limit=1) == []
         assert submit(proposal) == ack and not work()
 
         # The first alternate email was set by the earlier publication test.
@@ -1412,13 +1462,46 @@ def _correction_site(options, patient, uid, staff, report):
         declined = saved(item["work_id"])
         assert declined["notice"]["payload"] == dict(request_id=intake["payload"]["request_id"], outcome="declined",
                                                     decline_reason="source_value_verified")
-        assert peer.accept(declined["notice"])["payload"]["result"] == "received"
+        assert worker().deliver(declined["resolution"]) == "received"
+        assert saved(item["work_id"])["delivery"] == "received"
+        assert peer.outcomes[request_id] == "applied" and peer.outcomes[intake["payload"]["request_id"]] == "declined"
 
         _post(v1.change_patient_fact, dict(ids, expected_revision=read()["revision"],
               fact_kind="communication_instruction", fact_id=conflict["fact"]["fact_id"],
               action="deactivate", effective_on="2026-03-02"))
         repaired, = [job[0] for job in _outbound(uid) if job[2] == "pending"]
         assert consumer.deliver(repaired) == "applied"
+        # A third decision loses its reply and must never be retried after revocation.
+        another = peer.request(uid, dict(birth_date="1990-04-12"))
+        assert submit(another)["payload"]["result"] == "received"
+        pending, = work()
+        command = dict(ids, work_id=pending["work_id"], comparison=pending["comparison"],
+                       outcome="declined", decline_reason="insufficient_evidence")
+        assert _post(decide, command) == dict(outcome="declined")
+        unconfirmed = saved(pending["work_id"])
+        access_check = peer.access
+        tickets = []
+
+        def held_during_negotiation(_):
+            with patch.object(peer, "access", access_check):
+                tickets.append(hold("1990-04-13"))
+            raise TimeoutError()
+
+        with patch.object(peer, "access", held_during_negotiation):
+            last_try = SiteDelivery(**options, owner_roster=staff, max_attempts=1).resolutions
+            assert last_try.deliver(unconfirmed["resolution"]) == "queued"
+        assert saved(pending["work_id"])["attempts"] == 0 and not worker().follow_up()
+        reply = consumer.receive_review(peer.decide(tickets[0], "confirm"), access=access)
+        assert reply["payload"]["result"] == "received"
+
+        def lose_last(message):
+            assert message == unconfirmed["notice"]
+            accept(message)
+            raise TimeoutError()
+
+        with patch.object(peer, "accept", lose_last):
+            assert worker().deliver(unconfirmed["resolution"]) == "queued"
+        _, delayed = peer.receipts[unconfirmed["resolution"]]
         hold("1990-04-09")
         late = peer.request(uid, dict(birth_date="1990-04-10"))
         assert submit(late)["payload"]["result"] == "received"
@@ -1433,10 +1516,25 @@ def _correction_site(options, patient, uid, staff, report):
         assert not closed["raised"] and "notice" not in closed
         for decision in (applied, declined):
             final = saved(decision["work_id"])
-            assert final["delivery"] == "suppressed" and final["state"] == decision["state"]
+            assert final["delivery"] == "received" and final["state"] == decision["state"]
             assert final["notice"] == decision["notice"] and final["audit"] == decision["audit"]
+        final = saved(unconfirmed["work_id"])
+        assert final["delivery"] == "suppressed" and final["state"] == "declined"
+        assert final["notice"] == unconfirmed["notice"] and final["attempts"] == 1
+        with TestCase().assertRaises(EhrRefusal):
+            worker().acknowledge(delayed, access=access)
+        assert saved(pending["work_id"])["delivery"] == "suppressed"
+        for decision in (applied, declined):
+            _, original_ack = peer.receipts[decision["resolution"]]
+            assert worker().acknowledge(original_ack, access=access) == "received"
+        with patch.object(peer, "accept", side_effect=AssertionError):
+            assert worker().drain(limit=3) == [] and worker().deliver(final["resolution"]) == "skipped"
         assert audit.verify_practice(practice) > before
         assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+    report("site-eb09-delivery", lost_reply=True, fresh_worker=True, attempts=2, held_retry=True,
+           identical=True, replay=True, altered_refused=True, applied_received=True, declined_received=True,
+           retry_suppressed_after_revocation=True, receipts_preserved=True, late_refused=True,
+           hold_during_access=True, queue_index=True)
     report("site-eb09", received_once=True, no_auto_edit=True, receipt_rollback=True, hold_both=True,
            key_checked=True, audit_rollback=True, decline_audited=True, grant_retry=True, two_staff_reads=True, privacy_block=True, suppressed=True,
            scheduled_raise=True, age_seconds=63, applied=True, edit_rollback=True, audits=3, correlated=True,

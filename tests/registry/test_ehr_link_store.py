@@ -1037,6 +1037,268 @@ class NativeJournalTests(TestCase):
             self.assertEqual((saved["state"], saved["delivery"]), ("declined", "suppressed"))
             self.assertEqual(saved["notice"], notice)
 
+    def _declined_notice(self, *, invalid_signature=False, request=None):
+        from open_practice.registry.ehr_review import CORRECTION, _message
+
+        from importlib import import_module
+
+        recovery = import_module("open_practice.registry.recovery")
+        self.enterContext(patch.object(recovery, "frappe", self.site))
+        message = request or self._proposal()
+        self._submit(message)
+        item, = self._queue()
+        service = self._corrections()
+        journal = service.journal
+        with journal.transaction():
+            row = journal.entry(message["link_id"])
+            notice = _message(row, CORRECTION, dict(request_id=item["request_id"], outcome="declined",
+                              decline_reason="source_value_verified"), correlation=message["message_id"])
+            signature = service.tokens.fingerprint("resolution", notice)
+            journal.resolve_correction(item["work_id"], notice, "registrar-1", self.now,
+                                       "wrong" if invalid_signature else signature, None)
+        return notice
+
+    def _saved_resolution(self, mid):
+        saved, = self.db.execute("SELECT evidence FROM ehr_patient_correction WHERE resolution=?", (mid,)).fetchone()
+        return self.journal._decode(saved)
+
+    def test_native_notice_restarts_with_same_envelope_and_idempotent_receipt(self):
+        message = self._declined_notice()
+        mid = message["message_id"]
+        accept = self.peer.accept
+
+        def lost(sent):
+            self.assertEqual(sent, message)
+            accept(sent)
+            raise TimeoutError()
+
+        with patch.object(self.peer, "accept", lost):
+            self.assertEqual(self._worker().resolutions.drain(limit=1), ["queued"])
+        again = self._worker().resolutions
+        self.assertEqual(again.deliver(mid), "received")
+        self.assertEqual(again.drain(limit=3), [])
+        self.assertEqual(self._saved_resolution(mid)["attempts"], 2)
+        self.assertEqual(self.peer.outcomes, {message["payload"]["request_id"]: "declined"})
+        original, ack = self.peer.receipts[mid]
+        self.assertEqual(original, message)
+        access = self.peer.access("patient-1")
+        self.assertEqual(again.acknowledge(ack, access=access), "received")
+        with self.assertRaises(EhrRefusal):
+            again.acknowledge(dict(ack, payload=dict(ack["payload"], result="rejected",
+                                                     reject_reason="unauthorized")), access=access)
+        with self.assertRaises(EhrRefusal):
+            again.acknowledge(dict(ack, message_id=str(uuid4())), access=access)
+
+    def test_native_notice_lease_excludes_concurrent_send_and_recovers_after_crash(self):
+        sent = self._declined_notice()
+        mid = sent["message_id"]
+        accept = self.peer.accept
+
+        def crash(message):
+            self.assertEqual(self._worker().resolutions.deliver(mid), "skipped")
+            self.assertEqual(self._worker().resolutions.drain(limit=1), [])
+            accept(message)
+            raise RuntimeError("synthetic-response-text")
+
+        with patch("open_practice.registry.ehr_resolution_delivery.time", return_value=2000) as clock:
+            with patch.object(self.peer, "accept", crash), self.assertRaises(RuntimeError) as caught:
+                self._worker().resolutions.deliver(mid)
+            self.assertEqual(str(caught.exception), "Correction exchange interrupted.")
+            self.assertIsNone(caught.exception.__context__)
+            clock.return_value += 29
+            self.assertEqual(self._worker().resolutions.drain(limit=1), [])
+            clock.return_value += 1
+            self.assertEqual(self._worker().resolutions.drain(limit=1), ["received"])
+        self.assertEqual(self._saved_resolution(mid)["notice"], sent)
+
+    def test_native_notice_rejects_unbound_premature_and_changed_ack(self):
+        message = self._declined_notice()
+        mid = message["message_id"]
+        worker = self._worker().resolutions
+        access = self.peer.access("patient-1")
+        ack = self.peer._send(message["link_id"], "message.ack", dict(acked_message_id=mid, result="received"),
+                              correlation_id=mid)
+        with self.assertRaises(EhrRefusal):
+            worker.acknowledge(ack, access=access)
+        with patch.object(self.peer, "accept", side_effect=TimeoutError):
+            self.assertEqual(worker.deliver(mid), "queued")
+        for update in (dict(correlation_id=str(uuid4())), dict(link_id=str(uuid4())), dict(message_id=mid),
+                       dict(issuer="another-ehr"), dict(payload=dict(ack["payload"], result="rejected")),
+                       dict(payload=dict(ack["payload"], acked_message_id=str(uuid4())))):
+            with self.assertRaises(EhrRefusal):
+                worker.acknowledge(dict(ack, **update), access=access)
+        for invalid in (replace(access, subject="someone-else"), replace(access, purpose="clinical"),
+                        replace(access, route=replace(self.route, office_id="elsewhere"))):
+            with self.assertRaises(EhrRefusal):
+                worker.acknowledge(ack, access=invalid)
+        self.assertEqual(self._saved_resolution(mid)["delivery"], "queued")
+        self.assertEqual(worker.acknowledge(ack, access=access), "received")
+
+    def test_native_notice_wrong_inline_reply_cannot_settle_another_outstanding_request(self):
+        first = self._declined_notice()
+        other = self.peer.request(first["link_id"], dict(birth_date="1990-05-03"))
+        second = self._declined_notice(request=other)
+        with patch.object(self.peer, "accept", side_effect=TimeoutError):
+            self.assertEqual(self._worker().resolutions.deliver(first["message_id"]), "queued")
+        wrong = self.peer.accept(first)
+        with patch.object(self.peer, "accept", return_value=wrong):
+            self.assertEqual(self._worker().resolutions.deliver(second["message_id"]), "queued")
+        self.assertEqual(self._worker().resolutions.drain(limit=2), ["received", "received"])
+
+    def test_native_notice_rollback_and_coded_rejection_preserve_staff_decision(self):
+        from open_practice.registry.ehr_hold_store import ReviewJournal
+
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        ack = self.peer._send(notice["link_id"], "message.ack",
+                              dict(acked_message_id=mid, result="rejected", reject_reason="link_unknown"),
+                              correlation_id=mid)
+        with patch.object(self.peer, "accept", return_value=ack), \
+                patch.object(ReviewJournal, "remember_review", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            self._worker().resolutions.deliver(mid)
+        self.assertEqual(self._saved_resolution(mid)["delivery"], "queued")
+        self.assertEqual(self._worker().resolutions.acknowledge(ack, access=self.peer.access("patient-1")), "rejected")
+        item = self._saved_resolution(mid)
+        self.assertEqual((item["state"], item["delivery"]), ("declined", "rejected"))
+        evidence, = self.db.execute("SELECT evidence FROM ehr_patient_review_receipt WHERE message_id=?",
+                                    (ack["message_id"],)).fetchone()
+        self.assertEqual(self.journal._decode(evidence)["notice"], ack)
+        self.assertEqual(self._worker().resolutions.drain(limit=1), [])
+
+    def test_native_notice_exhaustion_is_owned_and_late_reply_settles(self):
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        with patch.object(self.peer, "accept", side_effect=TimeoutError) as send:
+            self.assertEqual(self._worker(limit=1).resolutions.deliver(mid), "work")
+            self.assertEqual(self._worker().resolutions.drain(limit=1), [])
+            self.assertEqual(send.call_count, 1)
+        item = self._saved_resolution(mid)
+        self.assertEqual((item["delivery_owner"], item["delivery"]), ("registrar-1", "work"))
+        self.assertEqual(self._worker().resolutions.follow_up(), [dict(message_id=mid, owner="registrar-1")])
+        self.assertEqual(self._worker(route=replace(self.route, office_id="other")).resolutions.follow_up(), [])
+        ack = self.peer.accept(notice)
+        self.assertEqual(self._worker().resolutions.acknowledge(ack, access=self.peer.access("patient-1")), "received")
+        self.assertEqual(self._worker().resolutions.follow_up(), [])
+
+    def test_native_notice_revocation_during_negotiation_stops_dispatch(self):
+        notice = self._declined_notice()
+        access = self.peer.access("patient-1")
+
+        def revoke(_):
+            self._revoke_delivery(notice["link_id"])
+            return access
+
+        with patch.object(self.peer, "access", revoke), patch.object(self.peer, "accept", side_effect=AssertionError):
+            self.assertEqual(self._worker().resolutions.drain(limit=2), ["skipped"])
+        self.assertEqual(self._saved_resolution(notice["message_id"])["delivery"], "suppressed")
+
+    def test_native_notice_exhausted_work_closed_on_separate_withdrawal(self):
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        with patch.object(self.peer, "accept", side_effect=TimeoutError):
+            self.assertEqual(self._worker(limit=1).resolutions.deliver(mid), "work")
+        self._revoke_delivery(notice["link_id"])
+        self.assertEqual(self._corrections().escalate(), 0)
+        self.assertEqual(self._saved_resolution(mid)["delivery"], "suppressed")
+        self.assertEqual(self._worker().resolutions.follow_up(), [])
+        with self.assertRaises(EhrRefusal):
+            self._worker().resolutions.acknowledge(self.peer.accept(notice), access=self.peer.access("patient-1"))
+
+    def test_native_notice_wrong_office_or_channel_never_dispatches(self):
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        remote = self._worker(route=replace(self.route, office_id="elsewhere")).resolutions
+        with patch.object(self.peer, "accept", side_effect=AssertionError):
+            self.assertEqual(remote.drain(limit=2), [])
+            self.assertEqual(remote.deliver(mid), "skipped")
+            invalid = replace(self.peer.access("patient-1"), subject="another")
+            with patch.object(self.peer, "access", return_value=invalid):
+                self.assertEqual(self._worker().resolutions.deliver(mid), "queued")
+        self.assertFalse(self._saved_resolution(mid).get("dispatched"))
+        self.assertEqual(self._worker().resolutions.deliver(mid), "received")
+
+    def test_native_notice_must_match_signed_resolution(self):
+        notice = self._declined_notice(invalid_signature=True)
+        second = self._declined_notice(request=self.peer.request(notice["link_id"], dict(birth_date="1990-06-01")))
+        self.assertCountEqual(self._worker().resolutions.drain(limit=2), ["work", "received"])
+        self.assertEqual(self._worker().resolutions.drain(limit=2), [])
+        self.assertIn(second["message_id"], self.peer.receipts)
+        self.assertNotIn(notice["message_id"], self.peer.receipts)
+        self.assertFalse(self._saved_resolution(notice["message_id"]).get("dispatched"))
+
+    def test_native_notice_corrupt_first_record_cannot_starve_other_work(self):
+        first = self._declined_notice()
+        other = self.peer.request(first["link_id"], dict(birth_date="1990-06-04"))
+        second = self._declined_notice(request=other)
+        self.db.execute("UPDATE ehr_patient_correction SET evidence='damaged' WHERE resolution=?",
+                        (first["message_id"],))
+        self.db.execute("UPDATE ehr_patient_correction SET checked_at=1 WHERE resolution=?", (second["message_id"],))
+        self.db.commit()
+        with patch("open_practice.registry.ehr_resolution_delivery.time", return_value=2100):
+            self.assertEqual(self._worker().resolutions.drain(limit=1), ["blocked"])
+            self.assertEqual(self._worker().resolutions.drain(limit=1), ["received"])
+        self.assertNotIn(first["message_id"], self.peer.receipts)
+        self.assertIn(second["message_id"], self.peer.receipts)
+
+    def test_native_notice_slow_negotiation_is_bounded(self):
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        access = self.peer.access
+        with patch("open_practice.registry.ehr_resolution_delivery.time", return_value=2000) as clock:
+            def slow(subject):
+                clock.return_value += 31
+                return access(subject)
+
+            with patch.object(self.peer, "access", slow), patch.object(self.peer, "accept", side_effect=AssertionError):
+                self.assertEqual(self._worker(limit=1).resolutions.deliver(mid), "work")
+            self.assertFalse(self._saved_resolution(mid).get("dispatched"))
+            self.assertEqual(self._worker().resolutions.follow_up(), [dict(message_id=mid, owner="registrar-1")])
+
+    def test_native_notice_late_predecessor_cannot_overwrite_completed_successor(self):
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        access = self.peer.access
+        with patch("open_practice.registry.ehr_resolution_delivery.time", return_value=2000) as clock:
+            def slow(subject):
+                clock.return_value += 31
+                with patch.object(self.peer, "access", access):
+                    self.assertEqual(self._worker().resolutions.deliver(mid), "received")
+                return access(subject)
+
+            with patch.object(self.peer, "access", slow):
+                self.assertEqual(self._worker().resolutions.deliver(mid), "skipped")
+            self.assertEqual(self._saved_resolution(mid)["delivery"], "received")
+            self.assertEqual(self._saved_resolution(mid)["attempts"], 2)
+
+    def test_native_notice_quarantine_guards_old_worker_and_inflight_negotiation(self):
+        from open_practice.registry.recovery import RecoveryUnavailable
+
+        notice = self._declined_notice()
+        mid = notice["message_id"]
+        worker = self._worker().resolutions
+        self.site.flags = SimpleNamespace()
+        initial = self._saved_resolution(mid)
+        access = self.peer.access("patient-1")
+        with patch.dict(self.site.conf, registry_recovery_quarantine=1), \
+                patch.object(self.peer, "access", side_effect=AssertionError):
+            for action in (lambda: worker.drain(limit=1), lambda: worker.deliver(mid),
+                           lambda: worker.acknowledge({}, access=access), worker.follow_up):
+                with self.assertRaises(RecoveryUnavailable):
+                    action()
+        self.assertEqual(self._saved_resolution(mid), initial)
+
+        def quarantine(_):
+            self.site.conf["registry_recovery_quarantine"] = 1
+            return access
+
+        with patch("open_practice.registry.ehr_resolution_delivery.time", return_value=2000) as clock:
+            with patch.dict(self.site.conf), patch.object(self.peer, "access", quarantine), \
+                    self.assertRaises(RecoveryUnavailable):
+                worker.deliver(mid)
+            self.assertNotIn(mid, self.peer.receipts)
+            clock.return_value += 31
+            self.assertEqual(worker.drain(limit=1), ["received"])
+
     def _calendar_version(self, uid, snapshot, ordinal):
         from open_practice.registry.ehr_calendar import _publish_version
 

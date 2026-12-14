@@ -37,12 +37,13 @@ def _unpack(journal, uid, saved):
     return item
 
 
-def _save(journal, item, *, previous="pending"):
+def _save(journal, item, *, previous="pending", check_at=None):
     journal.cursor.execute(
-        "UPDATE ehr_patient_correction SET state=%s,raised=%s,resolution=%s,delivery=%s,evidence=%s "
+        "UPDATE ehr_patient_correction SET state=%s,raised=%s,resolution=%s,delivery=%s,evidence=%s,"
+        "checked_at=COALESCE(%s,checked_at) "
         "WHERE work_id=%s AND link_id=%s AND route_key=%s AND state=%s",
         (item["state"], int(bool(item["raised"])), item.get("resolution"), item.get("delivery"),
-         _sealed(journal, item), item["work_id"], item["link_id"], journal.route_key(), previous))
+         _sealed(journal, item), check_at, item["work_id"], item["link_id"], journal.route_key(), previous))
     _check(journal.cursor.rowcount == 1)
 
 
@@ -51,7 +52,7 @@ def close_ended(journal, link_id, reason, now):
     _check(reason in TERMINAL and journal.locked)
     journal.cursor.execute(
         "SELECT work_id FROM ehr_patient_correction WHERE link_id=%s "
-        "AND (state='pending' OR delivery='queued') FOR UPDATE", (link_id,))
+        "AND (state='pending' OR delivery IN ('queued','work')) FOR UPDATE", (link_id,))
     for uid, in journal.cursor.fetchall():
         item = _work(journal, uid)
         _check(item and item["link_id"] == link_id)
@@ -59,7 +60,7 @@ def close_ended(journal, link_id, reason, now):
         if previous == "pending":
             item.update(state="closed_unapplied", reason=reason, closed=now)
         else:
-            _check(previous in ("applied", "declined") and item["delivery"] == "queued")
+            _check(previous in ("applied", "declined") and item["delivery"] in ("queued", "work"))
             item.update(delivery="suppressed", suppressed_at=now, suppression_reason=reason)
         _save(journal, item, previous=previous)
 
@@ -125,7 +126,7 @@ class CorrectionJournal(_Jobs):
             "FROM ehr_patient_correction c JOIN ehr_patient_link l ON c.link_id=l.link_id "
             "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=c.link_id "
             "WHERE c.route_key=%s AND ((c.state='pending' AND c.raised=0 AND c.due<=%s) "
-            "OR ((c.state='pending' OR c.delivery='queued') "
+            "OR ((c.state='pending' OR c.delivery IN ('queued','work')) "
             "AND (r.uid IS NOT NULL OR l.state IN ('revoked','superseded')))) ORDER BY c.checked_at,c.due,c.work_id LIMIT 100",
             (self.channel, self.route_key(), now))
         return cursor.fetchall()
@@ -173,4 +174,4 @@ class CorrectionJournal(_Jobs):
         item.update(state=data["outcome"], reason=data.get("decline_reason"), decider=actor, decided=now,
                     resolution=message["message_id"], signature=signature, notice=message,
                     audit=audit.decode("ascii") if audit else None, delivery="queued")
-        _save(self, item)
+        _save(self, item, check_at=0)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from claimlab.x837p import parse, validate
 from open_practice.billing import build_test_batch, prepare_test_batch, validate_test_batch
-from open_practice.charting import read_billing_facts
+from open_practice.charting import BillingFacts, read_billing_facts
 from open_practice.frozen_837p import freeze_837p, load_frozen_json, render_frozen_837p
 from open_practice.mock_openchart import (
     desk_encounter_reference, read_mock_billing_facts, read_mock_response, registry_flu_encounter_reference,
@@ -231,6 +231,40 @@ class BillingTest(TestCase):
                 self.assertIn(b"*PI*04112~", payload)
                 self.assertEqual(segments[0][15], "T")
                 self.assertNotIn(b"NM1*77*", payload)
+
+    def test_flu_administration_from_a_signed_visit_uses_the_selected_test_pos(self):
+        case = dict(sample_flu_case("60"), chart_encounter_ref="SYN-VISIT-01")
+        facts = BillingFacts(case["subscriber_ref"], NOW.date(), ("Z23",), case["chart_revision"])
+        with patch("open_practice.billing.billing_facts", return_value=facts) as read:
+            for pos in ("01", "60"):
+                with self.subTest(pos=pos):
+                    data = build_test_batch(
+                        FLU_SETTINGS, [dict(case, place_of_service=pos)], control_number=121, now=NOW,
+                    )
+                    self.assertIn(f"*{pos}:B:1*".encode(), data)
+                    self.assertIn(b"HI*ABK:Z23~", data)
+                    self.assertIn(b"SV1*HC:G0008*25*UN*1***1~", data)
+                    read.assert_called_with("SYN-VISIT-01")
+
+    def test_flu_administration_without_a_mock_reference_still_requires_full_review(self):
+        case = dict(sample_flu_case("60"), chart_encounter_ref="SYN-VISIT-01")
+        facts = BillingFacts(case["subscriber_ref"], NOW.date(), ("Z23",), case["chart_revision"])
+        line, = case["charges"]
+        with patch("open_practice.billing.billing_facts", return_value=facts):
+            for changes, message in (
+                ({"place_of_service": ""}, "place of service 01 or 60"),
+                ({"place_of_service": "11"}, "place of service 01 or 60"),
+                ({"charges": [dict(line, units=2)]}, "single G0008 line"),
+                ({"charges": [line, line]}, "single G0008 line"),
+                ({"chart_revision": "stale"}, "handoff changed"),
+                ({"coverage_verified": 0}, "Verify primary Medicare"),
+            ):
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, message):
+                    build_test_batch(FLU_SETTINGS, [{**case, **changes}], control_number=121, now=NOW)
+        other = BillingFacts(facts.subscriber_ref, facts.service_date, ("I10",), facts.revision)
+        with patch("open_practice.billing.billing_facts", return_value=other):
+            with self.assertRaisesRegex(ValueError, "linked to Z23"):
+                build_test_batch(FLU_SETTINGS, [case], control_number=121, now=NOW)
 
     def test_new_colorado_batch_rejects_invalid_provider_npi_check_digits(self):
         for field, npi, role in (

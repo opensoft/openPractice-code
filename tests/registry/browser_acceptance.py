@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from claimlab.x837p import parse
 from open_practice.tests.test_novitas_ack import response_277, response_999
 
@@ -97,11 +97,76 @@ def field(page, label, value):
 
 
 def click_method(page, label, method, *, conflict=None, within=None):
-    with page.expect_response(lambda response: urlsplit(response.url).path == PREFIX + method) as pending:
-        button(within or page, label).click()
-    response = pending.value
-    assert "no-store" in response.headers.get("cache-control", "")
-    message = response.json()["message"]
+    target = button(within or page, label)
+    # A save can refresh the same record before the next button is enabled.
+    target.click(trial=True)
+    endpoint = BASE.rstrip("/") + PREFIX + method
+    requests = []
+    routed = None
+    captured = None
+    failed = False
+
+    def matches(request):
+        return request.method == "POST" and request.url == endpoint
+
+    def observe(request):
+        if matches(request):
+            requests.append(request)
+
+    # Capture only the real read before Chromium discards its no-store body.
+    def forward(route):
+        nonlocal routed, captured, failed
+        routed = route.request
+        reply = None
+        try:
+            # The page waits 20 seconds. Finish or abort the intercepted read first.
+            reply = route.fetch(timeout=15_000, max_redirects=0, max_retries=0)
+            captured = (reply.status, reply.body())
+            route.fulfill(response=reply)
+        except PlaywrightError:
+            # The exception's call log can contain the session cookie and CSRF token.
+            failed = True
+            if not page.is_closed():
+                try:
+                    route.abort()
+                except PlaywrightError:
+                    pass  # Chromium may already have closed the route.
+        finally:
+            if reply is not None:
+                reply.dispose()
+
+    capture = method in {"read_review", "read_patient"}
+    if capture:
+        page.route(endpoint, forward, times=1)
+    page.on("request", observe)
+    try:
+        with page.expect_request_finished(matches) as pending:
+            if capture:
+                # Aborts emit requestfailed instead of requestfinished. A failed read
+                # has no response, so leave the completion wait immediately.
+                with page.expect_request(matches) as sent:
+                    target.click()
+                assert sent.value.response() is not None, "Registry read forwarding failed"
+            else:
+                target.click()
+        request = pending.value
+        assert requests == [request], "Expected exactly one registry POST for this click"
+        response = request.existing_response
+        assert response is not None and "no-store" in response.headers.get("cache-control", "")
+        if capture:
+            assert routed == request and captured is not None
+            status, body = captured
+            assert status == response.status
+            message = json.loads(body)["message"]
+        else:
+            message = response.json()["message"]
+    finally:
+        page.remove_listener("request", observe)
+        # A one-shot route removes itself on entry. Unroute only an unused one.
+        if capture and routed is None:
+            page.unroute(endpoint, forward)
+        if failed:
+            raise AssertionError("Registry read forwarding failed") from None
     if conflict is not None:
         assert response.status == 409 and message["code"] == conflict
         return message
@@ -236,7 +301,11 @@ def verify_coverage_editing(page, patient_id):
 
 
 def verify_guarantor_assignment(page, patient_id):
-    click_method(page, "Hide version history", "read_patient")
+    expect(button(page, "End coverage")).to_be_enabled()
+    current = click_method(page, "Hide version history", "read_patient")
+    assert current["patient_id"] == patient_id and "coverage_history" not in current
+    coverage, = current["coverages"]
+    assert coverage["values"]["member_id"] == BROWSER_PATIENT_MEMBER_ID
 
     def choose(label, option):
         page.get_by_role("button", name=re.compile("^" + label)).click()
@@ -1318,9 +1387,24 @@ def save_desk_form(page, action):
 
 
 def expect_billing_case_url(page, case_id):
-    # Frappe 15 uses /app. Frappe 16 redirects that same case to /desk.
+    # Frappe 16 can insert the active workspace between /desk and the DocType.
+    # Require the intended document as well as the exact same-origin URL.
+    page.wait_for_function(
+        """id => window.cur_frm?.doc?.name === id &&
+            cur_frm.doc.doctype === 'OpenPractice Billing Case'""",
+        arg=case_id,
+    )
+    shell = page.evaluate("""() => {
+        const router = frappe.router;
+        return router?.current_shell ? router.shell_slug(router.current_shell) : null;
+    }""")
+    roots = ["app", "desk"]
+    if shell:
+        assert "/" not in shell and shell not in {".", ".."}
+        roots.append("desk/" + quote(shell, safe=""))
+    root = "|".join(re.escape(path) for path in roots)
     case = re.escape(quote(case_id, safe=""))
-    expect(page).to_have_url(re.compile(rf"^{re.escape(BASE)}/(?:app|desk)/openpractice-billing-case/{case}$"))
+    expect(page).to_have_url(re.compile(rf"^{re.escape(BASE.rstrip('/'))}/(?:{root})/openpractice-billing-case/{case}$"))
 
 
 def verify_frozen_claim_desk(page, case_id):

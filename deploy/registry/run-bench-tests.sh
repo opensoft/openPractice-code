@@ -356,10 +356,24 @@ print("Installed apps verified on {}: {}".format(site, ", ".join(apps)))
 printf '%s\n' 'Verify frozen 837P reconstruction after an exporter change.'
 docker exec "$bench" bench --site "$site" set-config -p allow_tests True
 claim_test_log="$work/claim-batch-tests.log"
-docker exec "$bench" bench --site "$site" run-tests --app open_practice \
+# Frappe 16 exits before discovery with --skip-test-records. Its discovery
+# also imports the sandbox unit test, whose helper lives outside the app.
+claim_env=()
+claim_options=()
+if [[ $actual_frappe == 15.* ]]; then
+  claim_options+=(--skip-test-records)
+else
+  docker exec -i "$bench" sh -ec '
+    umask 077
+    mkdir -p /tmp/registry-tests/scripts/qbo_sandbox
+    cat > /tmp/registry-tests/scripts/qbo_sandbox/sandbox_auth.py
+  ' < scripts/qbo_sandbox/sandbox_auth.py
+  claim_env+=(-e PYTHONPATH=/tmp/registry-tests)
+fi
+docker exec "${claim_env[@]}" "$bench" bench --site "$site" run-tests --app open_practice \
   --module open_practice.open_practice.doctype.openpractice_claim_batch.test_openpractice_claim_batch \
-  --skip-test-records 2>&1 | tee "$claim_test_log"
-# The pinned Frappe runner can exit zero after a unittest failure.
+  "${claim_options[@]}" 2>&1 | tee "$claim_test_log"
+# An exit code alone is insufficient. Require a nonempty successful test run.
 if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$claim_test_log" ||
     ! grep -Fxq 'OK' "$claim_test_log" || grep -q '^FAILED' "$claim_test_log"; then
   printf '%s\n' 'The required claim batch tests did not pass.' >&2
@@ -473,6 +487,9 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   certutil -A -d "sql:$browser_trust_db" -n "$prefix" -t 'C,,' -i "$tls_dir/ca.crt"
   # The diagnostic scan reports only categories if a synthetic value appears.
   show_failure_logs=0
+  REGISTRY_BROWSER_ORIGIN="https://127.0.0.1/" REGISTRY_BROWSER_SITE="$site" \
+    PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
+    "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_request_checks.py
   REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
     REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
     REGISTRY_DIAGNOSTIC_PATIENT_FILE="$work/diagnostic-patient-id" \

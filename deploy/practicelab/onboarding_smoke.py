@@ -131,6 +131,33 @@ def verify_synthetic_npi(page):
     legal_entity.clear()
 
 
+def confirm_existing_company(page, identifier):
+    action = page.get_by_label("Company action")
+    action.select_option("Link existing Company")
+    company = page.get_by_label("Existing Company ID")
+    confirm = page.get_by_label(re.compile("I confirm"))
+    company.fill("Synthetic alternative")
+    confirm.check()
+    company.fill(identifier)
+    expect(confirm).not_to_be_checked()
+    confirm.check()
+    action.select_option("Create Company")
+    action.select_option("Link existing Company")
+    expect(confirm).not_to_be_checked()
+
+    entity = page.get_by_label("Legal entity name")
+    saved = entity.input_value()
+    confirm.check()
+    entity.fill("Synthetic unsaved entity")
+    expect(confirm).not_to_be_checked()
+    confirm.check()
+    page.get_by_role("button", name="Connect Company").click()
+    expect(page.locator("#notice")).to_have_text("Save the legal entity name before connecting a Company.")
+    expect(confirm).not_to_be_checked()
+    entity.fill(saved)
+    confirm.check()
+
+
 def expect_connected(page, company):
     expect(page.get_by_role("status")).to_have_text("Company connected", timeout=20_000)
     expect(page.locator("#company")).to_contain_text(company)
@@ -168,9 +195,7 @@ def main():
         save_practice(group, "Synthetic Group Office", "Synthetic Group LLC", "Group")
         expect(group.get_by_label("Organization NPI")).to_have_value("")
         existing = company_record(native, "Synthetic Group LLC")
-        group.get_by_label("Company action").select_option("Link existing Company")
-        group.get_by_label("Existing Company ID").fill(existing["name"])
-        group.get_by_label(re.compile("I confirm")).check()
+        confirm_existing_company(group, existing["name"])
         group.get_by_role("button", name="Connect Company").click()
         expect_connected(group, existing["name"])
         assert company_record(native, existing["name"]) == existing

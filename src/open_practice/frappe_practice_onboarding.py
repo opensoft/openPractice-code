@@ -187,7 +187,7 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
 
 
 @frappe.whitelist(methods=["POST"])
-def connect_company(mode, company_id=None, confirmed=False):
+def connect_company(mode, company_id=None, confirmed=False, legal_entity_name=None):
     require_admin()
     if mode == "Link existing Company" and self_service_creator(frappe.session.user):
         raise frappe.PermissionError
@@ -198,6 +198,10 @@ def connect_company(mode, company_id=None, confirmed=False):
         return _show(draft)
     if mode not in ("Create Company", "Link existing Company"):
         frappe.throw("Choose how to connect the Company.")
+    # Compare with the locked setup. A second tab may have saved another entity.
+    if mode == "Link existing Company" or legal_entity_name is not None:
+        if legal_entity_name != draft.legal_entity_name:
+            frappe.throw("Reload practice setup and check the saved legal entity before connecting a Company.")
     if mode == "Link existing Company":
         company_id = _required(company_id, 140)
         if confirmed not in (True, 1, "1", "true"):

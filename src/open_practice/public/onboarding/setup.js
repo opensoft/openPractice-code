@@ -11,6 +11,9 @@ const actionLabel = document.querySelector("#action-label");
 const connect = document.querySelector("#connect");
 const linkFields = document.querySelector("#link-fields");
 const mode = connection.elements.mode;
+const companyId = connection.elements.company_id;
+const confirmation = connection.elements.confirmed;
+const legalEntity = setup.elements.legal_entity_name;
 const csrf = document.querySelector('meta[name="practicelab-csrf"]').content;
 const npi = setup.elements.npi;
 const syntheticNpis = npi.hasAttribute("data-synthetic-npis");
@@ -33,6 +36,8 @@ let registryDetails;
 let busy = false;
 let connected = false;
 let reviewedDetails;
+let savedLegalEntity;
+let confirmedCompany;
 
 async function api(method, values, signal) {
   const options = values ? {
@@ -67,6 +72,7 @@ function resetRegistryLookup() {
 }
 
 function clearRegistryAutofill() {
+  resetCompanyConfirmation();
   for (const [field, value] of autofilled) {
     if (setup.elements[field].value === value) setup.elements[field].value = "";
   }
@@ -84,6 +90,7 @@ function applyRegistryDetails(replace = false) {
     const value = registryDetails[field];
     const input = setup.elements[field];
     if (!value || (!replace && input.value.trim())) continue;
+    if (input === legalEntity) resetCompanyConfirmation();
     input.value = value;
     autofilled.set(field, value);
   }
@@ -193,10 +200,22 @@ for (const field of registryFields) {
   setup.elements[field].addEventListener("input", updateRegistryDetailsButton);
 }
 
+function resetCompanyConfirmation() {
+  confirmation.checked = false;
+  confirmedCompany = null;
+}
+
+companyId.addEventListener("input", resetCompanyConfirmation);
+legalEntity.addEventListener("input", resetCompanyConfirmation);
+confirmation.addEventListener("change", () => {
+  confirmedCompany = confirmation.checked ? companyId.value.trim() : null;
+});
+
 function updateLinkFields() {
+  resetCompanyConfirmation();
   linkFields.hidden = connected || mode.value !== "Link existing Company";
-  connection.elements.company_id.required = !linkFields.hidden;
-  connection.elements.confirmed.required = !linkFields.hidden;
+  companyId.required = !linkFields.hidden;
+  confirmation.required = !linkFields.hidden;
 }
 
 function render(record) {
@@ -208,10 +227,11 @@ function render(record) {
   for (const field of ["npi", ...registryFields, "practice_type"]) {
     setup.elements[field].value = record[field] || "";
   }
+  savedLegalEntity = record.legal_entity_name;
   connected = Boolean(record.openhr_company);
   connection.hidden = false;
   mode.value = record.connection_mode || "Create Company";
-  connection.elements.company_id.value = record.requested_company || "";
+  companyId.value = record.requested_company || "";
   actionLabel.hidden = connected || (
     record.connection_mode === "Create Company" && record.connection_status === "Connection unresolved"
   );
@@ -279,10 +299,25 @@ if (review) {
 }
 connection.addEventListener("submit", event => {
   event.preventDefault();
-  void run(() => api("connect_company", {
-    mode: mode.value,
-    company_id: connection.elements.company_id.value,
-    confirmed: connection.elements.confirmed.checked,
-  }));
+  if (busy || connected) return;
+  if (legalEntity.value.trim() !== savedLegalEntity) {
+    resetCompanyConfirmation();
+    notice.textContent = "Save the legal entity name before connecting a Company.";
+    legalEntity.focus();
+    return;
+  }
+  const request = {mode: mode.value, legal_entity_name: savedLegalEntity};
+  if (mode.value === "Link existing Company") {
+    if (!confirmation.checked || !confirmedCompany || confirmedCompany !== companyId.value.trim()) {
+      resetCompanyConfirmation();
+      notice.textContent = "Confirm the selected Company before linking it.";
+      companyId.focus();
+      return;
+    }
+    request.company_id = confirmedCompany;
+    request.confirmed = true;
+  }
+  resetCompanyConfirmation();
+  void run(() => api("connect_company", request));
 });
 void run(() => api("get_setup"));

@@ -244,6 +244,39 @@ class PracticeDraftTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.draft(lock=True)
 
+    def test_connection_checks_the_saved_legal_entity_under_lock(self):
+        runtime = self.draft.__globals__
+        self.frappe.get_roles.return_value = [runtime["ROLE"]]
+        self.frappe.throw.side_effect = ValueError
+        runtime["self_service_creator"] = lambda user: False
+        connector = Mock(site="openhr.example.invalid")
+        runtime["_connector"] = Mock(return_value=connector)
+        self.frappe.db.get_value.return_value = "practice-a"
+        draft = self.frappe.get_doc.return_value
+        draft.practice_admin = self.frappe.session.user
+        draft.legal_entity_name = "Synthetic Group LLC"
+        draft.request_id = REQUEST_ID
+        draft.openhr_company = draft.openhr_site = None
+        draft.create_submitted = 0
+        connect = runtime["connect_company"]
+        link = "Link existing Company"
+        for mode, entity, confirmed in (
+            (link, None, True), (link, "Previous LLC", True),
+            (link, draft.legal_entity_name, False), ("Create Company", "Previous LLC", False),
+        ):
+            with self.subTest(mode=mode, entity=entity, confirmed=confirmed), self.assertRaises(ValueError):
+                connect(mode, company_id=COMPANY, confirmed=confirmed, legal_entity_name=entity)
+            self.frappe.get_doc.assert_called_with("OpenPractice Practice Setup", "practice-a", for_update=True)
+        runtime["_connector"].assert_not_called()
+        draft.save.assert_not_called()
+
+        connector.link.return_value = COMPANY
+        connect(link, company_id=COMPANY, confirmed=True, legal_entity_name=draft.legal_entity_name)
+        connector.link.assert_called_once_with(COMPANY, REQUEST_ID)
+        connector.create_or_recover.assert_not_called()
+        self.assertEqual(draft.openhr_company, COMPANY)
+        draft.save.assert_called_once_with(ignore_permissions=True)
+
     def test_company_response_is_bound_to_the_original_practice_and_request(self):
         runtime = self.draft.__globals__
         self.frappe.get_roles.return_value = [runtime["ROLE"]]

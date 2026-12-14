@@ -39,6 +39,32 @@ The web build checks the Flutter output and the staged public folder for the thr
 
 The upgrade verifier also checks each packaged staff asset for the same literal markers, including the preview's test-only API placeholder. This check detects accidental inclusion of known fixtures. The release owner still verifies the complete image digest and the data reviewer checks fixture provenance and artifacts.
 
+### Check approved claims before an upgrade
+
+On a site with the OpenPractice billing tables, check for approved G0008-only cases that have no released batch and lack a supported flu test place of service. Earlier versions could treat a signed encounter as an office visit and accept a blank value or 11. The test exporter now requires 01 or 60 for administration-only cases. Approval locks the field, so an affected case cannot be released after the upgrade.
+
+Run this read-only query against the source site's MariaDB database with billing writes paused. Record only the count.
+
+```sql
+SELECT COUNT(*) AS blocked_cases
+FROM (
+    SELECT c.name
+    FROM `tabOpenPractice Billing Case` c
+    JOIN `tabOpenPractice Billing Charge` l
+      ON l.parent = c.name
+     AND l.parenttype = 'OpenPractice Billing Case'
+     AND l.parentfield = 'charges'
+    WHERE c.docstatus = 1
+      AND COALESCE(c.claim_batch, '') = ''
+      AND COALESCE(c.place_of_service, '') NOT IN ('01', '60')
+    GROUP BY c.name
+    HAVING SUM(CASE WHEN UPPER(TRIM(COALESCE(l.procedure_code, ''))) = 'G0008'
+                    THEN 1 ELSE 0 END) = COUNT(*)
+) affected;
+```
+
+A zero count clears this compatibility check. If the count is positive, pause the upgrade and ask the billing owner to review the affected approvals under the practice's correction process. A failed query gives no clearance. Do not infer a place of service, edit submitted rows directly, or release a batch to clear the count. Recheck after resolution. Existing frozen submissions retain their original evidence.
+
 ### Rehearsal with published images
 
 Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.

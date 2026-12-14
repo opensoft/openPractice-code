@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from contextlib import nullcontext
 from uuid import uuid4
 
 import frappe
@@ -388,10 +389,13 @@ def decide_review(payload, practice, request_id, *, tokens):
         refresh_parties = same_person.members(practice, pair.party_a) | same_person.members(practice, pair.party_b)
         day = practice_calendar_day(practice)
         before = effects.snapshot_flags(practice, refresh_parties, day)
-    frappe.db.set_value(same_person.PAIR_PROTECTION, pair.name, {
-        "state": state, "signer": actor.roster_id, "decision_event": event_id, "decision_digest": signature,
-        "charge_state": receipt["charge_state"],
-    })
+    from .ehr_staff import publishing_group
+    # Retention keeps the same effective protection as an open pair.
+    with publishing_group(actor, (pair.party_a, pair.party_b)) if state == "released" else nullcontext():
+        frappe.db.set_value(same_person.PAIR_PROTECTION, pair.name, {
+            "state": state, "signer": actor.roster_id, "decision_event": event_id, "decision_digest": signature,
+            "charge_state": receipt["charge_state"],
+        })
     if receipt["charge_state"] == "released":
         charge_reconciliation.release_pair_work(actor, pair, affected["charge_work"], event_id, request_id=request_id)
     frappe.db.set_value(REVIEW, case.name, {"state": receipt["status"], "revision": receipt["review_revision"]})

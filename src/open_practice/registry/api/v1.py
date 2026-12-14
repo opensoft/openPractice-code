@@ -288,7 +288,10 @@ def _read(payload, practice, request_id):
             reason_code="patient_communication",
         )
     if payload.get("include_staff_actions"):
+        from ..ehr_staff import publication_alerts
         patient["staff_actions"] = staff_workspace.patient_actions(patient)
+        if alerts := publication_alerts(patient):
+            patient["ehr_delivery_alerts"] = alerts
         if {"guarantor_read", "guarantor_communication"}.intersection(patient["staff_actions"]) and "as_of" not in payload:
             patient["guarantor_relationship_id"] = selected_guarantor["version_id"]
         if ({"guarantor_update", "guarantor_review_request"}.intersection(patient["staff_actions"])
@@ -529,7 +532,9 @@ def _update(payload, practice, request_id):
     )
     if stored:
         return _replay(actor, practice, stored, "update_patient", request_id)
-    updated = patients.update_patient(current, changes, expected_revision=revision)
+    from ..ehr_staff import publishing
+    with publishing(current, actor, patient_reported=reason == "patient_reported"):
+        updated = patients.update_patient(current, changes, expected_revision=revision)
     # Demographic changes do not disclose a dated coverage projection.
     current.pop("coverages", None)
     updated.pop("coverages", None)
@@ -645,11 +650,14 @@ def _apply_fact_change(patient, actor, command, request_id, tokens, *,
         change = coverage.change(
             patient, actor=actor, tokens=tokens, reviewed_self=review_id is not None, **command,
         )
-    elif kind == privacy.KIND:
-        command.pop("fact_kind")
-        change = privacy.change({**patient, "party_id": recipient}, **command)
     else:
-        change = contacts.change(patient, **command)
+        from ..ehr_staff import publishing
+        with publishing(patient, actor, privacy_party=recipient if kind == privacy.KIND else None):
+            if kind == privacy.KIND:
+                command.pop("fact_kind")
+                change = privacy.change({**patient, "party_id": recipient}, **command)
+            else:
+                change = contacts.change(patient, **command)
     revision = uuid4().hex
     frappe.db.set_value("Registry Patient Role", patient_id, "revision_token", revision)
     rows = [*change["before"], *change["after"]]

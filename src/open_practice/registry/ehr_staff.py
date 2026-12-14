@@ -22,7 +22,7 @@ from .transport import ApiFault
 _SCHEMA = Path(__file__).resolve().parents[1] / "ehr_contracts/openpractice-ehr-patient-link-1.0.schema.json"
 
 
-def _version(db, tokens, patient, snapshot, *, read_only=False):
+def _version(db, tokens, patient, snapshot, *, read_only=False, advance=False):
     """Serialize observed projections under the registry practice and patient locks.
 
     The registry's optimistic revision is opaque. A dated contact or privacy
@@ -36,7 +36,7 @@ def _version(db, tokens, patient, snapshot, *, read_only=False):
     )
     if rows and (type(rows[0][0]) is not int or rows[0][0] < 1):
         raise EhrRefusal("version_content_conflict")
-    if rows and rows[0][1] == digest:
+    if rows and rows[0][1] == digest and not advance:
         return rows[0][0]
     if read_only:
         raise ApiFault(409, "refresh_search")
@@ -183,6 +183,25 @@ class _StaffLinks(PatientLinks):
             raise ApiFault(409, "refresh_search")
 
 
+def _site_key():
+    import frappe
+
+    try:
+        key = bytes.fromhex(frappe.conf.get("registry_ehr_journal_key"))
+    except (ValueError, TypeError):
+        raise EhrRefusal() from None
+    if len(key) != 32:
+        raise EhrRefusal()
+    return key
+
+
+def _require_key(key):
+    import hmac
+
+    if not isinstance(key, bytes) or not hmac.compare_digest(_site_key(), key):
+        raise EhrRefusal()
+
+
 def _run(action, request, *, route, peer, key):
     import frappe
 
@@ -190,6 +209,7 @@ def _run(action, request, *, route, peer, key):
     # writes are still live. Never commit or roll back the caller's connection.
     caller = frappe.local.db
     _clean(caller)
+    _require_key(key)
     try:
         frappe.connect(set_admin_as_user=False)
         if frappe.local.db is caller:
@@ -200,6 +220,175 @@ def _run(action, request, *, route, peer, key):
         frappe.local.db = caller
         if owned is not caller:
             owned.close()
+
+
+def _linked(patient):
+    """Select authenticated links indexed to this patient, under the caller's registry lock."""
+    import frappe
+    from open_practice.ehr_transport import config
+    from open_practice.site import registry_binding_fingerprint
+    from .ehr_link import LinkRoute
+
+    if not frappe.conf.get("ehr_exchange") and not frappe.db.sql(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ehr_registry_link_index'"
+    ):
+        return None
+    binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
+    ids = frappe.db.sql(
+        "SELECT i.link_id FROM ehr_registry_link_index i LEFT JOIN ehr_patient_link j ON j.link_id=i.link_id "
+        "WHERE i.patient_key=%s AND (j.state IS NULL OR j.state NOT IN ('revision_rejected','refused')) "
+        "ORDER BY i.link_id FOR UPDATE", (binding,))
+    if not ids:
+        return None
+    cfg = config("practice")
+    route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], cfg["chart"])
+    journal = SiteLinkJournal(route, key=_site_key())
+    with journal.enlisted(frappe.db._cursor):
+        active = []
+        for uid, in ids:
+            row = journal.entry(uid)
+            if not row or row["patient"] != patient["patient_id"]:
+                raise EhrRefusal()
+            if row["state"] in ("active", "identity_review"):
+                active.append(row)
+    return journal, active
+
+
+def _publish(journal, row, before, after, version, actor, patient_reported):
+    """Persist a validated snapshot, or block stale delivery on an unrepresentable edit."""
+    from open_practice.ehr_contract import load_validator
+    from .ehr_link import DIGEST, _validate
+    from .ehr_publication import UPDATED, demographic_message
+
+    validator = load_validator(_SCHEMA, DIGEST)
+    # A locally valid address may be outside the chart contract. On repair
+    # compare against the last publishable version, including identity edits
+    # made during the block. Keep only one open alert for this link.
+    journal.cursor.execute("UPDATE ehr_patient_link_outbox SET state='resolved' "
+                           "WHERE link_id=%s AND state='blocked'", (row["link_id"],))
+    if (journal.cursor.rowcount or before is None) and after is not None:
+        changed = journal.changed_fields(journal.previous_fields(row), after, validator)
+    else:
+        changed = sorted(k for k in ((before or {}).keys() | (after or {}).keys())
+                         if (before or {}).get(k) != (after or {}).get(k))
+    reason = "patient_reported_change" if patient_reported else None
+    message = demographic_message(journal.references(row), after, version, changed, actor.roster_id, reason=reason)
+    try:
+        _validate(validator, message, UPDATED)
+    except EhrRefusal:
+        journal.cursor.execute(
+            "UPDATE ehr_patient_link_outbox SET state='withheld',lease=NULL,expires=NULL "
+            "WHERE link_id=%s AND state IN ('pending','sending','work')", (row["link_id"],))
+        journal.cursor.execute(
+            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key,state,owner) "
+            "VALUES(%s,%s,%s,'',%s,'blocked',%s)",
+            (message["message_id"], row["link_id"], version, journal.route_key(), actor.roster_id))
+    else:
+        journal.enqueue(message)
+
+
+@contextmanager
+def publishing(patient, actor, *, privacy_party=None, patient_reported=False):
+    """Wrap an authorized registry command. No peer I/O and no new transaction."""
+    import frappe
+    from . import patients, same_person
+
+    practice = patient["practice_id"]
+    if actor.practice_id != practice:
+        raise frappe.PermissionError()
+    affected = {patient["patient_id"]: patient}
+    if privacy_party is not None:
+        parties = same_person.protected_members(practice, privacy_party) | {privacy_party}
+        for uid in patients.roles_for_parties(practice, parties):
+            if uid not in affected:
+                affected[uid] = patients.get_patient(practice, uid)
+    with _publishing(actor, affected, patient_reported):
+        yield
+
+
+@contextmanager
+def publishing_group(actor, parties):
+    """Capture changes to inherited flags, never the other party's alternate destinations."""
+    from . import patients, same_person
+
+    practice = actor.practice_id
+    group = set()
+    for party in parties:
+        group.update(same_person.protected_members(practice, party))
+    roles = patients.roles_for_parties(practice, group)
+    with _publishing(actor, {uid: patients.get_patient(practice, uid) for uid in roles}, False):
+        yield
+
+
+@contextmanager
+def _publishing(actor, affected, patient_reported):
+    from . import patients
+    from .ehr_publication import _project
+
+    work = []
+    day = None
+    for uid, current in affected.items():
+        links = _linked(current)
+        if links and links[1]:
+            day = day or practice_calendar_day(actor.practice_id)
+            work.append((uid, *links, _project(current, day)))
+    yield
+    for uid, journal, rows, before in work:
+        current = patients.get_patient(actor.practice_id, uid)
+        after = _project(current, day)
+        if before != after or before is None:
+            _publish_change(current, journal, rows, before, after, actor, patient_reported)
+
+
+def _publish_change(current, journal, rows, before, after, actor, patient_reported):
+    import frappe
+    from . import audit
+
+    # A dated fact may have taken effect since the last observation. A real
+    # edit reverting that change still needs a fresh ordinal.
+    version = _version(frappe.db, RegistryTokens(audit._master_key()), current, after, advance=before != after)
+    with journal.enlisted(frappe.db._cursor):
+        for row in rows:
+            if version <= row.get("recheck", {}).get("version", row["version"]):
+                raise EhrRefusal("version_content_conflict")
+            if row["state"] != "active":
+                continue
+            if before is None and after is None and _already_blocked(journal, row, version):
+                continue
+            _publish(journal, row, before, after, version, actor, patient_reported)
+
+
+def _already_blocked(journal, row, version):
+    journal.cursor.execute("SELECT state FROM ehr_patient_link_outbox WHERE link_id=%s AND ordinal=%s FOR UPDATE",
+                           (row["link_id"], version))
+    prior = journal.cursor.fetchone()
+    return prior and prior[0] == "blocked"
+
+
+def publication_alerts(patient):
+    """Read only coded outcomes for the already authorized and locked patient."""
+    import frappe
+    from open_practice.site import registry_binding_fingerprint
+    from open_practice.ehr_transport import config
+    from .ehr_link import LinkRoute
+
+    if not frappe.conf.get("ehr_exchange") or not frappe.conf.get("registry_ehr_journal_key"):
+        return []
+    cfg = config("practice")
+    route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], cfg["chart"])
+    journal = SiteLinkJournal(route, key=_site_key())
+    binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
+    return list(frappe.db.sql(
+        "SELECT DISTINCT %s AS ehr_issuer, o.ordinal AS version, o.owner, "
+        "CASE WHEN a.result IN ('rejected','identity_review') THEN a.result ELSE o.state END AS result, a.reason "
+        "FROM ehr_registry_link_index i JOIN ehr_patient_link_outbox o ON i.link_id=o.link_id "
+        "JOIN ehr_patient_link l ON l.link_id=o.link_id "
+        "LEFT JOIN ehr_patient_update_receipt a ON o.message_id=a.original "
+        "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=l.link_id "
+        "WHERE i.patient_key=%s AND o.route_key=%s AND l.pair=%s AND r.uid IS NULL "
+        "AND (o.state IN ('work','blocked') OR a.result='rejected' OR "
+        "(a.result='identity_review' AND l.state='identity_review' AND o.held_for=a.review_id)) "
+        "ORDER BY version", (cfg["chart"], journal.channel, binding, journal.route_key(), journal.pair), as_dict=True))
 
 
 def preview(request, *, route, peer, key):

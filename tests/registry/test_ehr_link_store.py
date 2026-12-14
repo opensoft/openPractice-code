@@ -45,7 +45,8 @@ class NativeJournalTests(TestCase):
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
         self.db = db
-        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox", "control", "revoked"):
+        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "patient_link_outbox",
+                     "patient_update_receipt", "control", "revoked"):
             ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
             db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
         self.peer = self.trial.chart
@@ -55,7 +56,7 @@ class NativeJournalTests(TestCase):
                         practice=self.route.practice_issuer, chart=self.route.ehr_issuer, patient_link_pin=DIGEST,
                         operators={}, integration_user="integration", link_key=token_bytes(32).hex(),
                         transport_key=token_bytes(32).hex())
-        self.site = SimpleNamespace(conf={"ehr_exchange": self.cfg}, local=SimpleNamespace(site="practice.example"),
+        self.site = SimpleNamespace(conf={"ehr_exchange": self.cfg, "registry_ehr_journal_key": self.key.hex()}, local=SimpleNamespace(site="practice.example"),
                                     db=SimpleNamespace(get_connection=lambda: Database(self.path)))
         self.enterContext(patch.dict(sys.modules, frappe=self.site))
         self.open_site()
@@ -816,6 +817,227 @@ class NativeJournalTests(TestCase):
         self.assertEqual(msg["payload"]["changed_fields"], ["preferred_name"])
         self.assertNotIn("preferred_name", msg["payload"]["snapshot"])
         self.assertNotIn("Synthetic-Former", str(msg))
+
+    def _pending_update(self):
+        from ehr_publication_fixture import PublicationChart
+
+        self.peer = self.trial.chart = PublicationChart(self.route.ehr_issuer, self.trial.schema)
+        self.open_site()
+        uid = self._hold_for_comparison()["link_id"]
+        self._sign(self._recheck())
+        return uid, self._jobs()[0][0]
+
+    def _worker(self, *, limit=3, route=None):
+        from open_practice.registry.ehr_delivery import SiteDelivery
+
+        return SiteDelivery(route=route or self.route, key=self.key, peer=self.peer,
+                            owner_roster="registrar-1", max_attempts=limit)
+
+    def _job_state(self, key):
+        return self.db.execute("SELECT state,attempts,owner FROM ehr_patient_link_outbox WHERE message_id=?",
+                               (key,)).fetchone()
+
+    def _revoke_delivery(self, uid):
+        self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, uid, 1))
+        self.db.commit()
+
+    def test_delivery_adopts_old_recovery_envelope_without_changing_bytes(self):
+        uid, key = self._pending_update()
+        before = self._jobs()
+        self.db.execute("UPDATE ehr_patient_link_outbox SET route_key=NULL")
+        self.db.commit()
+        self.assertEqual(self._worker(route=replace(self.route, office_id="office-2")).drain(limit=2), [])
+        self.assertEqual(self._worker().drain(limit=1), ["applied"])
+        self.assertEqual(self._jobs(), before)
+        self.assertEqual(self.peer.updates[0]["message_id"], key)
+        self.assertEqual(self.peer.versions[uid], 2)
+        self.assertEqual(self._worker().drain(limit=1), [])
+
+    def test_delivery_dropped_reply_retries_exact_envelope_once_after_reopen(self):
+        uid, key = self._pending_update()
+        publish = self.peer.publish
+
+        def lost(message):
+            publish(message)
+            raise TimeoutError()
+
+        with patch.object(self.peer, "publish", lost):
+            self.assertEqual(self._worker().drain(limit=5), ["pending"])
+        self.assertEqual(self._worker().deliver(key), "duplicate")
+        self.assertEqual(self.peer.updates[0], self.peer.updates[1])
+        self.assertEqual(self._job_state(key), ("acknowledged", 2, None))
+        self.assertEqual(self._worker().deliver(key), "skipped")
+        self.assertEqual(self.peer.versions[uid], 2)
+
+    def test_delivery_rejects_mismatched_subject_link_version_and_correlation(self):
+        uid, key = self._pending_update()
+        sent, _, _ = self._worker()._reserve(key)
+        reply = self.peer.publish(sent)
+        access = self.peer.access("patient-1")
+        with self.assertRaises(EhrRefusal):
+            self._worker().acknowledge(reply, access=access)
+        self.db.execute("UPDATE ehr_patient_link_outbox SET expires=0")
+        self.db.commit()
+        with patch.object(self.peer, "publish", side_effect=OSError):
+            self.assertEqual(self._worker().deliver(key), "pending")
+        for field, value in [("link_id", str(uuid4())), ("issuer", "wrong-chart"),
+                             ("correlation_id", str(uuid4())), ("subject", {}),
+                             ("payload", dict(reply["payload"], demographic_version=4)),
+                             ("payload", dict(reply["payload"], acked_message_id=str(uuid4())))]:
+            with self.subTest(field=field), self.assertRaises(EhrRefusal):
+                self._worker().acknowledge(dict(reply, **{field: value}), access=access)
+        self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_update_receipt").fetchone())
+        self.assertEqual(self._job_state(key), ("pending", 2, None))
+        self.assertEqual(self._worker().acknowledge(reply, access=access), "applied")
+        self.assertEqual(self.journal.receipt(uid)["status"], "active")
+
+    def test_delivery_replays_identical_ack_and_rejects_changed_result(self):
+        _, key = self._pending_update()
+        sent = []
+        publish = self.peer.publish
+
+        def save(message):
+            sent.append(publish(message))
+            return sent[-1]
+
+        with patch.object(self.peer, "publish", save):
+            self.assertEqual(self._worker().deliver(key), "applied")
+        ack, = sent
+        access = self.peer.access("patient-1")
+        self.assertEqual(self._worker().acknowledge(ack, access=access), "applied")
+        with self.assertRaises(EhrRefusal):
+            self._worker().acknowledge(dict(ack, payload=dict(ack["payload"], result="duplicate")), access=access)
+        self.assertEqual(self.db.execute("SELECT original,result FROM ehr_patient_update_receipt").fetchall(),
+                         [(key, "applied")])
+
+    def test_delivery_retry_budget_hands_off_one_roster_task(self):
+        _, key = self._pending_update()
+        with patch.object(self.peer, "publish", side_effect=TimeoutError):
+            self.assertEqual(self._worker(limit=2).deliver(key), "pending")
+            self.assertEqual(self._worker(limit=2).deliver(key), "work")
+        self.assertEqual(self._worker().drain(limit=4), [])
+        self.assertEqual(self._job_state(key), ("work", 2, "registrar-1"))
+
+    def test_delivery_lease_prevents_double_reservation_then_reuses_original_message(self):
+        _, key = self._pending_update()
+        sent, attempt, _ = self._worker()._reserve(key)
+        self.assertEqual(self._worker().deliver(key), "skipped")
+        self.db.execute("UPDATE ehr_patient_link_outbox SET expires=0")
+        self.db.commit()
+        self.assertEqual(self._worker().deliver(key), "applied")
+        self.assertEqual(self.peer.updates, [sent])
+        worker = self._worker()
+        with worker.store.transaction():
+            self.assertEqual(worker.store.failed(key, attempt, 1), "acknowledged")
+
+    def test_delivery_suppresses_revoked_link_before_retry(self):
+        uid, key = self._pending_update()
+        with patch.object(self.peer, "publish", side_effect=TimeoutError):
+            self.assertEqual(self._worker().deliver(key), "pending")
+        self._revoke_delivery(uid)
+        with patch.object(self.peer, "access", side_effect=AssertionError):
+            self.assertEqual(self._worker().drain(limit=1), ["skipped"])
+        self.assertEqual(self._job_state(key), ("suppressed", 1, None))
+        self.assertFalse(self.peer.updates)
+
+    def test_delivery_rechecks_revocation_after_channel_access(self):
+        uid, key = self._pending_update()
+        access = self.peer.access
+
+        def revoke(patient):
+            self._revoke_delivery(uid)
+            return access(patient)
+
+        with patch.object(self.peer, "access", revoke):
+            self.assertEqual(self._worker().deliver(key), "skipped")
+        self.assertEqual(self._job_state(key)[0], "suppressed")
+        self.assertFalse(self.peer.updates)
+
+    def test_delivery_routes_cannot_claim_another_offices_job(self):
+        _, key = self._pending_update()
+        for route in (replace(self.route, practice_id="elsewhere"), replace(self.route, office_id="elsewhere")):
+            worker = self._worker(route=route)
+            self.assertEqual(worker.drain(limit=10), [])
+            self.assertEqual(worker.deliver(key), "skipped")
+        self.assertEqual(self._job_state(key), ("pending", 0, None))
+
+    def test_delivery_unreadable_body_is_not_sent(self):
+        _, key = self._pending_update()
+        self.db.execute("UPDATE ehr_patient_link_outbox SET sealed='invalid'")
+        self.db.commit()
+        self.assertEqual(self._worker().deliver(key), "skipped")
+        self.assertEqual(self._job_state(key), ("work", 0, "registrar-1"))
+        self.assertFalse(self.peer.updates)
+
+    def test_delivery_non_ascii_corruption_isolated_from_next_job(self):
+        _, key = self._pending_update()
+        sent = json.loads(self.journal.cipher.decrypt(self._jobs()[0][3].encode()))
+        sent["message_id"] = str(uuid4())
+        sent["payload"]["demographic_version"] += 1
+        self.db.execute("UPDATE ehr_patient_link_outbox SET sealed=?", ("bad-\u00ff",))
+        self.db.commit()
+        with self.journal.transaction():
+            self.journal.enqueue(sent)
+        self.assertEqual(self._worker().drain(limit=2), ["skipped", "applied"])
+        self.assertEqual(self._job_state(key), ("work", 0, "registrar-1"))
+        self.assertEqual(self.peer.updates, [sent])
+
+    def test_delivery_records_rejection_once_without_changing_link(self):
+        uid, key = self._pending_update()
+
+        def reject(message):
+            return self.peer._send(uid, "demographics.ack", dict(
+                acked_message_id=key, demographic_version=message["payload"]["demographic_version"],
+                result="rejected", reject_reason="version_content_conflict"), correlation_id=key)
+
+        with patch.object(self.peer, "publish", reject):
+            self.assertEqual(self._worker().deliver(key), "rejected")
+        self.assertEqual(self._worker().drain(limit=2), [])
+        self.assertEqual(self.db.execute("SELECT result,reason FROM ehr_patient_update_receipt").fetchall(),
+                         [("rejected", "version_content_conflict")])
+        self.assertEqual(self.journal.receipt(uid)["status"], "active")
+
+    def test_delivery_late_birth_date_hold_during_privacy_block_keeps_target_reserved(self):
+        uid, key = self._pending_update()
+        self.peer.applied[uid]["birth_date"] = "1990-04-06"
+        send = self.peer.publish
+
+        def interrupted(message):
+            reply = send(message)
+            self.db.execute("UPDATE ehr_patient_link_outbox SET state='withheld',lease=NULL WHERE message_id=?", (key,))
+            self.db.commit()
+            return reply
+
+        with patch.object(self.peer, "publish", interrupted):
+            self.assertEqual(self._worker().deliver(key), "identity_review")
+        self.assertEqual(self.journal.receipt(uid)["status"], "identity_review")
+        self.db.execute("DELETE FROM ehr_patient_link_outbox WHERE link_id=?", (uid,))
+        self.db.execute("DELETE FROM ehr_patient_link_hold WHERE link_id=?", (uid,))
+        self.db.commit()
+        self.trial.patients["p2"] = dict(self.trial.patients["patient-1"], patient_id="p2")
+        independent = ChartDouble(self.route.ehr_issuer, self.trial.schema)
+        self.service = self.trial.service(independent)
+        with self.assertRaises(EhrRefusal):
+            self.service.confirm(self.compare("p2"))
+        self.assertEqual(independent.requests, [])
+
+    def test_delivery_identity_hold_reserves_chart_and_stops_later_jobs(self):
+        uid, key = self._pending_update()
+        self.peer.applied[uid]["birth_date"] = "1990-04-06"
+        self.assertEqual(self._worker().deliver(key), "identity_review")
+        row = self.journal.entry(uid)
+        self.assertEqual(row["state"], "identity_review")
+        self.assertEqual(row["resolver"], "ehr")
+        self.assertEqual(row["review_id"], self.peer.holds[uid]["review"])
+        self.assertEqual(self.db.execute("SELECT link_id FROM ehr_patient_link_hold").fetchall(), [(uid,)])
+        sent = json.loads(self.journal.cipher.decrypt(self._jobs()[0][3].encode()))
+        sent["message_id"] = str(uuid4())
+        sent["payload"]["demographic_version"] += 1
+        with self.journal.transaction():
+            self.journal.enqueue(sent)
+        self.assertEqual(self._worker().deliver(sent["message_id"]), "skipped")
+        self.assertEqual(self._worker().drain(limit=1), [])
+        self.assertEqual(len(self.peer.updates), 1)
 
     def test_office_cannot_reuse_the_same_key_on_another_site(self):
         uid = self.service.confirm(self.compare())["link_id"]

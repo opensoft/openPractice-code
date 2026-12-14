@@ -211,8 +211,10 @@ def execute(patient, actor, command, *, tokens, key, request_id, review_id=None)
         "active": 0, "deactivated_on": day, "deactivation_reason": reason, "reactivated_on": None,
     }
     changes["revision_token"] = uuid4().hex
-    frappe.db.set_value(PATIENT, patient_id, changes)
-    projection = patients.get_patient(practice, patient_id)
+    from .ehr_staff import publishing
+    with publishing(patient, actor):
+        frappe.db.set_value(PATIENT, patient_id, changes)
+        projection = patients.get_patient(practice, patient_id)
     work_ids = _create_role_work(actor, patient, name, day, tokens=tokens, request_id=request_id) if (
         operation == DEACTIVATE and reason == "deceased"
     ) else []

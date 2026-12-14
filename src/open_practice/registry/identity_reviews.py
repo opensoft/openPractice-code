@@ -368,18 +368,23 @@ def decide_review(payload, practice, request_id, *, tokens):
     )
     edge_revision, split_review = None, None
     if approving:
+        from .ehr_staff import publishing_group
         if ending_edge:
-            edge_revision, split_review = split_reviews.record_ending(
-                actor, ending_edge, review.name, event, proposal["reason_code"], request_id=request_id,
-            )
+            # Newly separated components can lose transitive restrictions even
+            # while the directly crossing pair is still protected.
+            with publishing_group(actor, pair):
+                edge_revision, split_review = split_reviews.record_ending(
+                    actor, ending_edge, review.name, event, proposal["reason_code"], request_id=request_id,
+                )
         else:
             first, second = (same_person.members(practice, party) for party in pair)
             edge_revision = uuid4().hex
-            frappe.get_doc({
-                "doctype": EDGE, "practice": practice, "party_a": pair[0], "party_b": pair[1],
-                "opened_at": reviews.work_now(), "signer": actor.roster_id, "evidence_ref": event,
-                "review": review.name, "revision": edge_revision,
-            }).insert(ignore_permissions=True, set_name=edge)
+            with publishing_group(actor, pair):
+                frappe.get_doc({
+                    "doctype": EDGE, "practice": practice, "party_a": pair[0], "party_b": pair[1],
+                    "opened_at": reviews.work_now(), "signer": actor.roster_id, "evidence_ref": event,
+                    "review": review.name, "revision": edge_revision,
+                }).insert(ignore_permissions=True, set_name=edge)
             audit.record_held_work(actor, [(EDGE, edge)], request_id=request_id)
             effects.record_link_effects(actor, first, second, event, tokens=tokens, request_id=request_id)
         if route.mode == "one_person":

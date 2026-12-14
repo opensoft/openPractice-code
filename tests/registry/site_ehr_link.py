@@ -54,6 +54,8 @@ def exercise(disposable_site, schema, report):
     with TemporaryDirectory() as folder:
         trial = LinkTrial(Path(folder), schema)
         trial.close()
+        from ehr_publication_fixture import PublicationChart
+        trial.chart = PublicationChart("chart-test", schema)
         key = token_bytes(32)
         with site("practice"):
             cfg = frappe.conf.ehr_exchange
@@ -618,6 +620,294 @@ def _revoke_before_receipt(site, options, patient, report):
     report("site-recheck-revoked", independent_connection=True, rolled_back=True, active=0, queued=0)
 
 
+def _post(endpoint, body, *, key=None, fail=False):
+    from werkzeug.wrappers import Request
+
+    _request()
+    headers = dict(frappe.local.request.headers)
+    headers["Idempotency-Key"] = key or uuid4().hex
+    frappe.local.request = Request.from_values(method="POST", json={"request": body}, headers=headers)
+    frappe.local.response = frappe._dict()
+    result = endpoint()
+    if fail:
+        assert result["status"] == "error" and result["code"] == "temporarily_unavailable"
+        return
+    assert result["status"] == "ok", result.get("code")
+    return result["result"]
+
+
+def _outbound(uid):
+    frappe.db.rollback()
+    return frappe.db.sql(
+        "SELECT message_id,ordinal,state,attempts,sealed FROM ehr_patient_link_outbox WHERE link_id=%s ORDER BY ordinal",
+        (uid,))
+
+
+def _rollback_and_edit(options, patient, uid, staff, report):
+    from open_practice.registry import audit, patients
+    from open_practice.registry.api import v1
+
+    practice, peer = options["route"].practice_id, options["peer"]
+    current = patients.get_patient(practice, patient)
+    payload = dict(practice_id=practice, patient_id=patient, expected_revision=current["revision"],
+                   reason_code="patient_reported", changes=dict(preferred_name="Synthetic-Changed-Again"))
+    key = uuid4().hex
+    before = audit.verify_practice(practice)
+    original = frappe.db.sql("SELECT * FROM ehr_patient_projection ORDER BY patient_key")
+    frappe.db.rollback()
+    enqueue = SiteLinkJournal.enqueue
+    attempts = []
+
+    def interrupt(journal, message):
+        enqueue(journal, message)
+        attempts.append(message["message_id"])
+        raise RuntimeError("synthetic failure after enqueue")
+
+    with (patch.object(peer, "access", side_effect=AssertionError),
+          patch.object(peer, "publish", side_effect=AssertionError)):
+        with patch.object(SiteLinkJournal, "enqueue", interrupt):
+            _post(v1.update_patient, payload, key=key, fail=True)
+        assert len(attempts) == 1
+        assert not frappe.db.sql("SELECT 1 FROM ehr_patient_link_outbox WHERE link_id=%s", (uid,))
+        assert current == patients.get_patient(practice, patient)
+        assert audit.verify_practice(practice) == before
+        assert frappe.db.sql("SELECT * FROM ehr_patient_projection ORDER BY patient_key") == original
+        assert not _outbound(uid)
+        result = _post(v1.update_patient, payload, key=key)
+        assert result["preferred_name"] == "Synthetic-Changed-Again"
+        _post(v1.update_patient, payload, key=key)
+        job, = _outbound(uid)
+        assert job[1:4] == (3, "pending", 0) and "Synthetic" not in job[4]
+        journal = SiteLinkJournal(options["route"], key=options["key"])
+        sent = json.loads(journal.cipher.decrypt(job[4].encode()))
+        assert sent["payload"]["provenance"] == dict(actor_ref=staff, source="staff", reason="patient_reported_change")
+        assert sent["payload"]["changed_fields"] == ["preferred_name"]
+        assert not {"coverages", "guarantor", "party_id", "revision"} & sent["payload"]["snapshot"].keys()
+        _post(v1.update_patient, dict(payload, expected_revision=result["revision"]))
+        assert _outbound(uid) == (job,)
+    report("site-outbox", native_update=True, rollback=True, patient_unchanged=True, audit_unchanged=True,
+           ordinal_unchanged=True, retry_count=1, queued=1, version=3, no_inline_delivery=True,
+           same_value_skipped=True, sealed=True, patient_reported=True)
+    return job[0]
+
+
+def _dispatch_site(options, uid, staff, key, report):
+    from open_practice.registry.ehr_delivery import SiteDelivery
+
+    peer = options["peer"]
+    send = peer.publish
+
+    def worker():
+        return SiteDelivery(**options, owner_roster=staff, max_attempts=3)
+
+    def lose(message):
+        send(message)
+        raise TimeoutError()
+
+    with patch.object(peer, "publish", lose):
+        assert worker().deliver(key) == "pending"
+    message, = peer.updates
+    assert message["message_id"] == key and message["link_id"] == uid
+    assert _outbound(uid)[0][2:4] == ("pending", 1)
+
+    def wrong(message):
+        return dict(send(message), correlation_id=str(uuid4()))
+
+    with patch.object(peer, "publish", wrong):
+        assert worker().deliver(key) == "pending"
+    frappe.db.rollback()
+    assert not frappe.db.sql("SELECT 1 FROM ehr_patient_update_receipt WHERE original=%s", (key,))
+    assert worker().deliver(key) == "duplicate"
+    assert worker().deliver(key) == "skipped"
+    assert peer.updates == [message] * 3
+    assert peer.applied[uid]["preferred_name"] == "Synthetic-Changed-Again"
+    assert _outbound(uid)[0][2:4] == ("acknowledged", 3)
+    assert frappe.db.sql("SELECT result FROM ehr_patient_update_receipt WHERE original=%s", (key,)) == (("duplicate",),)
+    report("site-delivery", lost_reply=True, wrong_correlation_refused=True, attempts=3,
+           same_envelope=True, receipts=1, result="duplicate", applied_version=peer.versions[uid])
+
+
+def _inherited_flags(options, patient, uid, staff, report):
+    """An active A-B edge and retained B-C pair share only C's restrictions."""
+    from open_practice.registry import ehr_staff, patients, same_person
+    from open_practice.registry.api import v1
+    from open_practice.registry.ehr_delivery import SiteDelivery
+    from open_practice.registry.frappe_context import authorize_request
+
+    route, peer = options["route"], options["peer"]
+    practice, office = route.practice_id, route.office_id
+    parent = patients.get_patient(practice, patient)["party_id"]
+
+    def person(name):
+        return patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=name),
+                                                birth_date="1991-01-01", administrative_sex="female"))
+
+    middle = patients.create_person(practice, person("Middle")).name
+    other = patients.create_patient(practice, office, person("Other"))
+    frappe.db.commit()
+    _post(v1.change_patient_fact, dict(
+        practice_id=practice, patient_id=other["patient_id"], expected_revision=other["revision"],
+        fact_kind="communication_instruction", action="create", effective_on="2025-01-01",
+        values=dict(restrictions=["no_voicemail"], source_ref=uuid4().hex,
+                    alternate_channels=dict(email=dict(address="unshared@example.invalid")))))
+    # Seed only the topology. This probe exercises the registry projection
+    # boundary, independently of the split review's signing workflow.
+    def protect(left, right, state):
+        first, second = sorted((left, right))
+        frappe.get_doc(dict(doctype=same_person.PAIR_PROTECTION, name=uuid4().hex, practice=practice,
+                            party_a=first, party_b=second, split_review=uuid4().hex, state=state)).db_insert()
+
+    protect(middle, other["party_id"], "retained")
+    actor = authorize_request(practice_id=practice, capability="patient.read", office_id=office, for_update=True)
+    assert actor.roster_id == staff
+    pair = tuple(sorted((parent, middle)))
+
+    def observe(expected):
+        frappe.db.commit()
+        job = _outbound(uid)[-1]
+        assert job[2] == "pending"
+        assert SiteDelivery(**options, owner_roster=staff, max_attempts=3).deliver(job[0]) == "applied"
+        sent = peer.updates[-1]["payload"]
+        assert sent["changed_fields"] == ["confidential_communication"]
+        assert sent["snapshot"]["confidential_communication"]["restrictions"] == expected
+        assert "unshared" not in str(sent)
+
+    with ehr_staff.publishing_group(actor, pair):
+        edge = frappe.get_doc(dict(doctype=same_person.EDGE, practice=practice, party_a=pair[0], party_b=pair[1],
+                                   signer=staff, opened_at="2025-01-01", evidence_ref=uuid4().hex)).insert(
+                                       ignore_permissions=True, set_name=uuid4().hex)
+    observe(["no_home_mail", "no_voicemail"])
+    with ehr_staff.publishing_group(actor, pair):
+        frappe.db.set_value(same_person.EDGE, edge.name, "ended_at", "2025-02-01")
+        protect(*pair, "open")
+    observe(["no_home_mail"])
+    report("site-inheritance", added=True, removed=True, alternate_withheld=True)
+
+
+def _edit_cases(options, patient, uid, staff, report):
+    from open_practice.registry import patients
+    from open_practice.registry.api import v1
+    from open_practice.registry.ehr_delivery import SiteDelivery
+
+    route, peer = options["route"], options["peer"]
+    practice = route.practice_id
+    ids = dict(practice_id=practice, patient_id=patient)
+
+    def edit(endpoint, **changes):
+        current = patients.get_patient(practice, patient)
+        return _post(endpoint, dict(ids, expected_revision=current["revision"], **changes))
+
+    def latest(state):
+        job = _outbound(uid)[-1]
+        assert job[2] == state
+        return job[0]
+
+    def worker(limit=3):
+        return SiteDelivery(**options, owner_roster=staff, max_attempts=limit)
+
+    def alerts():
+        # Start a new registry request after the independent worker committed.
+        frappe.db.rollback()
+        return _post(v1.read_patient, dict(ids, include_staff_actions=True)).get("ehr_delivery_alerts", [])
+
+    edit(v1.change_patient_fact, fact_kind="postal_address", action="create", effective_on="2025-03-01",
+         values=dict(use="home", lines=["1 Synthetic Way"], city="Denver", region="CO", country="US",
+                     postal_code="80202", preferred=True))
+    assert worker().deliver(latest("pending")) == "applied"
+    address = peer.updates[-1]["payload"]
+    assert address["demographic_version"] == 4 and address["changed_fields"] == ["address"]
+    assert address["snapshot"]["address"][0]["state"] == "CO"
+
+    edit(v1.deactivate_patient, effective_on="2025-04-01", reason_code="no_longer_a_patient")
+    assert worker().deliver(latest("pending")) == "applied"
+    inactive = peer.updates[-1]["payload"]
+    assert inactive["changed_fields"] == ["administrative_status"]
+    assert inactive["snapshot"]["administrative_status"] == "inactive"
+    assert "deactivation_reason" not in str(inactive) and "no_longer_a_patient" not in str(inactive)
+    edit(v1.reactivate_patient, effective_on="2025-05-01", reason_code="resumed_care")
+    assert worker().deliver(latest("pending")) == "applied"
+    assert peer.applied[uid]["administrative_status"] == "active"
+    report("site-contact", address=True, inactive=True, reactivated=True, no_private_reason=True)
+
+    def privacy(email):
+        return edit(v1.change_patient_fact, fact_kind="communication_instruction", action="create",
+                    effective_on="2025-06-01", values=dict(restrictions=["no_home_mail"], source_ref=uuid4().hex,
+                                                         alternate_channels=dict(email=dict(address=email))))
+
+    privacy("first@example.invalid")
+    stale = latest("pending")
+    second = privacy("second@example.invalid")
+    blocked = latest("blocked")
+    assert worker().deliver(stale) == "skipped"
+    edit(v1.update_patient, changes=dict(preferred_name="Synthetic-DuringHold"))
+    assert latest("blocked") == blocked and len(alerts()) == 1
+    edit(v1.change_patient_fact, fact_kind="communication_instruction", action="deactivate",
+         fact_id=second["fact"]["fact_id"], effective_on="2025-07-01")
+    assert worker().deliver(latest("pending")) == "applied"
+    assert not alerts() and peer.applied[uid]["preferred_name"] == "Synthetic-DuringHold"
+    repair = peer.updates[-1]["payload"]
+    assert repair["changed_fields"] == ["confidential_communication", "preferred_name"]
+    assert not repair["identity_significant"] and repair["provenance"]["reason"] == "staff_correction"
+    policy = peer.applied[uid]["confidential_communication"]
+    assert policy["restrictions"] == ["no_home_mail"]
+    assert policy["alternate_telecom"][0]["value"] == "first@example.invalid"
+
+    _inherited_flags(options, patient, uid, staff, report)
+    edit(v1.update_patient, changes=dict(preferred_name="Synthetic-Offline"))
+    with patch.object(peer, "publish", side_effect=TimeoutError):
+        assert worker(1).deliver(latest("pending")) == "work"
+    assert latest("work")
+    work, = alerts()
+    assert work["result"] == "work" and work["owner"] == staff and work["ehr_issuer"] == route.ehr_issuer
+    # The registry accepts work addresses. The pinned chart contract only
+    # represents home and mailing. Preserve changes made before repair.
+    other = dict(use="work", lines=["2 Synthetic Way"], city="Denver", region="CO", country="US",
+                 postal_code="80202", preferred=False)
+    created = edit(v1.change_patient_fact, fact_kind="postal_address", action="create", effective_on="2025-08-01",
+                   values=other)
+    unsupported = latest("blocked")
+    edit(v1.update_patient, changes=dict(birth_date="1990-04-06"), reason_code="verified_correction")
+    assert latest("blocked") != unsupported
+    assert [alert["result"] for alert in alerts()] == ["blocked"]
+    edit(v1.change_patient_fact, fact_kind="postal_address", action="revise", effective_on="2025-09-01",
+         fact_id=created["fact"]["fact_id"], values=dict(other, use="mailing"))
+    assert worker().deliver(latest("pending")) == "identity_review"
+    repaired = peer.updates[-1]["payload"]
+    assert repaired["identity_significant"]
+    assert repaired["changed_fields"] == ["address", "birth_date", "preferred_name"]
+    assert [alert["result"] for alert in alerts()] == ["identity_review"]
+    saved = _outbound(uid)
+    from open_practice.site import registry_binding_fingerprint
+    binding = registry_binding_fingerprint(practice, patient)
+
+    def ordinal():
+        return frappe.db.sql("SELECT ordinal FROM ehr_patient_projection WHERE patient_key=%s", (binding,))[0][0]
+
+    before = ordinal()
+    edit(v1.update_patient, changes=dict(preferred_name="Synthetic-AfterHold"))
+    edit(v1.update_patient, changes=dict(preferred_name="Synthetic-StillHeld"))
+    assert ordinal() == before + 2
+    assert _outbound(uid) == saved and not peer.links.get(uid)
+    assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+    report("site-publication", privacy_blocked=True, repeat_edit=True, repaired=True, owner_alert=True,
+           invalid_address_blocked=True, single_alert=True, intervening_identity_preserved=True,
+           identity_review=True, held_edits_stopped=True, held_versions=2, billing_cases=0, claim_batches=0)
+
+
+def _publication_site(site, options, config, staff, patient, uid, report):
+    with site("practice"), patch.dict(frappe.conf, **config):
+        for capability in ("patient.update", "patient.lifecycle", "patient.contact.update", "patient.communication.update"):
+            frappe.get_doc(dict(doctype="Registry Staff Grant", roster_binding=staff, role="registrar",
+                                office=options["route"].office_id, capability=capability, active=1)).insert(
+                                    ignore_permissions=True)
+        frappe.db.commit()
+        key = _rollback_and_edit(options, patient, uid, staff, report)
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _dispatch_site(options, uid, staff, key, report)
+    with site("practice"), patch.dict(frappe.conf, **config):
+        _edit_cases(options, patient, uid, staff, report)
+
+
 def _registry(site, trial, key, report):
     from open_practice.registry import audit, ehr_staff
 
@@ -626,7 +916,8 @@ def _registry(site, trial, key, report):
     route = peer.route
     options = dict(route=route, peer=peer, key=key)
     with TemporaryDirectory() as directory:
-        config = dict(registry_audit_key=token_bytes(32).hex(), registry_audit_anchor_dir=directory)
+        config = dict(registry_audit_key=token_bytes(32).hex(), registry_audit_anchor_dir=directory,
+                      registry_ehr_journal_key=key.hex())
         with site("practice"), patch.dict(frappe.conf, **config):
             staff, grants, (patient, other, changed, chart_changed, terminal) = _seed_staff(route)
             selection = dict(patient_id=patient, mode="link_existing", ehr_patient_id="OC-STAFF")
@@ -663,6 +954,7 @@ def _registry(site, trial, key, report):
             _confirm_after_change(site, options, config, staff, grants[1], changed, chart_changed, report)
         with site("practice"), patch.dict(frappe.conf, **config):
             _revoke_before_receipt(site, options, terminal, report)
+        _publication_site(site, options, config, staff, patient, receipt["link_id"], report)
 
 
 if __name__ == "__main__":

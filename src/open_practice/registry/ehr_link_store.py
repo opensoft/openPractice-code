@@ -87,6 +87,23 @@ class SiteLinkJournal:
             self._cursor.execute("START TRANSACTION")
         return self._cursor
 
+    @contextmanager
+    def enlisted(self, cursor):
+        """Borrow the caller's transaction. Never commit, roll back or close it here."""
+        _check(self._stack is None and self._cursor is None and cursor is not None)
+        self._cursor = cursor
+        try:
+            self._guard()
+            self.lock_channel()
+            yield
+        finally:
+            self._cursor = None
+            self.locked = False
+
+    def lock_channel(self):
+        self.cursor.execute("SELECT pair FROM ehr_control WHERE pair=%s FOR UPDATE", (self.channel,))
+        self.cursor.fetchone()
+
     def _guard(self):
         # Acquire the pair lock only after the remote comparison, never across
         # delivery. This also serializes two patients claiming the same target.
@@ -113,6 +130,12 @@ class SiteLinkJournal:
     def _seal(self, row):
         return self.cipher.encrypt(canonical_json(row)).decode("ascii")
 
+    def _decode(self, sealed):
+        try:
+            return json.loads(self.cipher.decrypt(sealed.encode("ascii")))
+        except (ValueError, InvalidToken, UnicodeError):
+            raise EhrRefusal() from None
+
     def _read(self, link_id):
         self.cursor.execute(
             "SELECT request_id,state,evidence,patient_key,result_key,active_patient,active_target "
@@ -123,10 +146,7 @@ class SiteLinkJournal:
         if not saved:
             return None
         request_id, state, sealed, patient_key, result_key, active_patient, active_target = saved
-        try:
-            row = json.loads(self.cipher.decrypt(sealed.encode("ascii")))
-        except (ValueError, InvalidToken, UnicodeError):
-            raise EhrRefusal() from None
+        row = self._decode(sealed)
         _check(row["channel"] == self.channel and row["site"] == self.site)
         _check(row["route"] == asdict(self.route) and row["link_id"] == link_id
                and row["message_id"] == request_id and row["state"] == state
@@ -238,12 +258,20 @@ class SiteLinkJournal:
         # A partial restore must not silently turn an outstanding hold into
         # permission to claim a chart. Released reservations may be absent.
         self.cursor.execute(
-            "SELECT 1 FROM ehr_patient_link l LEFT JOIN ehr_patient_link_hold h ON h.link_id=l.link_id "
+            "SELECT l.link_id,l.state,l.evidence FROM ehr_patient_link l "
+            "LEFT JOIN ehr_patient_link_hold h ON h.link_id=l.link_id "
             "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=l.link_id "
-            "WHERE l.pair=%s AND l.state='comparison_required' AND h.link_id IS NULL AND r.uid IS NULL LIMIT 1",
+            "WHERE l.pair=%s AND h.link_id IS NULL AND r.uid IS NULL "
+            "AND l.state IN ('comparison_required','identity_review')",
             (self.channel, self.pair),
         )
-        _check(not self.cursor.fetchone())
+        for uid, state, sealed in self.cursor.fetchall():
+            _check(state != "comparison_required")
+            row = self._decode(sealed)
+            _check(row["link_id"] == uid and row["state"] == state)
+            # A date-of-birth hold was raised on an already linked patient.
+            # Its reservation survives independent queue or receipt retention.
+            _check(not row.get("delivery_hold"))
 
     def _held_target(self, target_key):
         # The peer may already have an active link while a fresh comparison
@@ -365,27 +393,58 @@ class SiteLinkJournal:
 
         previous = row.get("field_keys")
         _check(previous and version >= row["version"])
+        changed = self.changed_fields(previous, snapshot, validator)
+        if version == row["version"]:
+            _check(not changed)
+            return None
+        message = demographic_message(self.references(row), snapshot, version, changed, actor.roster_id, reason=REPUBLISH)
+        _validate(validator, message, UPDATED)
+        self.enqueue(message)
+        return message["message_id"]
+
+    def changed_fields(self, previous, snapshot, validator):
         fields = self._field_keys(snapshot)
         names = {self._index("field-name", field): field
                  for field in validator.schema["$defs"]["demographicField"]["enum"]}
         keys = fields.keys() | previous.keys()
         _check(keys <= names.keys())
-        changed = sorted(names[k] for k in keys if fields.get(k) != previous.get(k))
-        if version == row["version"]:
-            _check(not changed)
-            return None
+        return sorted(names[k] for k in keys if fields.get(k) != previous.get(k))
+
+    def previous_fields(self, row):
+        """Last publishable version before a local privacy block, or the original comparison."""
+        from .ehr_review import _subject
+
+        self.cursor.execute(
+            "SELECT message_id,ordinal,sealed FROM ehr_patient_link_outbox WHERE link_id=%s "
+            "AND sealed<>'' AND state NOT IN ('withheld','suppressed') ORDER BY ordinal DESC LIMIT 1 FOR UPDATE",
+            (row["link_id"],))
+        prior = self.cursor.fetchone()
+        if not prior:
+            _check(row.get("field_keys"))
+            return row["field_keys"]
+        sent = self._decode(prior[2])
+        _check(sent["message_id"] == prior[0] and sent["link_id"] == row["link_id"]
+               and sent["payload"]["demographic_version"] == prior[1]
+               and sent["subject"] == _subject(self.references(row)))
+        return self._field_keys(sent["payload"]["snapshot"])
+
+    @staticmethod
+    def references(row):
         patient = row["subject"]["openpractice_patient"]
         target = row["target"]
-        refs = dict(link_id=row["link_id"], practice_issuer=patient["issuer"], practice_namespace=patient["namespace"],
+        return dict(link_id=row["link_id"], practice_issuer=patient["issuer"], practice_namespace=patient["namespace"],
                     patient=patient["value"], ehr_issuer=target["issuer"], ehr_namespace=target["namespace"],
                     target=target["value"])
-        message = demographic_message(refs, snapshot, version, changed, actor.roster_id, reason=REPUBLISH)
-        _validate(validator, message, UPDATED)
+
+    def route_key(self):
+        return self._index("route", asdict(self.route))
+
+    def enqueue(self, message):
         self.cursor.execute(
-            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed) VALUES(%s,%s,%s,%s)",
-            (message["message_id"], row["link_id"], version, self._seal(message)),
+            "INSERT INTO ehr_patient_link_outbox(message_id,link_id,ordinal,sealed,route_key) VALUES(%s,%s,%s,%s,%s)",
+            (message["message_id"], message["link_id"], message["payload"]["demographic_version"],
+             self._seal(message), self.route_key()),
         )
-        return message["message_id"]
 
     def confirm_recovered(self, row, ticket, actor, version, snapshot, validator):
         # The registry snapshot and grants stay locked until the pair commits.
@@ -393,8 +452,7 @@ class SiteLinkJournal:
         uid = row["link_id"]
         # Share the lock used by ehr_links.revoke and receive whenever the
         # channel is provisioned. The isolated registry may be unbound.
-        self.cursor.execute("SELECT pair FROM ehr_control WHERE pair=%s FOR UPDATE", (self.channel,))
-        self.cursor.fetchone()
+        self.lock_channel()
         _check(row["state"] == "comparison_required" and not self._revoked(uid))
         patient = self._index("patient", row["patient"])
         target = self._index("target", row["target"])

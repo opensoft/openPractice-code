@@ -62,19 +62,120 @@ def demographic_message(row, snapshot, version, changed, actor_ref, *, source="s
     return _message(row, UPDATED, body)
 
 
-class Publications:
-    """Internal registry transaction and background dispatch, never a browser-supplied snapshot."""
+class Delivery:
+    """Run the same leased dispatch and receipt checks on both journals."""
 
     def __init__(self, links, *, max_attempts, owner_roster):
         if type(max_attempts) is not int or max_attempts < 1 or not owner_roster:
             raise ValueError("Missing delivery policy.")
-        if not callable(links.as_of):
-            raise ValueError("A dated registry projection is required.")
         self.links = links
         self.reviews = PublicationReviews(self)
         self.store = links.journal
         self.max_attempts = max_attempts
         self.owner = owner_roster
+        self.cipher = links.tokens.cipher
+
+    def _unseal(self, job, row):
+        try:
+            message = json.loads(self.cipher.decrypt(job["sealed"]))
+        except (InvalidToken, TypeError, ValueError):
+            raise EhrRefusal() from None
+        _validate(load_validator(self.links.schema_path, DIGEST), message, UPDATED)
+        if (message["message_id"] != job["message_id"] or message["link_id"] != row["link_id"]
+                or message["issuer"] != row["practice_issuer"] or message["subject"] != _subject(row)
+                or message["payload"]["demographic_version"] != job["version"]):
+            raise EhrRefusal()
+        return message
+
+    def _reserve(self, message_id):
+        # Never hold the registry lock during network I/O. A crashed worker's
+        # lease expires, so a retry can claim the same sealed envelope.
+        with self.store.transaction():
+            job = self.store.available(message_id)
+            if not job:
+                return None
+            row = self.reviews._row(job["link_id"])
+            if row["state"] in TERMINAL:
+                self.store.suppress(row["link_id"])
+                return None
+            if row["state"] != "active":
+                return None
+            if job["attempts"] >= self.max_attempts:
+                self.store.exhaust(message_id)
+                return None
+            try:
+                sent = self._unseal(job, row)
+            except EhrRefusal:
+                self.store.exhaust(message_id)
+                return None
+            attempt = str(uuid4())
+            self.store.reserve(sent, attempt)
+            return sent, attempt, row["patient"]
+
+    def drain(self, *, limit):
+        """Attempt each available job on this route at most once per worker pass."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("A positive batch size is required.")
+        with self.store.transaction():
+            keys = list(self.store.ready(self.links.route, limit))
+        return [self.deliver(key) for key in keys]
+
+    def deliver(self, message_id):
+        """One background attempt. The local edit has already committed."""
+        reserved = self._reserve(message_id)
+        if not reserved:
+            return "skipped"
+        sent, attempt, patient = reserved
+        try:
+            access = call_peer(self.links.peer.access, patient)
+            self.links._admit_channel(access)
+            if access.subject != patient:
+                raise EhrRefusal("unauthorized")
+            # Recheck after channel negotiation in case the link ended while waiting.
+            with self.store.transaction():
+                row = self.reviews._row(sent["link_id"])
+                if row["state"] in TERMINAL:
+                    self.store.suppress(row["link_id"])
+                    return "skipped"
+                if row["state"] != "active" or not self.store.owns(message_id, attempt):
+                    return "skipped"
+                if not self.store.dispatched(message_id):
+                    self.store.record_dispatch(sent)
+            reply = call_peer(self.links.peer.publish, sent)
+            if not isinstance(reply, dict) or reply.get("correlation_id") != message_id:
+                raise EhrRefusal()
+            return self.acknowledge(reply, access=access)
+        except (OSError, EhrRefusal):
+            with self.store.transaction():
+                return self.store.failed(message_id, attempt, self.max_attempts)
+
+    def acknowledge(self, message, *, access):
+        with self.store.transaction():
+            _, row = self.reviews._incoming(message, access, (ACK,))
+            digest = self.links.tokens.fingerprint("ehr_review", message)
+            prior = self.store.replay(message, digest)
+            if prior:
+                return prior["result"]
+            job = self.store.attempted(message["payload"]["acked_message_id"])
+            if not job:
+                raise EhrRefusal()
+            sent = self._unseal(job, row)
+            body = _check_ack(message, sent)
+            outcome = body["result"]
+            if outcome == "identity_review":
+                self.reviews._observe_hold(row, job, message)
+            self.store.acknowledge(message)
+            self.store.remember(message, digest, {"result": outcome})
+            return outcome
+
+
+class Publications(Delivery):
+    """Internal registry transaction and background dispatch, never a browser-supplied snapshot."""
+
+    def __init__(self, links, *, max_attempts, owner_roster):
+        super().__init__(links, max_attempts=max_attempts, owner_roster=owner_roster)
+        if not callable(links.as_of):
+            raise ValueError("A dated registry projection is required.")
 
     def _read(self, patient_id, actor):
         patient, version = self.links.patient(actor.practice_id, patient_id)
@@ -138,96 +239,6 @@ class Publications:
             return
         sealed = self.links.tokens.cipher.encrypt(canonical_json(message))
         self.store.enqueue_update(message, sealed, self.owner, cause)
-
-    def _unseal(self, job, row):
-        try:
-            message = json.loads(self.links.tokens.cipher.decrypt(job["sealed"]))
-        except (InvalidToken, TypeError, ValueError):
-            raise EhrRefusal() from None
-        _validate(load_validator(self.links.schema_path, DIGEST), message, UPDATED)
-        if (message["message_id"] != job["message_id"] or message["link_id"] != row["link_id"]
-                or message["issuer"] != row["practice_issuer"] or message["subject"] != _subject(row)
-                or message["payload"]["demographic_version"] != job["version"]):
-            raise EhrRefusal()
-        return message
-
-    def _reserve(self, message_id):
-        # Never hold the registry lock during network I/O. A crashed worker's
-        # lease expires, so a retry can claim the same sealed envelope.
-        with self.store.transaction():
-            job = self.store.available(message_id)
-            if not job:
-                return None
-            row = self.reviews._row(job["link_id"])
-            if row["state"] in TERMINAL:
-                self.store.suppress(row["link_id"])
-                return None
-            if row["state"] != "active":
-                return None
-            if job["attempts"] >= self.max_attempts:
-                self.store.exhaust(message_id)
-                return None
-            try:
-                sent = self._unseal(job, row)
-            except EhrRefusal:
-                self.store.exhaust(message_id)
-                return None
-            attempt = str(uuid4())
-            self.store.reserve(sent, attempt)
-            return sent, attempt, row["patient"]
-
-    def drain(self, *, limit):
-        """Attempt each available job on this route at most once per worker pass."""
-        if type(limit) is not int or limit < 1:
-            raise ValueError("A positive batch size is required.")
-        with self.store.transaction():
-            keys = list(self.store.ready(self.links.route, limit))
-        return [self.deliver(key) for key in keys]
-
-    def deliver(self, message_id):
-        """One background attempt. The local edit has already committed."""
-        reserved = self._reserve(message_id)
-        if not reserved:
-            return "skipped"
-        sent, attempt, patient = reserved
-        try:
-            access = call_peer(self.links.peer.access, patient)
-            self.links._admit_channel(access)
-            if access.subject != patient:
-                raise EhrRefusal("unauthorized")
-            # Recheck after channel negotiation in case the link ended while waiting.
-            with self.store.transaction():
-                row = self.reviews._row(sent["link_id"])
-                if row["state"] != "active" or not self.store.owns(message_id, attempt):
-                    return "skipped"
-                if not self.store.dispatched(message_id):
-                    self.store.record_dispatch(sent)
-            reply = call_peer(self.links.peer.publish, sent)
-            if not isinstance(reply, dict) or reply.get("correlation_id") != message_id:
-                raise EhrRefusal()
-            return self.acknowledge(reply, access=access)
-        except (OSError, EhrRefusal):
-            with self.store.transaction():
-                return self.store.failed(message_id, attempt, self.max_attempts)
-
-    def acknowledge(self, message, *, access):
-        with self.store.transaction():
-            _, row = self.reviews._incoming(message, access, (ACK,))
-            digest = self.links.tokens.fingerprint("ehr_review", message)
-            prior = self.store.replay(message, digest)
-            if prior:
-                return prior["result"]
-            job = self.store.attempted(message["payload"]["acked_message_id"])
-            if not job:
-                raise EhrRefusal()
-            sent = self._unseal(job, row)
-            body = _check_ack(message, sent)
-            outcome = body["result"]
-            if outcome == "identity_review":
-                self.reviews._observe_hold(row, job, message)
-            self.store.acknowledge(message)
-            self.store.remember(message, digest, {"result": outcome})
-            return outcome
 
     def patient_alerts(self, patient_id, *, expected_version=None):
         actor = self.links._actor("patient.read")

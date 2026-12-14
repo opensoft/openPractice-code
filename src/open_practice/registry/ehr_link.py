@@ -83,6 +83,10 @@ def _display(snapshot):
 
 
 def _result(validator, route, sent, reply):
+    return _correlated_result(validator, route, sent, sent["payload"]["demographic_version"], reply)
+
+
+def _correlated_result(validator, route, sent, version, reply):
     _validate(validator, reply, "link.result")
     target = reply["subject"].get("ehr_patient")
     selected = sent["subject"].get("ehr_patient")
@@ -97,7 +101,7 @@ def _result(validator, route, sent, reply):
     if outcome == "linked":
         if (not target or set(body) != {"result", "applied_version"}
                 or type(body["applied_version"]) is not int
-                or body["applied_version"] != sent["payload"]["demographic_version"]):
+                or body["applied_version"] != version):
             raise EhrRefusal()
         return "active"
     if outcome == "identity_review" and set(body) == {"result", "review_id", "review_reason"}:
@@ -178,9 +182,8 @@ class PatientLinks:
             raise EhrRefusal()
         return patient, version, self.snapshot(patient)
 
-    def _read(self, selection):
+    def _chart(self, selection):
         patient_id = selection["patient_id"]
-        patient, version, snapshot = self._projection(selection)
         target = selection.get("ehr_patient_id")
         chart = call_peer(self.peer.demographics, patient_id, target) if target else None
         if target and (not isinstance(chart, dict) or chart.get("id") != target
@@ -188,10 +191,17 @@ class PatientLinks:
                        or not chart.get("revision") or not chart.get("name")
                        or "birth_date" not in chart or "administrative_sex" not in chart):
             raise EhrRefusal()
-        fingerprint = self.tokens.fingerprint("ehr_comparison", [
+        return deepcopy(chart)
+
+    def _read(self, selection):
+        patient, version, snapshot = self._projection(selection)
+        chart = self._chart(selection)
+        return snapshot, version, chart, self._fingerprint(selection, patient, version, snapshot, chart)
+
+    def _fingerprint(self, selection, patient, version, snapshot, chart):
+        return self.tokens.fingerprint("ehr_comparison", [
             selection, patient["revision"], version, snapshot, chart,
         ])
-        return snapshot, version, chart, fingerprint
 
     def _verify_comparison(self, actor, patient_id):
         if self._actor() != actor:
@@ -227,6 +237,8 @@ class PatientLinks:
         # the peer may already have committed the previous request.
         last = self.journal.latest_attempt(self.route, selection["patient_id"])
         ticket = {"selection": selection, "fingerprint": fingerprint, "previous": last and last["link_id"]}
+        if last and last["held"]:
+            raise ApiFault(409, "action_held")
         if last and last["pending"]:
             ticket.update({field: last[field] for field in ("link_id", "message_id", "issued_at")})
             sent = self._request(ticket, snapshot, version, actor)
@@ -242,6 +254,8 @@ class PatientLinks:
         # The journal serializes this read and insert. Two tabs may have
         # compared the same records before either signed.
         last = self.journal.latest_attempt(self.route, ticket["selection"]["patient_id"])
+        if last and last["held"]:
+            raise ApiFault(409, "action_held")
         binding = self._binding(sent, actor, ticket["fingerprint"])
         if last and last["link_id"] == sent["link_id"]:
             if not last["pending"]:
@@ -306,14 +320,73 @@ class PatientLinks:
             self._approve(ticket, sent, actor)
 
         # The peer checks the displayed revision atomically with the link.
-        reply = self._exchange(sent, chart)
+        reply = deepcopy(self._exchange(sent, chart))
         self._admit(patient_id)
         state = _result(validator, self.route, sent, reply)
         with self.journal.transaction():
             self._current(ticket, actor)
-            if saved := self.journal.receipt(ticket["link_id"]):
+            if saved := self.journal.receipt(ticket["link_id"], reply=reply):
                 return saved
             last = self.journal.latest_attempt(self.route, patient_id)
             if not last or last["link_id"] != sent["link_id"] or not last["pending"]:
                 raise ApiFault(409, "refresh_search")
             return self.journal.record(sent, reply, state)
+
+    def _before_replay(self, approval):
+        self._projection({"patient_id": approval["patient"]})
+
+    def _replay_result(self, approval):
+        # Transport readback only. No replacement link.request, snapshot or new
+        # protocol message. The channel must replay the original link.result.
+        lookup = getattr(self.peer, "read_result", None)
+        if not callable(lookup):
+            raise EhrRefusal()
+        return call_peer(lookup, approval["patient"], approval["link_id"], approval["message_id"])
+
+    def _verify_recovery(self, actor, selection, chart, digest):
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        current = self._projection(selection)
+        if digest is not None and self._fingerprint(selection, *current, chart) != digest:
+            raise ApiFault(409, "refresh_search")
+
+    def _recovery_admission(self, actor, patient_id):
+        validator = self._admit(patient_id)
+        if self._actor() != actor:
+            raise RegistryAccessDenied("Registry access denied.")
+        return validator
+
+    def reconcile(self, request):
+        """Recover the latest initial decision by reference on a durable journal."""
+        closed_fields(request, {"patient_id"})
+        patient_id = opaque_id(request["patient_id"])
+        actor = self._actor()
+        validator = self._recovery_admission(actor, patient_id)
+        with self.journal.transaction():
+            approval = self.journal.recovery_reference(patient_id, actor)
+
+        reply = state = None
+        if approval["state"] == "pending":
+            self._before_replay(approval)
+            reply = deepcopy(self._replay_result(approval))
+            self._recovery_admission(actor, patient_id)
+            if reply is not None:
+                state = _correlated_result(validator, self.route, approval, approval["version"], reply)
+
+        selection = {"patient_id": patient_id, "mode": approval["mode"]}
+        if selection["mode"] == "link_existing":
+            selection["ehr_patient_id"] = approval["subject"]["ehr_patient"]["value"]
+        current = self._projection(selection)
+        self._recovery_admission(actor, patient_id)
+        chart = digest = None
+        if state == "active":
+            # A competing receipt or revocation can arrive during lookup.
+            # Check before reading the chart and again at the guarded write.
+            with self.journal.transaction():
+                pending = self.journal.current_approval(approval, actor)["state"] == "pending"
+            if pending:
+                chart = self._chart(selection)
+                digest = self._fingerprint(selection, *current, chart)
+        with self.journal.transaction():
+            self._verify_recovery(actor, selection, chart, digest)
+            return self.journal.reconcile(approval, actor, reply, state, digest)

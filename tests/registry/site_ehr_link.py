@@ -207,7 +207,7 @@ def _seed_staff(route):
                capability=capability, active=1).name for capability in ("patient.read", "patient.ehr.link")
     ]
     ids = [patients.create_patient(practice, location, registration(synthetic_legal_name()))["patient_id"]
-           for location in (office, "elsewhere", office)]
+           for location in (office, "elsewhere", office, office)]
     audit.initialize_practice_anchor(practice)
     frappe.db.commit()
     return binding.name, grants, ids
@@ -419,6 +419,70 @@ def _changed_during_exchange(site, options, patient_id):
     assert len(peer.requests) == before + 1 and journal.latest_attempt(route, patient_id) == approval
 
 
+def _changed_chart(options, patient):
+    from open_practice.registry import ehr_staff
+
+    peer = options["peer"]
+    peer.patients["OC-EDIT"] = dict(peer.patients["OC-1"], id="OC-EDIT")
+    selection = dict(patient_id=patient, mode="link_existing", ehr_patient_id="OC-EDIT")
+    consent = dict(comparison=ehr_staff.preview(selection, **options)["comparison"], confirmed=True)
+    exchange = peer.exchange
+
+    def lost(message, **kwargs):
+        exchange(message, **kwargs)
+        peer.patients["OC-EDIT"]["revision"] = "rev-2"
+        raise TimeoutError()
+
+    with patch.object(peer, "exchange", lost), TestCase().assertRaises(TimeoutError):
+        ehr_staff.confirm(consent, **options)
+
+
+def _recover_after_change(site, options, config, staff, grant, changed, chart_changed, report):
+    from open_practice.registry import audit, ehr_staff
+
+    peer, route = options["peer"], options["route"]
+    before = len(peer.requests)
+    messages = peer.requests[-2:]
+    assert [message["payload"]["mode"] for message in messages] == ["create_new", "link_existing"]
+    lookup = peer.read_result
+
+    def revoked(*args):
+        _other_connection(site, lambda: frappe.db.set_value("Registry Staff Grant", grant, "active", 0))
+        return lookup(*args)
+
+    with site("practice"), patch.dict(frappe.conf, **config), patch.object(peer, "exchange", side_effect=AssertionError):
+        _request()
+        journal = SiteLinkJournal(route, key=options["key"])
+        with patch.object(peer, "read_result", revoked), TestCase().assertRaises(frappe.PermissionError):
+            ehr_staff.reconcile(dict(patient_id=changed), **options)
+        assert journal.latest_attempt(route, changed)["pending"] and journal.receipt(messages[0]["link_id"]) is None
+        frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+        frappe.db.commit()
+
+        for patient, sent in zip((changed, chart_changed), messages, strict=True):
+            with patch.object(peer, "read_result", wraps=lookup) as replay:
+                held = ehr_staff.reconcile(dict(patient_id=patient), **options)
+                replay.assert_called_once_with(patient, sent["link_id"], sent["message_id"])
+            assert held == dict(link_id=sent["link_id"], status="comparison_required")
+            row = journal.entry(sent["link_id"])
+            original = peer.replies[sent["message_id"]][1]
+            assert row["actor"] == staff and row["version"] == 1 and row["subject"] == sent["subject"]
+            assert row["result_id"] == original["message_id"] and row["target"] == original["subject"]["ehr_patient"]
+            assert row["peer_result"] == "linked"
+
+    with site("practice"), patch.dict(frappe.conf, **config), patch.object(peer, "exchange", side_effect=AssertionError):
+        _request()
+        with patch.object(peer, "read_result", side_effect=AssertionError):
+            for patient, sent in zip((changed, chart_changed), messages, strict=True):
+                receipt = ehr_staff.reconcile(dict(patient_id=patient), **options)
+                assert receipt == dict(link_id=sent["link_id"], status="comparison_required")
+        assert len(peer.requests) == before
+        assert not frappe.db.count("OpenPractice Billing Case") and not frappe.db.count("OpenPractice Claim Batch")
+        report("site-recovery", patient_edit="comparison_required", chart_edit="comparison_required",
+               correlated_results=2, revoked_during_lookup_held=True, redispatches=0, reopened=2, billing_cases=0,
+               claim_batches=0, audit_events=audit.verify_practice(route.practice_id))
+
+
 def _registry(site, trial, key, report):
     from open_practice.registry import audit, ehr_staff
 
@@ -429,7 +493,7 @@ def _registry(site, trial, key, report):
     with TemporaryDirectory() as directory:
         config = dict(registry_audit_key=token_bytes(32).hex(), registry_audit_anchor_dir=directory)
         with site("practice"), patch.dict(frappe.conf, **config):
-            staff, grants, (patient, other, changed) = _seed_staff(route)
+            staff, grants, (patient, other, changed, chart_changed) = _seed_staff(route)
             selection = dict(patient_id=patient, mode="link_existing", ehr_patient_id="OC-STAFF")
             _authorize_cases(options, grants, selection, other)
             _effective_and_audit(options, selection)
@@ -456,6 +520,10 @@ def _registry(site, trial, key, report):
                    audit_events=sequence, distinct_audit_targets=2, dated_activation=True, independent_edits=True,
                    revoked_grant_held=True, caller_savepoint_preserved=True,
                    removal_blocked=["active", "pending"], billing_cases=0, claim_batches=0)
+        with site("practice"), patch.dict(frappe.conf, **config):
+            _request()
+            _changed_chart(options, chart_changed)
+        _recover_after_change(site, options, config, staff, grants[1], changed, chart_changed, report)
 
 
 if __name__ == "__main__":

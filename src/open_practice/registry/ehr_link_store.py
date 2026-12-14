@@ -155,7 +155,7 @@ class SiteLinkJournal:
         self._guard()
         return self._latest(patient_id)
 
-    def _latest(self, patient_id):
+    def _latest_row(self, patient_id):
         self.cursor.execute(
             "SELECT link_id FROM ehr_patient_link WHERE pair=%s AND patient_key=%s ORDER BY seq DESC LIMIT 1",
             (self.pair, self._index("patient", patient_id)),
@@ -165,18 +165,27 @@ class SiteLinkJournal:
             return None
         row = self.entry(match[0])
         _check(row and row["patient"] == patient_id)
+        return row
+
+    def _latest(self, patient_id):
+        row = self._latest_row(patient_id)
+        if row is None:
+            return None
         return {**{k: row[k] for k in ("link_id", "message_id", "issued_at", "binding")},
-                "pending": row["state"] == "pending"}
+                "pending": row["state"] == "pending",
+                "held": row["state"] in ("comparison_required", "identity_review")}
 
     def approve(self, sent, actor, digest, ehr_issuer, binding):
         _check(self.locked)
         _check(actor.practice_id == self.route.practice_id and actor.office_id == self.route.office_id
                and ehr_issuer == self.route.ehr_issuer and sent["issuer"] == self.route.practice_issuer)
+        self._require_reservations()
         patient = sent["subject"]["openpractice_patient"]["value"]
         row = dict(route=asdict(self.route), patient=patient, link_id=sent["link_id"],
                    channel=self.channel, site=self.site,
                    message_id=sent["message_id"], issued_at=sent["issued_at"], binding=binding,
                    comparison=digest, actor=actor.roster_id, confirmed_at=_now(), state="pending",
+                   subject=sent["subject"], signer=self._index("signer", asdict(actor)),
                    mode=sent["payload"]["mode"], version=sent["payload"]["demographic_version"])
         self.cursor.execute(
             "INSERT INTO ehr_patient_link(pair,patient_key,link_id,request_id,state,evidence) "
@@ -195,12 +204,14 @@ class SiteLinkJournal:
         self.cursor.execute("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (self.channel, link_id))
         return bool(self.cursor.fetchone())
 
-    def receipt(self, link_id):
+    def receipt(self, link_id, *, reply=None):
         if self.cursor is not None:
             # Serialize matching retries before deciding a receipt is absent.
             self._guard()
         row = self.entry(link_id)
         if row and row["state"] not in ("pending", "revision_rejected"):
+            if reply is not None and row["state"] != "revoked":
+                _check(row.get("reply_digest") == self._index("result", reply))
             return {"link_id": link_id, "status": row["state"]}
         return None
 
@@ -222,14 +233,39 @@ class SiteLinkJournal:
         row["state"] = "revision_rejected"
         self._finish(row)
 
+    def _require_reservations(self):
+        # A partial restore must not silently turn an outstanding hold into
+        # permission to claim a chart. Released reservations may be absent.
+        self.cursor.execute(
+            "SELECT 1 FROM ehr_patient_link l LEFT JOIN ehr_patient_link_hold h ON h.link_id=l.link_id "
+            "LEFT JOIN ehr_revoked r ON r.pair=%s AND r.uid=l.link_id "
+            "WHERE l.pair=%s AND l.state='comparison_required' AND h.link_id IS NULL AND r.uid IS NULL LIMIT 1",
+            (self.channel, self.pair),
+        )
+        _check(not self.cursor.fetchone())
+
+    def _held_target(self, target_key):
+        # The peer may already have an active link while a fresh comparison
+        # is required here. Reserve the chart without granting active access.
+        self._require_reservations()
+        self.cursor.execute("SELECT link_id FROM ehr_patient_link_hold WHERE target_key=%s", (target_key,))
+        held = self.cursor.fetchone()
+        if not held:
+            return False
+        if not self._revoked(held[0]):
+            return True
+        self.cursor.execute("DELETE FROM ehr_patient_link_hold WHERE target_key=%s AND link_id=%s", (target_key, held[0]))
+        return False
+
     def _conflicts(self, patient_key, target_key):
         self.cursor.execute(
             "SELECT link_id,active_target FROM ehr_patient_link WHERE pair=%s "
             "AND (active_target=%s OR active_patient=%s)",
             (self.pair, target_key, patient_key),
         )
-        active = set()
-        for uid, target in self.cursor.fetchall():
+        rows = self.cursor.fetchall()
+        active = {target_key} if self._held_target(target_key) else set()
+        for uid, target in rows:
             if self._revoked(uid):
                 # Keep the original decision, releasing only its unique slots.
                 self.cursor.execute(
@@ -240,7 +276,33 @@ class SiteLinkJournal:
                 active.add(target)
         return active
 
-    def record(self, sent, reply, state):
+    def recovery_reference(self, patient_id, actor):
+        """Recover only a signed decision in the current pair, office and patient."""
+        self._guard()
+        row = self._latest_row(patient_id)
+        _check(row is not None)
+        _check(row.get("signer") == self._index("signer", asdict(actor))
+               and row["actor"] == actor.roster_id and row["state"] != "revision_rejected")
+        # Older approvals did not preserve the original comparison target.
+        # Never substitute a caller-supplied or currently displayed chart.
+        _check("subject" in row and (row["mode"] != "link_existing" or "ehr_patient" in row["subject"]))
+        return row
+
+    def current_approval(self, approval, actor):
+        current = self.recovery_reference(approval["patient"], actor)
+        _check(current["link_id"] == approval["link_id"] and current["binding"] == approval["binding"])
+        return current
+
+    def reconcile(self, approval, actor, reply, state, comparison):
+        current = self.current_approval(approval, actor)
+        if current["state"] != "pending":
+            return self.receipt(current["link_id"], reply=reply)
+        _check(approval["state"] == "pending")
+        if reply is None:
+            return {"link_id": current["link_id"], "status": "pending"}
+        return self.record(current, reply, state, recovered=True, comparison=comparison)
+
+    def record(self, sent, reply, state, *, recovered=False, comparison=None):
         _check(self.locked)
         row = self.entry(sent["link_id"])
         _check(row and row["state"] == "pending" and row["message_id"] == sent["message_id"])
@@ -250,6 +312,7 @@ class SiteLinkJournal:
         target = reply["subject"].get("ehr_patient")
         payload = reply["payload"]
         row.update(state=state, result_id=reply["message_id"], target=target,
+                   reply_digest=self._index("result", reply), peer_result=payload["result"], recovered=recovered,
                    resolver="ehr" if state == "identity_review" else None, review_id=payload.get("review_id"),
                    reason=payload.get("review_reason") or payload.get("refuse_reason"))
         target_key = self._index("target", target)
@@ -260,5 +323,10 @@ class SiteLinkJournal:
                 duplicate = target_key in conflicts
                 row.update(state="identity_review", resolver="openpractice", review_id=str(uuid4()),
                            reason="second_active_link_same_issuer" if duplicate else "issuer_value_active_elsewhere")
+            elif recovered and comparison != row["comparison"]:
+                self.cursor.execute(
+                    "INSERT INTO ehr_patient_link_hold(target_key,link_id) VALUES(%s,%s)", (target_key, row["link_id"]),
+                )
+                row.update(state="comparison_required", reason="comparison_changed")
         self._finish(row, result_key, target_key)
         return self.receipt(row["link_id"])

@@ -44,7 +44,7 @@ class NativeJournalTests(TestCase):
         db = sqlite3.connect(self.path)
         self.addCleanup(db.close)
         self.db = db
-        for name in ("patient_link_guard", "patient_link", "revoked"):
+        for name in ("patient_link_guard", "patient_link", "patient_link_hold", "revoked"):
             ddl = _EXTRA[name].replace("BIGINT AUTO_INCREMENT", "INTEGER").replace(",\n        KEY(pair,patient_key,seq)", "")
             db.execute(f"CREATE TABLE ehr_{name} ({ddl})")
         self.peer = self.trial.chart
@@ -262,6 +262,298 @@ class NativeJournalTests(TestCase):
         self.db.commit()
         with self.assertRaises(EhrRefusal):
             self.journal.receipt(uid)
+
+    def _lost_reply(self):
+        exchange = self.peer.exchange
+
+        def lost(*args, **kwargs):
+            exchange(*args, **kwargs)
+            raise TimeoutError()
+
+        with patch.object(self.peer, "exchange", lost), self.assertRaises(TimeoutError):
+            self.service.confirm(self.compare())
+        self.open_site()
+        self.enterContext(patch.object(self.peer, "exchange", side_effect=AssertionError("unexpected dispatch")))
+        sent, = self.peer.requests
+        return sent
+
+    def _recover(self):
+        return self.service.reconcile({"patient_id": "patient-1"})
+
+    def test_recover_exact_original_result_while_only_sending_identifiers(self):
+        sent = self._lost_reply()
+        read = self.peer.read_result
+        with patch.object(self.peer, "read_result", wraps=read) as replay:
+            receipt = self._recover()
+            self.assertEqual(receipt, dict(link_id=sent["link_id"], status="active"))
+            self.open_site()
+            self.assertEqual(self._recover(), receipt)
+            replay.assert_called_once_with("patient-1", sent["link_id"], sent["message_id"])
+        row = self.journal.entry(receipt["link_id"])
+        self.assertEqual(row["subject"], sent["subject"])
+        self.assertEqual(row["result_id"], self.peer.replies[sent["message_id"]][1]["message_id"])
+        self.assertNotIn("snapshot", row)
+        self.assertNotIn("OC-1", str(self.db.execute("SELECT * FROM ehr_patient_link").fetchall()))
+
+    def _held(self, sent):
+        receipt = self._recover()
+        self.assertEqual(receipt, dict(link_id=sent["link_id"], status="comparison_required"))
+        self.open_site()
+        with patch.object(self.peer, "read_result", side_effect=AssertionError):
+            self.assertEqual(self._recover(), receipt)
+        row = self.journal.entry(sent["link_id"])
+        self.assertEqual(row["message_id"], sent["message_id"])
+        self.assertEqual(row["peer_result"], "linked")
+        self.assertEqual(row["actor"], self.trial.grant.roster_id)
+        self.assertEqual(row["target"], sent["subject"]["ehr_patient"])
+        self.assertEqual(row["version"], 1)
+        slots = self.db.execute("SELECT active_patient,active_target FROM ehr_patient_link").fetchall()
+        self.assertEqual(slots, [(None, None)])
+        with self.assertRaisesRegex(ApiFault, "action_held"):
+            self.compare()
+        with self.assertRaisesRegex(ApiFault, "action_held"):
+            self.service.preview(dict(patient_id="patient-1", mode="create_new"))
+
+    def test_edited_patient_keeps_original_approval_and_result_on_hold(self):
+        sent = self._lost_reply()
+        self.trial.patients["patient-1"].update(preferred_name="Synthetic-Edit", revision="revision-b")
+        self.trial.version += 1
+        self._held(sent)
+
+    def test_chart_revision_change_holds_even_if_display_fields_match(self):
+        sent = self._lost_reply()
+        self.peer.patients["OC-1"]["revision"] = "rev-2"
+        self._held(sent)
+
+    def test_missing_or_unavailable_replay_keeps_approval_pending(self):
+        sent = self._lost_reply()
+        uid = sent["link_id"]
+        with patch.object(self.peer, "read_result", return_value=None):
+            self.assertEqual(self._recover(), dict(link_id=uid, status="pending"))
+        with patch.object(self.peer, "read_result", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self._recover()
+        with patch.object(self.peer, "read_result", None), self.assertRaises(EhrRefusal):
+            self._recover()
+        self.assertIsNone(self.journal.receipt(uid))
+        self.assertEqual(self._recover()["status"], "active")
+
+    def test_recovery_cannot_retarget_or_accept_a_different_request_or_version(self):
+        sent = self._lost_reply()
+        reply = self.peer.replies[sent["message_id"]][1]
+        sub = reply["subject"]
+        for changes in (
+            dict(issuer="wrong-issuer"), dict(link_id=str(uuid4())), dict(correlation_id=str(uuid4())),
+            dict(message_id=sent["message_id"]), dict(payload=dict(result="linked", applied_version=2)),
+            dict(subject=dict(sub, ehr_patient=dict(sub["ehr_patient"], value="OC-OTHER"))),
+            dict(subject=dict(sub, openpractice_patient=dict(sub["openpractice_patient"], value="other"))),
+        ):
+            with self.subTest(changed=list(changes)), patch.object(self.peer, "read_result", return_value=dict(reply, **changes)):
+                with self.assertRaises(EhrRefusal):
+                    self._recover()
+                self.assertIsNone(self.journal.receipt(sent["link_id"]))
+        self.assertEqual(self._recover()["status"], "active")
+
+    def test_lookup_is_restricted_to_the_approved_signer_and_server_selection(self):
+        self._lost_reply()
+        with patch.object(self.peer, "read_result", side_effect=AssertionError):
+            for field in ("subject", "ehr_patient_id", "link_id", "reply", "issuer", "actor"):
+                with self.assertRaises(ApiFault):
+                    self.service.reconcile({"patient_id": "patient-1", field: "arbitrary"})
+            self.trial.grant = replace(self.trial.grant, party_id="different-signer")
+            with self.assertRaises(EhrRefusal):
+                self._recover()
+
+    def test_legacy_approval_without_selected_subject_fails_closed(self):
+        sent = self._lost_reply()
+        row = self.journal.entry(sent["link_id"])
+        row.pop("subject")
+        self.db.execute("UPDATE ehr_patient_link SET evidence=?", (self.journal._seal(row),))
+        self.db.commit()
+        with patch.object(self.peer, "read_result", side_effect=AssertionError), self.assertRaises(EhrRefusal):
+            self._recover()
+        self.assertIsNone(self.journal.receipt(sent["link_id"]))
+
+    def test_revocation_during_lookup_wins_even_if_original_result_succeeded(self):
+        sent = self._lost_reply()
+        read = self.peer.read_result
+
+        def revoke(*args):
+            self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, sent["link_id"], 1))
+            self.db.commit()
+            return read(*args)
+
+        with patch.object(self.peer, "read_result", revoke), patch.object(self.peer, "demographics", side_effect=AssertionError):
+            self.assertEqual(self._recover()["status"], "revoked")
+        self.assertNotIn("result_id", self.journal.entry(sent["link_id"]))
+
+    def test_peer_review_keeps_its_original_resolver_and_cannot_be_replaced(self):
+        self.peer.patients["OC-1"]["birth_date"] = None
+        sent = self._lost_reply()
+        self.assertEqual(self._recover()["status"], "identity_review")
+        row = self.journal.entry(sent["link_id"])
+        self.assertEqual(row["resolver"], "ehr")
+        self.assertEqual(row["review_id"], self.peer.replies[sent["message_id"]][1]["payload"]["review_id"])
+        with self.assertRaisesRegex(ApiFault, "action_held"):
+            self.compare()
+
+    def test_correlated_refusal_allows_a_new_comparison(self):
+        sent = self._lost_reply()
+        reply = self.peer.replies[sent["message_id"]][1]
+        refused = dict(reply, payload=dict(result="refused", refuse_reason="schema_invalid"))
+        with patch.object(self.peer, "read_result", return_value=refused):
+            self.assertEqual(self._recover()["status"], "refused")
+        self.assertTrue(self.compare()["comparison"])
+        self.assertEqual(len(self.peer.requests), 1)
+
+    def test_recovery_rolls_back_and_reopens_with_the_same_approval(self):
+        sent = self._lost_reply()
+        finish = self.journal._finish
+
+        def stop(*args):
+            finish(*args)
+            raise RuntimeError()
+
+        with patch.object(self.journal, "_finish", stop), self.assertRaises(RuntimeError):
+            self._recover()
+        self.open_site()
+        self.assertIsNone(self.journal.receipt(sent["link_id"]))
+        self.assertEqual(self._recover()["status"], "active")
+
+    def test_unresolved_peer_link_reserves_the_target_until_revoked(self):
+        sent = self._lost_reply()
+        self.peer.patients["OC-1"]["revision"] = "rev-2"
+        self._held(sent)
+        self.trial.patients["p2"] = dict(self.trial.patients["patient-1"], patient_id="p2")
+        self.service = self.trial.service(ChartDouble(self.route.ehr_issuer, self.trial.schema))
+        other = self.service.confirm(self.compare("p2"))
+        self.assertEqual(other["status"], "identity_review")
+        row = self.journal.entry(other["link_id"])
+        self.assertEqual((row["resolver"], row["reason"]), ("openpractice", "second_active_link_same_issuer"))
+        self.db.execute("INSERT INTO ehr_revoked VALUES (?,?,?)", (self.journal.channel, sent["link_id"], 1))
+        self.db.commit()
+        self.trial.patients["p3"] = dict(self.trial.patients["patient-1"], patient_id="p3")
+        self.service = self.trial.service(ChartDouble(self.route.ehr_issuer, self.trial.schema))
+        self.assertEqual(self.service.confirm(self.compare("p3"))["status"], "active")
+        self.assertEqual(self.journal.receipt(sent["link_id"])["status"], "revoked")
+
+    def test_inactive_or_moved_patient_is_denied_before_looking_up_a_result(self):
+        self._lost_reply()
+        with patch.object(self.peer, "read_result", side_effect=AssertionError):
+            for change in (dict(active=False), dict(office_id="elsewhere")):
+                with patch.dict(self.trial.patients["patient-1"], change), self.assertRaises(PermissionError):
+                    self._recover()
+
+    def test_change_during_chart_read_keeps_approval_pending(self):
+        sent = self._lost_reply()
+        read = self.peer.demographics
+
+        def change(*args):
+            self.trial.version += 1
+            return read(*args)
+
+        with patch.object(self.peer, "demographics", change), self.assertRaisesRegex(ApiFault, "refresh_search"):
+            self._recover()
+        self.assertIsNone(self.journal.receipt(sent["link_id"]))
+        self._held(sent)
+
+    def test_cached_reply_is_frozen_before_subsequent_peer_calls(self):
+        sent = self._lost_reply()
+        cached = self.peer.replies[sent["message_id"]][1]
+        read = self.peer.demographics
+
+        def change(*args):
+            cached["subject"]["ehr_patient"]["value"] = "OC-OTHER"
+            return read(*args)
+
+        with patch.object(self.peer, "read_result", return_value=cached), patch.object(self.peer, "demographics", change):
+            self.assertEqual(self._recover()["status"], "active")
+        self.assertEqual(self.journal.entry(sent["link_id"])["target"], sent["subject"]["ehr_patient"])
+
+    def _competing_confirmation(self, *, disagree=False):
+        ticket = self.compare()
+        lookup = self.peer.read_result
+        with patch.object(self.peer, "exchange", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.service.confirm(ticket)
+        signer = self.service
+        self.open_site()
+
+        def raced(*args):
+            signer.confirm(ticket)
+            result = lookup(*args)
+            return dict(result, payload=dict(result="refused", refuse_reason="schema_invalid")) if disagree else result
+
+        with patch.object(self.peer, "read_result", raced):
+            return self._recover()
+
+    def test_matching_concurrent_confirmation_cannot_unblock_a_review(self):
+        self.peer.patients["OC-1"]["birth_date"] = None
+        self.assertEqual(self._competing_confirmation()["status"], "identity_review")
+        with self.assertRaisesRegex(ApiFault, "action_held"):
+            self.compare()
+        self.assertEqual(len(self.peer.requests), 1)
+
+    def test_divergent_recovery_is_rejected_after_confirmation_wins(self):
+        with self.assertRaises(EhrRefusal):
+            self._competing_confirmation(disagree=True)
+        self.assertEqual(self._recover()["status"], "active")
+
+    def test_divergent_confirmation_is_rejected_after_recovery_wins(self):
+        ticket = self.compare()
+        signer = self.service
+        self.open_site()
+        exchange = self.peer.exchange
+
+        def raced(*args, **kwargs):
+            result = exchange(*args, **kwargs)
+            self.assertEqual(self._recover()["status"], "active")
+            return dict(result, payload=dict(result="refused", refuse_reason="schema_invalid"))
+
+        with patch.object(self.peer, "exchange", raced), self.assertRaises(EhrRefusal):
+            signer.confirm(ticket)
+        self.assertEqual(self._recover()["status"], "active")
+
+    def test_chart_change_during_last_admission_blocks_activation(self):
+        sent = self._lost_reply()
+        access = self.peer.access
+        calls = []
+
+        def change(patient):
+            calls.append(patient)
+            if len(calls) == 3:
+                self.peer.patients["OC-1"]["revision"] = "rev-2"
+            return access(patient)
+
+        with patch.object(self.peer, "access", change):
+            self.assertEqual(self._recover(), dict(link_id=sent["link_id"], status="comparison_required"))
+        self.assertEqual(len(calls), 3)
+
+    def test_loss_of_grant_during_admission_prevents_further_reads(self):
+        sent = self._lost_reply()
+        access = self.peer.access
+
+        def revoke(patient):
+            self.trial.grant = replace(self.trial.grant, active=False)
+            return access(patient)
+
+        with patch.object(self.peer, "access", revoke), patch.object(self.peer, "read_result", side_effect=AssertionError):
+            with self.assertRaises(PermissionError):
+                self._recover()
+        self.assertIsNone(self.journal.receipt(sent["link_id"]))
+
+    def test_partial_restore_of_held_target_cannot_allow_a_second_claim(self):
+        sent = self._lost_reply()
+        self.peer.patients["OC-1"]["revision"] = "rev-2"
+        self._held(sent)
+        self.db.execute("DELETE FROM ehr_patient_link_hold")
+        self.db.commit()
+        self.open_site()
+        self.trial.patients["p2"] = dict(self.trial.patients["patient-1"], patient_id="p2")
+        independent = ChartDouble(self.route.ehr_issuer, self.trial.schema)
+        self.service = self.trial.service(independent)
+        with self.assertRaises(EhrRefusal):
+            self.service.confirm(self.compare("p2"))
+        self.assertEqual(independent.requests, [])
+        self.assertEqual(self.journal.receipt(sent["link_id"])["status"], "comparison_required")
 
     def test_office_cannot_reuse_the_same_key_on_another_site(self):
         uid = self.service.confirm(self.compare())["link_id"]

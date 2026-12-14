@@ -431,20 +431,28 @@ class ExplicitLinkTests(TestCase):
             ("name", "Another Person", "demographics_disagree"),
             ("birth_date", "1990-04-08", "demographics_disagree"),
         ):
+            patient = f"patient-{len(self.peer.requests) + 1}"
+            self.trial.patients[patient] = dict(self.trial.patients["patient-1"], patient_id=patient)
+            self.selection["patient_id"] = patient
             with patch.dict(self.peer.patients["OC-1"], {field: value}):
                 before = deepcopy(self.peer.patients), deepcopy(self.trial.patients)
                 result = self.confirm(self.preview())
                 self.assertEqual(result["status"], "identity_review")
                 self.assertIsNone(self.trial.links.active(result["link_id"]))
                 self.assertEqual(self.trial.links.rows()[-1]["reason"], reason)
+                before_calls = len(self.peer.requests)
+                with self.assertRaisesRegex(ApiFault, "action_held"):
+                    self.preview()
+                self.assertEqual(len(self.peer.requests), before_calls)
                 self.assertEqual(before, (self.peer.patients, self.trial.patients))
         self.assertFalse(self.peer.links)
 
     def test_duplicate_target_is_held_for_the_side_that_detects_it(self):
         initial = self.confirm(self.preview())
-        self.trial.patients["patient-2"] = {**self.trial.patients["patient-1"], "patient_id": "patient-2"}
-        self.selection["patient_id"] = "patient-2"
         for resolver in ("ehr", "openpractice"):
+            patient = f"patient-{resolver}"
+            self.trial.patients[patient] = dict(self.trial.patients["patient-1"], patient_id=patient)
+            self.selection["patient_id"] = patient
             if resolver == "openpractice":
                 self.service = self.trial.service(ChartDouble("chart-test", SCHEMA))
             result = self.confirm(self.preview())

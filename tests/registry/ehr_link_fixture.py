@@ -112,7 +112,7 @@ class LinkJournal:
         """, (row["practice_issuer"], row["ehr_issuer"], row["ehr_namespace"], row["target"],
               row["practice_namespace"], row["patient"], row["target"])).fetchone()
 
-    def receipt(self, link_id):
+    def receipt(self, link_id, *, reply=None):
         row = self.db.execute("SELECT state FROM links WHERE link_id=?", (link_id,)).fetchone()
         return {"link_id": link_id, "status": row["state"]} if row else None
 
@@ -132,7 +132,9 @@ class LinkJournal:
         if route.practice_id in self.unresolved_legacy:
             raise EhrRefusal("version_content_conflict")
         return self.db.execute("""
-            SELECT t.link_id, a.message_id, t.issued_at, t.binding, l.link_id IS NULL AND NOT t.revision_rejected AS pending
+            SELECT t.link_id, a.message_id, t.issued_at, t.binding,
+                   l.link_id IS NULL AND NOT t.revision_rejected AS pending,
+                   l.state IN ('identity_review','comparison_required') AS held
             FROM link_attempts t JOIN approvals a USING(link_id) LEFT JOIN links l USING(link_id)
             WHERE t.practice_issuer=? AND t.patient=? AND t.ehr_issuer=?
             ORDER BY t.seq DESC LIMIT 1
@@ -292,6 +294,17 @@ class ChartDouble:
         # operation. A redelivery may already be waiting when the first commits.
         with self.exchange_lock:
             return self._exchange(message, if_match)
+
+    def read_result(self, patient_id, link_id, message_id):
+        """Simulate authenticated replay from the peer's existing results only."""
+        with self.exchange_lock:
+            if message_id not in self.replies:
+                return None
+            request, reply = self.replies[message_id]
+            if (request["link_id"] != link_id
+                    or request["subject"]["openpractice_patient"]["value"] != patient_id):
+                raise EhrRefusal()
+            return deepcopy(reply)
 
     def _exchange(self, message, if_match):
         validator = load_validator(self.schema, DIGEST)

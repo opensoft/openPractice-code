@@ -139,6 +139,19 @@ class _StaffLinks(PatientLinks):
         patient = self._locked_patient(patient_id)
         return patient, registry_snapshot(patient, practice_calendar_day(self.route.practice_id))
 
+    def _before_replay(self, approval):
+        from . import audit
+
+        self._locked_patient(approval["patient"])
+        audit.record_event(self.expected, action="patient.ehr.link.reconcile", request_id=uuid4().hex,
+                           subjects=[approval["patient"], approval["link_id"]])
+        audit.commit_and_anchor(self.route.practice_id)
+
+    def _verify_recovery(self, actor, selection, chart, digest):
+        # The staff comparison already rechecks the observed projection
+        # under lock. Do not open another audit transaction before commit.
+        self._verify_local(actor, selection["patient_id"])
+
     def _projection(self, selection):
         from . import audit
 
@@ -157,6 +170,9 @@ class _StaffLinks(PatientLinks):
     def _verify_comparison(self, actor, patient_id):
         # Admission rechecks the expected signer both here and after remote I/O.
         self._admit(patient_id)
+        self._verify_local(actor, patient_id)
+
+    def _verify_local(self, actor, patient_id):
         patient, snapshot = self._locked(patient_id)
         version = _version(self.db, self.tokens, patient, snapshot, read_only=True)
         if actor != self.expected or self.observed != (patient["revision"], version, snapshot):
@@ -188,3 +204,8 @@ def preview(request, *, route, peer, key):
 
 def confirm(request, *, route, peer, key):
     return _run(PatientLinks.confirm, request, route=route, peer=peer, key=key)
+
+
+def reconcile(request, *, route, peer, key):
+    """Read a stored result from the configured peer. Never accept a browser reply."""
+    return _run(PatientLinks.reconcile, request, route=route, peer=peer, key=key)

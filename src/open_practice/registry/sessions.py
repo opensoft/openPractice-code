@@ -254,9 +254,10 @@ def session_demand(payload, practice, request_id, *, prepared=None):
     def read(location, _day):
         if location != selected or not evidence:
             return None
-        if len(evidence) == 2:
-            return AdjacentRosters(*evidence)
-        return None if carry_in else evidence[0]
+        rosters, includes_previous = evidence
+        if carry_in and not includes_previous:
+            return None
+        return AdjacentRosters(rosters[0], rosters[1:]) if len(rosters) > 1 else rosters[0]
 
     report = staffing_report(bookings, day, read)
     subjects = set()

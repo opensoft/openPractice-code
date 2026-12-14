@@ -434,7 +434,9 @@ void main() {
       findsOneWidget,
     );
     expect(
-      find.textContaining('Unresolved attendance exceptions: 1'),
+      find.textContaining(
+        'Unresolved attendance exceptions: 1 across the full rosters checked',
+      ),
       findsOneWidget,
     );
     expect(find.text('No shortfall.'), findsNWidgets(2));

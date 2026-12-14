@@ -18,6 +18,7 @@ class CoverageRoute:
     site_name: str | None
     company: str
     series: tuple[str, ...]
+    includes_previous: bool
 
     def connected(self, db, source, *, for_update):
         if not source:
@@ -34,9 +35,11 @@ def _route(conf, practice, office, location, day):
     # The legacy Desk map is site-wide. Never infer a registry binding from it.
     config = conf["open_practice_registry_openhr"][practice]
     days = config["series"][office][location]
-    previous = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
-    series = (days[day], days[previous]) if previous in days else (days[day],)
-    if len(series) == 2 and series[0] == series[1]:
+    # A Mountain evening may already be the next native work date at the provider.
+    selected = date.fromisoformat(day)
+    previous, following = ((selected + timedelta(days=offset)).isoformat() for offset in (-1, 1))
+    series = (days[day], *(days[key] for key in (previous, following) if key in days))
+    if len(set(series)) != len(series):
         raise ValueError("Work dates require distinct series.")
     url = config["url"]
     site_name = config.get("site_name")
@@ -46,7 +49,9 @@ def _route(conf, practice, office, location, day):
     if not all(isinstance(value, str) and value.strip() == value and value
                for value in (*series, company, url, config["api_key"], config["api_secret"])):
         raise ValueError("Incomplete openHR configuration.")
-    return CoverageRoute(practice, office, location, day, url.rstrip("/"), site_name, company, series), config
+    return CoverageRoute(
+        practice, office, location, day, url.rstrip("/"), site_name, company, series, previous in days,
+    ), config
 
 
 def fetch(frappe, practice, office, location, day):
@@ -81,4 +86,4 @@ def current(frappe, prepared, practice, office, location, day):
         return None
     if route != prior or frappe.db.get_value(PRACTICE, practice, "setup_source", for_update=True) != source:
         return None
-    return evidence if route.connected(frappe.db, source, for_update=True) else None
+    return (evidence, route.includes_previous) if route.connected(frappe.db, source, for_update=True) else None

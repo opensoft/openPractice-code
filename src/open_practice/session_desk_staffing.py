@@ -112,11 +112,27 @@ def _half_hour_demand(intervals, period):
 
 class AdjacentRosters(NamedTuple):
     current: StaffScheduleEvidence
-    prior: StaffScheduleEvidence
+    others: tuple[StaffScheduleEvidence, ...]
 
 
-def _day_coverage(location, demand, period, rosters):
+def _adjacent_attendance_applies(adjacent, period):
+    if any(row.window.overlaps(period) for row in adjacent.current.assignments):
+        return True
+    attendance = adjacent.attendance
+    if attendance is None:
+        return False
+    if any(row.window.overlaps(period) for row in attendance.worked_intervals):
+        return True
+    # openHR reconciles historical shifts, even when a missing clock-out prevents a worked interval.
+    return bool(attendance.unresolved_exceptions) and any(
+        row.window.overlaps(period)
+        for snapshot in (adjacent.published, *adjacent.revisions) for row in snapshot.assignments
+    )
+
+
+def _day_coverage(location, demand, period, group):
     """Compare adjacent series without changing either published or confirmed history."""
+    rosters = (group.current, *group.others)
     for roster in rosters:
         if any(item.location != location for plan in (roster.published, *roster.revisions)
                for item in plan.assignments):
@@ -130,12 +146,8 @@ def _day_coverage(location, demand, period, rosters):
     def gaps(assignments):
         return _intervals(assignment_gaps(demand, assignments, period))
 
-    current, prior = rosters
-    reports = [current.attendance]
-    if any(a.window.overlaps(period) for a in prior.current.assignments) or (
-        prior.attendance and any(a.window.overlaps(period) for a in prior.attendance.worked_intervals)
-    ):
-        reports.append(prior.attendance)
+    reports = [group.current.attendance]
+    reports.extend(row.attendance for row in group.others if _adjacent_attendance_applies(row, period))
     approved = exceptions = None
     try:
         if all(report is not None for report in reports):

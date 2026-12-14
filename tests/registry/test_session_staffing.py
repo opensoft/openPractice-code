@@ -351,6 +351,28 @@ class RegistryStaffingTest(TestCase):
         clinic, = [row for row in result["result"]["locations"] if row["location"] == "clinic"]
         self.assertEqual(clinic["coverage"]["approved"][0]["staff_minutes"], 2)
 
+    def test_next_native_work_date_covers_evening_mountain_visit(self):
+        from dataclasses import replace
+        from datetime import datetime
+        from open_practice.staff_schedule_provider import StaffScheduleEvidence
+        from open_practice.staffing_variance import ApprovedAttendance, TimeWindow
+
+        self.book(patient_id="evening", time="18:10", visit_type=PROCEDURE_VISIT)
+        self.configure_hr()
+        self.config["series"]["office"]["clinic"]["2026-12-15"] = "following"
+        evening = TimeWindow(datetime.fromisoformat("2026-12-15T01:00+00:00"),
+                             datetime.fromisoformat("2026-12-15T02:00+00:00"))
+        assignment = replace(self.confirmed.published.assignments[0], staff_id="evening-rn", window=evening)
+        roster = replace(self.confirmed.published, reference="following-published", assignments=(assignment,))
+        worked = ApprovedAttendance(roster.reference, (assignment,))
+        following = StaffScheduleEvidence(roster, (), worked, ())
+        self.reader.get_staffing.side_effect = [self.confirmed, following]
+        result = self.check_hr()
+        self.assertEqual(result["published"], [])
+        self.assertEqual(result["revised"], [])
+        gap, = result["approved"]
+        self.assertEqual((gap["starts_at"][11:16], gap["staff_minutes"]), ("09:10", 2))
+
     def test_overnight_staffing_covers_a_new_visit_and_previous_day_carry_in(self):
         from dataclasses import replace
         from datetime import datetime
@@ -387,6 +409,24 @@ class RegistryStaffingTest(TestCase):
         gap, = result["approved"]
         self.assertEqual((gap["starts_at"][11:16], gap["staff_minutes"]), ("09:10", 2))
         self.assertEqual([call.args[0] for call in self.reader.get_staffing.call_args_list], ["series-1", "previous"])
+        self.reader.get_staffing.side_effect = [self.pending, previous]
+        pending = coverage()
+        self.assertEqual(pending["published"], [])
+        gap, = pending["revised"]
+        self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["headcount"],
+                          gap["staff_minutes"], gap["affected_visits"]), ("09:10", "09:20", 1, 10, 2))
+        self.assertIsNone(pending["approved"])
+        # The provider reports exceptions for a whole reconciliation, without clock bounds.
+        unresolved = replace(worked, unresolved_exceptions=("prior-day-shift",))
+        self.reader.get_staffing.side_effect = [self.confirmed, replace(previous, attendance=unresolved)]
+        result = coverage()
+        self.assertEqual(result["unresolved_attendance_exceptions"], 1)
+        self.assertEqual(result["approved"][0]["staff_minutes"], 2)
+        removed = replace(roster, reference="removed-overnight", assignments=())
+        report = ApprovedAttendance(removed.reference, (), ("missing-clock-out",))
+        historical = replace(previous, revisions=(removed,), attendance=report)
+        self.reader.get_staffing.side_effect = [self.confirmed, historical]
+        self.assertEqual(coverage()["unresolved_attendance_exceptions"], 1)
         self.reader.get_staffing.side_effect = [self.confirmed, replace(previous, attendance=None)]
         self.assertIsNone(coverage()["approved"])
         self.reader.get_staffing.side_effect = [self.confirmed, self.confirmed]

@@ -254,7 +254,9 @@ class _StaffingDemandState extends State<StaffingDemand> {
             const SizedBox(height: 8),
           ],
           if (exceptions != null && exceptions > 0)
-            Text('Unresolved attendance exceptions: $exceptions'),
+            Text(
+              'Unresolved attendance exceptions: $exceptions across the full rosters checked, including any prior work date.',
+            ),
         ] else if (_checked == location && _busy)
           const Text('Checking openHR…')
         else if (_checked == location && _error != null)

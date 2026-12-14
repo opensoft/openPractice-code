@@ -88,12 +88,14 @@ class SyntheticOdoo:
                 self.wfile.write(body)
 
             def do_POST(self):
+                # Read the full request before replying, even when the synthetic API rejects it.
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if (self.headers.get("Authorization") != "Bearer synthetic-odoo-key"
                         or self.headers.get("X-Odoo-Database") != DATABASE):
                     return self.respond(401, {})
                 if api.http_status != 200:
                     return self.respond(api.http_status, {"name": "synthetic failure"})
-                query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                query = json.loads(body)
                 api.requests.append((self.path, query))
                 if (query["context"] != {"allowed_company_ids": [COMPANY], "active_test": False}
                         or query["load"] is not None or query["order"] != "id ASC"):

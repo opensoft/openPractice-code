@@ -86,9 +86,9 @@ class CompanyConnector:
         except (URLError, OSError, HTTPException, ValueError, KeyError, TypeError) as error:
             raise CompanyUnavailable("The openHR request could not be verified.") from error
 
-    def _find_request(self, request_id, *, timeout=REQUEST_TIMEOUT):
+    def _lookup(self, field, value, *, timeout=REQUEST_TIMEOUT):
         query = urlencode({
-            "filters": json.dumps([[REQUEST_FIELD, "=", request_id]]),
+            "filters": json.dumps([[field, "=", value]]),
             "fields": json.dumps(["name", "is_group", REQUEST_FIELD]),
             "limit_page_length": 2,
         })
@@ -99,7 +99,14 @@ class CompanyConnector:
             return None
         if len(rows) != 1:
             raise CompanyConflict("The Company request has conflicting results.")
-        row = rows[0]
+        if not isinstance(rows[0], dict):
+            raise CompanyUnavailable("Unexpected Company lookup result.")
+        return rows[0]
+
+    def _find_request(self, request_id, *, timeout=REQUEST_TIMEOUT):
+        row = self._lookup(REQUEST_FIELD, request_id, timeout=timeout)
+        if row is None:
+            return None
         name = _company_id(row)
         if row.get(REQUEST_FIELD) != request_id or row.get("is_group") != 0:
             raise CompanyConflict("The Company request has conflicting results.")
@@ -133,6 +140,11 @@ class CompanyConnector:
 
     def link(self, company_id, request_id):
         row = self._request("/" + quote(company_id, safe=""))
+        # Frappe can omit a null custom field from a document. Request that column
+        # explicitly for this exact ID before treating an existing Company as unassigned.
+        if (isinstance(row, dict) and row.get("name") == company_id
+                and row.get("is_group") == 0 and REQUEST_FIELD not in row):
+            row = self._lookup("name", company_id)
         if _company_id(row, linking=True) != company_id or row.get("is_group") != 0:
             raise CompanyConflict("Select an operating Company on this openHR site.")
         if row.get(REQUEST_FIELD) not in (None, "", request_id):

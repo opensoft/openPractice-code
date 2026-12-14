@@ -114,7 +114,7 @@ class CompanyConnectorTest(unittest.TestCase):
 
     def test_incomplete_link_response_is_unresolved(self):
         for response in (
-            None, [], "incomplete", {"is_group": 0}, {"name": COMPANY, "is_group": 0},
+            None, [], "incomplete", {"is_group": 0},
             {"name": COMPANY, REQUEST_FIELD: None},
             *[{"name": COMPANY, REQUEST_FIELD: None, "is_group": flag} for flag in (None, "", {}, 2, 0.0)],
             *[{"name": COMPANY, REQUEST_FIELD: owner, "is_group": 0} for owner in (7, " ")],
@@ -136,6 +136,34 @@ class CompanyConnectorTest(unittest.TestCase):
                 mark.assert_not_called()
                 self.connector._request.assert_called_once()
 
+    def test_link_verifies_an_omitted_custom_field_by_exact_company_id(self):
+        partial = {"name": COMPANY, "is_group": 0}
+        for rows, error in (
+            ([{**partial, REQUEST_FIELD: None}], None),
+            ([{**partial, REQUEST_FIELD: REQUEST_ID}], None),
+            ([{**partial, REQUEST_FIELD: "different"}], CompanyConflict),
+            ([{**partial, REQUEST_FIELD: None, "name": "Another Company"}], CompanyConflict),
+            ([{**partial, REQUEST_FIELD: None, "is_group": 1}], CompanyConflict),
+            ([], CompanyUnavailable),
+            ([partial], CompanyUnavailable),
+            ([None], CompanyUnavailable),
+            ([partial, partial], CompanyConflict),
+        ):
+            with self.subTest(rows=rows):
+                send = Mock(side_effect=[partial, rows])
+                self.connector._request = send
+                if error:
+                    with self.assertRaises(error):
+                        self.connector.link(COMPANY, REQUEST_ID)
+                else:
+                    self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
+                document, lookup = send.call_args_list
+                self.assertEqual(document.args, ("/Synthetic%20Solo%20LLC",))
+                self.assertEqual(len(lookup.args), 1)
+                query = parse_qs(urlsplit(lookup.args[0]).query)
+                self.assertEqual(json.loads(query["filters"][0]), [["name", "=", COMPANY]])
+                self.assertIn(REQUEST_FIELD, json.loads(query["fields"][0]))
+
     def test_link_uses_the_exact_id_and_does_not_write_to_openhr(self):
         for owner in (None, "", REQUEST_ID):
             with self.subTest(owner=owner):
@@ -143,6 +171,20 @@ class CompanyConnectorTest(unittest.TestCase):
                 self.connector._request = Mock(return_value=row)
                 self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
                 self.connector._request.assert_called_once_with("/Synthetic%20Solo%20LLC")
+
+    def test_boolean_checkbox_flags_match_the_integer_flags(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                row = {"name": COMPANY, "is_group": flag, REQUEST_FIELD: REQUEST_ID}
+                self.connector._request = Mock(side_effect=[[row], row])
+                if flag:
+                    with self.assertRaises(CompanyConflict):
+                        self.connector._find_request(REQUEST_ID)
+                    with self.assertRaises(CompanyConflict):
+                        self.connector.link(COMPANY, REQUEST_ID)
+                else:
+                    self.assertEqual(self.connector._find_request(REQUEST_ID), COMPANY)
+                    self.assertEqual(self.connector.link(COMPANY, REQUEST_ID), COMPANY)
 
     def test_link_conflicts_require_review_without_writing_to_openhr(self):
         valid = {"name": COMPANY, "is_group": 0, REQUEST_FIELD: None}

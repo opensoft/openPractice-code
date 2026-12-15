@@ -364,10 +364,10 @@ def read_review(review, actor, *, tokens, request_id, today=None):
         actor, action="read_patient", request_id=request_id,
         subjects=list(dict.fromkeys(subjects)), reason_code="own_record_review",
     )
+    eligible = _can_decide(route, actor)
     stale = review.state == "pending" and _proposal_is_stale(review, patient, data, today)
     return {
-        **review_summary(review, route), "can_decide": _can_decide(route, actor) and not stale,
-        **({"can_reject": _can_decide(route, actor)} if scope is not None else {}),
+        **review_summary(review, route), "can_decide": eligible and not stale, "can_reject": eligible,
         "stale_proposal": stale,
         "patient_legal_name": patient["legal_name"], "proposed_action": projection,
     }
@@ -413,7 +413,8 @@ def decide_review(review, actor, *, revision, decision, tokens, request_id, appl
         raise ApiFault(404, "not_found")
     if actor.roster_id != route.owner or route.mode not in {"independent", "one_person"}:
         raise ApiFault(409, "action_held")
-    if (scope is None or state == "approved") and _proposal_is_stale(review, patient, data, today):
+    # Rejection closes the exact review without applying its outdated patient facts.
+    if state == "approved" and _proposal_is_stale(review, patient, data, today):
         raise ApiFault(409, "stale_revision")
     subject_role = data["subject_role"]
     if state == "approved":

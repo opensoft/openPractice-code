@@ -734,17 +734,48 @@ def verify_guarantor_contact_review(browser):
     print("Registry staff browser passed guarantor instructions and review of a held contact.")
 
 
+def open_coverage_patient(page):
+    page.get_by_role("checkbox", name="Patient uses one legal name").click()
+    field(page, "Legal name", "Synthetic Staff Coverage Patient")
+    field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
+    search_result = click_method(page, "Search patients", "search_candidates")
+    assert [item["patient_id"] for item in search_result["items"]] == [AUTHORITY_PATIENT]
+    button(page, "Synthetic Staff Coverage Patient Select patient").click()
+    record = click_method(page, "Open patient record", "read_patient")
+    assert record["patient_id"] == AUTHORITY_PATIENT
+    return record
+
+
+def verify_stale_coverage_rejection(browser, review_id, original):
+    context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        queue = click_method(page, "Coverage reviews", "list_coverage_reviews")
+        assert [item["review_id"] for item in queue["items"]] == [review_id]
+        stale = click_method(page, "View coverage review", "read_review")
+        assert stale["stale_proposal"] and not stale["can_decide"] and stale["can_reject"]
+        expect(page.get_by_text("The patient record changed. Submit a new proposal.", exact=True)).to_be_visible()
+        expect(button(page, "Approve coverage change")).to_have_count(0)
+        rejected = click_method(page, "Reject coverage change", "decide_review")
+        assert rejected["status"] == "rejected" and rejected["review_id"] == review_id
+        expect(page.get_by_text("No open coverage reviews.", exact=True)).to_be_visible()
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+    context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
+    try:
+        record = open_coverage_patient(page)
+        assert record["coverages"] == original and record["guarantor"]["relationship"] == "self"
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+
 def verify_coverage_review_office(browser):
     context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
     try:
-        page.get_by_role("checkbox", name="Patient uses one legal name").click()
-        field(page, "Legal name", "Synthetic Staff Coverage Patient")
-        field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
-        search_result = click_method(page, "Search patients", "search_candidates")
-        assert [item["patient_id"] for item in search_result["items"]] == [AUTHORITY_PATIENT]
-        button(page, "Synthetic Staff Coverage Patient Select patient").click()
-        current = click_method(page, "Open patient record", "read_patient")
-        assert current["patient_id"] == AUTHORITY_PATIENT and "coverage_review_request" in current["staff_actions"]
+        current = open_coverage_patient(page)
+        assert "coverage_review_request" in current["staff_actions"]
         button(page, "Request coverage correction").click()
         field(page, "Effective from (YYYY-MM-DD)", "2025-03-01")
         field(page, "Member ID", "SYNTHETIC-STAFF-REVIEW-1234")
@@ -774,16 +805,17 @@ def verify_coverage_review_office(browser):
 
     context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
     try:
-        page.get_by_role("checkbox", name="Patient uses one legal name").click()
-        field(page, "Legal name", "Synthetic Staff Coverage Patient")
-        field(page, "Birth date (YYYY-MM-DD)", "1990-01-15")
-        click_method(page, "Search patients", "search_candidates")
-        button(page, "Synthetic Staff Coverage Patient Select patient").click()
-        applied = click_method(page, "Open patient record", "read_patient")
-        assert applied["patient_id"] == AUTHORITY_PATIENT
+        applied = open_coverage_patient(page)
         assert [row["values"]["member_id"] for row in applied["coverages"]] == ["SYNTHETIC-STAFF-REVIEW-1234"]
         expect(page.get_by_text("Member ID: SYNTHETIC-STAFF-REVIEW-1234", exact=True)).to_be_visible()
         assert applied["guarantor"]["relationship"] == "parent"
+        # Approving the guarantor change below advances the patient revision first.
+        button(page, "Request coverage correction").click()
+        field(page, "Effective from (YYYY-MM-DD)", "2025-03-03")
+        field(page, "Member ID", "SYNTHETIC-STAFF-REVIEW-8888")
+        competing = click_method(page, "Submit coverage for review", "open_review")
+        assert competing["status"] == "pending" and competing["route"] == "independent"
+        expect(page.locator("flt-semantics").get_by_text("Coverage change sent for review.", exact=True)).to_be_visible()
         button(page, "Request guarantor change").click()
         field(page, "Effective from (YYYY-MM-DD)", "2025-03-02")
         guarantor_review = click_method(page, "Submit guarantor change for review", "open_review")
@@ -813,6 +845,8 @@ def verify_coverage_review_office(browser):
         assert_no_browser_storage(page)
     finally:
         context.close()
+
+    verify_stale_coverage_rejection(browser, competing["review_id"], applied["coverages"])
 
     context, page = open_staff(browser, OTHER_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
     try:

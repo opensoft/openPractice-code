@@ -145,6 +145,58 @@ class OwnRecordAuthorityTests(TestCase):
             notice.assert_called_once()
             finish.assert_called_once()
 
+    def test_only_current_reviewer_can_dismiss_stale_coverage_without_applying_it(self):
+        review = SimpleNamespace(name="review", practice="practice", office="office", patient="patient",
+                                 state="pending", revision="rev", due_at=reviews.review_due(), purpose=None,
+                                 proposer_roster="staff", proposer_role="front_desk", subject_party="covered-party",
+                                 owner_roster="peer", decider_roster=None)
+        review.update = vars(review).update
+        patient = {"patient_id": "patient", "party_id": "covered-party", "legal_name": "Synthetic Patient",
+                   "active": True, "revision": "new"}
+        data = {"subject_role": "patient", "proposer_office": None, "proposed_action": {"expected_revision": "old"}}
+        proposer = SimpleNamespace(roster_id="staff")
+        reviewer = SimpleNamespace(roster_id="peer")
+        apply_change = Mock()
+
+        def decide(actor, decision, revision="rev"):
+            return reviews.decide_review(review, actor, tokens=Mock(), revision=revision, decision=decision,
+                                         request_id="decision", apply_change=apply_change)
+
+        with (
+            patch.object(reviews, "frappe") as db,
+            patch.object(reviews, "authority_roster", return_value=[PROPOSER, REVIEWER]) as roster,
+            patch.object(reviews.same_person, "protected_members", return_value={"covered-party"}),
+            patch.object(reviews, "_subject", return_value=patient),
+            patch.object(reviews, "_proposal_data", return_value=data),
+            patch.object(reviews, "_masked_proposal", return_value={}),
+            patch.object(reviews.audit, "record_event") as audit,
+        ):
+            for actor in (proposer, reviewer):
+                detail = reviews.read_review(review, actor, tokens=Mock(), request_id="detail")
+                self.assertTrue(detail["stale_proposal"])
+                self.assertFalse(detail["can_decide"])
+                self.assertEqual(detail.get("can_reject", False), actor == reviewer)
+            audit.reset_mock()
+            with self.assertRaisesRegex(reviews.ApiFault, "stale_revision"):
+                decide(reviewer, "approve")
+            with self.assertRaisesRegex(reviews.ApiFault, "action_held"):
+                decide(proposer, "reject")
+            with self.assertRaisesRegex(reviews.ApiFault, "stale_revision"):
+                decide(reviewer, "reject", "previous-revision")
+            roster.return_value = [PROPOSER]
+            with self.assertRaisesRegex(reviews.ApiFault, "not_found"):
+                decide(reviewer, "reject")
+            db.db.set_value.assert_not_called()
+            roster.return_value = [PROPOSER, REVIEWER]
+            receipt = decide(reviewer, "reject")
+            self.assertEqual(receipt["status"], "rejected")
+            self.assertEqual(decide(reviewer, "reject"), receipt)
+            self.assertEqual(review.decider_roster, reviewer.roster_id)
+            db.db.set_value.assert_called_once()
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.kwargs["after"]["decision"], "reject")
+            apply_change.assert_not_called()
+
     def test_open_retry_is_bound_to_original_role_and_office(self):
         patient = {"active": True, "patient_id": "pat", "party_id": "party", "office_id": "office",
                    "practice_id": "practice"}

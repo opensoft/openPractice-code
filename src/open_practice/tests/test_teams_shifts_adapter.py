@@ -1,7 +1,9 @@
 """T-13 against a loopback fixture with the Microsoft Graph v1.0 wire shape."""
 
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -559,6 +561,114 @@ class TeamsShiftsConformanceTest(TestCase):
         _, result = self.read()
         gap, = result.approved_attendance_gaps
         self.assertEqual((gap.starts_at, gap.ends_at, gap.staff_minutes), (at(9, 14), at(9, 16), 2))
+
+    def test_republishing_the_remaining_rn_does_not_fill_the_callout(self):
+        baseline, _ = self.read()
+        del self.fixture.shifts["callout"]
+        _, called_out = self.read()
+        gap, = called_out.revised_gaps
+        self.assertEqual((gap.staff_minutes, gap.booking_ids), (10, ("procedure-1", "procedure-2")))
+        request = self.request()
+        self.adapter.post_open_shift(request)
+        ref, = self.fixture.open_shifts
+        self.fixture.claims["claim"] = {
+            "id": "claim", "openShiftId": ref, "senderUserId": ORIGINAL, "state": "approved",
+        }
+        first = shift("first", ORIGINAL)
+        longer = shift("first", ORIGINAL)
+        longer["sharedShift"]["startDateTime"] = at(9, 5).isoformat()
+        copied = shift("copy", ORIGINAL)
+        for shifts in ({"first": first, "copy": copied}, {"copy": copied}, {"first": longer}):
+            with self.subTest(shifts=list(shifts)):
+                self.fixture.shifts = shifts
+                self.adapter = self.make_adapter()
+                evidence, result = self.read()
+                self.assertEqual(result.revised_gaps, (gap,))
+                self.checks.expect_open_shift(evidence, request, "pending")
+                self.assertEqual(evidence.coverage_links, ())
+
+        self.fixture.claims["float"] = {
+            "id": "float", "openShiftId": ref, "senderUserId": FLOAT, "state": "approved",
+        }
+        self.fixture.shifts["float"] = shift("float", FLOAT)
+        evidence, result = self.read()
+        self.checks.expect_open_shift(evidence, request, "confirmed")
+        self.assertEqual([row.staff_id for _, row in evidence.coverage_links], ["RN-03"])
+        self.assertEqual(result.revised_gaps, ())
+        self.assertEqual(evidence.published, baseline.published)
+
+    def test_combining_existing_shifts_only_counts_when_the_worker_gains_coverage(self):
+        self.fixture.shifts["first"]["sharedShift"]["endDateTime"] = at(9, 15).isoformat()
+        self.fixture.shifts["later"] = shift("later", ORIGINAL)
+        self.fixture.shifts["later"]["sharedShift"]["startDateTime"] = at(9, 15).isoformat()
+        baseline, _ = self.read()
+        del self.fixture.shifts["callout"]
+        original = self.request()
+        self.adapter.post_open_shift(original)
+        ref, = self.fixture.open_shifts
+        self.fixture.claims["original"] = {
+            "id": "original", "openShiftId": ref, "senderUserId": ORIGINAL, "state": "approved",
+        }
+        self.fixture.shifts = {"combined": shift("combined", ORIGINAL)}
+        evidence, result = self.read()
+        self.assertEqual(sum(gap.staff_minutes for gap in result.revised_gaps), 10)
+        self.checks.expect_open_shift(evidence, original, "pending")
+
+        # A later request sees a real gap in the float's original schedule.
+        self.fixture.shifts["earlier"] = shift("earlier", FLOAT)
+        self.fixture.shifts["earlier"]["sharedShift"]["endDateTime"] = at(9, 14).isoformat()
+        self.fixture.shifts["later"] = shift("later", FLOAT)
+        self.fixture.shifts["later"]["sharedShift"]["startDateTime"] = at(9, 15).isoformat()
+        replacement = self.request()
+        self.adapter.post_open_shift(replacement)
+        other, = set(self.fixture.open_shifts) - {ref}
+        self.fixture.claims["float"] = {
+            "id": "float", "openShiftId": other, "senderUserId": FLOAT, "state": "approved",
+        }
+        del self.fixture.shifts["later"]
+        self.fixture.shifts["earlier"] = shift("earlier", FLOAT)
+        self.adapter = self.make_adapter()
+        evidence, result = self.read()
+        self.checks.expect_open_shift(evidence, original, "pending")
+        self.checks.expect_open_shift(evidence, replacement, "confirmed")
+        self.assertEqual(result.revised_gaps, ())
+        self.assertEqual(evidence.published, baseline.published)
+
+    def test_legacy_shift_ids_alone_cannot_prove_an_additional_rn(self):
+        self.read()
+        del self.fixture.shifts["callout"]
+        request = self.request()
+        self.adapter.post_open_shift(request)
+        ref, = self.fixture.open_shifts
+        # Earlier releases stored only the IDs of the shifts at posting.
+        with closing(sqlite3.connect(Path(self.temp) / "roster.sqlite3")) as db, db:
+            db.execute("UPDATE coverage_request SET existing_shifts = ?", (json.dumps(["first"]),))
+        self.fixture.shifts = {"copy": shift("copy", ORIGINAL)}
+        self.fixture.claims["claim"] = {
+            "id": "claim", "openShiftId": ref, "senderUserId": ORIGINAL, "state": "approved",
+        }
+        self.adapter = self.make_adapter()
+        self.adapter.post_open_shift(request)
+        evidence, result = self.read()
+        self.checks.expect_open_shift(evidence, request, "pending")
+        self.assertEqual(result.revised_gaps[0].staff_minutes, 10)
+        self.assertEqual(len(self.fixture.posts), 1)
+
+    def test_empty_legacy_schedule_can_still_confirm_a_published_float(self):
+        self.read()
+        self.fixture.shifts.clear()
+        request = self.request()
+        self.adapter.post_open_shift(request)
+        ref, = self.fixture.open_shifts
+        with closing(sqlite3.connect(Path(self.temp) / "roster.sqlite3")) as db, db:
+            db.execute("UPDATE coverage_request SET existing_shifts = '[]'")
+        self.fixture.claims["float"] = {
+            "id": "float", "openShiftId": ref, "senderUserId": FLOAT, "state": "approved",
+        }
+        self.fixture.shifts["float"] = shift("float", FLOAT)
+        evidence, result = self.read()
+        self.checks.expect_open_shift(evidence, request, "confirmed")
+        self.assertEqual(result.revised_gaps[0].staff_minutes, 10)
 
     def test_one_published_assignment_cannot_confirm_two_claimed_requests(self):
         self.read()

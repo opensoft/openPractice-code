@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from open_practice.staff_schedule_provider import StaffScheduleEvidence, assignment_fields, provider_message
-from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
+from open_practice.staffing_variance import (
+    ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow, covers_window,
+)
 from open_practice.teams_shifts_client import TeamsShiftsError, TeamsShiftsHTTPError, TeamsShiftsTokenError
 
 
@@ -87,6 +89,18 @@ def _attributed_windows(worked, scheduled, competing):
 
 def _shift_signature(user_id, assignment):
     return [user_id, assignment.window.starts_at.isoformat(), assignment.window.ends_at.isoformat()]
+
+
+def _adds_coverage(prior, user_id, window):
+    # A shift can be copied, reissued or consolidated without adding coverage.
+    if isinstance(prior, list):
+        # Legacy requests saved IDs only. A nonempty list cannot establish who was covering the window.
+        return not prior
+    previous = (
+        TimeWindow(_timestamp(start), _timestamp(end))
+        for worker, start, end in prior.values() if worker == user_id
+    )
+    return not covers_window(previous, window)
 
 
 def _scheduled_windows(snapshots):
@@ -212,11 +226,12 @@ class TeamsShiftsAdapter:
                 continue
             correlation, fields, prior = match
             window = TimeWindow(_timestamp(fields["starts_at"]), _timestamp(fields["ends_at"]))
+            sender = claim.get("senderUserId")
+            if not _adds_coverage(prior, sender, window):
+                continue
             candidates = [
-                assignment for key, (user_id, assignment) in shifts.items()
-                if user_id == claim.get("senderUserId")
-                and (prior.get(key) != _shift_signature(user_id, assignment) if isinstance(prior, dict)
-                     else key not in prior)
+                assignment for user_id, assignment in shifts.values()
+                if user_id == sender
                 and assignment.window.starts_at <= window.starts_at
                 and assignment.window.ends_at >= window.ends_at
                 and (assignment.role, assignment.qualification) == (fields["role"], fields["qualification"])

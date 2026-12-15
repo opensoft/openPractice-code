@@ -204,6 +204,9 @@ class _PatientRecordState extends State<PatientRecord> {
         stale = failure.code == 'stale_revision' || stale;
         if (failure.accessLost) _clearAccess();
       });
+      if (showConflict != null && recordScroll.hasClients) {
+        recordScroll.jumpTo(0);
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }

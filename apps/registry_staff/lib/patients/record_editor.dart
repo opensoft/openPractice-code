@@ -64,6 +64,7 @@ class _RecordEditorState extends State<RecordEditor> {
     );
     if (field.options.isNotEmpty) {
       return DropdownButtonFormField<String>(
+        isExpanded: true,
         initialValue: values[field.key] as String?,
         decoration: decoration,
         items: [

@@ -178,6 +178,7 @@ def incomplete_appointments():
     good = fixture_calendar()
     fields = {line.partition(b":")[0]: line for line in good.split(b"\r\n") if line}
     yield good[:-2]
+    yield good.replace(b"\r\n", b"\r\r\n \n", 1)
     yield good.replace(b"\r\n", b"\r")
     yield good.replace(b"\r\n", b"\n")
     yield good.replace(b"America/Denver", b"UTC")
@@ -195,6 +196,7 @@ def incomplete_appointments():
     yield good.replace(fields[b"DTSTAMP"], b"DTSTAMP:20260230T120000Z")
     yield good.replace(fields[b"SUMMARY"], b"SUMMARY:Other")
     for extra in (
+        fields[b"DTSTART"],
         b"DTSTART:20261207T171500Z",
         b"DTEND:20261207T150000Z",
         b"SUMMARY:Other",
@@ -272,8 +274,13 @@ def verify_unusable_calendar_responses(browser, server):
             ),
         ):
             page.route(base + "/calendar", respond(200, "text/calendar", data), times=1)
+            page.evaluate("window.calendarAnnouncements.length = 0")
             with page.expect_download() as saved:
                 page.keyboard.press("Enter")
+                page.wait_for_function(
+                    "() => window.calendarAnnouncements.some(text => /failed|started/.test(text))"
+                )
+                assert "Calendar download started." in page.evaluate("window.calendarAnnouncements")
             assert Path(saved.value.path()).read_bytes() == data
             expect(button).to_be_focused()
     finally:

@@ -37,12 +37,13 @@ Future<Uint8List> readCalendarAttachment(web.Response response) async {
 // This accepts only the portal renderer’s single, neutral appointment format.
 // The scheduler and server retain responsibility for scope and local time.
 void _checkAppointment(String text) {
-  if (!text.endsWith('\r\n')) {
+  // Validate the physical lines before unfolding continuation lines.
+  if (!text.endsWith('\r\n') ||
+      text.replaceAll('\r\n', '').contains(RegExp(r'[\r\n]'))) {
     throw const FormatException('Truncated appointment calendar.');
   }
   final lines = text.replaceAll('\r\n ', '').split('\r\n')..removeLast();
   if (lines.length < 11 ||
-      lines.any((line) => line.contains(RegExp(r'[\r\n]'))) ||
       lines[0] != 'BEGIN:VCALENDAR' ||
       lines[1] != 'VERSION:2.0' ||
       lines[2] != 'PRODID:-//openPractice//Patient Portal//EN' ||

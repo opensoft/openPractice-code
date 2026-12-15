@@ -130,7 +130,16 @@ def _current_targets(scope, visit, revision, targets):
             covered.add(ref)
             ref = previous.get(ref)
     required = set(json.loads(targets))
-    check(required and required <= covered)
+    check(required and active)
+    if not required <= covered:
+        # Signed Encounter rows cannot carry a predecessor. A correction that arrived
+        # first needs this snapshot to be durable before its replay can prove the edge.
+        waiting = frappe.db.sql(
+            """SELECT p.ref FROM ehr_pending_edges p JOIN ehr_evidence e ON e.scope=p.scope AND e.ref=p.ref
+               WHERE p.scope=%s AND e.revision=%s LIMIT 1 FOR UPDATE""", (scope, revision),
+        )
+        check(waiting)
+        return None
     return not required <= active
 
 
@@ -148,6 +157,10 @@ def _assess(visit, cfg, gate, peer, event, targets):
     renewed.require("read")
     _authorize(visit, current)
     gate.current()
+    if refreshed is None:
+        # Only authenticated history is durable. The review is still outstanding.
+        frappe.db.commit()
+        raise ValueError("Pending clinical correction.")
     fact = dict(patient_id=visit.patient, service_on=visit.day, encounter_ref=visit.encounter,
                 fact_ref=facts.revision, event="new")
     result = charge_reconciliation.assess_fact(
@@ -191,8 +204,9 @@ def _process(issuer, event, key, now):
     audit.commit_and_anchor(practice)
     frappe.db.sql("DELETE FROM ehr_final_reviews WHERE issuer=%s AND event=%s AND proof=%s",
                   (issuer, event, proof))
+    removed = frappe.db._cursor.rowcount
     frappe.db.commit()
-    return 1
+    return removed
 
 
 def _drain():

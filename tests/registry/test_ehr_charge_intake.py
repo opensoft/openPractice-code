@@ -112,6 +112,7 @@ class SignedChargeTest(TestCase):
         self.site.db.sql.return_value = [("e", None, "e"), ("c", "b", "c"), ("b", "a", None)]
         self.assertFalse(q._current_targets("s", self.visit, "rev", '["e"]'))
         self.assertTrue(q._current_targets("s", self.visit, "rev", '["e", "a"]'))
+        self.site.db.sql.side_effect = [self.site.db.sql.return_value, [], self.site.db.sql.return_value]
         for missing in ('["unrelated"]', '[]'):
             with self.assertRaises(ValueError):
                 q._current_targets("s", self.visit, "rev", missing)
@@ -163,6 +164,74 @@ class SignedChargeTest(TestCase):
             assess.assert_not_called()
             anchor.assert_not_called()
             self.site.db.sql.return_value = [valid]
+            self.site.db._cursor.rowcount = 1
             self.assertEqual(q._process(issuer, event, key, fields[-1]), 1)
             assess.assert_called_once()
             anchor.assert_called_once_with(self.owner.practice_id)
+
+    def test_early_correction_requires_durable_signed_history_before_replay(self):
+        import json
+        import sqlite3
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from open_practice.clinical_facts import Receiver, _ReceivedHistory
+        from open_practice.ehr_wire import CORRECT
+
+        q = self.queue
+        peer = Mock(scope="s", chart="c", tenant="t", subscriber="patient")
+        original = self.notice["payload"]["resource_refs"][0]
+        current = dict(original, version=2)
+        correction = dict(message_id="1d81accd-e93d-42bc-9ce1-7ab7fb1bdd73", message_type=CORRECT,
+                          payload=dict(resource_refs=[current], supersedes=[original]))
+        targets = json.dumps([q.fingerprint(q.identity(original))])
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            path = Path(temp) / "ledger.db"
+            receiver = Receiver(peer, path)
+            peer.unpack.return_value = self.notice
+            receiver.receive(b"final")
+            peer.unpack.return_value = correction
+            receiver.receive(b"correct")
+            self.assertTrue(peer.pack.call_args.args[1]["retry"])
+            db = sqlite3.connect(path)
+            stack.callback(db.close)
+
+            def read(*args):
+                self.assertTrue(_ReceivedHistory(db, "s").observe(
+                    current, q.fingerprint("visit"), "signed", None,
+                ))
+                db.execute("INSERT OR IGNORE INTO evidence VALUES(?,?,?)",
+                           ("s", "revision", q.fingerprint(q.identity(current))))
+                return SimpleNamespace(service_date=self.visit.day, subscriber_ref="patient", revision="revision")
+
+            def sql(statement, values):
+                return db.execute(statement.replace("ehr_", "").replace(" FOR UPDATE", "").replace("%s", "?"),
+                                  values).fetchall()
+
+            self.site.db.sql.side_effect = sql
+            self.site.db.commit.side_effect = db.commit
+            stack.enter_context(patch.object(q, "config"))
+            stack.enter_context(patch.object(q, "_visit", return_value=self.visit))
+            stack.enter_context(patch.object(q, "channel", return_value=peer))
+            auth = stack.enter_context(patch.object(q, "_authorize"))
+            stack.enter_context(patch("open_practice.ehr_site._read_projection", side_effect=read))
+            assess = stack.enter_context(patch.object(q.charge_reconciliation, "assess_fact",
+                                                     return_value=dict(status="held", work_ids=["w"])))
+            record = stack.enter_context(patch.object(q.audit, "record_event", return_value="assessed"))
+            args = (self.visit, {}, Mock(), peer, self.notice["message_id"], targets)
+            with self.assertRaisesRegex(ValueError, "Pending clinical correction"):
+                q._assess(*args)
+            db.rollback()
+            assess.assert_not_called()
+            record.assert_not_called()
+            receiver.receive(b"correct")
+            self.assertFalse(peer.pack.call_args.args[1].get("retry"))
+            auth.side_effect = ValueError("grant changed")
+            with self.assertRaisesRegex(ValueError, "grant changed"):
+                q._assess(*args)
+            db.rollback()
+            assess.assert_not_called()
+            auth.side_effect = None
+            self.assertEqual(q._assess(*args), "assessed")
+            assess.assert_called_once()
+            self.assertTrue(record.call_args.kwargs["after"]["superseded"])

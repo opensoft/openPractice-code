@@ -828,6 +828,7 @@ void main() {
     'submits scoped coverage and keeps the form on a priority overlap',
     (tester) async {
       var conflicts = 0;
+      var lookups = 0;
       final api = RegistryApi(
         MockClient((request) async {
           final body = (jsonDecode(request.body) as Map)['request'] as Map;
@@ -852,13 +853,57 @@ void main() {
               409,
             );
           }
+          if (body['include_history'] == true) {
+            lookups++;
+            expect(request.url.path, endsWith('.read_patient'));
+            expect(body['include_staff_actions'], isTrue);
+            expect(body.containsKey('conflict_fact_id'), isFalse);
+          }
           return http.Response(
             jsonEncode({
               'message': {
                 'status': 'ok',
                 'result': {
                   'patient_id': 'synthetic-patient',
-                  'revision': 'coverage-revision',
+                  'revision': lookups == 3
+                      ? 'new-revision'
+                      : 'coverage-revision',
+                  if (body['include_history'] == true) ...{
+                    'coverage_payer_names': {
+                      'match': 'Synthetic Matching Payer',
+                      'other': 'Unrelated Payer',
+                    },
+                    'coverage_history': [
+                      for (final variation in [
+                        'unrelated',
+                        'inactive',
+                        'superseded',
+                        'earlier',
+                        'secondary',
+                        if (lookups != 2) 'match',
+                      ])
+                        {
+                          'fact_id': variation == 'unrelated'
+                              ? 'other'
+                              : 'fixture-coverage',
+                          'active': variation != 'inactive',
+                          'superseded': variation == 'superseded',
+                          'effective_on': '2026-02-01',
+                          'effective_through': variation == 'earlier'
+                              ? '2026-12-05'
+                              : '2026-12-06',
+                          'values': {
+                            'priority': variation == 'secondary'
+                                ? 'secondary'
+                                : 'primary',
+                            'payer_party_id': variation == 'match'
+                                ? 'match'
+                                : 'other',
+                            'member_id': 'NEVER-ECHO',
+                          },
+                        },
+                    ],
+                  },
                   'legal_name': {'single': 'Synthetic'},
                   'birth_date': '1990-12-12',
                   'administrative_sex': 'unknown',
@@ -947,6 +992,40 @@ void main() {
       );
       expect(editor.controller?.text, 'SYNTHETIC-NEW');
       expect(find.text('Member ID: SYNTHETIC-CURRENT'), findsOneWidget);
+      expect(lookups, 0);
+      const summary =
+          'Conflicting primary coverage · Synthetic Matching Payer · '
+          '2026-02-01 through 2026-12-06';
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        if (attempt > 1) {
+          await tester.tap(find.text('Save coverage'));
+          await tester.pumpAndSettle();
+        }
+        final show = find.text('Show conflicting coverage');
+        expect(show, findsOneWidget);
+        expect(find.text(summary), findsNothing);
+        await tester.tap(show);
+        await tester.pumpAndSettle();
+        expect(lookups, attempt);
+        expect(conflicts, attempt);
+        expect(find.textContaining('fixture-coverage'), findsNothing);
+        expect(find.textContaining('NEVER-ECHO'), findsNothing);
+        expect(find.textContaining('Unrelated Payer'), findsNothing);
+        expect(editor.controller?.text, 'SYNTHETIC-NEW');
+        if (attempt == 1) {
+          expect(find.text(summary), findsOneWidget);
+        } else {
+          expect(find.text(summary), findsNothing);
+          if (attempt == 2) {
+            expect(
+              find.text('The conflicting coverage is unavailable.'),
+              findsOneWidget,
+            );
+          } else {
+            expect(find.text('Reload patient record'), findsOneWidget);
+          }
+        }
+      }
     },
   );
   for (final isGuarantor in [false, true]) {

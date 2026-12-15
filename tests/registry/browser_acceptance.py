@@ -271,7 +271,17 @@ def verify_coverage_editing(page, patient_id):
     )
     expect(error).to_be_visible()
     expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value(BROWSER_PATIENT_CONFLICT_MEMBER_ID)
+    lookup = click_method(page, "Show conflicting coverage", "read_patient")
+    assert lookup["revision"] == changed["revision"]
+    assert lookup["patient_id"] == patient_id
+    summary = page.get_by_text(
+        "Conflicting primary coverage · Synthetic Denver Payer · 2025-01-01 through 2025-02-28",
+        exact=True,
+    )
+    expect(summary).to_be_visible()
+    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value(BROWSER_PATIENT_CONFLICT_MEMBER_ID)
     button(page, "Cancel edit").click()
+    expect(summary).to_have_count(0)
     field(page, "As-of date (YYYY-MM-DD)", "2025-02-01")
     historical = click_method(page, "View date", "read_patient")
     assert historical["revision"] == changed["revision"]

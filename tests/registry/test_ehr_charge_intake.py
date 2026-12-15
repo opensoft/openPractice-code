@@ -115,3 +115,54 @@ class SignedChargeTest(TestCase):
         for missing in ('["unrelated"]', '[]'):
             with self.assertRaises(ValueError):
                 q._current_targets("s", self.visit, "rev", missing)
+
+    def test_receipt_rolls_back_with_staging_and_replay_is_read_only(self):
+        import sqlite3
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from open_practice.clinical_facts import Receiver
+
+        with TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "site.db"
+            peer = Mock(tenant="t", chart="c", scope="s")
+            peer.unpack.return_value = self.notice
+            receiver = Receiver(peer, ledger)
+            stage = Mock(side_effect=ValueError("unavailable"))
+            with self.assertRaises(ValueError):
+                receiver.receive(b"packet", on_final=stage)
+            with sqlite3.connect(ledger) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipts").fetchone(), (0,))
+            conn.close()
+            stage.side_effect = None
+            receiver.receive(b"packet", on_final=stage)
+            receiver.receive(b"packet", on_final=stage)
+            self.assertEqual(stage.call_count, 2)
+
+    def test_changed_receipt_or_routing_blocks_before_projection(self):
+        q = self.queue
+        self.site.conf[q.OPTION] = 1
+        with ExitStack() as stack:
+            for name in ("_authorize", "config", "locked"):
+                stack.enter_context(patch.object(q, name))
+            stack.enter_context(patch.object(q.audit, "_lock_practice"))
+            stack.enter_context(patch.object(q, "_visit", return_value=self.visit))
+            stack.enter_context(patch.object(q, "channel", return_value=self.peer))
+            assess = stack.enter_context(patch.object(q, "_assess", return_value="event"))
+            anchor = stack.enter_context(patch.object(q.audit, "commit_and_anchor"))
+            q.stage(self.peer, self.notice)
+            fields = self.site.db.sql.call_args.args[1]
+            issuer, event, _, content, key = fields[:5]
+            valid = [*fields[2:-1], content]
+            for index in range(len(valid)):
+                changed = valid.copy()
+                changed[index] = "wrong"
+                self.site.db.sql.return_value = [changed]
+                with self.assertRaises(ValueError):
+                    q._process(issuer, event, key, fields[-1])
+            assess.assert_not_called()
+            anchor.assert_not_called()
+            self.site.db.sql.return_value = [valid]
+            self.assertEqual(q._process(issuer, event, key, fields[-1]), 1)
+            assess.assert_called_once()
+            anchor.assert_called_once_with(self.owner.practice_id)

@@ -46,6 +46,19 @@ class PortalFixture(SimpleHTTPRequestHandler):
         self.wfile.write(attachment)
 
 
+def observe_announcements(page):
+    page.locator('[aria-live="polite"]').evaluate(
+        """node => {
+            const announcements = [];
+            window.calendarAnnouncements = announcements;
+            new MutationObserver(() => {
+                const message = node.textContent.trim();
+                if (message) announcements.push(message);
+            }).observe(node, {childList: true, characterData: true, subtree: true});
+        }"""
+    )
+
+
 def verify(browser, server):
     host, port = server.server_address
     base = f"http://{host}:{port}"
@@ -71,16 +84,7 @@ def verify(browser, server):
     healthlinc = page.get_by_role("button", name="Open HealthLinc")
     expect(schedule).to_be_visible()
     expect(billing).to_be_visible()
-    page.locator('[aria-live="polite"]').evaluate(
-        """node => {
-            const announcements = [];
-            window.calendarAnnouncements = announcements;
-            new MutationObserver(() => {
-                const message = node.textContent.trim();
-                if (message) announcements.push(message);
-            }).observe(node, {childList: true, characterData: true, subtree: true});
-        }"""
-    )
+    observe_announcements(page)
 
     def expect_announcement(message):
         page.wait_for_function("(message) => window.calendarAnnouncements.includes(message)", arg=message)
@@ -164,6 +168,62 @@ def verify_retry_without_scheduling(browser, server):
         page.close()
 
 
+def verify_unusable_calendar_responses(browser, server):
+    """An outage can return a successful HTTP status without an appointment."""
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    page = browser.new_page(viewport={"width": 320, "height": 740}, accept_downloads=True)
+    downloads = []
+    page.on("download", lambda file: downloads.append(file))
+    try:
+        page.goto(base + "/")
+        button = page.get_by_role("button", name="Download calendar entry")
+        expect(button).to_be_visible(timeout=30_000)
+        observe_announcements(page)
+        page.keyboard.press("Tab")
+        expect(button).to_be_focused()
+        server.calendar_requests = 1  # Skip the fixture's initial simulated 503.
+        server.downloads = 0
+
+        def unavailable(status, mime, body):
+            return lambda route: route.fulfill(status=status, content_type=mime, body=body)
+
+        responses = (
+            (204, "text/calendar", b""),
+            (200, "text/calendar", b""),
+            (200, "text/calendar", b"\xff"),
+            (200, "text/html", b"<html>Service unavailable</html>"),
+            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Appointment\r\n"
+                                   b"END:VEVENT\r\nEND:VCALENDAR\r\n"),
+            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"),
+            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+        )
+        for status, mime, body in responses:
+            page.route(base + "/calendar", unavailable(status, mime, body), times=1)
+            page.evaluate("window.calendarAnnouncements.length = 0")
+            page.keyboard.press("Enter")
+            page.wait_for_function(
+                "() => window.calendarAnnouncements.some(text => /failed|started/.test(text))"
+            )
+            messages = page.evaluate("window.calendarAnnouncements")
+            assert "Calendar download failed. Try again or call scheduling." in messages, (status, mime, messages)
+            assert "Calendar download started." not in messages
+            expect(button).to_be_focused()
+            expect(page.get_by_role("button", name="Call scheduling")).to_be_visible()
+            assert len(downloads) == server.downloads
+
+            with page.expect_download() as retry:
+                page.keyboard.press("Enter")
+            page.wait_for_function("() => window.calendarAnnouncements.includes('Calendar download started.')")
+            assert retry.value.suggested_filename == "appointment.ics"
+            assert b"SUMMARY:Appointment\r\n" in Path(retry.value.path()).read_bytes()
+            assert len(downloads) == server.downloads
+            expect(button).to_be_focused()
+        assert server.downloads == len(responses)
+    finally:
+        page.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("assets", type=Path)
@@ -183,12 +243,13 @@ def main():
                 browser = playwright.chromium.launch()
                 verify(browser, server)
                 verify_retry_without_scheduling(browser, server)
+                verify_unusable_calendar_responses(browser, server)
                 browser.close()
         finally:
             server.finish_failed_request.set()
             server.shutdown()
             thread.join()
-    print("PASS: Keyboard calendar retry, live status, neutral attachment and private HealthLinc navigation.")
+    print("PASS: Calendar response checks, keyboard retry, status, neutral attachment and HealthLinc navigation.")
 
 
 if __name__ == "__main__":

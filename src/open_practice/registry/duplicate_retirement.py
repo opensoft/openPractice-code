@@ -139,6 +139,15 @@ def _current(practice, duplicate, staying, action, tokens):
         staying_active=staying["active"] and not staying.get("deactivated_on"),
         same_group=staying["party_id"] in group, future_appointment=future,
     )
+    # Native links can explain a hold, never replace the independent activity evidence.
+    if blocker == "dependency_unavailable":
+        targets = [
+            effects.journal_target(practice, person["patient_id"], person["office_id"], tokens)
+            for person in (duplicate, staying)
+        ]
+        if effects.distinct_targets(*targets):
+            known.append({"journal_targets": targets})
+            blocker = "ehr_identity_conflict"
     # A stale upstream all-clear cannot release a session recorded here.
     if not blocker:
         blocker, record = _desk_blocker(practice, duplicate["patient_id"])

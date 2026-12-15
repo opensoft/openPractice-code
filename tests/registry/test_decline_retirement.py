@@ -40,6 +40,8 @@ class DeclineRetirementTest(TestCase):
 
     def setUp(self):
         self.site = Mock()
+        self.site.conf = {}
+        self.override(retirement.effects, "frappe", new=self.site)
         self.site.db.sql.return_value = []
         self.site.session.sid = "reviewer-session"
         self.override(retirement, "frappe", new=self.site)
@@ -147,6 +149,77 @@ class DeclineRetirementTest(TestCase):
             return matching
 
         self.site.db.get_values.side_effect = query
+
+    def _journal_pair(self, left, right):
+        self.site.conf = {"ehr_exchange": {"role": "practice"}}
+        self.evidence.return_value = None
+        self.override(retirement.effects, "journal_target", side_effect=[left, right])
+        return retirement._current(PRACTICE, *self.patients.values(), self.action, self.tokens)
+
+    def test_distinct_native_targets_require_one_ehr_review_even_without_retirement_feed(self):
+        active = {"state": "active", "reference": "sealed-A"}
+        pending = {"state": "pending", "reference": "sealed-B"}
+        _, blocker, _, _, evidence = self._journal_pair(active, pending)
+        self.assertEqual(blocker, "ehr_identity_conflict")
+        self.assertEqual(evidence[-1], {"journal_targets": [active, pending]})
+
+    def test_native_targets_cannot_authorize_retirement_without_independent_activity(self):
+        first = {"state": "active", "reference": "same"}
+        _, blocker, *_ = self._journal_pair(first, dict(first, state="pending"))
+        self.assertEqual(blocker, "dependency_unavailable")
+
+    def test_missing_target_does_not_imply_conflict_or_authorize_retirement(self):
+        _, blocker, *_ = self._journal_pair(None, {"state": "pending", "reference": "target"})
+        self.assertEqual(blocker, "dependency_unavailable")
+
+    def test_confirmed_patient_groups_are_required_before_disclosing_conflict(self):
+        self.override(retirement.same_person, "members", return_value={"party-a"})
+        _, blocker, *_ = self._journal_pair({"state": "active", "reference": "one"},
+                                            {"state": "pending", "reference": "two"})
+        self.assertEqual(blocker, "different_identity_groups")
+
+    def _native_target(self, rows):
+        from importlib import import_module
+
+        self.site.conf = {"ehr_exchange": {"role": "practice"}}
+        journal = SimpleNamespace(route=SimpleNamespace(ehr_issuer="synthetic-ehr"))
+        with patch.object(import_module("open_practice.registry.ehr_staff"), "_linked", return_value=(journal, rows)) as lookup:
+            result = retirement.effects.journal_target(PRACTICE, "a", "office", self.tokens)
+        lookup.assert_called_once_with(
+            {"practice_id": PRACTICE, "patient_id": "a", "office_id": "office"}, states=("active", "pending"),
+        )
+        return result
+
+    def test_journal_conflict_key_is_stable_and_does_not_expose_chart_references(self):
+        first = dict(issuer="synthetic-ehr", namespace="openchart", value="SYNTHETIC-E1")
+        other = dict(first, value="SYNTHETIC-E2")
+        active = self._native_target([dict(state="active", target=first)])
+
+        def selected(ref):
+            return self._native_target([dict(state="pending", mode="link_existing", subject={"ehr_patient": ref})])
+
+        self.assertFalse(retirement.effects.distinct_targets(active, selected(first)))
+        self.assertTrue(retirement.effects.distinct_targets(active, selected(other)))
+        self.assertNotIn(first["value"], str(active))
+        self.assertEqual(set(active), {"reference", "state"})
+        self.assertIsNone(selected(dict(first, issuer="another-chart")))
+        self.assertIsNone(selected(dict(first, namespace="other")))
+        self.assertIsNone(selected(dict(first, value="")))
+
+    def test_journal_comparison_needs_one_known_target_per_patient(self):
+        self.assertIsNone(self._native_target([]))
+        self.assertIsNone(self._native_target([dict(state="pending", mode="create_new")]))
+        self.assertIsNone(self._native_target([dict(state="active"), dict(state="pending")]))
+
+    def test_unreadable_journal_cannot_clear_an_activity_hold(self):
+        from open_practice.ehr_contract import EhrRefusal
+        from importlib import import_module
+
+        self.evidence.return_value = None
+        self.site.conf = {"ehr_exchange": {"role": "practice"}}
+        with patch.object(import_module("open_practice.registry.ehr_staff"), "_linked", side_effect=EhrRefusal()):
+            _, reason, *_ = retirement._current(PRACTICE, *self.patients.values(), self.action, self.tokens)
+        self.assertEqual(reason, "dependency_unavailable")
 
     def _desk_activity(self):
         db = sqlite3.connect(":memory:")

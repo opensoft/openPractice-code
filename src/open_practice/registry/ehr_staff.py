@@ -319,7 +319,7 @@ def reassert(patient, actor, request):
         raise frappe.PermissionError()
 
 
-def _linked(patient):
+def _linked(patient, *, states=("active", "identity_review")):
     """Select authenticated links indexed to this patient, under the caller's registry lock."""
     import frappe
     from open_practice.ehr_transport import config
@@ -340,14 +340,14 @@ def _linked(patient):
     route = LinkRoute(patient["practice_id"], patient["office_id"], cfg["practice"], cfg["chart"])
     journal = ReviewJournal(route, key=_site_key())
     with journal.enlisted(frappe.db._cursor):
-        active = []
+        selected = []
         for uid, in ids:
             row = journal.entry(uid)
             if not row or row["patient"] != patient["patient_id"]:
                 raise EhrRefusal()
-            if row["state"] in ("active", "identity_review"):
-                active.append(row)
-    return journal, active
+            if row["state"] in states:
+                selected.append(row)
+    return journal, selected
 
 
 def _restore_fields(journal, row, patient, snapshot):

@@ -87,6 +87,47 @@ def _queue_snapshot(actor, patient, flags, source_event, *, tokens, request_id):
     audit.record_held_work(actor, [(INTENT, intent)], request_id=request_id)
 
 
+def journal_target(practice, patient, office, tokens):
+    """Read only the identity needed for a conflict hold. Never certify inactivity."""
+    from open_practice.ehr_contract import EhrRefusal
+    from .ehr_staff import _linked
+
+    if not frappe.conf.get("ehr_exchange"):
+        return None
+    try:
+        links = _linked({"practice_id": practice, "patient_id": patient, "office_id": office},
+                        states=("active", "pending"))
+    except EhrRefusal:
+        # An unreadable journal cannot prove a particular conflict.
+        return None
+    if not links or len(links[1]) != 1:
+        return None
+    journal, (row,) = links
+    if row["state"] == "active":
+        target = row["target"]
+    elif row["mode"] == "link_existing":
+        target = row["subject"]["ehr_patient"]
+    else:
+        return None
+    if target["issuer"] != journal.route.ehr_issuer or target["namespace"] != "openchart" or not target["value"]:
+        return None
+    return {"state": row["state"], "reference": tokens.fingerprint("ehr-conflict-target", [practice, target])}
+
+
+def distinct_targets(left, right):
+    return left is not None and right is not None and left["reference"] != right["reference"]
+
+
+def _journal_targets(practice, roles, tokens):
+    if not roles or not frappe.conf.get("ehr_exchange"):
+        return {}
+    offices = frappe.db.get_values(
+        "Registry Patient Role", {"practice": practice, "name": ["in", sorted(roles)]},
+        ["name", "office"], order_by="name asc", for_update=True,
+    )
+    return {uid: journal_target(practice, uid, office, tokens) for uid, office in offices}
+
+
 def record_link_effects(actor, first, second, source_event, *, tokens, request_id):
     practice = actor.practice_id
     roles = _patient_parties(practice, first | second)
@@ -94,14 +135,19 @@ def record_link_effects(actor, first, second, source_event, *, tokens, request_i
     if first.isdisjoint(second):
         left_roles = [patient for patient, party in roles.items() if party in first]
         right_roles = [patient for patient, party in roles.items() if party in second]
+        native = _journal_targets(practice, roles, tokens)
         for left in left_roles:
             for right in right_roles:
-                if ehr_targets_conflict(evidence[left], evidence[right]):
-                    pair = sorted((left, right))
-                    record_duplicate_work(
-                        actor, pair, "ehr_identity_conflict", tokens=tokens, request_id=request_id,
-                        evidence=[asdict(evidence[patient]) for patient in pair],
-                    )
+                pair = sorted((left, right))
+                if distinct_targets(native.get(left), native.get(right)):
+                    proof = [{"journal_targets": [native[patient] for patient in pair]}]
+                elif ehr_targets_conflict(evidence[left], evidence[right]):
+                    proof = [asdict(evidence[patient]) for patient in pair]
+                else:
+                    continue
+                record_duplicate_work(
+                    actor, pair, "ehr_identity_conflict", tokens=tokens, request_id=request_id, evidence=proof,
+                )
         charge_reconciliation.record_link_charges(actor, left_roles, right_roles, tokens=tokens, request_id=request_id)
     for patient, flags in _snapshot_flags(practice, roles, evidence, practice_calendar_day(practice)).items():
         _queue_snapshot(actor, patient, flags, source_event, tokens=tokens, request_id=request_id)

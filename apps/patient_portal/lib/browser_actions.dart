@@ -30,23 +30,89 @@ Future<Uint8List> readCalendarAttachment(web.Response response) async {
   }
   final buffer = await response.arrayBuffer().toDart;
   final bytes = buffer.toDart.asUint8List();
-  final lines = const LineSplitter().convert(utf8.decode(bytes));
-  final start = lines.indexOf('BEGIN:VEVENT');
-  final end = lines.indexOf('END:VEVENT');
-  if (start <= 0 ||
-      end <= start ||
-      lines.first != 'BEGIN:VCALENDAR' ||
-      lines.last != 'END:VCALENDAR' ||
-      lines.lastIndexOf('BEGIN:VEVENT') != start ||
-      lines.lastIndexOf('END:VEVENT') != end) {
-    throw const FormatException('Incomplete appointment calendar.');
-  }
-  final event = lines.getRange(start + 1, end);
-  if (!event.contains('SUMMARY:Appointment') ||
-      !event.any(RegExp(r'^DTSTART:[0-9]{8}T[0-9]{6}Z$').hasMatch)) {
-    throw const FormatException('Incomplete appointment calendar.');
-  }
+  _checkAppointment(utf8.decode(bytes));
   return bytes;
+}
+
+// This accepts only the portal renderer’s single, neutral appointment format.
+// The scheduler and server retain responsibility for scope and local time.
+void _checkAppointment(String text) {
+  final lines = const LineSplitter().convert(text.replaceAll('\r\n ', ''));
+  if (lines.length < 11 ||
+      lines[0] != 'BEGIN:VCALENDAR' ||
+      lines[1] != 'VERSION:2.0' ||
+      lines[2] != 'PRODID:-//openPractice//Patient Portal//EN' ||
+      lines[3] != 'BEGIN:VEVENT' ||
+      lines[lines.length - 2] != 'END:VEVENT' ||
+      lines.last != 'END:VCALENDAR') {
+    throw const FormatException('Incomplete appointment calendar.');
+  }
+
+  final fields = <String, String>{};
+  const allowed = {
+    'UID',
+    'DTSTAMP',
+    'DTSTART',
+    'DTEND',
+    'SUMMARY',
+    'DESCRIPTION',
+    'LOCATION',
+  };
+  for (final line in lines.getRange(4, lines.length - 2)) {
+    final colon = line.indexOf(':');
+    final key = colon < 0 ? '' : line.substring(0, colon);
+    if (!allowed.contains(key) || fields.containsKey(key)) {
+      throw const FormatException('Unexpected appointment field.');
+    }
+    fields[key] = line.substring(colon + 1);
+  }
+
+  final uid = RegExp(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+  );
+  final description = RegExp(
+    r'^Appointment time (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) '
+    r'\([a-zA-Z0-9_+-]+(?:/[a-zA-Z0-9_+-]+)*\)$',
+  ).firstMatch(fields['DESCRIPTION'] ?? '');
+  if (fields['SUMMARY'] != 'Appointment' ||
+      !uid.hasMatch(fields['UID'] ?? '') ||
+      description == null) {
+    throw const FormatException('Incomplete appointment details.');
+  }
+  // Validate the displayed wall clock independently of the device time zone.
+  final local = description[1]!
+      .replaceAll(RegExp('[-:]'), '')
+      .replaceFirst(' ', 'T');
+  _calendarTime('${local}00Z');
+  final location = fields['LOCATION'];
+  if (location != null &&
+      (location.trim().isEmpty ||
+          RegExp(
+            r'[\x00-\x1f\x7f@]|://|www\.|^\s*(?:[/\\?]|\.{1,2}[/\\]|[a-z][a-z0-9+.-]*:\S)',
+            caseSensitive: false,
+          ).hasMatch(location))) {
+    throw const FormatException('Invalid appointment location.');
+  }
+
+  _calendarTime(fields['DTSTAMP']);
+  final start = _calendarTime(fields['DTSTART']);
+  if (fields.containsKey('DTEND') &&
+      !_calendarTime(fields['DTEND']).isAfter(start)) {
+    throw const FormatException('Invalid appointment end.');
+  }
+}
+
+DateTime _calendarTime(String? value) {
+  if (value == null || !RegExp(r'^\d{8}T\d{6}Z$').hasMatch(value)) {
+    throw const FormatException('Missing calendar timestamp.');
+  }
+  final time = DateTime.parse(value);
+  // DateTime.parse normalizes out-of-range components such as February 30.
+  final canonical = time.toIso8601String().replaceAll(RegExp('[-:]'), '');
+  if (canonical != '${value.substring(0, 15)}.000Z') {
+    throw const FormatException('Invalid calendar timestamp.');
+  }
+  return time;
 }
 
 void saveCalendarAttachment(Uint8List content) {

@@ -16,6 +16,17 @@ from open_practice.patient_portal.calendar import render_appointment_calendar
 HEALTHLINC = "https://healthlinc.example.test/app"
 
 
+def fixture_calendar(**changes):
+    fields = dict(
+        calendar_uid=UUID("afd326d9-b4ce-4f31-aa1c-dc5db7cf1261"),
+        starts_at=datetime(2026, 12, 7, 16, 15, tzinfo=timezone.utc),
+        time_zone="America/Denver",
+        location="Synthetic Clinic",
+        issued_at=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
+    )
+    return render_appointment_calendar(**{**fields, **changes})
+
+
 class PortalFixture(SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -32,13 +43,7 @@ class PortalFixture(SimpleHTTPRequestHandler):
                 self.send_error(408)
             return
         self.server.downloads += 1
-        attachment = render_appointment_calendar(
-            calendar_uid=UUID("afd326d9-b4ce-4f31-aa1c-dc5db7cf1261"),
-            starts_at=datetime(2026, 12, 7, 16, 15, tzinfo=timezone.utc),
-            time_zone="America/Denver",
-            location="Synthetic Clinic",
-            issued_at=datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc),
-        )
+        attachment = fixture_calendar()
         self.send_response(200)
         self.send_header("Content-Type", "text/calendar; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -168,6 +173,29 @@ def verify_retry_without_scheduling(browser, server):
         page.close()
 
 
+def incomplete_appointments():
+    # Change one property of an otherwise valid response at a time.
+    good = fixture_calendar()
+    fields = {line.partition(b":")[0]: line for line in good.split(b"\r\n") if line}
+    for key in (b"VERSION", b"UID", b"DTSTAMP", b"DESCRIPTION"):
+        yield good.replace(fields[key] + b"\r\n", b"")
+    yield good.replace(b" (America/Denver)", b"")
+    yield good.replace(b"Synthetic Clinic", b"../visit/example")
+    yield good.replace(b"Synthetic Clinic", b"https://portal.example.test/visit")
+    yield good.replace(b"09:15 (America/Denver)", b"25:90 (America/Denver)")
+    yield good.replace(fields[b"UID"], b"UID:unrelated")
+    yield good.replace(fields[b"DTSTART"], b"DTSTART:20260230T161500Z")
+    yield good.replace(fields[b"SUMMARY"], b"SUMMARY:Other")
+    for extra in (
+        b"DTSTART:20261207T171500Z",
+        b"DTEND:20261207T150000Z",
+        b"SUMMARY:Other",
+        b"URL:https://portal.example.test/other",
+        b"ATTENDEE:mailto:example@example.test",
+    ):
+        yield good.replace(b"END:VEVENT", extra + b"\r\nEND:VEVENT")
+
+
 def verify_unusable_calendar_responses(browser, server):
     """An outage can return a successful HTTP status without an appointment."""
     host, port = server.server_address
@@ -185,7 +213,7 @@ def verify_unusable_calendar_responses(browser, server):
         server.calendar_requests = 1  # Skip the fixture's initial simulated 503.
         server.downloads = 0
 
-        def unavailable(status, mime, body):
+        def respond(status, mime, body):
             return lambda route: route.fulfill(status=status, content_type=mime, body=body)
 
         responses = (
@@ -197,9 +225,10 @@ def verify_unusable_calendar_responses(browser, server):
                                    b"END:VEVENT\r\nEND:VCALENDAR\r\n"),
             (200, "text/calendar", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"),
             (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+            *((200, "text/calendar", data) for data in incomplete_appointments()),
         )
         for status, mime, body in responses:
-            page.route(base + "/calendar", unavailable(status, mime, body), times=1)
+            page.route(base + "/calendar", respond(status, mime, body), times=1)
             page.evaluate("window.calendarAnnouncements.length = 0")
             page.keyboard.press("Enter")
             page.wait_for_function(
@@ -216,10 +245,24 @@ def verify_unusable_calendar_responses(browser, server):
                 page.keyboard.press("Enter")
             page.wait_for_function("() => window.calendarAnnouncements.includes('Calendar download started.')")
             assert retry.value.suggested_filename == "appointment.ics"
-            assert b"SUMMARY:Appointment\r\n" in Path(retry.value.path()).read_bytes()
+            assert Path(retry.value.path()).read_bytes() == fixture_calendar()
             assert len(downloads) == server.downloads
             expect(button).to_be_focused()
         assert server.downloads == len(responses)
+
+        # Both a remote visit and a folded public label are valid projections.
+        for data in (
+            fixture_calendar(location=None, time_zone="UTC"),
+            fixture_calendar(
+                location="Clínica Norte, Suite 2; " + "ó" * 60,
+                ends_at=datetime(2026, 12, 7, 17, tzinfo=timezone.utc),
+            ),
+        ):
+            page.route(base + "/calendar", respond(200, "text/calendar", data), times=1)
+            with page.expect_download() as saved:
+                page.keyboard.press("Enter")
+            assert Path(saved.value.path()).read_bytes() == data
+            expect(button).to_be_focused()
     finally:
         page.close()
 

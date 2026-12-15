@@ -571,7 +571,11 @@ def verify_scheduled_coverage(page):
     scroll_record(True)
     button(page, "Revise scheduled coverage").click()
     scroll_record(False)
-    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value(BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
+    member = page.get_by_role("textbox", name="Member ID", exact=True)
+    # Flutter attaches the editable value when the field receives focus.
+    member.click()
+    expect(member).to_be_focused()
+    expect(member).to_have_value(BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
     field(page, "Member ID", BROWSER_PATIENT_FUTURE_MEMBER_ID)
     corrected = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert corrected["fact_id"] == planned["fact_id"]

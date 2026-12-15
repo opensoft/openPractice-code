@@ -37,8 +37,12 @@ Future<Uint8List> readCalendarAttachment(web.Response response) async {
 // This accepts only the portal renderer’s single, neutral appointment format.
 // The scheduler and server retain responsibility for scope and local time.
 void _checkAppointment(String text) {
-  final lines = const LineSplitter().convert(text.replaceAll('\r\n ', ''));
+  if (!text.endsWith('\r\n')) {
+    throw const FormatException('Truncated appointment calendar.');
+  }
+  final lines = text.replaceAll('\r\n ', '').split('\r\n')..removeLast();
   if (lines.length < 11 ||
+      lines.any((line) => line.contains(RegExp(r'[\r\n]'))) ||
       lines[0] != 'BEGIN:VCALENDAR' ||
       lines[1] != 'VERSION:2.0' ||
       lines[2] != 'PRODID:-//openPractice//Patient Portal//EN' ||
@@ -72,27 +76,57 @@ void _checkAppointment(String text) {
   );
   final description = RegExp(
     r'^Appointment time (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) '
-    r'\([a-zA-Z0-9_+-]+(?:/[a-zA-Z0-9_+-]+)*\)$',
+    r'\(([a-zA-Z_][a-zA-Z0-9_+-]*(?:/[a-zA-Z0-9_+-]+)*)\)$',
   ).firstMatch(fields['DESCRIPTION'] ?? '');
   if (fields['SUMMARY'] != 'Appointment' ||
       !uid.hasMatch(fields['UID'] ?? '') ||
       description == null) {
     throw const FormatException('Incomplete appointment details.');
   }
-  // Validate the displayed wall clock independently of the device time zone.
-  final local = description[1]!
-      .replaceAll(RegExp('[-:]'), '')
-      .replaceFirst(' ', 'T');
-  _calendarTime('${local}00Z');
+  final start = _calendarTime(fields['DTSTART']);
+  if (_displayTime(start, description[2]!) != description[1]) {
+    throw const FormatException('Inconsistent appointment time.');
+  }
   final location = fields['LOCATION'];
   if (location != null) _checkLocation(location);
 
   _calendarTime(fields['DTSTAMP']);
-  final start = _calendarTime(fields['DTSTART']);
   if (fields.containsKey('DTEND') &&
       !_calendarTime(fields['DTEND']).isAfter(start)) {
     throw const FormatException('Invalid appointment end.');
   }
+}
+
+@JS('Intl.DateTimeFormat')
+extension type _Clock._(JSObject _) implements JSObject {
+  external _Clock(String locale, JSObject options);
+  external JSArray<_Part> formatToParts(double milliseconds);
+}
+
+extension type _Part._(JSObject _) implements JSObject {
+  external String get type;
+  external String get value;
+}
+
+// Start from the UTC instant so either occurrence of a repeated local time
+// works. The browser rejects unknown time zones instead of using device time.
+String _displayTime(DateTime start, String zone) {
+  final clock = _Clock(
+    'en-US',
+    <String, String>{
+          'timeZone': zone,
+          'year': 'numeric',
+          'month': '2-digit',
+          'day': '2-digit',
+          'hour': '2-digit',
+          'minute': '2-digit',
+          'hourCycle': 'h23',
+        }.jsify()
+        as JSObject,
+  );
+  final parts = clock.formatToParts(start.millisecondsSinceEpoch.toDouble());
+  final p = {for (final part in parts.toDart) part.type: part.value};
+  return '${p['year']}-${p['month']}-${p['day']} ${p['hour']}:${p['minute']}';
 }
 
 void _checkLocation(String encoded) {

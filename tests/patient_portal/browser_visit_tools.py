@@ -177,6 +177,11 @@ def incomplete_appointments():
     # Change one property of an otherwise valid response at a time.
     good = fixture_calendar()
     fields = {line.partition(b":")[0]: line for line in good.split(b"\r\n") if line}
+    yield good[:-2]
+    yield good.replace(b"\r\n", b"\r")
+    yield good.replace(b"\r\n", b"\n")
+    yield good.replace(b"America/Denver", b"UTC")
+    yield good.replace(b"America/Denver", b"Not/AZone")
     for key in (b"VERSION", b"UID", b"DTSTAMP", b"DESCRIPTION"):
         yield good.replace(fields[key] + b"\r\n", b"")
     yield good.replace(b" (America/Denver)", b"")
@@ -255,6 +260,9 @@ def verify_unusable_calendar_responses(browser, server):
         # Both a remote visit and a folded public label are valid projections.
         for data in (
             fixture_calendar(location=None, time_zone="UTC"),
+            # Both occurrences of the autumn 01:30 in Denver are valid.
+            fixture_calendar(starts_at=datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)),
+            fixture_calendar(starts_at=datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc)),
             fixture_calendar(location=r"; Clinic, room \north"),
             fixture_calendar(
                 location="Clínica Norte, Suite 2; " + "ó" * 60,

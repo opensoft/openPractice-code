@@ -167,6 +167,44 @@ void main() {
     expect(saved.single, [1]);
   });
 
+  testWidgets('fast repeated results update the calendar live region', (
+    tester,
+  ) async {
+    var calls = 0;
+    final saved = <Uint8List>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: VisitHelp(
+          schedulingPhone: '',
+          billingPhone: '+13035550121',
+          callPractice: (_) {},
+          download: (
+            load: () async {
+              if (++calls <= 2) throw StateError('synthetic outage');
+              return Uint8List.fromList([calls]);
+            },
+            save: saved.add,
+          ),
+        ),
+      ),
+    );
+
+    for (final message in [
+      'Calendar download failed. Try again.',
+      'Calendar download failed. Try again.',
+      'Calendar download started.',
+      'Calendar download started.',
+    ]) {
+      await tester.tap(find.text('Download calendar entry'));
+      await tester.pump();
+      expect(find.text('Preparing your calendar entry.'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsOneWidget);
+    }
+    expect(calls, 4);
+    expect(saved.map((bytes) => bytes.single), [3, 4]);
+  });
+
   testWidgets('absent or unsafe HealthLinc destinations are unavailable', (
     tester,
   ) async {

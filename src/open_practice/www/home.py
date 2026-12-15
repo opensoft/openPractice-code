@@ -43,5 +43,13 @@ def get_context(context):
         context.practice = context.practices[0] if context.practices else None
     context.account_name = frappe.get_cached_value("User", user, "full_name") or "Account"
     context.can_setup = ADMIN_ROLE in roles
+    if context.practice and context.can_setup:
+        from open_practice.openchart_setup import dashboard
+
+        context.chart_setup = dashboard(context.practice)
+    if context.practice:
+        from open_practice.openchart_provider import available
+
+        context.can_open_chart = available(context.practice["name"])
     context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles

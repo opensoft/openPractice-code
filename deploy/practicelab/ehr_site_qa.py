@@ -143,7 +143,7 @@ def bootstrap():
             store.create_tables()
 
 
-def provision():
+def provision(*, synthetic_workspace=False):
     tokens, operators = {}, {}
     keys = {name: Ed25519PrivateKey.generate() for name in HOST}
     for role in HOST:
@@ -184,11 +184,15 @@ def provision():
             ),
         },
     )
+    if synthetic_workspace:
+        cfg.update(workspace_mode="synthetic-qa", links={})
     for role, host in HOST.items():
         path = SITES / host / "site_config.json"
         doc = json.loads(path.read_text())
         if role == "practice":
             doc["open_practice_novitas_test"] = 1
+            if synthetic_workspace:
+                doc["open_practice_practicelab"] = 1
         doc["ehr_exchange"] = dict(
             cfg,
             role=role,
@@ -895,7 +899,7 @@ def qualify():
     print("stale checkpoint refusal, retired admission, withdrawal and no financial writes passed")
 
 
-def main():
+def main(scenario=qualify, *, sites_only=False):
     import logging
     from threading import Thread
 
@@ -908,13 +912,22 @@ def main():
         guard(CURRENT.is_file() and dispatch() == 3)
         return
     guard(len(sys.argv) == 1)
-    bootstrap()
+    if sites_only:
+        from openchart_provision import bootstrap_hub
+
+        bootstrap_hub()
+    else:
+        bootstrap()
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    if scenario is not qualify:
+        from werkzeug.middleware.shared_data import SharedDataMiddleware
+
+        application = SharedDataMiddleware(application, {"/assets": str(SITES / "assets")})
     server = make_server("127.0.0.1", 18245, application, threaded=True)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        qualify()
+        scenario()
     finally:
         server.shutdown()
         thread.join()

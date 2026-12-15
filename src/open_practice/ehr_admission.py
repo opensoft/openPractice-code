@@ -179,7 +179,7 @@ def _control(cfg):
             verify(cfg, proof) == current and revision == fingerprint(current) and current["previous"] == rev,
             "stale_checkpoint",
         )
-        _commit(proof, current)
+        _commit(proof, current, cfg)
         frappe.db.sql("DELETE FROM ehr_staged WHERE pair=%s", (pair,))
     else:
         check(current == active, "stale_checkpoint")
@@ -234,11 +234,16 @@ def pending(pair):
     return {event: (scope, digest) for event, scope, digest in rows}
 
 
-def install(proof):
+def install(proof, *, site_pair=None):
     """Local administrative operation. Stage before publishing the external current record."""
     import frappe
 
     cfg = frappe.conf["ehr_exchange"]
+    if site_pair is not None:
+        from .openchart_sites import check_enrollment
+
+        check_enrollment(site_pair)
+        cfg = site_pair
     record = verify(cfg, proof)
     pair = record["pair"]
     # Idempotent staging before the external witness advances.
@@ -257,7 +262,10 @@ def install(proof):
         check(cfg["role"] in ("chart", "practice") and cfg["local_site"] == frappe.local.site)
     else:
         check(witness(cfg) == record, "stale_checkpoint")
-        for table in ("control", "audit", "fact_history", "outbox", "receipts", "deliveries"):
+        # Dedicated sites must be entirely empty. A worker on the disposable
+        # hub checks each new reservation separately in check_enrollment.
+        tables = ("control", "audit", "fact_history", "outbox", "receipts", "deliveries")
+        for table in (tables if site_pair is None else ()):
             check(
                 not frappe.db.sql(f"SELECT 1 FROM ehr_{table} LIMIT 1 FOR UPDATE"),
                 "reconciliation_required",
@@ -321,10 +329,10 @@ def install(proof):
         check(not frappe.db.sql("SELECT 1 FROM ehr_aborts WHERE revision=%s", (rev,)), "aborted_candidate")
         frappe.db.sql("INSERT INTO ehr_staged VALUES(%s,%s,%s)", (pair, rev, encode(proof).decode()))
     else:
-        _commit(proof, record)
+        _commit(proof, record, cfg)
 
 
-def _commit(proof, record):
+def _commit(proof, record, cfg):
     import frappe
 
     pair = record["pair"]
@@ -338,7 +346,7 @@ def _commit(proof, record):
         "INSERT INTO ehr_audit VALUES(%s,%s,%s,%s,%s)",
         (rev, pair, record["phase"], int(time.time()), encode(proof).decode()),
     )
-    issuer = fingerprint([frappe.conf["ehr_exchange"]["tenant"], frappe.conf["ehr_exchange"]["chart"]])
+    issuer = fingerprint([cfg["tenant"], cfg["chart"]])
     for event, status in record["closed"].items():
         if status == "expired":
             # The signed disposition closes transport only. Keep pending

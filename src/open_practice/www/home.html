@@ -78,6 +78,12 @@
               <h2 id="active-practice">{{ practice.legal_entity_name | e }}</h2>
               <p>{% if practice.office_name %}{{ icon('pin') }} {{ practice.office_name | e }}{% endif %}</p>
             </div>
+            {% if can_open_chart %}
+              <button type="button" class="dashboard-hero-action" id="open-provider-chart"
+                      data-practice="{{ practice.name | e }}">Open openChart</button>
+              <p id="chart-launch-error" role="alert" hidden>Chart access is unavailable. Check your practice membership.</p>
+              <script defer src="/assets/open_practice/onboarding/openchart-provider.js"></script>
+            {% endif %}
             {% if can_setup and practice.role == "Owner" %}
               <a class="dashboard-hero-action" href="/new-practice">Practice setup <span aria-hidden="true">↗</span></a>
             {% elif my_practices and practice.role == "Provider" %}
@@ -115,6 +121,29 @@
                 <div><dt>Office</dt><dd>{{ (practice.office_name or 'Not specified') | e }}</dd></div>
                 <div><dt>openHR Company</dt><dd>{{ 'Connected' if practice.openhr_company else 'Not connected' }}</dd></div>
               </dl>
+              {% if chart_setup %}
+              <div class="chart-setup">
+                <h3>openChart</h3>
+                {% if chart_setup == "connected" %}
+                  <p><strong>Connected</strong> &middot; Synthetic QA workspace</p>
+                  <p>Billing waits for a clinician to sign each linked encounter.</p>
+                {% elif chart_setup in ("queued", "provisioning") %}
+                  <p>Creating a separate chart site for this practice. You can leave this page.</p>
+                  <p role="status" id="openchart-status" data-practice="{{ practice.name | e }}">Setting up openChart…</p>
+                  <script defer src="/assets/open_practice/onboarding/openchart.js"></script>
+                {% elif chart_setup == "failed" %}
+                  <p role="alert">Setup stopped before the site was connected. Ask your QA administrator to review it.</p>
+                {% elif chart_setup == "available" %}
+                  <p>Create a private chart workspace for this practice. Use synthetic patients only.</p>
+                  <button type="button" class="primary-action" id="start-openchart"
+                          data-practice="{{ practice.name | e }}">Start with openChart</button>
+                  <p role="status" id="openchart-status"></p>
+                  <script defer src="/assets/open_practice/onboarding/openchart.js"></script>
+                {% else %}
+                  <p>openChart is unavailable for this practice.</p>
+                {% endif %}
+              </div>
+              {% endif %}
             </section>
           </div>
         {% else %}

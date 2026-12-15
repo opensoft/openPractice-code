@@ -197,3 +197,11 @@
   .dashboard-metric dt { font-size: .75rem; }
   .dashboard-empty { min-height: 20rem; }
 }
+
+.chart-setup { border-top: 1px solid var(--dashboard-border); padding-top: .85rem; }
+.chart-setup h3 { font-size: 1rem; margin: 0; }
+.chart-setup p { color: var(--dashboard-muted); font-size: .92rem; line-height: 1.5; margin: .4rem 0; }
+.chart-setup strong { color: var(--dashboard-text); }
+.chart-setup button { cursor: pointer; margin-top: .4rem; }
+.chart-setup button:disabled { cursor: wait; opacity: .72; }
+.chart-setup p:empty { margin: 0; }

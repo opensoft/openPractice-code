@@ -191,18 +191,28 @@ class OpenHRAdapter:
         if document.get("name") != request.correlation_id or any(document.get(k) != v for k, v in values.items()):
             raise OpenHRError("The coverage request reference is already bound to different requirements.")
 
-    def _submitted(self, doctype, scope_field, scope):
+    def _submitted_names(self, doctype, scope_field, scope):
         filters = [[scope_field, "=", scope], ["docstatus", "=", 1]]
-        documents = [self._client.get(doctype, name) for name in self._client.names(doctype, filters)]
-        names = set()
-        for position, doc in enumerate(documents, start=1):
+        return list(self._client.names(doctype, filters))
+
+    def _submitted(self, doctype, scope_field, scope):
+        documents = []
+        seen = set()
+        for position, name in enumerate(self._submitted_names(doctype, scope_field, scope), start=1):
+            doc = self._client.get(doctype, name)
             if (
-                doc["docstatus"] != 1 or doc[scope_field] != scope
-                or doc["sequence_number"] != position or doc["name"] in names
+                doc["docstatus"] != 1 or doc[scope_field] != scope or doc["sequence_number"] != position
+                or doc["name"] != name or name in seen
             ):
                 raise ValueError("The submitted evidence must form a continuous sequence for the requested scope.")
-            names.add(doc["name"])
+            documents.append(doc)
+            seen.add(name)
         return documents
+
+    def _require_current(self, doctype, scope_field, scope, documents):
+        # Submitted projections are immutable. Recheck their ordered IDs, including an empty feed.
+        if self._submitted_names(doctype, scope_field, scope) != [doc["name"] for doc in documents]:
+            raise OpenHRError("openHR staffing evidence changed during the read.")
 
     def get_staffing(self, roster_series: str) -> OpenHRStaffing:
         """Read one roster series and its latest reconciliation for the current revision."""
@@ -238,6 +248,9 @@ class OpenHRAdapter:
                     tuple(map(_assignment, _json_array(record, "worked_intervals_json"))),
                     tuple(exceptions),
                 )
+            # Check in reverse order so the roster check brackets both attendance reads.
+            self._require_current(ATTENDANCE, "roster_revision", snapshots[-1].reference, records)
+            self._require_current(ROSTER, "roster_series", roster_series, documents)
             return OpenHRStaffing(snapshots[0], tuple(snapshots[1:]), attendance, links)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise OpenHRError("openHR returned invalid roster or approved attendance evidence.") from None

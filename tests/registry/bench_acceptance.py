@@ -2716,17 +2716,27 @@ def set_disposable_idle_expiry(frappe, expiry):
     assert get_expiry_period() == f"{expiry}:00"
 
 
-def wait_for_idle_window(start, wall_start, seconds, wall_time=time):
-    """Frappe ages sessions by wall time. Bound clock drift with a monotonic watchdog."""
+def wait_for_idle_window(start, wall_start, seconds, wall_time=time, *, before=None):
+    """Wait for both clocks and record elapsed durations only on the disposable bench."""
+    watchdog = seconds + 30
+    limit = min(watchdog, before) if before is not None else watchdog
     while True:
+        wall_elapsed = wall_time() - wall_start
         elapsed = monotonic() - start
-        remaining = seconds - min(elapsed, wall_time() - wall_start)
-        if remaining <= 0:
-            return
-        budget = seconds + 30 - elapsed
-        if budget <= 0:
-            raise AssertionError("The disposable site's clock did not reach the idle deadline.")
-        sleep(min(remaining, budget))
+        remaining = seconds - min(elapsed, wall_elapsed)
+        missed = max(elapsed, wall_elapsed) >= limit
+        if missed or remaining <= 0:
+            break
+        sleep(min(remaining, limit - elapsed))
+
+    print("BENCH_CLOCK", json.dumps({
+        "target_ms": int(seconds * 1000),
+        "elapsed_ms": int(elapsed * 1000),
+        "wall_ms": int(wall_elapsed * 1000),
+        "outcome": "missed" if missed else "reached",
+    }), flush=True)
+    if missed:
+        raise AssertionError("The disposable site's clock missed the idle observation window.")
 
 
 def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
@@ -2778,7 +2788,7 @@ def check_idle_expiry(base_url, site, password, sites_path, expected_expiry):
                 idle_session_ids.append(hash_sid(cookie.value) if hash_sid else cookie.value)
             assert len(set(idle_session_ids)) == 2, "Expected two distinct idle sessions."
             idle_at, wall_start = monotonic(), time()
-            wait_for_idle_window(idle_at, wall_start, short_expiry * 0.65)
+            wait_for_idle_window(idle_at, wall_start, short_expiry * 0.65, before=short_expiry)
             assert api_ok(active, "read_patient", subject)["revision"] == patient["revision"]
             assert all(frappe.db.get_value("Sessions", {"sid": sid}, "sid", order_by=None, for_update=True)
                        for sid in idle_session_ids), "The idle test requires existing server sessions."

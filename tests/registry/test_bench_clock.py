@@ -60,6 +60,9 @@ class BenchClockTests(unittest.TestCase):
     def test_control_wait_is_capped_at_its_deadline(self):
         self.assertEqual(self.measure([(59, 31), (60, 32)], seconds=39, before=60, failure=True), [1])
 
+    def test_control_wait_is_capped_when_the_wall_clock_leads(self):
+        self.assertEqual(self.measure([(31, 59), (32, 60)], seconds=39, before=60, failure=True), [1])
+
     def test_on_time_control_and_final_samples_remain_valid(self):
         self.assertEqual(self.measure([(39, 39)], seconds=39, before=60), [])
         self.assertEqual(self.measure([(61, 61)]), [])

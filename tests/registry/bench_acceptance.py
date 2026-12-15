@@ -2724,10 +2724,11 @@ def wait_for_idle_window(start, wall_start, seconds, wall_time=time, *, before=N
         wall_elapsed = wall_time() - wall_start
         elapsed = monotonic() - start
         remaining = seconds - min(elapsed, wall_elapsed)
-        missed = max(elapsed, wall_elapsed) >= limit
+        budget = limit - max(elapsed, wall_elapsed)
+        missed = budget <= 0
         if missed or remaining <= 0:
             break
-        sleep(min(remaining, limit - elapsed))
+        sleep(min(remaining, budget))
 
     print("BENCH_CLOCK", json.dumps({
         "target_ms": int(seconds * 1000),

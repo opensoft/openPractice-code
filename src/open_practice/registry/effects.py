@@ -102,24 +102,30 @@ def journal_target(practice, patient, office, tokens):
     return conflict_target(practice, links, tokens)
 
 
-def conflict_target(practice, links, tokens):
-    if not links:
-        return None
-    journal, rows = links
-    current = [row for row in rows if row["state"] in ("active", "pending", "identity_review", "comparison_required")]
-    if len(current) != 1:
-        return None
-    row, = current
+def _target_reference(row, issuer, practice, tokens):
     # Older pending decisions lack the selected chart. Never infer it from current demographics.
     if row["state"] == "pending":
         target = (row.get("subject") or {}).get("ehr_patient") if row.get("mode") == "link_existing" else None
     else:
         target = row.get("target")
-    if (not isinstance(target, dict) or target.get("issuer") != journal.route.ehr_issuer
-            or target.get("namespace") != "openchart" or not target.get("value")):
+    if (not isinstance(target, dict) or target.get("issuer") != issuer or target.get("namespace") != "openchart"
+            or not isinstance(target.get("value"), str) or not target["value"].strip()):
         return None
-    reference = tokens.fingerprint("ehr-conflict-target", [practice, target["issuer"], target["namespace"], target["value"]])
-    return {"state": row["state"], "reference": reference}
+    return tokens.fingerprint("ehr-conflict-target", [practice, issuer, target["namespace"], target["value"]])
+
+
+def conflict_target(practice, links, tokens):
+    """Multiple decisions prove a target only if every current selection identifies the same chart."""
+    if not links:
+        return None
+    journal, rows = links
+    states = ("active", "pending", "identity_review", "comparison_required")
+    current = [row for row in rows if row["state"] in states]
+    references = {_target_reference(row, journal.route.ehr_issuer, practice, tokens) for row in current}
+    if len(references) != 1 or None in references:
+        return None
+    state = min((row["state"] for row in current), key=states.index)
+    return {"state": state, "reference": references.pop()}
 
 
 def distinct_targets(left, right):

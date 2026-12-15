@@ -243,6 +243,19 @@ class DeclineRetirementTest(TestCase):
         self.assertIsNone(self._native_target([revoked]))
         self.assertIsNone(self._native_target([dict(state="identity_review", target=None)]))
 
+    def test_repeated_approvals_for_one_target_preserve_the_other_patients_conflict(self):
+        target = dict(issuer="synthetic-ehr", namespace="openchart", value="SYNTHETIC-E1")
+        active = dict(state="active", target=target)
+        pending = dict(state="pending", mode="link_existing", subject={"ehr_patient": target})
+        other = dict(active, target=dict(target, value="SYNTHETIC-E2"))
+        expected = self._native_target([active])
+        for entries in ([active, pending], [pending, active]):
+            actual = self._native_target(entries)
+            self.assertEqual(actual, expected)
+            self.assertTrue(retirement.effects.distinct_targets(actual, self._native_target([other])))
+        self.assertIsNone(self._native_target([other, pending]))
+        self.assertIsNone(self._native_target([active, dict(state="pending", mode="link_existing")]))
+
     def test_native_conflict_work_is_owned_by_signer_and_reused_in_reverse_order(self):
         effects = retirement.effects
         store = {}

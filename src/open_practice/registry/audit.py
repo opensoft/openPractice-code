@@ -1,6 +1,7 @@
 """Owner-local audit chain and independent durability checkpoint."""
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from hashlib import sha256
 import base64
@@ -214,15 +215,32 @@ def record_held_work(actor, records, *, request_id, legacy_inventory=False):
                          proof={"protection": {"kind": "held_work", "records": work}}, source=source)
 
 
+@dataclass(frozen=True)
+class ChargeIntake:
+    """The roster member owns resulting work. Only the integration performed the read."""
+
+    practice_id: str
+    office_id: str
+    roster_id: str
+    role = "ehr_charge_intake"
+
+
+def _valid_origin(event, records):
+    if event["source"] == "integration":
+        return (event["reason_code"] is None and event.get("actor_id") == event.get("role") == ChargeIntake.role
+                and all(row["doctype"] == "Registry Charge Reconciliation" for row in records))
+    return (event["reason_code"], event["source"]) in {(None, "staff_api"), (_LEGACY_INVENTORY, "site_operator")}
+
+
 def validate_held_work(event):
     proof = event["protection"]
     records = proof["records"]
     if (set(proof) != {"kind", "records"} or event["action"] != _HELD_WORK
-            or (event["reason_code"], event["source"]) not in {(None, "staff_api"), (_LEGACY_INVENTORY, "site_operator")}
             or not isinstance(records, list) or not records
             or any(set(row) != {"doctype", "record", "digest"} or row["doctype"] not in _HELD_WORK_FIELDS
                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,140}", row["record"])
                    or not re.fullmatch(r"[a-f0-9]{64}", row["digest"]) for row in records)
+            or not _valid_origin(event, records)
             or event["subjects"] != [row["record"] for row in records]
             or len({(row["doctype"], row["record"]) for row in records}) != len(records)):
         raise AuditUnavailable("Held work evidence is invalid.")
@@ -241,9 +259,12 @@ def _append_event(actor, action, request_id, subjects, reason_code, values, *, p
     last_sequence, previous_digest = (rows[0]["sequence"], rows[0]["event_mac"]) if rows else _GENESIS
     event_id = uuid4().hex
     sequence = int(last_sequence) + 1
+    actor_id = actor.roster_id
+    if isinstance(actor, ChargeIntake):
+        actor_id, source = ChargeIntake.role, "integration"
     metadata = {
         "event_id": event_id, "practice_id": practice_id, "sequence": sequence,
-        "previous_digest": previous_digest, "actor_id": actor.roster_id, "role": actor.role,
+        "previous_digest": previous_digest, "actor_id": actor_id, "role": actor.role,
         "office_id": actor.office_id, "action": action, "request_id": request_id,
         "source": source, "occurred_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "subjects": subjects, "reason_code": reason_code, "values": values,

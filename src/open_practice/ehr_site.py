@@ -50,7 +50,9 @@ def receive(uid, version, wire=None):
         ),
         "event_conflict",
     )
-    result = Receiver(peer, SiteLedger()).receive(packet, on_withdrawal=_record_review)
+    from .registry.ehr_charge_intake import stage
+
+    result = Receiver(peer, SiteLedger()).receive(packet, on_withdrawal=_record_review, on_final=stage)
     # Re-resolve both the sender and the link before disclosing a replay or
     # committing the first receipt. An earlier channel can close over a stale link.
     current = config("practice")

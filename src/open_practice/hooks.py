@@ -57,6 +57,7 @@ scheduler_events = {
     "cron": {"* * * * *": [
         "open_practice.ehr_links.dispatch",
         "open_practice.registry.ehr_calendar.publish_due",
+        "open_practice.registry.ehr_charge_intake.assess_due",
         "open_practice.registry.ehr_correction_site.escalate_due",
     ]}
 }

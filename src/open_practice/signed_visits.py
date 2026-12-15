@@ -156,6 +156,10 @@ def capability(source, encounter, subscriber, day):
         user = frappe.session.user
         current_cfg, current_uid, gate, peer = _billing_peer(ref)
         check((current_cfg, current_uid, peer.subscriber) == (cfg, uid, subscriber))
+        if source:
+            from .registry.ehr_charge_intake import require_clear
+
+            require_clear(peer, ref)
         # None requests capability.result. A facts.result or failed read cannot authorize manual entry.
         supported = _read_projection(None, cfg, uid, gate, peer)
         check(type(supported) is bool and frappe.session.user == user)

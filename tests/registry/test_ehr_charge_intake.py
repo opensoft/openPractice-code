@@ -16,6 +16,7 @@ class SignedChargeTest(TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.site = site = Mock()
+        site.db._cursor.rowcount = 1
         site.conf = {}
         site.connect.side_effect = lambda **kw: setattr(site.local, "db", site.db)
         site.db.transaction_writes = 0
@@ -24,6 +25,10 @@ class SignedChargeTest(TestCase):
         stack.enter_context(patch.dict("sys.modules", {"frappe": site, "frappe.utils": Mock()}))
         self.queue = q = import_module("open_practice.registry.ehr_charge_intake")
         stack.enter_context(patch.object(q, "frappe", site))
+        self.serving = q._serving
+        self.serve = stack.enter_context(patch.object(q, "_serving"))
+        self.single = q._single_worker
+        stack.enter_context(patch.object(q, "_single_worker", side_effect=lambda: q._drain()))
         stack.enter_context(patch.object(q.audit, "_master_key", return_value=b"K"*32))
         self.owner = q.audit.ChargeIntake("practice", "office", "staff")
         self.visit = q._Visit("link", "visit", "booking", "2026-12-14", "patient", self.owner)
@@ -265,7 +270,7 @@ class SignedChargeTest(TestCase):
             nonce = peer.pack.call_args.args[1]["nonce"]
             peer.unpack.assert_called_once_with("response/" + nonce, b"reply")
             peer.validate.assert_called_once()
-            checked.assert_called_once_with("s", "rev", set())
+            checked.assert_called_once_with("s", "rev", 0)
             for replacement in (Mock(scope="s", key=b"old", version="2.0"),
                                 Mock(scope="other", key=b"k", version="2.0"),
                                 Mock(scope="s", key=b"k", version="1.0")):
@@ -282,12 +287,12 @@ class SignedChargeTest(TestCase):
         from open_practice import ehr_site
 
         with patch.object(ehr_site, "frappe", self.site):
-            resolved = {("a", "old")}
-            for rows in ([], [("a", "new", None)], [("a", "old", "a")], [("b", "old", None)]):
+            resolved = 42
+            for rows in ([], [(43, 500, None)], [(42, 500, "a")], [(0, None, None)]):
                 self.site.db.sql.return_value = rows
                 with self.assertRaises(ValueError):
                     ehr_site._check_queued_withdrawals("s", "rev", resolved)
-            self.site.db.sql.return_value = [("a", "old", None), ("b", None, None)]
+            self.site.db.sql.return_value = [(42, 500, None), (None, None, None), (0, 50, None)]
             ehr_site._check_queued_withdrawals("s", "rev", resolved)
             self.assertEqual(self.site.db.sql.call_args.args[1], ("s", "rev"))
 
@@ -302,3 +307,65 @@ class SignedChargeTest(TestCase):
                 self.assertEqual(q._process("issuer", "event", "key", 0), 0)
         self.site.db.commit.assert_not_called()
         self.site.db.sql.assert_not_called()
+
+    def test_changed_receipt_at_return_never_opens_reply(self):
+        q = self.queue
+        self.site.conf[q.OPTION] = 1
+        with ExitStack() as stack:
+            for name in ("_authorize", "config", "locked"):
+                stack.enter_context(patch.object(q, name))
+            stack.enter_context(patch.object(q.audit, "_lock_practice"))
+            stack.enter_context(patch.object(q, "_visit", return_value=self.visit))
+            stack.enter_context(patch.object(q, "channel", return_value=self.peer))
+            stack.enter_context(patch.object(q, "_assess", side_effect=lambda *args: args[-1]()))
+            anchor = stack.enter_context(patch.object(q.audit, "commit_and_anchor"))
+            q.stage(self.peer, self.notice)
+            fields = self.site.db.sql.call_args.args[1]
+            issuer, event, _, content, key = fields[:5]
+            self.site.db.sql.side_effect = [[(*fields[2:-1], content)], [(*fields[2:-1], "changed")]]
+            with self.assertRaises(ValueError):
+                q._process(issuer, event, key, fields[-1])
+            anchor.assert_not_called()
+            self.site.db.commit.assert_not_called()
+
+    def test_changed_configuration_stops_this_job_and_remaining_batch(self):
+        q = self.queue
+        self.site.conf[q.OPTION] = 1
+        with patch.object(q.recovery, "require_serving"), patch.object(q, "Path") as file:
+            file.return_value.read_bytes.return_value = q.json.dumps(self.site.conf).encode()
+            self.serving()
+            for option in (q.OPTION, "registry_recovery_quarantine", "ehr_exchange"):
+                changed = {**self.site.conf, option: 0 if option == q.OPTION else 1}
+                file.return_value.read_bytes.return_value = q.json.dumps(changed).encode()
+                with self.assertRaises(q.recovery.RecoveryUnavailable):
+                    self.serving()
+        self.site.db.sql.return_value = [("a", "b", "c"), ("d", "e", "f")]
+        self.serve.side_effect = [None, q.recovery.RecoveryUnavailable("stopped")]
+        with patch.object(q, "_process", side_effect=ValueError) as process, \
+                self.assertRaises(q.recovery.RecoveryUnavailable):
+            q._drain()
+        process.assert_called_once()
+        self.site.db.sql.assert_called_once()
+        self.site.db.commit.assert_not_called()
+
+    def test_one_worker_per_site_releases_after_failure(self):
+        q = self.queue
+        self.site.local.site = "synthetic.test"
+        self.site.db.sql.side_effect = [[(0,)], [(1,)], [(1,)]]
+        with patch.object(q, "_drain", side_effect=ValueError) as drain:
+            self.assertEqual(self.single(), 0)
+            drain.assert_not_called()
+            with self.assertRaises(ValueError):
+                self.single()
+        first, second, release = self.site.db.sql.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[1], release.args[1])
+        self.assertIn("RELEASE_LOCK", release.args[0])
+
+    def test_completed_job_does_not_report_a_retry_failure(self):
+        q = self.queue
+        self.site.db._cursor.rowcount = 0
+        self.site.db.sql.side_effect = [[("a", "b", "c")], []]
+        with patch.object(q, "_process", side_effect=ValueError):
+            self.assertEqual(q._drain(), 0)
+        self.site.db.commit.assert_called_once()

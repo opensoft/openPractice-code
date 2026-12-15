@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hmac
 import json
+from pathlib import Path
 import time
 
 import frappe
@@ -212,6 +213,17 @@ def _lock_notice(issuer, event, key, now):
     return _Notice(visit, cfg, gate, peer, fields, targets, proof, assessed)
 
 
+def _serving():
+    """A scheduled job can outlive its cached site configuration."""
+    recovery.require_serving()
+    live = json.loads(Path(frappe.get_site_path("site_config.json")).read_bytes())
+    for key in ("registry_recovery_quarantine", OPTION, "ehr_exchange", "open_practice_novitas_registry",
+                "registry_bench_acceptance", "open_practice_practicelab", "open_practice_novitas_test",
+                "open_practice_novitas_roster_mode", "open_practice_manual_charge_entry"):
+        if live.get(key) != frappe.conf.get(key):
+            raise recovery.RecoveryUnavailable("The scheduled review configuration changed.")
+
+
 def _process(issuer, event, key, now):
     initial = _lock_notice(issuer, event, key, now)
     if initial is None:
@@ -223,7 +235,7 @@ def _process(issuer, event, key, now):
         def resume():
             # Reacquire in registry order before opening the response. A second
             # worker can already have completed the job or moved its retry time.
-            recovery.require_serving()
+            _serving()
             locked_notice = _lock_notice(issuer, event, key, now)
             if locked_notice is None or locked_notice.assessed:
                 raise _AlreadyClaimed
@@ -240,7 +252,9 @@ def _process(issuer, event, key, now):
                       (assessed, proof, issuer, event))
     # The row continues to block preparation through a failed post-commit checkpoint.
     # On retry publish the committed tail without reading the chart or creating work again.
+    _serving()
     audit.commit_and_anchor(practice)
+    _serving()
     frappe.db.sql("DELETE FROM ehr_final_reviews WHERE issuer=%s AND event=%s AND proof=%s",
                   (issuer, event, proof))
     removed = frappe.db._cursor.rowcount
@@ -258,16 +272,36 @@ def _drain():
     completed = 0
     failed = False
     for issuer, event, key in due:
+        _serving()
         try:
             completed += _process(issuer, event, key, now)
             continue
+        except recovery.RecoveryUnavailable:
+            frappe.db.rollback()
+            raise
         except Exception:
-            failed = True
+            pass
         frappe.db.rollback()
+        _serving()
         frappe.db.sql("UPDATE ehr_final_reviews SET due=%s WHERE issuer=%s AND event=%s AND due<=%s",
                       (int(time.time()) + 60, issuer, event, now))
+        failed |= frappe.db._cursor.rowcount == 1
         frappe.db.commit()
     return None if failed else completed
+
+
+def _single_worker():
+    # A connection-scoped advisory lock survives SQL rollback but dies with this
+    # connection. Only scheduled drains contend. Web requests never take this lock.
+    name = fingerprint(["signed-visit-drain", frappe.local.site])
+    acquired = frappe.db.sql("SELECT GET_LOCK(%s,0)", (name,))[0][0]
+    check(acquired in (0, 1))
+    if not acquired:
+        return 0
+    try:
+        return _drain()
+    finally:
+        frappe.db.sql("SELECT RELEASE_LOCK(%s)", (name,))
 
 
 def _isolated():
@@ -275,7 +309,7 @@ def _isolated():
     try:
         frappe.connect(set_admin_as_user=False)
         check(frappe.local.db is not caller)
-        return _drain()
+        return _single_worker()
     finally:
         owned = frappe.local.db
         frappe.local.db = caller

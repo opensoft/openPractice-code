@@ -105,6 +105,10 @@ def create_tables():
         frappe.db.sql_ddl(
             f"CREATE TABLE IF NOT EXISTS ehr_{name} ({columns}) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin"
         )
+    # Legacy resolved exceptions predate every new challenge (sequence zero).
+    frappe.db.sql_ddl("ALTER TABLE ehr_withdrawal_review "
+                      "ADD COLUMN IF NOT EXISTS resolution_seq BIGINT NOT NULL DEFAULT 0, "
+                      "ADD INDEX IF NOT EXISTS ehr_resolution_order (scope,resolution_seq)")
     # Existing registry links become eligible for their first calendar check.
     frappe.db.sql_ddl("ALTER TABLE ehr_registry_link_index "
                       "ADD COLUMN IF NOT EXISTS calendar_due BIGINT NOT NULL DEFAULT 0, "

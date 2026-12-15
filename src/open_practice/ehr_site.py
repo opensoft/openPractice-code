@@ -114,6 +114,15 @@ def _record_review(peer, message):
         )
 
 
+def _resolution_sequence(scope):
+    # Callers hold the peer control lock. Read just the last index entry for this scope.
+    rows = frappe.db.sql(
+        "SELECT resolution_seq FROM ehr_withdrawal_review WHERE scope=%s "
+        "ORDER BY resolution_seq DESC LIMIT 1 FOR UPDATE", (scope,),
+    )
+    return rows[0][0] if rows else 0
+
+
 def resolve_unseen(uid, event, target, evidence):
     """Record identifiers-only investigation evidence, never invent a clinical guard."""
     cfg = config("practice")
@@ -131,9 +140,10 @@ def resolve_unseen(uid, event, target, evidence):
     )
     check(row, "review_required")
     frappe.db.sql(
-        """UPDATE ehr_withdrawal_review SET actor=%s,evidence=%s,resolved=%s
+        """UPDATE ehr_withdrawal_review SET actor=%s,evidence=%s,resolved=%s,resolution_seq=%s
         WHERE scope=%s AND ref=%s AND event=%s AND resolved IS NULL""",
-        (fingerprint(frappe.session.user), str(evidence), int(time.time()), scope, ref, mid),
+        (fingerprint(frappe.session.user), str(evidence), int(time.time()),
+         _resolution_sequence(scope) + 1, scope, ref, mid),
     )
     if not frappe.db.sql(
         "SELECT 1 FROM ehr_withdrawal_review WHERE scope=%s AND ref=%s AND resolved IS NULL FOR UPDATE",
@@ -179,10 +189,7 @@ def _queued_projection(encounter, cfg, uid, gate, peer, resume):
     request = peer.pack("read", {"nonce": nonce, "encounter": encounter})
     # An unseen withdrawal remains a review, never a manufactured match. Even if
     # resolved while waiting, do not admit an older response across that decision.
-    resolved = set(frappe.db.sql(
-        "SELECT ref,event FROM ehr_withdrawal_review WHERE scope=%s AND resolved IS NOT NULL FOR UPDATE",
-        (peer.scope,),
-    ))
+    resolved = _resolution_sequence(peer.scope)
     frappe.db.rollback()
     packet = exchange(cfg, uid, peer.version, request)
     current, renewed = resume()
@@ -206,14 +213,14 @@ def _queued_projection(encounter, cfg, uid, gate, peer, resume):
 
 def _check_queued_withdrawals(scope, revision, resolved):
     rows = frappe.db.sql(
-        """SELECT e.ref,w.event,u.ref FROM ehr_evidence e
+        """SELECT w.resolution_seq,w.resolved,u.ref FROM ehr_evidence e
            LEFT JOIN ehr_withdrawal_review w ON w.scope=e.scope AND w.ref=e.ref
            LEFT JOIN ehr_unresolved_withdrawals u ON u.scope=e.scope AND u.ref=e.ref
            WHERE e.scope=%s AND e.revision=%s FOR UPDATE""",
         (scope, revision),
     )
-    check(rows and all(not pending and (not event or (ref, event) in resolved)
-                       for ref, event, pending in rows), "hold_for_review")
+    check(rows and all(not pending and (sequence is None or (at is not None and sequence <= resolved))
+                       for sequence, at, pending in rows), "hold_for_review")
 
 
 def read_facts(encounter):

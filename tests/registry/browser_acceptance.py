@@ -555,25 +555,44 @@ def verify_scheduled_coverage(page):
 
     history = click_method(page, "Show history to edit coverage", "read_patient")
     assert history["coverages"][0]["version_id"] == primary["version_id"]
+    planned_row, = (v for v in history["coverage_history"] if v["version_id"] == planned["version_id"])
+    assert planned_row["effective_on"] == start.isoformat() and planned_row["active"]
+    assert not planned_row["superseded"]
+
+    # The Flutter list builds the latest history row only when scrolled into view.
+    def scroll_record(down):
+        page.mouse.move(720, 900)
+        page.mouse.wheel(0, 4000 if down else -4000)
+        page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
     # Only the unchanged secondary policy can still be edited from the current list.
     expect(button(page, "Revise coverage")).to_have_count(1)
     expect(button(page, "End coverage")).to_have_count(1)
+    scroll_record(True)
     button(page, "Revise scheduled coverage").click()
+    scroll_record(False)
     expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value(BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
     field(page, "Member ID", BROWSER_PATIENT_FUTURE_MEMBER_ID)
     corrected = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert corrected["fact_id"] == planned["fact_id"]
     assert corrected["version_id"] not in {primary["version_id"], planned["version_id"]}
     assert corrected["effective_on"] == start.isoformat() and corrected["effective_through"] == through
+    expect(button(page, "End coverage")).to_be_enabled()
+    scroll_record(True)
     expect(button(page, "Revise scheduled coverage")).to_have_count(1)
+    scroll_record(False)
 
     field(page, "As-of date (YYYY-MM-DD)", start.isoformat())
     future = click_method(page, "View date", "read_patient")
     assert future["coverages"][0]["version_id"] == corrected["version_id"]
     assert future["coverages"][0]["values"]["member_id"] == BROWSER_PATIENT_FUTURE_MEMBER_ID
     assert future["coverages"][1] == secondary
-    expect(button(page, "Revise scheduled coverage")).to_have_count(0)
+    expect(button(page, "View current record")).to_be_enabled()
     expect(button(page, "Revise coverage")).to_have_count(0)
+    scroll_record(True)
+    expect(page.get_by_text(f"Member ID: {BROWSER_PATIENT_FUTURE_MEMBER_ID}", exact=True).last).to_be_visible()
+    expect(button(page, "Revise scheduled coverage")).to_have_count(0)
+    scroll_record(False)
     today = click_method(page, "View current record", "read_patient")
     assert today["coverages"] == [
         {**primary, "effective_through": (start - timedelta(days=1)).isoformat()}, secondary,

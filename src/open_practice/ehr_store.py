@@ -23,6 +23,13 @@ _TABLES = {
     "deliveries": "scope CHAR(64),event CHAR(36),message_id CHAR(36) UNIQUE,issued_at VARCHAR(48),checksum CHAR(64),PRIMARY KEY(scope,event)",
 }
 _EXTRA = {
+    "chart_site": """request_ref CHAR(64) PRIMARY KEY, setup_name VARCHAR(140) UNIQUE, hostname VARCHAR(80) NOT NULL UNIQUE,
+        started_by CHAR(64) NOT NULL, state VARCHAR(16) NOT NULL, created_at BIGINT NOT NULL,
+        pair CHAR(64) UNIQUE, operator VARCHAR(120) UNIQUE, integration_user VARCHAR(120) UNIQUE,
+        route_data MEDIUMTEXT, INDEX(state,created_at)""",
+    "workspace": """pair CHAR(64) PRIMARY KEY, practice_ref CHAR(64) NOT NULL UNIQUE,
+        workspace_id CHAR(36) NOT NULL UNIQUE, started_by CHAR(64) NOT NULL, started_at BIGINT NOT NULL,
+        sample MEDIUMTEXT""",
     "control": """pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, record_json LONGTEXT NOT NULL,
         incompatible INT NOT NULL DEFAULT 0""",
     "staged": "pair CHAR(64) PRIMARY KEY, revision CHAR(64) NOT NULL, proof LONGTEXT NOT NULL",

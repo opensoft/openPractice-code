@@ -39,7 +39,11 @@ def qa_site_origin():
         local = urlsplit(origin)
     except ValueError:
         return None
-    # Only the disposable site may use plain HTTP, on the literal loopback address.
+    if (origin == "http://practice-qa.localhost:18245" and frappe.local.site == "practice-qa.localhost"
+            and frappe.conf.get("ehr_exchange") == {"workspace_mode": "synthetic-sites-v1"}
+            and frappe.conf.get("openchart_clinician_sso") == 1):
+        return origin
+    # The other disposable fixture uses the literal loopback address.
     if (local.scheme == "http" and re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", local.netloc)
             and origin == local.geturl() and not (local.path or local.query or local.fragment)):
         return origin

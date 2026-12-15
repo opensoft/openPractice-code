@@ -17,6 +17,7 @@ class SignedChargeTest(TestCase):
         self.addCleanup(stack.close)
         self.site = site = Mock()
         site.conf = {}
+        site.connect.side_effect = lambda **kw: setattr(site.local, "db", site.db)
         site.db.transaction_writes = 0
         stack.enter_context(patch.dict(vars(open_practice)))
         stack.enter_context(patch.dict(vars(registry)))
@@ -47,7 +48,7 @@ class SignedChargeTest(TestCase):
         self.site.conf[q.OPTION] = 1
         with patch.object(q, "_visit", return_value=self.visit), patch.object(q, "config"):
             q.stage(self.peer, self.notice)
-        fields = self.site.db.sql.call_args.args[1]
+        fields = self.site.db.sql.call_args.args[1][:-1]
         self.assertEqual(fields[1], self.notice["message_id"])
         self.assertEqual(fields[-1], q._proof(fields[:-1]))
         self.assertNotIn("visit", repr(fields))
@@ -56,7 +57,6 @@ class SignedChargeTest(TestCase):
         self.assertNotEqual(fields[-1], q._proof((*fields[:-2], "changed")))
 
     def test_pending_blocks_even_if_switch_is_now_off(self):
-        self.site.conf["registry_bench_acceptance"] = 1
         self.site.db.sql.return_value = [(1,)]
         with self.assertRaises(ValueError):
             self.queue.require_clear(self.peer, "visit")
@@ -93,3 +93,25 @@ class SignedChargeTest(TestCase):
         self.assertTrue(q.audit._valid_origin(event, rows))
         self.assertFalse(q.audit._valid_origin(event, [dict(doctype="Registry Role Review Work")]))
         self.assertFalse(q.audit._valid_origin(dict(event, actor_id="staff"), rows))
+
+    def test_retry_storage_failure_discloses_neither_exception(self):
+        q = self.queue
+        self.site.conf[q.OPTION] = 1
+        self.site.db.sql.side_effect = [[("a", "b", "c")], OSError("storage detail")]
+        caller = self.site.local.db
+        with patch.object(q.recovery, "require_serving"), patch.object(
+            q, "_process", side_effect=ValueError("clinical detail"),
+        ), self.assertRaisesRegex(RuntimeError, "^Signed visit reconciliation needs attention") as raised:
+            q.assess_due()
+        self.assertIsNone(raised.exception.__context__)
+        self.assertIs(self.site.local.db, caller)
+        self.site.db.close.assert_called_once()
+
+    def test_subset_and_verified_successors_only(self):
+        q = self.queue
+        self.site.db.sql.return_value = [("e", None, "e"), ("c", "b", "c"), ("b", "a", None)]
+        self.assertFalse(q._current_targets("s", self.visit, "rev", '["e"]'))
+        self.assertTrue(q._current_targets("s", self.visit, "rev", '["e", "a"]'))
+        for missing in ('["unrelated"]', '[]'):
+            with self.assertRaises(ValueError):
+                q._current_targets("s", self.visit, "rev", missing)

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hmac
+import json
 import time
 
 import frappe
@@ -71,22 +72,21 @@ def stage(peer, message):
     key = fingerprint(encounters[0])
     visit = _visit(config("practice"), key)
     check(visit.uid == peer.link)
-    targets = fingerprint(sorted(fingerprint(identity(ref)) for ref in refs))
+    targets = json.dumps(sorted(fingerprint(identity(ref)) for ref in refs))
     fields = (fingerprint([peer.tenant, peer.chart]), message["message_id"], peer.scope,
-              binding(peer, message), key, targets, visit.digest())
+              binding(peer, message), key, targets, visit.digest(), "")
     frappe.db.sql(
-        """INSERT INTO ehr_final_reviews (issuer,event,scope,content,encounter,targets,route_key,proof)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""", (*fields, _proof(fields)),
+        """INSERT INTO ehr_final_reviews (issuer,event,scope,content,encounter,targets,route_key,assessed,proof,due)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", (*fields, _proof(fields), int(time.time())),
     )
 
 
 def require_clear(peer, encounter):
     """Run under the same peer lock before a linked visit can enter billing."""
-    if frappe.conf.get("registry_bench_acceptance") == 1 or frappe.conf.get(OPTION):
-        check(not frappe.db.sql(
-            "SELECT 1 FROM ehr_final_reviews WHERE scope=%s AND encounter=%s LIMIT 1 FOR UPDATE",
-            (peer.scope, fingerprint(encounter)),
-        ))
+    check(not frappe.db.sql(
+        "SELECT 1 FROM ehr_final_reviews WHERE scope=%s AND encounter=%s LIMIT 1 FOR UPDATE",
+        (peer.scope, fingerprint(encounter)),
+    ))
 
 
 def _authorize(visit, cfg):
@@ -98,8 +98,14 @@ def _authorize(visit, cfg):
     check(user and user in cfg["operators"] and cfg["operator_role"] in frappe.get_roles(user))
     subscribers = registry_mock_subscribers(owner.practice_id, user)
     check(unique_subscribers(subscribers).get(visit.patient) == cfg["links"][visit.uid]["subscriber"])
+    from . import lifecycle
+    from .sessions import _visit as appointment
+
+    saved = appointment(owner.practice_id, owner.office_id, visit.appointment)
+    check(saved.registry_patient == visit.patient and str(saved.day) == visit.day)
     patient = _bound_patient(owner, visit.patient)
-    check(patient["active"])
+    check(patient["active"] and lifecycle.allows_activity(owner.practice_id, visit.patient, visit.day,
+                                                          office=owner.office_id))
     affected = charge_reconciliation.charge_parties(owner.practice_id, patient["party_id"])
     for permission, office in (("patient.read", owner.office_id), ("billing.claim.review", owner.office_id),
                                ("patient.identity.link", None)):
@@ -108,15 +114,33 @@ def _authorize(visit, cfg):
         check(staff.roster_id == owner.roster_id and staff.party_id not in affected)
 
 
+def _current_targets(scope, visit, revision, targets):
+    """A notice may name a subset. Follow only evidenced predecessors for this encounter."""
+    rows = frappe.db.sql(
+        """SELECT h.ref,h.previous,e.ref FROM ehr_fact_history h
+           LEFT JOIN ehr_evidence e ON e.scope=h.scope AND e.ref=h.ref AND e.revision=%s
+           WHERE h.scope=%s AND h.encounter=%s FOR UPDATE""",
+        (revision, scope, fingerprint(visit.encounter)),
+    )
+    previous = {ref: prior for ref, prior, _ in rows}
+    active = {ref for ref, _, current in rows if current}
+    covered = set()
+    for ref in active:
+        while ref and ref not in covered:
+            covered.add(ref)
+            ref = previous.get(ref)
+    required = set(json.loads(targets))
+    check(required and required <= covered)
+    return not required <= active
+
+
 def _assess(visit, cfg, gate, peer, event, targets):
     from open_practice.ehr_site import _read_projection
 
     peer.require("read")
     facts = _read_projection(visit.encounter, cfg, visit.uid, gate, peer)
     check(facts and facts.subscriber_ref == peer.subscriber and str(facts.service_date) == visit.day)
-    rows = frappe.db.sql("SELECT ref FROM ehr_evidence WHERE scope=%s AND revision=%s FOR UPDATE",
-                         (peer.scope, facts.revision))
-    check(fingerprint(sorted(row[0] for row in rows)) == targets)
+    refreshed = _current_targets(peer.scope, visit, facts.revision, targets)
     current = config("practice")
     check(_visit(current, fingerprint(visit.encounter)) == visit)
     renewed = channel(current, visit.uid, gate.version())
@@ -130,8 +154,11 @@ def _assess(visit, cfg, gate, peer, event, targets):
         visit.owner, fact, tokens=RegistryTokens(audit._master_key()), request_id=event,
     )
     check(result["status"] in ("held", "normal_finalization"))
-    audit.record_event(visit.owner, action="assess_signed_visit", request_id=event,
-                       subjects=[visit.owner.roster_id, *result["work_ids"]], reason_code=result["status"])
+    return audit.record_event(
+        visit.owner, action="assess_signed_visit", request_id=event,
+        subjects=[visit.owner.roster_id, *result["work_ids"]], reason_code=result["status"],
+        after={"revision": facts.revision, "superseded": refreshed},
+    )
 
 
 def _process(issuer, event, key, now):
@@ -143,28 +170,32 @@ def _process(issuer, event, key, now):
     gate = locked(cfg)
     peer = channel(cfg, visit.uid, gate.version())
     rows = frappe.db.sql(
-        """SELECT q.scope,q.content,q.encounter,q.targets,q.route_key,q.proof,r.content
+        """SELECT q.scope,q.content,q.encounter,q.targets,q.route_key,q.assessed,q.proof,r.content
            FROM ehr_final_reviews q LEFT JOIN ehr_receipts r ON r.issuer=q.issuer AND r.event=q.event
            WHERE q.issuer=%s AND q.event=%s AND q.due<=%s FOR UPDATE""", (issuer, event, now),
     )
     if not rows:
         frappe.db.rollback()
         return 0
-    scope, content, stored, targets, route, proof, accepted = rows[0]
-    check(hmac.compare_digest(proof, _proof((issuer, event, scope, content, stored, targets, route))))
+    scope, content, stored, targets, route, assessed, proof, accepted = rows[0]
+    fields = (issuer, event, scope, content, stored, targets, route)
+    check(hmac.compare_digest(proof, _proof((*fields, assessed))))
     check(scope == peer.scope and content == accepted and stored == key and route == visit.digest())
-    _assess(visit, cfg, gate, peer, event, targets)
-    frappe.db.sql("DELETE FROM ehr_final_reviews WHERE issuer=%s AND event=%s", (issuer, event))
+    if not assessed:
+        assessed = _assess(visit, cfg, gate, peer, event, targets)
+        proof = _proof((*fields, assessed))
+        frappe.db.sql("UPDATE ehr_final_reviews SET assessed=%s,proof=%s WHERE issuer=%s AND event=%s",
+                      (assessed, proof, issuer, event))
+    # The row continues to block preparation through a failed post-commit checkpoint.
+    # On retry publish the committed tail without reading the chart or creating work again.
     audit.commit_and_anchor(practice)
+    frappe.db.sql("DELETE FROM ehr_final_reviews WHERE issuer=%s AND event=%s AND proof=%s",
+                  (issuer, event, proof))
+    frappe.db.commit()
     return 1
 
 
-def assess_due():
-    """One transaction per notification. Do not log exceptions from the clinical transport."""
-    if not frappe.conf.get(OPTION):
-        return 0
-    recovery.require_serving()
-    _clean(frappe.db)
+def _drain():
     now = int(time.time())
     due = frappe.db.sql(
         "SELECT issuer,event,encounter FROM ehr_final_reviews WHERE due<=%s ORDER BY due,issuer,event LIMIT 8",
@@ -176,12 +207,39 @@ def assess_due():
     for issuer, event, key in due:
         try:
             completed += _process(issuer, event, key, now)
+            continue
         except Exception:
-            frappe.db.rollback()
             failed = True
-            frappe.db.sql("UPDATE ehr_final_reviews SET due=%s WHERE issuer=%s AND event=%s AND due<=%s",
-                          (int(time.time()) + 60, issuer, event, now))
-            frappe.db.commit()
-    if failed:
+        frappe.db.rollback()
+        frappe.db.sql("UPDATE ehr_final_reviews SET due=%s WHERE issuer=%s AND event=%s AND due<=%s",
+                      (int(time.time()) + 60, issuer, event, now))
+        frappe.db.commit()
+    return None if failed else completed
+
+
+def _isolated():
+    caller = frappe.local.db
+    try:
+        frappe.connect(set_admin_as_user=False)
+        check(frappe.local.db is not caller)
+        return _drain()
+    finally:
+        owned = frappe.local.db
+        frappe.local.db = caller
+        if owned is not caller:
+            owned.close()
+
+
+def assess_due():
+    """One transaction per notification. Keep transport and bookkeeping errors out of scheduler traces."""
+    if not frappe.conf.get(OPTION):
+        return 0
+    recovery.require_serving()
+    _clean(frappe.db)
+    try:
+        count = _isolated()
+    except Exception:
+        count = None
+    if count is None:
         raise RuntimeError("Signed visit reconciliation needs attention.")
-    return completed
+    return count

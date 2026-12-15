@@ -58,6 +58,7 @@ def _classified_hours(entries):
 class _JobWork:
     staff_id: str
     window: TimeWindow
+    continuous: bool
 
 
 def _reported_window(row, scope):
@@ -70,15 +71,19 @@ def _reported_window(row, scope):
     return TimeWindow(starts, ends or scope.ends_at)
 
 
-def _continuous_work(row, window, scope):
+def _approved_work(row, staff_id, window, scope):
     entries = row["entries"]
     hours = _classified_hours(entries)
     if hours == 0:
         return None
     elapsed = Decimal((window.ends_at - window.starts_at) // _MICROSECOND) / _HOUR_MICROSECONDS
-    if abs(hours - elapsed) > _ROUNDING_PER_ENTRY * len(entries):
-        raise ValueError("The total alone cannot place a break or missing work on the timeline.")
-    return TimeWindow(max(window.starts_at, scope.starts_at), min(window.ends_at, scope.ends_at))
+    tolerance = _ROUNDING_PER_ENTRY * len(entries)
+    if hours - elapsed > tolerance:
+        raise ValueError("Classified work exceeds the timesheet interval.")
+    clipped = TimeWindow(max(window.starts_at, scope.starts_at), min(window.ends_at, scope.ends_at))
+    # A positive total with an unplaced break cannot establish continuous coverage.
+    # Its interval still makes any overlapping work for this employee ambiguous.
+    return _JobWork(staff_id, clipped, elapsed - hours <= tolerance)
 
 
 class GustoAttendanceAdapter:
@@ -115,39 +120,45 @@ class GustoAttendanceAdapter:
         has_approved = False
 
         for ref, row in self._client.time_sheets().items():
-            if row.get("entity_type") != "Employee" or not isinstance(row.get("entity_uuid"), str):
+            if row.get("entity_type") != "Employee":
                 continue
-            worker = self._workers.get(row["entity_uuid"].lower())
-            if worker is None:
+            try:
+                employee, job = row["entity_uuid"], row["job_uuid"]
+                if not isinstance(employee, str) or not isinstance(job, str):
+                    continue
+                worker = self._workers[str(UUID(employee))]
+                site_job = str(UUID(job)) == worker.site_job_uuid
+            except (KeyError, ValueError):
                 continue
-            job = row.get("job_uuid")
-            job_id = job.lower() if isinstance(job, str) else ""
-            other_job = bool(job_id) and job_id != worker.site_job_uuid
+            approved = row.get("status") == "approved" and row.get("shift_ended_at") is not None
+            if not site_job and not approved:
+                continue
             reference = f"gusto/time-sheet/{ref}"
             try:
                 window = _reported_window(row, scope)
                 if window is None:
                     continue
-                if not other_job:
+                if site_job:
                     reported[worker.staff_id].append(window)
-                if not job_id or row.get("status") != "approved" or row.get("shift_ended_at") is None:
-                    if not other_job:
+                    if not approved:
                         unresolved.add(reference)
-                    continue
-                if not other_job:
+                        continue
                     has_approved = True
-                worked = _continuous_work(row, window, scope)
-            except (ArithmeticError, KeyError, OverflowError, TypeError, ValueError):
-                if not other_job:
+                worked = _approved_work(row, worker.staff_id, window, scope)
+            except (ArithmeticError, KeyError, TypeError, ValueError):
+                if site_job:
                     unresolved.add(reference)
                 continue
             if worked is None:
                 continue
             # Approved work at another job can invalidate local credit, never supply it.
-            candidates.append((reference, _JobWork(worker.staff_id, worked)))
-            if not other_job:
+            candidates.append((reference, worked))
+            if site_job:
+                if not worked.continuous:
+                    unresolved.add(reference)
+                    continue
                 local[reference] = StaffingAssignment(
-                    worker.staff_id, self._location, worker.role, worker.qualification, worked,
+                    worker.staff_id, self._location, worker.role, worker.qualification, worked.window,
                 )
 
         if not has_approved:

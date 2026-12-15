@@ -223,6 +223,7 @@ class GustoAttendanceConformanceTest(TestCase):
     def test_same_company_overlapping_jobs_withhold_both_sites_without_sharing_references(self):
         local = sheet("clinic", FIRST)
         other = sheet("alf", FIRST, job_uuid=OTHER_JOB, start=at(9, 12), hours="0.133")
+        other["entity_uuid"] = UUID(other["entity_uuid"]).hex
         records = self.api.rows[DENVER_COMPANY]
         records.extend([local, sheet("unaffected", CALLOUT), other])
         clinic = self.read(self.baseline())
@@ -248,15 +249,40 @@ class GustoAttendanceConformanceTest(TestCase):
         scheduled = f"scheduled/{FIRST}/{PROCEDURE.starts_at.isoformat()}"
         self.assertEqual(updated.attendance.unresolved_exceptions, (scheduled,))
 
-    def test_another_job_cannot_supply_local_approval_or_override_it_without_confirmed_work(self):
+    def test_break_without_placement_leaves_overlapping_site_credit_unresolved(self):
+        local = sheet("clinic", FIRST, job_uuid=DENVER_JOB.upper())
+        records = self.api.rows[DENVER_COMPANY]
+        records.extend([local, sheet("unaffected", CALLOUT), sheet("alf", FIRST, job_uuid=OTHER_JOB)])
+        for start, end in ((at(9, 10), at(9, 20)), (at(9, 18), at(9, 28))):
+            with self.subTest(start=start):
+                # Six approved minutes. The feed does not locate the other four minutes.
+                records[-1] = sheet("alf", FIRST, job_uuid=OTHER_JOB, start=start, end=end, hours="0.100")
+                attendance = self.read(self.baseline()).attendance
+                self.assertEqual(attendance.worked_intervals, (self.assignment(CALLOUT),))
+                self.assertEqual(attendance.unresolved_exceptions, (f"gusto/time-sheet/{local['uuid']}",))
+
+    def test_unmapped_job_neither_supplies_attendance_nor_hides_a_missing_shift(self):
+        records = self.api.rows[DENVER_COMPANY]
+        records.append(sheet("local", FIRST))
+        for job in (None, "", 42, "invalid", " "):
+            with self.subTest(job=job):
+                records[1:] = [sheet("unmapped", CALLOUT, job_uuid=job)]
+                attendance = self.read(self.baseline()).attendance
+                self.assertEqual(attendance.worked_intervals, (self.assignment(FIRST),))
+                missing = f"scheduled/{CALLOUT}/{PROCEDURE.starts_at.isoformat()}"
+                self.assertEqual(attendance.unresolved_exceptions, (missing,))
+
+    def test_only_approved_work_with_a_valid_job_can_conflict(self):
         records = self.api.rows[DENVER_COMPANY]
         records.append(sheet("other", FIRST, job_uuid=OTHER_JOB))
         self.assertIsNone(self.read(self.baseline()).attendance)
         records.extend([sheet("local", FIRST), sheet("unaffected", CALLOUT)])
         for fields in ({"status": "pending"}, {"status": "rejected"}, {"hours": "0.000"},
-                       {"shift_ended_at": None}, {"shift_started_at": "invalid"}):
+                       {"shift_ended_at": None}, {"shift_started_at": "invalid"},
+                       {"job_uuid": " "}, {"job_uuid": "invalid"}, {"hours": "1.00"}, {"job_uuid": None},
+                       {"entity_uuid": "invalid"}, {"entity_uuid": None}):
             with self.subTest(fields=fields):
-                records[0] = sheet("other", FIRST, job_uuid=OTHER_JOB, **fields)
+                records[0] = sheet("other", FIRST, **{"job_uuid": OTHER_JOB, **fields})
                 result = self.read(self.baseline())
                 self.assertEqual(self.variance(result).approved_attendance_gaps, ())
                 self.assertEqual(result.attendance.unresolved_exceptions, ())

@@ -183,10 +183,10 @@ class DeclineRetirementTest(TestCase):
 
         self.site.conf = {"ehr_exchange": {"role": "practice"}}
         journal = SimpleNamespace(route=SimpleNamespace(ehr_issuer="synthetic-ehr"))
-        with patch.object(import_module("open_practice.registry.ehr_staff"), "_linked", return_value=(journal, rows)) as lookup:
+        with patch.object(import_module("open_practice.registry.ehr_staff"), "indexed_links", return_value=(journal, rows)) as lookup:
             result = retirement.effects.journal_target(PRACTICE, "a", "office", self.tokens)
         lookup.assert_called_once_with(
-            {"practice_id": PRACTICE, "patient_id": "a", "office_id": "office"}, states=("active", "pending"),
+            {"practice_id": PRACTICE, "patient_id": "a", "office_id": "office"},
         )
         return result
 
@@ -217,9 +217,65 @@ class DeclineRetirementTest(TestCase):
 
         self.evidence.return_value = None
         self.site.conf = {"ehr_exchange": {"role": "practice"}}
-        with patch.object(import_module("open_practice.registry.ehr_staff"), "_linked", side_effect=EhrRefusal()):
-            _, reason, *_ = retirement._current(PRACTICE, *self.patients.values(), self.action, self.tokens)
-        self.assertEqual(reason, "dependency_unavailable")
+        from open_practice.ehr_wire import Refused
+        staff = import_module("open_practice.registry.ehr_staff")
+        for refusal in (EhrRefusal(), Refused("exchange_disabled")):
+            with patch.object(staff, "indexed_links", side_effect=refusal):
+                _, reason, *_ = retirement._current(PRACTICE, *self.patients.values(), self.action, self.tokens)
+                self.assertEqual(reason, "dependency_unavailable")
+
+    def test_pending_legacy_approval_cannot_establish_a_target(self):
+        for fields in ({}, {"subject": {}}, {"subject": None}):
+            self.assertIsNone(self._native_target([dict(state="pending", mode="link_existing", **fields)]))
+
+    def test_identifiable_review_keeps_its_target_without_enabling_pending_publication(self):
+        from open_practice.registry.ehr_staff import _publication_links
+
+        target = dict(issuer="synthetic-ehr", namespace="openchart", value="SYNTHETIC-E1")
+        active = dict(state="active", target=target)
+        pending = dict(state="pending", subject={"ehr_patient": target}, mode="link_existing")
+        review = dict(state="identity_review", target=target)
+        revoked = dict(state="revoked", target=target)
+        comparison = dict(state="comparison_required", target=target)
+        self.assertEqual(_publication_links((None, [pending, review, revoked, comparison, active]))[1], [review, active])
+        for current in (active, pending, review, comparison):
+            self.assertEqual(self._native_target([revoked, current])["reference"], self._native_target([active])["reference"])
+        self.assertIsNone(self._native_target([revoked]))
+        self.assertIsNone(self._native_target([dict(state="identity_review", target=None)]))
+
+    def test_native_conflict_work_is_owned_by_signer_and_reused_in_reverse_order(self):
+        effects = retirement.effects
+        store = {}
+        targets = {"a": {"state": "active", "reference": "one"}, "b": {"state": "pending", "reference": "two"}}
+
+        def lookup(table, name, field, *, for_update):
+            self.assertEqual((table, field, for_update), (effects.DUPLICATE_WORK, "name", True))
+            return name if name in store else None
+
+        def insert(doc):
+            def save(*, ignore_permissions, set_name):
+                self.assertNotIn(set_name, store)
+                store[set_name] = dict(doc)
+            return SimpleNamespace(insert=save)
+
+        self.site.db.get_value.side_effect = lookup
+        self.site.get_doc.side_effect = insert
+        self.override(effects.audit, "record_held_work")
+        self.override(effects.audit, "record_event")
+        self.override(effects, "_patient_parties", return_value={"a": "A", "b": "B"})
+        self.override(effects, "_source_evidence", return_value={"a": None, "b": None})
+        self.override(effects.charge_reconciliation, "record_link_charges")
+        self.override(effects, "practice_calendar_day", return_value=None)
+        effects.record_link_effects(ACTOR, {"A"}, {"B"}, "signed", tokens=self.tokens,
+                                    request_id="link", targets=targets)
+        (name, row), = store.items()
+        self.assertEqual((row["kind"], row["state"], row["owner_roster"]),
+                         ("ehr_identity_conflict", "open", ACTOR.roster_id))
+        self.assertNotIn("reference", row)
+        work = effects.record_duplicate_work(replace(ACTOR, roster_id="other"), ("b", "a"), row["kind"],
+                                             tokens=self.tokens, request_id="reverse")
+        self.assertEqual(work, name)
+        self.assertEqual(store, {name: row})
 
     def _desk_activity(self):
         db = sqlite3.connect(":memory:")
@@ -525,7 +581,8 @@ class DeclineRetirementTest(TestCase):
         self.override(retirement.owner_links, "page", side_effect=queue)
         proposal = self.override(retirement, "_read_proposal", return_value=self.events["proposal"])
         self.get_patient.reset_mock()
-        result = retirement.list_reviews({"practice_id": PRACTICE}, PRACTICE, "queue", tokens=self.tokens)
+        with patch.object(retirement, "_current", side_effect=AssertionError("Listing read clinical data")):
+            result = retirement.list_reviews({"practice_id": PRACTICE}, PRACTICE, "queue", tokens=self.tokens)
         self.assertEqual([row["review_id"] for row in result["items"]], ["fresh"])
         self.assertIsNone(result["next_cursor"])
         proposal.assert_called_once_with(fresh, self.tokens)

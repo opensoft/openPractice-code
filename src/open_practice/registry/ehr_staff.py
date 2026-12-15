@@ -301,7 +301,7 @@ def reassert(patient, actor, request):
     import frappe
     from .ehr_resumption import REASSERT
 
-    linked = _linked(patient)
+    linked = _publication_links(indexed_links(patient))
     if not linked:
         raise ApiFault(409, "stale_revision")
     journal, rows = linked
@@ -319,7 +319,7 @@ def reassert(patient, actor, request):
         raise frappe.PermissionError()
 
 
-def _linked(patient, *, states=("active", "identity_review")):
+def indexed_links(patient):
     """Select authenticated links indexed to this patient, under the caller's registry lock."""
     import frappe
     from open_practice.ehr_transport import config
@@ -333,7 +333,7 @@ def _linked(patient, *, states=("active", "identity_review")):
         return None
     binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
     ids = frappe.db.sql(
-        "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s ORDER BY link_id", (binding,))
+        "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s ORDER BY link_id FOR UPDATE", (binding,))
     if not ids:
         return None
     cfg = config("practice")
@@ -345,9 +345,15 @@ def _linked(patient, *, states=("active", "identity_review")):
             row = journal.entry(uid)
             if not row or row["patient"] != patient["patient_id"]:
                 raise EhrRefusal()
-            if row["state"] in states:
-                selected.append(row)
+            selected.append(row)
     return journal, selected
+
+
+def _publication_links(links):
+    if not links:
+        return None
+    journal, rows = links
+    return journal, [row for row in rows if row["state"] in ("active", "identity_review")]
 
 
 def _restore_fields(journal, row, patient, snapshot):
@@ -435,7 +441,7 @@ def publishing(patient, actor, *, privacy_party=None, patient_reported=False, co
 
 
 @contextmanager
-def publishing_group(actor, parties):
+def publishing_group(actor, parties, *, conflict_tokens=None):
     """Capture changes to inherited flags, never the other party's alternate destinations."""
     from . import patients, same_person
 
@@ -444,19 +450,24 @@ def publishing_group(actor, parties):
     for party in parties:
         group.update(same_person.protected_members(practice, party))
     roles = patients.roles_for_parties(practice, group)
-    with _publishing(actor, {uid: patients.get_patient(practice, uid) for uid in roles}, False):
-        yield
+    affected = {uid: patients.get_patient(practice, uid) for uid in roles}
+    with _publishing(actor, affected, False, conflict_tokens=conflict_tokens) as targets:
+        yield targets
 
 
 @contextmanager
-def _publishing(actor, affected, patient_reported, *, correction=None):
-    from . import patients
+def _publishing(actor, affected, patient_reported, *, correction=None, conflict_tokens=None):
+    from . import effects, patients
     from .ehr_publication import _project
 
     work = []
     day = None
+    targets = {}
     for uid, current in affected.items():
-        links = _linked(current)
+        indexed = indexed_links(current)
+        if conflict_tokens is not None:
+            targets[uid] = effects.conflict_target(actor.practice_id, indexed, conflict_tokens)
+        links = _publication_links(indexed)
         if links and links[1]:
             day = day or practice_calendar_day(actor.practice_id)
             before = _project(current, day)
@@ -471,7 +482,7 @@ def _publishing(actor, affected, patient_reported, *, correction=None):
     if correction and not any(row["link_id"] == correction["link_id"] and row["state"] == "active"
                               for _, _, rows, _ in work for row in rows):
         raise ApiFault(409, "stale_revision")
-    yield
+    yield targets
     for uid, journal, rows, before in work:
         current = patients.get_patient(actor.practice_id, uid)
         after = _project(current, day)

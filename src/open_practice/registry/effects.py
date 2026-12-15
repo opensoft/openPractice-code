@@ -34,7 +34,7 @@ def record_duplicate_work(actor, patient_roles, code, *, tokens, request_id, own
             name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, targets, request_id])
     else:
         name = tokens.fingerprint("duplicate-work", [actor.practice_id, kind, code, targets])
-        create = not frappe.db.exists(DUPLICATE_WORK, name)
+        create = not frappe.db.get_value(DUPLICATE_WORK, name, "name", for_update=True)
     if create:
         frappe.get_doc({
             "doctype": DUPLICATE_WORK, "practice": actor.practice_id, "duplicate_patient": duplicate,
@@ -88,66 +88,67 @@ def _queue_snapshot(actor, patient, flags, source_event, *, tokens, request_id):
 
 
 def journal_target(practice, patient, office, tokens):
-    """Read only the identity needed for a conflict hold. Never certify inactivity."""
+    """An unavailable target cannot grant retirement or establish a particular conflict."""
     from open_practice.ehr_contract import EhrRefusal
-    from .ehr_staff import _linked
+    from open_practice.ehr_wire import Refused
+    from .ehr_staff import indexed_links
 
     if not frappe.conf.get("ehr_exchange"):
         return None
     try:
-        links = _linked({"practice_id": practice, "patient_id": patient, "office_id": office},
-                        states=("active", "pending"))
-    except EhrRefusal:
-        # An unreadable journal cannot prove a particular conflict.
+        links = indexed_links({"practice_id": practice, "patient_id": patient, "office_id": office})
+    except (EhrRefusal, Refused):
         return None
-    if not links or len(links[1]) != 1:
+    return conflict_target(practice, links, tokens)
+
+
+def conflict_target(practice, links, tokens):
+    if not links:
         return None
-    journal, (row,) = links
-    if row["state"] == "active":
-        target = row["target"]
-    elif row["mode"] == "link_existing":
-        target = row["subject"]["ehr_patient"]
+    journal, rows = links
+    current = [row for row in rows if row["state"] in ("active", "pending", "identity_review", "comparison_required")]
+    if len(current) != 1:
+        return None
+    row, = current
+    # Older pending decisions lack the selected chart. Never infer it from current demographics.
+    if row["state"] == "pending":
+        target = (row.get("subject") or {}).get("ehr_patient") if row.get("mode") == "link_existing" else None
     else:
+        target = row.get("target")
+    if (not isinstance(target, dict) or target.get("issuer") != journal.route.ehr_issuer
+            or target.get("namespace") != "openchart" or not target.get("value")):
         return None
-    if target["issuer"] != journal.route.ehr_issuer or target["namespace"] != "openchart" or not target["value"]:
-        return None
-    return {"state": row["state"], "reference": tokens.fingerprint("ehr-conflict-target", [practice, target])}
+    reference = tokens.fingerprint("ehr-conflict-target", [practice, target["issuer"], target["namespace"], target["value"]])
+    return {"state": row["state"], "reference": reference}
 
 
 def distinct_targets(left, right):
     return left is not None and right is not None and left["reference"] != right["reference"]
 
 
-def _journal_targets(practice, roles, tokens):
-    if not roles or not frappe.conf.get("ehr_exchange"):
-        return {}
-    offices = frappe.db.get_values(
-        "Registry Patient Role", {"practice": practice, "name": ["in", sorted(roles)]},
-        ["name", "office"], order_by="name asc", for_update=True,
-    )
-    return {uid: journal_target(practice, uid, office, tokens) for uid, office in offices}
+def _record_conflicts(actor, left_roles, right_roles, evidence, native, tokens, request_id):
+    for left in left_roles:
+        for right in right_roles:
+            pair = sorted((left, right))
+            if distinct_targets(native.get(left), native.get(right)):
+                proof = [{"journal_targets": [native[patient] for patient in pair]}]
+            elif ehr_targets_conflict(evidence[left], evidence[right]):
+                proof = [asdict(evidence[patient]) for patient in pair]
+            else:
+                continue
+            record_duplicate_work(
+                actor, pair, "ehr_identity_conflict", tokens=tokens, request_id=request_id, evidence=proof,
+            )
 
 
-def record_link_effects(actor, first, second, source_event, *, tokens, request_id):
+def record_link_effects(actor, first, second, source_event, *, tokens, request_id, targets):
     practice = actor.practice_id
     roles = _patient_parties(practice, first | second)
     evidence = _source_evidence(practice, roles)
     if first.isdisjoint(second):
         left_roles = [patient for patient, party in roles.items() if party in first]
         right_roles = [patient for patient, party in roles.items() if party in second]
-        native = _journal_targets(practice, roles, tokens)
-        for left in left_roles:
-            for right in right_roles:
-                pair = sorted((left, right))
-                if distinct_targets(native.get(left), native.get(right)):
-                    proof = [{"journal_targets": [native[patient] for patient in pair]}]
-                elif ehr_targets_conflict(evidence[left], evidence[right]):
-                    proof = [asdict(evidence[patient]) for patient in pair]
-                else:
-                    continue
-                record_duplicate_work(
-                    actor, pair, "ehr_identity_conflict", tokens=tokens, request_id=request_id, evidence=proof,
-                )
+        _record_conflicts(actor, left_roles, right_roles, evidence, targets, tokens, request_id)
         charge_reconciliation.record_link_charges(actor, left_roles, right_roles, tokens=tokens, request_id=request_id)
     for patient, flags in _snapshot_flags(practice, roles, evidence, practice_calendar_day(practice)).items():
         _queue_snapshot(actor, patient, flags, source_event, tokens=tokens, request_id=request_id)

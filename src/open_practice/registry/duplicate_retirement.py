@@ -113,6 +113,15 @@ def _desk_blocker(practice, patient):
     return ("unbilled_charge", charges[0][0]) if charges else (None, None)
 
 
+def _routing_inputs(practice, duplicate, staying, group):
+    affected = same_person.protected_members(practice, duplicate["party_id"])
+    affected.update(same_person.protected_members(practice, staying["party_id"]))
+    edges = frappe.db.get_values(same_person.EDGE, {
+        "practice": practice, "party_a": ["in", sorted(group)], "party_b": ["in", sorted(group)],
+    }, ["name", "signer", "revision"], order_by="name asc", for_update=True)
+    return affected, edges
+
+
 def _current(practice, duplicate, staying, action, tokens):
     now = reviews.work_now()
     local_now = practice_local_time(practice, now=now.replace(tzinfo=timezone.utc))
@@ -120,11 +129,7 @@ def _current(practice, duplicate, staying, action, tokens):
     left = retirement_decision_evidence(practice, duplicate["patient_id"], now)
     right = retirement_decision_evidence(practice, staying["patient_id"], now)
     future = _has_future_booking(practice, duplicate["patient_id"], local_now)
-    affected = same_person.protected_members(practice, duplicate["party_id"])
-    affected.update(same_person.protected_members(practice, staying["party_id"]))
-    edges = frappe.db.get_values(same_person.EDGE, {
-        "practice": practice, "party_a": ["in", sorted(group)], "party_b": ["in", sorted(group)],
-    }, ["name", "signer", "revision"], order_by="name asc", for_update=True)
+    affected, edges = _routing_inputs(practice, duplicate, staying, group)
     known = [asdict(entry) if entry is not None else None for entry in (left, right)]
     basis = tokens.fingerprint("duplicate-retirement-basis", {
         "proposal": action, "records": [duplicate["revision"], staying["revision"]],
@@ -514,8 +519,9 @@ def list_reviews(payload, practice, request_id, *, tokens):
     actor = _actor(practice)
 
     def project(row):
-        _, saved, duplicate, staying, offices = _load(actor, row.name, tokens, pending_only=True)
-        _, _, affected, edges, _ = _current(practice, duplicate, staying, saved["action"], tokens)
+        _, _, duplicate, staying, offices = _load(actor, row.name, tokens, pending_only=True)
+        group = same_person.members(practice, duplicate["party_id"])
+        affected, edges = _routing_inputs(practice, duplicate, staying, group)
         route = _visible_route(actor, row, offices, affected, edges)
         return {**reviews.review_summary(row, route), "kind": KIND}
 

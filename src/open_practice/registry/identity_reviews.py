@@ -379,14 +379,16 @@ def decide_review(payload, practice, request_id, *, tokens):
         else:
             first, second = (same_person.members(practice, party) for party in pair)
             edge_revision = uuid4().hex
-            with publishing_group(actor, pair):
+            with publishing_group(actor, pair, conflict_tokens=tokens) as targets:
                 frappe.get_doc({
                     "doctype": EDGE, "practice": practice, "party_a": pair[0], "party_b": pair[1],
                     "opened_at": reviews.work_now(), "signer": actor.roster_id, "evidence_ref": event,
                     "review": review.name, "revision": edge_revision,
                 }).insert(ignore_permissions=True, set_name=edge)
             audit.record_held_work(actor, [(EDGE, edge)], request_id=request_id)
-            effects.record_link_effects(actor, first, second, event, tokens=tokens, request_id=request_id)
+            effects.record_link_effects(
+                actor, first, second, event, tokens=tokens, request_id=request_id, targets=targets,
+            )
         if route.mode == "one_person":
             reviews.create_accountant_notice(review, actor, route, request_id, subject_role=kind)
     changes = {"state": "approved" if approving else "rejected", "route": route.mode, "owner_roster": route.owner,

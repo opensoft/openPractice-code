@@ -191,7 +191,8 @@ def incomplete_appointments():
     yield good.replace(b"Synthetic Clinic", b"https://portal.example.test/visit")
     yield good.replace(b"09:15 (America/Denver)", b"25:90 (America/Denver)")
     yield good.replace(fields[b"UID"], b"UID:unrelated")
-    yield good.replace(fields[b"DTSTART"], b"DTSTART:20260230T161500Z")
+    # The issue date has no display time to mask normalization of February 30.
+    yield good.replace(fields[b"DTSTAMP"], b"DTSTAMP:20260230T120000Z")
     yield good.replace(fields[b"SUMMARY"], b"SUMMARY:Other")
     for extra in (
         b"DTSTART:20261207T171500Z",
@@ -260,6 +261,7 @@ def verify_unusable_calendar_responses(browser, server):
         # Both a remote visit and a folded public label are valid projections.
         for data in (
             fixture_calendar(location=None, time_zone="UTC"),
+            fixture_calendar(starts_at=datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)),
             # Both occurrences of the autumn 01:30 in Denver are valid.
             fixture_calendar(starts_at=datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)),
             fixture_calendar(starts_at=datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc)),

@@ -274,7 +274,7 @@ def verify_coverage_editing(page, patient_id):
     lookup = click_method(page, "Show conflicting coverage", "read_patient")
     assert lookup["revision"] == changed["revision"]
     assert lookup["patient_id"] == patient_id
-    summary = page.get_by_text(
+    summary = page.locator("flt-semantics").get_by_text(
         "Conflicting primary coverage · Synthetic Denver Payer · 2025-01-01 through 2025-02-28",
         exact=True,
     )

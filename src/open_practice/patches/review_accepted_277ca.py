@@ -35,9 +35,11 @@ def execute():
     # A rejected batch can still contain accepted claims. Exclude file-only rejections.
     outcomes = ["Accepted", "Rejected"]
     filters = {"docstatus": 1, "claim_ack": ["in", outcomes]}
+    fields = ["name", "docstatus", "claim_ack", "portal_result", "claim_count",
+              "portal_reference", "file_sha256", "upload_file_sha256"]
     for name in frappe.get_all(kind, filters=filters, pluck="name"):
-        batch = frappe.get_doc(kind, name, for_update=True)
-        if batch.docstatus != 1 or batch.claim_ack not in outcomes:
+        batch = frappe.db.get_value(kind, name, fields, as_dict=True, for_update=True)
+        if not batch or batch.docstatus != 1 or batch.claim_ack not in outcomes:
             continue
         if not _matches_layout(batch):
             # Supersede only the derived summary. Retain the 999 and every original report byte.

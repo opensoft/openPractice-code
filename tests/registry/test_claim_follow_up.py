@@ -476,9 +476,18 @@ class SharedBatchTests(TestCase):
                 self.assertTrue(as_dict and for_update)
                 return [desk.manual.Document({k: r[k] for k in fields}) for r in reports if r.report_type == "277CA"]
 
+            def summary(kind, name, fields, *, as_dict, for_update):
+                self.assertEqual((kind, name), ("OpenPractice Claim Batch", h.batch.name))
+                self.assertTrue(as_dict and for_update)
+                self.assertTrue({"frozen_billing", "phi_snapshot_ref"}.isdisjoint(fields))
+                return desk.manual.Document({k: h.batch[k] for k in fields})
+
             reports = h.site.db.get_values.return_value
-            with patch.object(h.site.db, "get_values", side_effect=retained), patch.object(
-                h.batches, "_read_frozen_pair", side_effect=AssertionError("unexpected 837P reconstruction")
+            with (
+                patch.object(h.site.db, "get_values", side_effect=retained),
+                patch.object(h.site.db, "get_value", side_effect=summary),
+                patch.object(h.site, "get_doc", side_effect=AssertionError("unexpected document load")),
+                patch.object(h.batches, "_read_frozen_pair", side_effect=AssertionError("unexpected 837P reconstruction")),
             ):
                 execute()
 

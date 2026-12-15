@@ -143,11 +143,10 @@ def _current_targets(scope, visit, revision, targets):
     return not required <= active
 
 
-def _assess(visit, cfg, gate, peer, event, targets):
-    from open_practice.ehr_site import _read_projection
+def _assess(visit, cfg, gate, peer, event, targets, resume):
+    from open_practice.ehr_site import _queued_projection
 
-    peer.require("read")
-    facts = _read_projection(visit.encounter, cfg, visit.uid, gate, peer)
+    facts = _queued_projection(visit.encounter, cfg, visit.uid, gate, peer, resume)
     check(facts and facts.subscriber_ref == peer.subscriber and str(facts.service_date) == visit.day)
     refreshed = _current_targets(peer.scope, visit, facts.revision, targets)
     current = config("practice")
@@ -174,7 +173,23 @@ def _assess(visit, cfg, gate, peer, event, targets):
     )
 
 
-def _process(issuer, event, key, now):
+class _AlreadyClaimed(Exception):
+    """The reply lost a race to another worker and must be discarded."""
+
+
+@dataclass(frozen=True, repr=False)
+class _Notice:
+    visit: _Visit
+    cfg: dict
+    gate: object
+    peer: object
+    fields: tuple
+    targets: str
+    proof: str
+    assessed: str
+
+
+def _lock_notice(issuer, event, key, now):
     cfg = config("practice")
     visit = _visit(cfg, key)
     practice = visit.owner.practice_id
@@ -189,14 +204,38 @@ def _process(issuer, event, key, now):
     )
     if not rows:
         frappe.db.rollback()
-        return 0
+        return None
     scope, content, stored, targets, route, assessed, proof, accepted = rows[0]
     fields = (issuer, event, scope, content, stored, targets, route)
     check(hmac.compare_digest(proof, _proof((*fields, assessed))))
     check(scope == peer.scope and content == accepted and stored == key and route == visit.digest())
-    if not assessed:
-        assessed = _assess(visit, cfg, gate, peer, event, targets)
-        proof = _proof((*fields, assessed))
+    return _Notice(visit, cfg, gate, peer, fields, targets, proof, assessed)
+
+
+def _process(issuer, event, key, now):
+    initial = _lock_notice(issuer, event, key, now)
+    if initial is None:
+        return 0
+    visit = initial.visit
+    practice = visit.owner.practice_id
+    proof = initial.proof
+    if not initial.assessed:
+        def resume():
+            # Reacquire in registry order before opening the response. A second
+            # worker can already have completed the job or moved its retry time.
+            recovery.require_serving()
+            locked_notice = _lock_notice(issuer, event, key, now)
+            if locked_notice is None or locked_notice.assessed:
+                raise _AlreadyClaimed
+            check(locked_notice.visit == visit and hmac.compare_digest(proof, locked_notice.proof))
+            return locked_notice.gate, locked_notice.peer
+
+        try:
+            assessed = _assess(visit, initial.cfg, initial.gate, initial.peer, event, initial.targets, resume)
+        except _AlreadyClaimed:
+            frappe.db.rollback()
+            return 0
+        proof = _proof((*initial.fields, assessed))
         frappe.db.sql("UPDATE ehr_final_reviews SET assessed=%s,proof=%s WHERE issuer=%s AND event=%s",
                       (assessed, proof, issuer, event))
     # The row continues to block preparation through a failed post-commit checkpoint.

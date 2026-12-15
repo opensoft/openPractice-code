@@ -170,6 +170,52 @@ def _read_projection(encounter, cfg, uid, gate, peer):
     return facts
 
 
+def _queued_projection(encounter, cfg, uid, gate, peer, resume):
+    """Authenticate in two short transactions. Only the isolated queue worker may release its locks."""
+    from uuid import uuid4
+
+    peer.require("read")
+    nonce = uuid4().hex
+    request = peer.pack("read", {"nonce": nonce, "encounter": encounter})
+    # An unseen withdrawal remains a review, never a manufactured match. Even if
+    # resolved while waiting, do not admit an older response across that decision.
+    resolved = set(frappe.db.sql(
+        "SELECT ref,event FROM ehr_withdrawal_review WHERE scope=%s AND resolved IS NOT NULL FOR UPDATE",
+        (peer.scope,),
+    ))
+    frappe.db.rollback()
+    packet = exchange(cfg, uid, peer.version, request)
+    current, renewed = resume()
+    check(current.record == gate.record and renewed.scope == peer.scope and renewed.key == peer.key
+          and renewed.version == peer.version, "stale_checkpoint")
+    renewed.require("read")
+    message = _unpack_clinical(renewed, "response/" + nonce, packet)
+    renewed.validate(message)
+    check(message["message_type"] == "facts.result", "unexpected_response")
+    current.observe(message)
+    ledger = SiteLedger()
+    # No pending nonce is committed across the request. Known withdrawals are
+    # checked by the normal history rules. Check unseen exact pointers separately.
+    with ledger.transaction() as db:
+        facts = Receiver(renewed, ledger)._accept_facts(db, nonce, encounter, message)
+        check(facts is not None, "no_billable_facts")
+        _check_queued_withdrawals(renewed.scope, facts.revision, resolved)
+        current.current()
+        return facts
+
+
+def _check_queued_withdrawals(scope, revision, resolved):
+    rows = frappe.db.sql(
+        """SELECT e.ref,w.event,u.ref FROM ehr_evidence e
+           LEFT JOIN ehr_withdrawal_review w ON w.scope=e.scope AND w.ref=e.ref
+           LEFT JOIN ehr_unresolved_withdrawals u ON u.scope=e.scope AND u.ref=e.ref
+           WHERE e.scope=%s AND e.revision=%s FOR UPDATE""",
+        (scope, revision),
+    )
+    check(rows and all(not pending and (not event or (ref, event) in resolved)
+                       for ref, event, pending in rows), "hold_for_review")
+
+
 def read_facts(encounter):
     facts = _read_projection(encounter, *_billing_peer(encounter))
     check(facts is not None, "no_billable_facts")

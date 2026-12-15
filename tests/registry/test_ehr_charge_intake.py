@@ -214,11 +214,11 @@ class SignedChargeTest(TestCase):
             stack.enter_context(patch.object(q, "_visit", return_value=self.visit))
             stack.enter_context(patch.object(q, "channel", return_value=peer))
             auth = stack.enter_context(patch.object(q, "_authorize"))
-            stack.enter_context(patch("open_practice.ehr_site._read_projection", side_effect=read))
+            stack.enter_context(patch("open_practice.ehr_site._queued_projection", side_effect=read))
             assess = stack.enter_context(patch.object(q.charge_reconciliation, "assess_fact",
                                                      return_value=dict(status="held", work_ids=["w"])))
             record = stack.enter_context(patch.object(q.audit, "record_event", return_value="assessed"))
-            args = (self.visit, {}, Mock(), peer, self.notice["message_id"], targets)
+            args = (self.visit, {}, Mock(), peer, self.notice["message_id"], targets, Mock())
             with self.assertRaisesRegex(ValueError, "Pending clinical correction"):
                 q._assess(*args)
             db.rollback()
@@ -235,3 +235,70 @@ class SignedChargeTest(TestCase):
             self.assertEqual(q._assess(*args), "assessed")
             assess.assert_called_once()
             self.assertTrue(record.call_args.kwargs["after"]["superseded"])
+
+    def test_scheduled_reply_rechecks_before_authenticating(self):
+        from open_practice import ehr_site
+
+        gate, peer = Mock(), Mock(scope="s", version="2.0", key=b"k")
+        peer.unpack.return_value = dict(message_type="facts.result")
+        peer.pack.return_value = b"challenge"
+        self.site.db.sql.return_value = []
+        events = []
+        self.site.db.rollback.side_effect = lambda: events.append("released")
+        peer.unpack.side_effect = lambda *a: events.append("opened") or dict(message_type="facts.result")
+
+        def send(*args):
+            events.append("transport")
+            return b"reply"
+
+        def resume():
+            events.append("locked")
+            return gate, peer
+
+        with patch.object(ehr_site, "frappe", self.site), patch.object(ehr_site, "exchange", side_effect=send), \
+                patch.object(ehr_site, "SiteLedger"), patch.object(ehr_site, "Receiver") as receiver, \
+                patch.object(ehr_site, "_check_queued_withdrawals") as checked:
+            receive = receiver.return_value._accept_facts
+            receive.return_value = SimpleNamespace(revision="rev")
+            self.assertEqual(ehr_site._queued_projection("visit", {}, "link", gate, peer, resume).revision, "rev")
+            self.assertEqual(events, ["released", "transport", "locked", "opened"])
+            nonce = peer.pack.call_args.args[1]["nonce"]
+            peer.unpack.assert_called_once_with("response/" + nonce, b"reply")
+            peer.validate.assert_called_once()
+            checked.assert_called_once_with("s", "rev", set())
+            for replacement in (Mock(scope="s", key=b"old", version="2.0"),
+                                Mock(scope="other", key=b"k", version="2.0"),
+                                Mock(scope="s", key=b"k", version="1.0")):
+                with self.assertRaises(ValueError):
+                    ehr_site._queued_projection("visit", {}, "link", gate, peer, lambda: (gate, replacement))
+            with self.assertRaises(ValueError):
+                ehr_site._queued_projection("visit", {}, "link", gate, peer, lambda: (Mock(), peer))
+            with self.assertRaises(PermissionError):
+                ehr_site._queued_projection("visit", {}, "link", gate, peer, Mock(side_effect=PermissionError))
+            peer.unpack.assert_called_once()
+            receive.assert_called_once()
+
+    def test_only_matching_previously_resolved_exceptions_can_clear(self):
+        from open_practice import ehr_site
+
+        with patch.object(ehr_site, "frappe", self.site):
+            resolved = {("a", "old")}
+            for rows in ([], [("a", "new", None)], [("a", "old", "a")], [("b", "old", None)]):
+                self.site.db.sql.return_value = rows
+                with self.assertRaises(ValueError):
+                    ehr_site._check_queued_withdrawals("s", "rev", resolved)
+            self.site.db.sql.return_value = [("a", "old", None), ("b", None, None)]
+            ehr_site._check_queued_withdrawals("s", "rev", resolved)
+            self.assertEqual(self.site.db.sql.call_args.args[1], ("s", "rev"))
+
+    def test_second_worker_discards_late_reply(self):
+        q = self.queue
+        current = SimpleNamespace(visit=self.visit, cfg={}, gate=Mock(), peer=Mock(), proof="proof",
+                                  assessed="", targets="[]")
+        for late in (None, SimpleNamespace(assessed="done")):
+            with patch.object(q, "_lock_notice", side_effect=[current, late]), \
+                    patch.object(q.recovery, "require_serving"), \
+                    patch.object(q, "_assess", side_effect=lambda *args: args[-1]()):
+                self.assertEqual(q._process("issuer", "event", "key", 0), 0)
+        self.site.db.commit.assert_not_called()
+        self.site.db.sql.assert_not_called()

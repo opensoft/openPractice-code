@@ -29,7 +29,15 @@ def _preparation_id(tokens, practice, patient, other, day, kind, encounter):
     return tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, source])
 
 
-def _work_for_update(tokens, practice, first, second, day, kind, fact, encounter, target):
+def _verified_encounter(practice, row, verified):
+    """Reuse only authenticated values within this fact assessment."""
+    key = practice, row.name, row.audit_event, row.patient_a, row.patient_b
+    if key not in verified:
+        verified[key] = _held_fact(practice, row)["encounter_ref"]
+    return verified[key]
+
+
+def _work_for_update(tokens, practice, first, second, day, kind, fact, encounter, target, verified):
     fields = ["state", "filing_on", "name", "patient_a", "patient_b", "audit_event"]
     prefix = [practice, first, second, day, kind]
     if encounter and fact is None:
@@ -39,16 +47,22 @@ def _work_for_update(tokens, practice, first, second, day, kind, fact, encounter
         work = tokens.fingerprint("charge-reconciliation", [*prefix, fact])
     existing = frappe.db.get_value(WORK, work, fields, as_dict=True, for_update=True)
     # Older preparations used the encounter as the fact ID. Never redirect their review.
-    if fact and existing and _held_fact(practice, existing)["encounter_ref"] != encounter:
+    if fact and existing and _verified_encounter(practice, existing, verified) != encounter:
         work = tokens.fingerprint("charge-reconciliation", [*prefix, ["fact", fact, encounter]])
         existing = frappe.db.get_value(WORK, work, fields, as_dict=True, for_update=True)
+        if existing and _verified_encounter(practice, existing, verified) != encounter:
+            raise audit.AuditUnavailable("Reconciliation encounter does not match its event.")
     return work, existing
 
 
-def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=None, encounter_ref=None, target_patient=None):
+def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=None, encounter_ref=None,
+            target_patient=None, verified=None):
     practice = actor.practice_id
     first, second = sorted(pair)
-    work, existing = _work_for_update(tokens, practice, first, second, day, kind, fact_ref, encounter_ref, target_patient)
+    work, existing = _work_for_update(
+        tokens, practice, first, second, day, kind, fact_ref, encounter_ref, target_patient,
+        verified if verified is not None else {},
+    )
     if existing:
         if existing.state == "return_for_finalization":
             previous = str(existing.filing_on) if existing.filing_on else None
@@ -255,10 +269,11 @@ def assess_fact(actor, fact, *, tokens, request_id):
         return {"status": "patient_inactive", "work_ids": []}
 
     held = set()
+    verified = {}
     for role, kind, threshold in _conflicts(practice, patient, service_on, encounter_ref, filing_on):
         held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
                          tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,
-                         target_patient=patient_id))
+                         target_patient=patient_id, verified=verified))
     # A request can have a snapshot older than the practice lock. Recheck held rows
     # with a current read, including facts on other dates. Newly assessed work above
     # already has a verified encounter, so do not decrypt its audit event twice.
@@ -271,7 +286,7 @@ def assess_fact(actor, fact, *, tokens, request_id):
         (practice, fact_ref, patient_id, patient_id), as_dict=True,
     )
     for row in rows:
-        if row.name not in held and _held_fact(practice, row)["encounter_ref"] == encounter_ref:
+        if row.name not in held and _verified_encounter(practice, row, verified) == encounter_ref:
             held.add(row.name)
     if not held:
         # Reissued facts can have new references after the ledger projection changes.

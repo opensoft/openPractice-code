@@ -265,6 +265,20 @@ class ChargeReconciliationTest(TestCase):
         self.db.execute("UPDATE `tabRegistry Charge Reconciliation` SET practice='clinic',patient_a='other'")
         self.assertEqual(self._fact("fact"), CLEAR)
 
+    def test_legacy_collision_verifies_both_events_once_before_updating_deadlines(self):
+        self.charges._record(self.actor, ("role-a", "role-b"), DAY, "same_date", DUE, tokens=self.tokens,
+                             request_id="legacy", fact_ref="E2", encounter_ref="E2", target_patient="role-a")
+        alternate = self._held(self._fact("E2", encounter_ref="E1"))
+        self.audit.read_event_after.reset_mock()
+        self.assertEqual(self._held(self._fact("E2", encounter_ref="E1")).name, alternate.name)
+        self.assertCountEqual([call.args[1] for call in self.audit.read_event_after.call_args_list], self.events)
+        self.events[alternate.audit_event]["after"]["encounter_ref"] = "another"
+        self.audit.AuditUnavailable = RuntimeError
+        before = self.db.total_changes
+        with self.assertRaisesRegex(RuntimeError, "encounter"):
+            self._fact("E2", encounter_ref="E1", filing_on="2026-04-01")
+        self.assertEqual(self.db.total_changes, before)
+
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):
         self._end()
         held = self._fact("after-split")

@@ -274,21 +274,22 @@ class OpenHRConcurrentReadTest(TestCase):
             self.assertEqual(datetime.fromisoformat(gap["ends_at"]), at(9, 10 + minutes))
         return evidence
 
-    def change_during_attendance(self, update):
+    def change_during_attendance(self, update, *, on_read=1):
         names = self.service.names
-        changed = False
+        reads = 0
 
         def read_names(doctype, filters):
-            nonlocal changed
+            nonlocal reads
             observed = list(names(doctype, filters))
-            if doctype == ATTENDANCE and not changed:
-                changed = True
-                update()
+            if doctype == ATTENDANCE:
+                reads += 1
+                if reads == on_read:
+                    update()
             return observed
 
         with patch.object(self.service, "names", side_effect=read_names), self.assertRaises(OpenHRError):
             self.adapter.get_staffing(self.series)
-        self.assertTrue(changed)
+        self.assertGreaterEqual(reads, on_read)
 
     def test_detail_must_belong_to_the_listed_revision(self):
         get = self.service.get
@@ -297,8 +298,17 @@ class OpenHRConcurrentReadTest(TestCase):
             document = get(doctype, name)
             return {**document, "name": "other-revision"} if name == self.confirmed else document
 
-        with patch.object(self.service, "get", side_effect=wrong_detail), self.assertRaises(OpenHRError):
+        with patch.object(self.service, "get", side_effect=wrong_detail), patch.object(
+            self.service, "names", wraps=self.service.names,
+        ) as listings, self.assertRaises(OpenHRError):
             self.adapter.get_staffing(self.series)
+        self.assertEqual([call.args[0] for call in listings.call_args_list], [ROSTER])
+
+    @patch("open_practice.openhr_adapter.PAGE_SIZE", 2)
+    def test_withdrawal_during_second_attendance_read_reopens_gap(self):
+        withdrawn = replace(self.callout, recorded_at=at(9, 8), reason="Float withdrawn")
+        self.change_during_attendance(lambda: self.publish(withdrawn, 4), on_read=2)
+        self.assertEqual(self.read("pending", 10, None).published, self.baseline)
 
     def test_withdrawn_assignment_cannot_leave_float_confirmed_during_read(self):
         self.approve(1, self.worked.worked_intervals)

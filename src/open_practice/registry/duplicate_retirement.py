@@ -76,6 +76,26 @@ def _has_future_booking(practice, patient, local_now):
     return False
 
 
+def _desk_blocker(practice, patient):
+    """Read current visit and submission state under the practice lock, even for past slots."""
+    rows = frappe.db.sql(
+        """SELECT c.name IS NULL
+             FROM `tabOpenPractice Desk Appointment` a
+             LEFT JOIN `tabOpenPractice Billing Case` c
+               ON c.source_appointment = a.name AND c.docstatus = 1 AND a.stage = 'wrapped'
+             LEFT JOIN `tabOpenPractice Claim Batch` b
+               ON b.name = c.claim_batch AND b.docstatus = 1 AND b.portal_reference <> ''
+              AND b.file_sha256 <> '' AND b.upload_file_sha256 = b.file_sha256
+            WHERE a.registry_practice = %s AND a.registry_patient = %s
+              AND a.stage IN ('started', 'ended', 'wrapped') AND b.name IS NULL
+            ORDER BY c.name IS NULL DESC LIMIT 1 FOR UPDATE""",
+        (practice, patient),
+    )
+    if not rows:
+        return None
+    return "uncharged_visit" if rows[0][0] else "unbilled_charge"
+
+
 def _current(practice, duplicate, staying, action, tokens):
     now = reviews.work_now()
     local_now = practice_local_time(practice, now=now.replace(tzinfo=timezone.utc))
@@ -102,6 +122,9 @@ def _current(practice, duplicate, staying, action, tokens):
         staying_active=staying["active"] and not staying.get("deactivated_on"),
         same_group=staying["party_id"] in group, future_appointment=future,
     )
+    # A stale upstream all-clear cannot release a session recorded here.
+    if not blocker:
+        blocker = _desk_blocker(practice, duplicate["patient_id"])
     return basis, blocker, affected, edges, known
 
 

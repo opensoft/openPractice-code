@@ -7,6 +7,7 @@ from uuid import uuid4
 import frappe
 
 from open_practice import frappe_session_desk as desk
+from open_practice.site import registry_binding_fingerprint
 
 from . import audit, effects, gateway_handoff, identity_reviews, owner_links, patients, reviews, same_person
 from .authority import OwnReviewRoute, route_own_review
@@ -77,23 +78,36 @@ def _has_future_booking(practice, patient, local_now):
 
 
 def _desk_blocker(practice, patient):
-    """Read current visit and submission state under the practice lock, even for past slots."""
-    rows = frappe.db.sql(
-        """SELECT c.name IS NULL
-             FROM `tabOpenPractice Desk Appointment` a
-             LEFT JOIN `tabOpenPractice Billing Case` c
-               ON c.source_appointment = a.name AND c.docstatus = 1 AND a.stage = 'wrapped'
-             LEFT JOIN `tabOpenPractice Claim Batch` b
-               ON b.name = c.claim_batch AND b.docstatus = 1 AND b.portal_reference <> ''
-              AND b.file_sha256 <> '' AND b.upload_file_sha256 = b.file_sha256
-            WHERE a.registry_practice = %s AND a.registry_patient = %s
-              AND a.stage IN ('started', 'ended', 'wrapped') AND b.name IS NULL
-            ORDER BY c.name IS NULL DESC LIMIT 1 FOR UPDATE""",
-        (practice, patient),
-    )
-    if not rows:
-        return None
-    return "uncharged_visit" if rows[0][0] else "unbilled_charge"
+    """Use current reads. A billing writer may already hold a row and need the practice lock."""
+    binding = registry_binding_fingerprint(practice, patient)
+    try:
+        visits = frappe.db.sql(
+            """SELECT a.name
+                 FROM `tabOpenPractice Desk Appointment` a
+                 LEFT JOIN `tabOpenPractice Billing Case` c
+                   ON c.source_appointment = a.name AND c.docstatus = 1 AND a.stage = 'wrapped'
+                  AND c.registry_binding_sha256 = %s
+                WHERE a.registry_practice = %s AND a.registry_patient = %s
+                  AND a.stage IN ('started', 'ended', 'wrapped') AND c.name IS NULL
+                LIMIT 1 FOR UPDATE NOWAIT""",
+            (binding, practice, patient),
+        )
+        if visits:
+            return "uncharged_visit", visits[0][0]
+        # A directly entered charge can have no appointment at all.
+        charges = frappe.db.sql(
+            """SELECT c.name
+                 FROM `tabOpenPractice Billing Case` c
+                 LEFT JOIN `tabOpenPractice Claim Batch` b
+                   ON b.name = c.claim_batch AND b.docstatus = 1 AND b.portal_reference <> ''
+                  AND b.file_sha256 <> '' AND b.upload_file_sha256 = b.file_sha256
+                WHERE c.registry_binding_sha256 = %s AND c.docstatus = 1 AND b.name IS NULL
+                LIMIT 1 FOR UPDATE NOWAIT""",
+            (binding,),
+        )
+    except frappe.QueryTimeoutError:
+        return "dependency_unavailable", None
+    return ("unbilled_charge", charges[0][0]) if charges else (None, None)
 
 
 def _current(practice, duplicate, staying, action, tokens):
@@ -124,7 +138,11 @@ def _current(practice, duplicate, staying, action, tokens):
     )
     # A stale upstream all-clear cannot release a session recorded here.
     if not blocker:
-        blocker = _desk_blocker(practice, duplicate["patient_id"])
+        blocker, record = _desk_blocker(practice, duplicate["patient_id"])
+        if blocker:
+            # Keep both upstream observations and an opaque local witness in the protected audit.
+            reference = tokens.fingerprint("duplicate-desk-hold", [practice, blocker, record]) if record else None
+            known.append({"desk_hold": blocker, "reference": reference})
     return basis, blocker, affected, edges, known
 
 

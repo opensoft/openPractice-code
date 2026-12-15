@@ -178,6 +178,7 @@
     },
     {
       "fieldname": "registry_binding_sha256",
+      "search_index": 1,
       "label": "Approved synthetic registry binding digest",
       "fieldtype": "Data",
       "hidden": 1,

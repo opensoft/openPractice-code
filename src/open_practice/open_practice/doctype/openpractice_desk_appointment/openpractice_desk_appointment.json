@@ -43,6 +43,7 @@
     },
     {
       "fieldname": "registry_patient",
+      "search_index": 1,
       "label": "Registry Patient",
       "fieldtype": "Link",
       "options": "Registry Patient Role",

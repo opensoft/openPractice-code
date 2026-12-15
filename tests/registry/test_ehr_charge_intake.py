@@ -224,6 +224,13 @@ class SignedChargeTest(TestCase):
                                                      return_value=dict(status="held", work_ids=["w"])))
             record = stack.enter_context(patch.object(q.audit, "record_event", return_value="assessed"))
             args = (self.visit, {}, Mock(), peer, self.notice["message_id"], targets, Mock())
+            self.serve.side_effect = q.recovery.RecoveryUnavailable("quarantine")
+            with self.assertRaises(q.recovery.RecoveryUnavailable):
+                q._assess(*args)
+            db.rollback()
+            self.site.db.commit.assert_not_called()
+            self.assertFalse(db.execute("SELECT * FROM evidence").fetchall())
+            self.serve.side_effect = None
             with self.assertRaisesRegex(ValueError, "Pending clinical correction"):
                 q._assess(*args)
             db.rollback()
@@ -322,9 +329,16 @@ class SignedChargeTest(TestCase):
             q.stage(self.peer, self.notice)
             fields = self.site.db.sql.call_args.args[1]
             issuer, event, _, content, key = fields[:5]
-            self.site.db.sql.side_effect = [[(*fields[2:-1], content)], [(*fields[2:-1], "changed")]]
-            with self.assertRaises(ValueError):
-                q._process(issuer, event, key, fields[-1])
+            original = (*fields[2:-1], content)
+            self.notice["payload"]["resource_refs"][0]["version"] = 2
+            q.stage(self.peer, self.notice)
+            second = self.site.db.sql.call_args.args[1]
+            self.assertNotEqual(fields[5], second[5])
+            self.assertNotEqual(fields[-2], second[-2])
+            for replacement in ((*fields[2:-1], "changed"), (*second[2:-1], second[3])):
+                self.site.db.sql.side_effect = [[original], [replacement]]
+                with self.assertRaises(ValueError):
+                    q._process(issuer, event, key, fields[-1])
             anchor.assert_not_called()
             self.site.db.commit.assert_not_called()
 
@@ -369,3 +383,78 @@ class SignedChargeTest(TestCase):
         with patch.object(q, "_process", side_effect=ValueError):
             self.assertEqual(q._drain(), 0)
         self.site.db.commit.assert_called_once()
+
+    def test_quarantine_while_relocking_prevents_opening_reply(self):
+        q = self.queue
+        current = SimpleNamespace(visit=self.visit, cfg={}, gate=Mock(), peer=Mock(), proof="proof",
+                                  assessed="", targets="[]")
+        self.serve.side_effect = [None, None, q.recovery.RecoveryUnavailable("quarantine")]
+        self.site.db.sql.return_value = [("issuer", "event", "key")]
+        opened = Mock()
+
+        def assess(*args):
+            args[-1]()
+            opened()
+
+        with patch.object(q, "_lock_notice", return_value=current) as lock, \
+                patch.object(q, "_assess", side_effect=assess), self.assertRaises(q.recovery.RecoveryUnavailable):
+            q._drain()
+        self.assertEqual(lock.call_count, 2)
+        opened.assert_not_called()
+        self.site.db.commit.assert_not_called()
+        self.site.db.sql.assert_called_once()
+        self.assertEqual(self.site.db.rollback.call_count, 2)
+
+    def test_resolutions_in_same_second_invalidate_only_earlier_challenges(self):
+        import sqlite3
+        from uuid import uuid4
+
+        from open_practice import ehr_site as api
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ehr_withdrawal_review(scope,ref,event,content,actor,evidence,resolved,
+                resolution_seq INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE ehr_unresolved_withdrawals(scope,ref);
+            CREATE TABLE ehr_receipts(issuer,event,content);
+            CREATE TABLE ehr_evidence(scope,revision,ref);
+        """)
+
+        def query(statement, params):
+            cursor = db.execute(statement.replace("%s", "?").replace(" FOR UPDATE", ""), params)
+            self.site.db._cursor.rowcount = cursor.rowcount
+            return cursor.fetchall()
+
+        self.site.db.sql.side_effect = query
+        self.site.session.user = "synthetic"
+        target = self.notice["payload"]["resource_refs"][0]
+        ref = api.fingerprint(api.identity(target))
+        issuer = api.fingerprint(["t", "c"])
+        with ExitStack() as patching:
+            for name in ("require", "locked"):
+                patching.enter_context(patch.object(api, name))
+            patching.enter_context(patch.object(api, "config", return_value=dict(tenant="t", chart="c")))
+            patching.enter_context(patch.object(api, "frappe", self.site))
+            patching.enter_context(patch.object(api, "channel", return_value=self.peer))
+            patching.enter_context(patch.object(api, "time", Mock(time=Mock(return_value=12345))))
+            for sequence in (1, 2):
+                prior = api._resolution_sequence("s")
+                self.assertEqual(prior, sequence - 1)
+                event = str(uuid4())
+                db.execute("INSERT INTO ehr_receipts VALUES(?,?,?)", (issuer, event, "proof"))
+                db.execute("INSERT INTO ehr_unresolved_withdrawals VALUES(?,?)", ("s", ref))
+                db.execute("INSERT INTO ehr_withdrawal_review(scope,ref,event,content) VALUES(?,?,?,?)",
+                           ("s", ref, event, "proof"))
+                api.resolve_unseen("link", event, target, str(uuid4()))
+                db.commit()
+                self.assertEqual(api._resolution_sequence("s"), sequence)
+                self.assertEqual(api._resolution_sequence("other"), 0)
+                db.execute("INSERT INTO ehr_evidence VALUES(?,?,?)", ("s", "rev", ref))
+                with self.assertRaises(ValueError):
+                    api._check_queued_withdrawals("s", "rev", prior)
+                db.rollback()
+                self.assertFalse(db.execute("SELECT * FROM ehr_evidence").fetchall())
+                db.execute("INSERT INTO ehr_evidence VALUES(?,?,?)", ("s", "rev", ref))
+                api._check_queued_withdrawals("s", "rev", sequence)
+                db.rollback()

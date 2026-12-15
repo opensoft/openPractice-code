@@ -159,6 +159,7 @@ def _assess(visit, cfg, gate, peer, event, targets, resume):
     gate.current()
     if refreshed is None:
         # Only authenticated history is durable. The review is still outstanding.
+        _serving()
         frappe.db.commit()
         raise ValueError("Pending clinical correction.")
     fact = dict(patient_id=visit.patient, service_on=visit.day, encounter_ref=visit.encounter,
@@ -240,6 +241,7 @@ def _process(issuer, event, key, now):
             if locked_notice is None or locked_notice.assessed:
                 raise _AlreadyClaimed
             check(locked_notice.visit == visit and hmac.compare_digest(proof, locked_notice.proof))
+            _serving()
             return locked_notice.gate, locked_notice.peer
 
         try:

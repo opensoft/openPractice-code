@@ -151,6 +151,11 @@ class BambooHRAdapter:
                 "CREATE TABLE IF NOT EXISTS coverage_requests (correlation TEXT PRIMARY KEY, "
                 "requirements TEXT NOT NULL, shift_id TEXT UNIQUE)"
             )
+            # Published assignments can prove the site of approved work before a claim is confirmed.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS attendance_only_windows (shift_id TEXT, employee INTEGER, "
+                "starts_at TEXT, ends_at TEXT, PRIMARY KEY (shift_id, employee, starts_at, ends_at))"
+            )
             db.execute(
                 "CREATE TABLE IF NOT EXISTS staffing_poll (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
                 "issued INTEGER NOT NULL, accepted INTEGER NOT NULL)"
@@ -246,8 +251,8 @@ class BambooHRAdapter:
     def _window(row):
         return TimeWindow(_timestamp(row["start"]), _timestamp(row["end"]))
 
-    def _observations(self, db, shifts):
-        records, current = [], {}
+    def _published_assignments(self, shifts):
+        current = {}
         for ref, row in shifts.items():
             window = self._window(row)
             if not window.overlaps(self._roster.window):
@@ -259,7 +264,30 @@ class BambooHRAdapter:
             for employee in employees:
                 if employee in self._workers:
                     current[ref, employee] = self._assignment(employee, window)
-                    records.append((ref, employee, window.starts_at.isoformat(), window.ends_at.isoformat()))
+        return current
+
+    def _observations(self, db, shifts, claims):
+        # A post can complete during the provider reads. Include its reservation here,
+        # even if this poll did not yet have a shift ID to use for the claims feed.
+        requests = db.execute("SELECT correlation, shift_id, requirements FROM coverage_requests").fetchall()
+        tracked = {ref: correlation for correlation, ref, _ in requests if ref is not None}
+        reserved = {f"openPractice {correlation}" for correlation, ref, _ in requests if ref is None}
+        current = self._published_assignments(shifts)
+        links = self._coverage_links(requests, claims, current)
+        confirmed = set(links)
+        records, attendance_only = [], []
+        for (ref, employee), assignment in current.items():
+            window = assignment.window
+            row = (ref, employee, window.starts_at.isoformat(), window.ends_at.isoformat())
+            if ref in tracked:
+                pending = (tracked[ref], assignment) not in confirmed
+            else:
+                pending = shifts[ref].get("name") in reserved
+            if pending:
+                attendance_only.append(row)
+            else:
+                records.append(row)
+        db.executemany("INSERT OR IGNORE INTO attendance_only_windows VALUES (?, ?, ?, ?)", attendance_only)
 
         serialized = json.dumps(sorted(records))
         history = db.execute("SELECT sequence, observed_at, shifts FROM observations ORDER BY sequence").fetchall()
@@ -283,7 +311,11 @@ class BambooHRAdapter:
                 "Published schedule captured" if sequence == 1 else "Published schedule changed",
                 tuple(assignments),
             ))
-        return tuple(snapshots), assigned, current
+        for shift_id, employee, start, end in db.execute(
+            "SELECT shift_id, employee, starts_at, ends_at FROM attendance_only_windows"
+        ):
+            assigned[shift_id, employee].add(TimeWindow(_timestamp(start), _timestamp(end)))
+        return tuple(snapshots), assigned, links
 
     @staticmethod
     def _coverage_links(requests, claims, assignments):
@@ -423,14 +455,12 @@ class BambooHRAdapter:
             with self._transaction() as db:
                 db.execute("UPDATE staffing_poll SET issued = issued + 1 WHERE slot = 1")
                 poll, = db.execute("SELECT issued FROM staffing_poll WHERE slot = 1").fetchone()
-                requests = db.execute(
-                    "SELECT correlation, shift_id, requirements FROM coverage_requests WHERE shift_id IS NOT NULL"
-                ).fetchall()
+                posted = db.execute("SELECT shift_id FROM coverage_requests WHERE shift_id IS NOT NULL").fetchall()
 
             shifts = self._shifts(deadline, token, self._roster.window)
             claims = {
                 ref: self._rows(deadline, token, _CLAIMS, filter=f"shiftId eq '{ref}'")
-                for _, ref, _ in requests
+                for ref, in posted
                 if ref in shifts and shifts[ref]["claimsRequireApproval"] is True
             }
             feed = self._clock_intervals(deadline, token)
@@ -441,8 +471,7 @@ class BambooHRAdapter:
                                       (poll, poll))
                 if not accepted.rowcount:
                     raise BambooHRError("A newer BambooHR staffing read has already completed.")
-                snapshots, assigned, current = self._observations(db, shifts)
-                links = self._coverage_links(requests, claims, current)
+                snapshots, assigned, links = self._observations(db, shifts, claims)
                 attendance = self._attendance(snapshots[-1], assigned, feed)
                 self._deadline.remaining(deadline)
                 return StaffScheduleEvidence(snapshots[0], snapshots[1:], attendance, links)

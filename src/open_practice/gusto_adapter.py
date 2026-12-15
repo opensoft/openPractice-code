@@ -54,6 +54,33 @@ def _classified_hours(entries):
     return total
 
 
+@dataclass(frozen=True)
+class _JobWork:
+    staff_id: str
+    window: TimeWindow
+
+
+def _reported_window(row, scope):
+    starts = _timestamp(row["shift_started_at"])
+    if starts >= scope.ends_at:
+        return None
+    ends = _timestamp(row["shift_ended_at"]) if row.get("shift_ended_at") is not None else None
+    if ends is not None and ends <= scope.starts_at:
+        return None
+    return TimeWindow(starts, ends or scope.ends_at)
+
+
+def _continuous_work(row, window, scope):
+    entries = row["entries"]
+    hours = _classified_hours(entries)
+    if hours == 0:
+        return None
+    elapsed = Decimal((window.ends_at - window.starts_at) // _MICROSECOND) / _HOUR_MICROSECONDS
+    if abs(hours - elapsed) > _ROUNDING_PER_ENTRY * len(entries):
+        raise ValueError("The total alone cannot place a break or missing work on the timeline.")
+    return TimeWindow(max(window.starts_at, scope.starts_at), min(window.ends_at, scope.ends_at))
+
+
 class GustoAttendanceAdapter:
     """Read approved work for one clinic and preserve the scheduler's plan."""
 
@@ -83,6 +110,7 @@ class GustoAttendanceAdapter:
         scope = self._window
         reported = defaultdict(list)
         candidates = []
+        local = {}
         unresolved = set()
         has_approved = False
 
@@ -93,43 +121,34 @@ class GustoAttendanceAdapter:
             if worker is None:
                 continue
             job = row.get("job_uuid")
-            site_job_matches = isinstance(job, str) and job.lower() == worker.site_job_uuid
-            if isinstance(job, str) and job and not site_job_matches:
-                continue
+            job_id = job.lower() if isinstance(job, str) else ""
+            other_job = bool(job_id) and job_id != worker.site_job_uuid
             reference = f"gusto/time-sheet/{ref}"
             try:
-                starts = _timestamp(row["shift_started_at"])
-                if starts >= scope.ends_at:
+                window = _reported_window(row, scope)
+                if window is None:
                     continue
-                ends = _timestamp(row["shift_ended_at"]) if row.get("shift_ended_at") is not None else None
-                if ends is not None and ends <= scope.starts_at:
+                if not other_job:
+                    reported[worker.staff_id].append(window)
+                if not job_id or row.get("status") != "approved" or row.get("shift_ended_at") is None:
+                    if not other_job:
+                        unresolved.add(reference)
                     continue
-                window = TimeWindow(starts, ends or scope.ends_at)
-            except (KeyError, TypeError, ValueError):
-                unresolved.add(reference)
+                if not other_job:
+                    has_approved = True
+                worked = _continuous_work(row, window, scope)
+            except (ArithmeticError, KeyError, OverflowError, TypeError, ValueError):
+                if not other_job:
+                    unresolved.add(reference)
                 continue
-            reported[worker.staff_id].append(window)
-            if not site_job_matches or row.get("status") != "approved" or ends is None:
-                unresolved.add(reference)
+            if worked is None:
                 continue
-            has_approved = True
-            try:
-                entries = row["entries"]
-                hours = _classified_hours(entries)
-            except (ArithmeticError, KeyError, TypeError, ValueError):
-                unresolved.add(reference)
-                continue
-            if hours == 0:
-                continue
-            elapsed = Decimal((ends - starts) // _MICROSECOND) / _HOUR_MICROSECONDS
-            if abs(hours - elapsed) > _ROUNDING_PER_ENTRY * len(entries):
-                # The total alone cannot place a break or missing work on the timeline.
-                unresolved.add(reference)
-                continue
-            clipped = TimeWindow(max(starts, scope.starts_at), min(ends, scope.ends_at))
-            candidates.append((reference, StaffingAssignment(
-                worker.staff_id, self._location, worker.role, worker.qualification, clipped,
-            )))
+            # Approved work at another job can invalidate local credit, never supply it.
+            candidates.append((reference, _JobWork(worker.staff_id, worked)))
+            if not other_job:
+                local[reference] = StaffingAssignment(
+                    worker.staff_id, self._location, worker.role, worker.qualification, worked,
+                )
 
         if not has_approved:
             return None
@@ -140,9 +159,9 @@ class GustoAttendanceAdapter:
                 unresolved.add(f"scheduled/{assignment.staff_id}/{assignment.window.starts_at.isoformat()}")
         candidates.sort(key=lambda row: (row[1].staff_id, row[1].window.starts_at, row[0]))
         conflicts = overlapping_assignment_references(candidates)
-        unresolved.update(conflicts)
+        unresolved.update(conflicts.intersection(local))
         return ApprovedAttendance(
             current.reference,
-            tuple(assignment for reference, assignment in candidates if reference not in conflicts),
+            tuple(local[ref] for ref, _ in candidates if ref in local and ref not in conflicts),
             tuple(sorted(unresolved)),
         )

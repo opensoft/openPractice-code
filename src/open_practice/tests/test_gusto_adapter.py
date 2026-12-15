@@ -111,10 +111,10 @@ class GustoAttendanceConformanceTest(TestCase):
         self.check = StaffingConformance(self, "T14")
         self.demand = calculate_demand(overlapping_procedures())
 
-    def make_adapter(self, company=DENVER_COMPANY, job=DENVER_JOB, *, token_provider=None):
+    def make_adapter(self, company=DENVER_COMPANY, job=DENVER_JOB, *, token_provider=None, location="Denver"):
         client = GustoTimeClient(company, token_provider or self.api.tokens.__getitem__, origin=self.origin)
         return GustoAttendanceAdapter(
-            client, roster_series="T14", location="Denver", window=PERIOD,
+            client, roster_series="T14", location=location, window=PERIOD,
             workers={
                 identifier(staff_id): GustoWorker(staff_id, worker.role, worker.specialty, job)
                 for staff_id, worker in RUN.items()
@@ -219,6 +219,47 @@ class GustoAttendanceConformanceTest(TestCase):
         self.api.rows[DENVER_COMPANY].append(sheet("cross-company", FLOAT, company_uuid=OTHER_COMPANY))
         with self.assertRaisesRegex(GustoTimeError, "outside the authorized company"):
             self.read(self.baseline())
+
+    def test_same_company_overlapping_jobs_withhold_both_sites_without_sharing_references(self):
+        local = sheet("clinic", FIRST)
+        other = sheet("alf", FIRST, job_uuid=OTHER_JOB, start=at(9, 12), hours="0.133")
+        records = self.api.rows[DENVER_COMPANY]
+        records.extend([local, sheet("unaffected", CALLOUT), other])
+        clinic = self.read(self.baseline())
+        second = self.make_adapter(job=OTHER_JOB, location="ALF")
+        roster = replace(self.baseline().published, assignments=(replace(self.assignment(FIRST), location="ALF"),))
+        other_plan = StaffScheduleEvidence(roster, (), None, ())
+        alf = second.reconcile("T14", other_plan)
+
+        self.assertEqual(clinic.attendance.worked_intervals, (self.assignment(CALLOUT),))
+        self.assertEqual(alf.attendance.worked_intervals, ())
+        self.assertEqual(clinic.attendance.unresolved_exceptions, (f"gusto/time-sheet/{local['uuid']}",))
+        self.assertEqual(alf.attendance.unresolved_exceptions, (f"gusto/time-sheet/{other['uuid']}",))
+        gap, = self.variance(clinic).approved_attendance_gaps
+        self.assertEqual((gap.headcount, gap.staff_minutes), (1, 10))
+
+        # A correction to a non-overlapping job restores both sites at their shared boundary.
+        records[-1] = sheet("alf", FIRST, job_uuid=OTHER_JOB, start=at(9, 20), end=at(9, 30))
+        self.assertEqual(self.variance(self.read(self.baseline())).approved_attendance_gaps, ())
+        updated = second.reconcile("T14", other_plan)
+        assignment, = updated.attendance.worked_intervals
+        self.assertEqual((assignment.location, assignment.window), ("ALF", TimeWindow(at(9, 20), at(9, 30))))
+        # The original ALF assignment is still missing its scheduled 09:10 work.
+        scheduled = f"scheduled/{FIRST}/{PROCEDURE.starts_at.isoformat()}"
+        self.assertEqual(updated.attendance.unresolved_exceptions, (scheduled,))
+
+    def test_another_job_cannot_supply_local_approval_or_override_it_without_confirmed_work(self):
+        records = self.api.rows[DENVER_COMPANY]
+        records.append(sheet("other", FIRST, job_uuid=OTHER_JOB))
+        self.assertIsNone(self.read(self.baseline()).attendance)
+        records.extend([sheet("local", FIRST), sheet("unaffected", CALLOUT)])
+        for fields in ({"status": "pending"}, {"status": "rejected"}, {"hours": "0.000"},
+                       {"shift_ended_at": None}, {"shift_started_at": "invalid"}):
+            with self.subTest(fields=fields):
+                records[0] = sheet("other", FIRST, job_uuid=OTHER_JOB, **fields)
+                result = self.read(self.baseline())
+                self.assertEqual(self.variance(result).approved_attendance_gaps, ())
+                self.assertEqual(result.attendance.unresolved_exceptions, ())
 
     def test_overlapping_timesheets_are_unresolved_and_disjoint_staff_still_reconcile(self):
         records = self.api.rows[DENVER_COMPANY]

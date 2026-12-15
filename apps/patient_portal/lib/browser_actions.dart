@@ -85,20 +85,32 @@ void _checkAppointment(String text) {
       .replaceFirst(' ', 'T');
   _calendarTime('${local}00Z');
   final location = fields['LOCATION'];
-  if (location != null &&
-      (location.trim().isEmpty ||
-          RegExp(
-            r'[\x00-\x1f\x7f@]|://|www\.|^\s*(?:[/\\?]|\.{1,2}[/\\]|[a-z][a-z0-9+.-]*:\S)',
-            caseSensitive: false,
-          ).hasMatch(location))) {
-    throw const FormatException('Invalid appointment location.');
-  }
+  if (location != null) _checkLocation(location);
 
   _calendarTime(fields['DTSTAMP']);
   final start = _calendarTime(fields['DTSTART']);
   if (fields.containsKey('DTEND') &&
       !_calendarTime(fields['DTEND']).isAfter(start)) {
     throw const FormatException('Invalid appointment end.');
+  }
+}
+
+void _checkLocation(String encoded) {
+  // Unescape only punctuation emitted by the renderer. A calendar line break
+  // is never part of a public site label.
+  if (!RegExp(r'^(?:[^\\;,]|\\[\\;,])+$').hasMatch(encoded)) {
+    throw const FormatException('Invalid calendar text.');
+  }
+  final location = encoded.replaceAllMapped(
+    RegExp(r'\\([\\;,])'),
+    (match) => match[1]!,
+  );
+  final linkOrControl = RegExp(
+    r'[\x00-\x1f\x7f@]|://|www\.|^\s*(?:[/\\?]|\.{1,2}[/\\]|[a-z][a-z0-9+.-]*:\S)',
+    caseSensitive: false,
+  );
+  if (location.trim().isEmpty || linkOrControl.hasMatch(location)) {
+    throw const FormatException('Invalid appointment location.');
   }
 }
 

@@ -180,6 +180,8 @@ def incomplete_appointments():
     for key in (b"VERSION", b"UID", b"DTSTAMP", b"DESCRIPTION"):
         yield good.replace(fields[key] + b"\r\n", b"")
     yield good.replace(b" (America/Denver)", b"")
+    for label in (rb"Clinic\nNorth", rb"Clinic\NNorth", b"Clinic\\", b"Clinic;North", b"Clinic,North"):
+        yield good.replace(b"Synthetic Clinic", label)
     yield good.replace(b"Synthetic Clinic", b"../visit/example")
     yield good.replace(b"Synthetic Clinic", b"https://portal.example.test/visit")
     yield good.replace(b"09:15 (America/Denver)", b"25:90 (America/Denver)")
@@ -253,6 +255,7 @@ def verify_unusable_calendar_responses(browser, server):
         # Both a remote visit and a folded public label are valid projections.
         for data in (
             fixture_calendar(location=None, time_zone="UTC"),
+            fixture_calendar(location=r"; Clinic, room \north"),
             fixture_calendar(
                 location="Clínica Norte, Suite 2; " + "ó" * 60,
                 ends_at=datetime(2026, 12, 7, 17, tzinfo=timezone.utc),

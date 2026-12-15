@@ -308,6 +308,7 @@ def verify_coverage_editing(page, patient_id):
     restored = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert restored["fact_id"] == created["fact_id"] and restored["active"] is True
     assert restored["values"]["member_id"] == BROWSER_PATIENT_MEMBER_ID
+    print("Registry staff browser passed conflict identification, draft preservation and dated coverage edits.")
 
 
 def verify_guarantor_assignment(page, patient_id):
@@ -1234,6 +1235,7 @@ def verify_historical_ehr_refusal(page, name, held):
     expect(page.get_by_text("Inactive patient", exact=True)).to_be_visible()
     page.get_by_role("button", name=re.compile("^Back")).click()
     expect(button(page, "Book session")).to_have_count(0)
+    print("Registry staff browser passed removal refusal and deactivation with historical chart activity.")
     return deactivated
 
 
@@ -1279,6 +1281,7 @@ def verify_original_reactivation(page, original_id):
     assert reactivated["active"] and reactivated["effective_on"] == "2025-02-18"
     expect(button(page, "Deactivate patient")).to_be_visible()
     expect(page.get_by_text("Inactive patient", exact=True)).to_have_count(0)
+    print("Registry staff browser passed reactivation on the original patient record.")
 
 
 def verify_patient_lifecycle_workflow(browser):

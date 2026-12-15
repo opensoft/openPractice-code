@@ -985,6 +985,7 @@ def assert_audit_evidence(frappe, audit, patient_id):
         lambda: frappe.db.delete("Registry Audit Event", {"name": rows[-1]["name"]}),
     )
     audit.verify_practice(PRACTICE_A)
+    return {"passed": True, "inspected": True}
 
 
 def assert_dated_audit_evidence(frappe, audit, patient_id):
@@ -1178,7 +1179,7 @@ if __name__ == PROBE_MODULE:
             held.rename(path)
         elif action == "inspect":
             assert isinstance(patient_id, str) and patient_id
-            assert_audit_evidence(frappe, audit, patient_id)
+            return assert_audit_evidence(frappe, audit, patient_id)
         elif action == "inspect-dated":
             assert isinstance(patient_id, str) and patient_id
             assert_dated_audit_evidence(frappe, audit, patient_id)
@@ -4685,6 +4686,7 @@ def _verify_coverage_release(frappe, staff, scope, subject):
     _check_corrected_claim_evidence(frappe, batch, original)
     _check_submitted_diagnoses(frappe, staff, batch, cases[0], original)
     assert batch.phi_snapshot_ref == snapshot_id and read_versions() == expected
+    print("PASS: Service-date coverage and the frozen claim stayed consistent after correction")
 
 
 def _check_corrected_claim_evidence(frappe, batch, original):
@@ -5537,6 +5539,7 @@ def _check_cutoff_and_subscriber(frappe, staff, scope, patient, other, dependent
     assert frappe.local.response["filecontent"] == wire
     audit.verify_practice(practice)
     frappe.db.commit()
+    print("PASS: Historical release used the approved subscriber and service date")
 
 
 def _assert_release_refused(frappe, case, batch, reason):
@@ -5582,6 +5585,7 @@ def _check_subscriber_substitution(frappe, case, batch, subscriber, practice, ot
             for _ in range(2):
                 _assert_release_refused(frappe, case, batch, None)
     assert identity() == approved
+    print("PASS: Refused subscriber changes left the approved identity intact")
 
 
 def check_survivor_billing(base_url, site, sites_path, password):
@@ -5725,6 +5729,7 @@ def _verify_billing_holds(frappe, staff, scope, patient):
         frappe.db.commit()
     audit.verify_practice(practice)
     frappe.db.commit()
+    print("PASS: Billing holds were verified against the surviving visit")
 
 
 def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
@@ -7981,6 +7986,7 @@ def check_contact_history(registrar, other_staff, setup_only, selection, revisio
     history = {item["version_id"]: item for item in after["contacts"]["history"]}
     assert history[first["fact"]["version_id"]]["effective_through"] == "2025-01-09"
     assert history[old["fact"]["version_id"]]["effective_through"] == "2025-02-28"
+    print("PASS: Contact history retained both prior effective periods")
     return after["revision"]
 
 
@@ -8061,6 +8067,7 @@ def check_coverage_history(registrar, manager, selection, revision):
     assert prior_version["recorded_effective_through"] == "2025-06-30"
     next_day = api_ok(registrar, "read_patient", {**selection, "as_of": "2025-07-01"})
     assert [item["values"]["priority"] for item in next_day["coverages"]] == ["secondary"]
+    print("PASS: Coverage overlap and inclusive end dates matched the prior versions")
 
 def check_office_registration_boundary(office_staff):
     for label, name, count in (
@@ -8557,7 +8564,8 @@ def run_audit_fixture(manager, action, *, patient_id=None):
 def check_audit_boundary(registrar, manager, selection, updated):
     fixture_path = f"/api/method/{PROBE_MODULE}.audit_fixture"
 
-    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    inspection = run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    assert inspection.get("inspected") is True
     status, _ = registrar.request(
         "POST", fixture_path, {"action": "inspect", "patient_id": selection["patient_id"]},
         csrf=registrar.csrf,
@@ -8588,7 +8596,9 @@ def check_audit_boundary(registrar, manager, selection, updated):
     after = api_ok(registrar, "read_patient", selection)
     assert after["revision"] == updated["revision"], "Audit outage committed a revision."
     assert after["birth_date"] == updated["birth_date"], "Audit outage committed a value."
-    run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    inspection = run_audit_fixture(manager, "inspect", patient_id=selection["patient_id"])
+    assert inspection.get("inspected") is True
+    print("PASS: The disposable inspector confirmed both requested audit checks")
     print("PASS: Attributable encrypted audit evidence, tamper detection and fail-closed API")
 
 def check_audit_publication_retry(registrar, password, sites_path):

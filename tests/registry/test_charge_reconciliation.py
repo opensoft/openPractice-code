@@ -140,8 +140,13 @@ class ChargeReconciliationTest(TestCase):
                                          actor=actor or self.actor, request_id="prepare")
 
     def _reviews(self):
-        return self.db.execute("""SELECT fact_ref, kind, owner_roster, filing_on, escalated_on
-            FROM `tabRegistry Charge Reconciliation` ORDER BY fact_ref""").fetchall()
+        rows = self.db.execute("""SELECT audit_event, kind, owner_roster, filing_on, escalated_on
+            FROM `tabRegistry Charge Reconciliation` ORDER BY name""").fetchall()
+        result = []
+        for event, *values in rows:
+            data = self.events[event]["after"]
+            result.append((data["fact_ref"] or data["encounter_ref"], *values))
+        return sorted(result, key=lambda row: row[0] or "")
 
     def test_preparation_queues_each_republished_encounter_on_one_day(self):
         self.assertTrue(self._prepare("new-1"))
@@ -183,7 +188,9 @@ class ChargeReconciliationTest(TestCase):
     def test_preparation_keeps_void_rebill_specific_across_dates(self):
         self.patients["role-b"].update(active=False, deactivation_reason="duplicate")
         self._held(self._fact("correction", encounter_ref="original", event="corrected"))
+        self.history["role-b"] = (ChargeHistory(DAY, "original", "original-charge", "2026-05-01"),)
         self.assertTrue(self._prepare("original", day="2026-03-18"))
+        self.assertEqual(len(self.charges.escalate_due(self.actor, "2026-05-01", request_id="due")), 1)
         self.assertEqual([row[:2] for row in self._reviews()], [("correction", "void_rebill")])
 
     def test_preparation_adds_encounter_review_beside_link_day_work(self):
@@ -198,6 +205,29 @@ class ChargeReconciliationTest(TestCase):
         self.history["role-b"] = (ChargeHistory(DAY, "original", "prior-charge", "2026-05-01"),)
         self.assertTrue(self._prepare("encounter-1", actor=SimpleNamespace(practice_id="clinic", roster_id="other")))
         self.assertEqual(self._reviews(), [("clinical-fact", "same_date", "assignee", "2026-05-01", None)])
+
+    def _work_encounters(self):
+        rows = self.db.execute("SELECT name, audit_event, owner_roster FROM `tabRegistry Charge Reconciliation`")
+        return {name: (self.events[event]["after"]["encounter_ref"], owner) for name, event, owner in rows}
+
+    def test_source_fact_matching_another_encounter_does_not_absorb_it(self):
+        self._held(self._fact("E2", encounter_ref="E1"))
+        other = SimpleNamespace(practice_id="clinic", roster_id="other")
+        self.assertTrue(self._prepare("E2", actor=other))
+        rows = self._work_encounters()
+        self.assertCountEqual(rows.values(), [("E1", "assignee"), ("E2", "other")])
+        self.assertTrue(self._prepare("E1"))
+        self.assertTrue(self._prepare("E2"))
+        self.assertEqual(self._work_encounters(), rows)
+
+    def test_source_fact_after_preparation_has_its_own_review(self):
+        self.assertTrue(self._prepare("E2"))
+        first = self._held(self._fact("E2", encounter_ref="E1"))
+        rows = self._work_encounters()
+        self.assertCountEqual(rows.values(), [("E1", "assignee"), ("E2", "assignee")])
+        self.assertEqual(self._held(self._fact("E2", encounter_ref="E1")).name, first.name)
+        self.assertTrue(self._prepare("E2"))
+        self.assertEqual(self._work_encounters(), rows)
 
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):
         self._end()

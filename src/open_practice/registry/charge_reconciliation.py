@@ -12,25 +12,34 @@ from .transport import ApiFault, closed_fields, opaque_id
 WORK = "Registry Charge Reconciliation"
 
 
+def _advance_filing(actor, work, current, filing_on, request_id):
+    previous = str(current) if current else None
+    deadline = earliest_filing(previous, filing_on)
+    if previous != deadline:
+        frappe.db.set_value(WORK, work, "filing_on", deadline)
+        audit.record_event(actor, action="advance_charge_filing_threshold", request_id=request_id, subjects=[work],
+                           before={"filing_on": previous}, after={"filing_on": deadline})
+        audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
+
+
 def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=None, encounter_ref=None, target_patient=None):
     practice = actor.practice_id
     first, second = sorted(pair)
-    work = tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, fact_ref])
+    # Billing knows an encounter, not a clinical fact ID. Keep these key spaces distinct.
+    source = ["encounter", target_patient, encounter_ref] if encounter_ref and fact_ref is None else fact_ref
+    work = tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, source])
     existing = frappe.db.get_value(WORK, work, ["state", "filing_on"], as_dict=True, for_update=True)
     if existing:
-        previous = str(existing.filing_on) if existing.filing_on else None
-        deadline = earliest_filing(previous, filing_on)
         if existing.state == "return_for_finalization":
+            previous = str(existing.filing_on) if existing.filing_on else None
+            deadline = earliest_filing(previous, filing_on)
             frappe.db.set_value(WORK, work, {"state": "held", "escalated_on": None, "filing_on": deadline,
                                              "owner_roster": actor.roster_id})
             audit.record_event(actor, action="reopen_charge_reconciliation", request_id=request_id, subjects=[work],
                                reason_code=kind, after={"work_state": "held", "filing_on": deadline})
             audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
-        elif previous != deadline:
-            frappe.db.set_value(WORK, work, "filing_on", deadline)
-            audit.record_event(actor, action="advance_charge_filing_threshold", request_id=request_id, subjects=[work],
-                               before={"filing_on": previous}, after={"filing_on": deadline})
-            audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
+        else:
+            _advance_filing(actor, work, existing.filing_on, filing_on, request_id)
         return work
 
     details = {"service_on": day, "fact_ref": fact_ref, "encounter_ref": encounter_ref,
@@ -108,7 +117,7 @@ def _holds_for_day(practice, patients, day):
     ids = sorted(patients)
     slots = ", ".join(["%s"] * len(ids))
     rows = frappe.db.sql(
-        f"""SELECT name, kind, patient_a, patient_b, audit_event, fact_ref
+        f"""SELECT name, kind, patient_a, patient_b, audit_event, fact_ref, filing_on
              FROM `tabRegistry Charge Reconciliation`
             WHERE practice = %s AND state = 'held'
               AND (patient_a IN ({slots}) OR patient_b IN ({slots}))
@@ -157,30 +166,33 @@ def _held_fact(practice, row):
     )
 
 
-def _review_source(practice, rows, other, kind, encounter):
-    """Reuse a source fact's key when its encounter was already assessed by the EHR port."""
-    matching = [row for row in rows if row.kind == kind and other in (row.patient_a, row.patient_b)]
-    # Void/rebill rows were already matched to this specific encounter, even across dates.
-    if matching and kind == "void_rebill":
-        return None
-    if any(row.fact_ref == encounter for row in matching):
-        return encounter
-    for row in matching:
-        if row.fact_ref and _held_fact(practice, row)["encounter_ref"] == encounter:
-            return row.fact_ref
-    return encounter
+def _matching_reviews(practice, holds, patient_id, encounter):
+    """Only the audited encounter can match a fact's work. Fact and encounter IDs may overlap."""
+    for row in holds:
+        # Void/rebill holds have already been scoped to this encounter across service dates.
+        if row.kind != "void_rebill":
+            if not row.fact_ref or _held_fact(practice, row)["encounter_ref"] != encounter:
+                continue
+        other = row.patient_b if row.patient_a == patient_id else row.patient_a
+        yield (other, row.kind), row
 
 
 def _record_preparation(actor, patient_id, day, encounter, conflicts, holds, request_id):
     tokens = RegistryTokens(audit._master_key())
+    matched = {}
+    for key, row in _matching_reviews(actor.practice_id, holds, patient_id, encounter):
+        matched.setdefault(key, []).append(row)
     for other, kind, filing_on in conflicts:
         # A day-wide hold blocks billing but does not account for every encounter.
         if holds and kind == "dependency_unavailable":
             continue
-        source = _review_source(actor.practice_id, holds, other, kind, encounter)
-        if source is not None:
+        existing = matched.get((other, kind))
+        if existing:
+            for row in existing:
+                _advance_filing(actor, row.name, row.filing_on, filing_on, request_id)
+        else:
             _record(actor, (patient_id, other), day, kind, filing_on, tokens=tokens, request_id=request_id,
-                    fact_ref=source, encounter_ref=encounter, target_patient=patient_id)
+                    encounter_ref=encounter, target_patient=patient_id)
 
 
 def billing_held(practice, patient_id, day, encounter, *, preview=False, actor=None, request_id=None):

@@ -558,6 +558,8 @@ def _verified_reports(batch, outbound):
             frappe.throw(invalid_evidence)
         results[row.report_type] = report
         if row.report_type == "277CA":
+            if report.scope == "claim" and len(individual) != batch.claim_count:
+                frappe.throw(invalid_evidence)
             claims = individual
     if "TA1" in results and len(results) != 1:
         frappe.throw(invalid_evidence)
@@ -585,7 +587,7 @@ def claim_results(name: str):
     if not report:
         frappe.throw("Record the matching 999 and 277CA first.")
     if (batch.file_ack != evidence["999"].status or batch.claim_ack != report.status
-            or batch.portal_result != report.status or (report.scope == "claim" and len(claims) != batch.claim_count)):
+            or batch.portal_result != report.status):
         frappe.throw("The batch summary differs from the recorded acknowledgments.")
     rows = []
     for item in claims:

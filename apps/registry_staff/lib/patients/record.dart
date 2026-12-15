@@ -1559,7 +1559,12 @@ class _PatientRecordState extends State<PatientRecord> {
     final latestCoverage = <Object?, Record>{
       for (final row in coverageHistory) row['fact_id']: row,
     };
-    final activeCoverage = coverages.map((row) => row['fact_id']).toSet();
+    final currentVersions = coverages.map((row) => row['version_id']).toSet();
+    bool scheduled(Record row) =>
+        (row['effective_on'] as String).compareTo(
+          patient['facts_as_of'] as String,
+        ) >
+        0;
     final ownCoverage = _can('coverage_review_request');
     final canEditCoverage =
         (_can('coverage_update') || ownCoverage) && editable;
@@ -1847,26 +1852,40 @@ class _PatientRecordState extends State<PatientRecord> {
         ..._coverage(row),
         if (canEditCoverage &&
             (!ownCoverage || row['values']['subscriber'] == 'self'))
-          Wrap(
-            spacing: 12,
-            children: [
-              if (canSelectPayer)
+          // A finite end may be the day before a scheduled replacement.
+          // Only the latest version of a policy can accept a change.
+          if (!includeVersions && row['effective_through'] != null)
+            TextButton(
+              onPressed: () => _view(null, true),
+              child: const Text('Show history to edit coverage'),
+            )
+          else if (includeVersions &&
+              latestCoverage[row['fact_id']]?['version_id'] !=
+                  row['version_id'])
+            const Text(
+              'A later version is scheduled. See Coverage version history.',
+            )
+          else
+            Wrap(
+              spacing: 12,
+              children: [
+                if (canSelectPayer)
+                  TextButton(
+                    onPressed: () => _editCoverage('revise', row),
+                    child: Text(
+                      ownCoverage
+                          ? 'Request coverage correction'
+                          : 'Revise coverage',
+                    ),
+                  ),
                 TextButton(
-                  onPressed: () => _editCoverage('revise', row),
+                  onPressed: () => _editCoverage('deactivate', row),
                   child: Text(
-                    ownCoverage
-                        ? 'Request coverage correction'
-                        : 'Revise coverage',
+                    ownCoverage ? 'Request coverage end' : 'End coverage',
                   ),
                 ),
-              TextButton(
-                onPressed: () => _editCoverage('deactivate', row),
-                child: Text(
-                  ownCoverage ? 'Request coverage end' : 'End coverage',
-                ),
-              ),
-            ],
-          ),
+              ],
+            ),
       ],
       if (canSelectPayer)
         TextButton(
@@ -1899,20 +1918,18 @@ class _PatientRecordState extends State<PatientRecord> {
           if (canEditCoverage &&
               (!ownCoverage || row['values']['subscriber'] == 'self') &&
               identical(latestCoverage[row['fact_id']], row) &&
-              !activeCoverage.contains(row['fact_id'])) ...[
+              !currentVersions.contains(row['version_id'])) ...[
             if (row['active'] == true && canSelectPayer)
               TextButton(
                 onPressed: () => _editCoverage('revise', row),
-                child: Text(
-                  ownCoverage
-                      ? 'Request coverage correction'
-                      : 'Revise coverage',
-                ),
+                child: Text(switch ((scheduled(row), ownCoverage)) {
+                  (true, true) => 'Request scheduled coverage correction',
+                  (true, false) => 'Revise scheduled coverage',
+                  (false, true) => 'Request coverage correction',
+                  (false, false) => 'Revise coverage',
+                }),
               ),
-            if ((row['effective_on'] as String).compareTo(
-                  patient['facts_as_of'] as String,
-                ) <=
-                0)
+            if (!scheduled(row))
               TextButton(
                 onPressed: () {
                   if (row['values']['subscriber'] == 'self') {

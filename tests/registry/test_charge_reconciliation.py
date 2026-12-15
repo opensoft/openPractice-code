@@ -101,12 +101,12 @@ class ChargeReconciliationTest(TestCase):
             WHERE practice=? AND state=? AND filing_on<=? AND escalated_on IS NULL ORDER BY name""",
             (filters["practice"], filters["state"], filters["filing_on"][1])).fetchall()
 
-    def _fact_work(self, table, *, filters, or_filters, pluck):
+    def _fact_work(self, table, *, filters, or_filters, fields):
         self.assertEqual(table, self.charges.WORK)
-        rows = self.db.execute("""SELECT name FROM `tabRegistry Charge Reconciliation`
+        self.assertEqual(fields, ["name", "patient_a", "patient_b", "audit_event"])
+        return self._sql("""SELECT name, patient_a, patient_b, audit_event FROM `tabRegistry Charge Reconciliation`
             WHERE practice=? AND state=? AND fact_ref=? AND (patient_a=? OR patient_b=?)""",
-            (filters["practice"], filters["state"], filters["fact_ref"], or_filters["patient_a"], or_filters["patient_b"]))
-        return [name for name, in rows]
+            (filters["practice"], filters["state"], filters["fact_ref"], or_filters["patient_a"], or_filters["patient_b"]), True)
 
     def _record(self, actor, **event):
         key = str(len(self.events))
@@ -173,9 +173,11 @@ class ChargeReconciliationTest(TestCase):
         with patch.object(self.charges, "_conflicts", side_effect=AssertionError("unexpected history read")):
             self.assertTrue(self.charges.billing_held("clinic", "role-a", DAY, "next", preview=True))
             self.assertTrue(self.charges.billing_held("clinic", "role-a", DAY, "next"))
+        self.audit.read_event_after.reset_mock()
         for history in ((), None):
             self.history["role-b"] = history
             self.assertTrue(self._prepare("next"))
+        self.audit.read_event_after.assert_not_called()
         self.assertEqual(self.db.total_changes, before)
 
     def test_preparation_checks_authority_even_with_a_previous_hold(self):
@@ -227,6 +229,28 @@ class ChargeReconciliationTest(TestCase):
         self.assertCountEqual(rows.values(), [("E1", "assignee"), ("E2", "assignee")])
         self.assertEqual(self._held(self._fact("E2", encounter_ref="E1")).name, first.name)
         self.assertTrue(self._prepare("E2"))
+        self.assertEqual(self._work_encounters(), rows)
+
+    def test_legacy_preparation_and_later_identically_named_fact_stay_separate(self):
+        legacy = self.charges._record(self.actor, ("role-a", "role-b"), DAY, "same_date", DUE, tokens=self.tokens,
+                                      request_id="legacy", fact_ref="E2", encounter_ref="E2", target_patient="role-a")
+        result = self._fact("E2", encounter_ref="E1", filing_on="2026-05-01")
+        earlier = self._held(result)
+        self.assertNotEqual(earlier.name, legacy)
+        self.assertEqual(self._fact("E2", encounter_ref="E1"), result)
+        self.assertTrue(self._prepare("E2"))
+        self.assertEqual(self._work(self.charges.WORK, legacy).filing_on, DUE)
+        self.assertEqual(self.charges.escalate_due(self.actor, "2026-05-01", request_id="due"), [earlier.name])
+        self.assertEqual(len(self._reviews()), 2)
+
+    def test_later_fact_does_not_hide_preparation_deadline(self):
+        self.assertTrue(self._prepare("shared"))
+        self._held(self._fact("clinical-fact", encounter_ref="shared"))
+        rows = self._work_encounters()
+        self.assertEqual(len(rows), 2)
+        self.history["role-b"] = (ChargeHistory(DAY, "original", "prior-charge", "2026-05-01"),)
+        self.assertTrue(self._prepare("shared"))
+        self.assertCountEqual(self.charges.escalate_due(self.actor, "2026-05-01", request_id="due"), rows)
         self.assertEqual(self._work_encounters(), rows)
 
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):

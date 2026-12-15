@@ -22,13 +22,33 @@ def _advance_filing(actor, work, current, filing_on, request_id):
         audit.record_held_work(actor, [(WORK, work)], request_id=request_id)
 
 
+def _preparation_id(tokens, practice, patient, other, day, kind, encounter):
+    # A preparation knows the encounter. Its key cannot alias a source fact or a link-day hold.
+    first, second = sorted((patient, other))
+    source = ["encounter", patient, encounter]
+    return tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, source])
+
+
+def _work_for_update(tokens, practice, first, second, day, kind, fact, encounter, target):
+    fields = ["state", "filing_on", "name", "patient_a", "patient_b", "audit_event"]
+    prefix = [practice, first, second, day, kind]
+    if encounter and fact is None:
+        other = second if first == target else first
+        work = _preparation_id(tokens, practice, target, other, day, kind, encounter)
+    else:
+        work = tokens.fingerprint("charge-reconciliation", [*prefix, fact])
+    existing = frappe.db.get_value(WORK, work, fields, as_dict=True, for_update=True)
+    # Older preparations used the encounter as the fact ID. Never redirect their review.
+    if fact and existing and _held_fact(practice, existing)["encounter_ref"] != encounter:
+        work = tokens.fingerprint("charge-reconciliation", [*prefix, ["fact", fact, encounter]])
+        existing = frappe.db.get_value(WORK, work, fields, as_dict=True, for_update=True)
+    return work, existing
+
+
 def _record(actor, pair, day, kind, filing_on, *, tokens, request_id, fact_ref=None, encounter_ref=None, target_patient=None):
     practice = actor.practice_id
     first, second = sorted(pair)
-    # Billing knows an encounter, not a clinical fact ID. Keep these key spaces distinct.
-    source = ["encounter", target_patient, encounter_ref] if encounter_ref and fact_ref is None else fact_ref
-    work = tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, source])
-    existing = frappe.db.get_value(WORK, work, ["state", "filing_on"], as_dict=True, for_update=True)
+    work, existing = _work_for_update(tokens, practice, first, second, day, kind, fact_ref, encounter_ref, target_patient)
     if existing:
         if existing.state == "return_for_finalization":
             previous = str(existing.filing_on) if existing.filing_on else None
@@ -166,31 +186,33 @@ def _held_fact(practice, row):
     )
 
 
-def _matching_reviews(practice, holds, patient_id, encounter):
+def _matching_reviews(practice, holds, patient_id, encounter, eligible):
     """Only the audited encounter can match a fact's work. Fact and encounter IDs may overlap."""
     for row in holds:
-        # Void/rebill holds have already been scoped to this encounter across service dates.
-        if row.kind != "void_rebill":
-            if not row.fact_ref or _held_fact(practice, row)["encounter_ref"] != encounter:
-                continue
         other = row.patient_b if row.patient_a == patient_id else row.patient_a
-        yield (other, row.kind), row
+        key = other, row.kind
+        if key not in eligible:
+            continue
+        # Void/rebill holds have already been scoped to this encounter across service dates.
+        if row.kind == "void_rebill" or row.name == eligible[key]:
+            yield key, row
+        elif row.fact_ref and _held_fact(practice, row)["encounter_ref"] == encounter:
+            yield key, row
 
 
 def _record_preparation(actor, patient_id, day, encounter, conflicts, holds, request_id):
     tokens = RegistryTokens(audit._master_key())
-    matched = {}
-    for key, row in _matching_reviews(actor.practice_id, holds, patient_id, encounter):
-        matched.setdefault(key, []).append(row)
-    for other, kind, filing_on in conflicts:
-        # A day-wide hold blocks billing but does not account for every encounter.
-        if holds and kind == "dependency_unavailable":
-            continue
-        existing = matched.get((other, kind))
-        if existing:
-            for row in existing:
-                _advance_filing(actor, row.name, row.filing_on, filing_on, request_id)
-        else:
+    # A day-wide hold blocks billing but does not account for every encounter.
+    deadlines = {(other, kind): due for other, kind, due in conflicts
+                 if not holds or kind != "dependency_unavailable"}
+    eligible = {(other, kind): _preparation_id(tokens, actor.practice_id, patient_id, other, day, kind, encounter)
+                for other, kind in deadlines}
+    matched = set()
+    for key, row in _matching_reviews(actor.practice_id, holds, patient_id, encounter, eligible):
+        _advance_filing(actor, row.name, row.filing_on, deadlines[key], request_id)
+        matched.add(key)
+    for (other, kind), filing_on in deadlines.items():
+        if (other, kind) not in matched:
             _record(actor, (patient_id, other), day, kind, filing_on, tokens=tokens, request_id=request_id,
                     encounter_ref=encounter, target_patient=patient_id)
 
@@ -232,8 +254,10 @@ def assess_fact(actor, fact, *, tokens, request_id):
     if fact["event"] != "retracted" and not lifecycle.allows_activity(practice, patient_id, service_on):
         return {"status": "patient_inactive", "work_ids": []}
 
-    held = set(frappe.get_all(WORK, filters={"practice": practice, "fact_ref": fact_ref, "state": "held"},
-                             or_filters={"patient_a": patient_id, "patient_b": patient_id}, pluck="name"))
+    rows = frappe.get_all(WORK, filters={"practice": practice, "fact_ref": fact_ref, "state": "held"},
+                          or_filters={"patient_a": patient_id, "patient_b": patient_id},
+                          fields=["name", "patient_a", "patient_b", "audit_event"])
+    held = {row.name for row in rows if _held_fact(practice, row)["encounter_ref"] == encounter_ref}
     for role, kind, threshold in _conflicts(practice, patient, service_on, encounter_ref, filing_on):
         held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
                          tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,

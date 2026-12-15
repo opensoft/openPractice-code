@@ -99,8 +99,11 @@ def _desk_blocker(practice, patient):
             """SELECT c.name
                  FROM `tabOpenPractice Billing Case` c
                  LEFT JOIN `tabOpenPractice Claim Batch` b
-                   ON b.name = c.claim_batch AND b.docstatus = 1 AND b.portal_reference <> ''
-                  AND b.file_sha256 <> '' AND b.upload_file_sha256 = b.file_sha256
+                   ON b.name = c.claim_batch AND b.docstatus = 1
+                  AND TRIM(b.portal_reference) <> '' AND TRIM(b.phi_snapshot_ref) <> ''
+                  AND b.frozen_billing <> '' AND LENGTH(b.file_sha256) = 64
+                  AND BINARY b.file_sha256 REGEXP '^[a-f0-9]{64}$'
+                  AND BINARY b.upload_file_sha256 = BINARY b.file_sha256
                 WHERE c.registry_binding_sha256 = %s AND c.docstatus = 1 AND b.name IS NULL
                 LIMIT 1 FOR UPDATE NOWAIT""",
             (binding,),

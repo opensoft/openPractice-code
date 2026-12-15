@@ -1,5 +1,6 @@
 """PR-15. Declining a duplicate never grants permission to change identity."""
 
+import sqlite3
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ class DeclineRetirementTest(TestCase):
 
     def setUp(self):
         self.site = Mock()
+        self.site.db.sql.return_value = []
         self.site.session.sid = "reviewer-session"
         self.override(retirement, "frappe", new=self.site)
         self.tokens = RegistryTokens(b"r" * 32)
@@ -143,6 +145,78 @@ class DeclineRetirementTest(TestCase):
             return matching
 
         self.site.db.get_values.side_effect = query
+
+    def _desk_activity(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE `tabOpenPractice Desk Appointment`
+                (name PRIMARY KEY, registry_practice, registry_patient, stage);
+            CREATE TABLE `tabOpenPractice Billing Case`
+                (name PRIMARY KEY, source_appointment UNIQUE, docstatus, claim_batch);
+            CREATE TABLE `tabOpenPractice Claim Batch`
+                (name PRIMARY KEY, docstatus, portal_reference, file_sha256, upload_file_sha256);
+        """)
+
+        def query(sql, values):
+            self.assertTrue(sql.strip().endswith("FOR UPDATE"))
+            return db.execute(sql.strip().removesuffix("FOR UPDATE").replace("%s", "?"), values).fetchall()
+
+        self.site.db.sql.side_effect = query
+        return db
+
+    def test_desk_visit_after_comparison_holds_retirement_through_wrap_up(self):
+        db = self._desk_activity()
+        db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('visit', ?, 'a', 'started')", (PRACTICE,))
+        work = self.override(retirement.effects, "record_duplicate_work", return_value="visit-work")
+        command = {**self.action, "practice_id": PRACTICE, "review_id": "review", "review_revision": "pending",
+                   "comparison": self.detail["comparison"], "confirmed_comparison": True}
+        for stage in ("started", "ended", "wrapped"):
+            with self.subTest(stage=stage):
+                db.execute("UPDATE `tabOpenPractice Desk Appointment` SET stage=?", (stage,))
+                held = v1._read_review(TARGET, PRACTICE, "after-start")
+                self.assertEqual(held["blocker"], "uncharged_visit")
+                self.assertFalse(held["can_decide"])
+                self.assertIsNone(held["comparison"])
+                result = retirement.retire(command, PRACTICE, "sign", tokens=self.tokens)
+                self.assertEqual(result, retirement.RetirementHold("uncharged_visit", "visit-work"))
+                self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+
+    def test_desk_work_clears_only_for_the_submitted_charge(self):
+        db = self._desk_activity()
+        db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('visit', ?, 'a', 'wrapped')", (PRACTICE,))
+        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('case', 'visit', 0, NULL)")
+
+        def blocker():
+            return v1._read_review(TARGET, PRACTICE, "charge")["blocker"]
+
+        self.assertEqual(blocker(), "uncharged_visit")
+        db.execute("UPDATE `tabOpenPractice Billing Case` SET docstatus=1")
+        self.assertEqual(blocker(), "unbilled_charge")
+        db.execute("UPDATE `tabOpenPractice Billing Case` SET claim_batch='batch'")
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, NULL, 'frozen', NULL)")
+        self.assertEqual(blocker(), "unbilled_charge")
+        db.execute("UPDATE `tabOpenPractice Claim Batch` SET portal_reference='test', upload_file_sha256='other'")
+        self.assertEqual(blocker(), "unbilled_charge")
+        db.execute("UPDATE `tabOpenPractice Claim Batch` SET upload_file_sha256=file_sha256")
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "submitted")["can_decide"])
+        self.evidence.return_value = RetirementEvidence(ehr_state="none", unbilled_charge=True)
+        self.assertEqual(blocker(), "unbilled_charge")
+        self.evidence.return_value = RetirementEvidence(ehr_state="none", claim_in_flight=True, open_balance=True)
+        db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('second', ?, 'a', 'started')", (PRACTICE,))
+        self.assertEqual(blocker(), "uncharged_visit")
+
+    def test_desk_activity_is_scoped_to_the_retiring_patient(self):
+        db = self._desk_activity()
+        db.executemany("INSERT INTO `tabOpenPractice Desk Appointment` VALUES (?, ?, ?, ?)", [
+            ("other", "outside", "a", "started"), ("survivor", PRACTICE, "b", "wrapped"),
+            ("earlier-slot", PRACTICE, "a", "scheduled"),
+        ])
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "still-clear")["can_decide"])
+        self.evidence.return_value = None
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "unknown")["blocker"], "dependency_unavailable")
 
     def test_booking_later_today_blocks_signature_until_rebooked(self):
         # The reviewer compared the pair in setUp. Scheduling then booked the duplicate.

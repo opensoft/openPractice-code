@@ -240,6 +240,8 @@ BROWSER_STAYING_RECORD = "synthetic-browser-retirement-staying"
 BROWSER_DUPLICATE_NAME = "Synthetic Browser Duplicate"
 BROWSER_STAYING_NAME = "Synthetic Browser Staying"
 BROWSER_LIFECYCLE_PREFIX = "Synthetic Browser Lifecycle"
+VISIT_DUPLICATE = "synthetic-visit-duplicate"
+VISIT_STAYING = "synthetic-visit-staying"
 BOOKED_DUPLICATE = "synthetic-booked-duplicate"
 BOOKED_STAYING = "synthetic-booked-staying"
 BOOKED_DUPLICATE_NAME = "Synthetic Booked Duplicate"
@@ -1564,12 +1566,15 @@ if __name__ == PROBE_MODULE:
             for roster in (LINKED_STAFF_ROSTER, SAFE_SUBJECT_ROSTER):
                 frappe.db.set_value("Registry Roster Binding", roster, "active", 0)
         elif action in {"seed-duplicate-retirement", "seed-solo-retirement", "seed-browser-retirement",
-                        "seed-boundary-effects", "seed-mistaken-retirement"}:
+                        "seed-boundary-effects", "seed-mistaken-retirement", "seed-visit-retirement"}:
             from open_practice.registry.patients import parse_identity
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             office = frappe.db.get_value("Registry Practice", practice, "primary_office")
             role_fixtures = {
+                "seed-visit-retirement": (
+                    (VISIT_DUPLICATE, "Synthetic Visit Duplicate"), (VISIT_STAYING, "Synthetic Visit Staying"),
+                ),
                 "seed-mistaken-retirement": (
                     (MISTAKEN_FIRST, "Synthetic Rowan"), (MISTAKEN_SECOND, "Synthetic Arden"),
                 ),
@@ -1609,12 +1614,13 @@ if __name__ == PROBE_MODULE:
                                    active=1)
         elif action in {"retirement-evidence", "retirement-pending", "retirement-conflict",
                         "retirement-uncharged", "retirement-unbilled", "retirement-clear", "solo-retirement-evidence",
-                        "browser-retirement-evidence", "mistaken-retirement-evidence"}:
+                        "browser-retirement-evidence", "mistaken-retirement-evidence", "visit-retirement-evidence"}:
             from open_practice.registry.dependencies import EVIDENCE
 
             practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
             evidence_roles = {
                 "mistaken-retirement-evidence": (MISTAKEN_FIRST, MISTAKEN_SECOND),
+                "visit-retirement-evidence": (VISIT_DUPLICATE, VISIT_STAYING),
                 "retirement-evidence": (DUPLICATE_RECORD, STAYING_RECORD),
                 "solo-retirement-evidence": (SOLO_RETIREMENT_RECORD, SOLO_STAYING_RECORD),
                 "browser-retirement-evidence": (
@@ -1625,6 +1631,8 @@ if __name__ == PROBE_MODULE:
                 target = STAYING_EHR_TARGET if action == "retirement-evidence" else "synthetic-ehr-staying"
                 for index, patient in enumerate(evidence_roles[action]):
                     remaining = index % 2 == 1 and action != "mistaken-retirement-evidence"
+                    if patient == VISIT_STAYING:
+                        target = "synthetic-ehr-visit-staying"
                     if patient == BOOKED_STAYING:
                         target = "synthetic-ehr-booked-staying"
                     insert_fixture(frappe, EVIDENCE, patient + "-evidence", practice=practice, patient=patient,
@@ -2674,6 +2682,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     retirement_id = check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
     check_mistaken_retirement(registrar, office_staff, role_reader, manager)
+    check_unfinished_visit_retirement(registrar, office_staff, role_reader, manager)
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
     check_retired_encounter_charge(registrar, role_reader, manager, retirement_id)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
@@ -5258,6 +5267,62 @@ def check_mistaken_retirement(registrar, verifier, link_signer, manager):
         assert current["party_id"] == key + "-party" and not current.get("deactivated_on")
     run_audit_fixture(manager, "inspect-mistaken-retirement", patient_id=opened["review_id"])
     print("PASS: Second reviewer declined retirement, mistaken link ended, both patients active and split protected")
+
+
+def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager):
+    """PR-15-L412. The desk starts a visit after comparison without refreshing the activity summary."""
+    run_audit_fixture(manager, "seed-visit-retirement")
+    run_audit_fixture(manager, "visit-retirement-evidence")
+    office = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
+    scope = {"practice_id": office["practice_id"]}
+    link = {**scope, "kind": "same_person_link"}
+    proposal = api_ok(registrar, "open_review", {**link, "proposed_action": {
+        "party_ids": [VISIT_DUPLICATE + "-party", VISIT_STAYING + "-party"],
+        "source_ref": "synthetic-visit-identity",
+    }}, key="synthetic-visit-link")
+    target = {**link, "review_id": proposal["review_id"]}
+    detail = api_ok(link_signer, "read_review", target)
+    api_ok(link_signer, "decide_review", {
+        **target, "review_revision": detail["review_revision"], "comparison": detail["comparison"],
+        "decision": "approve", "confirmed_evidence": True,
+    })
+    action = {"duplicate_patient_id": VISIT_DUPLICATE, "staying_patient_id": VISIT_STAYING,
+              "expected_duplicate_revision": "synthetic-retirement-initial",
+              "expected_staying_revision": "synthetic-retirement-initial", "effective_on": RETIREMENT_MONDAY}
+    draft = {**scope, "kind": "duplicate_retirement", "proposed_action": action}
+    opened = api_ok(registrar, "open_review", draft, key="synthetic-visit-retire")
+    review = {**scope, "kind": "duplicate_retirement", "review_id": opened["review_id"]}
+    compared = api_ok(verifier, "read_review", review)
+    assert compared["can_decide"] and compared["comparison"]
+    command = {**scope, **action, "review_id": opened["review_id"], "confirmed_comparison": True,
+               "review_revision": compared["review_revision"], "comparison": compared["comparison"]}
+
+    day = {**office, "day": "2025-05-29"}
+    site = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
+    visit = api_ok(registrar, "book_session", {
+        **day, "patient_id": VISIT_DUPLICATE, "location_id": site, "time": "09:10", "mode": "telemedicine",
+    }, key="synthetic-visit-before-retirement")
+    work = None
+    for stage in ("scheduled", "available", "ready", "started", "ended"):
+        transition = {**office, "appointment_id": visit["appointment_id"], "stage": stage}
+        if stage == "ended":
+            transition["chart_complete"] = True
+        visit = api_ok(registrar, "advance_session", transition)
+        if visit["stage"] in ("started", "ended", "wrapped"):
+            refused = api_error(verifier, "retire_duplicate", command, status=409, code="uncharged_visit",
+                                key="synthetic-visit-held-" + stage)
+            work = work or refused["work_id"]
+            assert work and refused["work_id"] == work
+            held = api_ok(verifier, "read_review", review)
+            assert held["blocker"] == "uncharged_visit" and not held["can_decide"] and not held["comparison"]
+    assert visit["stage"] == "wrapped" and visit["ready_for_billing"]
+    assert api_error(registrar, "open_review", draft, status=409, code="uncharged_visit",
+                     key="synthetic-visit-retry")["work_id"] == work
+    row, = [item for item in api_ok(registrar, "list_duplicate_work", scope)["items"] if item["work_id"] == work]
+    assert row["owner_roster"] == "synthetic-registered-practice-roster" and row["due_at"]
+    for patient in (VISIT_DUPLICATE, VISIT_STAYING):
+        assert api_ok(registrar, "read_patient", {**scope, "patient_id": patient})["active"]
+    print("PASS: Uncharged Desk visit blocked a pending retirement from start through wrap-up with one owned hold")
 
 
 def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, manager):
@@ -8891,6 +8956,10 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None, acco
         "staying patient ID": BROWSER_STAYING_RECORD,
         "booked duplicate name": BOOKED_DUPLICATE_NAME,
         "booked staying name": BOOKED_STAYING_NAME,
+        "visit duplicate ID": VISIT_DUPLICATE,
+        "visit staying ID": VISIT_STAYING,
+        "visit duplicate name": "Synthetic Visit Duplicate",
+        "visit staying name": "Synthetic Visit Staying",
         "booked duplicate ID": BOOKED_DUPLICATE,
         "booked staying ID": BOOKED_STAYING,
         "identity review patient ID": BROWSER_REVIEW_PATIENT,

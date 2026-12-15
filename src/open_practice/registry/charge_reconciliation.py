@@ -104,11 +104,11 @@ class BillingHold:
 
 
 def _holds_for_day(practice, patients, day):
-    """Yield each protected patient, an encounter restriction if any, and the work ID."""
+    """Yield each protected patient, an encounter restriction if any, and the work row."""
     ids = sorted(patients)
     slots = ", ".join(["%s"] * len(ids))
     rows = frappe.db.sql(
-        f"""SELECT name, kind, patient_a, patient_b, audit_event
+        f"""SELECT name, kind, patient_a, patient_b, audit_event, fact_ref
              FROM `tabRegistry Charge Reconciliation`
             WHERE practice = %s AND state = 'held'
               AND (patient_a IN ({slots}) OR patient_b IN ({slots}))
@@ -120,16 +120,13 @@ def _holds_for_day(practice, patients, day):
         pair = {row.patient_a, row.patient_b}
         if row.kind != "void_rebill":
             for patient in pair & patients:
-                yield patient, None, row.name
+                yield patient, None, row
             continue
         # A void/rebill follows its original encounter across corrected service dates.
-        held = audit.read_event_after(
-            practice, row.audit_event, action="hold_charge_for_reconciliation",
-            subjects=[row.name, row.patient_a, row.patient_b],
-        )
+        held = _held_fact(practice, row)
         target = held["target_patient"]
         if target in pair and target in patients:
-            yield target, held["encounter_ref"], row.name
+            yield target, held["encounter_ref"], row
 
 
 def _persisted_holds(practice, patient_id, day, encounter):
@@ -153,23 +150,55 @@ def preview_holds(practice, checks):
     return held
 
 
+def _held_fact(practice, row):
+    return audit.read_event_after(
+        practice, row.audit_event, action="hold_charge_for_reconciliation",
+        subjects=[row.name, row.patient_a, row.patient_b],
+    )
+
+
+def _review_source(practice, rows, other, kind, encounter):
+    """Reuse a source fact's key when its encounter was already assessed by the EHR port."""
+    matching = [row for row in rows if row.kind == kind and other in (row.patient_a, row.patient_b)]
+    # Void/rebill rows were already matched to this specific encounter, even across dates.
+    if matching and kind == "void_rebill":
+        return None
+    if any(row.fact_ref == encounter for row in matching):
+        return encounter
+    for row in matching:
+        if row.fact_ref and _held_fact(practice, row)["encounter_ref"] == encounter:
+            return row.fact_ref
+    return encounter
+
+
+def _record_preparation(actor, patient_id, day, encounter, conflicts, holds, request_id):
+    tokens = RegistryTokens(audit._master_key())
+    for other, kind, filing_on in conflicts:
+        # A day-wide hold blocks billing but does not account for every encounter.
+        if holds and kind == "dependency_unavailable":
+            continue
+        source = _review_source(actor.practice_id, holds, other, kind, encounter)
+        if source is not None:
+            _record(actor, (patient_id, other), day, kind, filing_on, tokens=tokens, request_id=request_id,
+                    fact_ref=source, encounter_ref=encounter, target_patient=patient_id)
+
+
 def billing_held(practice, patient_id, day, encounter, *, preview=False, actor=None, request_id=None):
     """Never create work on a read. Only preparation owns an audited registry write."""
     day = str(day)
-    if any(_persisted_holds(practice, patient_id, day, encounter)):
-        return True
+    if not preview and actor is not None and (actor.practice_id != practice or not request_id):
+        raise ApiFault(403, "permission_denied")
+    holds = _persisted_holds(practice, patient_id, day, encounter)
     if preview:
-        return False
+        return any(holds)
+    if actor is None:
+        return any(holds) or any(_conflicts(practice, patients.get_patient(practice, patient_id), day, encounter))
+    saved = list(holds)
     patient = patients.get_patient(practice, patient_id)
     conflicts = list(_conflicts(practice, patient, day, encounter))
-    if conflicts and actor is not None:
-        if actor.practice_id != practice or not request_id:
-            raise ApiFault(403, "permission_denied")
-        tokens = RegistryTokens(audit._master_key())
-        for other, kind, filing_on in conflicts:
-            _record(actor, (patient_id, other), day, kind, filing_on, tokens=tokens, request_id=request_id,
-                    fact_ref=encounter, encounter_ref=encounter, target_patient=patient_id)
-    return bool(conflicts)
+    if conflicts:
+        _record_preparation(actor, patient_id, day, encounter, conflicts, saved, request_id)
+    return bool(saved or conflicts)
 
 
 def assess_fact(actor, fact, *, tokens, request_id):
@@ -200,7 +229,7 @@ def assess_fact(actor, fact, *, tokens, request_id):
     if not held:
         # Reissued facts can have new references after the ledger projection changes.
         # Use the billing gate's saved decisions before returning to finalization.
-        held.update(_persisted_holds(practice, patient_id, service_on, encounter_ref))
+        held.update(row.name for row in _persisted_holds(practice, patient_id, service_on, encounter_ref))
     if held:
         return {"status": "held", "work_ids": sorted(held)}
     return {"status": "pointer_only" if fact["event"] == "retracted" else "normal_finalization", "work_ids": []}

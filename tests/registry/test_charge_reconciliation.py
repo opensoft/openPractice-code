@@ -134,6 +134,71 @@ class ChargeReconciliationTest(TestCase):
         self.assertEqual((row.state, row.owner_roster), ("held", "assignee"))
         return row
 
+    def _prepare(self, encounter, *, actor=None, day=DAY):
+        self.audit._master_key.return_value = bytes(range(32))
+        return self.charges.billing_held("clinic", "role-a", day, encounter,
+                                         actor=actor or self.actor, request_id="prepare")
+
+    def _reviews(self):
+        return self.db.execute("""SELECT fact_ref, kind, owner_roster, filing_on, escalated_on
+            FROM `tabRegistry Charge Reconciliation` ORDER BY fact_ref""").fetchall()
+
+    def test_preparation_queues_each_republished_encounter_on_one_day(self):
+        self.assertTrue(self._prepare("new-1"))
+        other = SimpleNamespace(practice_id="clinic", roster_id="other")
+        self.assertTrue(self._prepare("new-2", actor=other))
+        self.assertEqual(len(self.charges.escalate_due(self.actor, DUE, request_id="due")), 2)
+        before = self.db.total_changes
+        self.assertTrue(self._prepare("new-1", actor=other))
+        self.assertTrue(self._prepare("new-2"))
+        self.assertEqual(self.db.total_changes, before)
+        self.assertEqual(self._reviews(), [("new-1", "same_date", "assignee", DUE, DUE),
+                                           ("new-2", "same_date", "other", DUE, DUE)])
+        self.assertFalse(self._prepare("unrelated", day="2026-03-18"))
+
+    def test_preparation_distinguishes_fact_ids_from_encounters(self):
+        self._held(self._fact("clinical-fact", encounter_ref="encounter-1"))
+        self.assertTrue(self._prepare("encounter-1"))
+        self.assertTrue(self._prepare("encounter-2"))
+        self.assertEqual([row[0] for row in self._reviews()], ["clinical-fact", "encounter-2"])
+
+    def test_existing_day_hold_survives_missing_history_and_read_only_checks(self):
+        self._held(self._fact("first"))
+        before = self.db.total_changes
+        with patch.object(self.charges, "_conflicts", side_effect=AssertionError("unexpected history read")):
+            self.assertTrue(self.charges.billing_held("clinic", "role-a", DAY, "next", preview=True))
+            self.assertTrue(self.charges.billing_held("clinic", "role-a", DAY, "next"))
+        for history in ((), None):
+            self.history["role-b"] = history
+            self.assertTrue(self._prepare("next"))
+        self.assertEqual(self.db.total_changes, before)
+
+    def test_preparation_checks_authority_even_with_a_previous_hold(self):
+        self._held(self._fact("first"))
+        other = SimpleNamespace(practice_id="other", roster_id="other")
+        with self.assertRaisesRegex(ApiFault, "permission_denied"):
+            self._prepare("next", actor=other)
+        self.assertEqual(len(self._reviews()), 1)
+
+    def test_preparation_keeps_void_rebill_specific_across_dates(self):
+        self.patients["role-b"].update(active=False, deactivation_reason="duplicate")
+        self._held(self._fact("correction", encounter_ref="original", event="corrected"))
+        self.assertTrue(self._prepare("original", day="2026-03-18"))
+        self.assertEqual([row[:2] for row in self._reviews()], [("correction", "void_rebill")])
+
+    def test_preparation_adds_encounter_review_beside_link_day_work(self):
+        self.history["role-a"] = (ChargeHistory(DAY, "older", "second-charge", DUE),)
+        self.charges.record_link_charges(self.actor, ["role-a"], ["role-b"], tokens=self.tokens, request_id="link")
+        self.assertTrue(self._prepare("new-ref"))
+        self.assertTrue(self._prepare("new-ref"))
+        self.assertEqual([row[0] for row in self._reviews()], [None, "new-ref"])
+
+    def test_preparation_advances_deadline_on_already_assessed_encounter(self):
+        self._held(self._fact("clinical-fact", encounter_ref="encounter-1"))
+        self.history["role-b"] = (ChargeHistory(DAY, "original", "prior-charge", "2026-05-01"),)
+        self.assertTrue(self._prepare("encounter-1", actor=SimpleNamespace(practice_id="clinic", roster_id="other")))
+        self.assertEqual(self._reviews(), [("clinical-fact", "same_date", "assignee", "2026-05-01", None)])
+
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):
         self._end()
         held = self._fact("after-split")

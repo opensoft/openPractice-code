@@ -16,7 +16,13 @@ from open_practice.quickbooks_time_client import (
     QuickBooksTimeTokenError,
 )
 from open_practice.staff_schedule_provider import OpenShiftRequest, StaffScheduleEvidence, assignment_fields, provider_message
-from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
+from open_practice.staffing_variance import (
+    ApprovedAttendance,
+    RosterSnapshot,
+    StaffingAssignment,
+    TimeWindow,
+    overlapping_assignment_references,
+)
 
 
 _EVENT_TITLE_PREFIX = "openPractice coverage "
@@ -333,7 +339,7 @@ class QuickBooksTimeAdapter:
         timecards = self._timesheets(scope)
         if self._approval_dates(self._users()) != approvals:
             raise QuickBooksTimeError("QuickBooks Time approval changed during reconciliation.")
-        intervals, exceptions = [], set()
+        candidates, exceptions = [], set()
         for ref, row in sorted(timecards.items()):
             user_id, jobcode = row["user_id"], row["jobcode_id"]
             if user_id not in users or jobcode not in self._jobcodes:
@@ -355,7 +361,13 @@ class QuickBooksTimeAdapter:
             worked = TimeWindow(max(start, scope.starts_at), min(end, scope.ends_at))
             assignment = self._staff_assignment(user_id, jobcode, worked)
             if assignment is not None:
-                intervals.append(assignment)
+                candidates.append((f"timesheet/{ref}", assignment))
+
+        # Withhold conflicting cards without discarding the roster or other approved work.
+        ordered = sorted(candidates, key=lambda item: item[1].window.starts_at)
+        conflicts = overlapping_assignment_references(ordered)
+        exceptions.update(conflicts)
+        intervals = [item for ref, item in candidates if ref not in conflicts]
         for item in published:
             planned = _assignment(item["assignment"])
             if not any(work.staff_id == planned.staff_id and work.role == planned.role

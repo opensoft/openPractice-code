@@ -99,7 +99,7 @@
       "fieldname": "claim_ack",
       "label": "277CA claim acknowledgment",
       "fieldtype": "Select",
-      "options": "Pending\nAccepted\nRejected\nNot generated",
+      "options": "Pending\nAccepted\nRejected\nNot generated\nReview required",
       "default": "Pending",
       "allow_on_submit": 1,
       "no_copy": 1,

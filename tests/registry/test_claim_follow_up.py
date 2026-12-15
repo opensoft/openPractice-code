@@ -402,27 +402,37 @@ class SharedBatchTests(TestCase):
         self.assertEqual(self.t.frozen(), before)
         self.assertEqual(saved, original)
 
+    def unassigned_report(self):
+        from open_practice.tests.test_novitas_ack import rewrap
+
+        raw = desk.response_277(self.outbound, summary_counts=True)
+        trace = f"TRN*2*{self.second.name}~".encode("ascii")
+        orphan = b"SVC*HC:99213*25*0***1~STC*A7:21*20261126*U~"
+        self.assertEqual(raw.count(trace), 1)
+        return rewrap(self.outbound, raw.replace(trace, orphan + trace))
+
     def test_unassigned_rejection_leaves_the_999_intact_for_a_corrected_report(self):
         from base64 import b64encode
-        from open_practice.tests.test_novitas_ack import rewrap
 
         h = self.t.h
         before = self.t.frozen()
-        raw = desk.response_277(self.outbound, summary_counts=True)
-        trace = f"TRN*2*{self.second.name}~".encode("ascii")
-        orphan = b"SVC*HC:G0008*25*0***1~STC*A7:21*20261126*U~"
-        invalid = rewrap(self.outbound, raw.replace(trace, orphan + trace))
+        original = desk.response_999(self.outbound, transaction=True)
+        invalid = self.unassigned_report()
         with self.assertRaisesRegex(ValueError, "precedes its claim trace"):
             self.t.acknowledge(self.outbound, report=invalid)
         saved = h.site.db.get_values.return_value
         file_report, = deepcopy(saved)
+        self.assertEqual(file_report.report_sha256, sha256(original).hexdigest())
+        self.assertEqual(file_report.report_base64, b64encode(original).decode("ascii"))
         self.assertEqual((file_report.report_type, h.batch.file_ack, h.batch.claim_ack, h.batch.portal_result),
                          ("999", "Accepted", "Pending", "Awaiting acknowledgments"))
         with self.assertRaises(ValueError):
             self.results()
 
         rejected = {self.second.name}
-        corrected = desk.response_277(self.outbound, summary_counts=True, rejected=rejected, service_rejected=rejected)
+        raw = desk.response_277(self.outbound, summary_counts=True, rejected=rejected, service_rejected=rejected)
+        corrected = raw.replace(b"SVC*HC:G0008*", b"SVC*HC:99213*")
+        self.assertIn(b"SVC*HC:99213*", corrected.split(f"TRN*2*{self.second.name}~".encode("ascii"))[1])
         h.batches.record_novitas_acknowledgment(h.batch.name, b64encode(corrected).decode("ascii"))
         self.t.restart()
         self.assertEqual(self.results(), {"scope": "claim", "claims": [
@@ -433,6 +443,47 @@ class SharedBatchTests(TestCase):
         self.assertEqual(len(saved), 2)
         self.assertEqual(saved[0], file_report)
         self.assertEqual(saved[1].report_sha256, sha256(corrected).hexdigest())
+        self.assertEqual(self.t.frozen(), before)
+
+    def test_upgrade_flags_unverifiable_acceptance_without_changing_evidence(self):
+        from base64 import b64encode
+        from open_practice.patches.review_accepted_277ca import execute
+
+        h = self.t.h
+        before = self.t.frozen()
+        saved = self.t.acknowledge(self.outbound)
+        h.site.ValidationError = ValueError
+        h.site.DoesNotExistError = LookupError
+        get_all = h.site.get_all
+
+        def candidates(kind, **kwargs):
+            if kind == "OpenPractice Claim Batch":
+                self.assertEqual(kwargs, {"filters": {"docstatus": 1, "portal_result": "Accepted"}, "pluck": "name"})
+                return [h.batch.name] if h.batch.portal_result == "Accepted" else []
+            return get_all(kind, **kwargs)
+
+        def write(kind, name, fields, *, update_modified):
+            self.assertEqual((kind, name, update_modified), ("OpenPractice Claim Batch", h.batch.name, False))
+            self.assertEqual(fields, {"claim_ack": "Review required", "portal_result": "Review required"})
+            h.batch.update(fields)
+
+        h.site.get_all = candidates
+        with patch.object(h.site.db, "set_value", side_effect=write) as update:
+            execute()
+            update.assert_not_called()
+            # Recreate a report stored by the previous reader with its real digest.
+            invalid = self.unassigned_report()
+            saved[1].update(report_base64=b64encode(invalid).decode("ascii"), report_sha256=sha256(invalid).hexdigest())
+            original = deepcopy(saved)
+            execute()
+            execute()
+            update.assert_called_once()
+        self.t.restart()
+        self.assertEqual((h.batch.file_ack, h.batch.claim_ack, h.batch.portal_result),
+                         ("Accepted", "Review required", "Review required"))
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.results()
+        self.assertEqual(saved, original)
         self.assertEqual(self.t.frozen(), before)
 
     def test_277ca_requires_the_original_pair_transmission_and_both_reports(self):

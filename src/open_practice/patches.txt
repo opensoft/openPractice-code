@@ -7,3 +7,4 @@ open_practice.patches.register_setup_clinics
 open_practice.patches.close_277ca_after_rejected_999
 open_practice.patches.index_desk_appointment_minutes
 open_practice.patches.reserve_self_accounts
+open_practice.patches.review_accepted_277ca

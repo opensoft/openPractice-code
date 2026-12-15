@@ -134,6 +134,8 @@ class _PatientRecordState extends State<PatientRecord> {
   Widget? editor;
   String? asOf;
   String? error;
+  VoidCallback? showConflict;
+  String? conflictSummary;
   String? savedMessage;
   String? pendingIntent;
   String? subscriberEvidence;
@@ -189,6 +191,8 @@ class _PatientRecordState extends State<PatientRecord> {
     setState(() {
       busy = true;
       error = null;
+      showConflict = null;
+      conflictSummary = null;
     });
     try {
       await action();
@@ -253,6 +257,8 @@ class _PatientRecordState extends State<PatientRecord> {
 
   void _cancel() => setState(() {
     editor = null;
+    showConflict = null;
+    conflictSummary = null;
     error = null;
   });
 
@@ -356,6 +362,12 @@ class _PatientRecordState extends State<PatientRecord> {
         }
       },
       explain: (failure) {
+        final conflict = failure.conflictFactId;
+        if (conflict != null &&
+            method == 'change_patient_fact' &&
+            args['fact_kind'] == 'coverage') {
+          showConflict = () => _showConflict(conflict, args);
+        }
         if (kind == 'hard_delete' &&
             [
               'linked_activity',
@@ -677,6 +689,55 @@ class _PatientRecordState extends State<PatientRecord> {
     );
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
   }
+
+  // The error identifies a lineage, not a particular version. Read authorized
+  // history on demand without replacing the record or discarding the draft.
+  Future<void> _showConflict(String factId, Record draft) => _operate(() async {
+    final result = await widget.api.call('read_patient', {
+      ..._subject,
+      'include_staff_actions': true,
+      'include_history': true,
+    });
+    if (!mounted) return;
+    if (result['patient_id'] != widget.patientId ||
+        result['revision'] != record?['revision']) {
+      throw const RegistryFailure(
+        'The patient record changed. Reload it before continuing.',
+        code: 'stale_revision',
+      );
+    }
+    final history = _rows(result, 'coverage_history');
+    final priority =
+        draft['values']?['priority'] ??
+        history.reversed
+            .where((item) => item['fact_id'] == draft['fact_id'])
+            .firstOrNull?['values']['priority'];
+    final from = draft['effective_on'] as String;
+    final through = draft['effective_through'] as String?;
+    for (final row in history) {
+      if (row['fact_id'] != factId ||
+          row['active'] != true ||
+          row['superseded'] == true ||
+          row['values']['priority'] != priority) {
+        continue;
+      }
+      final start = row['effective_on'] as String;
+      final end = row['effective_through'] as String?;
+      if ((end != null && end.compareTo(from) < 0) ||
+          (through != null && start.compareTo(through) > 0)) {
+        continue;
+      }
+      final payer =
+          result['coverage_payer_names']?[row['values']['payer_party_id']];
+      conflictSummary = [
+        'Conflicting $priority coverage',
+        if (payer is String) payer,
+        end == null ? 'From $start' : '$start through $end',
+      ].join(' · ');
+      return;
+    }
+    throw const RegistryFailure('The conflicting coverage is unavailable.');
+  });
 
   void _editCoverage(String action, [Record? row]) {
     final reviewed = _can('coverage_review_request');
@@ -1924,6 +1985,13 @@ class _PatientRecordState extends State<PatientRecord> {
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
+            if (showConflict != null)
+              TextButton(
+                onPressed: showConflict,
+                child: const Text('Show conflicting coverage'),
+              ),
+            if (conflictSummary != null)
+              Semantics(liveRegion: true, child: Text(conflictSummary!)),
             if (!accessLost && !busy && (record == null || stale))
               TextButton(
                 onPressed: () => _view(asOf, includeVersions),

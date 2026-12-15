@@ -16,12 +16,14 @@ class RegistryFailure implements Exception {
   final bool accessLost;
   final String? code;
   final String? workId;
+  final String? conflictFactId;
 
   const RegistryFailure(
     this.message, {
     this.accessLost = false,
     this.code,
     this.workId,
+    this.conflictFactId,
   });
 }
 
@@ -120,6 +122,7 @@ class RegistryApi {
     final rawCode = message is Map ? message['code'] : null;
     final code = rawCode is String ? rawCode : null;
     final workId = message is Map ? message['work_id'] : null;
+    final conflict = message is Map ? message['conflict_fact_id'] : null;
     throw RegistryFailure(
       switch (code) {
         'invalid_request' => 'Check the required fields and try again.',
@@ -149,6 +152,13 @@ class RegistryApi {
       },
       code: code,
       workId: workId is String ? workId : null,
+      conflictFactId:
+          response.statusCode == 409 &&
+              code == 'coverage_overlap' &&
+              conflict is String &&
+              conflict.isNotEmpty
+          ? conflict
+          : null,
     );
   }
 }

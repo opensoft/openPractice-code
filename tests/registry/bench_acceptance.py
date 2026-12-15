@@ -43,6 +43,8 @@ BROWSER_PATIENT_REVISED_EMAIL = "synthetic.new@registry.test"
 BROWSER_PATIENT_ORIGINAL_MEMBER_ID = "SYNTHETIC-ORIGINAL"
 BROWSER_PATIENT_MEMBER_ID = "SYNTHETIC-CORRECTED"
 BROWSER_PATIENT_CONFLICT_MEMBER_ID = "SYNTHETIC-OVERLAP"
+BROWSER_PATIENT_SCHEDULED_MEMBER_ID = "SYNTHETIC-SCHEDULED"
+BROWSER_PATIENT_FUTURE_MEMBER_ID = "SYNTHETIC-FUTURE"
 
 
 # Format-constrained synthetic identifiers for isolated 837P coverage tests only.
@@ -59,7 +61,8 @@ def check_browser_patient_fixture():
         (r"synthetic\.[a-z0-9][a-z0-9.-]*@registry\.test",
          (BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_REVISED_EMAIL)),
         (r"SYNTHETIC-[A-Z0-9]+(?:-[A-Z0-9]+)*",
-         (BROWSER_PATIENT_ORIGINAL_MEMBER_ID, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_CONFLICT_MEMBER_ID)),
+         (BROWSER_PATIENT_ORIGINAL_MEMBER_ID, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_CONFLICT_MEMBER_ID,
+          BROWSER_PATIENT_SCHEDULED_MEMBER_ID, BROWSER_PATIENT_FUTURE_MEMBER_ID)),
     )
     for pattern, values in groups:
         if not all(isinstance(value, str) and re.fullmatch(pattern, value) for value in values):
@@ -8850,6 +8853,8 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None, acco
         "original member ID": BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
         "member ID": BROWSER_PATIENT_MEMBER_ID,
         "overlapping member ID": BROWSER_PATIENT_CONFLICT_MEMBER_ID,
+        "scheduled member ID": BROWSER_PATIENT_SCHEDULED_MEMBER_ID,
+        "future member ID": BROWSER_PATIENT_FUTURE_MEMBER_ID,
         "guarantor name": "Synthetic Browser Guarantor",
         "parent name": "Synthetic Browser Parent",
         "parent email": "synthetic-parent@registry.test",

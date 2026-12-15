@@ -108,6 +108,8 @@ class SyntheticFixtureTests(unittest.TestCase):
             "EMAIL": "synthetic.fixture@example.invalid", "REVISED_EMAIL": BROWSER_PATIENT_EMAIL,
             "ORIGINAL_MEMBER_ID": "UNMARKED", "MEMBER_ID": "SYNTHETIC-",
             "CONFLICT_MEMBER_ID": bench.BROWSER_PATIENT_MEMBER_ID,
+            "SCHEDULED_MEMBER_ID": bench.BROWSER_PATIENT_MEMBER_ID,
+            "FUTURE_MEMBER_ID": bench.BROWSER_PATIENT_SCHEDULED_MEMBER_ID,
         }
         for field, value in invalid.items():
             with self.subTest(field=field), patch.object(bench, "BROWSER_PATIENT_" + field, value):
@@ -157,6 +159,8 @@ class DiagnosticFixtureTests(unittest.TestCase):
             ("family", BROWSER_PATIENT_FAMILY, "family name"),
             ("preferred_name", BROWSER_PATIENT_PREFERRED, "preferred name"),
             ("address", BROWSER_PATIENT_REVISED_EMAIL, "revised email address"),
+            ("scheduled", bench.BROWSER_PATIENT_SCHEDULED_MEMBER_ID, "scheduled member ID"),
+            ("future", bench.BROWSER_PATIENT_FUTURE_MEMBER_ID, "future member ID"),
         ):
             with self.subTest(field=field):
                 with self.assertRaisesRegex(AssertionError, f"console exposed a synthetic {category}$"):

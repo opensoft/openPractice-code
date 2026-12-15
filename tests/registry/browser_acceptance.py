@@ -18,6 +18,7 @@ from bench_acceptance import (
     BROWSER_LIFECYCLE_PREFIX, BROWSER_PATIENT_BIRTH_DATE, BROWSER_PATIENT_CONFLICT_MEMBER_ID, BROWSER_PATIENT_EMAIL, BROWSER_PATIENT_FAMILY,
     BROWSER_PATIENT_GIVEN, BROWSER_PATIENT_MEMBER_ID, BROWSER_PATIENT_NAME, BROWSER_PATIENT_ORIGINAL_MEMBER_ID,
     BROWSER_PATIENT_PREFERRED, BROWSER_PATIENT_REVISED_EMAIL,
+    BROWSER_PATIENT_SCHEDULED_MEMBER_ID, BROWSER_PATIENT_FUTURE_MEMBER_ID,
     BROWSER_REVIEW_NAME, BROWSER_REVIEW_PATIENT, BROWSER_STAYING_NAME, BROWSER_STAYING_RECORD,
     FUTURE_SCOPE_ENTITY, GUARANTOR_READER, LINKED_NAME, OFFICE_REGISTRAR,
     OTHER_REGISTRAR, OWNER_BROWSER_PARTY, OWNER_SOLE_PARTY, PRACTICE_B, REGISTRAR, SCOPE_ENTITY, SCOPE_OFFICE, SETUP_ONLY,
@@ -528,29 +529,24 @@ def verify_nonself_coverage(browser, patient_id):
         field(page, "As-of date (YYYY-MM-DD)", "2025-05-15")
         gap = click_method(page, "View date", "read_patient")
         assert all(row["fact_id"] != lineage for row in gap["coverages"])
+        verify_scheduled_coverage(page)
         assert_no_browser_storage(page)
     finally:
         context.close()
     print("Registry staff browser passed verified subscriber coverage and same-party restoration.")
 
-    context, page = open_record(REGISTRAR)
-    try:
-        verify_scheduled_coverage(page)
-        assert_no_browser_storage(page)
-    finally:
-        context.close()
-
 
 def verify_scheduled_coverage(page):
     """PR-07-L97. Correct a scheduled policy while the prior version is in force."""
-    current = click_method(page, "View current record", "read_patient")
+    click_method(page, "View current record", "read_patient")
+    current = click_method(page, "Hide version history", "read_patient")
     primary, secondary = current["coverages"]
     assert primary["values"]["priority"] == "primary"
     assert primary["values"]["member_id"] == BROWSER_PATIENT_MEMBER_ID
     start = date.fromisoformat(current["facts_as_of"]) + timedelta(days=30)
     through = (start + timedelta(days=90)).isoformat()
     button(page, "Revise coverage").first.click()
-    field(page, "Member ID", "SYNTHETIC-SCHEDULED")
+    field(page, "Member ID", BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
     field(page, "Effective from (YYYY-MM-DD)", start.isoformat())
     field(page, "Effective through (optional YYYY-MM-DD)", through)
     planned = click_method(page, "Save coverage", "change_patient_fact")["fact"]
@@ -563,27 +559,27 @@ def verify_scheduled_coverage(page):
     expect(button(page, "Revise coverage")).to_have_count(1)
     expect(button(page, "End coverage")).to_have_count(1)
     button(page, "Revise scheduled coverage").click()
-    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value("SYNTHETIC-SCHEDULED")
-    field(page, "Member ID", "SYNTHETIC-CORRECTED")
+    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value(BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
+    field(page, "Member ID", BROWSER_PATIENT_FUTURE_MEMBER_ID)
     corrected = click_method(page, "Save coverage", "change_patient_fact")["fact"]
     assert corrected["fact_id"] == planned["fact_id"]
     assert corrected["version_id"] not in {primary["version_id"], planned["version_id"]}
     assert corrected["effective_on"] == start.isoformat() and corrected["effective_through"] == through
     expect(button(page, "Revise scheduled coverage")).to_have_count(1)
 
+    field(page, "As-of date (YYYY-MM-DD)", start.isoformat())
+    future = click_method(page, "View date", "read_patient")
+    assert future["coverages"][0]["version_id"] == corrected["version_id"]
+    assert future["coverages"][0]["values"]["member_id"] == BROWSER_PATIENT_FUTURE_MEMBER_ID
+    assert future["coverages"][1] == secondary
+    expect(button(page, "Revise scheduled coverage")).to_have_count(0)
+    expect(button(page, "Revise coverage")).to_have_count(0)
     today = click_method(page, "View current record", "read_patient")
     assert today["coverages"] == [
         {**primary, "effective_through": (start - timedelta(days=1)).isoformat()}, secondary,
     ]
     prior, = (v for v in today["coverage_history"] if v["version_id"] == planned["version_id"])
-    assert prior["superseded"] and prior["values"]["member_id"] == "SYNTHETIC-SCHEDULED"
-    field(page, "As-of date (YYYY-MM-DD)", start.isoformat())
-    future = click_method(page, "View date", "read_patient")
-    assert future["coverages"][0]["version_id"] == corrected["version_id"]
-    assert future["coverages"][0]["values"]["member_id"] == "SYNTHETIC-CORRECTED"
-    assert future["coverages"][1] == secondary
-    expect(button(page, "Revise scheduled coverage")).to_have_count(0)
-    expect(button(page, "Revise coverage")).to_have_count(0)
+    assert prior["superseded"] and prior["values"]["member_id"] == BROWSER_PATIENT_SCHEDULED_MEMBER_ID
     print("Registry staff browser passed scheduled coverage correction and current coverage preservation.")
 
 

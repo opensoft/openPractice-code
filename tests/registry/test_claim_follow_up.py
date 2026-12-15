@@ -402,6 +402,22 @@ class SharedBatchTests(TestCase):
         self.assertEqual(self.t.frozen(), before)
         self.assertEqual(saved, original)
 
+    def test_reopen_withholds_a_payer_number_shared_by_accepted_and_rejected_claims(self):
+        before = self.t.frozen()
+        raw = desk.response_277(self.outbound, summary_counts=True, rejected={self.second.name},
+                                payer_controls={DRAFT: "000017X", self.second.name: "000017X"})
+        saved = self.t.acknowledge(self.outbound, report=raw)
+        original = deepcopy(saved)
+        self.t.restart()
+        self.t.h.site.db.get_values.return_value = list(reversed(saved))
+        for _ in range(2):
+            self.assertEqual(self.results(), {"scope": "claim", "claims": [
+                {"case": DRAFT, "status": "Accepted", "payer_control": None},
+                {"case": self.second.name, "status": "Rejected", "payer_control": None},
+            ]})
+        self.assertEqual(self.t.frozen(), before)
+        self.assertEqual(saved, original)
+
     def unassigned_report(self, *, rejected=()):
         from open_practice.tests.test_novitas_ack import rewrap
 

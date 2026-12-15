@@ -297,13 +297,11 @@ def _record_claim(claims, controls, trace, details, component, *, service_line):
     # Loop 2220D identifies a service-line rejection that caused the claim to reject.
     if service_line and status == "Accepted":
         raise ValueError("The 277CA service-line rejection conflicts with claim acceptance.")
-    control = None
-    if status == "Accepted":
-        # Count references before filtering. A claim with multiple 1K values
-        # still makes each of those numbers ambiguous on another claim.
-        refs = [(i, row) for i, row in enumerate(details) if row[:2] == ["REF", "1K"]]
-        controls.update(row[2] for _, row in refs if len(row) >= 3)
-        control = _payer_control(details, refs)
+    # A rejected claim cannot display a number, but its claim-level references
+    # can still make another claim's number ambiguous.
+    refs = [(i, row) for i, row in enumerate(details) if row[:2] == ["REF", "1K"]]
+    controls.update(row[2] for _, row in refs if len(row) >= 3)
+    control = _payer_control(details, refs) if status == "Accepted" else None
     claims[trace[2]] = ClaimResult(trace[2], status, control)
 
 

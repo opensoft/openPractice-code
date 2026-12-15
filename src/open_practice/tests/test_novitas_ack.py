@@ -343,6 +343,25 @@ class NovitasAcknowledgmentTest(TestCase):
             self.assertEqual(summary.status, "Accepted")
             self.assertEqual([row.payer_control for row in rows], [None, None])
 
+    def test_a_number_shared_with_a_rejected_claim_is_ambiguous_in_either_order(self):
+        first = sample_flu_case("60")
+        second = dict(first, name="OPC-000000002")
+        third = dict(first, name="OPC-000000003")
+        outbound = build_test_batch(FLU_SETTINGS, [first, second, third], control_number=121, now=NOW)
+        for rejected in (first["name"], second["name"]):
+            for extra in (b"", b"REF*1K*OTHER~"):
+                with self.subTest(rejected=rejected, extra=extra):
+                    controls = {first["name"]: "000017X", second["name"]: "000017X", third["name"]: "000019Z"}
+                    controls[rejected] = "TEMP"
+                    raw = response_277(outbound, rejected={rejected}, payer_controls=controls, summary_counts=True)
+                    report = rewrap(outbound, raw.replace(b"REF*1K*TEMP~", extra + b"REF*1K*000017X~"))
+                    summary, rows = correlate_with_claims(outbound, report)
+                    self.assertEqual((summary.status, summary.report_sha256), ("Rejected", sha256(report).hexdigest()))
+                    self.assertEqual([row.status for row in rows], [
+                        "Rejected" if case["name"] == rejected else "Accepted" for case in (first, second, third)
+                    ])
+                    self.assertEqual([row.payer_control for row in rows], [None, None, "000019Z"])
+
     def test_a_second_claim_cannot_reuse_one_of_an_ambiguous_claims_controls(self):
         first = sample_flu_case("60")
         second = dict(first, name="OPC-000000002")

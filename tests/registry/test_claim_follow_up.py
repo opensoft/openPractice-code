@@ -449,8 +449,6 @@ class SharedBatchTests(TestCase):
         from open_practice.patches.review_accepted_277ca import execute
 
         h = self.t.h
-        h.site.ValidationError = ValueError
-        h.site.DoesNotExistError = LookupError
         get_all = h.site.get_all
 
         def candidates(kind, *, filters, **kwargs):
@@ -470,7 +468,21 @@ class SharedBatchTests(TestCase):
 
         h.site.get_all = candidates
         update = self.enterContext(patch.object(h.site.db, "set_value", side_effect=write))
-        return execute, update
+
+        def run():
+            def retained(kind, filters, fields, *, as_dict, for_update):
+                self.assertEqual(kind, "OpenPractice Claim Acknowledgment")
+                self.assertEqual(filters, {"submission": h.batch.name, "report_type": "277CA"})
+                self.assertTrue(as_dict and for_update)
+                return [desk.manual.Document({k: r[k] for k in fields}) for r in reports if r.report_type == "277CA"]
+
+            reports = h.site.db.get_values.return_value
+            with patch.object(h.site.db, "get_values", side_effect=retained), patch.object(
+                h.batches, "_read_frozen_pair", side_effect=AssertionError("unexpected 837P reconstruction")
+            ):
+                execute()
+
+        return run, update
 
     def check_historical_rejection(self, rejected):
         from base64 import b64encode

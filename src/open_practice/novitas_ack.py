@@ -321,6 +321,20 @@ def _payer_control(details, refs):
     return row[2]
 
 
+def check_saved_277ca_layout(raw_report: bytes, *, scope: str, claim_count: int):
+    """Upgrade check only. Never use this to accept a report without the frozen submission."""
+    report = _read_transaction(*_read_interchange(raw_report))
+    if report.kind != "277" or report.usage != "T":
+        raise ValueError("Expected a test 277CA.")
+    patients = [rows for level, rows in _hierarchy(report.body) if level == "PT"]
+    claims = _claim_results(patients, report.component)
+    if scope == "claim":
+        if not claims or len(claims) != claim_count:
+            raise ValueError("The saved 277CA claim count is inconsistent.")
+    elif scope not in {"transaction", "provider"} or claims:
+        raise ValueError("The saved 277CA scope is inconsistent.")
+
+
 def correlate_acknowledgment(outbound_837p: bytes, raw_report: bytes) -> Acknowledgment:
     """Match one returned interchange without exposing subscriber or claim identifiers."""
     return correlate_with_claims(outbound_837p, raw_report)[0]

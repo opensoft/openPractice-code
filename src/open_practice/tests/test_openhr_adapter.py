@@ -3,8 +3,11 @@
 import json
 import os
 from dataclasses import dataclass, replace
+from datetime import datetime
 from http.client import IncompleteRead, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import TestCase, skipUnless
 from unittest.mock import MagicMock, patch
@@ -14,6 +17,8 @@ from uuid import uuid4
 from open_practice.openhr_adapter import (
     ATTENDANCE, REQUEST, ROSTER, FrappeClient, FrappeHTTPError, OpenHRAdapter, OpenHRError, OpenShiftRequest,
 )
+from open_practice.session_desk import SessionDesk
+from open_practice.session_desk_staffing import PROCEDURE_VISIT
 from open_practice.staff_schedule_provider import assignment_fields
 from open_practice.staffing_demand import calculate_demand, summarize_demand
 from open_practice.staffing_variance import TimeWindow, compare_staffing, rank_replacements
@@ -198,6 +203,129 @@ class TestResources:
         return Handler
 
 
+def serve_resources(test, resources):
+    server = test.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), resources.make_handler()))
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    test.addCleanup(thread.join)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+class OpenHRConcurrentReadTest(TestCase):
+    """Change a submitted stream between REST calls on the same saved procedures."""
+
+    def setUp(self):
+        resources = TestResources({doctype: {} for doctype in (ROSTER, ATTENDANCE, REQUEST)}, [])
+        url = serve_resources(self, resources)
+        self.service = FrappeClient(url, "service", "test")
+        self.manager = FrappeClient(url, "manager", "test")
+        self.adapter = OpenHRAdapter(self.service)
+        self.series = "synthetic-clinic"
+        self.conformance = StaffingConformance(self, self.series)
+        self.day = at(9, 10).date()
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "appointments.sqlite"
+        desk = SessionDesk(self.path)
+        self.ids = sorted(str(desk.book({
+            "patient": patient, "location": "clinic", "mode": "in-person", "day": self.day.isoformat(),
+            "time": "09:10", "visit_type": PROCEDURE_VISIT,
+        })["id"]) for patient in ("demo-02", "demo-03"))
+        published, self.callout, revised, self.worked, _ = rn_callout_scenario(location="clinic")
+        self.request = OpenShiftRequest(uuid4().hex, "clinic", "RN", "procedure-qualified",
+                                        TimeWindow(at(9, 10), at(9, 20)), 1)
+        self.publish(published, 1)
+        self.publish(self.callout, 2)
+        self.adapter.post_open_shift(self.request)
+        self.baseline = self.read("pending", 10, None).published
+        self.confirmed = self.publish(revised, 3, replacement=True)
+        self.read("confirmed", 0, None)
+
+    def publish(self, snapshot, sequence, *, replacement=False):
+        assignments = [assignment_fields(row) for row in snapshot.assignments]
+        if replacement:
+            assignments[-1]["coverage_request"] = self.request.correlation_id
+        return submit(self.manager, self.manager.create(ROSTER, {
+            "roster_series": self.series, "sequence_number": sequence, "reason": snapshot.reason,
+            "recorded_at_iso": snapshot.recorded_at.isoformat(), "assignments_json": json.dumps(assignments),
+        }))["name"]
+
+    def approve(self, sequence, intervals, *, revision=None):
+        submit(self.manager, self.manager.create(ATTENDANCE, {
+            "roster_revision": revision or self.confirmed, "sequence_number": sequence,
+            "worked_intervals_json": json.dumps([assignment_fields(row) for row in intervals]),
+            "exceptions_json": "[]",
+        }))
+
+    def read(self, expected, planned, worked):
+        evidence = self.conformance.read(self.adapter)
+        self.conformance.expect_open_shift(evidence, self.request, expected)
+        row, = SessionDesk(self.path).staffing(self.day, lambda *_: evidence)
+        demand, = row["demand"]
+        self.assertEqual((demand["booking_ids"], demand["headcount"], demand["staff_minutes"]), (self.ids, 2, 20))
+        self.assertEqual(row["coverage"]["published"], [])
+        for kind, minutes in (("revised", planned), ("approved", worked)):
+            gaps = row["coverage"][kind]
+            if minutes in (0, None):
+                self.assertEqual(gaps, [] if minutes == 0 else None)
+                continue
+            gap, = gaps
+            self.assertEqual((gap["booking_ids"], gap["headcount"], gap["staff_minutes"]), (self.ids, 1, minutes))
+            self.assertEqual(datetime.fromisoformat(gap["starts_at"]), at(9, 10))
+            self.assertEqual(datetime.fromisoformat(gap["ends_at"]), at(9, 10 + minutes))
+        return evidence
+
+    def change_during_attendance(self, update):
+        names = self.service.names
+        changed = False
+
+        def read_names(doctype, filters):
+            nonlocal changed
+            observed = list(names(doctype, filters))
+            if doctype == ATTENDANCE and not changed:
+                changed = True
+                update()
+            return observed
+
+        with patch.object(self.service, "names", side_effect=read_names), self.assertRaises(OpenHRError):
+            self.adapter.get_staffing(self.series)
+        self.assertTrue(changed)
+
+    def test_detail_must_belong_to_the_listed_revision(self):
+        get = self.service.get
+
+        def wrong_detail(doctype, name):
+            document = get(doctype, name)
+            return {**document, "name": "other-revision"} if name == self.confirmed else document
+
+        with patch.object(self.service, "get", side_effect=wrong_detail), self.assertRaises(OpenHRError):
+            self.adapter.get_staffing(self.series)
+
+    def test_withdrawn_assignment_cannot_leave_float_confirmed_during_read(self):
+        self.approve(1, self.worked.worked_intervals)
+        self.read("confirmed", 0, 2)
+        withdrawn = replace(self.callout, recorded_at=at(9, 8), reason="Float withdrawn")
+
+        def withdraw():
+            new_revision = self.publish(withdrawn, 4)
+            # openHR carries already approved work forward until the manager withdraws it.
+            self.approve(1, self.worked.worked_intervals, revision=new_revision)
+
+        self.change_during_attendance(withdraw)
+        self.assertEqual(self.read("pending", 10, 2).published, self.baseline)
+
+    def test_new_approval_cannot_look_like_an_empty_feed_during_read(self):
+        self.change_during_attendance(lambda: self.approve(1, self.worked.worked_intervals))
+        self.assertEqual(self.read("confirmed", 0, 2).published, self.baseline)
+
+    def test_withdrawn_approval_cannot_leave_float_hours_credited_during_read(self):
+        self.approve(1, self.worked.worked_intervals)
+        self.read("confirmed", 0, 2)
+        self.change_during_attendance(lambda: self.approve(2, self.worked.worked_intervals[:1]))
+        self.assertEqual(self.read("confirmed", 0, 10).published, self.baseline)
+        self.approve(3, self.worked.worked_intervals)
+        self.assertEqual(self.read("confirmed", 0, 2).published, self.baseline)
+
+
 class OpenHRAdapterTest(TestCase):
     def test_interrupted_responses_raise_the_provider_unavailable_error(self):
         client = FrappeClient("http://127.0.0.1", "synthetic-key", "synthetic-secret")
@@ -243,12 +371,7 @@ class OpenHRAdapterTest(TestCase):
 
     def test_t26_workflow_over_loopback_frappe_rest(self):
         resources = TestResources({doctype: {} for doctype in (ROSTER, ATTENDANCE, REQUEST)}, [])
-        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), resources.make_handler()))
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}"
+        url = serve_resources(self, resources)
         run_t26(self, FrappeClient(url, "service", "test"), FrappeClient(url, "manager", "test"))
         posted, = resources.posted_requests
         self.assertEqual(set(posted), {

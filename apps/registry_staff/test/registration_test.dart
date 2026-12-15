@@ -824,6 +824,154 @@ void main() {
     expect(find.text('Stale draft'), findsNothing);
   });
 
+  for (final own in [false, true]) {
+    testWidgets(
+      'PR-07-L97 edits the scheduled coverage version, own review $own',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 2800);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        const start = '2027-01-01';
+        const end = '2027-12-31';
+        Map<String, dynamic> version(String id, String from, String through) =>
+            {
+              'fact_id': 'one-policy',
+              'version_id': id,
+              'effective_on': from,
+              'effective_through': through,
+              'active': true,
+              'values': {
+                'priority': 'primary',
+                'member_id': id,
+                'payer_party_id': 'payer',
+                'subscriber': 'self',
+                'relationship': 'self',
+              },
+            };
+        final current = version(
+          'SYNTHETIC-CURRENT',
+          '2026-01-01',
+          '2026-12-31',
+        );
+        final writes = <Map>[];
+        final api = RegistryApi(
+          MockClient((request) async {
+            final body = (jsonDecode(request.body) as Map)['request'] as Map;
+            expect(body['practice_id'], 'synthetic-practice');
+            if (!request.url.path.endsWith('.read_patient')) {
+              expect(
+                request.url.path,
+                endsWith(own ? '.open_review' : '.change_patient_fact'),
+              );
+              if (own) {
+                expect(body['kind'], 'own_record');
+                expect(body['reason_code'], 'request_coverage_change');
+              }
+              writes.add(own ? body['proposed_action'] as Map : body);
+              return http.Response(
+                '{"message":{"status":"ok","result":{}}}',
+                200,
+              );
+            }
+            expect(body['patient_id'], 'synthetic-patient');
+            return http.Response(
+              jsonEncode({
+                'message': {
+                  'status': 'ok',
+                  'result': {
+                    'patient_id': 'synthetic-patient',
+                    'revision': 'scheduled-revision',
+                    'legal_name': {'single': 'Synthetic'},
+                    'facts_as_of': '2026-12-06',
+                    'staff_actions': [
+                      own ? 'coverage_review_request' : 'coverage_update',
+                    ],
+                    'contacts': {
+                      'phones': [],
+                      'emails': [],
+                      'postal_addresses': [],
+                    },
+                    'coverage_payers': [
+                      {'id': 'payer', 'name': 'Synthetic Payer'},
+                    ],
+                    'coverages': [current],
+                    if (body['include_history'] == true)
+                      'coverage_history': [
+                        current,
+                        {
+                          ...version('SYNTHETIC-OLD', start, end),
+                          'superseded': true,
+                        },
+                        version('SYNTHETIC-SCHEDULED', start, end),
+                      ],
+                  },
+                },
+              }),
+              200,
+            );
+          }),
+          'synthetic-csrf',
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PatientRecord(
+              api: api,
+              practiceId: 'synthetic-practice',
+              patientId: 'synthetic-patient',
+              onAccessLost: () => fail('Unexpected access loss'),
+              onPatientChanged: (_) =>
+                  fail('Coverage is not a demographic edit'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<void> press(String label) async {
+          final button = find.text(label);
+          expect(button, findsOneWidget);
+          await tester.ensureVisible(button);
+          await tester.pumpAndSettle();
+          await tester.tap(button);
+          await tester.pumpAndSettle();
+        }
+
+        await press('Show version history');
+        expect(find.text('Member ID: SYNTHETIC-SCHEDULED'), findsOneWidget);
+        await press(
+          own
+              ? 'Request scheduled coverage correction'
+              : 'Revise scheduled coverage',
+        );
+        Finder field(String label) => find.byWidgetPredicate(
+          (w) => w is TextField && w.decoration?.labelText == label,
+        );
+        expect(
+          tester.widget<TextField>(field('Member ID')).controller?.text,
+          'SYNTHETIC-SCHEDULED',
+        );
+        await tester.enterText(field('Member ID'), 'SYNTHETIC-REVISED');
+        await press(own ? 'Submit coverage for review' : 'Save coverage');
+        final change = writes.single;
+        expect(change['patient_id'], 'synthetic-patient');
+        expect(change['expected_revision'], 'scheduled-revision');
+        expect(change['action'], 'revise');
+        expect(change['fact_id'], 'one-policy');
+        expect(change['effective_on'], start);
+        expect(change['effective_through'], end);
+        expect(change['values']['member_id'], 'SYNTHETIC-REVISED');
+        expect(
+          find.text(own ? 'Request coverage correction' : 'Revise coverage'),
+          findsNothing,
+        );
+        expect(
+          find.text(own ? 'Request coverage end' : 'End coverage'),
+          findsNothing,
+        );
+      },
+    );
+  }
+
   for (final size in [const Size(1200, 1600), const Size(360, 740)]) {
     testWidgets(
       'submits scoped coverage and keeps the form on a priority overlap at $size',

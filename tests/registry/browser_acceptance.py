@@ -1,5 +1,6 @@
 """Exercise the registry UI against the disposable pinned Frappe bench."""
 
+from datetime import date, timedelta
 from hashlib import sha256
 import json
 import os
@@ -531,6 +532,59 @@ def verify_nonself_coverage(browser, patient_id):
     finally:
         context.close()
     print("Registry staff browser passed verified subscriber coverage and same-party restoration.")
+
+    context, page = open_record(REGISTRAR)
+    try:
+        verify_scheduled_coverage(page)
+        assert_no_browser_storage(page)
+    finally:
+        context.close()
+
+
+def verify_scheduled_coverage(page):
+    """PR-07-L97. Correct a scheduled policy while the prior version is in force."""
+    current = click_method(page, "View current record", "read_patient")
+    primary, secondary = current["coverages"]
+    assert primary["values"]["priority"] == "primary"
+    assert primary["values"]["member_id"] == BROWSER_PATIENT_MEMBER_ID
+    start = date.fromisoformat(current["facts_as_of"]) + timedelta(days=30)
+    through = (start + timedelta(days=90)).isoformat()
+    button(page, "Revise coverage").first.click()
+    field(page, "Member ID", "SYNTHETIC-SCHEDULED")
+    field(page, "Effective from (YYYY-MM-DD)", start.isoformat())
+    field(page, "Effective through (optional YYYY-MM-DD)", through)
+    planned = click_method(page, "Save coverage", "change_patient_fact")["fact"]
+    assert planned["fact_id"] == primary["fact_id"]
+    assert planned["version_id"] != primary["version_id"]
+
+    history = click_method(page, "Show history to edit coverage", "read_patient")
+    assert history["coverages"][0]["version_id"] == primary["version_id"]
+    # Only the unchanged secondary policy can still be edited from the current list.
+    expect(button(page, "Revise coverage")).to_have_count(1)
+    expect(button(page, "End coverage")).to_have_count(1)
+    button(page, "Revise scheduled coverage").click()
+    expect(page.get_by_role("textbox", name="Member ID", exact=True)).to_have_value("SYNTHETIC-SCHEDULED")
+    field(page, "Member ID", "SYNTHETIC-CORRECTED")
+    corrected = click_method(page, "Save coverage", "change_patient_fact")["fact"]
+    assert corrected["fact_id"] == planned["fact_id"]
+    assert corrected["version_id"] not in {primary["version_id"], planned["version_id"]}
+    assert corrected["effective_on"] == start.isoformat() and corrected["effective_through"] == through
+    expect(button(page, "Revise scheduled coverage")).to_have_count(1)
+
+    today = click_method(page, "View current record", "read_patient")
+    assert today["coverages"] == [
+        {**primary, "effective_through": (start - timedelta(days=1)).isoformat()}, secondary,
+    ]
+    prior, = (v for v in today["coverage_history"] if v["version_id"] == planned["version_id"])
+    assert prior["superseded"] and prior["values"]["member_id"] == "SYNTHETIC-SCHEDULED"
+    field(page, "As-of date (YYYY-MM-DD)", start.isoformat())
+    future = click_method(page, "View date", "read_patient")
+    assert future["coverages"][0]["version_id"] == corrected["version_id"]
+    assert future["coverages"][0]["values"]["member_id"] == "SYNTHETIC-CORRECTED"
+    assert future["coverages"][1] == secondary
+    expect(button(page, "Revise scheduled coverage")).to_have_count(0)
+    expect(button(page, "Revise coverage")).to_have_count(0)
+    print("Registry staff browser passed scheduled coverage correction and current coverage preservation.")
 
 
 def verify_guarantor_registration(browser):

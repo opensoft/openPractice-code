@@ -49,7 +49,6 @@ class ChargeReconciliationTest(TestCase):
         site.db.get_values.side_effect = self._due
         site.db.exists.return_value = True
         site.get_doc.side_effect = self._document
-        site.get_all.side_effect = self._fact_work
         self.audit = stack.enter_context(patch.object(self.charges, "audit"))
         self.events = {}
         self.audit.record_event.side_effect = self._record
@@ -100,13 +99,6 @@ class ChargeReconciliationTest(TestCase):
         return self.db.execute("""SELECT name FROM `tabRegistry Charge Reconciliation`
             WHERE practice=? AND state=? AND filing_on<=? AND escalated_on IS NULL ORDER BY name""",
             (filters["practice"], filters["state"], filters["filing_on"][1])).fetchall()
-
-    def _fact_work(self, table, *, filters, or_filters, fields):
-        self.assertEqual(table, self.charges.WORK)
-        self.assertEqual(fields, ["name", "patient_a", "patient_b", "audit_event"])
-        return self._sql("""SELECT name, patient_a, patient_b, audit_event FROM `tabRegistry Charge Reconciliation`
-            WHERE practice=? AND state=? AND fact_ref=? AND (patient_a=? OR patient_b=?)""",
-            (filters["practice"], filters["state"], filters["fact_ref"], or_filters["patient_a"], or_filters["patient_b"]), True)
 
     def _record(self, actor, **event):
         key = str(len(self.events))
@@ -252,6 +244,26 @@ class ChargeReconciliationTest(TestCase):
         self.assertTrue(self._prepare("shared"))
         self.assertCountEqual(self.charges.escalate_due(self.actor, "2026-05-01", request_id="due"), rows)
         self.assertEqual(self._work_encounters(), rows)
+
+    def test_fact_retry_uses_current_rows_and_authenticates_the_work_once(self):
+        prior = self._fact("fact")
+        self.audit.read_event_after.reset_mock()
+        sql = self.charges.frappe.db.sql
+        sql.reset_mock()
+        self.assertEqual(self._fact("fact"), prior)
+        self.assertEqual(self.audit.read_event_after.call_count, 1)
+        lookups = [call.args[0] for call in sql.call_args_list if "fact_ref = %s" in call.args[0]]
+        self.assertEqual(len(lookups), 1)
+        self.assertIn("FOR UPDATE", lookups[0])
+
+    def test_fact_lookup_keeps_current_holds_scoped_to_practice_and_patient(self):
+        held = self._fact("fact")
+        self.history["role-b"] = ()
+        self.assertEqual(self._fact("fact", service_on="2026-03-18"), held)
+        self.db.execute("UPDATE `tabRegistry Charge Reconciliation` SET practice='foreign'")
+        self.assertEqual(self._fact("fact"), CLEAR)
+        self.db.execute("UPDATE `tabRegistry Charge Reconciliation` SET practice='clinic',patient_a='other'")
+        self.assertEqual(self._fact("fact"), CLEAR)
 
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):
         self._end()

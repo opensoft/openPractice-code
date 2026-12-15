@@ -254,14 +254,25 @@ def assess_fact(actor, fact, *, tokens, request_id):
     if fact["event"] != "retracted" and not lifecycle.allows_activity(practice, patient_id, service_on):
         return {"status": "patient_inactive", "work_ids": []}
 
-    rows = frappe.get_all(WORK, filters={"practice": practice, "fact_ref": fact_ref, "state": "held"},
-                          or_filters={"patient_a": patient_id, "patient_b": patient_id},
-                          fields=["name", "patient_a", "patient_b", "audit_event"])
-    held = {row.name for row in rows if _held_fact(practice, row)["encounter_ref"] == encounter_ref}
+    held = set()
     for role, kind, threshold in _conflicts(practice, patient, service_on, encounter_ref, filing_on):
         held.add(_record(actor, (patient_id, role), service_on, kind, threshold,
                          tokens=tokens, request_id=request_id, fact_ref=fact_ref, encounter_ref=encounter_ref,
                          target_patient=patient_id))
+    # A request can have a snapshot older than the practice lock. Recheck held rows
+    # with a current read, including facts on other dates. Newly assessed work above
+    # already has a verified encounter, so do not decrypt its audit event twice.
+    rows = frappe.db.sql(
+        """SELECT name, patient_a, patient_b, audit_event
+             FROM `tabRegistry Charge Reconciliation`
+            WHERE practice = %s AND fact_ref = %s AND state = 'held'
+              AND (patient_a = %s OR patient_b = %s)
+            FOR UPDATE""",
+        (practice, fact_ref, patient_id, patient_id), as_dict=True,
+    )
+    for row in rows:
+        if row.name not in held and _held_fact(practice, row)["encounter_ref"] == encounter_ref:
+            held.add(row.name)
     if not held:
         # Reissued facts can have new references after the ledger projection changes.
         # Use the billing gate's saved decisions before returning to finalization.

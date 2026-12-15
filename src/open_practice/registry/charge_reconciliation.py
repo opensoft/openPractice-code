@@ -29,12 +29,18 @@ def _preparation_id(tokens, practice, patient, other, day, kind, encounter):
     return tokens.fingerprint("charge-reconciliation", [practice, first, second, day, kind, source])
 
 
-def _verified_encounter(practice, row, verified):
+def _verified_fact(practice, row, verified):
     """Reuse only authenticated values within this fact assessment."""
     key = practice, row.name, row.audit_event, row.patient_a, row.patient_b
+    if verified is None:
+        return _held_fact(practice, row)
     if key not in verified:
-        verified[key] = _held_fact(practice, row)["encounter_ref"]
+        verified[key] = _held_fact(practice, row)
     return verified[key]
+
+
+def _verified_encounter(practice, row, verified):
+    return _verified_fact(practice, row, verified)["encounter_ref"]
 
 
 def _work_for_update(tokens, practice, first, second, day, kind, fact, encounter, target, verified):
@@ -146,7 +152,7 @@ class BillingHold:
     """Return a generic refusal after the registry commits any new reconciliation work."""
 
 
-def _holds_for_day(practice, patients, day):
+def _holds_for_day(practice, patients, day, *, verified=None):
     """Yield each protected patient, an encounter restriction if any, and the work row."""
     ids = sorted(patients)
     slots = ", ".join(["%s"] * len(ids))
@@ -166,14 +172,14 @@ def _holds_for_day(practice, patients, day):
                 yield patient, None, row
             continue
         # A void/rebill follows its original encounter across corrected service dates.
-        held = _held_fact(practice, row)
+        held = _verified_fact(practice, row, verified)
         target = held["target_patient"]
         if target in pair and target in patients:
             yield target, held["encounter_ref"], row
 
 
-def _persisted_holds(practice, patient_id, day, encounter):
-    for _, specific, work in _holds_for_day(practice, {patient_id}, day):
+def _persisted_holds(practice, patient_id, day, encounter, *, verified=None):
+    for _, specific, work in _holds_for_day(practice, {patient_id}, day, verified=verified):
         if specific is None or specific == encounter:
             yield work
 
@@ -291,7 +297,9 @@ def assess_fact(actor, fact, *, tokens, request_id):
     if not held:
         # Reissued facts can have new references after the ledger projection changes.
         # Use the billing gate's saved decisions before returning to finalization.
-        held.update(row.name for row in _persisted_holds(practice, patient_id, service_on, encounter_ref))
+        held.update(row.name for row in _persisted_holds(
+            practice, patient_id, service_on, encounter_ref, verified=verified,
+        ))
     if held:
         return {"status": "held", "work_ids": sorted(held)}
     return {"status": "pointer_only" if fact["event"] == "retracted" else "normal_finalization", "work_ids": []}

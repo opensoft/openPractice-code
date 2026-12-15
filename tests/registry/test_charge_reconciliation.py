@@ -279,6 +279,14 @@ class ChargeReconciliationTest(TestCase):
             self._fact("E2", encounter_ref="E1", filing_on="2026-04-01")
         self.assertEqual(self.db.total_changes, before)
 
+    def test_retired_encounter_mismatch_is_checked_once_on_fallback(self):
+        self.patients["role-b"].update(active=False, deactivation_reason="duplicate")
+        self._held(self._fact("original", encounter_ref="original", event="corrected"))
+        self.history["role-b"] = ()
+        self.audit.read_event_after.reset_mock()
+        self.assertEqual(self._fact("original", encounter_ref="different"), CLEAR)
+        self.assertEqual(self.audit.read_event_after.call_count, 1)
+
     def test_first_republication_after_split_is_held_until_the_pair_is_released(self):
         self._end()
         held = self._fact("after-split")

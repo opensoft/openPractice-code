@@ -198,6 +198,8 @@ void main() {
       await tester.tap(find.text('Download calendar entry'));
       await tester.pump();
       expect(find.text('Preparing your calendar entry.'), findsOneWidget);
+      // A second press while the pending frame is visible is not a new request.
+      await tester.tap(find.text('Download calendar entry'));
       await tester.pumpAndSettle();
       expect(find.text(message), findsOneWidget);
     }

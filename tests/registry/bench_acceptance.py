@@ -1925,6 +1925,8 @@ if __name__ == PROBE_MODULE:
             audit.verify_practice(practice)
         elif action == "inspect-mistaken-retirement":
             verify_mistaken_retirement(frappe, audit, patient_id)
+        elif action == "inspect-visit-charges":
+            verify_visit_charges(frappe, audit, patient_id)
         elif action == "inspect-duplicate-retirement":
             from open_practice.frappe_session_desk import APPOINTMENT
             from open_practice.registry.dependencies import EVIDENCE
@@ -5269,6 +5271,52 @@ def check_mistaken_retirement(registrar, verifier, link_signer, manager):
     print("PASS: Second reviewer declined retirement, mistaken link ended, both patients active and split protected")
 
 
+def verify_visit_charges(frappe, audit, work):
+    """Check the locked MariaDB reads against synthetic rows only. Roll back the billing fixtures."""
+    from open_practice.registry.duplicate_retirement import _desk_blocker
+    from open_practice.site import registry_binding_fingerprint
+
+    practice = frappe.db.get_value("Registry Practice", {"setup_source": LEGACY_SETUP}, "name", for_update=True)
+    appointment = "OpenPractice Desk Appointment"
+    billing = "OpenPractice Billing Case"
+    batch = "OpenPractice Claim Batch"
+    visit = frappe.db.get_value(appointment, {"registry_patient": VISIT_DUPLICATE, "stage": "wrapped"}, "name")
+    assert visit and _desk_blocker(practice, VISIT_DUPLICATE) == ("uncharged_visit", visit)
+    for table, column in ((appointment, "registry_patient"), (billing, "registry_binding_sha256")):
+        indexes = frappe.db.sql(f"SHOW INDEX FROM `tab{table}`")
+        assert any(row[3] == 1 and row[4] == column for row in indexes), column
+    events = frappe.get_all("Registry Audit Event", filters={"practice": practice}, pluck="metadata")
+    events = [json.loads(item) if isinstance(item, str) else item for item in events]
+    held = [item for item in events if item["action"] == "record_duplicate_work" and work in item["subjects"]]
+    assert len(held) == 4
+    for event in held:
+        source = audit._decrypt_value(practice, event["values"]["after"])["source_evidence"]
+        assert not source[0]["uncharged_visit"] and source[-1]["desk_hold"] == "uncharged_visit"
+        assert len(source[-1]["reference"]) == 64
+    audit.verify_practice(practice)
+    binding = registry_binding_fingerprint(practice, VISIT_DUPLICATE)
+    digest = hashlib.sha256(b"synthetic-visit").hexdigest()
+    frappe.db.savepoint("visit_billing")
+    try:
+        claim = "synthetic-visit-submission"
+        case = "synthetic-visit-case"
+        frappe.get_doc(doctype=billing, name=case, docstatus=1, source_appointment=visit,
+                       registry_binding_sha256=binding, claim_batch=claim).db_insert()
+        assert _desk_blocker(practice, VISIT_DUPLICATE) == ("unbilled_charge", case)
+        frappe.get_doc(doctype=batch, name=claim, docstatus=1, file_sha256=digest,
+                       portal_reference="synthetic", upload_file_sha256="0" * 64).db_insert()
+        assert _desk_blocker(practice, VISIT_DUPLICATE) == ("unbilled_charge", case)
+        frappe.db.set_value(batch, claim, "upload_file_sha256", digest)
+        assert _desk_blocker(practice, VISIT_DUPLICATE) == (None, None)
+        direct = "synthetic-visit-direct"
+        frappe.get_doc(doctype=billing, name=direct, docstatus=1, registry_binding_sha256=binding).db_insert()
+        assert _desk_blocker(practice, VISIT_DUPLICATE) == ("unbilled_charge", direct)
+        assert _desk_blocker(practice, VISIT_STAYING) == (None, None)
+    finally:
+        frappe.db.rollback(save_point="visit_billing")
+    assert _desk_blocker(practice, VISIT_DUPLICATE) == ("uncharged_visit", visit)
+
+
 def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager):
     """PR-15-L412. The desk starts a visit after comparison without refreshing the activity summary."""
     run_audit_fixture(manager, "seed-visit-retirement")
@@ -5300,7 +5348,7 @@ def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager)
     day = {**office, "day": "2025-05-29"}
     site = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
     visit = api_ok(registrar, "book_session", {
-        **day, "patient_id": VISIT_DUPLICATE, "location_id": site, "time": "09:10", "mode": "telemedicine",
+        **day, "patient_id": VISIT_DUPLICATE, "location_id": site, "time": "09:10", "mode": "in-person",
     }, key="synthetic-visit-before-retirement")
     work = None
     for stage in ("scheduled", "available", "ready", "started", "ended"):
@@ -5322,6 +5370,8 @@ def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager)
     assert row["owner_roster"] == "synthetic-registered-practice-roster" and row["due_at"]
     for patient in (VISIT_DUPLICATE, VISIT_STAYING):
         assert api_ok(registrar, "read_patient", {**scope, "patient_id": patient})["active"]
+    run_audit_fixture(manager, "inspect-visit-charges", patient_id=work)
+    print("PASS: MariaDB verified patient indexes, visit holds, charge bindings and matched uploads")
     print("PASS: Uncharged Desk visit blocked a pending retirement from start through wrap-up with one owned hold")
 
 

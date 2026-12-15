@@ -21,6 +21,7 @@ with (
     patch.dict(vars(open_practice)), patch.dict(vars(registry)),
     patch.dict("sys.modules", {"frappe": Mock(), "frappe.utils": Mock()}),
 ):
+    from open_practice.site import registry_binding_fingerprint
     from open_practice.registry.api import v1
     from open_practice.registry import duplicate_retirement as retirement, fact_commands
 
@@ -153,14 +154,15 @@ class DeclineRetirementTest(TestCase):
             CREATE TABLE `tabOpenPractice Desk Appointment`
                 (name PRIMARY KEY, registry_practice, registry_patient, stage);
             CREATE TABLE `tabOpenPractice Billing Case`
-                (name PRIMARY KEY, source_appointment UNIQUE, docstatus, claim_batch);
+                (name PRIMARY KEY, source_appointment UNIQUE, docstatus, claim_batch, registry_binding_sha256);
             CREATE TABLE `tabOpenPractice Claim Batch`
                 (name PRIMARY KEY, docstatus, portal_reference, file_sha256, upload_file_sha256);
         """)
 
         def query(sql, values):
-            self.assertTrue(sql.strip().endswith("FOR UPDATE"))
-            return db.execute(sql.strip().removesuffix("FOR UPDATE").replace("%s", "?"), values).fetchall()
+            query_text = sql.strip().removesuffix(" NOWAIT")
+            self.assertTrue(query_text.endswith("FOR UPDATE"))
+            return db.execute(query_text.removesuffix("FOR UPDATE").replace("%s", "?"), values).fetchall()
 
         self.site.db.sql.side_effect = query
         return db
@@ -181,13 +183,20 @@ class DeclineRetirementTest(TestCase):
                 result = retirement.retire(command, PRACTICE, "sign", tokens=self.tokens)
                 self.assertEqual(result, retirement.RetirementHold("uncharged_visit", "visit-work"))
                 self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+                sources = work.call_args.kwargs["evidence"]
+                self.assertFalse(sources[0]["uncharged_visit"])
+                self.assertEqual(sources[-1], {
+                    "desk_hold": "uncharged_visit",
+                    "reference": self.tokens.fingerprint("duplicate-desk-hold", [PRACTICE, "uncharged_visit", "visit"]),
+                })
         self.site.db.set_value.assert_not_called()
         self.handoff.assert_not_called()
 
     def test_desk_work_clears_only_for_the_submitted_charge(self):
         db = self._desk_activity()
         db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('visit', ?, 'a', 'wrapped')", (PRACTICE,))
-        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('case', 'visit', 0, NULL)")
+        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('case', 'visit', 0, NULL, ?)",
+                   (registry_binding_fingerprint(PRACTICE, "a"),))
 
         def blocker():
             return v1._read_review(TARGET, PRACTICE, "charge")["blocker"]
@@ -218,6 +227,53 @@ class DeclineRetirementTest(TestCase):
         self.evidence.return_value = None
         self.assertEqual(v1._read_review(TARGET, PRACTICE, "unknown")["blocker"], "dependency_unavailable")
 
+
+    def test_approved_charge_without_appointment_holds_an_existing_signature(self):
+        db = self._desk_activity()
+        db.executemany("INSERT INTO `tabOpenPractice Billing Case` VALUES (?, NULL, 1, NULL, ?)", [
+            ("other", registry_binding_fingerprint("outside", "a")),
+            ("staying", registry_binding_fingerprint(PRACTICE, "b")),
+        ])
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "unrelated")["can_decide"])
+        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('direct', NULL, 1, 'batch', ?)",
+                   (registry_binding_fingerprint(PRACTICE, "a"),))
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', 'frozen', 'other')")
+        work = self.override(retirement.effects, "record_duplicate_work", return_value="charge-work")
+        command = {**self.action, "practice_id": PRACTICE, "review_id": "review", "review_revision": "pending",
+                   "comparison": self.detail["comparison"], "confirmed_comparison": True}
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "held")["blocker"], "unbilled_charge")
+        self.assertEqual(retirement.retire(command, PRACTICE, "sign", tokens=self.tokens),
+                         retirement.RetirementHold("unbilled_charge", "charge-work"))
+        self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+        self.assertEqual(work.call_args.kwargs["evidence"][-1]["desk_hold"], "unbilled_charge")
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+        db.execute("UPDATE `tabOpenPractice Claim Batch` SET upload_file_sha256=file_sha256")
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "submitted")["can_decide"])
+
+    def test_another_binding_cannot_clear_a_wrapped_visit(self):
+        db = self._desk_activity()
+        db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('visit', ?, 'a', 'wrapped')", (PRACTICE,))
+        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('case', 'visit', 1, 'batch', ?)",
+                   (registry_binding_fingerprint(PRACTICE, "b"),))
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', 'file', 'file')")
+        self.assertEqual(v1._read_review(TARGET, PRACTICE, "wrong-link")["blocker"], "uncharged_visit")
+
+    def test_contended_billing_check_holds_and_can_retry(self):
+        self.site.QueryTimeoutError = TimeoutError
+        self.site.db.sql.side_effect = [[], TimeoutError()]
+        work = self.override(retirement.effects, "record_duplicate_work", return_value="retry-work")
+        command = {**self.action, "practice_id": PRACTICE, "review_id": "review", "review_revision": "pending",
+                   "comparison": self.detail["comparison"], "confirmed_comparison": True}
+        self.assertEqual(retirement.retire(command, PRACTICE, "sign", tokens=self.tokens),
+                         retirement.RetirementHold("dependency_unavailable", "retry-work"))
+        self.assertEqual(work.call_args.kwargs["owner"], "proposer")
+        for call in self.site.db.sql.call_args_list:
+            self.assertTrue(call.args[0].strip().endswith("FOR UPDATE NOWAIT"))
+        self.site.db.set_value.assert_not_called()
+        self.handoff.assert_not_called()
+        self.site.db.sql.side_effect = None
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "release")["can_decide"])
     def test_booking_later_today_blocks_signature_until_rebooked(self):
         # The reviewer compared the pair in setUp. Scheduling then booked the duplicate.
         rows = [("a", "2026-03-13", "19:10-06:00")]

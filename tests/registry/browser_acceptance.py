@@ -747,6 +747,19 @@ def open_coverage_patient(page):
 
 
 def verify_stale_coverage_rejection(browser, review_id, original):
+    def snapshot():
+        context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
+        try:
+            record = open_coverage_patient(page)
+            assert record["coverages"] == original and record["guarantor"]["relationship"] == "self"
+            history = click_method(page, "Show version history", "read_patient")
+            assert history["revision"] == record["revision"]
+            assert_no_browser_storage(page)
+            return record["revision"], history["coverage_history"]
+        finally:
+            context.close()
+
+    before = snapshot()
     context, page = open_staff(browser, OFFICE_REGISTRAR, from_home=True, office=AUTHORITY_OFFICE)
     try:
         queue = click_method(page, "Coverage reviews", "list_coverage_reviews")
@@ -762,13 +775,7 @@ def verify_stale_coverage_rejection(browser, review_id, original):
     finally:
         context.close()
 
-    context, page = open_staff(browser, AUTHORITY_STAFF, from_home=True, office=AUTHORITY_OFFICE)
-    try:
-        record = open_coverage_patient(page)
-        assert record["coverages"] == original and record["guarantor"]["relationship"] == "self"
-        assert_no_browser_storage(page)
-    finally:
-        context.close()
+    assert snapshot() == before
 
 
 def verify_coverage_review_office(browser):
@@ -812,7 +819,7 @@ def verify_coverage_review_office(browser):
         # Approving the guarantor change below advances the patient revision first.
         button(page, "Request coverage correction").click()
         field(page, "Effective from (YYYY-MM-DD)", "2025-03-03")
-        field(page, "Member ID", "SYNTHETIC-STAFF-REVIEW-8888")
+        field(page, "Member ID", BROWSER_PATIENT_SCHEDULED_MEMBER_ID)
         competing = click_method(page, "Submit coverage for review", "open_review")
         assert competing["status"] == "pending" and competing["route"] == "independent"
         expect(page.locator("flt-semantics").get_by_text("Coverage change sent for review.", exact=True)).to_be_visible()

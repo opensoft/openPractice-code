@@ -15,10 +15,7 @@ Future<Uint8List> _loadFixtureCalendar() async {
     cache: 'no-store',
   );
   final response = await web.window.fetch('/calendar'.toJS, request).toDart;
-  if (!response.ok)
-    throw StateError('Synthetic calendar could not be downloaded.');
-  final bytes = await response.arrayBuffer().toDart;
-  return bytes.toDart.asUint8List();
+  return readCalendarAttachment(response);
 }
 
 void main() {

@@ -181,6 +181,23 @@ class NovitasAcknowledgmentTest(TestCase):
                 result = correlate_acknowledgment(self.outbound, report)
                 self.assertEqual((result.status, result.scope), ("Rejected", scope))
 
+    def test_277ca_refuses_unassigned_status_and_service_lines(self):
+        raw = response_277(self.outbound, summary_counts=True)
+        rejection = b"STC*A7:21*20261126*U~"
+        service = b"SVC*HC:G0008*25*0***1~"
+        trace = f"TRN*2*{self.claim_id}~".encode("ascii")
+        for marker, orphan in (
+            (b"HL*1*", rejection), (b"HL*1*", service),
+            (b"HL*2*", rejection), (b"HL*2*", service),
+            (b"HL*3*", service), (b"HL*4*", service),
+            (trace, rejection), (trace, service), (trace, service + rejection),
+        ):
+            with self.subTest(marker=marker, orphan=orphan):
+                self.assertEqual(raw.count(marker), 1)
+                report = rewrap(self.outbound, raw.replace(marker, orphan + marker))
+                with self.assertRaises(ValueError):
+                    correlate_acknowledgment(self.outbound, report)
+
     def test_277ca_holds_claim_acceptance_with_service_line_rejection(self):
         claims = {self.claim_id}
         invalid = response_277(self.outbound, service_rejected=claims, summary_counts=True)

@@ -402,6 +402,39 @@ class SharedBatchTests(TestCase):
         self.assertEqual(self.t.frozen(), before)
         self.assertEqual(saved, original)
 
+    def test_unassigned_rejection_leaves_the_999_intact_for_a_corrected_report(self):
+        from base64 import b64encode
+        from open_practice.tests.test_novitas_ack import rewrap
+
+        h = self.t.h
+        before = self.t.frozen()
+        raw = desk.response_277(self.outbound, summary_counts=True)
+        trace = f"TRN*2*{self.second.name}~".encode("ascii")
+        orphan = b"SVC*HC:G0008*25*0***1~STC*A7:21*20261126*U~"
+        invalid = rewrap(self.outbound, raw.replace(trace, orphan + trace))
+        with self.assertRaisesRegex(ValueError, "precedes its claim trace"):
+            self.t.acknowledge(self.outbound, report=invalid)
+        saved = h.site.db.get_values.return_value
+        file_report, = deepcopy(saved)
+        self.assertEqual((file_report.report_type, h.batch.file_ack, h.batch.claim_ack, h.batch.portal_result),
+                         ("999", "Accepted", "Pending", "Awaiting acknowledgments"))
+        with self.assertRaises(ValueError):
+            self.results()
+
+        rejected = {self.second.name}
+        corrected = desk.response_277(self.outbound, summary_counts=True, rejected=rejected, service_rejected=rejected)
+        h.batches.record_novitas_acknowledgment(h.batch.name, b64encode(corrected).decode("ascii"))
+        self.t.restart()
+        self.assertEqual(self.results(), {"scope": "claim", "claims": [
+            {"case": DRAFT, "status": "Accepted", "payer_control": None},
+            {"case": self.second.name, "status": "Rejected", "payer_control": None},
+        ]})
+        self.assertEqual(h.batch.portal_result, "Rejected")
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(saved[0], file_report)
+        self.assertEqual(saved[1].report_sha256, sha256(corrected).hexdigest())
+        self.assertEqual(self.t.frozen(), before)
+
     def test_277ca_requires_the_original_pair_transmission_and_both_reports(self):
         h = self.t.h
         saved = self.mixed()

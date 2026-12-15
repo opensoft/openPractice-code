@@ -130,6 +130,7 @@ def _file_status(outbound, report):
 
 def _hierarchy(body):
     levels = {}
+    level = None
     loop = None
     for segment in body:
         if segment[0] == "HL":
@@ -143,6 +144,10 @@ def _hierarchy(body):
                 raise ValueError("The 277CA hierarchy is invalid.")
             loop = []
             levels[number] = (level, loop)
+        elif segment[0] == "STC" and level not in {"21", "19", "PT"}:
+            raise ValueError("The 277CA status has no receiver, provider or patient.")
+        elif segment[0] == "SVC" and level != "PT":
+            raise ValueError("The 277CA service line is outside a patient loop.")
         elif loop is not None:
             loop.append(segment)
     return levels.values()
@@ -270,6 +275,8 @@ def _claim_results(patients, component):
                 trace = segment
                 claim_segments = []
                 service_line = False
+            elif trace is None and segment[0] in {"STC", "SVC"}:
+                raise ValueError("The 277CA patient status or service line precedes its claim trace.")
             elif segment[0] == "SVC":
                 service_line = True
             elif trace is not None and not service_line:

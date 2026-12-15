@@ -1,5 +1,6 @@
 """PR-15. Declining a duplicate never grants permission to change identity."""
 
+import re
 import sqlite3
 from dataclasses import replace
 from datetime import datetime
@@ -150,17 +151,19 @@ class DeclineRetirementTest(TestCase):
     def _desk_activity(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
+        db.create_function("regexp", 2, lambda pattern, value: bool(value and re.fullmatch(pattern, value)))
         db.executescript("""
             CREATE TABLE `tabOpenPractice Desk Appointment`
                 (name PRIMARY KEY, registry_practice, registry_patient, stage);
             CREATE TABLE `tabOpenPractice Billing Case`
                 (name PRIMARY KEY, source_appointment UNIQUE, docstatus, claim_batch, registry_binding_sha256);
             CREATE TABLE `tabOpenPractice Claim Batch`
-                (name PRIMARY KEY, docstatus, portal_reference, file_sha256, upload_file_sha256);
+                (name PRIMARY KEY, docstatus, portal_reference, file_sha256, upload_file_sha256, frozen_billing, phi_snapshot_ref);
         """)
 
         def query(sql, values):
-            query_text = sql.strip().removesuffix(" NOWAIT")
+            # SQLite already compares text case-sensitively. The MariaDB bench checks the locks.
+            query_text = sql.strip().replace("BINARY ", "").removesuffix(" NOWAIT")
             self.assertTrue(query_text.endswith("FOR UPDATE"))
             return db.execute(query_text.removesuffix("FOR UPDATE").replace("%s", "?"), values).fetchall()
 
@@ -205,7 +208,8 @@ class DeclineRetirementTest(TestCase):
         db.execute("UPDATE `tabOpenPractice Billing Case` SET docstatus=1")
         self.assertEqual(blocker(), "unbilled_charge")
         db.execute("UPDATE `tabOpenPractice Billing Case` SET claim_batch='batch'")
-        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, NULL, 'frozen', NULL)")
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, NULL, ?, NULL, '{}', 'ref')",
+                   ("a" * 64,))
         self.assertEqual(blocker(), "unbilled_charge")
         db.execute("UPDATE `tabOpenPractice Claim Batch` SET portal_reference='test', upload_file_sha256='other'")
         self.assertEqual(blocker(), "unbilled_charge")
@@ -237,7 +241,8 @@ class DeclineRetirementTest(TestCase):
         self.assertTrue(v1._read_review(TARGET, PRACTICE, "unrelated")["can_decide"])
         db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('direct', NULL, 1, 'batch', ?)",
                    (registry_binding_fingerprint(PRACTICE, "a"),))
-        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', 'frozen', 'other')")
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', ?, ?, '{}', 'ref')",
+                   ("a" * 64, "b" * 64))
         work = self.override(retirement.effects, "record_duplicate_work", return_value="charge-work")
         command = {**self.action, "practice_id": PRACTICE, "review_id": "review", "review_revision": "pending",
                    "comparison": self.detail["comparison"], "confirmed_comparison": True}
@@ -256,8 +261,27 @@ class DeclineRetirementTest(TestCase):
         db.execute("INSERT INTO `tabOpenPractice Desk Appointment` VALUES ('visit', ?, 'a', 'wrapped')", (PRACTICE,))
         db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('case', 'visit', 1, 'batch', ?)",
                    (registry_binding_fingerprint(PRACTICE, "b"),))
-        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', 'file', 'file')")
+        db.execute("INSERT INTO `tabOpenPractice Claim Batch` VALUES ('batch', 1, 'test', ?, ?, '{}', 'ref')",
+                   ("a" * 64, "a" * 64))
         self.assertEqual(v1._read_review(TARGET, PRACTICE, "wrong-link")["blocker"], "uncharged_visit")
+
+    def test_incomplete_submission_cannot_clear_a_charge(self):
+        db = self._desk_activity()
+        db.execute("INSERT INTO `tabOpenPractice Billing Case` VALUES ('direct', NULL, 1, 'batch', ?)",
+                   (registry_binding_fingerprint(PRACTICE, "a"),))
+        digest = "a" * 64
+        valid = (1, "test", digest, digest, "{}", "snapshot")
+        for index, value in ((0, 0), (1, None), (1, " "), (2, "short"), (2, "g" * 64), (2, "A" * 64),
+                             (3, "A" * 64), (3, "b" * 64), (4, None), (4, ""), (5, None), (5, " ")):
+            with self.subTest(field=index, value=value):
+                row = list(valid)
+                row[index] = value
+                if index == 2:
+                    row[3] = value
+                db.execute("REPLACE INTO `tabOpenPractice Claim Batch` VALUES ('batch', ?, ?, ?, ?, ?, ?)", row)
+                self.assertEqual(v1._read_review(TARGET, PRACTICE, "held")["blocker"], "unbilled_charge")
+        db.execute("REPLACE INTO `tabOpenPractice Claim Batch` VALUES ('batch', ?, ?, ?, ?, ?, ?)", valid)
+        self.assertTrue(v1._read_review(TARGET, PRACTICE, "released")["can_decide"])
 
     def test_contended_billing_check_holds_and_can_retry(self):
         self.site.QueryTimeoutError = TimeoutError

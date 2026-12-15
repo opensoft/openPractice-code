@@ -2684,7 +2684,7 @@ def check_http(base_url, site, sites_path, idle_expiry):
     check_linked_safeguards(registrar, office_staff, role_reader, manager, password)
     retirement_id = check_duplicate_retirement(registrar, office_staff, role_reader, setup_only, manager)
     check_mistaken_retirement(registrar, office_staff, role_reader, manager)
-    check_unfinished_visit_retirement(registrar, office_staff, role_reader, manager)
+    check_unfinished_visit_retirement(registrar, office_staff, role_reader, manager, sites_path)
     check_link_boundary_effects(registrar, role_reader, office_staff, manager)
     check_retired_encounter_charge(registrar, role_reader, manager, retirement_id)
     check_same_person_registration_race(registrar, office_staff, manager, sites_path)
@@ -5307,6 +5307,8 @@ def verify_visit_charges(frappe, audit, work):
                        portal_reference="synthetic", upload_file_sha256="0" * 64).db_insert()
         assert _desk_blocker(practice, VISIT_DUPLICATE) == ("unbilled_charge", case)
         frappe.db.set_value(batch, claim, "upload_file_sha256", digest)
+        assert _desk_blocker(practice, VISIT_DUPLICATE) == ("unbilled_charge", case)
+        frappe.db.set_value(batch, claim, {"frozen_billing": "{}", "phi_snapshot_ref": "synthetic-snapshot"})
         assert _desk_blocker(practice, VISIT_DUPLICATE) == (None, None)
         direct = "synthetic-visit-direct"
         frappe.get_doc(doctype=billing, name=direct, docstatus=1, registry_binding_sha256=binding).db_insert()
@@ -5317,7 +5319,32 @@ def verify_visit_charges(frappe, audit, work):
     assert _desk_blocker(practice, VISIT_DUPLICATE) == ("uncharged_visit", visit)
 
 
-def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager):
+def check_busy_visit_charge(verifier, command, review, sites_path):
+    """A second transaction is writing a direct charge while the reviewer signs."""
+    import frappe
+    from open_practice.site import registry_binding_fingerprint
+
+    frappe.init(site=verifier.site, sites_path=str(Path(sites_path).resolve()))
+    frappe.connect()
+    try:
+        require_disposable_site(frappe)
+        binding = registry_binding_fingerprint(command["practice_id"], VISIT_DUPLICATE)
+        frappe.get_doc(doctype="OpenPractice Billing Case", name="synthetic-visit-busy", docstatus=1,
+                       registry_binding_sha256=binding).db_insert()
+        start = monotonic()
+        held = api_error(verifier, "retire_duplicate", command, status=409, code="dependency_unavailable",
+                         key="synthetic-billing-busy")
+        assert monotonic() - start < 10 and held["work_id"]
+        assert set(held) == {"status", "code", "request_id", "work_id"}
+    finally:
+        frappe.db.rollback()
+        frappe.destroy()
+    released = api_ok(verifier, "read_review", review)
+    assert released["can_decide"] and released["comparison"] and released["review_revision"] == command["review_revision"]
+    print("PASS: Concurrent billing write held retirement without waiting for the writer to commit")
+
+
+def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager, sites_path):
     """PR-15-L412. The desk starts a visit after comparison without refreshing the activity summary."""
     run_audit_fixture(manager, "seed-visit-retirement")
     run_audit_fixture(manager, "visit-retirement-evidence")
@@ -5345,6 +5372,7 @@ def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager)
     command = {**scope, **action, "review_id": opened["review_id"], "confirmed_comparison": True,
                "review_revision": compared["review_revision"], "comparison": compared["comparison"]}
 
+    check_busy_visit_charge(verifier, command, review, sites_path)
     day = {**office, "day": "2025-05-29"}
     site = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
     visit = api_ok(registrar, "book_session", {
@@ -5359,17 +5387,21 @@ def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager)
         if visit["stage"] in ("started", "ended", "wrapped"):
             refused = api_error(verifier, "retire_duplicate", command, status=409, code="uncharged_visit",
                                 key="synthetic-visit-held-" + stage)
+            assert set(refused) == {"status", "code", "request_id", "work_id"}
             work = work or refused["work_id"]
             assert work and refused["work_id"] == work
             held = api_ok(verifier, "read_review", review)
             assert held["blocker"] == "uncharged_visit" and not held["can_decide"] and not held["comparison"]
+            assert "desk_hold" not in json.dumps(held) and visit["appointment_id"] not in json.dumps(held)
     assert visit["stage"] == "wrapped" and visit["ready_for_billing"]
-    assert api_error(registrar, "open_review", draft, status=409, code="uncharged_visit",
-                     key="synthetic-visit-retry")["work_id"] == work
+    retry = api_error(registrar, "open_review", draft, status=409, code="uncharged_visit",
+                      key="synthetic-visit-retry")
+    assert set(retry) == {"status", "code", "request_id", "work_id"} and retry["work_id"] == work
     row, = [item for item in api_ok(registrar, "list_duplicate_work", scope)["items"] if item["work_id"] == work]
     assert row["owner_roster"] == "synthetic-registered-practice-roster" and row["due_at"]
     for patient in (VISIT_DUPLICATE, VISIT_STAYING):
         assert api_ok(registrar, "read_patient", {**scope, "patient_id": patient})["active"]
+    assert "desk_hold" not in json.dumps(row) and visit["appointment_id"] not in json.dumps(row)
     run_audit_fixture(manager, "inspect-visit-charges", patient_id=work)
     print("PASS: MariaDB verified patient indexes, visit holds, charge bindings and matched uploads")
     print("PASS: Uncharged Desk visit blocked a pending retirement from start through wrap-up with one owned hold")

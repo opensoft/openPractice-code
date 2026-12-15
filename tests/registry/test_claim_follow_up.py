@@ -383,6 +383,25 @@ class SharedBatchTests(TestCase):
         self.assertEqual(self.t.frozen(), before)
         self.assertEqual(list(reversed(h.site.db.get_values.return_value)), original)
 
+    def test_reopen_preserves_acceptance_but_withholds_a_number_shared_with_an_ambiguous_case(self):
+        from open_practice.tests.test_novitas_ack import rewrap
+
+        before = self.t.frozen()
+        raw = desk.response_277(self.outbound, summary_counts=True,
+                                payer_controls={DRAFT: "000017X", self.second.name: "000018Y"})
+        report = rewrap(self.outbound, raw.replace(b"REF*1K*000018Y~", b"REF*1K*000018Y~REF*1K*000017X~"))
+        saved = self.t.acknowledge(self.outbound, report=report)
+        original = deepcopy(saved)
+        self.t.restart()
+        self.t.h.site.db.get_values.return_value = list(reversed(saved))
+        for _ in range(2):
+            self.assertEqual(self.results(), {"scope": "claim", "claims": [
+                {"case": DRAFT, "status": "Accepted", "payer_control": None},
+                {"case": self.second.name, "status": "Accepted", "payer_control": None},
+            ]})
+        self.assertEqual(self.t.frozen(), before)
+        self.assertEqual(saved, original)
+
     def test_277ca_requires_the_original_pair_transmission_and_both_reports(self):
         h = self.t.h
         saved = self.mixed()

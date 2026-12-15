@@ -326,6 +326,26 @@ class NovitasAcknowledgmentTest(TestCase):
             self.assertEqual(summary.status, "Accepted")
             self.assertEqual([row.payer_control for row in rows], [None, None])
 
+    def test_a_second_claim_cannot_reuse_one_of_an_ambiguous_claims_controls(self):
+        first = sample_flu_case("60")
+        second = dict(first, name="OPC-000000002")
+        third = dict(first, name="OPC-000000003")
+        outbound = build_test_batch(FLU_SETTINGS, [first, second, third], control_number=121, now=NOW)
+        for ambiguous, single in ((first, second), (second, first)):
+            for extra in ("000017X", "000018Y"):
+                with self.subTest(ambiguous=ambiguous["name"], extra=extra):
+                    raw = response_277(outbound, payer_controls={
+                        ambiguous["name"]: "TEMP", single["name"]: "000017X", third["name"]: "000019Z",
+                    })
+                    refs = f"REF*1K*000017X~REF*1K*{extra}~".encode("ascii")
+                    report = rewrap(outbound, raw.replace(b"REF*1K*TEMP~", refs))
+                    summary, rows = correlate_with_claims(outbound, report)
+                    self.assertEqual((summary.status, summary.report_sha256), ("Accepted", sha256(report).hexdigest()))
+                    self.assertEqual([(r.case, r.status, r.payer_control) for r in rows], [
+                        (first["name"], "Accepted", None), (second["name"], "Accepted", None),
+                        (third["name"], "Accepted", "000019Z"),
+                    ])
+
     def test_aggregate_rejections_and_file_reports_never_invent_individual_claim_outcomes(self):
         for report in (response_ta1(self.outbound), response_999(self.outbound),
                        response_277(self.outbound, receiver_rejection=True),

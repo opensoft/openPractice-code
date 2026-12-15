@@ -252,17 +252,13 @@ def _claim_status(outbound, report):
     _check_claim_counts(provider, {"QA": accepted, "QC": rejected})
     if not claims:
         return "Rejected", scope, ()
-    # A number repeated across cases cannot unambiguously identify one original.
-    controls = Counter(row.payer_control for row in claims.values() if row.payer_control)
-    ordered = tuple(
-        row if not row.payer_control or controls[row.payer_control] == 1 else ClaimResult(row.case, row.status, None)
-        for row in (claims[key] for key in expected)
-    )
+    ordered = tuple(claims[key] for key in expected)
     return ("Rejected" if rejected else "Accepted"), scope, ordered
 
 
 def _claim_results(patients, component):
     claims = {}
+    controls = Counter()
     for patient in patients:
         trace = None
         claim_segments = []
@@ -270,7 +266,7 @@ def _claim_results(patients, component):
         for segment in patient:
             if segment[0] == "TRN":
                 if trace is not None:
-                    _record_claim(claims, trace, claim_segments, component, service_line=service_line)
+                    _record_claim(claims, controls, trace, claim_segments, component, service_line=service_line)
                 trace = segment
                 claim_segments = []
                 service_line = False
@@ -280,26 +276,34 @@ def _claim_results(patients, component):
                 claim_segments.append(segment)
         if trace is None:
             raise ValueError("The 277CA patient loop is missing a claim trace.")
-        _record_claim(claims, trace, claim_segments, component, service_line=service_line)
+        _record_claim(claims, controls, trace, claim_segments, component, service_line=service_line)
+    for key, row in claims.items():
+        if row.payer_control and controls[row.payer_control] > 1:
+            claims[key] = ClaimResult(row.case, row.status, None)
     return claims
 
 
-def _record_claim(claims, trace, details, component, *, service_line):
+def _record_claim(claims, controls, trace, details, component, *, service_line):
     if len(trace) < 3 or trace[1] != "2" or not trace[2] or trace[2] in claims:
         raise ValueError("The 277CA claim trace is missing or duplicated.")
     status = _action(details, component, claim=True)
     # Loop 2220D identifies a service-line rejection that caused the claim to reject.
     if service_line and status == "Accepted":
         raise ValueError("The 277CA service-line rejection conflicts with claim acceptance.")
-    control = _payer_control(details) if status == "Accepted" else None
+    control = None
+    if status == "Accepted":
+        # Count references before filtering. A claim with multiple 1K values
+        # still makes each of those numbers ambiguous on another claim.
+        refs = [(i, row) for i, row in enumerate(details) if row[:2] == ["REF", "1K"]]
+        controls.update(row[2] for _, row in refs if len(row) >= 3)
+        control = _payer_control(details, refs)
     claims[trace[2]] = ClaimResult(trace[2], status, control)
 
 
-def _payer_control(details):
+def _payer_control(details, refs):
     # Restrict display to simple alphanumeric values so no interchange separator
     # can become part of a number. Other formats stay in the original report.
     # X214 loop 2200D only. Never substitute a TRN, intermediary ID or line reference.
-    refs = [(i, row) for i, row in enumerate(details) if row[:2] == ["REF", "1K"]]
     if len(refs) != 1:
         return None
     position, row = refs[0]

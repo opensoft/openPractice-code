@@ -141,7 +141,7 @@ class _PatientRecordState extends State<PatientRecord> {
   String? subscriberEvidence;
   String? guarantorEvidence;
   String? pendingKey;
-  final _correctionKeys = <String, String>{};
+  ({Record request, String key})? _pendingCorrection;
   bool includeVersions = false;
   bool showPatientCommunication = false;
   bool busy = true;
@@ -169,7 +169,7 @@ class _PatientRecordState extends State<PatientRecord> {
 
   void _clearAccess() {
     accessLost = true;
-    _correctionKeys.clear();
+    _pendingCorrection = null;
     subscriberEvidence = null;
     guarantorEvidence = null;
     record = null;
@@ -230,7 +230,6 @@ class _PatientRecordState extends State<PatientRecord> {
     });
     if (!mounted) return;
     setState(() {
-      _correctionKeys.clear();
       record = result;
       guarantorDetails = null;
       guarantorInstructions = null;
@@ -240,7 +239,8 @@ class _PatientRecordState extends State<PatientRecord> {
       heldContacts = null;
       asOf = day;
       includeVersions = versions;
-      stale = false;
+      // Refresh can remove a committed decision from the queue before its reply arrives.
+      stale = _pendingCorrection != null;
       offerLifecycleReview = false;
       editor = null;
       date.text = day ?? result['facts_as_of'] as String;
@@ -1422,31 +1422,50 @@ class _PatientRecordState extends State<PatientRecord> {
 
   Future<void> _decideCorrection(Record decision) async {
     if (busy || editor != null || !_can('ehr_correction')) return;
+    await _sendCorrection((
+      request: {..._subject, ...decision},
+      key: newRequestKey(),
+    ));
+  }
+
+  Future<void> _sendCorrection(({Record request, String key}) command) async {
+    if (busy || accessLost) return;
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
     await _operate(() async {
       setState(() => savedMessage = null);
-      if (decision['outcome'] == 'applied') {
+      final outcome = command.request['outcome'];
+      if (outcome == 'applied') {
         widget.onRecordWriteStarted?.call(affectsIdentity: true);
       }
-      final request = {..._subject, ...decision};
-      final intent = jsonEncode(request);
-      final result = await widget.api.call(
-        'decide_ehr_correction',
-        request,
-        idempotencyKey: _correctionKeys.putIfAbsent(intent, newRequestKey),
-      );
-      if (result['outcome'] != decision['outcome']) {
-        throw const RegistryFailure('Reload the record to check the decision.');
+      try {
+        final result = await widget.api.call(
+          'decide_ehr_correction',
+          command.request,
+          idempotencyKey: command.key,
+        );
+        if (result['outcome'] != outcome) {
+          throw const RegistryFailure('Check the original decision.');
+        }
+      } on RegistryFailure catch (failure) {
+        if (!mounted) rethrow;
+        final uncertain =
+            failure.code == null ||
+            failure.code == 'outcome_indeterminate' ||
+            failure.code == 'temporarily_unavailable';
+        _pendingCorrection = uncertain && !failure.accessLost ? command : null;
+        stale = true;
+        rethrow;
       }
       if (!mounted) return;
       setState(() {
-        savedMessage = result['outcome'] == 'applied'
+        _pendingCorrection = null;
+        savedMessage = outcome == 'applied'
             ? 'Correction applied. EHR update queued.'
             : 'Correction declined. Patient details unchanged.';
         stale = true;
       });
       await _load(null, includeVersions);
-      if (mounted && result['outcome'] == 'applied') {
+      if (mounted && outcome == 'applied') {
         widget.onPatientChanged(record!);
       }
     });
@@ -2018,6 +2037,17 @@ class _PatientRecordState extends State<PatientRecord> {
               ),
             if (conflictSummary != null)
               Semantics(liveRegion: true, child: Text(conflictSummary!)),
+            if (_pendingCorrection case final command?) ...[
+              Text(
+                command.request['outcome'] == 'applied'
+                    ? 'The update is unconfirmed. Retry to recover the result.'
+                    : 'The decline is unconfirmed. Retry to recover the result.',
+              ),
+              FilledButton(
+                onPressed: busy ? null : () => _sendCorrection(command),
+                child: const Text('Retry original decision'),
+              ),
+            ],
             if (!accessLost && !busy && (record == null || stale))
               TextButton(
                 onPressed: () => _view(asOf, includeVersions),

@@ -229,6 +229,55 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
 }
 
 void main() {
+  testWidgets(
+    'a wrapped telemedicine visit explains the flu hold after reload',
+    (tester) async {
+      final api = testApi((method, payload, _) {
+        if (method != 'list_sessions')
+          return patientSearch(method, scheduling: true);
+        return ok({
+          'locations': [
+            {'location_id': 'room', 'label': 'Main office'},
+          ],
+          'providers': [
+            {'provider_id': 'p1', 'label': 'Alex Example'},
+          ],
+          'sessions': [
+            {
+              'appointment_id': 'tele-visit',
+              'patient_id': patient,
+              'provider_id': 'p1',
+              'location_id': 'room',
+              'day': payload['day'],
+              'time': '09:15',
+              'mode': 'telemedicine',
+              'stage': 'wrapped',
+              'ready_for_billing': false,
+              'billing_check_required': true,
+              'billing_hold': 'flu_in_person_required',
+            },
+          ],
+        });
+      });
+      await searchAndPick(tester, api);
+      for (var attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await tap(tester, 'Load sessions');
+        expect(find.text('Wrapped up · Billing on hold'), findsOneWidget);
+        expect(
+          find.textContaining(
+            RegExp(
+              r'Flu test claims require an in-person visit.*09:15.*Alex Example',
+              dotAll: true,
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('Ready for billing'), findsNothing);
+        expect(find.text('Prepare flu test claim'), findsNothing);
+        expect(find.text('Review billing case'), findsNothing);
+      }
+    },
+  );
   testWidgets('booking requires a current clinician and preserves old visits', (
     tester,
   ) async {

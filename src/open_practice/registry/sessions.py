@@ -368,15 +368,25 @@ def list_sessions(payload, practice, request_id):
 
 
 def _apply_billing_status(sessions, practice, office):
-    wrapped = [row for row in sessions if row["stage"] == "wrapped" and row["mode"] == "in-person"]
+    # A completed session and an eligible flu claim are separate decisions.
+    # Use the configured practice only, without looking up any chart or subscriber.
+    config = frappe.conf.get("open_practice_novitas_registry")
+    configured = isinstance(config, dict) and config.get("practice_id") == practice
+    wrapped = []
+    for row in sessions:
+        if row["stage"] != "wrapped":
+            continue
+        if row["mode"] == "in-person":
+            wrapped.append(row)
+        elif row["mode"] == "telemedicine" and configured and frappe.conf.get("open_practice_novitas_test") == 1:
+            row.update(ready_for_billing=False, billing_check_required=True, billing_hold="flu_in_person_required")
     if not wrapped:
         return
     signed = "ehr_exchange" in frappe.conf
     subscribers = registry_mock_subscribers(practice) if not signed or signed_visits.enabled(frappe.conf) else {}
     if not subscribers or not _can_read_patient(practice, office):
         # Scheduling alone grants no chart read. Do not disclose which visits have a link.
-        config = frappe.conf.get("open_practice_novitas_registry")
-        if isinstance(config, dict) and config.get("practice_id") == practice:
+        if configured:
             for row in wrapped:
                 row.update(ready_for_billing=False, billing_check_required=True)
         return

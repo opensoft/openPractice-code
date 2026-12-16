@@ -104,6 +104,34 @@ class SignedHandoffTest(TestCase):
         with patch.object(sessions, "_clinicians", return_value=[]):
             return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
 
+    def test_telemedicine_wrap_explains_flu_hold_without_disclosing_chart_or_subscriber_state(self):
+        self.visit.mode = "telemedicine"
+        self.visit.registry_provider = "synthetic-provider"
+        with patch.object(sessions, "registry_mock_subscribers", side_effect=AssertionError("subscriber lookup")):
+            for row in (self.wrap(), self.reload_visit()):
+                self.assertEqual(row["stage"], "wrapped")
+                self.assertEqual(row["provider_id"], self.visit.registry_provider)
+                self.assertFalse(row["ready_for_billing"])
+                self.assertTrue(row["billing_check_required"])
+                self.assertEqual(row["billing_hold"], "flu_in_person_required")
+                for key in ("can_prepare_mock_billing", "billing_case_id", "filing_clock", "documentation_hold"):
+                    self.assertNotIn(key, row)
+        with self.assertRaises(ApiFault) as held:
+            sessions.prepare_mock_billing(self.selected, "clinic", "cannot-prepare")
+        self.assertEqual(held.exception.status, 409)
+        self.assertIsNone(self.case)
+        self.roster.assert_not_called()
+
+    def test_telemedicine_status_is_specific_to_the_active_test_practice(self):
+        self.visit.mode = "telemedicine"
+        self.wrap()
+        for settings in ({"open_practice_novitas_registry": {"practice_id": "other"}},
+                         {"open_practice_novitas_test": 0}, {"open_practice_novitas_registry": None}):
+            with self.subTest(settings=settings), patch.dict(self.site.conf, settings):
+                row = self.reload_visit()
+                self.assertTrue(row["ready_for_billing"])
+                self.assertNotIn("billing_hold", row)
+
     def test_exchange_blocks_registry_rehearsal_including_a_stale_prepare_request(self):
         self.site.conf["open_practice_mock_unsigned_encounters"] = []
         self.wrap()
@@ -162,7 +190,8 @@ class SignedHandoffTest(TestCase):
         self.assertTrue({"clinic", self.visit.day, "patient-1", "patient-97"} <= set(args))
         self.assertTrue({"patient-0", "patient-98", "patient-99"}.isdisjoint(args))
         self.assertEqual(rows[0]["documentation_hold"], {"status": "unsigned"})
-        self.assertEqual([i for i, row in enumerate(rows) if row.get("billing_check_required")], [2, 3])
+        self.assertEqual([i for i, row in enumerate(rows) if row.get("billing_check_required")], [2, 3, 99])
+        self.assertEqual(rows[99]["billing_hold"], "flu_in_person_required")
         self.assertEqual(sum(bool(row.get("can_prepare_mock_billing")) for row in rows), 95)
         self.check_charge.assert_not_called()
 

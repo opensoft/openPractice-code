@@ -843,6 +843,16 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final details =
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
         " · ${locationName ?? 'Saved location'}$procedureLabel$visitLabel\n$providerLabel";
+    if (visit['billing_hold'] == 'flu_in_person_required') {
+      return Card(
+        child: ListTile(
+          title: const Text('Wrapped up · Billing on hold'),
+          subtitle: Text(
+            'Flu test claims require an in-person visit.\n$details',
+          ),
+        ),
+      );
+    }
     final hold = visit['documentation_hold'] as Record?;
     final clock = visit['filing_clock'] as Record?;
     if (hold == null && clock == null) {

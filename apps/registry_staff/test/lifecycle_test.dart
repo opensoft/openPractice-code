@@ -43,7 +43,11 @@ http.Response refused(String code, {int status = 409}) => http.Response(
   status,
 );
 
-Future<void> openPatient(WidgetTester tester, RegistryApi api) async {
+Future<void> openPatient(
+  WidgetTester tester,
+  RegistryApi api, {
+  bool settle = true,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: PatientRecord(
@@ -55,7 +59,7 @@ Future<void> openPatient(WidgetTester tester, RegistryApi api) async {
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
 Future<void> openReviews(WidgetTester tester, RegistryApi api) async {
@@ -1000,46 +1004,68 @@ void main() {
     });
   }
 
-  testWidgets('correction retry survives Back during a pending decline', (
-    tester,
-  ) async {
-    final pending = Completer<http.Response>();
-    final writes = <Record>[];
-    final keys = <String?>[];
-    final api = testApi((method, payload, key) {
-      if (method == 'read_patient') {
-        return ok(
-          writes.isEmpty ? correctionRecord() : patientRecord(true, []),
+  for (final reply in ['early failure', 'late failure', 'late success']) {
+    testWidgets('correction survives Back with $reply', (tester) async {
+      final pending = Completer<http.Response>();
+      final writes = <Record>[];
+      final keys = <String?>[];
+      final api = testApi((method, payload, key) {
+        if (method == 'read_patient') {
+          return ok(
+            !pending.isCompleted
+                ? correctionRecord()
+                : patientRecord(true, ['deactivate']),
+          );
+        }
+        expect(method, 'decide_ehr_correction');
+        writes.add(payload);
+        keys.add(key);
+        if (writes.length == 1) return pending.future;
+        return ok({'outcome': 'declined'});
+      });
+      await openPatient(tester, api);
+      await tap(tester, 'Decline');
+      await tap(tester, 'Reason for declining');
+      await tester.tap(find.text('Insufficient evidence').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm decline'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(keys, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      final failure = refused('outcome_indeterminate', status: 503);
+      if (reply == 'early failure') {
+        pending.complete(failure);
+        await tester.pumpAndSettle();
+        await openPatient(tester, api);
+      } else {
+        await openPatient(tester, api, settle: false);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Retry original decision'), findsNothing);
+        expect(find.text('Decline'), findsNothing);
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        pending.complete(
+          reply == 'late success' ? ok({'outcome': 'declined'}) : failure,
         );
+        await tester.pumpAndSettle();
+        if (reply == 'late success') {
+          expect(writes, hasLength(1));
+          expect(find.text('Retry original decision'), findsNothing);
+          await tap(tester, 'Deactivate patient');
+          expect(find.text('Confirm deactivation'), findsOneWidget);
+          return;
+        }
       }
-      expect(method, 'decide_ehr_correction');
-      writes.add(payload);
-      keys.add(key);
-      if (writes.length == 1) return pending.future;
-      return ok({'outcome': 'declined'});
+      await tester.tap(find.text('Retry original decision'));
+      await tester.pumpAndSettle();
+      expect(writes, hasLength(2));
+      expect(keys.first, isNotEmpty);
+      expect(keys.last, keys.first);
+      expect(writes.last, writes.first);
+      expect(find.textContaining('Correction declined.'), findsOneWidget);
+      expect(find.text('Retry original decision'), findsNothing);
     });
-    await openPatient(tester, api);
-    await tap(tester, 'Decline');
-    await tap(tester, 'Reason for declining');
-    await tester.tap(find.text('Insufficient evidence').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Confirm decline'));
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(keys, hasLength(1));
-    await tester.pumpWidget(const SizedBox.shrink());
-    pending.complete(refused('outcome_indeterminate', status: 503));
-    await tester.pumpAndSettle();
-    await openPatient(tester, api);
-    await tester.tap(find.text('Retry original decision'));
-    await tester.pumpAndSettle();
-    expect(writes, hasLength(2));
-    expect(keys.first, isNotEmpty);
-    expect(keys.last, keys.first);
-    expect(writes.last, writes.first);
-    expect(find.textContaining('Correction declined.'), findsOneWidget);
-    expect(find.text('Retry original decision'), findsNothing);
-  });
+  }
 
   test(
     'a correction retry is scoped to the patient and ends on access loss',

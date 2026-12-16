@@ -219,6 +219,16 @@ class _PatientRecordState extends State<PatientRecord> {
     bool versions, {
     bool? includeCommunication,
   }) async {
+    // A previous route may still be sending a correction. Read the current
+    // record only after its reply, timeout, or access failure.
+    final sending = widget.api.correctionInFlight(
+      widget.practiceId,
+      widget.patientId,
+    );
+    if (sending != null) {
+      await sending;
+      if (!mounted) return;
+    }
     final result = await widget.api.call('read_patient', {
       ..._subject,
       'include_staff_actions': true,
@@ -2033,7 +2043,12 @@ class _PatientRecordState extends State<PatientRecord> {
                     : 'The decline is unconfirmed. Retry to recover the result.',
               ),
               FilledButton(
-                onPressed: busy ? null : () => _sendCorrection(command),
+                onPressed: busy
+                    ? null
+                    : () {
+                        if (_pendingCorrection == command)
+                          _sendCorrection(command);
+                      },
                 child: const Text('Retry original decision'),
               ),
             ],

@@ -57,9 +57,15 @@ class RegistryApi {
   // A response may arrive after the patient route has closed. Only this
   // signed-in client may resume the original request for that patient.
   final _corrections = <(String, String), CorrectionCommand>{};
+  final _sending = <(String, String), Completer<void>>{};
 
-  CorrectionCommand? pendingCorrection(String practice, String patient) =>
-      _corrections[(practice, patient)];
+  Future<void>? correctionInFlight(String practice, String patient) =>
+      _sending[(practice, patient)]?.future;
+
+  CorrectionCommand? pendingCorrection(String practice, String patient) {
+    final scope = (practice, patient);
+    return _sending.containsKey(scope) ? null : _corrections[scope];
+  }
 
   Future<void> sendCorrection(CorrectionCommand command) async {
     if (_ended) throw _accessEnded;
@@ -69,9 +75,11 @@ class RegistryApi {
       request['patient_id'] as String,
     );
     final pending = _corrections[scope];
-    if (pending != null && pending != command) {
+    if (_sending.containsKey(scope) ||
+        (pending != null && pending != command)) {
       throw const RegistryFailure('Check the original decision.');
     }
+    _sending[scope] = Completer<void>();
     _corrections[scope] = command;
     try {
       final result = await call(
@@ -82,6 +90,7 @@ class RegistryApi {
       if (result['outcome'] != request['outcome']) {
         throw const RegistryFailure('Check the original decision.');
       }
+      _corrections.remove(scope);
     } on RegistryFailure catch (failure) {
       if (!failure.accessLost &&
           (failure.code == null ||
@@ -89,10 +98,11 @@ class RegistryApi {
               failure.code == 'temporarily_unavailable')) {
         rethrow;
       }
-      if (_corrections[scope] == command) _corrections.remove(scope);
+      _corrections.remove(scope);
       rethrow;
+    } finally {
+      _sending.remove(scope)!.complete();
     }
-    if (_corrections[scope] == command) _corrections.remove(scope);
   }
 
   Future<Map<String, dynamic>> call(

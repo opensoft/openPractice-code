@@ -950,22 +950,29 @@ void main() {
     );
   }
 
-  testWidgets('correction retries bind a key to each confirmed decision', (
-    tester,
-  ) async {
-    final keys = <String?>[];
-    final outcomes = <String>[];
-    final api = testApi((method, payload, key) {
-      if (method == 'read_patient') {
-        return ok(correctionRecord());
-      }
-      expect(method, 'decide_ehr_correction');
-      keys.add(key);
-      outcomes.add(payload['outcome'] as String);
-      return refused('outcome_indeterminate', status: 503);
-    });
-    await openPatient(tester, api);
-    for (final apply in [true, true, false, false]) {
+  for (final apply in [true, false]) {
+    final decision = apply ? 'applied' : 'declined';
+    testWidgets('retry the $decision correction after a lost checkpoint', (
+      tester,
+    ) async {
+      final keys = <String?>[];
+      final requests = <Record>[];
+      final api = testApi((method, payload, key) {
+        if (method == 'read_patient') {
+          // The committed decision has already left the pending queue.
+          return ok(
+            requests.isEmpty ? correctionRecord() : patientRecord(true, []),
+          );
+        }
+        expect(method, 'decide_ehr_correction');
+        keys.add(key);
+        requests.add(payload);
+        if (requests.length == 1) {
+          return refused('outcome_indeterminate', status: 503);
+        }
+        return ok({'outcome': decision});
+      });
+      await openPatient(tester, api);
       if (apply) {
         await tap(tester, 'Apply correction');
       } else {
@@ -976,14 +983,21 @@ void main() {
       }
       await tap(tester, apply ? 'Confirm update' : 'Confirm decline');
       expect(find.textContaining('pending verification'), findsOneWidget);
-    }
-    expect(outcomes, ['applied', 'applied', 'declined', 'declined']);
-    expect(keys, everyElement(isNotNull));
-    expect(keys.first, isNotEmpty);
-    expect(keys[0], keys[1]);
-    expect(keys[2], keys[3]);
-    expect(keys[0], isNot(keys[2]));
-  });
+      expect(find.text('Decline'), findsNothing);
+      expect(find.text('Apply correction'), findsNothing);
+      await tap(tester, 'Reload patient record');
+      expect(keys, hasLength(1));
+      await tap(tester, 'Retry original decision');
+      expect(requests, hasLength(2));
+      expect(keys.first, isNotNull);
+      expect(keys.first, isNotEmpty);
+      expect(keys.last, keys.first);
+      expect(requests.first['outcome'], decision);
+      expect(requests.last, requests.first);
+      expect(find.text('Retry original decision'), findsNothing);
+      expect(find.textContaining('Correction $decision.'), findsOneWidget);
+    });
+  }
 
   for (final route in ['patient', 'lifecycle', 'decline']) {
     testWidgets(

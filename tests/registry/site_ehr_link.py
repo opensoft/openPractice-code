@@ -1418,6 +1418,15 @@ def _correction_site(options, patient, uid, staff, report):
         assert queued["state"] == "applied" and len(updates) == len(prior) + 1
         _post(decide, dict(command, comparison="other"), key=decision_key, fail="idempotency_conflict")
         _post(decide, command, key=decision_key, user=cover_user, fail="stale_revision")
+        actor_grant = frappe.db.get_value("Registry Staff Grant", {
+            "roster_binding": staff, "office": route.office_id, "capability": "patient.ehr.review",
+        }, "name")
+        assert actor_grant
+        frappe.db.set_value("Registry Staff Grant", actor_grant, "active", 0)
+        frappe.db.commit()
+        _post(decide, command, key=decision_key, fail="permission_denied")
+        frappe.db.set_value("Registry Staff Grant", actor_grant, "active", 1)
+        frappe.db.commit()
         assert _post(decide, command, key=decision_key) == dict(outcome="applied")
         assert audit.verify_practice(practice) == before + 4
         assert saved(key) == queued and _outbound(uid) == updates
@@ -1455,6 +1464,11 @@ def _correction_site(options, patient, uid, staff, report):
         _notice_query_plan(applied)
         # No further send while a new hold is outstanding.
         ticket = hold("1990-04-11")
+        before_hold_retry = audit.verify_practice(practice)
+        frappe.db.rollback()
+        _post(decide, command, key=decision_key, fail="stale_revision")
+        assert audit.verify_practice(practice) == before_hold_retry and saved(key)["delivery"] == "queued"
+        frappe.db.rollback()
         with patch.object(peer, "accept", side_effect=AssertionError):
             assert worker().drain(limit=1) == []
             assert worker().deliver(mid) == "skipped"

@@ -987,7 +987,8 @@ void main() {
       expect(find.text('Apply correction'), findsNothing);
       await tap(tester, 'Reload patient record');
       expect(keys, hasLength(1));
-      await tap(tester, 'Retry original decision');
+      await tester.tap(find.text('Retry original decision'));
+      await tester.pumpAndSettle();
       expect(requests, hasLength(2));
       expect(keys.first, isNotNull);
       expect(keys.first, isNotEmpty);
@@ -998,6 +999,80 @@ void main() {
       expect(find.textContaining('Correction $decision.'), findsOneWidget);
     });
   }
+
+  testWidgets('correction retry survives Back during a pending decline', (
+    tester,
+  ) async {
+    final pending = Completer<http.Response>();
+    final writes = <Record>[];
+    final keys = <String?>[];
+    final api = testApi((method, payload, key) {
+      if (method == 'read_patient') {
+        return ok(
+          writes.isEmpty ? correctionRecord() : patientRecord(true, []),
+        );
+      }
+      expect(method, 'decide_ehr_correction');
+      writes.add(payload);
+      keys.add(key);
+      if (writes.length == 1) return pending.future;
+      return ok({'outcome': 'declined'});
+    });
+    await openPatient(tester, api);
+    await tap(tester, 'Decline');
+    await tap(tester, 'Reason for declining');
+    await tester.tap(find.text('Insufficient evidence').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm decline'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(keys, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    pending.complete(refused('outcome_indeterminate', status: 503));
+    await tester.pumpAndSettle();
+    await openPatient(tester, api);
+    await tester.tap(find.text('Retry original decision'));
+    await tester.pumpAndSettle();
+    expect(writes, hasLength(2));
+    expect(keys.first, isNotEmpty);
+    expect(keys.last, keys.first);
+    expect(writes.last, writes.first);
+    expect(find.textContaining('Correction declined.'), findsOneWidget);
+    expect(find.text('Retry original decision'), findsNothing);
+  });
+
+  test(
+    'a correction retry is scoped to the patient and ends on access loss',
+    () async {
+      final api = testApi((method, payload, _) {
+        return method == 'decide_ehr_correction'
+            ? refused('outcome_indeterminate', status: 503)
+            : refused('permission_denied', status: 403);
+      });
+      final command = (
+        request: <String, dynamic>{
+          'practice_id': practice,
+          'patient_id': patient,
+          'work_id': 'item',
+          'comparison': 'ticket',
+          'outcome': 'applied',
+        },
+        key: newRequestKey(),
+      );
+      await expectLater(
+        api.sendCorrection(command),
+        throwsA(isA<RegistryFailure>()),
+      );
+      expect(api.pendingCorrection(practice, patient), command);
+      expect(api.pendingCorrection('another', patient), isNull);
+      expect(api.pendingCorrection(practice, 'another'), isNull);
+      await expectLater(
+        api.call('read_patient', {}),
+        throwsA(isA<RegistryFailure>()),
+      );
+      expect(api.pendingCorrection(practice, patient), isNull);
+    },
+  );
 
   for (final route in ['patient', 'lifecycle', 'decline']) {
     testWidgets(

@@ -141,7 +141,8 @@ class _PatientRecordState extends State<PatientRecord> {
   String? subscriberEvidence;
   String? guarantorEvidence;
   String? pendingKey;
-  ({Record request, String key})? _pendingCorrection;
+  CorrectionCommand? get _pendingCorrection =>
+      widget.api.pendingCorrection(widget.practiceId, widget.patientId);
   bool includeVersions = false;
   bool showPatientCommunication = false;
   bool busy = true;
@@ -169,7 +170,6 @@ class _PatientRecordState extends State<PatientRecord> {
 
   void _clearAccess() {
     accessLost = true;
-    _pendingCorrection = null;
     subscriberEvidence = null;
     guarantorEvidence = null;
     record = null;
@@ -251,6 +251,9 @@ class _PatientRecordState extends State<PatientRecord> {
     if (day != null && !validRecordDate(day)) {
       setState(() => error = 'Enter an as-of date in YYYY-MM-DD format.');
       return;
+    }
+    if (_pendingCorrection != null && recordScroll.hasClients) {
+      recordScroll.jumpTo(0);
     }
     _operate(() => _load(day, versions));
   }
@@ -1423,12 +1426,12 @@ class _PatientRecordState extends State<PatientRecord> {
   Future<void> _decideCorrection(Record decision) async {
     if (busy || editor != null || !_can('ehr_correction')) return;
     await _sendCorrection((
-      request: {..._subject, ...decision},
+      request: Map<String, dynamic>.unmodifiable({..._subject, ...decision}),
       key: newRequestKey(),
     ));
   }
 
-  Future<void> _sendCorrection(({Record request, String key}) command) async {
+  Future<void> _sendCorrection(CorrectionCommand command) async {
     if (busy || accessLost) return;
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
     await _operate(() async {
@@ -1438,27 +1441,13 @@ class _PatientRecordState extends State<PatientRecord> {
         widget.onRecordWriteStarted?.call(affectsIdentity: true);
       }
       try {
-        final result = await widget.api.call(
-          'decide_ehr_correction',
-          command.request,
-          idempotencyKey: command.key,
-        );
-        if (result['outcome'] != outcome) {
-          throw const RegistryFailure('Check the original decision.');
-        }
-      } on RegistryFailure catch (failure) {
-        if (!mounted) rethrow;
-        final uncertain =
-            failure.code == null ||
-            failure.code == 'outcome_indeterminate' ||
-            failure.code == 'temporarily_unavailable';
-        _pendingCorrection = uncertain && !failure.accessLost ? command : null;
-        stale = true;
+        await widget.api.sendCorrection(command);
+      } on RegistryFailure {
+        if (mounted) stale = true;
         rethrow;
       }
       if (!mounted) return;
       setState(() {
-        _pendingCorrection = null;
         savedMessage = outcome == 'applied'
             ? 'Correction applied. EHR update queued.'
             : 'Correction declined. Patient details unchanged.';
@@ -2037,7 +2026,7 @@ class _PatientRecordState extends State<PatientRecord> {
               ),
             if (conflictSummary != null)
               Semantics(liveRegion: true, child: Text(conflictSummary!)),
-            if (_pendingCorrection case final command?) ...[
+            if (_pendingCorrection case final command? when record != null) ...[
               Text(
                 command.request['outcome'] == 'applied'
                     ? 'The update is unconfirmed. Retry to recover the result.'

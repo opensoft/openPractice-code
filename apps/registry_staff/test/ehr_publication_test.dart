@@ -81,10 +81,15 @@ void main() {
     'queued',
     'interrupted',
     'new hold',
+    'later rejection',
+    'contact conflict',
   ]) {
     testWidgets('held date of birth follow-up · $action', (tester) async {
       final keys = <String?>[];
-      final interrupted = action == 'interrupted' || action == 'new hold';
+      final interrupted =
+          action == 'interrupted' ||
+          action == 'new hold' ||
+          action == 'later rejection';
       var sends = 0;
       var reads = 0;
       final api = RegistryApi(
@@ -92,20 +97,26 @@ void main() {
           if (request.url.path.endsWith('.reassert_ehr_birth_date')) {
             sends++;
             keys.add(request.headers['idempotency-key']);
+            final fresh = action == 'later rejection' && sends == 3;
             expect(jsonDecode(request.body)['request'], {
               'practice_id': 'practice',
               'patient_id': 'patient-1',
               'link_id': 'link',
-              'review_id': 'review',
-              'demographic_version': 4,
+              'review_id': fresh ? 'later' : 'review',
+              'demographic_version': fresh ? 5 : 4,
             });
+            if (action == 'contact conflict') {
+              return http.Response('{"message":{"code":"action_held"}}', 409);
+            }
             if (interrupted && sends == 1) {
               return http.Response(
                 '{"message":{"status":"error","code":"outcome_indeterminate"}}',
                 503,
               );
             }
-            if (action == 'stale' || action == 'new hold') {
+            if (action == 'stale' ||
+                action == 'new hold' ||
+                (action == 'later rejection' && !fresh)) {
               return http.Response(
                 '{"message":{"code":"stale_revision"}}',
                 409,
@@ -130,9 +141,26 @@ void main() {
                   'administrative_sex': 'female',
                   'contacts': {},
                   'active': true,
-                  'staff_actions': [if (action != 'read only') 'ehr_reassert'],
+                  'staff_actions': [
+                    if (action != 'read only') 'ehr_reassert',
+                    if (action == 'contact conflict') 'update',
+                  ],
                   'ehr_delivery_alerts': [
-                    if (sends == 0)
+                    if (action == 'new hold' && sends > 0)
+                      {
+                        'result': 'identity_review',
+                        'version': 5,
+                        'ehr_issuer': 'chart-test',
+                      },
+                    if (action == 'later rejection' && sends > 0 && sends < 3)
+                      {
+                        'result': 'hold_rejected',
+                        'link_id': 'link',
+                        'review_id': 'later',
+                        'version': 5,
+                        'ehr_issuer': 'chart-test',
+                      },
+                    if (sends == 0 || action == 'contact conflict')
                       {
                         'result': 'hold_rejected',
                         'link_id': 'link',
@@ -188,6 +216,16 @@ void main() {
       expect(sends, 1);
       expect(keys.single, isNotEmpty);
       expect(review, findsNothing);
+      if (action == 'contact conflict') {
+        expect(find.textContaining('Check contact details'), findsOneWidget);
+        expect(find.text('Retry original decision'), findsNothing);
+        await tester.tap(find.text('Reload patient record'));
+        await tester.pumpAndSettle();
+        expect(find.text('Edit demographics'), findsOneWidget);
+        expect(review, findsOneWidget);
+        expect(sends, 1);
+        return;
+      }
       if (interrupted) {
         expect(find.text('Date of birth queued for EHR review.'), findsNothing);
         expect(find.text('Retry original decision'), findsOneWidget);
@@ -200,6 +238,30 @@ void main() {
         expect(sends, 2);
         expect(keys.last, keys.first);
         expect(find.text('Retry original decision'), findsNothing);
+      }
+      if (action == 'later rejection') {
+        expect(review, findsNothing);
+        expect(find.textContaining('The record changed.'), findsOneWidget);
+        await tester.tap(find.text('Reload patient record'));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(review);
+        await tester.tap(review);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Send for review'));
+        await tester.pumpAndSettle();
+        expect(sends, 3);
+        expect(keys.last, isNotEmpty);
+        expect(keys.last, isNot(keys.first));
+        expect(
+          find.text('Date of birth queued for EHR review.'),
+          findsOneWidget,
+        );
+        return;
+      }
+      if (action == 'new hold') {
+        expect(find.text('Identity review required'), findsOneWidget);
+        expect(find.text('Date of birth queued for EHR review.'), findsNothing);
+        expect(review, findsNothing);
       }
       if (action == 'stale' || action == 'new hold') {
         expect(find.textContaining('The record changed.'), findsOneWidget);

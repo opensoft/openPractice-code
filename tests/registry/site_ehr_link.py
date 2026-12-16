@@ -625,12 +625,13 @@ def _revoke_before_receipt(site, options, patient, report):
     report("site-recheck-revoked", independent_connection=True, rolled_back=True, active=0, queued=0)
 
 
-def _post(endpoint, body, *, key=None, fail=False, user=_USER):
+def _post(endpoint, body, *, key=None, fail=False, user=_USER, include_key=True):
     from werkzeug.wrappers import Request
 
     _request(user)
     headers = dict(frappe.local.request.headers)
-    headers["Idempotency-Key"] = key or uuid4().hex
+    if include_key:
+        headers["Idempotency-Key"] = key or uuid4().hex
     frappe.local.request = Request.from_values(method="POST", json={"request": body}, headers=headers)
     frappe.local.response = frappe._dict()
     result = endpoint()
@@ -989,6 +990,27 @@ def _held_decisions(options, patient, uid, staff, report):
     assert audit.verify_practice(route.practice_id) == before and not pending()
     assert read()["ehr_delivery_alerts"] == [work]
 
+    # The ordinary publication fixture already has an alternate email address.
+    # A conflicting one must keep the hold without taking away local repair.
+    def instruction(action, effective_on, **fields):
+        current = patients.get_patient(route.practice_id, patient)
+        return _post(v1.change_patient_fact, dict(ids, expected_revision=current["revision"],
+                     fact_kind="communication_instruction", action=action, effective_on=effective_on, **fields))
+
+    conflict = instruction("create", "2025-08-01", values=dict(
+        restrictions=["no_home_mail"], source_ref=uuid4().hex,
+        alternate_channels=dict(email=dict(address="conflicting@example.invalid"))))
+    alert, = read()["ehr_delivery_alerts"]
+    assert alert["result"] == "hold_rejected" and alert["review_id"] == work["review_id"]
+    unchanged = _outbound(uid)
+    _post(command, dict(request, demographic_version=alert["version"]), fail="action_held")
+    assert frappe.local.response["http_status_code"] == 409 and _outbound(uid) == unchanged
+    instruction("deactivate", "2025-09-01", fact_id=conflict["fact"]["fact_id"])
+    repaired, = read()["ehr_delivery_alerts"]
+    assert repaired["review_id"] == work["review_id"] and not pending()
+    request["demographic_version"] = repaired["version"]
+    report("site-reassert-conflict", held=True, no_outbound=True, repaired=True, status=409)
+
     # A contact becomes effective across a day boundary with no subsequent edit.
     from open_practice.registry import ehr_staff
 
@@ -1010,6 +1032,11 @@ def _held_decisions(options, patient, uid, staff, report):
         request["demographic_version"] = refreshed["version"]
         before = audit.verify_practice(route.practice_id)
         frappe.db.rollback()
+        prior = _outbound(uid)
+        _post(command, request, include_key=False, fail="invalid_request")
+        assert frappe.local.response["http_status_code"] == 400 and _outbound(uid) == prior
+        assert audit.verify_practice(route.practice_id) == before
+        frappe.db.rollback()
         # The outbox can be committed before the independent checkpoint is published.
         retry_key = uuid4().hex
         responses = []
@@ -1030,15 +1057,19 @@ def _held_decisions(options, patient, uid, staff, report):
         assert len(pending()) == 1
         _post(command, dict(request, demographic_version=refreshed["version"] - 1),
               key=retry_key, fail="idempotency_conflict")
-        grant = frappe.db.get_value("Registry Staff Grant", {
-            "roster_binding": staff, "office": route.office_id, "capability": "patient.ehr.review",
-        }, "name")
-        assert grant
-        frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
-        frappe.db.commit()
-        _post(command, request, key=retry_key, fail="permission_denied")
-        frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
-        frappe.db.commit()
+        for capability in ("patient.ehr.review", "patient.update", "patient.read"):
+            grant = frappe.db.get_value("Registry Staff Grant", {
+                "roster_binding": staff, "office": route.office_id, "capability": capability,
+            }, "name")
+            assert grant
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+            frappe.db.commit()
+            _post(command, request, key=retry_key, fail="permission_denied")
+            assert frappe.local.response["http_status_code"] == 403 and _outbound(uid) == sealed
+            assert len(audit._event_rows(route.practice_id, after=before)) == 1
+            frappe.db.rollback()
+            frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+            frappe.db.commit()
         assert _post(command, request, key=retry_key) == {"status": "queued"}
     assert audit.verify_practice(route.practice_id) == before + 2
     actions = [json.loads(row["metadata"])["action"] for row in audit._event_rows(route.practice_id, after=before)]
@@ -1062,7 +1093,8 @@ def _held_decisions(options, patient, uid, staff, report):
     _post(command, request, key=retry_key, fail="stale_revision")
     assert _outbound(uid) == current and not pending()
     report("site-reassert", checkpoint_recovered=True, changed_intent_refused=True, revoked_refused=True,
-           replay_audit=True, fresh_hold_protected=True, one_envelope=True, rejection_owned=True, unrelated_still_held=True, late_confirmation_refused=True,
+           required_key=True, grants_rechecked=3, replay_audit=True, fresh_hold_protected=True, one_envelope=True,
+           rejection_owned=True, unrelated_still_held=True, late_confirmation_refused=True,
            permission_checked=True, stale_blocked=True, one_audit=True, fresh_hold=True, old_replay_inert=True,
            audit_rollback=True, rollover=True, mixed_grants=True, confirmed_baseline=True)
 
@@ -1070,6 +1102,13 @@ def _held_decisions(options, patient, uid, staff, report):
     change(birth_date="1990-04-07")
     assert not pending()
     invalid = address("create", "2025-12-01", dict(destination, use="work", lines=["4 Synthetic Way"]))
+    conflict, = read()["ehr_delivery_alerts"]
+    prior = _outbound(uid)
+    _post(command, dict(ids, link_id=uid, review_id=conflict["review_id"],
+                        demographic_version=conflict["version"]), fail="action_held")
+    assert frappe.local.response["http_status_code"] == 409 and _outbound(uid) == prior
+    assert read()["ehr_delivery_alerts"] == [conflict]
+    report("site-reassert-address", unrepresentable=True, status=409, rejection_preserved=True)
     assert change(birth_date="1990-04-06")["birth_date"] == "1990-04-06"
     assert not pending() and read()["ehr_delivery_alerts"][0]["result"] == "blocked"
     address("revise", "2025-12-05", dict(destination, lines=["4 Synthetic Way"]), fact_id=invalid["fact"]["fact_id"])

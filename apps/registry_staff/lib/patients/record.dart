@@ -1445,35 +1445,44 @@ class _PatientRecordState extends State<PatientRecord> {
   Future<void> _sendEhrDecision(EhrCommand command) async {
     if (busy || accessLost) return;
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
-    await _operate(() async {
-      setState(() => savedMessage = null);
-      final outcome = command.request['outcome'];
-      if (outcome == 'applied') {
-        widget.onRecordWriteStarted?.call(affectsIdentity: true);
-      }
-      try {
-        await widget.api.sendEhrDecision(command);
-      } on RegistryFailure {
-        if (mounted) stale = true;
-        rethrow;
-      }
-      if (!mounted) return;
-      setState(() {
-        savedMessage = switch (command.operation) {
-          EhrOperation.reassertBirthDate =>
-            'Date of birth queued for EHR review.',
-          EhrOperation.correction =>
-            outcome == 'applied'
-                ? 'Correction applied. EHR update queued.'
-                : 'Correction declined. Patient details unchanged.',
-        };
-        stale = true;
-      });
-      await _load(null, includeVersions);
-      if (mounted && outcome == 'applied') {
-        widget.onPatientChanged(record!);
-      }
-    });
+    await _operate(
+      () async {
+        setState(() => savedMessage = null);
+        final outcome = command.request['outcome'];
+        if (outcome == 'applied') {
+          widget.onRecordWriteStarted?.call(affectsIdentity: true);
+        }
+        try {
+          await widget.api.sendEhrDecision(command);
+        } on RegistryFailure {
+          if (mounted) stale = true;
+          rethrow;
+        }
+        if (!mounted) return;
+        setState(() {
+          savedMessage = switch (command.operation) {
+            EhrOperation.reassertBirthDate =>
+              'Date of birth queued for EHR review.',
+            EhrOperation.correction =>
+              outcome == 'applied'
+                  ? 'Correction applied. EHR update queued.'
+                  : 'Correction declined. Patient details unchanged.',
+          };
+          stale = true;
+        });
+        await _load(null, includeVersions);
+        if (mounted && outcome == 'applied') {
+          widget.onPatientChanged(record!);
+        }
+      },
+      explain: (failure) {
+        if (command.operation == EhrOperation.reassertBirthDate &&
+            failure.code == 'action_held') {
+          return 'Check contact details and privacy instructions before requesting another review.';
+        }
+        return failure.message;
+      },
+    );
   }
 
   Future<void> _reviewBirthDate(Record notice) async {

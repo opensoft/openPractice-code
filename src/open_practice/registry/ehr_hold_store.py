@@ -3,11 +3,12 @@
 import time
 from uuid import uuid4
 
-from open_practice.ehr_contract import load_validator
+from open_practice.ehr_contract import EhrRefusal, load_validator
 from .ehr_link import DIGEST, _validate
 from .ehr_link_store import SiteLinkJournal, _check, _now
 from .ehr_publication import UPDATED, demographic_message
-from .ehr_resumption import HELD, REPUBLISH, PublicationReviews
+from .ehr_resumption import HELD, REASSERT, REPUBLISH, PublicationReviews
+from .transport import ApiFault
 from .ehr_review import _subject
 
 
@@ -151,7 +152,13 @@ class ReviewJournal(SiteLinkJournal):
         changed = self.changed_fields(baseline, snapshot, validator)
         message = demographic_message(row, snapshot, version, changed, actor,
                                       source="integration" if reason == REPUBLISH else "staff", reason=reason)
-        _validate(validator, message, UPDATED)
+        try:
+            _validate(validator, message, UPDATED)
+        except EhrRefusal:
+            # A local address may be valid for the registry but not the chart.
+            if reason == REASSERT:
+                raise ApiFault(409, "action_held") from None
+            raise
         self.enqueue(message, cause=row["review_id"])
 
     def reopen(self, saved, snapshot, version, actor, reason):

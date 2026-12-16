@@ -236,7 +236,13 @@ def current_projection(row, route, *, read_only=False):
     from . import audit
 
     patient = _bound_patient(route, row["patient"])
-    snapshot = registry_snapshot(patient, practice_calendar_day(route.practice_id))
+    try:
+        snapshot = registry_snapshot(patient, practice_calendar_day(route.practice_id))
+    except EhrRefusal:
+        if read_only:
+            # Conflicting contact routes need local repair before a new review.
+            raise ApiFault(409, "action_held") from None
+        raise
     version = _version(frappe.db, RegistryTokens(audit._master_key()), patient, snapshot, read_only=read_only)
     return snapshot, version
 
@@ -300,7 +306,7 @@ def verify_reassertion(patient, actor, request):
     """Only recover the original decision while that link is still active."""
     from .ehr_resumption import REASSERT
 
-    linked = indexed_links(patient)
+    linked = indexed_links(patient, link_id=request["link_id"])
     if linked:
         for row in linked[1]:
             decision = row.get("last_decision") or {}
@@ -334,7 +340,7 @@ def reassert(patient, actor, request):
         raise frappe.PermissionError()
 
 
-def indexed_links(patient):
+def indexed_links(patient, *, link_id=None):
     """Select authenticated links indexed to this patient, under the caller's registry lock."""
     import frappe
     from open_practice.ehr_transport import config
@@ -347,8 +353,13 @@ def indexed_links(patient):
     ):
         return None
     binding = registry_binding_fingerprint(patient["practice_id"], patient["patient_id"])
-    ids = frappe.db.sql(
-        "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s ORDER BY link_id FOR UPDATE", (binding,))
+    if link_id is None:
+        ids = frappe.db.sql(
+            "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s ORDER BY link_id FOR UPDATE", (binding,))
+    else:
+        ids = frappe.db.sql(
+            "SELECT link_id FROM ehr_registry_link_index WHERE patient_key=%s AND link_id=%s FOR UPDATE",
+            (binding, link_id))
     if not ids:
         return None
     cfg = config("practice")

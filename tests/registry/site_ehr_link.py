@@ -1364,8 +1364,24 @@ def _correction_site(options, patient, uid, staff, report):
         assert not saved(key)["raised"]
         frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
         frappe.db.commit()
+        # Both escalation recipients share one journal transaction.
+        pending = saved(key)
+        write = CorrectionJournal.raise_work
+        for stop_after in (1, 2):
+            writes = []
+
+            def interrupted_write(journal, identifier, recipient, raised):
+                write(journal, identifier, recipient, raised)
+                writes.append(recipient)
+                if len(writes) == stop_after:
+                    raise OSError("Synthetic interruption")
+
+            with patch.object(CorrectionJournal, "raise_work", interrupted_write), TestCase().assertRaises(RuntimeError):
+                site.escalate_due()
+            assert len(writes) == stop_after and saved(key) == pending
+        assert not work(cover_user) and not work(controller_user)
         _scheduled_pass("open_practice.registry.ehr_correction_site.escalate_due")
-        assert saved(key)["raised"] == {cover: 1060, controller: 1060}
+        assert saved(key) == dict(pending, raised={cover: 1060, controller: 1060})
         for user in (cover_user, controller_user):
             raised, = work(user)
             assert raised["work_id"] == key and raised["overdue"] and "comparison" not in raised
@@ -1386,9 +1402,27 @@ def _correction_site(options, patient, uid, staff, report):
         assert saved(key)["state"] == "pending"
         assert audit.verify_practice(practice) == before
         frappe.db.rollback()
-        assert _post(decide, command) == dict(outcome="applied")
-        assert audit.verify_practice(practice) == before + 3
+        # A decision may be durable while independent audit publication is still pending.
+        decision_key = uuid4().hex
+        with patch.object(audit, "_append_checkpoint", side_effect=OSError) as interrupted:
+            _post(decide, command, key=decision_key, fail="outcome_indeterminate")
+        interrupted.assert_called_once()
+        assert frappe.local.response["http_status_code"] == 503
+        with TestCase().assertRaises(audit.AuditUnavailable):
+            audit.verify_practice(practice)
+        frappe.db.rollback()
         verify_decision(key, "verified_correction")
+        frappe.db.rollback()
+        queued = saved(key)
+        updates = _outbound(uid)
+        assert queued["state"] == "applied" and len(updates) == len(prior) + 1
+        _post(decide, dict(command, comparison="other"), key=decision_key, fail="idempotency_conflict")
+        _post(decide, command, key=decision_key, user=cover_user, fail="stale_revision")
+        assert _post(decide, command, key=decision_key) == dict(outcome="applied")
+        assert audit.verify_practice(practice) == before + 4
+        assert saved(key) == queued and _outbound(uid) == updates
+        events = [json.loads(row["metadata"])["action"] for row in audit._event_rows(practice, after=before)]
+        assert events.count("decide_ehr_correction") == 1 and events[-1] == "replay_decide_ehr_correction"
         frappe.db.rollback()
         _post(decide, command, fail="stale_revision")
         assert read()["legal_name"] == name and not work()
@@ -1455,9 +1489,13 @@ def _correction_site(options, patient, uid, staff, report):
         _post(decide, decline, fail="invalid_request")
         count = audit.verify_practice(practice)
         frappe.db.rollback()
-        assert _post(decide, dict(decline, decline_reason="source_value_verified")) == dict(outcome="declined")
+        decline_key = uuid4().hex
+        decline["decline_reason"] = "source_value_verified"
+        assert _post(decide, decline, key=decline_key) == dict(outcome="declined")
         assert audit.verify_practice(practice) == count + 1
         verify_decision(item["work_id"], "source_value_verified")
+        assert _post(decide, decline, key=decline_key) == dict(outcome="declined")
+        assert audit.verify_practice(practice) == count + 2
         assert read()["revision"] == original["revision"] and _outbound(uid) == prior
         declined = saved(item["work_id"])
         assert declined["notice"]["payload"] == dict(request_id=intake["payload"]["request_id"], outcome="declined",
@@ -1538,6 +1576,7 @@ def _correction_site(options, patient, uid, staff, report):
     report("site-eb09", received_once=True, no_auto_edit=True, receipt_rollback=True, hold_both=True,
            key_checked=True, audit_rollback=True, decline_audited=True, grant_retry=True, two_staff_reads=True, privacy_block=True, suppressed=True,
            scheduled_raise=True, age_seconds=63, applied=True, edit_rollback=True, audits=3, correlated=True,
+           decision_replay=True, retry_anchored=True, escalation_rollback=True,
            declined=True, revoked_unapplied=True, simulated_notices=2, billing_cases=0, claim_batches=0)
 
 

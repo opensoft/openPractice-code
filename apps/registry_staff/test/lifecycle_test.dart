@@ -96,6 +96,25 @@ Record patientRecord(bool active, List<String> actions) => {
   'coverages': [],
 };
 
+Record correctionRecord() => {
+  ...patientRecord(true, ['ehr_correction']),
+  'ehr_corrections': [
+    {
+      'work_id': 'item',
+      'link_state': 'active',
+      'comparison': 'ticket',
+      'fields': ['birth_date'],
+      'tier': 2,
+      'source': 'intake_submission',
+      'ehr_issuer': 'chart-test',
+      'can_apply': true,
+      'age_seconds': 120,
+      'current': {'birth_date': '1990-01-01'},
+      'proposed': {'birth_date': '1990-01-02'},
+    },
+  ],
+};
+
 const removalScope = {
   'removed': ['patient_role', 'patient_audit_values'],
   'retained': [
@@ -931,6 +950,41 @@ void main() {
     );
   }
 
+  testWidgets('correction retries bind a key to each confirmed decision', (
+    tester,
+  ) async {
+    final keys = <String?>[];
+    final outcomes = <String>[];
+    final api = testApi((method, payload, key) {
+      if (method == 'read_patient') {
+        return ok(correctionRecord());
+      }
+      expect(method, 'decide_ehr_correction');
+      keys.add(key);
+      outcomes.add(payload['outcome'] as String);
+      return refused('outcome_indeterminate', status: 503);
+    });
+    await openPatient(tester, api);
+    for (final apply in [true, true, false, false]) {
+      if (apply) {
+        await tap(tester, 'Apply correction');
+      } else {
+        await tap(tester, 'Decline');
+        await tap(tester, 'Reason for declining');
+        await tester.tap(find.text('Insufficient evidence').last);
+        await tester.pumpAndSettle();
+      }
+      await tap(tester, apply ? 'Confirm update' : 'Confirm decline');
+      expect(find.textContaining('pending verification'), findsOneWidget);
+    }
+    expect(outcomes, ['applied', 'applied', 'declined', 'declined']);
+    expect(keys, everyElement(isNotNull));
+    expect(keys.first, isNotEmpty);
+    expect(keys[0], keys[1]);
+    expect(keys[2], keys[3]);
+    expect(keys[0], isNot(keys[2]));
+  });
+
   for (final route in ['patient', 'lifecycle', 'decline']) {
     testWidgets(
       'correction via $route handles the previous match before Back',
@@ -944,24 +998,7 @@ void main() {
             case 'read_review':
               return ok({...comparison(1), 'blocker': 'linked_activity'});
             case 'read_patient':
-              return ok({
-                ...patientRecord(true, ['ehr_correction']),
-                'ehr_corrections': [
-                  {
-                    'work_id': 'item',
-                    'link_state': 'active',
-                    'comparison': 'ticket',
-                    'fields': ['birth_date'],
-                    'tier': 2,
-                    'source': 'intake_submission',
-                    'ehr_issuer': 'chart-test',
-                    'can_apply': true,
-                    'age_seconds': 120,
-                    'current': {'birth_date': '1990-01-01'},
-                    'proposed': {'birth_date': '1990-01-02'},
-                  },
-                ],
-              });
+              return ok(correctionRecord());
             case 'decide_ehr_correction':
               expect(payload['outcome'], applying ? 'applied' : 'declined');
               writes++;

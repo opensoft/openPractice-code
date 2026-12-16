@@ -141,6 +141,7 @@ class _PatientRecordState extends State<PatientRecord> {
   String? subscriberEvidence;
   String? guarantorEvidence;
   String? pendingKey;
+  final _correctionKeys = <String, String>{};
   bool includeVersions = false;
   bool showPatientCommunication = false;
   bool busy = true;
@@ -168,6 +169,7 @@ class _PatientRecordState extends State<PatientRecord> {
 
   void _clearAccess() {
     accessLost = true;
+    _correctionKeys.clear();
     subscriberEvidence = null;
     guarantorEvidence = null;
     record = null;
@@ -228,6 +230,7 @@ class _PatientRecordState extends State<PatientRecord> {
     });
     if (!mounted) return;
     setState(() {
+      _correctionKeys.clear();
       record = result;
       guarantorDetails = null;
       guarantorInstructions = null;
@@ -1425,10 +1428,13 @@ class _PatientRecordState extends State<PatientRecord> {
       if (decision['outcome'] == 'applied') {
         widget.onRecordWriteStarted?.call(affectsIdentity: true);
       }
-      final result = await widget.api.call('decide_ehr_correction', {
-        ..._subject,
-        ...decision,
-      });
+      final request = {..._subject, ...decision};
+      final intent = jsonEncode(request);
+      final result = await widget.api.call(
+        'decide_ehr_correction',
+        request,
+        idempotencyKey: _correctionKeys.putIfAbsent(intent, newRequestKey),
+      );
       if (result['outcome'] != decision['outcome']) {
         throw const RegistryFailure('Reload the record to check the decision.');
       }

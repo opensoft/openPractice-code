@@ -608,8 +608,19 @@ def _decide_ehr_work(payload, practice, request_id):
         return _audited_update(current, decider, write, correction["fields"], "verified_correction",
                                request_id, correction=correction)
 
+    action = "decide_ehr_correction"
+    receipt, intent, stored = receipts.lookup(
+        _handle_key(), actor, action, frappe.request.headers.get("Idempotency-Key"), payload
+    )
+    if stored is not None:
+        if stored != patient["patient_id"]:
+            raise ApiFault(409, "idempotency_conflict")
+        result = ehr_correction_site.staff_work(patient, actor, decision=payload, replay=True)
+        _record(actor, "replay_" + action, request_id, [stored, payload["work_id"]])
+        return result
     result = ehr_correction_site.staff_work(patient, actor, decision=payload, edit=edit)
-    _record(actor, "decide_ehr_correction", request_id, [patient["patient_id"], payload["work_id"]],
+    receipts.record(receipt, intent, patient["patient_id"])
+    _record(actor, action, request_id, [patient["patient_id"], payload["work_id"]],
             reason_code=payload.get("decline_reason", "verified_correction"))
     return result
 

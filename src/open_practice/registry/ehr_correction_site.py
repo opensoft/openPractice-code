@@ -118,6 +118,19 @@ class _StaffCorrections(Corrections):
     def _assigned(self, item, actor):
         return actor.roster_id == item["owner"] or actor.roster_id in item["raised"]
 
+    def replay(self, actor, decision):
+        """The receipt binds the original command. Release only its still-authorized outcome."""
+        item = self.journal.correction(decision["work_id"])
+        if not item or item["state"] != decision["outcome"] or item.get("decider") != actor.roster_id:
+            raise ApiFault(409, "stale_revision")
+        row = self.publisher.reviews._row(item["link_id"])
+        if row["state"] != "active" or row["patient"] != decision["patient_id"]:
+            raise ApiFault(409, "stale_revision")
+        self._require_independent(actor, self.publisher.patient)
+        if not self._assigned(item, actor):
+            raise RegistryAccessDenied("Registry access denied.")
+        return {"outcome": item["state"]}
+
     def _basis(self, actor, row, item, patient, version):
         # Even if demographics stayed unchanged, a new link decision
         # invalidates any comparison made before that review.
@@ -145,7 +158,7 @@ def receive(message, *, access, route, peer):
             return _Intake(publisher, route=policy, users=users).receive(message, access=access)
 
 
-def staff_work(patient, actor, *, decision=None, edit=None):
+def staff_work(patient, actor, *, decision=None, edit=None, replay=False):
     """Called under the staff API's practice lock. Only that API commits and anchors."""
     import frappe
 
@@ -175,6 +188,8 @@ def staff_work(patient, actor, *, decision=None, edit=None):
                             if "can_apply" in item:
                                 item["can_apply"] = False
                 return results
+            if replay:
+                return service.replay(actor, decision)
             return service.decide(decision)
     except RegistryAccessDenied:
         if decision is None:

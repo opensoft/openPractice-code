@@ -10,6 +10,7 @@
     "registry_practice",
     "registry_office",
     "registry_patient",
+    "registry_provider",
     "patient",
     "location",
     "mode",
@@ -47,6 +48,14 @@
       "label": "Registry Patient",
       "fieldtype": "Link",
       "options": "Registry Patient Role",
+      "read_only": 1
+    },
+    {
+      "fieldname": "registry_provider",
+      "label": "Rendering Provider",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "search_index": 1,
       "read_only": 1
     },
     {

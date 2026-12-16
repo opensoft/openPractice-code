@@ -1140,7 +1140,7 @@ def verify_booked_duplicate_hold(proposer, reviewer, registrar, link_signer, man
     day = {**scope, "office_id": office["office_id"], "day": "2099-02-09"}
     location = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
     booking = api_ok(registrar, "book_session", {
-        **day, "patient_id": BOOKED_DUPLICATE, "location_id": location, "time": "09:10", "mode": "in-person",
+        **day, "provider_id": "synthetic-rendering-clinician", "patient_id": BOOKED_DUPLICATE, "location_id": location, "time": "09:10", "mode": "in-person",
     }, key="synthetic-booked-duplicate-visit")
     held = click_method(reviewer, "Approve retirement", "retire_duplicate", conflict="future_appointment")
     work = held["work_id"]
@@ -1854,6 +1854,7 @@ def main():
         page.get_by_role("menuitem", name="Telemedicine", exact=True).click()
         appointment = click_method(page, "Book session", "book_session")
         assert appointment["patient_id"] == patient["patient_id"]
+        assert appointment["provider_id"] == "synthetic-rendering-clinician"
         assert appointment["location_id"] == facility["location_id"]
         assert appointment["location_kind"] == "alf" and appointment["mode"] == "telemedicine"
         for label, stage in STAGES:
@@ -1883,7 +1884,12 @@ def main():
             row["appointment_id"] for row in sessions if row["ready_for_billing"]
             and row["patient_id"] == patient["patient_id"]
         ] == [appointment["appointment_id"]]
+        saved, = [row for row in sessions if row["appointment_id"] == appointment["appointment_id"]]
+        assert saved["provider_id"] == appointment["provider_id"]
         expect(page.get_by_text(re.compile("^Ready for billing"))).to_be_visible()
+        # Match visit details, excluding the provider selector's default value.
+        details = re.compile(r"telemedicine[\s\S]*Synthetic Visit Clinician")
+        expect(page.get_by_text(details).or_(page.get_by_label(details)).first).to_be_visible()
         print("Registry staff browser registered an ALF, retained its agreement after reload, and booked it.")
         page.get_by_role("button", name=re.compile("Location")).click()
         page.get_by_role("menuitem", name="Synthetic primary office", exact=True).click()
@@ -1893,6 +1899,7 @@ def main():
         assert clinic["patient_id"] == patient["patient_id"] and clinic["stage"] == "scheduled"
         assert clinic["location_kind"] == "clinic" and clinic["mode"] == "in-person"
         assert clinic["location_id"] != appointment["location_id"]
+        assert clinic["provider_id"] == appointment["provider_id"]
         print("Registry staff browser booked the completed setup's primary clinic.")
         verify_record_editing(page, patient["patient_id"])
         verify_coverage_editing(page, patient["patient_id"])

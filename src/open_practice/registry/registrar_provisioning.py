@@ -1,4 +1,4 @@
-"""Provision office-scoped registrar access through a trusted offline operator."""
+"""Provision registrar access or clinician eligibility through a trusted offline operator."""
 
 import frappe
 
@@ -18,9 +18,10 @@ _DENIED = "An approved offline registrar grant for this practice is required."
 def _named_human(practice, roster):
     binding = frappe.db.get_value(
         ROSTER, {"name": roster, "practice": practice, "active": 1, "actor_kind": "human"},
-        ["user", "party_id"], as_dict=True, for_update=True,
+        ["name", "practice", "user", "party_id"], as_dict=True, for_update=True,
     )
-    if (not binding or not binding.party_id or not binding.user
+    if (not binding or binding.name != roster or binding.practice != practice
+            or not binding.party_id or not binding.user
             or binding.user.casefold() in {"guest", "administrator"}
             or frappe.db.get_value("User", binding.user, "enabled", for_update=True) != 1):
         raise RegistryAccessDenied(_DENIED)
@@ -118,3 +119,71 @@ def provision_registrar(practice_id, registrar_roster, *, operator_roster, appro
         frappe.db.rollback()
         raise
     return receipt
+
+
+def _withdrawal_target(practice, roster):
+    # Offboarding can disable a login or a binding before the designation is withdrawn.
+    row = frappe.db.get_value(
+        ROSTER, {"name": roster, "practice": practice, "actor_kind": "human"},
+        ["name", "practice", "user", "party_id"], as_dict=True, for_update=True,
+    )
+    if not row or row.name != roster or row.practice != practice or not row.party_id:
+        raise RegistryAccessDenied("Select the exact clinician roster entry in this practice.")
+    return row
+
+
+def set_rendering_clinician(practice_id, clinician_roster, *, operator_roster, approval_ref, enabled):
+    """Designate an enrolled clinician without granting any staff capabilities."""
+    from .recovery import is_serving
+
+    denied = "An approved offline clinician designation for this practice is required."
+    if (type(enabled) is not bool
+            or not all(_reference(ref) for ref in (practice_id, clinician_roster, operator_roster, approval_ref))
+            or getattr(frappe.local, "request", None) is not None
+            or getattr(frappe.local, "job", None) is not None
+            or not is_serving()):
+        raise RegistryAccessDenied(denied)
+
+    try:
+        scope = frappe.db.get_value(
+            PRACTICE, {"name": practice_id, "active": 1},
+            ["name", "setup_source", "primary_office"], as_dict=True, for_update=True,
+        )
+        if (not scope or scope.name != practice_id or not scope.setup_source or not scope.primary_office
+                or not frappe.db.get_value(
+                    OFFICE, {"name": scope.primary_office, "practice": practice_id, "active": 1},
+                    "name", for_update=True,
+                )):
+            raise RegistryAccessDenied(denied)
+        operator = _named_human(practice_id, operator_roster)
+        resolve = _named_human if enabled else _withdrawal_target
+        clinician = resolve(practice_id, clinician_roster)
+        if (operator.user == clinician.user
+                or operator.party_id in same_person.protected_members(practice_id, clinician.party_id)):
+            raise RegistryAccessDenied(denied)
+
+        action = "designate_clinician" if enabled else "withdraw_clinician"
+        reason = "explicit_clinician_approval"
+        request_id = audit._digest(audit._master_key(), "registry-clinician-approval", [practice_id, approval_ref])
+        _, events = audit._read_chain(practice_id, audit._GENESIS)
+        saved = next((event for event in events if event["request_id"] == request_id), None)
+        current = bool(frappe.db.get_value(ROSTER, clinician_roster, "is_clinician", for_update=True))
+        if saved:
+            if (saved["action"] != action or saved["subjects"] != [clinician_roster]
+                    or saved["actor_id"] != operator_roster or saved["office_id"] != scope.primary_office
+                    or saved["source"] != _OPERATOR or saved["reason_code"] != reason or current != enabled):
+                raise RegistryAccessDenied(denied)
+            event_id = saved["event_id"]
+        else:
+            if current == enabled:
+                raise RegistryAccessDenied(denied)
+            frappe.db.set_value(ROSTER, clinician_roster, "is_clinician", int(enabled))
+            actor = RegistryActor(operator_roster, operator.party_id, _OPERATOR, practice_id, scope.primary_office)
+            event_id = audit._append_event(
+                actor, action, request_id, [clinician_roster], reason, {}, source=_OPERATOR,
+            )
+        audit.commit_and_anchor(practice_id)
+    except Exception:
+        frappe.db.rollback()
+        raise
+    return {"event_id": event_id, "is_clinician": enabled}

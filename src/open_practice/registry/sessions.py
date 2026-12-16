@@ -18,13 +18,14 @@ from open_practice.site import registry_binding_fingerprint
 
 from . import audit, charge_reconciliation, lifecycle, session_coverage
 from .frappe_context import authorize_request
+from .patients import parse_party_name
 from .practice_binding import CONNECTED, SESSION_LOCATION
 from .transport import ApiFault, closed_fields, opaque_id
 
 
 CAPABILITY = "session.schedule"
 SCOPE_FIELDS = {"practice_id", "office_id"}
-SESSION_FIELDS = ("name", "registry_patient", "location", "day", "slot", "mode", "events", "visit_type")
+SESSION_FIELDS = ("name", "registry_patient", "registry_provider", "location", "day", "slot", "mode", "events", "visit_type")
 ALF_FIELDS = ("name", "alf_label", "alf_address", "alf_contract_status", "alf_revision")
 
 
@@ -35,6 +36,47 @@ def _scope(payload, practice):
     return office, authorize_request(
         practice_id=practice, office_id=office, capability=CAPABILITY, for_update=True,
     )
+
+
+def _clinicians(practice, *, selected=None):
+    """Only explicit human clinicians. Scheduling access alone confers no eligibility."""
+    # Recheck eligibility with a locking read on booking, even if earlier
+    # practice or patient reads established a transaction snapshot.
+    selector = "" if selected is None else " AND r.name = %(selected)s FOR UPDATE"
+    records = frappe.db.sql(
+        """SELECT r.name AS provider_id, p.legal_name_json
+             FROM `tabRegistry Roster Binding` AS r
+             JOIN `tabRegistry Party` AS p ON p.name = r.party_id AND p.practice = r.practice
+             JOIN `tabUser` AS u ON u.name = r.user
+        LEFT JOIN `tabRegistry Roster Binding` AS other
+               ON other.practice = r.practice AND other.user = r.user AND other.active = 1 AND other.name <> r.name
+            WHERE r.practice = %(practice)s AND r.active = 1 AND r.is_clinician = 1
+              AND r.actor_kind = 'human' AND p.kind = 'person' AND u.enabled = 1
+              AND u.name NOT IN ('Administrator', 'Guest') AND other.name IS NULL
+              AND BINARY r.practice = BINARY %(practice)s AND BINARY p.practice = BINARY r.practice
+              AND BINARY p.name = BINARY r.party_id""" + selector,
+        {"practice": practice, "selected": selected}, as_dict=True,
+    )
+    choices = []
+    for row in records:
+        if selected is not None and row.provider_id != selected:
+            continue
+        try:
+            opaque_id(row.provider_id)
+            name = parse_party_name(json.loads(row.legal_name_json))["legal_name"]
+        except (ApiFault, TypeError, ValueError, RecursionError):
+            # A malformed entry is ineligible. Other visits remain readable.
+            continue
+        label = name.get("single") or " ".join([*name["given"], name["family"], name.get("suffix", "")]).strip()
+        choices.append({"provider_id": row.provider_id, "label": label})
+    counts = Counter(_location_key(item["label"]) for item in choices)
+    for item in choices:
+        if counts[_location_key(item["label"])] > 1:
+            suffix = f" ({item['provider_id']})"
+            item["label"] += suffix
+            while _location_key(item["label"]) in counts:
+                item["label"] += suffix
+    return sorted(choices, key=lambda item: (item["label"].casefold(), item["provider_id"]))
 
 
 def _location_key(value):
@@ -174,6 +216,7 @@ def _project(row, location_kind=None):
     result = {
         "appointment_id": row.name,
         "patient_id": row.registry_patient,
+        "provider_id": getattr(row, "registry_provider", None) or None,
         "location_id": row.location,
         "location_kind": location_kind,
         "day": str(row.day),
@@ -321,7 +364,7 @@ def list_sessions(payload, practice, request_id):
     )
     sessions = [_project(row, kinds.get(row.location)) for row in rows]
     _apply_billing_status(sessions, practice, office)
-    return {"locations": locations, "sessions": sessions}
+    return {"locations": locations, "providers": _clinicians(practice), "sessions": sessions}
 
 
 def _apply_billing_status(sessions, practice, office):
@@ -445,7 +488,7 @@ def prepare_mock_billing(payload, practice, request_id):
 
 
 def book_session(payload, practice, request_id):
-    closed_fields(payload, SCOPE_FIELDS | {"patient_id", "location_id", "day", "time", "mode"}, {"visit_type"})
+    closed_fields(payload, SCOPE_FIELDS | {"patient_id", "provider_id", "location_id", "day", "time", "mode"}, {"visit_type"})
     office, actor = _scope(payload, practice)
     patient = opaque_id(payload["patient_id"])
     location = opaque_id(payload["location_id"])
@@ -460,11 +503,16 @@ def book_session(payload, practice, request_id):
     except ValueError:
         raise ApiFault(400, "invalid_request") from None
     _allows_activity(practice, office, patient, day)
+    provider = opaque_id(payload["provider_id"])
+    if not _clinicians(practice, selected=provider):
+        raise ApiFault(404, "not_found")
+    # Preserve the booking key. A different clinician on retry must
+    # conflict with the saved assignment, never create a second visit.
     reference = "visit-" + sha256(json.dumps([practice, office, patient, location, mode, day, slot]).encode()).hexdigest()
     booking = {
         "registry_practice": practice, "registry_office": office, "registry_patient": patient,
         "location": location, "mode": mode, "day": day, "slot": slot,
-        "roster": "[]", "visit_type": visit,
+        "roster": "[]", "visit_type": visit, "registry_provider": provider,
     }
     try:
         reference = desk.save_session_booking(reference, booking)

@@ -9,6 +9,7 @@
     "practice",
     "party_id",
     "actor_kind",
+    "is_clinician",
     "active",
     "sponsor_roster"
   ],
@@ -42,6 +43,13 @@
       "options": "human\nagent\nintegration",
       "default": "human",
       "reqd": 1
+    },
+    {
+      "fieldname": "is_clinician",
+      "fieldtype": "Check",
+      "label": "Rendering Clinician",
+      "default": "0",
+      "depends_on": "eval:doc.actor_kind == 'human'"
     },
     {
       "fieldname": "active",

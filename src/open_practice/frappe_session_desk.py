@@ -327,7 +327,7 @@ def _book(values):
 def save_session_booking(reference, booking):
     scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
              if "registry_practice" in booking else LEGACY_APPOINTMENT)
-    fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient")
+    fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient", "registry_provider")
     # Preflight can establish a snapshot before the practice or clinic lock.
     # Read the winner's committed appointment when a concurrent retry resumes.
     if reference.startswith("group-"):

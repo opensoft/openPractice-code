@@ -101,7 +101,8 @@ class SignedHandoffTest(TestCase):
         return sessions.advance_session(payload, "clinic", "wrap")
 
     def reload_visit(self):
-        return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
+        with patch.object(sessions, "_clinicians", return_value=[]):
+            return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
 
     def test_exchange_blocks_registry_rehearsal_including_a_stale_prepare_request(self):
         self.site.conf["open_practice_mock_unsigned_encounters"] = []

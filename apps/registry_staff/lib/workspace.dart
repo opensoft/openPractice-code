@@ -58,6 +58,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   List<Record> identityPicks = [];
   String? identityNotice;
   List<Record> locations = [];
+  List<Record> clinicians = [];
+  String? provider;
   List<Record> sessions = [];
   final sessionAge = Stopwatch();
   Record? scope;
@@ -127,6 +129,8 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     procedure = false;
     sessions = [];
     locations = [];
+    clinicians = [];
+    provider = null;
     location = null;
     loadedDay = null;
   }
@@ -616,11 +620,15 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   Future<void> _select(Record patient) async {
     setState(() {
       selected = patient;
+      clinicians = [];
+      provider = null;
       procedure = false;
       sessions = [];
       loadedDay = null;
     });
-    if (_canSchedule && patient['active'] != false) await _loadSessions();
+    if (_canSchedule && patient['active'] != false) {
+      await _loadSessions(initial: true);
+    }
   }
 
   bool get _canSchedule => scope?['can_schedule'] == true;
@@ -664,7 +672,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     }
   }
 
-  Future<void> _loadSessions() async {
+  Future<void> _loadSessions({bool initial = false}) async {
     if (!mounted || accessLost || scope == null || selected == null) return;
     final value = day.text.trim();
     if (!_date(value)) {
@@ -682,6 +690,12 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ..start();
       loadedDay = value;
       locations = rows(result, 'locations');
+      clinicians = result['providers'] == null ? [] : rows(result, 'providers');
+      if (!clinicians.any((row) => row['provider_id'] == provider)) {
+        provider = initial && clinicians.length == 1
+            ? clinicians.single['provider_id'] as String
+            : null;
+      }
       sessions = rows(
         result,
         'sessions',
@@ -697,6 +711,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   void _book() {
     final value = day.text.trim();
     final start = time.text.trim();
+    if (provider == null ||
+        !clinicians.any((row) => row['provider_id'] == provider)) {
+      setState(() => error = 'Choose a rendering provider for this visit.');
+      return;
+    }
     if (!_date(value) ||
         !RegExp(r'^([01]\d|2[0-3]):[0-5]\d$').hasMatch(start)) {
       setState(
@@ -706,15 +725,30 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       return;
     }
     _operate(() async {
-      await widget.api.call('book_session', {
-        ..._scopeArgs,
-        'patient_id': selected!['patient_id'],
-        'location_id': location,
-        'mode': mode,
-        if (procedure) 'visit_type': 'procedure-rn-10',
-        'day': value,
-        'time': start,
-      });
+      try {
+        await widget.api.call('book_session', {
+          ..._scopeArgs,
+          'patient_id': selected!['patient_id'],
+          'location_id': location,
+          'provider_id': provider,
+          'mode': mode,
+          if (procedure) 'visit_type': 'procedure-rn-10',
+          'day': value,
+          'time': start,
+        });
+      } on RegistryFailure catch (failure) {
+        if (failure.code != 'not_found' || failure.accessLost) rethrow;
+        if (!mounted) return;
+        setState(() => provider = null);
+        await _loadSessions();
+        if (mounted) {
+          setState(
+            () => error =
+                'Booking unavailable. Check the location and choose a current provider.',
+          );
+        }
+        return;
+      }
       if (mounted) await _loadSessions();
     });
   }
@@ -794,6 +828,13 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final locationName = locations
         .where((row) => row['location_id'] == visit['location_id'])
         .firstOrNull?['label'];
+    final assigned = visit['provider_id'];
+    final clinician = clinicians
+        .where((row) => row['provider_id'] == assigned)
+        .firstOrNull;
+    final providerLabel = assigned == null
+        ? 'Provider not recorded'
+        : clinician?['label'] ?? 'Previously assigned clinician ($assigned)';
     final reference = visitReference(visit['visit_ref']);
     final procedureLabel = visit['visit_type'] == 'procedure-rn-10'
         ? ' · RN procedure'
@@ -801,7 +842,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final visitLabel = reference == null ? '' : '\nVisit $reference';
     final details =
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
-        " · ${locationName ?? 'Saved location'}$procedureLabel$visitLabel";
+        " · ${locationName ?? 'Saved location'}$procedureLabel$visitLabel\n$providerLabel";
     final hold = visit['documentation_hold'] as Record?;
     final clock = visit['filing_clock'] as Record?;
     if (hold == null && clock == null) {
@@ -1320,6 +1361,31 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       ),
     ),
     if (locations.isNotEmpty) ...[
+      if (clinicians.isEmpty && loadedDay != null)
+        const Text(
+          'No active clinicians on this practice roster. Ask the practice administrator to add one.',
+        )
+      else if (clinicians.isNotEmpty)
+        DropdownButtonFormField<String>(
+          key: ValueKey(('provider', provider)),
+          initialValue: provider,
+          itemHeight: null,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Rendering provider',
+            border: OutlineInputBorder(),
+          ),
+          items: clinicians
+              .map(
+                (row) => DropdownMenuItem(
+                  value: row['provider_id'] as String,
+                  child: Text(row['label'] as String),
+                ),
+              )
+              .toList(),
+          onChanged: busy ? null : (value) => setState(() => provider = value),
+        ),
+      const SizedBox(height: 12),
       DropdownButtonFormField<String>(
         key: ValueKey(location),
         isExpanded: true,
@@ -1364,7 +1430,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       Align(
         alignment: Alignment.centerLeft,
         child: FilledButton(
-          onPressed: busy || location == null || loadedDay != day.text.trim()
+          onPressed:
+              busy ||
+                  location == null ||
+                  provider == null ||
+                  loadedDay != day.text.trim()
               ? null
               : _book,
           child: const Text('Book session'),

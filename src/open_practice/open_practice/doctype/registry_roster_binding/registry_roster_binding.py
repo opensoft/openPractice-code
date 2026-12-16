@@ -11,6 +11,10 @@ class RegistryRosterBinding(Document):
         if previous and previous.actor_kind != self.actor_kind:
             frappe.throw("Create a new roster entry for a different actor kind.")
 
+        if self.get("is_clinician") and (
+            self.actor_kind != "human" or (self.user or "").casefold() in {"", "guest", "administrator"}
+        ):
+            frappe.throw("Only a named human roster entry can be a rendering clinician.")
         party = self.get("party_id")
         if self.actor_kind == "human":
             try:
@@ -22,6 +26,11 @@ class RegistryRosterBinding(Document):
             ) != party:
                 # MariaDB can match a different spelling than Python's own-record checks.
                 frappe.throw("Select a person in this practice.")
+            # Even an unbooked ID may already be selected in an open browser.
+            if previous and (
+                previous.practice != self.practice or previous.party_id != self.party_id
+            ):
+                frappe.throw("Create a new roster entry for a different practice or person.")
         elif self.actor_kind in ("agent", "integration"):
             if party not in (None, ""):
                 frappe.throw("An agent or integration cannot reference a party.")

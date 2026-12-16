@@ -15,10 +15,24 @@ with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sy
     sessions = import_module("open_practice.registry.sessions")
 
 
+class ClinicianListTest(TestCase):
+    def test_malformed_entries_fail_closed_and_duplicate_names_remain_distinct(self):
+        records = [SimpleNamespace(provider_id=key, legal_name_json=name) for key, name in (
+            ("p1", '{"single":"Test Name"}'), ("p2", '{"given":"Test","family":"Name"}'),
+            ("p3", '{"single":"Test Name (p1)"}'), ("p4", '{}'), ("p5", 'bad'), ("p6", None),
+        )]
+        with patch.object(sessions.frappe.db, "sql", return_value=records):
+            choices = sessions._clinicians("practice")
+            self.assertEqual({item["provider_id"] for item in choices}, {"p1", "p2", "p3"})
+            self.assertEqual(len({item["label"] for item in choices}), 3)
+            self.assertFalse(sessions._clinicians("practice", selected="p4"))
+            self.assertFalse(sessions._clinicians("practice", selected="P1"))
+
+
 class RegistryStaffingTest(TestCase):
     def setUp(self):
         self.scope = dict(practice_id="practice", office_id="office", day="2026-12-14")
-        self.booking = dict(self.scope, time="09:10", patient_id="alice", location_id="clinic", mode="in-person")
+        self.booking = dict(self.scope, time="09:10", provider_id="clinician", patient_id="alice", location_id="clinic", mode="in-person")
         self.site = Mock(conf={"open_practice_practicelab": 1})
         self.site.session.user = "synthetic-scheduler"
         for module in (sessions, sessions.desk):
@@ -30,6 +44,9 @@ class RegistryStaffingTest(TestCase):
             SimpleNamespace(location_id="alf", kind="alf", label="West residence"),
         ]
         self.enterContext(patch.object(sessions.lifecycle, "allows_activity", return_value=True))
+        self.clinicians = self.enterContext(patch.object(
+            sessions, "_clinicians", return_value=[{"provider_id": "clinician", "label": "Synthetic Clinician"}],
+        ))
         self.saved = {}
         self.site.db.get_values.return_value = []
         self.enterContext(patch.object(sessions.desk, "_insert", side_effect=self.insert))
@@ -86,16 +103,35 @@ class RegistryStaffingTest(TestCase):
         self.assertEqual(self.audit.call_args.kwargs["action"], "session_demand")
         self.assertTrue(set(ids) <= set(self.audit.call_args.kwargs["subjects"]))
 
+    def test_clinician_is_required_and_rechecked_at_save(self):
+        no_provider = {key: value for key, value in self.booking.items() if key != "provider_id"}
+        with self.assertRaises(ApiFault) as denied:
+            sessions.book_session(no_provider, "practice", "no-provider")
+        self.assertEqual(denied.exception.status, 400)
+        self.clinicians.return_value = []
+        with self.assertRaises(ApiFault) as absent:
+            self.book(provider_id="inactive")
+        self.clinicians.assert_called_once_with("practice", selected="inactive")
+        self.assertEqual(absent.exception.code, "not_found")
+        self.assertEqual(self.saved, {})
+        self.audit.assert_not_called()
+
     def test_retries_keep_one_procedure_and_cannot_change_the_saved_type(self):
         class SavedRow(dict):
             __getattr__ = dict.__getitem__
 
         original = self.book(visit_type=PROCEDURE_VISIT)
+        self.assertEqual(original["provider_id"], "clinician")
         saved = SavedRow(self.saved[original["appointment_id"]])
         self.site.db.get_values.return_value = [saved]
         self.site.db.get_value.side_effect = None
         self.site.db.get_value.return_value = saved
         self.assertEqual(self.book(visit_type=PROCEDURE_VISIT), original)
+        self.clinicians.return_value = [{"provider_id": "backup", "label": "Other Clinician"}]
+        with self.assertRaises(ApiFault) as switched:
+            self.book(visit_type=PROCEDURE_VISIT, provider_id="backup")
+        self.assertEqual(switched.exception.code, "session_conflict")
+        self.assertEqual(saved["registry_provider"], "clinician")
         with self.assertRaises(ApiFault) as conflict:
             self.book()
         self.assertEqual((conflict.exception.status, conflict.exception.code), (409, "session_conflict"))

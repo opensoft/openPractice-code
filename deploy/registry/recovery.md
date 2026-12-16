@@ -45,6 +45,27 @@ bench --site "$source_site" execute open_practice.registry.registrar_provisionin
   --kwargs '{"practice_id":"practice-reference","registrar_roster":"registrar-roster-reference","operator_roster":"approver-roster-reference","approval_ref":"approval-reference"}'
 ```
 
+## Designate rendering clinicians for Registry bookings
+
+After migration, verify the practice and clinician identities on the serving site before opening scheduling.
+Every existing binding starts unmarked. A scheduling grant alone never makes someone a rendering clinician.
+Use a named site operator distinct from the clinician, an approved reference unique to this decision,
+and the exact active human roster IDs in the same bound practice. Run from the trusted bench shell.
+
+```sh
+bench --site SITE execute open_practice.registry.registrar_provisioning.set_rendering_clinician \
+  --kwargs '{"practice_id":"PRACTICE","clinician_roster":"CLINICIAN","operator_roster":"OPERATOR","approval_ref":"APPROVAL","enabled":True}'
+```
+
+Retain the event ID. Repeating that approval with the same inputs returns the receipt while the state matches.
+Check that the intended entry appears in **Rendering provider** for this practice only. With no eligible entry,
+new bookings stay disabled. The designation grants no scheduling or patient access. To withdraw, repeat the command
+with a new approval and `"enabled":False`. Use the Python literals `True` and `False` with Bench.
+An authorized operator can also withdraw after the target account or binding is disabled.
+Check that the entry disappears after refresh.
+Existing sessions keep their recorded roster reference. Visits recorded without a provider stay unassigned.
+Reconcile the approved roster after recovery before allowing new bookings.
+
 ## Record a staff-grant revocation
 
 An authorized site operator may deactivate an existing grant from offline Bench. Use the opaque grant reference and the named approver's active human roster reference in the same practice. Verify the approval through the practice's operating procedure before invoking the command. The journal stores the grant and roster references and a keyed scope commitment. A retry reconciles the existing event with the independent journal.

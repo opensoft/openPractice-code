@@ -229,6 +229,102 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
 }
 
 void main() {
+  testWidgets('booking requires a current clinician and preserves old visits', (
+    tester,
+  ) async {
+    var available = false;
+    var departed = false;
+    final submitted = <String>[];
+    final api = testApi((method, payload, _) {
+      switch (method) {
+        case 'list_sessions':
+          return ok({
+            'locations': [
+              {'location_id': 'room', 'label': 'Main office'},
+            ],
+            'providers': [
+              if (available) ...[
+                {'provider_id': 'p1', 'label': 'Alex Example'},
+                if (!departed) {'provider_id': 'p2', 'label': 'Bri Example'},
+              ],
+            ],
+            'sessions': [
+              {
+                if (submitted.isNotEmpty) 'provider_id': submitted.single,
+                'appointment_id': 'old',
+                'location_id': 'room',
+                'patient_id': patient,
+                'day': payload['day'],
+                'time': '08:00',
+                'mode': 'in-person',
+                'stage': 'scheduled',
+              },
+            ],
+          });
+        case 'book_session':
+          if (departed) return refused('not_found', status: 404);
+          submitted.add(payload['provider_id'] as String);
+          return ok({});
+        default:
+          return patientSearch(method, scheduling: true);
+      }
+    });
+    await searchAndPick(tester, api);
+    bool enabled() =>
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'Book session'),
+            )
+            .onPressed !=
+        null;
+    expect(enabled(), isFalse);
+    expect(find.textContaining('No active clinicians'), findsOneWidget);
+    expect(find.textContaining('Provider not recorded'), findsOneWidget);
+    available = true;
+    await tap(tester, 'Load sessions');
+    expect(enabled(), isFalse);
+    await tap(tester, 'Rendering provider');
+    await tester.tap(find.text('Bri Example').last);
+    await tester.pumpAndSettle();
+    expect(enabled(), isTrue);
+    await tester.enterText(dateField('Start time (HH:MM)'), '12:00');
+    await tap(tester, 'Book session');
+    expect(submitted, ['p2']);
+    expect(
+      find.textContaining(RegExp(r'08:00.*Bri Example', dotAll: true)),
+      findsOneWidget,
+    );
+    departed = true;
+    await tap(tester, 'Book session');
+    expect(enabled(), isFalse);
+    expect(find.textContaining('Booking unavailable.'), findsOneWidget);
+    expect(submitted, ['p2']);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await tap(tester, 'Load sessions');
+      expect(enabled(), isFalse);
+      expect(
+        find.textContaining('Previously assigned clinician (p2)'),
+        findsOneWidget,
+      );
+    }
+    await tap(tester, 'Rendering provider');
+    await tester.tap(find.text('Alex Example').last);
+    await tester.pumpAndSettle();
+    expect(enabled(), isTrue);
+    expect(
+      find.textContaining('Previously assigned clinician (p2)'),
+      findsOneWidget,
+    );
+    available = false;
+    await tap(tester, 'Load sessions');
+    expect(enabled(), isFalse);
+    expect(find.text('Bri Example'), findsNothing);
+    expect(
+      find.textContaining('Previously assigned clinician (p2)'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('unreadable demand can be refreshed without stale counts', (
     tester,
   ) async {
@@ -525,6 +621,9 @@ void main() {
       switch (method) {
         case 'list_sessions':
           return ok({
+            'providers': [
+              {'provider_id': 'clinician-a', 'label': 'Alex Example'},
+            ],
             'locations': [
               {'location_id': 'room', 'label': 'Main office'},
             ],
@@ -532,6 +631,7 @@ void main() {
               if (booked)
                 {
                   'location_id': 'room',
+                  'provider_id': 'clinician-a',
                   'patient_id': patient,
                   'day': payload['day'],
                   'time': '09:10',
@@ -543,6 +643,7 @@ void main() {
             ],
           });
         case 'book_session':
+          expect(payload['provider_id'], 'clinician-a');
           expect(payload['visit_type'], 'procedure-rn-10');
           expect(payload['time'], '09:10');
           expect(payload['patient_id'], patient);
@@ -707,6 +808,9 @@ void main() {
           case 'list_sessions':
             loads++;
             return ok({
+              'providers': [
+                {'provider_id': 'clinician-a', 'label': 'Alex Example'},
+              ],
               'locations': [
                 {'location_id': 'room', 'label': 'Synthetic Room'},
               ],
@@ -814,6 +918,9 @@ void main() {
         switch (method) {
           case 'list_sessions':
             return ok({
+              'providers': [
+                {'provider_id': 'clinician-a', 'label': 'Alex Example'},
+              ],
               'locations': [
                 {'location_id': 'room', 'label': 'Synthetic Room'},
               ],

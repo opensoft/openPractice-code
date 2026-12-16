@@ -342,6 +342,18 @@ def verify_registry_schema(frappe):
     print("PASS: Installed registry schema preserves lookup indexes and private DocType defaults")
 
 
+RENDERER = "synthetic-rendering-clinician"
+
+
+def seed_clinician(frappe, practice, roster=RENDERER):
+    user = f"synthetic.{roster}@registry.test"
+    seed_user(frappe, user, read_password())
+    party = roster + "-party"
+    seed_staff_party(frappe, practice, party, "Synthetic Visit Clinician")
+    insert_fixture(frappe, "Registry Roster Binding", roster, practice=practice,
+                   user=user, party_id=party, actor_kind="human", is_clinician=1, active=1)
+
+
 def seed_staff_party(frappe, practice, party, label, *, birth_date=None):
     from open_practice.registry.patients import parse_party_name
 
@@ -387,6 +399,16 @@ def verify_nonhuman_roster(frappe, must_deny):
                 role=ROLE, capability=CAPABILITY, office=OFFICE_A, active=1,
             )
             must_deny(f"{kind} using a human staff grant", user=user)
+            entry.is_clinician = 1
+            try:
+                entry.save(ignore_permissions=True)
+            except frappe.ValidationError as error:
+                assert "named human roster entry" in str(error)
+                # A failed save advances the document's in-memory modification time.
+                entry = frappe.get_doc(doctype, name)
+                assert not entry.is_clinician
+            else:
+                raise AssertionError("Nonhuman clinician designation accepted")
             entry.party_id = FIXTURE_PRACTICE_A["party"]
             try:
                 entry.save(ignore_permissions=True)
@@ -671,6 +693,8 @@ def verify_setup_binding(site, sites_path):
         seed_staff_party(frappe, scope.name, OWNER_MANAGER_PARTY, "Synthetic Manager Owner", birth_date=SYNTHETIC_DOB)
         seed_staff_party(frappe, scope.name, "synthetic-reader-actor", "Synthetic Office Reader")
         seed_staff_party(frappe, scope.name, "synthetic-guarantor-reader-actor", "Synthetic Guarantor Reader")
+        seed_clinician(frappe, scope.name)
+        seed_clinician(frappe, PRACTICE_B, "synthetic-other-clinician")
         roster = insert_fixture(
             frappe, "Registry Roster Binding", "synthetic-registered-practice-roster",
             user=REGISTRAR, practice=scope.name, party_id=OWNER_MANAGER_PARTY,
@@ -849,6 +873,7 @@ def verify_setup_binding(site, sites_path):
         initialize_practice_anchor(fresh.name)
         frappe.db.commit()
         verify_registrar_provisioning(frappe, scope, roster.name, reader.name)
+        verify_clinician_designation(frappe, scope.name, roster.name)
         assert resolve_staff_actor(REGISTRAR, practice_id=scope.name, office_id=scope.primary_office,
                                    capability="patient.read").roster_id == roster.name
         assert resolve_staff_actor(AUTHORITY_STAFF, practice_id=scope.name, office_id=AUTHORITY_OFFICE,
@@ -865,6 +890,75 @@ def verify_setup_binding(site, sites_path):
         print("PASS: Existing setup maps once after migration, new setup binds on save, and grants stay explicit")
     finally:
         frappe.destroy()
+
+
+def verify_clinician_designation(frappe, practice, operator):
+    """Rehearse opt-in for an existing binding, with no eligibility inherited from grants."""
+    from open_practice.registry.context import RegistryAccessDenied
+    from open_practice.registry.registrar_provisioning import set_rendering_clinician
+    from open_practice.registry.sessions import _clinicians
+
+    kind = "Registry Roster Binding"
+    frappe.db.set_value(kind, RENDERER, "is_clinician", 0)
+    frappe.db.commit()
+    assert not _clinicians(practice)
+    frappe.db.rollback()
+
+    def apply(ref, enabled=True, target=RENDERER):
+        return set_rendering_clinician(
+            practice, target, operator_roster=operator, approval_ref=ref, enabled=enabled,
+        )
+
+    def reject(*args):
+        try:
+            apply(*args)
+        except RegistryAccessDenied:
+            return
+        raise AssertionError("Invalid clinician designation accepted")
+
+    reject("synthetic-self", True, operator)
+    reject("synthetic-foreign", True, "synthetic-other-clinician")
+    first = apply("synthetic-designation")
+    assert first["is_clinician"] and first == apply("synthetic-designation")
+    reject("synthetic-designation", False)
+    user = frappe.db.get_value(kind, RENDERER, "user")
+    frappe.db.set_value("User", user, "enabled", 0)
+    frappe.db.set_value(kind, RENDERER, "active", 0)
+    frappe.db.commit()
+    assert not apply("synthetic-withdrawal", False)["is_clinician"]
+    reject("synthetic-disabled")
+    frappe.db.set_value("User", user, "enabled", 1)
+    frappe.db.set_value(kind, RENDERER, "active", 1)
+    frappe.db.commit()
+    assert not _clinicians(practice, selected=RENDERER)
+    reject("synthetic-designation")
+    assert not _clinicians(practice)
+    assert apply("synthetic-reapproved")["event_id"] != first["event_id"]
+    assert [p["provider_id"] for p in _clinicians(practice)] == [RENDERER]
+    assert not frappe.db.exists("Registry Staff Grant", {"roster_binding": RENDERER})
+    document = frappe.get_doc(kind, RENDERER)
+    document.party_id = OWNER_MANAGER_PARTY
+    try:
+        document.save(ignore_permissions=True)
+    except frappe.ValidationError:
+        frappe.db.rollback()
+    else:
+        raise AssertionError("Roster changed person under a stable booking ID")
+
+    def omitted():
+        assert not _clinicians(practice) and not _clinicians(practice, selected=RENDERER)
+        frappe.db.rollback()
+
+    frappe.db.set_value("User", user, "enabled", 0)
+    omitted()
+    frappe.db.set_value(kind, RENDERER, "active", 0)
+    omitted()
+    frappe.db.set_value(kind, RENDERER, "user", "Administrator")
+    omitted()
+    frappe.db.set_value(kind, RENDERER, "user", REGISTRAR)
+    omitted()
+    assert _clinicians(practice, selected=RENDERER)
+    frappe.db.rollback()
 
 
 def verify_registrar_provisioning(frappe, scope, registrar, operator):
@@ -2890,7 +2984,7 @@ def check_hard_delete_eligibility(registrar, verifier, ungranted, manager, sites
             day = "2025-07-11"
             clinic = next(row for row in api_ok(registrar, "list_sessions", {**scope, "day": day})["locations"]
                           if row["kind"] == "clinic")
-            api_ok(registrar, "book_session", {**scope, "patient_id": subject["patient_id"],
+            api_ok(registrar, "book_session", {**scope, "provider_id": RENDERER, "patient_id": subject["patient_id"],
                                               "location_id": clinic["location_id"], "day": day,
                                               "time": "17:15", "mode": "in-person"})
         else:
@@ -4331,7 +4425,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 other_staff = HttpSession(other_staff.base_url, other_staff.site)
                 other_staff.login(OTHER_REGISTRAR, password)
 
-                booking = {**scope, "patient_id": patient["patient_id"], "location_id": "alf-bound-fixture",
+                booking = {**scope, "provider_id": RENDERER, "patient_id": patient["patient_id"], "location_id": "alf-bound-fixture",
                            "mode": "in-person", "day": "2026-11-21", "time": "09:10"}
                 visit = api_ok(registrar, "book_session", booking)
                 selected = {**scope, "appointment_id": visit["appointment_id"]}
@@ -4528,7 +4622,7 @@ def _check_frozen_subscriber(segments, redacted, protected, member_id):
 
 def _wrap_flu_visit(biller, scope, patient, day, slot):
     visit = api_ok(biller, "book_session", {
-        **scope, "patient_id": patient, "location_id": "alf-bound-fixture", "mode": "in-person",
+        **scope, "provider_id": RENDERER, "patient_id": patient, "location_id": "alf-bound-fixture", "mode": "in-person",
         "day": day, "time": slot,
     })
     selection = {**scope, "appointment_id": visit["appointment_id"]}
@@ -5387,7 +5481,7 @@ def check_unfinished_visit_retirement(registrar, verifier, link_signer, manager,
     day = {**office, "day": "2025-05-29"}
     site = api_ok(registrar, "list_sessions", day)["locations"][0]["location_id"]
     visit = api_ok(registrar, "book_session", {
-        **day, "patient_id": VISIT_DUPLICATE, "location_id": site, "time": "09:10", "mode": "in-person",
+        **day, "provider_id": RENDERER, "patient_id": VISIT_DUPLICATE, "location_id": site, "time": "09:10", "mode": "in-person",
     }, key="synthetic-visit-before-retirement")
     work = None
     for stage in ("scheduled", "available", "ready", "started", "ended"):
@@ -5490,7 +5584,7 @@ def check_duplicate_retirement(registrar, verifier, link_signer, ungranted, mana
               key="synthetic-duplicate-revoked-grant")
     run_audit_fixture(manager, "restore-duplicate-signer")
     availability = api_ok(registrar, "list_sessions", {**office, "day": "2099-02-01"})
-    booking = {**office, "patient_id": DUPLICATE_RECORD, "location_id": availability["locations"][0]["location_id"],
+    booking = {**office, "provider_id": RENDERER, "patient_id": DUPLICATE_RECORD, "location_id": availability["locations"][0]["location_id"],
                "day": "2099-02-01", "time": "17:00", "mode": "in-person"}
     appointment = api_ok(registrar, "book_session", booking, key="synthetic-competing-duplicate-booking")
     refused = api_error(verifier, "retire_duplicate", command, status=409, code="future_appointment",
@@ -5933,7 +6027,7 @@ def check_patient_lifecycle(registrar, biller, ungranted, manager, patient_id):
     assert resumed["active"] and resumed["patient_id"] == patient_id
     locations = api_ok(registrar, "list_sessions", {**scope, "day": "2025-02-16"})["locations"]
     location = next(row["location_id"] for row in locations if row["kind"] == "clinic")
-    booking = {**scope, "patient_id": patient_id, "location_id": location,
+    booking = {**scope, "provider_id": RENDERER, "patient_id": patient_id, "location_id": location,
                "mode": "in-person", "time": "16:10"}
     future_day = "2025-02-18"
     future_visit = api_ok(registrar, "book_session", {**booking, "day": future_day})
@@ -7550,17 +7644,31 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
     other_scope = {"practice_id": PRACTICE_B, "office_id": OFFICE_B}
     other_sessions = api_ok(other_staff, "list_sessions", {**other_scope, "day": day})
     assert primary_clinic["location_id"] not in {row["location_id"] for row in other_sessions["locations"]}
+    assert {row["provider_id"] for row in other_sessions["providers"]} == {"synthetic-other-clinician"}
     api_error(other_staff, "book_session",
-              {**other_scope, "location_id": primary_clinic["location_id"], "patient_id": other_patient["patient_id"],
+              {**other_scope, "provider_id": "synthetic-other-clinician",
+               "location_id": primary_clinic["location_id"], "patient_id": other_patient["patient_id"],
                "mode": "in-person", "day": day, "time": "09:10"},
               status=404, code="not_found")
     for index, (kind, mode) in enumerate((
         ("clinic", "in-person"), ("clinic", "telemedicine"),
         ("alf", "in-person"), ("alf", "telemedicine"),
     )):
-        request = {**operations, "patient_id": patient_id, "location_id": locations[kind],
+        request = {**operations, "provider_id": RENDERER, "patient_id": patient_id, "location_id": locations[kind],
                    "mode": mode, "day": day, "time": f"{9 + index:02d}:10"}
         if index == 0:
+            assert initial["providers"] == [{"provider_id": RENDERER, "label": "Synthetic Visit Clinician"}]
+            assert RENDERER not in {row["provider_id"] for row in other_sessions["providers"]}
+            no_provider = {k: v for k, v in request.items() if k != "provider_id"}
+            api_error(registrar, "book_session", no_provider, status=400, code="invalid_request")
+            for invalid in ("synthetic-other-clinician", "synthetic-registered-practice-roster", RENDERER.upper()):
+                api_error(registrar, "book_session", {**request, "provider_id": invalid},
+                          status=404, code="not_found")
+            assert not api_ok(registrar, "list_sessions", location_request)["sessions"]
+            historical = {**no_provider, "day": "2025-01-11"}
+            old = seed_legacy_scoped_session(registrar, historical, "15:30", sites_path)
+            previous, = api_ok(registrar, "list_sessions", {**operations, "day": historical["day"]})["sessions"]
+            assert previous["appointment_id"] == old and previous["provider_id"] is None
             legacy_slot = request["time"] + "-07:00"
             legacy_reference = seed_legacy_scoped_session(registrar, request, legacy_slot, sites_path)
             seed_legacy_scoped_session(
@@ -7626,6 +7734,7 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         final = api_ok(registrar, "list_sessions", location_request)
         saved = next(row for row in final["sessions"] if row["appointment_id"] == appointment)
         assert saved["stage"] == "wrapped" and saved["patient_id"] == patient_id
+        assert saved["provider_id"] == visit["provider_id"] == RENDERER
         assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
@@ -7649,6 +7758,7 @@ def seed_legacy_scoped_session(registrar, request, slot, sites_path, *, office=N
             frappe, "OpenPractice Desk Appointment", reference,
             registry_practice=request["practice_id"], registry_office=scoped_office,
             registry_patient=request["patient_id"], location=request["location_id"],
+            registry_provider=request.get("provider_id"),
             mode=request["mode"], day=request["day"], slot=slot, visit_type="standard", roster="[]",
             staffing_windows="[]", events=json.dumps([{**_event("scheduled"), "recorded_by": REGISTRAR}]),
         )
@@ -7801,7 +7911,7 @@ def check_alf_registration(registrar, other_staff, setup_only, manager, desk_onl
     assert api_ok(other_staff, "list_alf_locations", other_scope)["locations"] == []
     raw = f"/api/resource/{quote('Registry Session Location', safe='')}/{location}"
     check_status("raw ALF location denied", manager.request("GET", raw)[0], (403, 404))
-    visit = {**scope, "patient_id": patient_id, "location_id": location, "day": "2026-12-11",
+    visit = {**scope, "provider_id": RENDERER, "patient_id": patient_id, "location_id": location, "day": "2026-12-11",
              "time": "09:10", "mode": "in-person"}
     original = api_ok(registrar, "book_session", visit)
     revised = api_ok(registrar, "set_alf_agreement", update)

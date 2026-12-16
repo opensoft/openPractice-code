@@ -525,8 +525,20 @@ def _reassert_birth_date(payload, practice, request_id):
     closed_fields(payload, {"practice_id", "patient_id", "link_id", "review_id", "demographic_version"})
     patient = patients.get_patient(practice, opaque_id(payload["patient_id"]))
     actor = ehr_staff.review_actor(patient)
+    action = "reassert_ehr_birth_date"
+    receipt, intent, stored = receipts.lookup(
+        _handle_key(), actor, action, frappe.request.headers.get("Idempotency-Key"), payload
+    )
+    subjects = [patient["patient_id"], payload["link_id"], payload["review_id"]]
+    if stored is not None:
+        if stored != patient["patient_id"]:
+            raise ApiFault(409, "idempotency_conflict")
+        ehr_staff.verify_reassertion(patient, actor, payload)
+        _record(actor, "replay_" + action, request_id, subjects)
+        return {"status": "queued"}
     ehr_staff.reassert(patient, actor, payload)
-    _record(actor, "reassert_ehr_birth_date", request_id, [patient["patient_id"], payload["link_id"], payload["review_id"]],
+    receipts.record(receipt, intent, patient["patient_id"])
+    _record(actor, action, request_id, subjects,
             after={"version": payload["demographic_version"]}, reason_code="reassertion_after_hold_rejected")
     return {"status": "queued"}
 

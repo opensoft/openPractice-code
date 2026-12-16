@@ -1010,9 +1010,41 @@ def _held_decisions(options, patient, uid, staff, report):
         request["demographic_version"] = refreshed["version"]
         before = audit.verify_practice(route.practice_id)
         frappe.db.rollback()
-        assert _post(command, request) == {"status": "queued"}
-    assert audit.verify_practice(route.practice_id) == before + 1
+        # The outbox can be committed before the independent checkpoint is published.
+        retry_key = uuid4().hex
+        responses = []
+
+        def interrupted_command():
+            responses.append(command())
+            return responses[-1]
+
+        with patch.object(audit, "_append_checkpoint", side_effect=OSError) as interrupted:
+            _post(interrupted_command, request, key=retry_key, fail="outcome_indeterminate")
+        interrupted.assert_called_once()
+        assert frappe.local.response["http_status_code"] == 503
+        assert set(responses[0]) == {"request_id", "status", "code"}
+        with TestCase().assertRaises(audit.AuditUnavailable):
+            audit.verify_practice(route.practice_id)
+        frappe.db.rollback()
+        sealed = _outbound(uid)
+        assert len(pending()) == 1
+        _post(command, dict(request, demographic_version=refreshed["version"] - 1),
+              key=retry_key, fail="idempotency_conflict")
+        grant = frappe.db.get_value("Registry Staff Grant", {
+            "roster_binding": staff, "office": route.office_id, "capability": "patient.ehr.review",
+        }, "name")
+        assert grant
+        frappe.db.set_value("Registry Staff Grant", grant, "active", 0)
+        frappe.db.commit()
+        _post(command, request, key=retry_key, fail="permission_denied")
+        frappe.db.set_value("Registry Staff Grant", grant, "active", 1)
+        frappe.db.commit()
+        assert _post(command, request, key=retry_key) == {"status": "queued"}
+    assert audit.verify_practice(route.practice_id) == before + 2
+    actions = [json.loads(row["metadata"])["action"] for row in audit._event_rows(route.practice_id, after=before)]
+    assert actions == ["reassert_ehr_birth_date", "replay_reassert_ehr_birth_date"]
     frappe.db.rollback()
+    assert _outbound(uid) == sealed
     _post(command, request, fail="stale_revision")
     key, = pending()
     assert worker().deliver(key) == "identity_review"
@@ -1025,7 +1057,12 @@ def _held_decisions(options, patient, uid, staff, report):
     fresh, = read()["ehr_delivery_alerts"]
     assert fresh["result"] == "identity_review" and not {"link_id", "review_id"} & fresh.keys()
     assert chart.holds[uid]["review"] != work["review_id"]
-    report("site-reassert", rejection_owned=True, unrelated_still_held=True, late_confirmation_refused=True,
+    # The old receipt cannot act on a later identity review.
+    current = _outbound(uid)
+    _post(command, request, key=retry_key, fail="stale_revision")
+    assert _outbound(uid) == current and not pending()
+    report("site-reassert", checkpoint_recovered=True, changed_intent_refused=True, revoked_refused=True,
+           replay_audit=True, fresh_hold_protected=True, one_envelope=True, rejection_owned=True, unrelated_still_held=True, late_confirmation_refused=True,
            permission_checked=True, stale_blocked=True, one_audit=True, fresh_hold=True, old_replay_inert=True,
            audit_rollback=True, rollover=True, mixed_grants=True, confirmed_baseline=True)
 

@@ -1076,6 +1076,7 @@ void main() {
             : refused('permission_denied', status: 403);
       });
       final command = (
+        operation: EhrOperation.correction,
         request: <String, dynamic>{
           'practice_id': practice,
           'patient_id': patient,
@@ -1086,17 +1087,17 @@ void main() {
         key: newRequestKey(),
       );
       await expectLater(
-        api.sendCorrection(command),
+        api.sendEhrDecision(command),
         throwsA(isA<RegistryFailure>()),
       );
-      expect(api.pendingCorrection(practice, patient), command);
-      expect(api.pendingCorrection('another', patient), isNull);
-      expect(api.pendingCorrection(practice, 'another'), isNull);
+      expect(api.pendingEhrDecision(practice, patient), command);
+      expect(api.pendingEhrDecision('another', patient), isNull);
+      expect(api.pendingEhrDecision(practice, 'another'), isNull);
       await expectLater(
         api.call('read_patient', {}),
         throwsA(isA<RegistryFailure>()),
       );
-      expect(api.pendingCorrection(practice, patient), isNull);
+      expect(api.pendingEhrDecision(practice, patient), isNull);
     },
   );
 

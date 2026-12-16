@@ -5,7 +5,10 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 
 typedef Record = Map<String, dynamic>;
-typedef CorrectionCommand = ({Record request, String key});
+
+enum EhrOperation { correction, reassertBirthDate }
+
+typedef EhrCommand = ({EhrOperation operation, Record request, String key});
 
 String newRequestKey() {
   final random = Random.secure();
@@ -56,41 +59,46 @@ class RegistryApi {
 
   // A response may arrive after the patient route has closed. Only this
   // signed-in client may resume the original request for that patient.
-  final _corrections = <(String, String), CorrectionCommand>{};
+  final _decisions = <(String, String), EhrCommand>{};
   final _sending = <(String, String), Completer<void>>{};
 
-  Future<void>? correctionInFlight(String practice, String patient) =>
+  Future<void>? ehrDecisionInFlight(String practice, String patient) =>
       _sending[(practice, patient)]?.future;
 
-  CorrectionCommand? pendingCorrection(String practice, String patient) {
+  EhrCommand? pendingEhrDecision(String practice, String patient) {
     final scope = (practice, patient);
-    return _sending.containsKey(scope) ? null : _corrections[scope];
+    return _sending.containsKey(scope) ? null : _decisions[scope];
   }
 
-  Future<void> sendCorrection(CorrectionCommand command) async {
+  Future<void> sendEhrDecision(EhrCommand command) async {
     if (_ended) throw _accessEnded;
     final request = command.request;
     final scope = (
       request['practice_id'] as String,
       request['patient_id'] as String,
     );
-    final pending = _corrections[scope];
+    final pending = _decisions[scope];
     if (_sending.containsKey(scope) ||
         (pending != null && pending != command)) {
       throw const RegistryFailure('Check the original decision.');
     }
     _sending[scope] = Completer<void>();
-    _corrections[scope] = command;
+    _decisions[scope] = command;
     try {
+      final reassert = command.operation == EhrOperation.reassertBirthDate;
       final result = await call(
-        'decide_ehr_correction',
+        reassert ? 'reassert_ehr_birth_date' : 'decide_ehr_correction',
         request,
         idempotencyKey: command.key,
       );
-      if (result['outcome'] != request['outcome']) {
+      final confirmed = reassert
+          ? result['status'] == 'queued'
+          : result['outcome'] != null &&
+                result['outcome'] == request['outcome'];
+      if (!confirmed) {
         throw const RegistryFailure('Check the original decision.');
       }
-      _corrections.remove(scope);
+      _decisions.remove(scope);
     } on RegistryFailure catch (failure) {
       if (!failure.accessLost &&
           (failure.code == null ||
@@ -98,7 +106,7 @@ class RegistryApi {
               failure.code == 'temporarily_unavailable')) {
         rethrow;
       }
-      _corrections.remove(scope);
+      _decisions.remove(scope);
       rethrow;
     } finally {
       _sending.remove(scope)!.complete();
@@ -137,7 +145,7 @@ class RegistryApi {
           .then((reply) {
             if (reply.statusCode == 401 || reply.statusCode == 403) {
               _ended = true;
-              _corrections.clear();
+              _decisions.clear();
               if (timedOut && !_lateAccessLoss.isCompleted) {
                 _lateAccessLoss.complete(_accessEnded);
               }

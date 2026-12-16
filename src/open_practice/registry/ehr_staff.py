@@ -296,6 +296,21 @@ def review_actor(patient):
     return reviewer
 
 
+def verify_reassertion(patient, actor, request):
+    """Only recover the original decision while that link is still active."""
+    from .ehr_resumption import REASSERT
+
+    linked = indexed_links(patient)
+    if linked:
+        for row in linked[1]:
+            decision = row.get("last_decision") or {}
+            if (row["link_id"] == request["link_id"] and row["state"] == "active"
+                    and decision.get("review_id") == request["review_id"]
+                    and decision.get("actor") == actor.roster_id and decision.get("reason") == REASSERT):
+                return
+    raise ApiFault(409, "stale_revision")
+
+
 def reassert(patient, actor, request):
     """The user can identify the alert and version, never supply a replacement value."""
     import frappe

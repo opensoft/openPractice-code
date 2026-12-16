@@ -141,8 +141,8 @@ class _PatientRecordState extends State<PatientRecord> {
   String? subscriberEvidence;
   String? guarantorEvidence;
   String? pendingKey;
-  CorrectionCommand? get _pendingCorrection =>
-      widget.api.pendingCorrection(widget.practiceId, widget.patientId);
+  EhrCommand? get _pendingEhrDecision =>
+      widget.api.pendingEhrDecision(widget.practiceId, widget.patientId);
   bool includeVersions = false;
   bool showPatientCommunication = false;
   bool busy = true;
@@ -219,9 +219,9 @@ class _PatientRecordState extends State<PatientRecord> {
     bool versions, {
     bool? includeCommunication,
   }) async {
-    // A previous route may still be sending a correction. Read the current
+    // A previous route may still be sending a decision. Read the current
     // record only after its reply, timeout, or access failure.
-    final sending = widget.api.correctionInFlight(
+    final sending = widget.api.ehrDecisionInFlight(
       widget.practiceId,
       widget.patientId,
     );
@@ -250,7 +250,7 @@ class _PatientRecordState extends State<PatientRecord> {
       asOf = day;
       includeVersions = versions;
       // Refresh can remove a committed decision from the queue before its reply arrives.
-      stale = _pendingCorrection != null;
+      stale = _pendingEhrDecision != null;
       offerLifecycleReview = false;
       editor = null;
       date.text = day ?? result['facts_as_of'] as String;
@@ -262,7 +262,7 @@ class _PatientRecordState extends State<PatientRecord> {
       setState(() => error = 'Enter an as-of date in YYYY-MM-DD format.');
       return;
     }
-    if (_pendingCorrection != null && recordScroll.hasClients) {
+    if (_pendingEhrDecision != null && recordScroll.hasClients) {
       recordScroll.jumpTo(0);
     }
     _operate(() => _load(day, versions));
@@ -1435,13 +1435,14 @@ class _PatientRecordState extends State<PatientRecord> {
 
   Future<void> _decideCorrection(Record decision) async {
     if (busy || editor != null || !_can('ehr_correction')) return;
-    await _sendCorrection((
+    await _sendEhrDecision((
+      operation: EhrOperation.correction,
       request: Map<String, dynamic>.unmodifiable({..._subject, ...decision}),
       key: newRequestKey(),
     ));
   }
 
-  Future<void> _sendCorrection(CorrectionCommand command) async {
+  Future<void> _sendEhrDecision(EhrCommand command) async {
     if (busy || accessLost) return;
     if (recordScroll.hasClients) recordScroll.jumpTo(0);
     await _operate(() async {
@@ -1451,16 +1452,21 @@ class _PatientRecordState extends State<PatientRecord> {
         widget.onRecordWriteStarted?.call(affectsIdentity: true);
       }
       try {
-        await widget.api.sendCorrection(command);
+        await widget.api.sendEhrDecision(command);
       } on RegistryFailure {
         if (mounted) stale = true;
         rethrow;
       }
       if (!mounted) return;
       setState(() {
-        savedMessage = outcome == 'applied'
-            ? 'Correction applied. EHR update queued.'
-            : 'Correction declined. Patient details unchanged.';
+        savedMessage = switch (command.operation) {
+          EhrOperation.reassertBirthDate =>
+            'Date of birth queued for EHR review.',
+          EhrOperation.correction =>
+            outcome == 'applied'
+                ? 'Correction applied. EHR update queued.'
+                : 'Correction declined. Patient details unchanged.',
+        };
         stale = true;
       });
       await _load(null, includeVersions);
@@ -1500,26 +1506,16 @@ class _PatientRecordState extends State<PatientRecord> {
         busy ||
         !_can('ehr_reassert'))
       return;
-    if (recordScroll.hasClients) recordScroll.jumpTo(0);
-    await _operate(() async {
-      final result = await widget.api.call('reassert_ehr_birth_date', {
+    await _sendEhrDecision((
+      operation: EhrOperation.reassertBirthDate,
+      request: Map<String, dynamic>.unmodifiable({
         ..._subject,
         'link_id': notice['link_id'],
         'review_id': notice['review_id'],
         'demographic_version': notice['version'],
-      });
-      if (result['status'] != 'queued') {
-        throw const RegistryFailure(
-          'Reload the record to check the review status.',
-        );
-      }
-      if (!mounted) return;
-      setState(() {
-        savedMessage = 'Date of birth queued for EHR review.';
-        stale = true;
-      });
-      await _load(null, includeVersions);
-    });
+      }),
+      key: newRequestKey(),
+    ));
   }
 
   Widget _deliveryAlert(Record notice) {
@@ -2036,18 +2032,22 @@ class _PatientRecordState extends State<PatientRecord> {
               ),
             if (conflictSummary != null)
               Semantics(liveRegion: true, child: Text(conflictSummary!)),
-            if (_pendingCorrection case final command? when record != null) ...[
-              Text(
-                command.request['outcome'] == 'applied'
-                    ? 'The update is unconfirmed. Retry to recover the result.'
-                    : 'The decline is unconfirmed. Retry to recover the result.',
-              ),
+            if (_pendingEhrDecision case final command?
+                when record != null) ...[
+              Text(switch (command.operation) {
+                EhrOperation.reassertBirthDate =>
+                  'The review request is unconfirmed. Retry to recover the result.',
+                EhrOperation.correction =>
+                  command.request['outcome'] == 'applied'
+                      ? 'The update is unconfirmed. Retry to recover the result.'
+                      : 'The decline is unconfirmed. Retry to recover the result.',
+              }),
               FilledButton(
                 onPressed: busy
                     ? null
                     : () {
-                        if (_pendingCorrection == command)
-                          _sendCorrection(command);
+                        if (_pendingEhrDecision == command)
+                          _sendEhrDecision(command);
                       },
                 child: const Text('Retry original decision'),
               ),

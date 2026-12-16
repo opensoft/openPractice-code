@@ -843,18 +843,27 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     final details =
         "${visit['day']} at ${_sessionTime(visit['time'])} · ${visit['mode']}"
         " · ${locationName ?? 'Saved location'}$procedureLabel$visitLabel\n$providerLabel";
-    if (visit['billing_hold'] == 'flu_in_person_required') {
+    final hold = visit['documentation_hold'] as Record?;
+    final clock = visit['filing_clock'] as Record?;
+    final fluHold = visit['billing_hold'] == 'flu_in_person_required';
+    // A scheduler may see a hold without knowing which records are linked.
+    final needsReview =
+        visit['stage'] == 'wrapped' &&
+        visit['billing_check_required'] == true &&
+        visit['can_prepare_mock_billing'] != true &&
+        hold == null &&
+        clock == null;
+    if (fluHold || needsReview) {
+      final reason = fluHold
+          ? 'Flu test claims require an in-person visit.'
+          : 'Billing eligibility is unverified. Ask a billing reviewer to check this visit.';
       return Card(
         child: ListTile(
           title: const Text('Wrapped up · Billing on hold'),
-          subtitle: Text(
-            'Flu test claims require an in-person visit.\n$details',
-          ),
+          subtitle: Text('$reason\n$details'),
         ),
       );
     }
-    final hold = visit['documentation_hold'] as Record?;
-    final clock = visit['filing_clock'] as Record?;
     if (hold == null && clock == null) {
       final title = visit['billing_check_required'] == true
           ? 'Wrapped up'

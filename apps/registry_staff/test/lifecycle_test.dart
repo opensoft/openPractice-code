@@ -278,6 +278,60 @@ void main() {
       }
     },
   );
+  testWidgets(
+    'unverified billing shows a neutral reason until review is available',
+    (tester) async {
+      var canReview = false;
+      final api = testApi((method, payload, _) {
+        if (method != 'list_sessions') {
+          return patientSearch(method, scheduling: true);
+        }
+        return ok({
+          'locations': [
+            {'location_id': 'room', 'label': 'Main office'},
+          ],
+          'providers': [
+            {'provider_id': 'p1', 'label': 'Alex Example'},
+          ],
+          'sessions': [
+            {
+              'appointment_id': 'held-visit',
+              'patient_id': patient,
+              'provider_id': 'p1',
+              'location_id': 'room',
+              'day': payload['day'],
+              'time': '09:15',
+              'mode': 'in-person',
+              'stage': 'wrapped',
+              'ready_for_billing': false,
+              'billing_check_required': true,
+              if (canReview) ...{
+                'can_prepare_mock_billing': true,
+                'billing_case_id': 'case-1',
+              },
+            },
+          ],
+        });
+      });
+      await searchAndPick(tester, api);
+      final reason = find.textContaining(
+        'Billing eligibility is unverified. Ask a billing reviewer to check this visit.',
+      );
+      for (var attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await tap(tester, 'Load sessions');
+        expect(find.text('Wrapped up · Billing on hold'), findsOneWidget);
+        expect(reason, findsOneWidget);
+        expect(find.text('Ready for billing'), findsNothing);
+        expect(find.text('Prepare flu test claim'), findsNothing);
+        expect(find.text('Review billing case'), findsNothing);
+        expect(find.textContaining('Flu test claims'), findsNothing);
+      }
+      canReview = true;
+      await tap(tester, 'Load sessions');
+      expect(reason, findsNothing);
+      expect(find.text('Review billing case'), findsOneWidget);
+    },
+  );
   testWidgets('booking requires a current clinician and preserves old visits', (
     tester,
   ) async {

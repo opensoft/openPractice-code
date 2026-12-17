@@ -267,7 +267,8 @@ class NovitasAcknowledgmentTest(TestCase):
             self.assertEqual((result.status, result.scope), ("Rejected" if rejected else "Accepted", "claim"))
         with self.assertRaises(ValueError):
             correlate_acknowledgment(
-                self.outbound, report.replace(b"XX*1234567893", b"XX*1111111111"),
+                # Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+                self.outbound, report.replace(b"XX*9000000015", b"XX*1111111111"),
             )
 
     def test_277ca_refuses_wrong_batch_or_claim_and_unconfirmed_status(self):
@@ -278,7 +279,7 @@ class NovitasAcknowledgmentTest(TestCase):
             report.replace(b"HL*4*3*PT", b"HL*4*2*PT"),
             report.replace(b"STC*A2:20*20261126*WQ", b"STC*A1:19*20261126*WQ"),
             report.replace(b"005010X214", b"005010X212"),
-            response_277(self.outbound, provider_rejection=True).replace(b"XX*1234567893", b"XX*1111111111"),
+            response_277(self.outbound, provider_rejection=True).replace(b"XX*9000000015", b"XX*1111111111"),
         ):
             with self.assertRaises(ValueError) as failure:
                 correlate_acknowledgment(self.outbound, altered)

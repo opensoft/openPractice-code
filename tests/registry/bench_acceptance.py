@@ -49,8 +49,9 @@ BROWSER_PATIENT_FUTURE_MEMBER_ID = "SYNTHETIC-FUTURE"
 
 # Format-constrained synthetic identifiers for isolated 837P coverage tests only.
 # The first matches the synthetic CSV. Neither establishes payer test approval.
+# Public CMS format examples only. See fixture-provenance.md.
 SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
-SYNTHETIC_CORRECTED_MBI = "1EG4TE5MK74"
+SYNTHETIC_CORRECTED_MBI = "1EG4TE5MK72"
 
 
 def check_browser_patient_fixture():
@@ -4151,8 +4152,8 @@ def synthetic_renderer_rule(practice, office, provider=RENDERER, **changes):
         "practice_id": practice, "office_id": office, "provider_id": provider,
         "location_id": "alf-bound-fixture", "first_day": "2020-01-01", "last_day": "2099-12-31",
         "payer_id": "04112", "payer_filing": "MB", "payer_product": "MEDICARE PART B",
-        "billing_npi": "1234567893", "billing_tax_qualifier": "EI", "billing_tax_id": "123456789",
-        "rendering_npi": "1111111112", "rendering_first_name": "TEST",
+        "billing_npi": "9000000015", "billing_tax_qualifier": "EI", "billing_tax_id": "123456789",
+        "rendering_npi": "9000000023", "rendering_first_name": "TEST",
         "rendering_last_name": "CLINICIAN", "rendering_taxonomy": "", **changes,
     }
 
@@ -5064,6 +5065,21 @@ def _check_coverage_reapproval(frappe, batch, case, released, previous, current)
     print("PASS: A scoped biller reapproved one corrected version once while the released claim stayed locked")
 
 
+def check_colorado_subscribers(segments, expected_members):
+    """Both public examples may repeat. Match each patient and member to the exact claim."""
+    observed = {}
+    subscriber = None
+    for row in segments:
+        if row[:2] == ["NM1", "IL"]:
+            assert subscriber is None and row[8] == "MI"
+            subscriber = (row[3], row[9])
+        elif row[0] == "CLM":
+            assert subscriber is not None and row[1] not in observed
+            observed[row[1]] = subscriber
+            subscriber = None
+    assert subscriber is None and observed == expected_members
+
+
 def check_colorado_25_claim_batch(base_url, site, sites_path, password):
     import frappe
 
@@ -5074,6 +5090,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     subscribers = {}
     roster_rows = [SYNTHETIC_ROSTER_CSV.splitlines()[0]]
+    member_by_patient = {}
     for number, suffix in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXY", start=1):
         ref = f"BILLING-TEST-{number:06d}"
         family = f"VAXTEST{suffix}"
@@ -5087,7 +5104,10 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
             "administrative_sex": "female",
         }, key=f"synthetic-colorado-batch-patient-{number}")
         subscribers[ref] = patient["patient_id"]
-        roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,9AA0AA0AA{number:02d}")
+        # Vary the member value, retain 25 distinct synthetic subscriber bindings.
+        member = SYNTHETIC_ROSTER_MBI if number % 2 else SYNTHETIC_CORRECTED_MBI
+        member_by_patient[patient["patient_id"]] = (family, member)
+        roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,{member}")
 
     frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
@@ -5107,7 +5127,13 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
                 ))
             assert len(set(cases)) == 25
             with patch.dict(frappe.conf, config):
-                batch = check_colorado_batch_release(frappe, config["open_practice_novitas_registry"], cases)
+                expected_members = {
+                    case: member_by_patient[patient]
+                    for case, patient in zip(cases, subscribers.values(), strict=True)
+                }
+                batch = check_colorado_batch_release(
+                    frappe, config["open_practice_novitas_registry"], cases, expected_members,
+                )
                 frappe.db.commit()
                 audits = {"submission": batch, "performed_by": REGISTRAR}
                 count = frappe.db.count("OpenPractice Reconstruction Event", audits)
@@ -5124,7 +5150,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
         frappe.destroy()
 
 
-def check_colorado_batch_release(frappe, registry_config, cases):
+def check_colorado_batch_release(frappe, registry_config, cases, expected_members):
     from base64 import b64encode
     from unittest import TestCase
 
@@ -5174,6 +5200,8 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     assert segments[0][15] == "T"
     assert [row[0] for row in segments if row[0] in {"ST", "SE"}] == ["ST", "SE"]
     assert {row[1] for row in segments if row[0] == "CLM"} == set(cases)
+    assert len(expected_members) == 25 and len(set(expected_members.values())) == 25
+    check_colorado_subscribers(segments, expected_members)
     assert [row[1] for row in segments if row[0] == "SV1"] == ["HC:G0008"] * 25
     assert [row[1] for row in segments if row[0] == "HI"] == ["ABK:Z23"] * 25
     with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
@@ -9196,8 +9224,8 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None, acco
         "parent email": "synthetic-parent@registry.test",
         "guarantor email": "synthetic.guarantor-approved@registry.test",
         "revised guarantor email": "synthetic.guarantor-updated@registry.test",
-        "alternate phone": "555-010-0130",
-        "revised alternate phone": "555-010-0131",
+        "alternate phone": "202-555-0130",
+        "revised alternate phone": "202-555-0131",
         "subscriber name": "Synthetic Browser Subscriber",
         "subscriber member ID": "SYNTHETIC-NONSELF-BROWSER",
         "own member ID": "SYNTHETIC-OWN-FOR-BROWSER",

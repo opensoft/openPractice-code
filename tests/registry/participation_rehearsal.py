@@ -28,6 +28,7 @@ from open_practice.tests.test_novitas_ack import response_277, response_999
 from open_practice.participation_release import Approval, HeldCharge, Outcome, ParticipationKey, plan_release
 from registry_bench_acceptance import (
     BOUND_SCOPE_FILE, HttpSession, REGISTRAR, RENDERER, api_ok, check_registry_tls,
+    SYNTHETIC_ROSTER_MBI, SYNTHETIC_CORRECTED_MBI, check_colorado_subscribers,
     fixture_renderers_path, remove_novitas_fixture, synthetic_renderer_file, synthetic_renderer_rule,
     configure_novitas_fixture, read_password, require_disposable_site, require_tls_origin,
     seed_clinician, wait_for_billing_config, write_bench_site_config,
@@ -102,7 +103,7 @@ def release_once(approval, holds):
     return plan, batch
 
 
-def check_frozen(batch, plan):
+def check_frozen(batch, plan, members):
     claims.download_837p(batch.name)
     payload = frappe.local.response["filecontent"]
     digest = sha256(payload).hexdigest()
@@ -111,6 +112,9 @@ def check_frozen(batch, plan):
     assert segments[0][15] == "T" and sum(s[0] == "ST" for s in segments) == 1
     wanted = set(plan.cases(Outcome.ELIGIBLE))
     assert len(wanted) == batch.claim_count
+    chosen = {case: members[case] for case in wanted}
+    assert {member for _, member in chosen.values()} == {SYNTHETIC_ROSTER_MBI, SYNTHETIC_CORRECTED_MBI}
+    check_colorado_subscribers(segments, chosen)
     assert [s[1] for s in segments if s[0] == "SV1"] == ["HC:G0008"] * len(wanted)
     assert [s[1] for s in segments if s[0] == "HI"] == ["ABK:Z23"] * len(wanted)
     renderers = {}
@@ -203,9 +207,9 @@ def check_direct_submissions(cases, rule, config_path, roster_path):
             ("practice_id", "another-practice"), ("office_id", "another-office"),
             ("location_id", "another-alf"), ("provider_id", "another-provider"),
             ("payer_product", "MEDICARE PART D"), ("payer_id", "00001"),
-            ("payer_filing", "MC"), ("billing_npi", "2222222228"),
+            ("payer_filing", "MC"), ("billing_npi", "9000000049"),
             ("billing_tax_qualifier", "SY"), ("billing_tax_id", "987654321"),
-            ("rendering_npi", "2222222228"), ("rendering_last_name", "OTHER"),
+            ("rendering_npi", "9000000049"), ("rendering_last_name", "OTHER"),
             ("rendering_first_name", "OTHER"), ("rendering_taxonomy", "123456789X"),
         ):
             exercise(field, valid, rules=[dict(rule, **{field: value})])
@@ -220,7 +224,7 @@ def check_direct_submissions(cases, rule, config_path, roster_path):
 def check_provider_mix(base_url, site, sites_path, password):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     A, B = RENDERER, "synthetic-second-booked"
-    approved = {A: "1111111112", B: "2222222228"}
+    approved = {A: "9000000023", B: "9000000049"}
     assert FLU_SETTINGS["rendering_npi"] == approved[A] and FLU_SETTINGS["provider_name"] == "MEDS RX INC"
     frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
@@ -234,6 +238,7 @@ def check_provider_mix(base_url, site, sites_path, password):
         biller = HttpSession(base_url, site)
         biller.login(REGISTRAR, password)
         subscribers = {}
+        member_by_patient = {}
         roster_rows = [SYNTHETIC_ROSTER_CSV.splitlines()[0]]
         for index, suffix in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXY", start=1):
             ref = f"BILLING-TEST-{index:06d}"
@@ -248,7 +253,10 @@ def check_provider_mix(base_url, site, sites_path, password):
                 "administrative_sex": "female",
             }, key=f"synthetic-colorado-batch-patient-{index}")
             subscribers[ref] = patient["patient_id"]
-            roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,9AA0AA0AA{index:02d}")
+            # Vary the example independently of the alternating clinician assignment.
+            member = SYNTHETIC_ROSTER_MBI if index % 4 in (1, 2) else SYNTHETIC_CORRECTED_MBI
+            member_by_patient[patient["patient_id"]] = (family, member)
+            roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,{member}")
 
         rule = synthetic_renderer_rule(scope["practice_id"], scope["office_id"], A,
                                        first_day="2026-11-24", last_day="2026-11-25")
@@ -320,7 +328,7 @@ def check_provider_mix(base_url, site, sites_path, password):
                 def key_for(provider):
                     return ParticipationKey(
                         scope["practice_id"], scope["office_id"], "alf-bound-fixture",
-                        provider, "1234567893", "EI", "123456789", "04112", "MB",
+                        provider, "9000000015", "EI", "123456789", "04112", "MB",
                         "MEDICARE PART B", approved[provider],
                     )
 
@@ -359,7 +367,8 @@ def check_provider_mix(base_url, site, sites_path, password):
                 assert batch.interchange_control == "000730001" and batch.claim_count == 10
                 assert counts()[:2] == [initial[0] + 1, initial[1] + 1]
                 print("PASS: One approval released ten matching claims and accounted for all fifteen held charges")
-                digest = check_frozen(batch, plan)
+                members = {name: member_by_patient[appts[name][1]] for name in cases}
+                digest = check_frozen(batch, plan, members)
                 print("PASS: Ten booked renderers matched the frozen file and two synthetic reports correlated")
                 frappe.db.commit()
 

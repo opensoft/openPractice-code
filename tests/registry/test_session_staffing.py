@@ -32,7 +32,7 @@ class ClinicianListTest(TestCase):
 class RegistryStaffingTest(TestCase):
     def setUp(self):
         self.scope = dict(practice_id="practice", office_id="office", day="2026-12-14")
-        self.booking = dict(self.scope, time="09:10", provider_id="clinician", patient_id="alice", location_id="clinic", mode="in-person")
+        self.booking = dict(self.scope, time="09:10", provider_id="clinician", patient_id="synthetic-alice", location_id="clinic", mode="in-person")
         self.site = Mock(conf={"open_practice_practicelab": 1})
         self.site.session.user = "synthetic-scheduler"
         for module in (sessions, sessions.desk):
@@ -81,8 +81,8 @@ class RegistryStaffingTest(TestCase):
         self.assertEqual(self.book(patient_id="routine")["visit_type"], STANDARD_VISIT)
         self.assertEqual(self.report(), [])
         ids = [self.book(patient_id=patient, visit_type=PROCEDURE_VISIT)["appointment_id"]
-               for patient in ("alice", "bob")]
-        self.book(patient_id="carol", location_id="alf", mode="telemedicine", visit_type=PROCEDURE_VISIT)
+               for patient in ("synthetic-alice", "synthetic-bob")]
+        self.book(patient_id="synthetic-carol", location_id="alf", mode="telemedicine", visit_type=PROCEDURE_VISIT)
         with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: ()}), patch.object(
             sessions.desk, "_openhr_staffing", side_effect=AssertionError("Do not read a legacy provider")
         ):
@@ -154,7 +154,7 @@ class RegistryStaffingTest(TestCase):
         self.site.db.sql.return_value[1].label = "Main office"
         self.book(visit_type=PROCEDURE_VISIT)
         self.book(location_id="alf", visit_type=PROCEDURE_VISIT)
-        self.book(location_id="alf", patient_id="bob", visit_type=PROCEDURE_VISIT)
+        self.book(location_id="alf", patient_id="synthetic-bob", visit_type=PROCEDURE_VISIT)
         demand = self.report()
         self.assertEqual({row["label"]: row["demand"][0]["headcount"] for row in demand},
                          {"Main office (clinic)": 1, "Main office (alf)": 2})
@@ -196,9 +196,9 @@ class RegistryStaffingTest(TestCase):
         from open_practice.staffing_variance import TimeWindow
         from open_practice.tests.test_staffing_variance import rn_callout_scenario
 
-        for patient in ("alice", "bob"):
+        for patient in ("synthetic-alice", "synthetic-bob"):
             self.book(patient_id=patient, visit_type=PROCEDURE_VISIT)
-        self.book(patient_id="carol", location_id="alf", visit_type=PROCEDURE_VISIT)
+        self.book(patient_id="synthetic-carol", location_id="alf", visit_type=PROCEDURE_VISIT)
         window = TimeWindow(datetime.fromisoformat("2026-12-14T09:10-07:00"),
                             datetime.fromisoformat("2026-12-14T09:20-07:00"))
         baseline, callout, revised, worked, _ = rn_callout_scenario(window, "clinic")
@@ -392,11 +392,11 @@ class RegistryStaffingTest(TestCase):
         self.assertNotIn("visit_ref", routine)
         self.book(patient_id="later", time="10:10", visit_type=PROCEDURE_VISIT)
         self.configure_hr()
-        alice = next(row for row in self.saved.values() if row["registry_patient"] == "alice")
+        alice = next(row for row in self.saved.values() if row["registry_patient"] == "synthetic-alice")
         alice["slot"] = "09:10-07:00"  # Legacy booking next to a canonical wall-clock slot.
         self.site.get_all.return_value = [SimpleNamespace(**row) for row in self.saved.values()]
         cards = sessions.list_sessions(self.scope, "practice", "review")["sessions"]
-        expected = sorted(card["visit_ref"] for card in cards if card["patient_id"] in {"alice", "bob"})
+        expected = sorted(card["visit_ref"] for card in cards if card["patient_id"] in {"synthetic-alice", "synthetic-bob"})
         self.assertEqual(len(set(expected)), 2)
         for ref in expected:
             self.assertRegex(ref, r"^[0-9A-F]{4}(-[0-9A-F]{4}){3}$")

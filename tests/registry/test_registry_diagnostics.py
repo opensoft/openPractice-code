@@ -29,7 +29,7 @@ TRAFFIC = "POST /api/method/open_practice.registry.api.v1.register_patient 200"
 
 class DiagnosticChecks(TestCase):
     def test_later_workflows_and_encoded_fields_are_checked_without_echo(self):
-        for value in ("555-010-0131", "synthetic.guarantor-updated@registry.test", "Synthetic Browser Subscriber",
+        for value in ("202-555-0131", "synthetic.guarantor-updated@registry.test", "Synthetic Browser Subscriber",
                       "SYNTHETIC-STAFF-REVIEW-1234", bench.BROWSER_DUPLICATE_NAME, bench.SYNTHETIC_ROSTER_MBI,
                       bench.BROWSER_PATIENT_REVISED_EMAIL, "SYNTHETIC-STAFF-PRONOUNS"):
             for encoded in (value, quote_plus(quote_plus(value)), json.dumps(value).replace("@", r"\u0040"),
@@ -96,6 +96,8 @@ class DiagnosticChecks(TestCase):
 
     def test_generated_roster_and_rehearsal_fields_reach_both_diagnostic_scans(self):
         markers = (
+            bench.SYNTHETIC_ROSTER_MBI, bench.SYNTHETIC_CORRECTED_MBI,
+            # Keep the legacy diagnostic detector without constructing a new roster.
             *(f"9AA0AA0AA{i:02d}" for i in range(1, 26)),
             *("VAXTEST" + suffix for suffix in "ABCDEFGHIJKLMNOPQRSTUVWXY"),
             *(f"SYNTH{i:06d}" for i in range(1, 26)),

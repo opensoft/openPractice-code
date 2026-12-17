@@ -70,7 +70,8 @@ class OnboardingNpiTest(TestCase):
         ):
             self.enabled.return_value = enabled
             self.frappe.get_roles.return_value = roles
-            for identifier in ("S1992677330", "S1992677331", "1992677330"):
+            # Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+            for identifier in ("S1992677330", "S1992677331", "9000000049"):
                 with self.subTest(enabled=enabled, roles=roles, identifier=identifier):
                     with self.assertRaises(PermissionError):
                         self.lookup(identifier)
@@ -79,9 +80,9 @@ class OnboardingNpiTest(TestCase):
 
     def test_numeric_identifier_uses_the_registry_transport(self):
         self.http.return_value.__enter__.return_value.read.return_value = b'{"results":[]}'
-        self.assertEqual(self.lookup("1992677330"), {"match": "not_found"})
-        self.registry.assert_called_once_with("1992677330")
+        self.assertEqual(self.lookup("9000000049"), {"match": "not_found"})
+        self.registry.assert_called_once_with("9000000049")
         self.http.assert_called_once()
         url = urlsplit(self.http.call_args.args[0].full_url)
         self.assertEqual(url.hostname, "npiregistry.cms.hhs.gov")
-        self.assertEqual(parse_qs(url.query)["number"], ["1992677330"])
+        self.assertEqual(parse_qs(url.query)["number"], ["9000000049"])

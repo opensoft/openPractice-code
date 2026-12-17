@@ -723,18 +723,29 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       );
       return;
     }
+    _saveBooking({
+      ..._scopeArgs,
+      'patient_id': selected!['patient_id'],
+      'location_id': location,
+      'provider_id': provider,
+      'mode': mode,
+      if (procedure) 'visit_type': 'procedure-rn-10',
+      'day': value,
+      'time': start,
+    });
+  }
+
+  Record? get _pendingBooking => widget.api.pendingBooking(
+    scope!['practice_id'] as String,
+    scope!['office_id'] as String,
+    selected!['patient_id'] as String,
+  );
+
+  void _saveBooking(Record original) {
+    if (busy) return;
     _operate(() async {
       try {
-        await widget.api.call('book_session', {
-          ..._scopeArgs,
-          'patient_id': selected!['patient_id'],
-          'location_id': location,
-          'provider_id': provider,
-          'mode': mode,
-          if (procedure) 'visit_type': 'procedure-rn-10',
-          'day': value,
-          'time': start,
-        });
+        await widget.api.bookSession(original);
       } on RegistryFailure catch (failure) {
         if (failure.code != 'not_found' || failure.accessLost) rethrow;
         if (!mounted) return;
@@ -748,7 +759,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         }
         return;
       }
-      if (mounted) await _loadSessions();
+      if (!mounted || accessLost) return;
+      day.text = original['day'] as String;
+      time.text = original['time'] as String;
+      await _loadSessions();
     });
   }
 
@@ -1460,19 +1474,32 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       ),
       _field('Start time (HH:MM)', time),
       const SizedBox(height: 12),
-      Align(
-        alignment: Alignment.centerLeft,
-        child: FilledButton(
-          onPressed:
-              busy ||
-                  location == null ||
-                  provider == null ||
-                  loadedDay != day.text.trim()
-              ? null
-              : _book,
-          child: const Text('Book session'),
+      if (_pendingBooking case final original?) ...[
+        Text(
+          'Booking unconfirmed for ${original["day"]} at ${original["time"]}. '
+          'Retry sends the original details, including the original clinician.',
         ),
-      ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed: busy ? null : () => _saveBooking(original),
+            child: const Text('Retry original booking'),
+          ),
+        ),
+      ] else
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed:
+                busy ||
+                    location == null ||
+                    provider == null ||
+                    loadedDay != day.text.trim()
+                ? null
+                : _book,
+            child: const Text('Book session'),
+          ),
+        ),
     ] else if (loadedDay != null)
       const Text('No locations are registered for this office.'),
     for (final visit in sessions) _sessionCard(visit),

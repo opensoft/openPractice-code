@@ -5275,6 +5275,8 @@ def check_mixed_claim_readback(biller, batch, cases, password):
 
 
 def api_ok(session, operation, request, *, key=None):
+    if operation == "book_session" and key is None:
+        key = secrets.token_hex(16)
     status, response = session.request(
         "POST", f"{REGISTRY_API}.{operation}", {"request": request},
         csrf=session.csrf, idempotency_key=key,
@@ -5292,6 +5294,8 @@ def checked_api_result(session, operation, status, response):
 
 
 def api_error(session, operation, request, *, status, code, key=None):
+    if operation == "book_session" and key is None:
+        key = secrets.token_hex(16)
     actual_status, response = session.request(
         "POST", f"{REGISTRY_API}.{operation}", {"request": request},
         csrf=session.csrf, idempotency_key=key,
@@ -7768,11 +7772,21 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
             seed_legacy_scoped_session(
                 registrar, request, legacy_slot, sites_path, office="synthetic-desk-other-office",
             )
-        visit = api_ok(registrar, "book_session", request)
+        if index == 0:
+            status, body = registrar.request(
+                "POST", f"{REGISTRY_API}.book_session", {"request": request}, csrf=registrar.csrf,
+            )
+            assert status == 400 and body["message"]["code"] == "invalid_request"
+            assert "result" not in body["message"]
+        key = secrets.token_hex(16)
+        visit = api_ok(registrar, "book_session", request, key=key)
         assert visit["patient_id"] == patient_id and visit["stage"] == "scheduled"
         if index == 0:
             assert visit["appointment_id"] == legacy_reference and visit["time"] == legacy_slot
         assert visit["location_kind"] == kind and visit["mode"] == mode
+        assert api_ok(registrar, "book_session", {**request, "visit_type": "standard"}, key=key) == visit
+        api_error(registrar, "book_session", {**request, "time": request["time"][:3] + "12"},
+                  status=409, code="idempotency_conflict", key=key)
         assert api_ok(registrar, "book_session", request)["appointment_id"] == visit["appointment_id"]
         appointment = visit["appointment_id"]
         transition = {**operations, "appointment_id": appointment, "stage": "scheduled"}
@@ -7828,9 +7842,12 @@ def check_bound_sessions(registrar, other_staff, setup_only, manager, desk_only,
         final = api_ok(registrar, "list_sessions", location_request)
         saved = next(row for row in final["sessions"] if row["appointment_id"] == appointment)
         assert saved["stage"] == "wrapped" and saved["patient_id"] == patient_id
+        replay = api_ok(registrar, "book_session", request, key=key)
+        assert replay["appointment_id"] == appointment and replay["stage"] == "wrapped"
         assert saved["provider_id"] == visit["provider_id"] == RENDERER
         assert saved["location_id"] == locations[kind] and saved["location_kind"] == kind
         assert "legal_name" not in saved and "birth_date" not in saved
+    print("PASS: Booking keys rejected a changed minute in all four modes and replayed the wrapped appointment")
     print("PASS: The setup clinic and registered ALF were bookable in both modes with scoped reads and writes")
 
 
@@ -7888,12 +7905,13 @@ def verify_appointment_minute_indexes(frappe, request):
 def concurrent_session_requests(frappe, sessions, operation, payload):
     # Each request must pass preflight before either writer can proceed.
     practice = payload["practice_id"]
+    key = secrets.token_hex(16) if operation == "book_session" else None
     assert frappe.db.get_value("Registry Practice", practice, "name", for_update=True) == practice
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
             pending = [
                 pool.submit(session.request, "POST", f"{REGISTRY_API}.{operation}",
-                            {"request": payload}, csrf=session.csrf)
+                            {"request": payload}, csrf=session.csrf, idempotency_key=key)
                 for session in sessions
             ]
             _wait_for_practice_locks(frappe, practice)

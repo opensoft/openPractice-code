@@ -42,7 +42,7 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            for method in ("read_patient", "read_review"):
+            for method in ("read_patient", "read_review", "list_sessions"):
                 check_failed_read(browser, method)
         finally:
             browser.close()

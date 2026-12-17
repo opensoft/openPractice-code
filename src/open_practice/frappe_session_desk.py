@@ -324,7 +324,7 @@ def _book(values):
     return _appointments([row])[0]
 
 
-def save_session_booking(reference, booking):
+def save_session_booking(reference, booking, *, replay_of=None):
     scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
              if "registry_practice" in booking else LEGACY_APPOINTMENT)
     fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient", "registry_provider")
@@ -341,6 +341,8 @@ def save_session_booking(reference, booking):
         if len(matches) > 1:
             raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
         existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields, for_update=True) if matches else None
+    if replay_of is not None and (not existing or existing.name != replay_of):
+        raise TransitionConflict("Reload the original booking before continuing.")
     if existing:
         saved = {key: existing[key] or None for key in booking}
         saved.update(day=str(existing.day), slot=local_booking_minute(existing.slot),

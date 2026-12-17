@@ -16,10 +16,11 @@ from open_practice.session_desk import CONTRACT_STATUSES, TransitionConflict, _l
 from open_practice.session_desk_staffing import AdjacentRosters, STANDARD_VISIT, staffing_date, staffing_report, visit_type
 from open_practice.site import registry_binding_fingerprint
 
-from . import audit, charge_reconciliation, lifecycle, session_coverage
+from . import audit, charge_reconciliation, lifecycle, receipts, session_coverage
 from .frappe_context import authorize_request
 from .patients import parse_party_name
 from .practice_binding import CONNECTED, SESSION_LOCATION
+from .tokens import RegistryTokens
 from .transport import ApiFault, closed_fields, opaque_id
 
 
@@ -526,6 +527,20 @@ def prepare_mock_billing(payload, practice, request_id):
 
 
 
+def _booking_receipt(actor, patient, intent):
+    # Read only after the practice lock and the current eligibility checks.
+    name, digest, stored = receipts.lookup(
+        RegistryTokens(audit._master_key()), actor, "book_session",
+        frappe.request.headers.get("Idempotency-Key"), intent,
+    )
+    if stored is None:
+        return name, digest, None
+    reference = frappe.db.get_value(receipts.TYPE, name, "result_ref", for_update=True)
+    if stored != patient or not reference:
+        raise ApiFault(409, "session_conflict")
+    return name, digest, reference
+
+
 def book_session(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"patient_id", "provider_id", "location_id", "day", "time", "mode"}, {"visit_type"})
     office, actor = _scope(payload, practice)
@@ -553,10 +568,13 @@ def book_session(payload, practice, request_id):
         "location": location, "mode": mode, "day": day, "slot": slot,
         "roster": "[]", "visit_type": visit, "registry_provider": provider,
     }
+    receipt, digest, replay_of = _booking_receipt(actor, patient, {**payload, "visit_type": visit})
     try:
-        reference = desk.save_session_booking(reference, booking)
+        reference = desk.save_session_booking(reference, booking, replay_of=replay_of)
     except TransitionConflict:
         raise ApiFault(409, "session_conflict") from None
+    if replay_of is None:
+        receipts.record(receipt, digest, patient, result_ref=reference)
     row = _visit(practice, office, reference)
     result = _project(row, site.kind)
     _apply_billing_status([result], practice, office)

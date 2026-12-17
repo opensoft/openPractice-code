@@ -121,8 +121,12 @@ def click_method(page, label, method, *, conflict=None, within=None):
         routed = route.request
         reply = None
         try:
+            if not matches(routed):
+                raise PlaywrightError("Unexpected registry read request")
             # The page waits 20 seconds. Finish or abort the intercepted read first.
             reply = route.fetch(timeout=15_000, max_redirects=0, max_retries=0)
+            if reply.url != endpoint or 300 <= reply.status < 400:
+                raise PlaywrightError("Unexpected registry read redirect")
             captured = (reply.status, reply.body())
             route.fulfill(response=reply)
         except PlaywrightError:
@@ -137,7 +141,9 @@ def click_method(page, label, method, *, conflict=None, within=None):
             if reply is not None:
                 reply.dispose()
 
-    capture = method in {"read_review", "read_patient"}
+    # A patient switch can discard a completed session list before response.json().
+    # Only forward reads. A booking or billing command must never be replayed here.
+    capture = method in {"read_review", "read_patient", "list_sessions"}
     if capture:
         page.route(endpoint, forward, times=1)
     page.on("request", observe)
@@ -153,8 +159,11 @@ def click_method(page, label, method, *, conflict=None, within=None):
                 target.click()
         request = pending.value
         assert requests == [request], "Expected exactly one registry POST for this click"
+        if method == "book_session":
+            assert request.headers.get("idempotency-key"), "Booking needs a retry key"
         response = request.existing_response
-        assert response is not None and "no-store" in response.headers.get("cache-control", "")
+        assert response is not None and response.url == endpoint
+        assert "no-store" in {part.strip().lower() for part in response.headers.get("cache-control", "").split(",")}
         if capture:
             assert routed == request and captured is not None
             status, body = captured

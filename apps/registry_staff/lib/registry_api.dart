@@ -113,6 +113,80 @@ class RegistryApi {
     }
   }
 
+  // Retain only unresolved commands for this signed-in client. No browser storage.
+  final _bookings =
+      <(String, String, String), ({Record request, String key})>{};
+  final _bookingSends = <(String, String, String)>{};
+
+  Record? pendingBooking(String practice, String office, String patient) =>
+      _bookings[(practice, office, patient)]?.request;
+
+  bool _matchesBooking(Record saved, Record request) {
+    final appointment = saved['appointment_id'];
+    final time = saved['time'];
+    if (appointment is! String || appointment.isEmpty || time is! String)
+      return false;
+    // A legacy appointment can retain its offset. Compare its clinic minute.
+    final minute = time.replaceFirst(
+      RegExp(r'[+-]\d{2}:\d{2}(:\d{2}(\.\d{6})?)?$'),
+      '',
+    );
+    return minute == request['time'] &&
+        saved['visit_type'] == (request['visit_type'] ?? 'standard') &&
+        const [
+          'patient_id',
+          'provider_id',
+          'location_id',
+          'day',
+          'mode',
+        ].every((field) => saved[field] == request[field]);
+  }
+
+  Future<void> bookSession(Record request) async {
+    if (_ended) throw _accessEnded;
+    final scope = (
+      request['practice_id'] as String,
+      request['office_id'] as String,
+      request['patient_id'] as String,
+    );
+    final pending = _bookings[scope];
+    if (pending != null && !identical(request, pending.request)) {
+      throw const RegistryFailure(
+        'Check the original booking before starting another.',
+      );
+    }
+    if (!_bookingSends.add(scope)) {
+      throw const RegistryFailure('Booking already in progress.');
+    }
+    try {
+      final command = _bookings[scope] ??= (
+        request: Map<String, dynamic>.unmodifiable(request),
+        key: newRequestKey(),
+      );
+      final saved = await call(
+        'book_session',
+        command.request,
+        idempotencyKey: command.key,
+      );
+      if (!_matchesBooking(saved, command.request)) {
+        throw const RegistryFailure(
+          'The booking response was incomplete. Check the original visit.',
+        );
+      }
+      _bookings.remove(scope);
+    } on RegistryFailure catch (failure) {
+      if (failure.accessLost ||
+          (failure.code != null &&
+              failure.code != 'outcome_indeterminate' &&
+              failure.code != 'temporarily_unavailable')) {
+        _bookings.remove(scope);
+      }
+      rethrow;
+    } finally {
+      _bookingSends.remove(scope);
+    }
+  }
+
   Future<Map<String, dynamic>> call(
     String operation,
     Map<String, dynamic> request, {
@@ -146,6 +220,7 @@ class RegistryApi {
             if (reply.statusCode == 401 || reply.statusCode == 403) {
               _ended = true;
               _decisions.clear();
+              _bookings.clear();
               if (timedOut && !_lateAccessLoss.isCompleted) {
                 _lateAccessLoss.complete(_accessEnded);
               }
@@ -192,6 +267,8 @@ class RegistryApi {
         'not_found' => 'The selected record is unavailable in this office.',
         'location_exists' =>
           'This facility is already registered. Edit its agreement below.',
+        'idempotency_conflict' when operation == 'book_session' =>
+          'This booking request changed. Load the original day and check the saved visit.',
         'session_conflict' when operation == 'book_session' =>
           'Load sessions for this date. Review matching sessions before booking again.',
         'session_conflict' =>

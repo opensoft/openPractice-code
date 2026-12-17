@@ -14,6 +14,7 @@ from open_practice.session_desk_staffing import PROCEDURE_VISIT, STANDARD_VISIT,
 
 with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock()}):
     sessions = import_module("open_practice.registry.sessions")
+    receipts = sessions.receipts
 
 
 class ClinicianListTest(TestCase):
@@ -28,6 +29,127 @@ class ClinicianListTest(TestCase):
             self.assertEqual(len({item["label"] for item in choices}), 3)
             self.assertFalse(sessions._clinicians("practice", selected="p4"))
             self.assertFalse(sessions._clinicians("practice", selected="P1"))
+
+
+class BookingReceiptTest(TestCase):
+    """Real booking and receipt logic, with only the backing site simulated."""
+
+    def setUp(self):
+        self.payload = dict(practice_id="practice", office_id="office", patient_id="synthetic-alice",
+                            location_id="clinic", provider_id="clinician", mode="in-person", day="2026-12-14",
+                            time="09:10")
+        self.actor = SimpleNamespace(practice_id="practice", roster_id="scheduler")
+        self.site = Mock(conf={"open_practice_practicelab": 1})
+        self.site.session.user = "scheduler"
+        self.site.request.headers = {"Idempotency-Key": "synthetic-attempt"}
+        self.visits = {}
+        self.receipts = {}
+        self.site.db.get_value.side_effect = self.read
+        self.site.db.get_values.side_effect = self.find
+        self.site.get_doc.side_effect = self.document
+        for module in (sessions, sessions.desk, receipts):
+            self.enterContext(patch.object(module, "frappe", self.site))
+        self.enterContext(patch.object(sessions.audit, "_master_key", return_value=bytes(32)))
+        self.audit = self.enterContext(patch.object(sessions.audit, "record_event"))
+        self.authorize = self.enterContext(patch.object(sessions, "authorize_request", return_value=self.actor))
+        self.enterContext(patch.object(sessions, "_location_rows", return_value=[
+            SimpleNamespace(location_id="clinic", kind="clinic"), SimpleNamespace(location_id="alf", kind="alf"),
+        ]))
+        self.clinicians = self.enterContext(patch.object(sessions, "_clinicians", return_value=[{"provider_id": "clinician"}]))
+        self.active = self.enterContext(patch.object(sessions.lifecycle, "allows_activity", return_value=True))
+
+    class Row(dict):
+        __getattr__ = dict.__getitem__
+
+    def document(self, fields):
+        def insert(*, set_name, ignore_permissions):
+            bucket = self.receipts if fields["doctype"] == receipts.TYPE else self.visits
+            self.assertNotIn(set_name, bucket)
+            bucket[set_name] = self.Row(name=set_name, **fields)
+        return SimpleNamespace(insert=insert)
+
+    def read(self, doctype, filters, fields, *, for_update, **kwargs):
+        self.assertTrue(for_update)
+        if doctype == receipts.TYPE:
+            row = self.receipts.get(filters)
+            return row.get(fields) if row and isinstance(fields, str) else row
+        self.assertEqual(doctype, sessions.desk.APPOINTMENT)
+        return self.visits.get(filters["name"])
+
+    def find(self, doctype, filters, fields, *, as_dict, for_update):
+        self.assertTrue(as_dict and for_update)
+        self.assertEqual(doctype, sessions.desk.APPOINTMENT)
+        return [visit for visit in self.visits.values() if
+                all(visit[k] == v for k, v in filters.items() if k != "slot")
+                and visit.slot.startswith(filters["slot"][1].rstrip("%"))]
+
+    def book(self, **fields):
+        return sessions.book_session({**self.payload, **fields}, self.actor.practice_id, "synthetic-request")
+
+    def reject(self, status, code, **changes):
+        with self.assertRaises(ApiFault) as denied:
+            self.book(**changes)
+        self.assertEqual((denied.exception.status, denied.exception.code), (status, code))
+
+    def test_missing_or_malformed_key_does_not_write(self):
+        for key in (None, "", "two keys", "a,b", "x" * 141):
+            self.site.request.headers = {} if key is None else {"Idempotency-Key": key}
+            self.reject(400, "invalid_request")
+        self.assertFalse(self.visits or self.receipts)
+        self.audit.assert_not_called()
+
+    def test_lost_reply_cannot_create_another_visit_by_changing_one_field(self):
+        original = self.book()
+        for change in (dict(time="09:11"), dict(day="2026-12-15"), dict(office_id="other-office"),
+                       dict(location_id="alf"), dict(patient_id="synthetic-bob"), dict(mode="telemedicine"),
+                       dict(provider_id="replacement"), dict(visit_type=PROCEDURE_VISIT)):
+            with self.subTest(change=change):
+                self.reject(409, "idempotency_conflict", **change)
+        self.assertEqual(self.book(visit_type=STANDARD_VISIT), original)
+        self.assertEqual(len(self.visits), 1)
+        name, = self.receipts
+        self.assertRegex(name, r"^[a-f0-9]{64}$")
+        row = self.receipts[name]
+        self.assertEqual(set(row), {"name", "doctype", "patient_id", "intent_digest", "result_ref"})
+        self.assertRegex(row.intent_digest, r"^[a-f0-9]{64}$")
+        self.assertEqual(row.result_ref, original["appointment_id"])
+
+    def test_replay_rechecks_current_permissions_activity_and_clinician(self):
+        original = self.book()
+        self.authorize.side_effect = ApiFault(403, "permission_denied")
+        self.reject(403, "permission_denied")
+        self.authorize.side_effect = None
+        self.active.return_value = False
+        self.reject(409, "patient_inactive")
+        self.active.return_value = True
+        self.clinicians.return_value = []
+        self.reject(404, "not_found")
+        self.assertEqual(list(self.visits), [original["appointment_id"]])
+        self.assertEqual(self.audit.call_count, 1)
+
+    def test_retry_reads_current_stage_and_cannot_recreate_or_substitute_a_visit(self):
+        ref = self.book()["appointment_id"]
+        visit = self.visits[ref]
+        visit["events"] = '[{"stage":"scheduled"},{"stage":"available"}]'
+        self.assertEqual(self.book()["stage"], "available")
+        self.assertEqual(self.audit.call_count, 2)
+        del self.visits[ref]
+        self.reject(409, "session_conflict")
+        self.assertFalse(self.visits)
+        visit["name"] = "replacement"
+        self.visits["replacement"] = visit
+        self.reject(409, "session_conflict")
+
+    def test_new_key_or_new_actor_still_respects_the_same_minute(self):
+        first = self.book()
+        self.actor.roster_id = "another-scheduler"
+        second = self.book(time="09:11")
+        self.assertNotEqual(first["appointment_id"], second["appointment_id"])
+        self.site.request.headers["Idempotency-Key"] = "fresh"
+        self.reject(409, "session_conflict", provider_id="different-clinician")
+        self.assertEqual(self.book(), first)
+        self.assertEqual(len(self.visits), 2)
+        self.assertEqual(len(self.receipts), 3)
 
 
 class RegistryStaffingTest(TestCase):
@@ -48,6 +170,8 @@ class RegistryStaffingTest(TestCase):
         self.clinicians = self.enterContext(patch.object(
             sessions, "_clinicians", return_value=[{"provider_id": "clinician", "label": "Synthetic Clinician"}],
         ))
+        self.enterContext(patch.object(sessions, "_booking_receipt", return_value=("receipt", "digest", None)))
+        self.enterContext(patch.object(receipts, "record"))
         self.saved = {}
         self.site.db.get_values.return_value = []
         self.enterContext(patch.object(sessions.desk, "_insert", side_effect=self.insert))

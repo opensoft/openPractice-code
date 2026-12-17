@@ -233,7 +233,88 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
   await tap(tester, 'Select patient');
 }
 
+Record savedVisit(Record payload) => {
+  ...payload,
+  'appointment_id': 'synthetic-visit',
+  'visit_type': payload['visit_type'] ?? 'standard',
+};
+
 void main() {
+  test('booking retry is scoped, immutable, and cleared at sign-out', () async {
+    var sends = 0;
+    final api = testApi((method, payload, key) {
+      if (method == 'list_sessions')
+        return refused('session_required', status: 401);
+      sends++;
+      throw http.ClientException('Lost response');
+    });
+    final request = <String, dynamic>{
+      'practice_id': practice,
+      'office_id': office,
+      'patient_id': patient,
+      'mode': 'in-person',
+      'day': '2026-12-14',
+      'time': '09:10',
+      'location_id': 'room',
+      'provider_id': 'p1',
+    };
+    await expectLater(
+      api.bookSession(request),
+      throwsA(isA<RegistryFailure>()),
+    );
+    request['time'] = '09:11';
+    final held = api.pendingBooking(practice, office, patient)!;
+    expect(held['time'], '09:10');
+    expect(() => held['time'] = '09:12', throwsUnsupportedError);
+    expect(api.pendingBooking('other', office, patient), isNull);
+    expect(api.pendingBooking(practice, 'other', patient), isNull);
+    expect(api.pendingBooking(practice, office, 'other'), isNull);
+    await expectLater(
+      api.bookSession(request),
+      throwsA(isA<RegistryFailure>()),
+    );
+    expect(sends, 1);
+    await expectLater(
+      api.call('list_sessions', {}),
+      throwsA(isA<RegistryFailure>()),
+    );
+    expect(api.pendingBooking(practice, office, patient), isNull);
+    await expectLater(api.bookSession(held), throwsA(isA<RegistryFailure>()));
+    expect(sends, 1);
+  });
+
+  test(
+    'booking retry rejects a second submission in flight and releases a definitive refusal',
+    () async {
+      final result = Completer<http.Response>();
+      final keys = <String?>[];
+      final api = testApi((method, payload, key) {
+        keys.add(key);
+        if (keys.length == 1) return result.future;
+        return ok(savedVisit(payload));
+      });
+      final request = <String, dynamic>{
+        'practice_id': practice,
+        'office_id': office,
+        'patient_id': patient,
+        'mode': 'in-person',
+        'day': '2026-12-14',
+        'time': '09:10',
+        'location_id': 'room',
+        'provider_id': 'p1',
+      };
+      final first = api.bookSession(request);
+      final held = api.pendingBooking(practice, office, patient)!;
+      await expectLater(api.bookSession(held), throwsA(isA<RegistryFailure>()));
+      result.complete(refused('session_conflict'));
+      await expectLater(first, throwsA(isA<RegistryFailure>()));
+      expect(api.pendingBooking(practice, office, patient), isNull);
+      await api.bookSession(request);
+      expect(keys.length, 2);
+      expect(keys[0], isNot(keys[1]));
+    },
+  );
+
   for (final (permission, label, operation, status, leaveEarly) in const [
     (
       'can_review_coverage',
@@ -418,6 +499,71 @@ void main() {
       expect(find.text('Review billing case'), findsOneWidget);
     },
   );
+  for (final failure in [
+    'lost',
+    'outcome_indeterminate',
+    'temporarily_unavailable',
+    'unreadable',
+    'empty',
+    'wrong clinician',
+  ]) {
+    testWidgets(
+      'booking retry preserves the original minute and key after $failure',
+      (tester) async {
+        final sends = <(Record, String?)>[];
+        final api = testApi((method, payload, key) {
+          if (method == 'list_sessions') {
+            return ok({
+              'locations': [
+                {'location_id': 'room', 'label': 'Main office'},
+              ],
+              'providers': [
+                {'provider_id': 'p1', 'label': 'Synthetic clinician'},
+              ],
+              'sessions': [],
+            });
+          }
+          if (method != 'book_session')
+            return patientSearch(method, scheduling: true);
+          sends.add((payload, key));
+          if (sends.length == 1) {
+            if (failure == 'empty') return ok({});
+            if (failure == 'wrong clinician')
+              return ok({...savedVisit(payload), 'provider_id': 'p2'});
+            if (failure == 'lost')
+              throw http.ClientException('Synthetic lost reply');
+            if (failure == 'unreadable')
+              return http.Response('incomplete', 200);
+            return refused(failure, status: 503);
+          }
+          return ok({
+            ...savedVisit(payload),
+            'time': '${payload["time"]}-07:00',
+          });
+        });
+        await searchAndPick(tester, api);
+        await tester.enterText(dateField('Start time (HH:MM)'), '09:10');
+        await tap(tester, 'Book session');
+        expect(sends.single.$2, matches(RegExp(r'^[0-9a-f]{24}$')));
+        expect(find.text('Retry original booking'), findsOneWidget);
+        expect(find.text('Book session'), findsNothing);
+        await tester.enterText(dateField('Start time (HH:MM)'), '09:11');
+        await tap(tester, 'Retry original booking');
+        expect(sends.length, 2);
+        expect(sends.last.$1, sends.first.$1);
+        expect(sends.last.$1['time'], '09:10');
+        expect(sends.last.$2, sends.first.$2);
+        expect(find.text('Retry original booking'), findsNothing);
+        await tester.enterText(dateField('Start time (HH:MM)'), '09:11');
+        await tap(tester, 'Book session');
+        expect(sends.length, 3);
+        expect(sends.last.$1['time'], '09:11');
+        expect(sends.last.$2, isNotNull);
+        expect(sends.last.$2, isNot(sends.first.$2));
+      },
+    );
+  }
+
   testWidgets('same-name clinicians retain the booked roster ID on retry', (
     tester,
   ) async {
@@ -455,7 +601,9 @@ void main() {
           final id = payload['provider_id'] as String;
           attempts.add(id);
           booked ??= id;
-          return booked == id ? ok({}) : refused('session_conflict');
+          return booked == id
+              ? ok(savedVisit(payload))
+              : refused('session_conflict');
         default:
           return patientSearch(method, scheduling: true);
       }
@@ -519,7 +667,7 @@ void main() {
         case 'book_session':
           if (departed) return refused('not_found', status: 404);
           submitted.add(payload['provider_id'] as String);
-          return ok({});
+          return ok(savedVisit(payload));
         default:
           return patientSearch(method, scheduling: true);
       }
@@ -903,7 +1051,7 @@ void main() {
           expect(payload['time'], '09:10');
           expect(payload['patient_id'], patient);
           booked = true;
-          return ok({});
+          return ok(savedVisit(payload));
         case 'session_demand':
           expect(payload, {
             'office_id': office,

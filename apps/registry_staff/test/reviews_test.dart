@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -18,7 +19,7 @@ const scope = {
 Future<void> openOffice(
   WidgetTester tester,
   Record flags,
-  Object Function(String, Record) dispatch,
+  FutureOr<Object> Function(String, Record) dispatch,
 ) async {
   final api = RegistryApi(
     MockClient((request) async {
@@ -30,7 +31,7 @@ Future<void> openOffice(
                 {...scope, ...flags},
               ],
             }
-          : dispatch(operation, payload);
+          : await dispatch(operation, payload);
       if (result is http.Response) return result;
       return http.Response(
         jsonEncode({
@@ -342,6 +343,153 @@ void main() {
     expect(saved, isTrue);
     expect(find.textContaining('2025-01-10'), findsOneWidget);
   });
+
+  for (final owner in [true, false]) {
+    for (final leave in [true, false]) {
+      final action = owner ? 'owner decision' : 'notice acknowledgement';
+      final event = leave ? 'Back' : 'refresh failure';
+      testWidgets('completed $action survives $event', (tester) async {
+        var reads = 0;
+        var writes = 0;
+        final pending = Completer<Record>();
+        const proposal = {
+          'review_id': 'synthetic-owner-review',
+          'route': 'independent',
+        };
+        await openOffice(
+          tester,
+          {
+            if (owner)
+              'can_review_owners': true
+            else
+              'can_acknowledge_review': true,
+          },
+          (operation, payload) {
+            switch (operation) {
+              case 'list_owner_link_reviews':
+              case 'list_review_notices':
+                reads++;
+                if (reads == 2) return http.Response('{}', 503);
+                return {
+                  'items': [
+                    if (reads == 1)
+                      if (owner)
+                        proposal
+                      else
+                        {'notice_id': 'synthetic-notice', 'roster': []},
+                  ],
+                };
+              case 'read_owner_link_review':
+                return {
+                  ...proposal,
+                  'review_revision': 'synthetic-owner-revision',
+                  'can_decide': true,
+                  'proposal': {
+                    'action': 'change',
+                    'effective_on': '2025-02-01',
+                  },
+                };
+              case 'decide_owner_link_review':
+              case 'acknowledge_review_notice':
+                writes++;
+                return pending.future;
+              default:
+                throw StateError('Unexpected operation: $operation');
+            }
+          },
+        );
+        await tester.tap(
+          find.text(owner ? 'Owner reviews' : 'Accountant notices'),
+        );
+        await tester.pumpAndSettle();
+        if (owner) {
+          await tester.tap(find.text('View owner review'));
+          await tester.pumpAndSettle();
+        }
+        final button = find.text(
+          owner ? 'Approve owner review' : 'Acknowledge notice',
+        );
+        await tester.tap(button);
+        await tester.pump();
+        expect(writes, 1);
+        if (leave) {
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+        }
+        pending.complete({'status': owner ? 'approved' : 'acknowledged'});
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(button, findsNothing);
+        expect(find.text('Reject owner review'), findsNothing);
+        expect(reads, leave ? 1 : 2);
+        if (!leave) {
+          expect(
+            find.text(
+              owner ? 'Owner change approved.' : 'Notice acknowledged.',
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(find.text(owner ? 'Refresh' : 'Retry'));
+          await tester.pumpAndSettle();
+          expect(reads, 3);
+          expect(writes, 1);
+        }
+      });
+    }
+  }
+
+  for (final subject in ['coverage', 'guarantor']) {
+    testWidgets('completed $subject decision survives Back', (tester) async {
+      var reads = 0;
+      final pending = Completer<Record>();
+      await openOffice(tester, {'can_review_$subject': true}, (
+        operation,
+        payload,
+      ) {
+        switch (operation) {
+          case 'list_coverage_reviews':
+          case 'list_guarantor_reviews':
+            reads++;
+            return {
+              'items': [
+                {'review_id': 'synthetic-review', 'route': 'independent'},
+              ],
+            };
+          case 'read_review':
+            return {
+              'review_id': 'synthetic-review',
+              'review_revision': 'synthetic-revision',
+              'can_decide': true,
+              'proposed_action': {
+                'action': 'revise',
+                'effective_on': '2026-06-01',
+              },
+            };
+          case 'decide_review':
+            expect(payload['decision'], 'approve');
+            return pending.future;
+          default:
+            throw StateError('Unexpected operation: $operation');
+        }
+      });
+      await tester.tap(
+        find.text(
+          subject == 'coverage' ? 'Coverage reviews' : 'Guarantor reviews',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('View $subject review'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Approve $subject change'));
+      await tester.pump();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      pending.complete({'status': 'approved'});
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(reads, 1);
+    });
+  }
 
   for (final canDecide in [false, true]) {
     testWidgets('owner review uses current decision eligibility: $canDecide', (

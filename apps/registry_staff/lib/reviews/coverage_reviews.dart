@@ -112,6 +112,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   });
 
   void _decide(Record review, String decision) => _run(() async {
+    final reviewSubject = subject;
     await widget.api.call('decide_review', {
       'practice_id': scope['practice_id'],
       if (widget.guarantor) 'kind': 'guarantor_change',
@@ -119,13 +120,11 @@ class _CoverageReviewsState extends State<CoverageReviews> {
       'review_revision': review['review_revision'],
       'decision': decision,
     });
-    await _load();
-    if (mounted)
-      setState(() {
-        message = decision == 'approve'
-            ? '$subject change approved.'
-            : '$subject change rejected.';
-      });
+    await _afterWrite(
+      decision == 'approve'
+          ? '$reviewSubject change approved.'
+          : '$reviewSubject change rejected.',
+    );
   });
 
   void _acknowledge(Record notice) => _run(() async {
@@ -133,9 +132,19 @@ class _CoverageReviewsState extends State<CoverageReviews> {
       ...scope,
       'notice_id': notice['notice_id'],
     });
-    await _load();
-    if (mounted) setState(() => message = 'Notice acknowledged.');
+    await _afterWrite('Notice acknowledged.');
   });
+
+  Future<void> _afterWrite(String outcome) async {
+    if (!mounted) return;
+    setState(() {
+      selected = null;
+      items = [];
+      nextCursor = null;
+      message = outcome;
+    });
+    await _load();
+  }
 
   String _dueLabel(Record item) {
     final due = DateTime.tryParse(item['due_at'] as String? ?? '')?.toLocal();

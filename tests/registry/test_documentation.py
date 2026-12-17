@@ -296,6 +296,20 @@ class SignedHandoffTest(TestCase):
         self.assertEqual(self.case.charges[0]["procedure_code"], "G0008")
         self.assertEqual(self.reload_visit()["billing_case_id"], receipt["billing_case_id"])
 
+    def test_unsigned_chart_blocks_retry_of_existing_draft_until_signed_again(self):
+        unsigned = self.site.conf["open_practice_mock_unsigned_encounters"]
+        unsigned.clear()
+        self.wrap()
+        receipt = sessions.prepare_mock_billing(self.selected, "clinic", "initial")
+        unsigned.append(self.encounter)
+        self.assertEqual(self.reload_visit()["documentation_hold"]["status"], "unsigned")
+        with self.assertRaises(ApiFault) as held:
+            sessions.prepare_mock_billing(self.selected, "clinic", "stale-retry")
+        self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+        unsigned.clear()
+        self.assertEqual(sessions.prepare_mock_billing(self.selected, "clinic", "signed-again"), receipt)
+        self.case.insert.assert_called_once_with()
+
     def test_changed_or_ambiguous_subscriber_does_not_project_a_case_link(self):
         self.site.conf["open_practice_mock_unsigned_encounters"].clear()
         self.wrap()

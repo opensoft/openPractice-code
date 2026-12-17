@@ -418,6 +418,72 @@ void main() {
       expect(find.text('Review billing case'), findsOneWidget);
     },
   );
+  testWidgets('same-name clinicians retain the booked roster ID on retry', (
+    tester,
+  ) async {
+    String? booked;
+    final attempts = <String>[];
+    final api = testApi((method, payload, _) {
+      switch (method) {
+        case 'list_sessions':
+          return ok({
+            'locations': [
+              {'location_id': 'room', 'label': 'Main office'},
+            ],
+            'providers': [
+              for (final id in ['p1', 'p2'])
+                {'provider_id': id, 'label': 'Synthetic Clinician ($id)'},
+            ],
+            'sessions': [
+              if (booked != null)
+                {
+                  'provider_id': booked,
+                  'appointment_id': 'synthetic-visit',
+                  'location_id': 'room',
+                  'patient_id': patient,
+                  'day': payload['day'],
+                  'time': '09:10',
+                  'mode': 'in-person',
+                  'stage': 'scheduled',
+                },
+            ],
+          });
+        case 'book_session':
+          expect(payload['practice_id'], practice);
+          expect(payload['office_id'], office);
+          expect(payload['time'], '09:10');
+          final id = payload['provider_id'] as String;
+          attempts.add(id);
+          booked ??= id;
+          return booked == id ? ok({}) : refused('session_conflict');
+        default:
+          return patientSearch(method, scheduling: true);
+      }
+    });
+    await searchAndPick(tester, api);
+    await tester.enterText(dateField('Start time (HH:MM)'), '09:10');
+    for (final id in ['p2', 'p2', 'p1']) {
+      await tap(tester, 'Rendering provider');
+      for (final choice in ['p1', 'p2']) {
+        expect(find.text('Synthetic Clinician ($choice)'), findsWidgets);
+      }
+      await tester.tap(find.text('Synthetic Clinician ($id)').last);
+      await tester.pumpAndSettle();
+      await tap(tester, 'Book session');
+      if (id == 'p1') {
+        expect(find.textContaining('Review matching sessions'), findsOneWidget);
+      }
+      await tap(tester, 'Load sessions');
+      expect(
+        find.textContaining(
+          RegExp(r'09:10.*Synthetic Clinician \(p2\)', dotAll: true),
+        ),
+        findsOneWidget,
+      );
+    }
+    expect(attempts, ['p2', 'p2', 'p1']);
+  });
+
   testWidgets('booking requires a current clinician and preserves old visits', (
     tester,
   ) async {

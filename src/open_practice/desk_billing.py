@@ -299,7 +299,7 @@ def prepare_registry_mock_billing(source, *, actor, request_id):
         # Preflight may have opened a snapshot before a concurrent prepare committed.
         # Use a current read for the permission check as well as the lookup above.
         frappe.get_doc(BILLING_CASE, case.name, for_update=True).check_permission("read")
-        if (is_manual or signed) and case.docstatus == 0:
+        if case.docstatus == 0:
             _, _, hold = registry_billing_path(source, visit.day, visit.slot, subscriber, case)
             if hold:
                 raise ValueError("Verify signed clinical documentation before preparing charges.")

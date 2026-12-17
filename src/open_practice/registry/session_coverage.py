@@ -1,7 +1,9 @@
 """Read one explicitly configured registry location through the openHR adapter."""
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from datetime import date, timedelta
+from hashlib import sha256
 
 from open_practice.openhr_adapter import FrappeClient, OpenHRAdapter, OpenHRError
 
@@ -19,6 +21,7 @@ class CoverageRoute:
     company: str
     series: tuple[str, ...]
     includes_previous: bool
+    account_fingerprint: bytes = field(repr=False)
 
     def connected(self, db, source, *, for_update):
         if not source:
@@ -49,15 +52,33 @@ def _route(conf, practice, office, location, day):
     if not all(isinstance(value, str) and value.strip() == value and value
                for value in (*series, company, url, config["api_key"], config["api_secret"])):
         raise ValueError("Incomplete openHR configuration.")
+    # Bind both phases to the same account even if both configuration views refresh.
+    account = json.dumps([config["api_key"], config["api_secret"]]).encode()
     return CoverageRoute(
         practice, office, location, day, url.rstrip("/"), site_name, company, series, previous in days,
+        sha256(account).digest(),
     ), config
+
+
+def _verified_route(frappe, practice, office, location, day):
+    # Frappe can keep the worker's configuration across requests. Recheck only
+    # the selected route and account, without retaining credentials in evidence.
+    route, config = _route(frappe.conf, practice, office, location, day)
+    try:
+        fresh = frappe.get_site_config()
+    except Exception as error:
+        # Site loading includes deployment-specific hooks. Keep local demand available.
+        raise OpenHRError("Unable to verify openHR settings.") from error
+    current_route, _ = _route(fresh, practice, office, location, day)
+    if route != current_route:
+        raise OpenHRError("The openHR route or account has changed.")
+    return route, config
 
 
 def fetch(frappe, practice, office, location, day):
     """No database locks during I/O. Never send booking or patient fields to HR."""
     try:
-        route, config = _route(frappe.conf, practice, office, location, day)
+        route, config = _verified_route(frappe, practice, office, location, day)
         source = frappe.db.get_value(PRACTICE, practice, "setup_source")
         if not route.connected(frappe.db, source, for_update=False):
             return None
@@ -81,8 +102,8 @@ def current(frappe, prepared, practice, office, location, day):
         return None
     prior, source, evidence = prepared
     try:
-        route, _ = _route(frappe.conf, practice, office, location, day)
-    except (AttributeError, KeyError, TypeError, ValueError):
+        route, _ = _verified_route(frappe, practice, office, location, day)
+    except (OpenHRError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
     if route != prior or frappe.db.get_value(PRACTICE, practice, "setup_source", for_update=True) != source:
         return None

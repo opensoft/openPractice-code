@@ -105,6 +105,7 @@ void main() {
     WidgetTester tester, {
     required bool manual,
     bool signed = false,
+    bool failRefresh = false,
   }) async {
     const patientId = 'synthetic-flu-patient';
     const visitId = 'synthetic-flu-visit';
@@ -112,6 +113,7 @@ void main() {
     var stage = 'ended';
     String? hold = 'unsigned';
     var denied = false;
+    var refreshFailed = false;
     var wrapRequests = 0;
     var sessionReads = 0;
     String? savedCase;
@@ -146,6 +148,10 @@ void main() {
             };
           case 'list_sessions':
             sessionReads++;
+            if (denied && failRefresh && !refreshFailed) {
+              refreshFailed = true;
+              return http.Response('{}', 503);
+            }
             result = {
               'locations': [
                 {'location_id': 'synthetic-alf', 'label': 'Synthetic ALF'},
@@ -326,6 +332,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(denied, isTrue);
       expect(sessionReads, readsBeforeCheck + 1);
+      if (failRefresh) {
+        expect(refreshFailed, isTrue);
+        expect(check, findsNothing);
+        expect(find.text('Waiting for chart verification'), findsOneWidget);
+        final reload = find.text('Check documentation');
+        await tester.ensureVisible(reload);
+        await tester.tap(reload);
+        await tester.pumpAndSettle();
+        expect(sessionReads, readsBeforeCheck + 2);
+      }
       expect(find.textContaining('0m 37s left'), findsOneWidget);
       await tester.pump(const Duration(seconds: 2));
       expect(find.textContaining('0m 35s left'), findsOneWidget);
@@ -363,6 +379,11 @@ void main() {
   testWidgets(
     'a signed filing clock keeps the explicit billing check after a refusal',
     (tester) => verifyBilling(tester, manual: false, signed: true),
+  );
+  testWidgets(
+    'a held preparation stays unavailable when the reload fails',
+    (tester) =>
+        verifyBilling(tester, manual: false, signed: true, failRefresh: true),
   );
   testWidgets(
     'opens a manual case only when offered by the server',

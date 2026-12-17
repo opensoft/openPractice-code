@@ -94,6 +94,7 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
         error = failure.message;
         if (failure.accessLost) {
           accessLost = true;
+          message = null;
           items = [];
           review = null;
           history = null;
@@ -153,14 +154,9 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
         idempotencyKey: requestKeys.putIfAbsent(intent, newRequestKey),
       );
       requestKeys.remove(intent);
-      await _load();
-      if (mounted) {
-        setState(() {
-          message = needsReview
-              ? 'Submitted for review.'
-              : 'Owner record saved.';
-        });
-      }
+      await _afterWrite(
+        needsReview ? 'Submitted for review.' : 'Owner record saved.',
+      );
     });
   }
 
@@ -179,15 +175,23 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
       'review_revision': item['review_revision'],
       'decision': decision,
     });
-    await _load();
-    if (mounted) {
-      setState(
-        () => message = decision == 'approve'
-            ? 'Owner change approved.'
-            : 'Owner change rejected.',
-      );
-    }
+    await _afterWrite(
+      decision == 'approve'
+          ? 'Owner change approved.'
+          : 'Owner change rejected.',
+    );
   });
+
+  Future<void> _afterWrite(String outcome) async {
+    if (!mounted) return;
+    setState(() {
+      review = null;
+      items = [];
+      nextCursor = null;
+      message = outcome;
+    });
+    await _load();
+  }
 
   void _loadHistory(Record link, [int? after]) => _run(() async {
     final result = await widget.api.call('list_owner_link_changes', {

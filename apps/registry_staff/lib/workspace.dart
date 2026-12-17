@@ -809,6 +809,21 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       } on RegistryFailure catch (failure) {
         if (failure.code != 'action_held' || failure.accessLost) rethrow;
         if (!mounted) return;
+        // Retire the stale action even if the immediate status refresh fails.
+        setState(() {
+          sessions = [
+            for (final row in sessions)
+              if (identical(row, visit))
+                {
+                  ...row,
+                  'can_prepare_mock_billing': false,
+                  'ready_for_billing': false,
+                  'billing_check_required': true,
+                }
+              else
+                row,
+          ];
+        });
         await _loadSessions();
         if (!sessions.any(
           (row) =>
@@ -898,12 +913,12 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
               elapsed: sessionAge,
             ),
             const SizedBox(height: 12),
-            if (hold != null)
+            if (hold != null || action == null)
               OutlinedButton(
                 onPressed: busy ? null : () => _operate(_loadSessions),
                 child: const Text('Check documentation'),
               )
-            else if (action != null)
+            else
               action,
           ],
         ),

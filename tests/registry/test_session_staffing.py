@@ -1,5 +1,6 @@
 """Registry demand remains local. Coverage requires an explicit, scoped openHR read."""
 
+from copy import deepcopy
 from importlib import import_module
 from types import SimpleNamespace
 from unittest import TestCase
@@ -209,6 +210,7 @@ class RegistryStaffingTest(TestCase):
         self.config = dict(url=url, api_key="fixture", api_secret="fixture", company="Group",
                            series={"office": {"clinic": {self.scope["day"]: "series-1"}}})
         self.site.conf["open_practice_registry_openhr"] = {"practice": self.config}
+        self.site.get_site_config.return_value = self.site.conf
         self.site.local.site = "registry.localhost"
 
         def lookup(doctype, key, *_args, **_kw):
@@ -283,6 +285,44 @@ class RegistryStaffingTest(TestCase):
             self.assertIsNone(self.finish_read(payload, evidence))
         self.assertIsNone(self.finish_read(dict(payload, coverage_location="alf"), evidence))
         self.assertIsNone(self.finish_read(dict(payload, coverage_location="clinic"), None))
+
+    def test_stale_site_route_skips_provider_before_reading(self):
+        self.configure_hr()
+        self.site.get_site_config.return_value = {}
+        self.assertIsNone(self.check_hr())
+        self.reader.get_staffing_batch.assert_not_called()
+
+    def test_worker_snapshot_cannot_mask_roster_remap_during_read(self):
+        self.configure_hr()
+        updated = deepcopy(self.site.conf)
+        routes = updated["open_practice_registry_openhr"]["practice"]["series"]
+        routes["office"]["clinic"][self.scope["day"]] = "series-2"
+        self.site.get_site_config.side_effect = [self.site.conf, updated]
+        self.assertIsNone(self.check_hr())
+        self.reader.get_staffing.assert_called_once_with("series-1")
+
+    def test_rotated_hr_account_discards_coverage(self):
+        self.configure_hr()
+        updated = deepcopy(self.site.conf)
+        updated["open_practice_registry_openhr"]["practice"]["api_key"] = "replacement"
+        self.site.get_site_config.side_effect = [self.site.conf, updated]
+        self.assertIsNone(self.check_hr())
+
+    def test_refreshing_both_views_cannot_reuse_previous_hr_credentials(self):
+        self.configure_hr()
+        payload = dict(self.scope, coverage_location="clinic")
+        for field in ("api_key", "api_secret"):
+            with self.subTest(field=field):
+                evidence = sessions.prepare_coverage(payload, "practice")
+                self.assertIsNotNone(evidence)
+                with patch.dict(self.config, {field: "replacement"}):
+                    self.assertIsNone(self.finish_read(payload, evidence))
+
+    def test_unreadable_hr_route_does_not_hide_demand(self):
+        self.configure_hr()
+        self.site.get_site_config.side_effect = [self.site.conf, OSError("unavailable")]
+        self.assertIsNone(self.check_hr())
+        self.assertEqual(len(self.report()), 2)
 
     def test_provider_outage_does_not_claim_coverage_or_remove_demand(self):
         self.configure_hr()

@@ -1,5 +1,6 @@
 """Authenticated capability results for EB-17. All chart and service data are synthetic."""
 
+from copy import deepcopy
 from importlib import import_module
 import json
 from pathlib import Path
@@ -187,6 +188,22 @@ class SignedSessionTests(TestCase):
 
     def prepare(self):
         return documentation.sessions.prepare_mock_billing(self.h.selected, "clinic", "signed")
+
+    def test_stale_signed_route_blocks_preparation_before_capability_read(self):
+        self.assertTrue(self.h.wrap()["can_prepare_mock_billing"])
+        fresh = deepcopy(self.h.site.conf)
+        fresh["ehr_exchange"]["links"][self.uid]["billing_access"] = "revoked"
+        self.h.site.get_site_config.side_effect = lambda: fresh
+        row = self.h.reload_visit()
+        self.assertFalse(row["ready_for_billing"])
+        self.assertTrue(row["billing_check_required"])
+        self.assertNotIn("can_prepare_mock_billing", row)
+        self.assertNotIn("filing_clock", row)
+        with self.assertRaises(ApiFault) as held:
+            self.prepare()
+        self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+        self.check.assert_not_called()
+        self.assertIsNone(self.h.case)
 
     def test_wrapped_visit_only_checks_support_on_explicit_prepare(self):
         h = self.h

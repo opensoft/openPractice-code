@@ -367,7 +367,34 @@ def list_sessions(payload, practice, request_id):
     return {"locations": locations, "providers": _clinicians(practice), "sessions": sessions}
 
 
+def _current_billing_setup():
+    """Frappe web workers can keep a site configuration snapshot across requests."""
+    def billing_fields(settings):
+        routing = {
+            key: value for key, value in settings.items()
+            if key.startswith(("open_practice_novitas_", "open_practice_mock_"))
+            or key in {"ehr_exchange", "open_practice_manual_charge_entry",
+                       "open_practice_practicelab", "open_practice_test_filing_deadlines"}
+        }
+        # Keep JSON booleans distinct from numeric flags, including nested capabilities.
+        return json.dumps(routing, sort_keys=True, allow_nan=False)
+
+    try:
+        # The default read is uncached on Frappe 15 and 16. Never mix a new
+        # chart route with subscriber data from the current request's snapshot.
+        latest = frappe.get_site_config()
+        return isinstance(latest, dict) and billing_fields(latest) == billing_fields(frappe.conf)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
 def _apply_billing_status(sessions, practice, office):
+    if any(row["stage"] == "wrapped" for row in sessions) and not _current_billing_setup():
+        for row in sessions:
+            if row["stage"] == "wrapped":
+                row.update(ready_for_billing=False, billing_check_required=True)
+        return
+
     # A completed session and an eligible flu claim are separate decisions.
     # Use the configured practice only, without looking up any chart or subscriber.
     config = frappe.conf.get("open_practice_novitas_registry")
@@ -475,6 +502,8 @@ def _can_read_patient(practice, office):
 def prepare_mock_billing(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
     office, actor = _scope(payload, practice)
+    if not _current_billing_setup():
+        raise ApiFault(409, "action_held")
     signed = "ehr_exchange" in frappe.conf
     if (signed and not signed_visits.enabled(frappe.conf)) or not registry_mock_subscribers(practice):
         raise ApiFault(403, "permission_denied")

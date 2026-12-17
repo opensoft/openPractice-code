@@ -37,6 +37,7 @@ class SignedHandoffTest(TestCase):
         )
         self.site = Mock()
         self.site.PermissionError = PermissionError
+        self.site.get_site_config.side_effect = lambda: self.site.conf.copy()
         self.site.session.user = "synthetic-biller"
         self.site.get_roles.return_value = ["OpenPractice Test Biller"]
         self.site.conf = {
@@ -103,6 +104,73 @@ class SignedHandoffTest(TestCase):
     def reload_visit(self):
         with patch.object(sessions, "_clinicians", return_value=[]):
             return sessions.list_sessions(dict(self.scope, day=self.visit.day), "clinic", "read")["sessions"][0]
+
+    def test_new_registry_mapping_cannot_show_ready_on_an_older_worker(self):
+        self.visit.mode = "telemedicine"
+        latest = self.site.conf.copy()
+        del self.site.conf["open_practice_novitas_registry"]
+        self.site.get_site_config.side_effect = lambda: latest
+        for row in (self.wrap(), self.reload_visit()):
+            self.assertFalse(row["ready_for_billing"])
+            self.assertTrue(row["billing_check_required"])
+            self.assertNotIn("billing_hold", row)
+            self.assertNotIn("can_prepare_mock_billing", row)
+        self.site.conf.update(latest)
+        self.assertEqual(self.reload_visit()["billing_hold"], "flu_in_person_required")
+
+    def test_configuration_change_or_failed_read_blocks_stale_billing_without_chart_lookup(self):
+        self.wrap()
+        for name, latest in (
+            ("registry", {**self.site.conf, "open_practice_novitas_registry": {}}),
+            ("exchange", {**self.site.conf, "ehr_exchange": {"links": {}}}),
+            ("disabled", {**self.site.conf, "open_practice_novitas_test": 0}),
+            ("missing", None), ("unreadable", OSError()), ("malformed", ValueError()),
+        ):
+            with self.subTest(state=name), patch.object(
+                sessions, "registry_mock_subscribers", side_effect=AssertionError("stale subscriber lookup"),
+            ):
+                self.site.get_site_config.side_effect = latest if isinstance(latest, Exception) else lambda: latest
+                row = self.reload_visit()
+                self.assertFalse(row["ready_for_billing"])
+                self.assertTrue(row["billing_check_required"])
+                self.assertNotIn("filing_clock", row)
+                self.assertNotIn("can_prepare_mock_billing", row)
+                with self.assertRaises(ApiFault) as held:
+                    sessions.prepare_mock_billing(self.selected, "clinic", "retry")
+                self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+                self.assertIsNone(self.case)
+
+    def test_new_chart_settings_stop_an_unlinked_manual_draft(self):
+        self.site.conf.pop("open_practice_mock_unsigned_encounters")
+        self.site.conf["open_practice_manual_charge_entry"] = "unlinked"
+        self.assertTrue(self.wrap()["manual_billing"])
+        for key in ("open_practice_mock_clinical_facts", "open_practice_mock_inactive_links"):
+            with self.subTest(key=key):
+                self.site.get_site_config.side_effect = lambda: {**self.site.conf, key: {}}
+                row = self.reload_visit()
+                self.assertFalse(row["ready_for_billing"])
+                self.assertNotIn("manual_billing", row)
+                self.assertNotIn("can_prepare_mock_billing", row)
+                with self.assertRaises(ApiFault) as held:
+                    sessions.prepare_mock_billing(self.selected, "clinic", "manual")
+                self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+                self.assertIsNone(self.case)
+
+    def test_numeric_capability_cannot_reuse_boolean_approval(self):
+        key = "open_practice_mock_clinical_facts"
+        self.site.conf[key] = {"billable_facts_supported": True}
+        self.site.get_site_config.side_effect = lambda: {**self.site.conf, key: {"billable_facts_supported": 1}}
+        with patch.object(sessions, "registry_mock_subscribers", side_effect=AssertionError("unexpected read")):
+            self.assertTrue(self.wrap()["billing_check_required"])
+            with self.assertRaises(ApiFault) as held:
+                sessions.prepare_mock_billing(self.selected, "clinic", "numeric")
+        self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+        self.assertIsNone(self.case)
+
+    def test_unrelated_site_change_does_not_block_telemedicine_hold(self):
+        self.visit.mode = "telemedicine"
+        self.site.get_site_config.side_effect = lambda: {**self.site.conf, "mail_server": "unrelated.invalid"}
+        self.assertEqual(self.wrap()["billing_hold"], "flu_in_person_required")
 
     def test_telemedicine_wrap_explains_flu_hold_without_disclosing_chart_or_subscriber_state(self):
         self.visit.mode = "telemedicine"

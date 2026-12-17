@@ -206,7 +206,7 @@ def _seed_staff(route):
     def registration(name):
         return patients.parse_registration(dict(legal_name=name, birth_date="1990-04-07", administrative_sex="female"))
 
-    staff = patients.create_person(practice, registration(dict(given=["Synthetic"], family="Registrar")))
+    staff = patients.create_person(practice, registration(dict(given=["Synthetic"], family="Registrar Demo")))
     binding = insert("Registry Roster Binding", practice=practice, user=_USER, party_id=staff.name,
                      actor_kind="human", active=1)
     grants = [
@@ -746,7 +746,7 @@ def _inherited_flags(options, patient, uid, staff, report):
     parent = patients.get_patient(practice, patient)["party_id"]
 
     def person(name):
-        return patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=name),
+        return patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=f"Demo {name}"),
                                                 birth_date="1991-01-01", administrative_sex="female"))
 
     middle = patients.create_person(practice, person("Middle")).name
@@ -756,7 +756,7 @@ def _inherited_flags(options, patient, uid, staff, report):
         practice_id=practice, patient_id=other["patient_id"], expected_revision=other["revision"],
         fact_kind="communication_instruction", action="create", effective_on="2025-01-01",
         values=dict(restrictions=["no_voicemail"], source_ref=uuid4().hex,
-                    alternate_channels=dict(email=dict(address="unshared@example.invalid")))))
+                    alternate_channels=dict(email=dict(address="synthetic-unshared@example.invalid")))))
     # Seed only the topology. This probe exercises the registry projection
     # boundary, independently of the split review's signing workflow.
     def protect(left, right, state):
@@ -1316,7 +1316,7 @@ def _recipient(route, role):
     email = f"synthetic-chart-{role}@example.com"
     frappe.get_doc(dict(doctype="User", email=email, first_name="Synthetic", enabled=1,
                         send_welcome_email=0)).insert(ignore_permissions=True)
-    identity = patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=role),
+    identity = patients.parse_registration(dict(legal_name=dict(given=["Synthetic"], family=f"Demo {role}"),
                                                  birth_date="1980-05-01", administrative_sex="female"))
     person = patients.create_person(route.practice_id, identity)
     binding = frappe.get_doc(dict(doctype="Registry Roster Binding", practice=route.practice_id, user=email,

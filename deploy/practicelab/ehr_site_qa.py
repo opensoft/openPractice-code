@@ -85,7 +85,7 @@ def provision_user(email, role=None):
                 "doctype": "User",
                 "email": email,
                 "first_name": "Synthetic",
-                "last_name": "Operator",
+                "last_name": "Operator Demo",
                 "enabled": 1,
                 "send_welcome_email": 0,
                 "user_type": "System User",

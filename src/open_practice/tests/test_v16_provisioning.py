@@ -38,6 +38,23 @@ class ProvisioningTest(TestCase):
         self.assertEqual(page["roles"], [{"role": "OpenPractice Scheduler"}])
         self.assertEqual(page["shortcuts"][0]["url"], "/practice")
 
+    def test_new_patient_name_parts_are_marked_and_existing_patients_are_untouched(self):
+        db = self.frappe.db
+        db.exists.side_effect = lambda dt, name: name in {"demo-02", "clinic"}
+        self.desk["seed"]()
+        records = [call.args[0] for call in self.frappe.get_doc.call_args_list]
+        self.assertEqual(len(records), 3)
+        for patient in records:
+            for field in ("first_name", "last_name"):
+                self.assertRegex(patient[field], r"(?i)\b(demo|synthetic)\b")
+        inserts = self.frappe.get_doc.return_value.insert.call_args_list
+        self.assertEqual([call.kwargs["set_name"] for call in inserts], ["demo-01", "demo-03", "demo-04"])
+        db.exists.side_effect = None
+        db.exists.return_value = True
+        self.desk["seed"]()
+        self.assertEqual(self.frappe.get_doc.call_count, 3)
+        db.set_value.assert_not_called()
+
     def test_first_workspace(self):
         self.frappe.db.exists.return_value = False
         self.frappe.qb.from_.return_value.select.return_value.run.return_value = [(None,)]
@@ -93,5 +110,7 @@ class ProvisioningTest(TestCase):
         self.frappe.get_doc.return_value.insert.assert_called_once()
         account = self.frappe.get_doc.call_args.args[0]
         self.assertEqual(account["email"], "scheduler@example.org")
+        for field in ("first_name", "last_name"):
+            self.assertRegex(account[field], r"(?i)\b(demo|synthetic)\b")
         self.assertEqual(account["send_welcome_email"], 0)
         self.assertEqual(account["roles"], [{"role": "OpenPractice Scheduler"}])

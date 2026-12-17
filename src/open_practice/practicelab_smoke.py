@@ -16,7 +16,7 @@ def create_user():
     if not re.fullmatch(r"scheduler(?:-[a-z0-9]+)?@example\.org", email):
         raise ValueError("Use a synthetic scheduler address at example.org.")
     frappe.get_doc({
-        "doctype": "User", "email": email, "first_name": "Synthetic", "last_name": "Scheduler",
+        "doctype": "User", "email": email, "first_name": "Synthetic", "last_name": "Scheduler Demo",
         "user_type": "Website User", "send_welcome_email": 0, "new_password": password,
         "roles": [{"role": ROLE}],
     }).insert()

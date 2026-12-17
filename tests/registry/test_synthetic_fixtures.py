@@ -1,5 +1,6 @@
 """Validate the manifest consumed by the standalone registry bench."""
 
+import ast
 import copy
 import json
 import os
@@ -116,6 +117,28 @@ class SyntheticFixtureTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as failure:
                     bench.check_browser_patient_fixture()
                 self.assertTrue(value not in str(failure.exception), field)
+
+    def test_ehr_seed_surnames_are_marked_even_when_displayed_alone(self):
+        # Both site helpers run only inside a bench. Check the constant parts
+        # of their seed expressions without importing either clinical app.
+        root = Path(__file__).resolve().parents[2]
+        for path, minimum in (("tests/registry/site_ehr_link.py", 3),
+                              ("deploy/practicelab/ehr_site_qa.py", 1)):
+            tree = ast.parse((root / path).read_text(encoding="utf-8"))
+            fields = {"last_name", "family"}
+            values = [node.value for node in ast.walk(tree)
+                      if isinstance(node, ast.keyword) and node.arg in fields]
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict):
+                    values.extend(value for key, value in zip(node.keys, node.values)
+                                  if isinstance(key, ast.Constant) and key.value in fields)
+            self.assertGreaterEqual(len(values), minimum, path)
+            for value in values:
+                with self.subTest(path=path, line=value.lineno):
+                    parts = value.values if isinstance(value, ast.JoinedStr) else [value]
+                    text = " ".join(part.value for part in parts
+                                    if isinstance(part, ast.Constant) and isinstance(part.value, str))
+                    self.assertRegex(text, r"(?i)\b(demo|synthetic)\b")
 
     def test_rejects_duplicate_json_fields(self):
         with TemporaryDirectory() as directory:

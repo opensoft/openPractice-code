@@ -54,7 +54,7 @@ def seed():
     for number in range(1, 5):
         reference = f"demo-{number:02}"
         if not frappe.db.exists(PATIENT, reference):
-            _insert(PATIENT, reference, first_name="Demo", last_name=f"patient {number:02}")
+            _insert(PATIENT, reference, first_name="Demo", last_name=f"patient {number:02} (synthetic)")
     if not frappe.db.exists(FACILITY, "clinic"):
         _insert(FACILITY, "clinic", label="Demo clinic", kind="clinic", facility_type="office",
                 contract_status="unknown")

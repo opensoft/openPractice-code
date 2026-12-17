@@ -4117,6 +4117,16 @@ def check_guarantor_pages(registrar, sites_path):
     print("PASS: A hidden 26th party blocked registration until both visible guarantor pages were reviewed")
 
 
+def wait_for_billing_config():
+    # Frappe 16.65 caches site settings for 60 seconds in each HTTP worker.
+    # Clearing the fixture process cache cannot refresh a different worker.
+    # Wait only after switching synthetic billing inputs, before the first
+    # dependent HTTP request. Never retry writes or accept a transient hold.
+    if os.environ.get("REGISTRY_BENCH_FRAPPE_VERSION") == "16.65.0":
+        print("Wait for the Frappe 16 billing fixture settings to reach all HTTP workers.", flush=True)
+        sleep(61)
+
+
 def write_bench_site_config(path, content):
     from tempfile import NamedTemporaryFile
 
@@ -4165,6 +4175,7 @@ def check_unsigned_documentation(frappe, registrar, scheduler, config_path, enco
     }
     try:
         write_bench_site_config(config_path, json.dumps(config).encode("utf-8"))
+        wait_for_billing_config()
         api_error(registrar, "prepare_mock_billing", selected, status=409, code="action_held")
         assert not frappe.db.exists("OpenPractice Billing Case", {"source_appointment": source})
         # End this read-only snapshot before the HTTP worker commits the signed case.
@@ -4179,6 +4190,7 @@ def check_unsigned_documentation(frappe, registrar, scheduler, config_path, enco
         assert "documentation_hold" not in limited and not limited["ready_for_billing"]
     finally:
         write_bench_site_config(config_path, original)
+    wait_for_billing_config()
     restored, = api_ok(registrar, "list_sessions", request)["sessions"]
     assert "documentation_hold" not in restored and restored["can_prepare_mock_billing"]
 
@@ -4418,6 +4430,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                     office=scope["office_id"], role=ROLE, active=1,
                 )
                 frappe.db.commit()
+                wait_for_billing_config()
                 # Role writes revoke Frappe sessions. Use fresh sessions for the
                 # authored actors before exercising the normal HTTP boundary.
                 registrar = HttpSession(registrar.base_url, registrar.site)
@@ -4681,6 +4694,7 @@ def check_claim_coverage_history(base_url, site, sites_path, password):
                 settings.update({"first_interchange_control": 740_001, "last_interchange_control": None})
                 settings.save()
                 frappe.db.commit()
+                wait_for_billing_config()
                 _verify_coverage_release(frappe, staff, scope, subject)
         finally:
             write_bench_site_config(path, original)
@@ -5036,6 +5050,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
             frappe, scope["practice_id"], subscribers, roster_csv="\n".join(roster_rows) + "\n",
         )
         try:
+            wait_for_billing_config()
             cases = []
             start = datetime.fromisoformat("2026-11-24T08:00")
             for index, patient_id in enumerate(subscribers.values()):
@@ -5692,6 +5707,7 @@ def check_prior_visit_release(base_url, site, sites_path, password, family):
         try:
             config["open_practice_novitas_payer_party"] = SCOPE_PAYER
             write_bench_site_config(path, json.dumps({**json.loads(original), **config}).encode())
+            wait_for_billing_config()
             with patch.dict(frappe.conf, config):
                 frappe.set_user("Administrator")
                 settings = frappe.get_single("OpenPractice EDI Settings")
@@ -5863,6 +5879,7 @@ def check_survivor_billing(base_url, site, sites_path, password):
         try:
             config["open_practice_novitas_payer_party"] = SCOPE_PAYER
             write_bench_site_config(path, json.dumps({**json.loads(original), **config}).encode())
+            wait_for_billing_config()
             with patch.dict(frappe.conf, config):
                 frappe.set_user("Administrator")
                 settings = frappe.get_single("OpenPractice EDI Settings")
@@ -8829,6 +8846,8 @@ def run_audit_fixture(manager, action, *, patient_id=None):
     )
     check_status(f"disposable audit fixture {action}", status, 200)
     assert body.get("message", {}).get("passed") is True
+    if action == "configure-browser-flu-billing":
+        wait_for_billing_config()
     return body["message"]
 
 

@@ -1,0 +1,19 @@
+platform: linux/amd64
+bench:
+  base_image: acropensoftxfactoryqa.azurecr.io/qa1/frappe-v16@sha256:85b53a8949d8e83e0239078cc4663e2f8d474784e8f1bf7281a2bb4dc0938e42
+  frappe_version: "16.65.0"
+  python_version: "3.14.11"
+  bench_version: "5.31.1"
+  idle_expiry: "00:15"
+  site_apps:
+    - frappe
+    - open_practice
+upgrade:
+  source_commit: dde87cd61bf3af0e17d232e16ca34a3481c68383
+  source_image: acropensoftxfactoryqa.azurecr.io/apps/openpractice-release@sha256:e28e0ace54c8b75cc7ef4dadb2ea7cb89b862f978ed5ca5890726637dd0b5a69
+  source_frappe: "15.128.0"
+  target_repository: acropensoftxfactoryqa.azurecr.io/apps/open-practice-isolated-qa
+services:
+  mariadb: mariadb@sha256:4066a44f4a0143c310fbe6972c254bbbb7a844a2be1418831a987fdbbc8ff8bd
+  redis: redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881
+  tls_proxy: nginx:1.30-alpine@sha256:0616b208d25086f7a903e993626c56193787307fec4423bf7d3ce77194d2b1c5

@@ -1,0 +1,76 @@
+name: Registry Frappe 16 published image acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_digest:
+        description: Approved QA target image digest (sha256 followed by a colon and 64 lowercase hex digits)
+        required: true
+        type: string
+      manifest_sha256:
+        description: Approved files.sha256 digest for the same release (64 lowercase hex digits)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  published-upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: openpractice-registry-qa
+    env:
+      TARGET_DIGEST: ${{ inputs.target_digest }}
+      APP_MANIFEST: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check selected release inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          [[ $TARGET_DIGEST =~ ^sha256:[0-9a-f]{64}$ && $APP_MANIFEST =~ ^[0-9a-f]{64}$ ]]
+          source_commit=$(awk '$1 == "source_commit:" {print $2}' deploy/registry/runtime-v16-lock.yml)
+          [[ $source_commit =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$source_commit" "$GITHUB_SHA"
+      - name: Pull only the approved source and target from the QA registry
+        shell: bash
+        env:
+          PULL_USER: ${{ secrets.OPENPRACTICE_QA_PULL_USER }}
+          PULL_PASSWORD: ${{ secrets.OPENPRACTICE_QA_PULL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${PULL_USER:?QA pull identity unavailable}" "${PULL_PASSWORD:?QA pull credential unavailable}"
+          registry=acropensoftxfactoryqa.azurecr.io
+          lock=deploy/registry/runtime-v16-lock.yml
+          source_image=$(awk '$1 == "source_image:" {print $2}' "$lock")
+          repository=$(awk '$1 == "target_repository:" {print $2}' "$lock")
+          [[ $source_image == "$registry/apps/openpractice-release@"* && ${source_image#*@} =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ $repository == "$registry/apps/open-practice-isolated-qa" ]]
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/registry-pull.XXXXXXXX")
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$PULL_PASSWORD" | docker login "$registry" --username "$PULL_USER" --password-stdin
+          unset PULL_USER PULL_PASSWORD
+          docker pull --platform linux/amd64 "$source_image"
+          docker pull --platform linux/amd64 "$repository@$TARGET_DIGEST"
+      - name: Verify package checks and install pinned browser tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tests/registry -p 'test_upgrade_image_source.py' -v
+          python3 -m venv "$RUNNER_TEMP/registry-tests"
+          python="$RUNNER_TEMP/registry-tests/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
+          "$python" -m playwright install --with-deps chromium
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Verify the packaged upgrade, migration replay, fresh site and staff browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REGISTRY_BROWSER_PYTHON="$RUNNER_TEMP/registry-tests/bin/python"
+          bash deploy/registry/run-bench-tests.sh --published-v16 "$TARGET_DIGEST" "$APP_MANIFEST"

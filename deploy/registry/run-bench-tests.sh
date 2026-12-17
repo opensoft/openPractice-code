@@ -8,12 +8,42 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 lock=deploy/registry/runtime-lock.yml
+target_revision=$(git rev-parse HEAD)
+target_manifest=
+local_image=
+case "$#:${1:-}" in
+  0:) ;;
+  3:--published-v16|4:--local-v16)
+    lock=deploy/registry/runtime-v16-lock.yml
+    if [[ -n ${REGISTRY_UPGRADE_FROM:-}${REGISTRY_UPGRADE_SOURCE_IMAGE:-}${REGISTRY_UPGRADE_TARGET_IMAGE:-} ]]; then
+      echo 'Do not mix legacy upgrade variables with a Frappe 16 run.' >&2
+      exit 2
+    fi
+    target_manifest=$3
+    [[ $target_manifest =~ ^[0-9a-f]{64}$ ]] || { echo 'Expected the SHA-256 of the approved app manifest.' >&2; exit 2; }
+    if [[ $1 == --local-v16 ]]; then
+      [[ -z ${CI:-}${GITHUB_ACTIONS:-} && $2 =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        { echo 'Local image IDs are only for offline rehearsals outside CI.' >&2; exit 2; }
+      target_revision=$4
+      [[ $target_revision =~ ^[0-9a-f]{40}$ ]] && [[ $(git rev-parse --verify "$target_revision^{commit}") == "$target_revision" ]] ||
+        { echo 'Provide the candidate commit for the local rehearsal.' >&2; exit 2; }
+      local_image=$2
+    fi
+    ;;
+  *) echo 'Use no arguments for the legacy bench or follow the Frappe 16 instructions in deploy/registry/README.md.' >&2; exit 2 ;;
+esac
 acceptance=tests/registry/bench_acceptance.py
 fixture_manifest=tests/registry/fixtures/standalone.json
 bench_fixture_manifest=/tmp/registry-standalone-fixture.json
 site=registry.localhost
 bench_path=/home/frappe/frappe-bench
 
+# Optimized Python silently removes acceptance assertions.
+check_assertions='import sys; sys.exit(0 if __debug__ else "Registry tests require Python assertions")'
+python3 -B -c "$check_assertions"
+if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
+  "$REGISTRY_BROWSER_PYTHON" -B -c "$check_assertions"
+fi
 REGISTRY_BENCH_FIXTURE_MANIFEST="$fixture_manifest" python3 -B "$acceptance" lint-fixtures
 
 lock_value() {
@@ -54,6 +84,19 @@ done
 upgrade_revision=${REGISTRY_UPGRADE_FROM:-}
 published_source=${REGISTRY_UPGRADE_SOURCE_IMAGE:-}
 published_target=${REGISTRY_UPGRADE_TARGET_IMAGE:-}
+if [[ -n $target_manifest ]]; then
+  upgrade_revision=$(lock_value source_commit)
+  published_source=$(lock_value source_image)
+  repository=$(lock_value target_repository)
+  [[ $upgrade_revision =~ ^[0-9a-f]{40}$ &&
+     $published_source =~ ^acropensoftxfactoryqa\.azurecr\.io/apps/openpractice-release@sha256:[0-9a-f]{64}$ &&
+     $repository == acropensoftxfactoryqa.azurecr.io/apps/open-practice-isolated-qa ]] ||
+    { echo 'The Frappe 16 lock requires the exact upgrade source and QA repository.' >&2; exit 2; }
+  if [[ -z $local_image ]]; then
+    [[ $2 =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Expected a published QA image digest.' >&2; exit 2; }
+    published_target="$repository@$2"
+  fi
+fi
 if [[ -z $upgrade_revision && ( -n $published_source || -n $published_target ) ]]; then
   echo 'Set REGISTRY_UPGRADE_FROM to the exact source commit when testing published upgrade images.' >&2
   exit 1
@@ -91,6 +134,8 @@ verify_upgrade_image_source() {
   local -a source_options=()
   if [[ -n ${3:-} ]]; then
     source_options=(--source-image "$3")
+  elif [[ -n $target_manifest ]]; then
+    source_options=(--manifest-sha256 "$target_manifest")
   fi
   docker cp "$container:$bench_path/apps/open_practice/." - |
     python3 -B deploy/registry/verify_image_source.py "$revision" "${source_options[@]}"
@@ -98,6 +143,13 @@ verify_upgrade_image_source() {
 
 source_image_id=
 target_image_id=
+service_pull=()
+if [[ -n $local_image ]]; then
+  service_pull=(--pull=never)
+  target_image_id=$(docker image inspect --format '{{.Id}}' -- "$local_image")
+  [[ $target_image_id == "$local_image" && $(docker image inspect --format '{{.Os}}/{{.Architecture}}' -- "$local_image") == "$platform" ]]
+  echo 'LOCAL REHEARSAL ONLY. The target has no verified registry digest.'
+fi
 if [[ -n $published_source ]]; then
   source_image_id=$(published_image_id "$published_source")
   printf 'Published upgrade source image: %s\n' "$published_source"
@@ -147,12 +199,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-printf 'Source revision: %s\n' "$(git rev-parse HEAD)"
+printf 'Runner checkout revision: %s\n' "$(git rev-parse HEAD)"
+printf 'Target revision: %s\n' "$target_revision"
 printf 'Pinned platform: %s\nFrappe image: %s\nMariaDB image: %s\nRedis image: %s\nTLS proxy image: %s\n' \
   "$platform" "$base_image" "$mariadb_image" "$redis_image" "$proxy_image"
 
 if [[ -n $target_image_id ]]; then
-  printf 'Using published registry image ID: %s\n' "$target_image_id"
+  printf 'Using preloaded registry image ID: %s\n' "$target_image_id"
 elif [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   # Test the same image recipe that packages the registry for PracticeLab.
   include_openhr=0
@@ -194,7 +247,7 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
 fi
 docker network create "${network_options[@]}" "$network" >/dev/null
 docker volume create "$db_keys" >/dev/null
-docker run --rm --platform "$platform" --network none --entrypoint bash \
+docker run --rm "${service_pull[@]}" --platform "$platform" --network none --entrypoint bash \
   --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys" "$mariadb_image" -euo pipefail -c '
   umask 077
   key=$(od -v -An -N32 -tx1 /dev/urandom | tr -d "[:space:]")
@@ -204,23 +257,63 @@ docker run --rm --platform "$platform" --network none --entrypoint bash \
   chmod 0700 /run/registry-db-keys
   chmod 0400 /run/registry-db-keys/keys
 '
-docker run -d --platform "$platform" --name "$db" --network "$network" --network-alias db \
+database_tls=()
+db_cert_dir="$work/database-tls"
+if [[ -n $target_manifest ]]; then
+  (
+    umask 077
+    mkdir "$db_cert_dir"
+    cd "$db_cert_dir"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Registry test database CA' \
+      -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+      -keyout ca.key -out ca.crt
+    openssl req -new -newkey rsa:2048 -nodes -subj '/CN=db' -keyout db.key -out db.csr
+    openssl x509 -req -days 1 -sha256 -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -in db.csr -out db.crt -extfile <(printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+      'subjectAltName=DNS:db' 'extendedKeyUsage=serverAuth' 'keyUsage=critical,digitalSignature,keyEncipherment')
+    chmod 0644 ca.crt
+    tar -cf - ca.crt db.crt db.key |
+      docker run -i --rm --pull=never --platform "$platform" --network none --entrypoint bash \
+        --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys" "$mariadb_image" -euc '
+          cd /run/registry-db-keys
+          tar -xf -
+          chown mysql:mysql ca.crt db.crt db.key
+          chmod 0400 ca.crt db.crt db.key
+        '
+  )
+  database_tls=(--ssl-ca=/run/registry-db-keys/ca.crt --ssl-cert=/run/registry-db-keys/db.crt
+                --ssl-key=/run/registry-db-keys/db.key --require-secure-transport=ON)
+fi
+
+configure_db_tls() {
+  [[ -n $target_manifest ]] || return 0
+  docker cp "$db_cert_dir/ca.crt" "$1:/tmp/registry-db-ca.crt"
+  docker exec "$1" bash -euc '
+    umask 077
+    test ! -e "$HOME/.my.cnf"
+    printf "%s\n" "[client]" "ssl-ca=/tmp/registry-db-ca.crt" "ssl-verify-server-cert" > "$HOME/.my.cnf"
+    bench set-config -g db_ssl_ca /tmp/registry-db-ca.crt
+  '
+}
+docker run -d "${service_pull[@]}" --platform "$platform" --name "$db" --network "$network" --network-alias db \
   --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys,readonly" \
-  -e MARIADB_ROOT_PASSWORD="$REGISTRY_DB_ROOT_PASSWORD" "$mariadb_image" \
+  -e MARIADB_ROOT_PASSWORD="$REGISTRY_DB_ROOT_PASSWORD" "$mariadb_image" "${database_tls[@]}" \
   --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci \
   --plugin-load-add=file_key_management --file-key-management=FORCE_PLUS_PERMANENT \
   --file-key-management-filename=/run/registry-db-keys/keys --file-key-management-encryption-algorithm=AES_CTR \
   --innodb-encrypt-tables=FORCE --innodb-encryption-threads=1 --innodb-encrypt-log=ON \
   --encrypt-tmp-disk-tables=ON --encrypt-tmp-files=ON --encrypt-binlog=ON >/dev/null
-docker run -d --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
+docker run -d "${service_pull[@]}" --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
 docker run -d --pull=never --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
   -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
   -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$target_image_id" sleep infinity >/dev/null
+docker exec "$bench" env/bin/python -B -c "$check_assertions"
 if [[ -n $upgrade_revision ]]; then
-  verify_upgrade_image_source "$bench" "$(git rev-parse HEAD)"
+  verify_upgrade_image_source "$bench" "$target_revision"
 fi
 
+configure_db_tls "$bench"
 printf '%s\n' 'Wait for database and cache readiness.'
 docker exec "$bench" bash -euc '
   for attempt in {1..45}; do
@@ -232,6 +325,15 @@ docker exec "$bench" bash -euc '
   echo "MariaDB did not accept SQL connections from the bench." >&2
   exit 1
 '
+if [[ -n $target_manifest ]]; then
+  docker exec "$bench" bash -euc '
+    client=(mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NBse)
+    [[ $("${client[@]}" "SELECT @@GLOBAL.require_secure_transport") == 1 ]]
+    "${client[@]}" "SHOW SESSION STATUS LIKE \"Ssl_cipher\"" |
+      grep -Eq "^Ssl_cipher[[:space:]]+[^[:space:]]+"
+  '
+  echo 'PASS: MariaDB requires encrypted transport and the client verified the test database certificate.'
+fi
 docker exec "$redis" sh -euc '
   for attempt in $(seq 1 20); do
     if test "$(redis-cli ping 2>/dev/null)" = PONG; then exit 0; fi
@@ -250,7 +352,7 @@ actual_python=$(docker exec "$bench" env/bin/python -c 'import platform; print(p
 actual_bench=$(docker exec "$bench" bench --version)
 printf 'Running Frappe %s, Python %s, Bench %s\n' "$actual_frappe" "$actual_python" "$actual_bench"
 [[ $actual_frappe == "$expected_frappe" && $actual_python == "$expected_python" && $actual_bench == "$expected_bench" ]] ||
-  { echo 'Bench runtime versions differ from runtime-lock.yml.' >&2; exit 1; }
+  { echo 'Bench runtime versions differ from the selected lock.' >&2; exit 1; }
 
 if [[ -n $upgrade_revision ]]; then
   upgrade_site=practicelab.localhost
@@ -276,12 +378,18 @@ if [[ -n $upgrade_revision ]]; then
       -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
       -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$image_id" sleep infinity >/dev/null
     [[ $(docker inspect --format '{{.Image}}' "$upgrade_container") == "$image_id" ]]
+    docker exec "$upgrade_container" env/bin/python -B -c "$check_assertions"
+    configure_db_tls "$upgrade_container"
     docker cp tests/registry/practicelab_upgrade.py "$upgrade_container:/tmp/practicelab_upgrade.py"
     docker cp "$acceptance" "$upgrade_container:/tmp/registry_bench_acceptance.py"
     docker cp "$fixture_manifest" "$upgrade_container:$bench_fixture_manifest"
   }
 
   start_upgrade_container "$source_image_id"
+  if [[ -n $target_manifest ]]; then
+    [[ $(docker exec "$upgrade_container" env/bin/python -B -c 'import frappe; print(frappe.__version__)') == "$(lock_value source_frappe)" ]] ||
+      { echo 'Upgrade source Frappe version mismatch.' >&2; exit 1; }
+  fi
   verify_upgrade_image_source "$upgrade_container" "$upgrade_revision" "$published_source"
   docker exec "$upgrade_container" bash -euc '
     site=$1
@@ -305,7 +413,7 @@ if [[ -n $upgrade_revision ]]; then
   ' < deploy/registry/README.md
 
   docker cp "$upgrade_container:/tmp/practicelab-registry-upgrade.json" "$work/upgrade-receipt.json"
-  docker rm -f "$upgrade_container" >/dev/null
+  docker rm -fv "$upgrade_container" >/dev/null
   start_upgrade_container "$target_image_id"
   docker exec -i "$upgrade_container" sh -ec 'umask 077; cat > /tmp/practicelab-registry-upgrade.json' \
     < "$work/upgrade-receipt.json"
@@ -386,8 +494,26 @@ if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$claim_test_log" ||
   exit 1
 fi
 
-docker exec "$bench" cp /tmp/registry_bench_acceptance.py \
-  apps/open_practice/src/open_practice/registry/_bench_acceptance.py
+# Load the synthetic probe only in the disposable HTTP bench, after image verification.
+# The packaged registry directory need not be writable by the application account.
+probe="$bench_path/apps/open_practice/src/open_practice/registry/_bench_acceptance.py"
+docker exec "$bench" test ! -e "$probe"
+docker cp "$acceptance" "$bench:$probe"
+docker exec "$bench" cmp /tmp/registry_bench_acceptance.py "$probe"
+if [[ -n $target_manifest ]]; then
+  docker exec "$bench" bash -euc '
+    mkdir -p sites/assets
+    for manifest in assets.json assets-rtl.json; do
+      if [[ ! -e sites/assets/$manifest && -f assets/$manifest ]]; then
+        cp "assets/$manifest" "sites/assets/$manifest"
+      fi
+    done
+    if [[ ! -e sites/assets/frappe ]]; then
+      ln -s "$PWD/apps/frappe/frappe/public" sites/assets/frappe
+    fi
+    test -s sites/assets/assets.json
+  '
+fi
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py seed \
   --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
 
@@ -397,45 +523,53 @@ docker exec "$bench" bench --site "$site" migrate --skip-search-index
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py setup-binding \
   --site "$site" --sites-path "$bench_path/sites"
 
-printf '%s\n' 'Verify MariaDB encryption for the migrated registry schema.'
-encryption_counts=$(docker exec -i "$bench" bash -euc '
-  site=$1
-  db_name=$(env/bin/python -c "import json, sys; print(json.load(open(sys.argv[1]))[\"db_name\"])" \
-    "sites/$site/site_config.json")
-  db_client=(mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NB "$db_name")
-  legacy_tables=$("${db_client[@]}" -e "$2")
-  if [[ $legacy_tables != NULL ]]; then
-    printf "Convert legacy Frappe tables to InnoDB: %s\n" "$legacy_tables" >&2
-    bench --site "$site" transform-database --table "$legacy_tables" --engine InnoDB --failfast </dev/null >&2
-  fi
-  "${db_client[@]}"
-' _ "$site" "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME) FROM information_schema.TABLES
-WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ENGINE <> 'InnoDB'" <<'SQL'
-SELECT COUNT(*), COALESCE(SUM(ENGINE = 'InnoDB'), 0) FROM information_schema.TABLES
-WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE';
-SELECT COUNT(*), COALESCE(SUM(e.ENCRYPTION_SCHEME > 0 AND e.CURRENT_KEY_VERSION > 0), 0)
-FROM information_schema.INNODB_SYS_TABLES AS t
-LEFT JOIN information_schema.INNODB_TABLESPACES_ENCRYPTION AS e ON e.SPACE = t.SPACE
-WHERE LEFT(t.NAME, CHAR_LENGTH(DATABASE()) + 1) = CONCAT(DATABASE(), '/');
-SELECT COUNT(*) FROM information_schema.PLUGINS
-WHERE PLUGIN_NAME = 'file_key_management' AND PLUGIN_STATUS = 'ACTIVE';
-SELECT @@GLOBAL.innodb_encrypt_tables, @@GLOBAL.innodb_encrypt_log,
-       @@GLOBAL.encrypt_tmp_disk_tables, @@GLOBAL.encrypt_tmp_files, @@GLOBAL.encrypt_binlog;
+verify_storage() (
+  local container=$1 site=$2
+  printf 'Verify MariaDB encryption for %s.\n' "$site"
+  encryption_counts=$(docker exec -i "$container" bash -euc '
+    site=$1
+    db_name=$(env/bin/python -c "import json, sys; print(json.load(open(sys.argv[1]))[\"db_name\"])" \
+      "sites/$site/site_config.json")
+    db_client=(mariadb -h db -uroot -p"$REGISTRY_DB_ROOT_PASSWORD" -NB "$db_name")
+    legacy_tables=$("${db_client[@]}" -e "$2")
+    if [[ $legacy_tables != NULL ]]; then
+      printf "Convert legacy Frappe tables to InnoDB on %s.\n" "$site" >&2
+      bench --site "$site" transform-database --table "$legacy_tables" --engine InnoDB --failfast </dev/null >&2
+    fi
+    "${db_client[@]}"
+  ' _ "$site" "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME) FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ENGINE <> 'InnoDB'" <<'SQL'
+  SELECT COUNT(*), COALESCE(SUM(ENGINE = 'InnoDB'), 0) FROM information_schema.TABLES
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE';
+  SELECT COUNT(*), COALESCE(SUM(e.ENCRYPTION_SCHEME > 0 AND e.CURRENT_KEY_VERSION > 0), 0)
+  FROM information_schema.INNODB_SYS_TABLES AS t
+  LEFT JOIN information_schema.INNODB_TABLESPACES_ENCRYPTION AS e ON e.SPACE = t.SPACE
+  WHERE LEFT(t.NAME, CHAR_LENGTH(DATABASE()) + 1) = CONCAT(DATABASE(), '/');
+  SELECT COUNT(*) FROM information_schema.PLUGINS
+  WHERE PLUGIN_NAME = 'file_key_management' AND PLUGIN_STATUS = 'ACTIVE';
+  SELECT @@GLOBAL.innodb_encrypt_tables, @@GLOBAL.innodb_encrypt_log,
+         @@GLOBAL.encrypt_tmp_disk_tables, @@GLOBAL.encrypt_tmp_files, @@GLOBAL.encrypt_binlog;
 SQL
+  )
+  read -r schema_tables innodb_tables dictionary_entries encrypted_entries active_plugin table_policy redo_policy \
+    temp_table_policy temp_file_policy binlog_policy <<<"${encryption_counts//$'\n'/ }"
+  if [[ $schema_tables -eq 0 || $schema_tables -ne $innodb_tables ||
+        $dictionary_entries -lt $innodb_tables || $dictionary_entries -ne $encrypted_entries ||
+        $active_plugin != 1 || $table_policy != FORCE || $redo_policy != 1 ||
+        $temp_table_policy != 1 || $temp_file_policy != 1 || $binlog_policy != 1 ]]; then
+    printf 'Registry storage encryption mismatch. Tables total/InnoDB: %s/%s. Dictionary total/encrypted: %s/%s. Plugin: %s. Policies: %s/%s/%s/%s/%s.\n' \
+      "$schema_tables" "$innodb_tables" "$dictionary_entries" "$encrypted_entries" "$active_plugin" "$table_policy" \
+      "$redo_policy" "$temp_table_policy" "$temp_file_policy" "$binlog_policy" >&2
+    exit 1
+  fi
+  printf 'PASS: All %s tables for %s are encrypted in InnoDB (%s encrypted dictionary entries). Redo, temporary data and binlog encryption policies are enabled.\n' \
+    "$schema_tables" "$site" "$encrypted_entries"
 )
-read -r schema_tables innodb_tables dictionary_entries encrypted_entries active_plugin table_policy redo_policy \
-  temp_table_policy temp_file_policy binlog_policy <<<"${encryption_counts//$'\n'/ }"
-if [[ $schema_tables -eq 0 || $schema_tables -ne $innodb_tables ||
-      $dictionary_entries -lt $innodb_tables || $dictionary_entries -ne $encrypted_entries ||
-      $active_plugin != 1 || $table_policy != FORCE || $redo_policy != 1 ||
-      $temp_table_policy != 1 || $temp_file_policy != 1 || $binlog_policy != 1 ]]; then
-  printf 'Registry storage encryption mismatch. Tables total/InnoDB: %s/%s. Dictionary total/encrypted: %s/%s. Plugin: %s. Policies: %s/%s/%s/%s/%s.\n' \
-    "$schema_tables" "$innodb_tables" "$dictionary_entries" "$encrypted_entries" "$active_plugin" "$table_policy" \
-    "$redo_policy" "$temp_table_policy" "$temp_file_policy" "$binlog_policy" >&2
-  exit 1
+
+verify_storage "$bench" "$site"
+if [[ -n $target_manifest ]]; then
+  verify_storage "$upgrade_container" "$upgrade_site"
 fi
-printf 'PASS: All %s migrated registry-site tables are encrypted in InnoDB (%s encrypted dictionary entries). Redo, temporary data and binlog encryption policies are enabled.\n' \
-  "$schema_tables" "$encrypted_entries"
 
 if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   docker exec "$bench" ln -sfn "$bench_path/apps/open_practice/src/open_practice/public" sites/assets/open_practice
@@ -468,14 +602,14 @@ printf '%s\n' 'Issue a disposable loopback certificate and start the HTTPS proxy
   chmod 644 "$tls_dir/ca.crt"
 )
 docker cp "$tls_dir/ca.crt" "$bench:/tmp/registry-ca.crt"
-docker run -d --platform "$platform" --name "$proxy" --network "container:$bench" --entrypoint nginx \
+docker run -d "${service_pull[@]}" --platform "$platform" --name "$proxy" --network "container:$bench" --entrypoint nginx \
   --mount "type=bind,src=$PWD/deploy/registry/bench-nginx.conf,dst=/etc/nginx/nginx.conf,readonly" \
   --mount "type=bind,src=$tls_dir/server,dst=/run/registry-tls,readonly" \
   "$proxy_image" -g 'daemon off;' >/dev/null
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   --cacert /tmp/registry-ca.crt "$bench_origin/api/method/ping" >/dev/null
-docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt --workdir "$bench_path/sites" "$bench" \
-  "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py http \
+docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt -e "REGISTRY_BENCH_FRAPPE_VERSION=$expected_frappe" --workdir "$bench_path/sites" "$bench" \
+  "$bench_path/env/bin/python" -u /tmp/registry_bench_acceptance.py http \
   --base-url "$bench_origin" --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"
 printf '%s\n' 'Fresh install, migration, scoped database and HTTPS acceptance passed.'
 
@@ -496,6 +630,7 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
   REGISTRY_BROWSER_ORIGIN="https://127.0.0.1/" REGISTRY_BROWSER_SITE="$site" \
     PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
     "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_request_checks.py
+  REGISTRY_BENCH_FRAPPE_VERSION="$expected_frappe" \
   REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
     REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
     REGISTRY_DIAGNOSTIC_PATIENT_FILE="$work/diagnostic-patient-id" \

@@ -1,3 +1,4 @@
+import hashlib
 from io import BytesIO
 from pathlib import Path
 import subprocess
@@ -33,19 +34,35 @@ class UpgradeArchiveTest(TestCase):
         "sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c"
     )
 
+    release_revision = "dde87cd61bf3af0e17d232e16ca34a3481c68383"
+    release_image = (
+        "acropensoftxfactoryqa.azurecr.io/apps/openpractice-release@"
+        "sha256:e28e0ace54c8b75cc7ef4dadb2ea7cb89b862f978ed5ca5890726637dd0b5a69"
+    )
+
     def test_published_source_selects_the_exact_windows_archive(self):
-        with patch("deploy.registry.verify_image_source.subprocess.check_output", return_value=b"tar") as git:
-            self.assertEqual(source_archive(self.revision, self.image), b"tar")
-        git.assert_called_once_with([
-            "git", "-c", "core.autocrlf=true", "-c", "core.eol=crlf",
-            "archive", "--format=tar", self.revision, "--", "pyproject.toml", "src/open_practice", "src/claimlab",
-        ])
+        for revision, ref in (
+            (self.revision, self.image),
+            (self.release_revision, self.release_image),
+        ):
+            with self.subTest(revision=revision, ref=ref), patch(
+                "deploy.registry.verify_image_source.subprocess.check_output", return_value=b"tar"
+            ) as git:
+                self.assertEqual(source_archive(revision, ref), b"tar")
+                git.assert_called_once_with([
+                    "git", "-c", "core.autocrlf=true", "-c", "core.eol=crlf",
+                    "archive", "--format=tar", revision, "--", "pyproject.toml", "src/open_practice", "src/claimlab",
+                ])
 
     def test_other_digests_revisions_and_local_builds_keep_their_own_checkout_format(self):
         for revision, ref in (
             (self.revision, None),
             (self.revision, self.image[:-1] + "0"),
             ("a" * 40, self.image),
+            (self.revision, self.release_image),
+            (self.release_revision, self.image),
+            (self.release_revision, None),
+            (self.release_revision, self.release_image[:-1] + "0"),
         ):
             with self.subTest(revision=revision, ref=ref), patch(
                 "deploy.registry.verify_image_source.subprocess.check_output"
@@ -60,6 +77,63 @@ class UpgradeArchiveTest(TestCase):
         path = "src/open_practice/app.py"
         with self.assertRaisesRegex(ValueError, "differs from the Git revision"):
             verify_packaged_source(archive([(path, b"a\r\nb\r\n")]), archive([(path, b"a\r\nb\n")]))
+
+
+class UpgradeManifestTest(TestCase):
+    prefix = "src/open_practice/public/registry_staff/"
+    source = [("pyproject.toml", b"source"), ("src/claimlab/app.py", b"code")]
+
+    def setUp(self):
+        self.assets = [(self.prefix + name, name.encode())
+                       for name in ("index.html", "flutter_bootstrap.js", "main.dart.js")]
+        self.files = self.source + self.assets
+        self.digest = self.manifest_digest(self.files)
+
+    @staticmethod
+    def manifest_digest(files):
+        listing = "".join(f"{hashlib.sha256(body).hexdigest()}  {path}\n" for path, body in sorted(files))
+        return hashlib.sha256(listing.encode()).hexdigest()
+
+    def verify(self, files, expected=None):
+        return verify_packaged_source(archive(self.source), archive(files), manifest_sha256=expected or self.digest)
+
+    def test_exact_digest_covers_generated_staff_assets_in_any_archive_order(self):
+        self.assertEqual(self.verify(reversed(self.files)), len(self.source))
+
+    def test_install_metadata_cannot_add_unlisted_modules_or_links(self):
+        metadata = "src/open_practice.egg-info/PKG-INFO"
+        self.assertEqual(self.verify(self.files + [(metadata, b"package")]), len(self.source))
+        for path, data in (
+            ("src/claimlab.py", b"shadow"),
+            ("src/another/__init__.py", b"code"),
+            ("src/open_practice.egg-info/unlisted.pth", b"code"),
+            ("src", None),
+            (metadata, None),
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.verify(self.files + [(path, data)])
+
+    def test_detects_changed_extra_duplicate_and_omitted_assets(self):
+        for label, files in (
+            ("changed", self.files[:-1] + [(self.assets[-1][0], b"other")]),
+            ("extra", self.files + [(self.prefix + "more.js", b"other")]),
+            ("duplicate", self.files + self.assets[:1]),
+            ("missing", self.files[:-1]),
+        ):
+            with self.subTest(change=label), self.assertRaises(ValueError):
+                self.verify(files)
+
+    def test_matching_digest_cannot_authorize_a_broken_or_ambiguous_package(self):
+        for label, files in (
+            ("no entry points", self.source),
+            ("empty entry point", self.files[:-1] + [(self.assets[-1][0], b"")]),
+            ("wrong source", self.files[1:] + [("pyproject.toml", b"wrong")]),
+            ("stale cache", self.files + [("src/claimlab/old.pyc", b"old")]),
+            ("invalid path", self.files + [(self.prefix + "../bad.js", b"bad")]),
+            ("newline", self.files + [(self.prefix + "bad\nname.js", b"bad")]),
+        ):
+            with self.subTest(change=label), self.assertRaises(ValueError):
+                self.verify(files, self.manifest_digest(files))
 
 
 class UpgradeImageSourceTest(TestCase):
@@ -123,6 +197,7 @@ class UpgradeImageSourceTest(TestCase):
         for extra in (
             ("src/open_practice/untracked.py", b"# untracked"),
             ("src/claimlab/untracked.pyc", b"cache"),
+            ("src/open_practice/__pycache__/__init__.cpython-314.pyc", b"stale cache"),
             ("src/open_practice/public/registry_staff/server.py", b"# not a browser asset"),
             ("src/open_practice/public/registry_staff/main.dart.js", None),
         ):

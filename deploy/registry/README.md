@@ -82,7 +82,58 @@ FROM (
 
 A zero count clears this compatibility check. If the count is positive, pause the upgrade and ask the billing owner to review the affected approvals under the practice's correction process. A failed query gives no clearance. Do not infer a place of service, edit submitted rows directly, or release a batch to clear the count. Recheck after resolution. Existing frozen submissions retain their original evidence.
 
-### Rehearsal with published images
+### Qualify the published Frappe 16 candidate
+
+Run **Registry Frappe 16 published image acceptance** manually on the reviewed
+candidate revision. Use the QA release record for both the image digest
+(`sha256:` followed by 64 lowercase hex digits) and the SHA-256 of
+`files.sha256` (64 lowercase hex digits). The manifest lists the exact Git
+package files under `src/open_practice` and `src/claimlab`, `pyproject.toml`
+and the generated staff site. The manifest excludes generated installation
+metadata and the base image’s openHR integration. Each line contains a lowercase
+SHA-256, two spaces, a relative POSIX path and a newline, sorted by path.
+
+The workflow expects a protected `openpractice-registry-qa` environment with
+an approved reviewer and a pull-only identity limited to the source and
+candidate repositories. Supply `OPENPRACTICE_QA_PULL_USER` and
+`OPENPRACTICE_QA_PULL_PASSWORD` as environment secrets. They are used only
+for the private pulls. The workflow discards the temporary Docker login
+before executing any fixture. It never pushes images or changes a site.
+
+The Frappe 16 lock selects the published v0.1.1 upgrade source and exact
+service images. The source revision and image digest together select its
+Windows Git export format. All packaged files still undergo byte comparison.
+The runner also checks an empty install, TLS to MariaDB, encrypted tables,
+both upgraded and fresh site storage, migration replay, registrar isolation, the
+historical 837P, simulated acknowledgments and HTTP acceptance. The hosted
+job always includes the pinned staff browser. When a test switches
+synthetic billing settings, the fixture waits out the 60-second Frappe
+16.65.0 configuration cache in every worker before checking the response. Separate T049 restore,
+T050 review and T051 promotion decisions still apply.
+
+For a published pair already pulled by digest on an isolated Linux runner,
+check out the approved candidate and run the same bench command.
+
+```sh
+REGISTRY_BROWSER_PYTHON="$playwright_python" \
+  bash deploy/registry/run-bench-tests.sh --published-v16 "$target_digest" "$manifest_sha256"
+```
+
+For local development, preload the source and service images. Use this
+command with an unpublished local target. It is refused in CI. The
+candidate commit identifies the app files in the image. Tests, settings
+and the browser client come from the runner checkout, which may differ.
+The runner prints both revisions. Keep the exact test inputs with the
+local result if the checkout includes changes. With no
+browser environment variable the network stays internal and the run tests
+the HTTP API without Chromium. This local result cannot establish hosted
+qualification.
+
+```sh
+bash deploy/registry/run-bench-tests.sh --local-v16 "$local_image_id" "$manifest_sha256" "$candidate_commit"
+```
+
+### Legacy Frappe 15 rehearsal with published images
 
 Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.
 
@@ -100,7 +151,7 @@ The published PracticeLab source at `606466c36947509fe1b96d357788ad969f83a2f3`
 and `acropensoftxfactoryqa.azurecr.io/apps/open-practice@sha256:ee4794e9f7c5d0b643a678f1bc63aa19e08246b5ee4e68ca7f2a3e0dba87885c`
 uses the Windows Git archive format. For this exact pair, the verifier sets
 `core.autocrlf=true` and `core.eol=crlf` for the archive command only.
-The target, locally rebuilt sources and other published images keep the
+Outside these two pinned source pairs, all archives keep the
 checkout's archive settings. File hashes always cover the original image
 bytes. A single changed line ending still fails verification.
 

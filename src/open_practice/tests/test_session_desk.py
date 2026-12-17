@@ -25,7 +25,8 @@ ADDRESS = {
     "region": "CO",
     "postal_code": "80202",
 }
-SITE = {"legal_name": "Practice Example Company", "npi": "1234567893", **ADDRESS}
+# Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+SITE = {"legal_name": "Practice Example Company", "npi": "9000000015", **ADDRESS}
 INSURANCE = {
     "payer_name": "Example Health",
     "payer_id": "10000",
@@ -270,13 +271,13 @@ class SessionDeskTest(TestCase):
         with rejected.exception as response:
             self.assertEqual(response.code, 400)
         self.request("/api/facilities", {
-            "reference": pharmacy["reference"], "name": "Renamed Pharmacy", **{**SITE, "npi": "0123456788"},
+            "reference": pharmacy["reference"], "name": "Renamed Pharmacy", **{**SITE, "npi": "9000000056"},
         })
         self.request(f"/api/facilities/{pharmacy['reference']}/archive", {})
         kept = self.request("/api/facilities", {"reference": facility["reference"], "name": facility["name"]})
         self.assertEqual(kept["contract_pharmacy_reference"], pharmacy["reference"])
         self.assertEqual(kept["contract_pharmacy_name"], "Renamed Pharmacy")
-        self.assertEqual(self.book(facility["reference"])["contract_pharmacy_npi"], "0123456788")
+        self.assertEqual(self.book(facility["reference"])["contract_pharmacy_npi"], "9000000056")
         with self.assertRaises(HTTPError) as rejected:
             self.request("/api/facilities", {
                 **values, "name": "Another Office", "contract_pharmacy_reference": pharmacy["reference"],
@@ -412,7 +413,7 @@ class SessionDeskTest(TestCase):
         self.assertIsNone(booked["pos_code"])
 
         edit = {"reference": named["reference"], "name": named["name"]}
-        self.request("/api/facilities", {**edit, "city": "Denver", "npi": "1234567893"})
+        self.request("/api/facilities", {**edit, "city": "Denver", "npi": "9000000015"})
         changed = self.request("/api/facilities", {**edit, "npi": ""})
         self.assertEqual(changed["city"], "Denver")
         self.assertEqual(changed["npi"], "")
@@ -479,15 +480,15 @@ class SessionDeskTest(TestCase):
         }
         secondary = {**primary, "address_1": "10 EXAMPLE ST", "address_2": "STE 2"}
         organization = {
-            "number": 1234567893, "enumeration_type": "NPI-2",
+            "number": 9000000015, "enumeration_type": "NPI-2",
             "basic": {"organization_name": "Example Medical LLC", "status": "A"},
             "addresses": [primary],
         }
         records = [
-            {**organization, "number": 1234567894},
+            {**organization, "number": 9000000140},
             {**organization, "practiceLocations": [secondary]},
-            {**organization, "number": 1234567895, "enumeration_type": "NPI-1"},
-            {**organization, "number": 1234567896, "basic": {"status": "D"}},
+            {**organization, "number": 9000000150, "enumeration_type": "NPI-1"},
+            {**organization, "number": 9000000160, "basic": {"status": "D"}},
         ]
         responses = [BytesIO(json.dumps({"results": items}).encode()) for items in ([], records)]
         path = "/api/facilities/npi/search"
@@ -505,7 +506,7 @@ class SessionDeskTest(TestCase):
             "limit": ["50"], "city": ["Denver"], "state": ["CO"], "postal_code": ["80202"],
             "organization_name": ["EXAMPLE MEDICAL*"],
         })
-        self.assertEqual([match["npi"] for match in result["matches"]], ["1234567893", "1234567894"])
+        self.assertEqual([match["npi"] for match in result["matches"]], ["9000000015", "9000000140"])
         self.assertEqual(result["matches"][0]["fields"]["street_address"], "10 EXAMPLE ST")
         self.assertEqual(result["matches"][0]["fields"]["address_line_2"], "STE 2")
         self.assertEqual([row["reference"] for row in self.request("/api/facilities")], ["clinic"])
@@ -515,7 +516,7 @@ class SessionDeskTest(TestCase):
             result = self.request(path, {**ADDRESS, "name": "Unregistered venue name"})
             address_query = parse_qs(urlsplit(registry.call_args.args[0].full_url).query)
         self.assertNotIn("organization_name", address_query)
-        self.assertEqual([match["npi"] for match in result["matches"]], ["1234567893"])
+        self.assertEqual([match["npi"] for match in result["matches"]], ["9000000015"])
 
     def test_facility_npi_search_handles_missing_criteria_no_matches_and_unavailable_registry(self):
         path = "/api/facilities/npi/search"

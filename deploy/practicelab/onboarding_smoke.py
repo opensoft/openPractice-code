@@ -13,7 +13,8 @@ OPENHR = os.environ.get("PRACTICELAB_OPENHR_TEST_URL", "http://127.0.0.1:8010").
 API = "/api/method/open_practice.frappe_practice_onboarding."
 COMPANY = "/api/resource/Company"
 REQUEST_FIELD = "custom_openpractice_request_id"
-MOCK_REGISTRY_NPI = "1234567893"
+# Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+MOCK_REGISTRY_NPI = "9000000015"
 SYNTHETIC_NPI = "S1992677330"
 SYNTHETIC_PRACTICE = "Synthetic Brett PracticeLab T13 LLC"
 REGISTRY_DETAILS = {

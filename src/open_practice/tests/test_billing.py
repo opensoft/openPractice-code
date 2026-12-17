@@ -23,6 +23,7 @@ NOW = datetime(2026, 11, 26, 10, 30)
 # Historical rehearsal value used only to reproduce frozen evidence from before PR-14.
 LEGACY_DEMO_FAMILY = "PATIENT1"
 # Format-only fixture for the private CSV loader. Never a payer approval.
+# Public CMS MBI format example, isolated tests only (fixture-provenance.md).
 SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
 SYNTHETIC_ROSTER_CSV = (
     "subscriber_ref,patient_first_name,patient_last_name,date_of_birth,administrative_sex,"
@@ -36,7 +37,8 @@ SETTINGS = {
     "contact_phone": "3035550100",
     "provider_type": "Organization",
     "provider_name": "EXAMPLE COLORADO PRACTICE",
-    "billing_npi": "1234567893",
+    # Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+    "billing_npi": "9000000015",
     "tax_qualifier": "EI",
     "tax_id": "123456789",
     "address": "10 EXAMPLE ST",
@@ -45,7 +47,7 @@ SETTINGS = {
     "postal_code": "802010001",
     "rendering_first_name": "TEST",
     "rendering_last_name": "CLINICIAN",
-    "rendering_npi": "1111111112",
+    "rendering_npi": "9000000023",
 }
 FLU_SETTINGS = {**SETTINGS, "provider_name": "MEDS RX INC"}
 SYNTHETIC_ALF = {
@@ -55,7 +57,7 @@ SYNTHETIC_ALF = {
     "service_facility_city": "DENVER",
     "service_facility_state": "CO",
     "service_facility_postal_code": "80224-0123",
-    "service_facility_npi": "1999999992",
+    "service_facility_npi": "9000000031",
 }
 
 
@@ -207,7 +209,7 @@ class BillingTest(TestCase):
         self.assertEqual(segments[1][3], "04112")
         self.assertEqual(segments[-1][2], "000000121")
         self.assertIn("SV1*HC:99213*149.9*UN*1***1:2~", text)
-        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*1111111112~", text)
+        self.assertIn("NM1*82*1*CLINICIAN*TEST****XX*9000000023~", text)
         self.assertEqual({segment[5] for segment in claim_segments}, {"11:B:1"})
 
     def test_rehearsal_members_remain_private_and_reconstruct_without_the_live_exporter(self):
@@ -314,7 +316,7 @@ class BillingTest(TestCase):
         with patch("open_practice.billing.get_test_subscriber", side_effect=AssertionError("live lookup")):
             restored = render_frozen_837p(redacted, restricted)
         self.assertEqual(sha256(restored).hexdigest(),
-                         "a8a021ed5c5b9317442a6e861effc5c764c205c5e36f9c64b253cfe0462c8b27")
+                         "616b11d0ca253e4f535975b3461c4b3d7068f99b17aa914a8f420ad3f5c61f72")
 
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_address_validation(self):
         options = {"control_number": 121, "now": NOW}
@@ -326,7 +328,7 @@ class BillingTest(TestCase):
         reconstructed = render_frozen_837p(billing, restricted)
         self.assertIn(b"N3*P.O. BOX 200~", reconstructed)
         self.assertEqual(sha256(reconstructed).hexdigest(),
-                         "f70ef74bd1c744ff85bfd169031e71cfb4d768f52e5d1428a2ea916a2458e5cb")
+                         "bc74de5a714db694d9bd33b83604aaef62fd707d7c38f345aa1b769161a225f9")
 
     def test_legacy_frozen_claim_keeps_its_original_bytes_after_npi_validation(self):
         options = {"control_number": 121, "now": NOW}
@@ -337,7 +339,7 @@ class BillingTest(TestCase):
         reconstructed = render_frozen_837p(billing, restricted)
         self.assertIn(b"NM1*82*1*CLINICIAN*TEST****XX*1111111111~", reconstructed)
         self.assertEqual(sha256(reconstructed).hexdigest(),
-                         "841b4695373b61991991eb69fcae5b4c0c0f6e92fcb66c852c8b1f54603c3b87")
+                         "c728a2cc98008024ac5673f34ba129a7f408ed3bd0708dc1e4798a2d861ee481")
 
     def test_linked_subscriber_must_agree_with_the_approved_roster(self):
         with TemporaryDirectory() as directory:

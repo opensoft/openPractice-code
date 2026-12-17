@@ -137,7 +137,8 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertIsNone(batch.meta.get_field("edi_payload"))
         for protected in (
             case.name, case.subscriber_ref, "ROSTERTEST", SYNTHETIC_ROSTER_MBI, "Z23", "HC:G0008",
-            "EXAMPLE ASSISTED LIVING", "100 DEMO ALF WAY", "802240123", "1999999992",
+            # Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+            "EXAMPLE ASSISTED LIVING", "100 DEMO ALF WAY", "802240123", "9000000031",
         ):
             self.assertNotIn(protected, batch.frozen_billing)
         self.assertEqual(json.loads(batch.frozen_billing)["synthetic_roster"], {
@@ -169,7 +170,7 @@ class TestOpenPracticeClaimBatch(FrappeTestCase):
         self.assertIn(b"NM1*85*2*MEDS RX INC*", payload)
         self.assertTrue(f"NM1*IL*1*ROSTERTEST*EXAMPLE****MI*{SYNTHETIC_ROSTER_MBI}~".encode("ascii") in payload)
         self.assertIn(
-            b"NM1*77*2*EXAMPLE ASSISTED LIVING*****XX*1999999992~"
+            b"NM1*77*2*EXAMPLE ASSISTED LIVING*****XX*9000000031~"
             b"N3*100 DEMO ALF WAY*BUILDING B~N4*DENVER*CO*802240123~LX*1~",
             payload,
         )

@@ -656,17 +656,17 @@ def verify_patient_communication(browser, patient_id):
         field(page, "Instruction effective date (YYYY-MM-DD)", "2025-01-05")
         field(page, "Instruction source reference", "synthetic-browser-patient-consent")
         page.get_by_role("checkbox", name="No text messages").click()
-        field(page, "Authorized alternate phone (optional)", "555-010-0130")
+        field(page, "Authorized alternate phone (optional)", "202-555-0130")
         created = click_method(page, "Save communication instruction", "change_patient_fact")["fact"]
-        expect(page.get_by_text("555-010-0130", exact=True)).to_be_visible()
+        expect(page.get_by_text("202-555-0130", exact=True)).to_be_visible()
 
         button(page, "Revise patient instruction").click()
         field(page, "Instruction source reference", "synthetic-browser-patient-new-phone")
         field(page, "Instruction effective date (YYYY-MM-DD)", "2025-02-01")
-        field(page, "Authorized alternate phone (optional)", "555-010-0131")
+        field(page, "Authorized alternate phone (optional)", "202-555-0131")
         revised = click_method(page, "Save communication instruction", "change_patient_fact")["fact"]
         assert revised["fact_id"] == created["fact_id"] and revised["version_id"] != created["version_id"]
-        expect(page.get_by_text("555-010-0131", exact=True)).to_be_visible()
+        expect(page.get_by_text("202-555-0131", exact=True)).to_be_visible()
 
         history = click_method(page, "Show version history", "read_patient")
         assert {row["version_id"] for row in history["communication_instruction_history"]} == {

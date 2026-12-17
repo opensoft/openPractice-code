@@ -49,8 +49,9 @@ BROWSER_PATIENT_FUTURE_MEMBER_ID = "SYNTHETIC-FUTURE"
 
 # Format-constrained synthetic identifiers for isolated 837P coverage tests only.
 # The first matches the synthetic CSV. Neither establishes payer test approval.
+# Public CMS format examples only. See fixture-provenance.md.
 SYNTHETIC_ROSTER_MBI = "1EG4TE5MK73"
-SYNTHETIC_CORRECTED_MBI = "1EG4TE5MK74"
+SYNTHETIC_CORRECTED_MBI = "1EG4TE5MK72"
 
 
 def check_browser_patient_fixture():
@@ -5028,6 +5029,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     subscribers = {}
     roster_rows = [SYNTHETIC_ROSTER_CSV.splitlines()[0]]
+    expected_members = {}
     for number, suffix in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXY", start=1):
         ref = f"BILLING-TEST-{number:06d}"
         family = f"VAXTEST{suffix}"
@@ -5041,7 +5043,10 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
             "administrative_sex": "female",
         }, key=f"synthetic-colorado-batch-patient-{number}")
         subscribers[ref] = patient["patient_id"]
-        roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,9AA0AA0AA{number:02d}")
+        # Vary the member value, retain 25 distinct synthetic subscriber bindings.
+        member = SYNTHETIC_ROSTER_MBI if number % 2 else SYNTHETIC_CORRECTED_MBI
+        expected_members[family] = member
+        roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,{member}")
 
     frappe.init(site=site, sites_path=str(Path(sites_path).resolve()))
     frappe.connect()
@@ -5127,6 +5132,9 @@ def check_colorado_batch_release(frappe, registry_config, cases):
     assert segments[0][15] == "T"
     assert [row[0] for row in segments if row[0] in {"ST", "SE"}] == ["ST", "SE"]
     assert {row[1] for row in segments if row[0] == "CLM"} == set(cases)
+    insured = [row for row in segments if row[:2] == ["NM1", "IL"]]
+    assert len(insured) == len(expected_members) == 25
+    assert {row[3]: row[9] for row in insured} == expected_members
     assert [row[1] for row in segments if row[0] == "SV1"] == ["HC:G0008"] * 25
     assert [row[1] for row in segments if row[0] == "HI"] == ["ABK:Z23"] * 25
     with patch.dict(frappe.conf, {"open_practice_novitas_registry": None}):
@@ -9147,8 +9155,8 @@ def check_diagnostic_text(surface, content, patient_ids, *, audit_key=None, acco
         "parent email": "synthetic-parent@registry.test",
         "guarantor email": "synthetic.guarantor-approved@registry.test",
         "revised guarantor email": "synthetic.guarantor-updated@registry.test",
-        "alternate phone": "555-010-0130",
-        "revised alternate phone": "555-010-0131",
+        "alternate phone": "202-555-0130",
+        "revised alternate phone": "202-555-0131",
         "subscriber name": "Synthetic Browser Subscriber",
         "subscriber member ID": "SYNTHETIC-NONSELF-BROWSER",
         "own member ID": "SYNTHETIC-OWN-FOR-BROWSER",

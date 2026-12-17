@@ -11,6 +11,7 @@ from frappe.model.document import Document
 from frappe.utils import now_datetime
 
 from open_practice import clinical_billing, manual_charge
+from open_practice.booked_renderers import require_booked_renderers
 from open_practice.claim_follow_up import Submission
 from open_practice.billing import coverage_digest, prepare_test_batch, registry_coverage_version, validate_test_batch
 from open_practice.desk_billing import DESK_APPOINTMENT, validate_mock_source
@@ -81,6 +82,7 @@ class OpenPracticeClaimBatch(Document):
                 settings, cases, control_number=control_number, now=now, roster=roster,
                 registry_identities=registry_identities, manual_entries=entries,
             )
+            require_booked_renderers(frappe, data, cases, registry_identities)
             versions = {}
             for case in cases:
                 version = registry_coverage_version(case, registry_identities[case["subscriber_ref"]])

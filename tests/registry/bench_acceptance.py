@@ -1302,7 +1302,10 @@ if __name__ == PROBE_MODULE:
             assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": practice, "office": office})
             # The HTTP fixture changes the live identity after freezing its submission.
             frappe.db.set_value("Registry Patient Role", patient_id, "administrative_sex", "female")
-            config, _, _, _ = configure_novitas_fixture(frappe, practice, {"BILLING-TEST-000001": patient_id})
+            config, _, _, _ = configure_novitas_fixture(
+                frappe, practice, {"BILLING-TEST-000001": patient_id},
+                renderer_rules=[synthetic_renderer_rule(practice, office)],
+            )
             with patch.dict(frappe.conf, config):
                 settings = frappe.get_single("OpenPractice EDI Settings")
                 settings.update({**FLU_SETTINGS, "first_interchange_control": 720_001, "last_interchange_control": None})
@@ -4135,7 +4138,33 @@ def write_bench_site_config(path, content):
     Path(temporary.name).replace(path)
 
 
-def configure_novitas_fixture(frappe, practice_id, subscribers, *, roster_csv=None):
+def synthetic_renderer_rule(practice, office, provider=RENDERER, **changes):
+    """An independently supplied test decision. Do not derive it from EDI settings."""
+    return {
+        "practice_id": practice, "office_id": office, "provider_id": provider,
+        "location_id": "alf-bound-fixture", "first_day": "2020-01-01", "last_day": "2099-12-31",
+        "payer_id": "04112", "payer_filing": "MB", "payer_product": "MEDICARE PART B",
+        "billing_npi": "1234567893", "billing_tax_qualifier": "EI", "billing_tax_id": "123456789",
+        "rendering_npi": "1111111112", "rendering_first_name": "TEST",
+        "rendering_last_name": "CLINICIAN", "rendering_taxonomy": "", **changes,
+    }
+
+
+def synthetic_renderer_file(rules):
+    return json.dumps({"schema": "openpractice.synthetic-renderers.v2",
+                       "synthetic": True, "rules": rules}, sort_keys=True).encode("utf-8")
+
+
+def fixture_renderers_path(roster_path):
+    return roster_path.with_name("openpractice-novitas-synthetic-renderers.json")
+
+
+def remove_novitas_fixture(roster_path):
+    fixture_renderers_path(roster_path).unlink()
+    roster_path.unlink()
+
+
+def configure_novitas_fixture(frappe, practice_id, subscribers, *, renderer_rules, roster_csv=None):
     from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV
 
     require_disposable_site(frappe)
@@ -4154,10 +4183,18 @@ def configure_novitas_fixture(frappe, practice_id, subscribers, *, roster_csv=No
     config["open_practice_novitas_roster_approval"] = {
         "reference": "LOCAL-IDENTITY-ACCEPTANCE", "sha256": hashlib.sha256(roster_path.read_bytes()).hexdigest(),
     }
+    renderer_path = fixture_renderers_path(roster_path)
     try:
-        write_bench_site_config(config_path, json.dumps({**json.loads(original), **config}).encode("utf-8"))
+        with renderer_path.open("xb") as fixture:
+            fixture.write(synthetic_renderer_file(renderer_rules))
     except Exception:
         roster_path.unlink()
+        raise
+    try:
+        config["open_practice_novitas_renderers_sha256"] = hashlib.sha256(renderer_path.read_bytes()).hexdigest()
+        write_bench_site_config(config_path, json.dumps({**json.loads(original), **config}).encode("utf-8"))
+    except Exception:
+        remove_novitas_fixture(roster_path)
         raise
     return config, config_path, original, roster_path
 
@@ -4415,6 +4452,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
     try:
         config, config_path, original_config, roster_path = configure_novitas_fixture(
             frappe, scope["practice_id"], {"BILLING-TEST-000001": patient["patient_id"]},
+            renderer_rules=[synthetic_renderer_rule(scope["practice_id"], scope["office_id"])],
         )
         try:
             with patch.dict(frappe.conf, config):
@@ -4606,7 +4644,7 @@ def check_payer_identity_projection(registrar, scheduler, other_staff, sites_pat
                 print("PASS: One correlated 277CA retains a receiver and provider rejection without accepting a different tax ID")
         finally:
             write_bench_site_config(config_path, original_config)
-            roster_path.unlink()
+            remove_novitas_fixture(roster_path)
     finally:
         frappe.destroy()
     print("PASS: Wrapped in-person registry session produced one reviewable mock openChart claim on retry")
@@ -4679,6 +4717,7 @@ def check_claim_coverage_history(base_url, site, sites_path, password):
         config, path, original, roster_path = configure_novitas_fixture(
             frappe, scope["practice_id"], {"BILLING-TEST-000001": subject["patient_id"]},
             roster_csv=SYNTHETIC_ROSTER_CSV.replace("ROSTERTEST", "VERSIONTEST"),
+            renderer_rules=[synthetic_renderer_rule(scope["practice_id"], scope["office_id"])],
         )
         try:
             payer = parse_identity({"single": "Synthetic Colorado Payer"}, SYNTHETIC_DOB)
@@ -4698,7 +4737,7 @@ def check_claim_coverage_history(base_url, site, sites_path, password):
                 _verify_coverage_release(frappe, staff, scope, subject)
         finally:
             write_bench_site_config(path, original)
-            roster_path.unlink()
+            remove_novitas_fixture(roster_path)
     finally:
         frappe.destroy()
     print("PASS: PR-07-L97 persisted both service-date coverage references through correction and blocked stale release")
@@ -5048,6 +5087,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
     try:
         config, config_path, original, roster_path = configure_novitas_fixture(
             frappe, scope["practice_id"], subscribers, roster_csv="\n".join(roster_rows) + "\n",
+            renderer_rules=[synthetic_renderer_rule(scope["practice_id"], scope["office_id"])],
         )
         try:
             wait_for_billing_config()
@@ -5072,7 +5112,7 @@ def check_colorado_25_claim_batch(base_url, site, sites_path, password):
                 })
         finally:
             write_bench_site_config(config_path, original)
-            roster_path.unlink()
+            remove_novitas_fixture(roster_path)
     finally:
         frappe.destroy()
 
@@ -5703,6 +5743,7 @@ def check_prior_visit_release(base_url, site, sites_path, password, family):
     try:
         config, path, original, roster_path = configure_novitas_fixture(
             frappe, scope["practice_id"], {subscriber: patient_id}, roster_csv=roster,
+            renderer_rules=[synthetic_renderer_rule(scope["practice_id"], scope["office_id"])],
         )
         try:
             config["open_practice_novitas_payer_party"] = SCOPE_PAYER
@@ -5722,7 +5763,7 @@ def check_prior_visit_release(base_url, site, sites_path, password, family):
                 _check_cutoff_and_subscriber(frappe, staff, scope, patient_id, other_id, dependent, subscriber)
         finally:
             write_bench_site_config(path, original)
-            roster_path.unlink()
+            remove_novitas_fixture(roster_path)
     finally:
         frappe.destroy()
     print("PASS: PR-11-L147 late charge for Monday released after Wednesday death and Thursday release refused")
@@ -5875,6 +5916,7 @@ def check_survivor_billing(base_url, site, sites_path, password):
         config, path, original, roster = configure_novitas_fixture(
             frappe, scope["practice_id"], {"BILLING-TEST-000001": patient},
             roster_csv=SYNTHETIC_ROSTER_CSV.replace("ROSTERTEST", "SURVIVORTEST"),
+            renderer_rules=[synthetic_renderer_rule(scope["practice_id"], scope["office_id"])],
         )
         try:
             config["open_practice_novitas_payer_party"] = SCOPE_PAYER
@@ -5891,7 +5933,7 @@ def check_survivor_billing(base_url, site, sites_path, password):
                 _verify_billing_holds(frappe, staff, scope, patient)
         finally:
             write_bench_site_config(path, original)
-            roster.unlink()
+            remove_novitas_fixture(roster)
     finally:
         frappe.destroy()
     print("PASS: Wednesday survivor billed once, historical changes held and same-date preparation, approval and release blocked")

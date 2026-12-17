@@ -143,20 +143,37 @@ separately. CI refuses this focused mode.
 bash deploy/registry/run-bench-tests.sh --local-participation-v16 "$local_image_id" "$manifest_sha256" "$candidate_commit"
 ```
 
-The fixture loads the planner from the current checkout into the disposable
-test directory. The installed application supplies the original controller,
-frozen records and acknowledgment processing. The test supplies the held
-charges, an independent synthetic participation decision and a single
-rendering identity for that decision. It never contacts a payer.
+The installed application supplies the planner, Claim Batch controller,
+frozen records and acknowledgment processing. The fixture supplies mock
+approvals and charges. No payer is contacted.
 
-Of 25 visits at $25 each, 12 belong to another clinician, two fall outside
-the approved dates and one fails the new coverage check. The remaining ten
-should appear in one $250 file. Repeating the same decision after commit
-must preserve the original digest and 15 outstanding cases.
+**Synthetic test sites only.** A registry booking needs one matching rule on
+the service date. The test writes a site-private file named
+`private/openpractice-novitas-synthetic-renderers.json`. Its JSON object has
+`schema` set to `openpractice.synthetic-renderers.v2`, `synthetic` set to
+`true`, and an array named `rules`. See `synthetic_renderer_rule` in
+`tests/registry/bench_acceptance.py` for the complete synthetic example.
+The site operator pins the file's exact SHA-256 as
+`open_practice_novitas_renderers_sha256` in `site_config.json`. Keep both
+outside the repository. A change to the file or a missing pin holds the batch
+until the independent evidence and its pin agree.
 
-This exercise does not configure a trusted participation source or enable
-the planner on ordinary Desk submissions. Keep test files local. The
-billing owner still needs to approve the mapping and evidence source.
+The submission checks the saved clinician, office, location, practice, Part B
+product, billing NPI and tax identity. The prepared rendering identity must
+match the one decision covering the service date, inclusive of both bounds.
+Ordinary submissions hold the entire batch on failure. Existing frozen records
+remain readable under their original access rules. No current enrollment data
+is needed to reproduce them.
+
+The focused test first tries 24 direct submissions with invalid evidence.
+It then exercises the queue planner separately. Of 25 visits at $25 each,
+12 belong to another clinician, two fall outside the approved dates and one
+fails the coverage check. The other ten must appear in one $250 file.
+A retry must preserve its digest and 15 outstanding cases. Ordinary Desk
+submission does not run the queue planner automatically.
+
+Keep the files local. This fixture supplies no real enrollment authority.
+The billing owner must still confirm the evidence source and mapping.
 
 ### Legacy Frappe 15 rehearsal with published images
 

@@ -25,9 +25,10 @@ from open_practice.site import registry_binding_fingerprint
 from open_practice.tests.test_billing import SYNTHETIC_ROSTER_CSV, FLU_SETTINGS
 from open_practice.tests.test_novitas_ack import response_277, response_999
 
-from participation_release import Approval, HeldCharge, Outcome, ParticipationKey, plan_release
+from open_practice.participation_release import Approval, HeldCharge, Outcome, ParticipationKey, plan_release
 from registry_bench_acceptance import (
     BOUND_SCOPE_FILE, HttpSession, REGISTRAR, RENDERER, api_ok, check_registry_tls,
+    fixture_renderers_path, remove_novitas_fixture, synthetic_renderer_file, synthetic_renderer_rule,
     configure_novitas_fixture, read_password, require_disposable_site, require_tls_origin,
     seed_clinician, wait_for_billing_config, write_bench_site_config,
 )
@@ -144,6 +145,78 @@ def check_frozen(batch, plan):
     return digest
 
 
+def check_direct_submissions(cases, rule, config_path, roster_path):
+    """An ordinary Desk submit must check the same participation without invoking the planner."""
+    from open_practice.booked_renderers import HOLD
+
+    require_disposable_site(frappe)
+    file = fixture_renderers_path(roster_path)
+    original_config = config_path.read_bytes()
+    original_file = file.read_bytes()
+    controls = []
+
+    def exercise(label, selected, *, rules=None, raw=None, use_pin=True):
+        frappe.db.savepoint("guard_test")
+        try:
+            if rules is not None or raw is not None:
+                content = synthetic_renderer_file(rules) if raw is None else raw
+                write_bench_site_config(file, content)
+                if use_pin:
+                    config = json.loads(original_config)
+                    config["open_practice_novitas_renderers_sha256"] = sha256(content).hexdigest()
+                    write_bench_site_config(config_path, json.dumps(config).encode())
+            batch = frappe.get_doc(
+                doctype="OpenPractice Claim Batch",
+                billing_cases=[{"billing_case": name} for name in selected],
+            ).insert()
+            try:
+                batch.submit()
+            except frappe.ValidationError as error:
+                assert str(error) == HOLD
+                frappe.clear_messages()
+            else:
+                raise AssertionError("An unverified booking was released")
+            assert not batch.phi_snapshot_ref and not batch.file_sha256 and not batch.interchange_control
+            assert not frappe.db.exists("OpenPractice Claim PHI Snapshot", {"submission": batch.name})
+            assert batch.reload().docstatus == 0 and not batch.frozen_billing
+            assert not any(frappe.db.get_value("OpenPractice Billing Case", n, "claim_batch") for n in selected)
+            controls.append(label)
+        finally:
+            frappe.db.rollback(save_point="guard_test")
+            write_bench_site_config(file, original_file)
+            write_bench_site_config(config_path, original_config)
+
+    valid = [cases[6]]
+    try:
+        file.unlink()
+        exercise("missing", valid)
+        exercise("modified", valid, raw=original_file + b" ", use_pin=False)
+        exercise("duplicate-field", valid, raw=b'{"synthetic":true,' + original_file[1:])
+        exercise("non-synthetic", valid, raw=original_file.replace(b"true", b"false"))
+        exercise("overlap", valid, rules=[rule, rule])
+        exercise("before", [cases[0]])
+        exercise("after", [cases[2]])
+        exercise("other-provider", [cases[1]])
+        exercise("mixed", [cases[6], cases[1]])
+        exercise("mixed-reverse", [cases[1], cases[6]])
+        for field, value in (
+            ("practice_id", "another-practice"), ("office_id", "another-office"),
+            ("location_id", "another-alf"), ("provider_id", "another-provider"),
+            ("payer_product", "MEDICARE PART D"), ("payer_id", "00001"),
+            ("payer_filing", "MC"), ("billing_npi", "2222222228"),
+            ("billing_tax_qualifier", "SY"), ("billing_tax_id", "987654321"),
+            ("rendering_npi", "2222222228"), ("rendering_last_name", "OTHER"),
+            ("rendering_first_name", "OTHER"), ("rendering_taxonomy", "123456789X"),
+        ):
+            exercise(field, valid, rules=[dict(rule, **{field: value})])
+    finally:
+        write_bench_site_config(file, original_file)
+        write_bench_site_config(config_path, original_config)
+    assert len(controls) == len(set(controls)) == 24
+    print("PASS: 24 direct submissions held before freeze, with no snapshot, control or case link")
+    return controls
+
+
 def check_provider_mix(base_url, site, sites_path, password):
     scope = json.loads(BOUND_SCOPE_FILE.read_text(encoding="utf-8"))
     A, B = RENDERER, "synthetic-second-booked"
@@ -177,8 +250,10 @@ def check_provider_mix(base_url, site, sites_path, password):
             subscribers[ref] = patient["patient_id"]
             roster_rows.append(f"{ref},SYNTHETIC,{family},1950-01-01,F,25 QA AVENUE,DENVER,CO,80201,9AA0AA0AA{index:02d}")
 
+        rule = synthetic_renderer_rule(scope["practice_id"], scope["office_id"], A,
+                                       first_day="2026-11-24", last_day="2026-11-25")
         config, config_path, original, roster_path = configure_novitas_fixture(
-            frappe, scope["practice_id"], subscribers, roster_csv="\n".join(roster_rows) + "\n",
+            frappe, scope["practice_id"], subscribers, roster_csv="\n".join(roster_rows) + "\n", renderer_rules=[rule],
         )
         try:
             with patch.dict(frappe.conf, config):
@@ -235,6 +310,11 @@ def check_provider_mix(base_url, site, sites_path, password):
                     return [frappe.db.count("OpenPractice Claim Batch"), frappe.db.count("OpenPractice Claim PHI Snapshot"),
                             frappe.db.count("OpenPractice Reconstruction Event")]
                 initial = counts()
+                direct = check_direct_submissions(cases, rule, config_path, roster_path)
+                assert counts() == initial
+                assert claims._next_interchange_control(
+                    frappe.db.get_singles_dict("OpenPractice EDI Settings", for_update=True)
+                ) == 730001
                 # Immutable fixture inputs. The site EDI settings are checked against
                 # these records and never used to construct them.
                 def key_for(provider):
@@ -297,10 +377,13 @@ def check_provider_mix(base_url, site, sites_path, password):
                 assert claims._next_interchange_control(
                     frappe.db.get_singles_dict("OpenPractice EDI Settings", for_update=True)
                 ) == 730002
+                # Current participation must never be used to reconstruct the frozen record.
+                write_bench_site_config(fixture_renderers_path(roster_path), b"{}")
                 claims.download_837p(batch.name)
                 assert sha256(frappe.local.response["filecontent"]).hexdigest() == digest
                 print("PASS: Committed retry preserved the frozen file and 15 holds without a second submission")
                 print("PARTICIPATION_RESULT " + json.dumps({
+                    "direct_holds": direct, "history_without_current_rule": True,
                     "cases": len(cases), "outcomes": {o.value: len(plan.cases(o)) for o in Outcome},
                     "cents": {o.value: plan.cents(o) for o in Outcome}, "sha256": digest,
                     "renderer_matches": len(expected), "other_tax_id_held": 11,
@@ -310,7 +393,7 @@ def check_provider_mix(base_url, site, sites_path, password):
                 }, sort_keys=True))
         finally:
             write_bench_site_config(config_path, original)
-            roster_path.unlink()
+            remove_novitas_fixture(roster_path)
     finally:
         frappe.destroy()
 

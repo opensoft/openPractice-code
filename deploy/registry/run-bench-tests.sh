@@ -614,7 +614,6 @@ if [[ $participation == true ]]; then
   # A separate local test. Never substitute this for the full acceptance job.
   [[ -n $local_image && -z ${CI:-} && -z ${GITHUB_ACTIONS:-} ]]
   docker cp tests/registry/participation_rehearsal.py "$bench:/tmp/participation_rehearsal.py"
-  docker cp src/open_practice/participation_release.py "$bench:/tmp/participation_release.py"
   docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt -e "REGISTRY_BENCH_FRAPPE_VERSION=$expected_frappe" \
     --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" -u /tmp/participation_rehearsal.py \
     "$bench_origin" "$site" "$bench_path/sites"

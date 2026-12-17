@@ -100,7 +100,10 @@ commit or mismatched dispatch input fails before login. The job uses the
 environment without creating a deployment. Its Linux runner preloads the
 test images before launching the browser with only loopback networking.
 The temporary TLS relay uses the Docker socket to reach the internal bench.
-The fixture checks the migrated site's idle policy after replay and verifies
+The upgrade fixture sets the pinned idle policy on the disposable source
+site before signup. It checks the stored setting and the effective Frappe
+timeout before upgrade, after the first migration, after replay and at
+handoff. Target checks never reset the policy. The fixture also verifies
 that saved appointment rows are unchanged before exercising retries.
 
 For manual dispatch, select the reviewed candidate revision. Use the QA release record for both the image digest

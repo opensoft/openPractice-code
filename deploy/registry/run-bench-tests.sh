@@ -391,7 +391,7 @@ if [[ -n $upgrade_revision ]]; then
       { echo 'Upgrade source Frappe version mismatch.' >&2; exit 1; }
   fi
   verify_upgrade_image_source "$upgrade_container" "$upgrade_revision" "$published_source"
-  docker exec "$upgrade_container" bash -euc '
+  docker exec -e "REGISTRY_UPGRADE_IDLE_EXPIRY=$idle_expiry" "$upgrade_container" bash -euc '
     site=$1
     bench set-config -g db_host db
     bench set-config -g redis_cache redis://redis:6379/0

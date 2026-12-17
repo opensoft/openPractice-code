@@ -67,6 +67,11 @@ def setup_snapshot():
 def configure_source():
     assert not frappe.db.exists("DocType", "Registry Practice")
     assert not frappe.db.exists("User", OPERATOR)
+    # Establish the site's policy before signup and backup. A migration must
+    # preserve it without a repair step on the new version.
+    from registry_bench_acceptance import set_disposable_idle_expiry
+
+    set_disposable_idle_expiry(frappe, os.environ["REGISTRY_UPGRADE_IDLE_EXPIRY"])
     frappe.db.set_single_value("Website Settings", "disable_signup", 1)
     update_site_config("host_name", ORIGIN)
     update_site_config("open_practice_account_signup", 1)
@@ -192,6 +197,7 @@ def capture_source(request_id, claim, outbound):
     from open_practice import frappe_session_desk as desk
 
     desk._book(dict(PROCEDURE, patient="demo-01"))
+    verify_upgrade_expiry()
     before = setup_snapshot()
     assert before["request_id"] == request_id and before["openhr_company"] == COMPANY
     frappe.set_user(OPERATOR)
@@ -262,15 +268,14 @@ def verify_target(replay):
         print("PASS: The migrated setup did not grant patient access")
 
 
-def verify_upgrade_expiry(configure):
+def verify_upgrade_expiry():
     from frappe.sessions import get_expiry_period
-    from registry_bench_acceptance import set_disposable_idle_expiry
 
     policy = os.environ["REGISTRY_UPGRADE_IDLE_EXPIRY"]
-    if configure:
-        set_disposable_idle_expiry(frappe, policy)
-    assert get_expiry_period() == policy + ":00", "Migrated session policy changed"
-    print(f"PASS: Migrated site kept the pinned session policy {policy}")
+    stored = frappe.db.get_single_value("System Settings", "session_expiry", cache=False)
+    assert stored == policy, "Stored session policy changed"
+    assert get_expiry_period() == policy + ":00", "Effective session policy changed"
+    print(f"PASS: Site retained the pinned session policy {policy}")
 
 
 def verify_saved_windows(ids=None):
@@ -576,7 +581,7 @@ def main():
         elif args.phase == "handoff":
             password = os.environ["REGISTRY_TEST_PASSWORD"]
             with site_context(args.sites_path):
-                verify_upgrade_expiry(False)
+                verify_upgrade_expiry()
                 scope = provision_target(password)
             verify_handoff(password, *scope)
             with site_context(args.sites_path):
@@ -586,7 +591,7 @@ def main():
         else:
             replay = args.phase == "replay"
             with site_context(args.sites_path):
-                verify_upgrade_expiry(not replay)
+                verify_upgrade_expiry()
                 verify_target(replay)
                 if replay:
                     verify_saved_windows()

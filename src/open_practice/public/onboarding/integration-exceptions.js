@@ -41,7 +41,7 @@
 
   function syncVisibility() {
     if (document.hidden) clearCounts();
-    else if (!request || request.signal.aborted) refresh();
+    else if (!request || request.signal.aborted) void refresh();
   }
 
   window.addEventListener("pagehide", clearCounts);

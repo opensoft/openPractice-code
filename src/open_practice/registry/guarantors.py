@@ -241,7 +241,6 @@ def _prepare_change(patient, history, *, tokens, action, effective_on, effective
     if not isinstance(relationship, str) or relationship not in RELATIONSHIPS:
         raise ApiFault(400, "invalid_request")
 
-    history = timeline(patient)
     previous = history[-1] if history else None
     practice = patient["practice_id"]
     if previous:

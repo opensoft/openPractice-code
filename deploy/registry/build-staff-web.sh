@@ -17,7 +17,7 @@ cd apps/registry_staff
 "$flutter" pub get --enforce-lockfile
 "$flutter" analyze --no-pub
 "$flutter" test --no-pub
-"$flutter" build web --release --no-pub --no-web-resources-cdn \
+"$flutter" build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none \
   --base-href /assets/open_practice/registry_staff/
 python3 -B "$verify" --staff-build build/web
 mkdir -p "$assets"

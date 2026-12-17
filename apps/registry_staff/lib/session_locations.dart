@@ -20,7 +20,7 @@ class SessionLocations extends StatefulWidget {
   final RegistryApi api;
   final Record scope;
   final String officeLabel;
-  final VoidCallback onAccessLost;
+  final ValueChanged<RegistryFailure> onAccessLost;
 
   @override
   State<SessionLocations> createState() => _SessionLocationsState();
@@ -54,6 +54,7 @@ class _SessionLocationsState extends State<SessionLocations> {
   }
 
   Future<void> _operate(Future<void> Function() action) async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       _busy = true;
       _error = null;
@@ -61,6 +62,7 @@ class _SessionLocationsState extends State<SessionLocations> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) notifyAccessLost(failure);
       if (!mounted) return;
       setState(() {
         _error = failure.message;
@@ -70,7 +72,6 @@ class _SessionLocationsState extends State<SessionLocations> {
           _edit(null);
         }
       });
-      if (failure.accessLost) widget.onAccessLost();
     } finally {
       if (mounted) setState(() => _busy = false);
     }

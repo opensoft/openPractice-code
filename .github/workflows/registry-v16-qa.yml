@@ -1,6 +1,8 @@
 name: Registry Frappe 16 published image acceptance
 
 on:
+  push:
+    branches: [review/t051-registry-d9c7902]
   workflow_dispatch:
     inputs:
       target_digest:
@@ -18,11 +20,14 @@ permissions:
 jobs:
   published-upgrade:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    environment: openpractice-registry-qa
+    timeout-minutes: 55
+    environment:
+      name: openpractice-registry-qa
+      deployment: false
     env:
-      TARGET_DIGEST: ${{ inputs.target_digest }}
-      APP_MANIFEST: ${{ inputs.manifest_sha256 }}
+      TARGET_DIGEST: ${{ vars.OPENPRACTICE_TARGET_DIGEST }}
+      APP_MANIFEST: ${{ vars.OPENPRACTICE_APP_MANIFEST }}
+      APPROVED_COMMIT: ${{ vars.OPENPRACTICE_CI_COMMIT }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -30,9 +35,15 @@ jobs:
           persist-credentials: false
       - name: Check selected release inputs
         shell: bash
+        env:
+          REQUESTED_IMAGE: ${{ inputs.target_digest }}
+          REQUESTED_MANIFEST: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
-          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" && "$GITHUB_SHA" == "$APPROVED_COMMIT" ]]
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ $REQUESTED_IMAGE == "$TARGET_DIGEST" && $REQUESTED_MANIFEST == "$APP_MANIFEST" ]]
+          fi
           [[ $TARGET_DIGEST =~ ^sha256:[0-9a-f]{64}$ && $APP_MANIFEST =~ ^[0-9a-f]{64}$ ]]
           source_commit=$(awk '$1 == "source_commit:" {print $2}' deploy/registry/runtime-v16-lock.yml)
           [[ $source_commit =~ ^[0-9a-f]{40}$ ]]
@@ -72,5 +83,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export REGISTRY_BROWSER_PYTHON="$RUNNER_TEMP/registry-tests/bin/python"
-          bash deploy/registry/run-bench-tests.sh --published-v16 "$TARGET_DIGEST" "$APP_MANIFEST"
+          # Preload pinned public services before closing the runner network.
+          for service in mariadb redis tls_proxy; do
+            image=$(awk -v key="$service:" '$1 == key {print $2}' deploy/registry/runtime-v16-lock.yml)
+            [[ $image =~ ^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$ ]]
+            docker pull --platform linux/amd64 "$image"
+          done
+          # Run the browser with loopback only, under the original runner UID.
+          # Docker uses the local socket and a separate internal test network.
+          sudo unshare --net -- bash -euc '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups env -i \
+              PATH=/usr/local/bin:/usr/bin:/bin HOME="$3" CI=true GITHUB_ACTIONS=true \
+              REGISTRY_BROWSER_PYTHON="$4" bash deploy/registry/run-bench-tests.sh --published-v16 "$5" "$6"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$RUNNER_TEMP/registry-tests/bin/python" "$TARGET_DIGEST" "$APP_MANIFEST"
+          printf 'Verified %s on %s with manifest %s\n' "$GITHUB_SHA" "$TARGET_DIGEST" "$APP_MANIFEST" >> "$GITHUB_STEP_SUMMARY"

@@ -262,6 +262,36 @@ def verify_target(replay):
         print("PASS: The migrated setup did not grant patient access")
 
 
+def verify_upgrade_expiry(configure):
+    from frappe.sessions import get_expiry_period
+    from registry_bench_acceptance import set_disposable_idle_expiry
+
+    policy = os.environ["REGISTRY_UPGRADE_IDLE_EXPIRY"]
+    if configure:
+        set_disposable_idle_expiry(frappe, policy)
+    assert get_expiry_period() == policy + ":00", "Migrated session policy changed"
+    print(f"PASS: Migrated site kept the pinned session policy {policy}")
+
+
+def verify_saved_windows(ids=None):
+    # Check the stored rows before any idempotent retry can recreate them.
+    from open_practice.frappe_session_desk import APPOINTMENT
+
+    receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
+    fields = ("creation", "staffing_windows", "staffing_first_day", "staffing_last_day")
+    rows = {}
+    for key in ids if ids is not None else receipt["bookings"]:
+        row = frappe.db.get_value(APPOINTMENT, key, fields, as_dict=True)
+        assert row, "Migration replay lost a saved appointment"
+        rows[key] = [str(row[field]) for field in fields]
+    assert len(rows) == 4
+    if ids is None:
+        assert rows == receipt["bookings"], "Migration replay changed saved staffing windows"
+    else:
+        receipt["bookings"] = rows
+        RECEIPT.write_text(json.dumps(receipt), encoding="utf-8")
+
+
 def verify_booked_staffing_windows(replay):
     from open_practice import frappe_session_desk as desk
     from open_practice.session_desk_staffing import PROCEDURE_VISIT, VISIT_REQUIREMENTS
@@ -287,6 +317,7 @@ def verify_booked_staffing_windows(replay):
     frappe.db.commit()
     phase = "migration replay" if replay else "first migration"
     print(f"PASS: Booked and legacy AP-10 staffing windows survived a visit definition change after {phase}")
+    return original["id"], legacy["id"], new["id"]
 
 
 def verify_staffing_across_midnight(replay):
@@ -319,6 +350,7 @@ def verify_staffing_across_midnight(replay):
     frappe.db.commit()
     phase = "migration replay" if replay else "first migration"
     print(f"PASS: Staffing split 2 and 8 RN-minutes at local midnight after {phase}")
+    return reference
 
 
 def migrated_frozen_claim(replay):
@@ -544,6 +576,7 @@ def main():
         elif args.phase == "handoff":
             password = os.environ["REGISTRY_TEST_PASSWORD"]
             with site_context(args.sites_path):
+                verify_upgrade_expiry(False)
                 scope = provision_target(password)
             verify_handoff(password, *scope)
             with site_context(args.sites_path):
@@ -553,9 +586,14 @@ def main():
         else:
             replay = args.phase == "replay"
             with site_context(args.sites_path):
+                verify_upgrade_expiry(not replay)
                 verify_target(replay)
-                verify_booked_staffing_windows(replay)
-                verify_staffing_across_midnight(replay)
+                if replay:
+                    verify_saved_windows()
+                booked = verify_booked_staffing_windows(replay)
+                overnight = verify_staffing_across_midnight(replay)
+                if not replay:
+                    verify_saved_windows((*booked, overnight))
                 claim = migrated_frozen_claim(replay)
             verify_frozen_claim(os.environ["REGISTRY_TEST_PASSWORD"], claim, replay, args.sites_path)
 

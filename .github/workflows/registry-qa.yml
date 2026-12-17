@@ -83,7 +83,7 @@ jobs:
         run: |
           (
             cd apps/registry_staff
-            "$RUNNER_TEMP/flutter/bin/flutter" build web --release --no-pub --no-web-resources-cdn \
+            "$RUNNER_TEMP/flutter/bin/flutter" build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none \
               --base-href /assets/open_practice/registry_staff/ \
               --target test/ehr_link_preview.dart --output build/ehr-link-preview
           )

@@ -84,8 +84,26 @@ A zero count clears this compatibility check. If the count is positive, pause th
 
 ### Qualify the published Frappe 16 candidate
 
-Run **Registry Frappe 16 published image acceptance** manually on the reviewed
-candidate revision. Use the QA release record for both the image digest
+A push to `review/t051-registry-d9c7902` starts **Registry Frappe 16 published
+image acceptance** for independent review. Manual dispatch is available once
+the workflow is registered on the default branch. Before pushing, restrict
+the protected environment to the selected branch, prevent self-review and
+administrator bypass, and set these environment variables from the reviewed
+QA package record.
+
+- `OPENPRACTICE_CI_COMMIT` holds the full approved code commit.
+- `OPENPRACTICE_TARGET_DIGEST` holds the QA image digest.
+- `OPENPRACTICE_APP_MANIFEST` holds the application file manifest hash.
+
+Compare the head, workflow diff and package record before approval. A stale
+commit or mismatched dispatch input fails before login. The job uses the
+environment without creating a deployment. Its Linux runner preloads the
+test images before launching the browser with only loopback networking.
+The temporary TLS relay uses the Docker socket to reach the internal bench.
+The fixture checks the migrated site's idle policy after replay and verifies
+that saved appointment rows are unchanged before exercising retries.
+
+For manual dispatch, select the reviewed candidate revision. Use the QA release record for both the image digest
 (`sha256:` followed by 64 lowercase hex digits) and the SHA-256 of
 `files.sha256` (64 lowercase hex digits). The manifest lists the exact Git
 package files under `src/open_practice` and `src/claimlab`, `pyproject.toml`

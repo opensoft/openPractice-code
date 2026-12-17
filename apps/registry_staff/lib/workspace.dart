@@ -185,11 +185,13 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   void _openReviews({required bool notices, bool guarantor = false}) {
+    final office = scope!;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => CoverageReviews(
           api: widget.api,
-          office: scope!,
+          office: office,
+          onAccessLost: _endSession,
           notices: notices,
           guarantor: guarantor,
         ),
@@ -205,9 +207,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           api: widget.api,
           office: office,
           page: page,
-          onAccessLost: () {
-            if (mounted) setState(_clearSession);
-          },
+          onAccessLost: _endSession,
         ),
       ),
     );
@@ -285,6 +285,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         builder: (_) => CoverageReviews(
           api: widget.api,
           office: office,
+          onAccessLost: _endSession,
           notices: true,
           practiceNotices: true,
         ),
@@ -658,9 +659,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           api: widget.api,
           scope: scopeArgs,
           officeLabel: office['office_label'] as String,
-          onAccessLost: () {
-            if (mounted) setState(_clearSession);
-          },
+          onAccessLost: _endSession,
         ),
       ),
     );

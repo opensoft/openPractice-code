@@ -174,7 +174,11 @@ http.Response queueResponse(String method) => switch (method) {
   _ => throw StateError('Unexpected request $method'),
 };
 
-http.Response patientSearch(String method, {bool scheduling = false}) {
+http.Response patientSearch(
+  String method, {
+  bool scheduling = false,
+  String? extraPermission,
+}) {
   switch (method) {
     case 'staff_contexts':
       return ok({
@@ -185,6 +189,7 @@ http.Response patientSearch(String method, {bool scheduling = false}) {
             'office_id': office,
             'office_label': 'Synthetic Office',
             'can_schedule': scheduling,
+            if (extraPermission != null) extraPermission: true,
             'can_retire_duplicates': true,
             'can_read': true,
             'can_register': true,
@@ -229,6 +234,87 @@ Future<void> searchAndPick(WidgetTester tester, RegistryApi api) async {
 }
 
 void main() {
+  for (final (permission, label, operation, status, leaveEarly) in const [
+    (
+      'can_review_coverage',
+      'Coverage reviews',
+      'list_coverage_reviews',
+      401,
+      false,
+    ),
+    (
+      'can_review_guarantor',
+      'Guarantor reviews',
+      'list_guarantor_reviews',
+      403,
+      false,
+    ),
+    (
+      'can_acknowledge_review',
+      'Accountant notices',
+      'list_review_notices',
+      401,
+      true,
+    ),
+    (
+      'can_acknowledge_owner_review',
+      'Owner accountant notices',
+      'list_review_notices',
+      403,
+      true,
+    ),
+    ('can_manage_owners', 'Practice owners', 'list_owner_links', 403, true),
+    (
+      'can_schedule',
+      'Manage assisted living facilities',
+      'list_alf_locations',
+      401,
+      true,
+    ),
+  ]) {
+    testWidgets('HTTP $status clears the selected patient on $label', (
+      tester,
+    ) async {
+      final response = Completer<http.Response>();
+      var requests = 0;
+      final api = testApi((method, _, _) {
+        if (method == operation) {
+          requests++;
+          return response.future;
+        }
+        if (method == 'list_sessions')
+          return ok({'locations': [], 'sessions': []});
+        return patientSearch(
+          method,
+          scheduling: permission == 'can_schedule',
+          extraPermission: permission == 'can_schedule' ? null : permission,
+        );
+      });
+      await searchAndPick(tester, api);
+      expect(find.text('Selected patient'), findsOneWidget);
+      expect(find.text('Synthetic Patient'), findsWidgets);
+      if (!leaveEarly) response.complete(http.Response('', status));
+      await tester.tap(find.text(label));
+      await tester.pump();
+      expect(requests, 1);
+      if (leaveEarly) {
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tap(tester, 'Patient lifecycle reviews');
+        response.complete(http.Response('', status));
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Return home to sign in'), findsOneWidget);
+      expect(find.textContaining('access ended'), findsOneWidget);
+      expect(find.text('Synthetic Patient'), findsNothing);
+      expect(find.text('Open patient record'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text(label), findsNothing);
+      expect(find.text('Review removal'), findsNothing);
+    });
+  }
+
   testWidgets(
     'a wrapped telemedicine visit explains the flu hold after reload',
     (tester) async {

@@ -213,7 +213,7 @@ python -m unittest discover -s tests/registry -p test_ehr_link.py
 (
   cd apps/registry_staff
   flutter test --no-pub test/ehr_link_test.dart
-  flutter build web --release --no-pub --no-web-resources-cdn \
+  flutter build web --release --no-pub --pwa-strategy=none --no-web-resources-cdn \
     --base-href /assets/open_practice/registry_staff/ \
     --target test/ehr_link_preview.dart --output build/ehr-link-preview
 )

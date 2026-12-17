@@ -53,7 +53,7 @@ class OwnerWorkspace extends StatefulWidget {
   final RegistryApi api;
   final Record office;
   final OwnerPage page;
-  final VoidCallback onAccessLost;
+  final ValueChanged<RegistryFailure> onAccessLost;
 
   @override
   State<OwnerWorkspace> createState() => _OwnerWorkspaceState();
@@ -79,6 +79,7 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -87,6 +88,7 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) notifyAccessLost(failure);
       if (!mounted) return;
       setState(() {
         error = failure.message;
@@ -101,7 +103,6 @@ class _OwnerWorkspaceState extends State<OwnerWorkspace> {
           review = {...review!, 'can_decide': false, 'stale_proposal': true};
         }
       });
-      if (failure.accessLost) widget.onAccessLost();
     } finally {
       if (mounted) setState(() => busy = false);
     }

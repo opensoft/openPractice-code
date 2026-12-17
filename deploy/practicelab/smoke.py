@@ -181,6 +181,15 @@ def check_staffing_clock_change(page):
     print("Passed staffing display through the fall clock change, including both UTC offsets.")
 
 
+def check_scheduler_wrap(page, check_desk):
+    # The Desk rehearsal requires a biller to check the chart after wrap-up.
+    heading = "Wrapped up" if check_desk else "Ready for billing"
+    expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+    if check_desk:
+        expect(page.get_by_text("Billing readiness requires a biller to check the chart.", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Open test billing case")).to_have_count(0)
+
+
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
@@ -207,22 +216,26 @@ def main():
         expect(wrap).to_be_disabled()
         page.locator("#chart-complete").check()
         wrap.click()
-        expect(page.get_by_role("heading", name="Ready for billing", exact=True)).to_be_visible()
+        check_desk = os.environ.get("PRACTICELAB_SMOKE_CHECK_DESK") == "1"
+        check_scheduler_wrap(page, check_desk)
 
         page.reload()
-        expect(page.get_by_role("heading", name="Ready for billing", exact=True)).to_be_visible()
+        check_scheduler_wrap(page, check_desk)
         result = page.request.get(BASE + API, params={"route": "/api/appointments"})
         if not result.ok:
             raise AssertionError(f"Appointment readback failed, got HTTP {result.status}")
         stored = next(app for app in result.json()["message"] if app["id"] == reference)
-        assert stored["ready_for_billing"]
+        if check_desk:
+            assert stored["billing_check_required"] is True and stored["ready_for_billing"] is False
+            assert not stored.get("mock_billing_available")
+        else:
+            assert stored["ready_for_billing"] is True
         assert [event["stage"] for event in stored["events"]] == [
             "scheduled", "available", "ready", "started", "ended", "wrapped",
         ]
         assert all(event["recorded_by"] == EMAIL for event in stored["events"])
         print("Passed Frappe sign-in, appointment booking, all six stages, and database readback.")
-        if os.environ.get("PRACTICELAB_SMOKE_CHECK_DESK") == "1":
-            expect(page.get_by_role("button", name="Open test billing case")).to_have_count(0)
+        if check_desk:
             check_desk_workspace(browser, reference)
         check_staffing_demand(page)
         check_staffing_clock_change(page)

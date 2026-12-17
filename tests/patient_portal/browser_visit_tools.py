@@ -42,10 +42,13 @@ class PortalFixture(SimpleHTTPRequestHandler):
             else:
                 self.send_error(408)
             return
-        self.server.downloads += 1
-        attachment = fixture_calendar()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/calendar; charset=utf-8")
+        response = self.server.calendar_response
+        if response is None:
+            self.server.downloads += 1
+            response = (200, "text/calendar; charset=utf-8", fixture_calendar())
+        status, mime, attachment = response
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(attachment)
@@ -206,41 +209,66 @@ def incomplete_appointments():
         yield good.replace(b"END:VEVENT", extra + b"\r\nEND:VEVENT")
 
 
+def focus_calendar(page, base):
+    page.goto(base + "/")
+    button = page.get_by_role("button", name="Download calendar entry")
+    expect(button).to_be_visible(timeout=30_000)
+    observe_announcements(page)
+    page.keyboard.press("Tab")
+    expect(button).to_be_focused()
+    return button
+
+
+def keyboard_download(page, button, calendar_url, expected):
+    page.evaluate("window.calendarAnnouncements.length = 0")
+    with page.expect_download() as saved:
+        with page.expect_response(calendar_url) as response:
+            page.keyboard.press("Enter")
+        assert response.value.status == 200
+        page.wait_for_function(
+            "() => window.calendarAnnouncements.some(text => /failed|started/.test(text))"
+        )
+        messages = page.evaluate("window.calendarAnnouncements")
+        assert "Calendar download started." in messages, messages
+        assert "Calendar download failed. Try again or call scheduling." not in messages
+    assert saved.value.suggested_filename == "appointment.ics"
+    assert Path(saved.value.path()).read_bytes() == expected
+    expect(button).to_be_focused()
+
+
 def verify_unusable_calendar_responses(browser, server):
     """An outage can return a successful HTTP status without an appointment."""
     host, port = server.server_address
     base = f"http://{host}:{port}"
-    page = browser.new_page(viewport={"width": 320, "height": 740}, accept_downloads=True)
-    downloads = []
-    page.on("download", lambda file: downloads.append(file))
-    try:
-        page.goto(base + "/")
-        button = page.get_by_role("button", name="Download calendar entry")
-        expect(button).to_be_visible(timeout=30_000)
-        observe_announcements(page)
-        page.keyboard.press("Tab")
-        expect(button).to_be_focused()
-        server.calendar_requests = 1  # Skip the fixture's initial simulated 503.
-        server.downloads = 0
+    calendar_url = base + "/calendar"
+    server.calendar_requests = 1  # Skip the fixture's initial simulated 503.
+    server.downloads = 0
 
-        def respond(status, mime, body):
-            return lambda route: route.fulfill(status=status, content_type=mime, body=body)
-
-        responses = (
-            (204, "text/calendar", b""),
-            (200, "text/calendar", b""),
-            (200, "text/calendar", b"\xff"),
-            (200, "text/html", b"<html>Service unavailable</html>"),
-            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Appointment\r\n"
-                                   b"END:VEVENT\r\nEND:VCALENDAR\r\n"),
-            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"),
-            (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
-            *((200, "text/calendar", data) for data in incomplete_appointments()),
-        )
-        for status, mime, body in responses:
-            page.route(base + "/calendar", respond(status, mime, body), times=1)
-            page.evaluate("window.calendarAnnouncements.length = 0")
-            page.keyboard.press("Enter")
+    responses = (
+        (204, "text/calendar", b""),
+        (200, "text/calendar", b""),
+        (200, "text/calendar", b"\xff"),
+        (200, "text/html", b"<html>Service unavailable</html>"),
+        (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Appointment\r\n"
+                               b"END:VEVENT\r\nEND:VCALENDAR\r\n"),
+        (200, "text/calendar", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"),
+        (200, "text/calendar", b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+        *((200, "text/calendar", data) for data in incomplete_appointments()),
+    )
+    for case, (status, mime, body) in enumerate(responses, start=1):
+        # Each visit gets its own download history. Keep the failure and its
+        # keyboard retry on the same page, with no intervening focus change.
+        print(f"Checking calendar response {case}/{len(responses)} and retry", flush=True)
+        with browser.new_page(viewport={"width": 320, "height": 740}, accept_downloads=True) as page:
+            downloads = []
+            page.on("download", lambda file, sink=downloads: sink.append(file))
+            button = focus_calendar(page, base)
+            # Switch the same fixture endpoint only after observing the failed
+            # response. A one-shot browser route can race its removal on retry.
+            server.calendar_response = (status, mime, body)
+            with page.expect_response(calendar_url) as failed:
+                page.keyboard.press("Enter")
+            assert failed.value.status == status
             page.wait_for_function(
                 "() => window.calendarAnnouncements.some(text => /failed|started/.test(text))"
             )
@@ -249,42 +277,31 @@ def verify_unusable_calendar_responses(browser, server):
             assert "Calendar download started." not in messages
             expect(button).to_be_focused()
             expect(page.get_by_role("button", name="Call scheduling")).to_be_visible()
-            assert len(downloads) == server.downloads
+            assert not downloads and server.downloads == case - 1
 
-            with page.expect_download() as retry:
-                page.keyboard.press("Enter")
-            page.wait_for_function("() => window.calendarAnnouncements.includes('Calendar download started.')")
-            assert retry.value.suggested_filename == "appointment.ics"
-            assert Path(retry.value.path()).read_bytes() == fixture_calendar()
-            assert len(downloads) == server.downloads
-            expect(button).to_be_focused()
-        assert server.downloads == len(responses)
+            server.calendar_response = None
+            keyboard_download(page, button, calendar_url, fixture_calendar())
+            assert server.calendar_requests == 1 + 2 * case
+            assert len(downloads) == 1 and server.downloads == case
+    assert server.downloads == len(responses)
 
-        # Both a remote visit and a folded public label are valid projections.
-        for data in (
-            fixture_calendar(location=None, time_zone="UTC"),
-            fixture_calendar(starts_at=datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)),
-            # Both occurrences of the autumn 01:30 in Denver are valid.
-            fixture_calendar(starts_at=datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)),
-            fixture_calendar(starts_at=datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc)),
-            fixture_calendar(location=r"; Clinic, room \north"),
-            fixture_calendar(
-                location="Clínica Norte, Suite 2; " + "ó" * 60,
-                ends_at=datetime(2026, 12, 7, 17, tzinfo=timezone.utc),
-            ),
-        ):
-            page.route(base + "/calendar", respond(200, "text/calendar", data), times=1)
-            page.evaluate("window.calendarAnnouncements.length = 0")
-            with page.expect_download() as saved:
-                page.keyboard.press("Enter")
-                page.wait_for_function(
-                    "() => window.calendarAnnouncements.some(text => /failed|started/.test(text))"
-                )
-                assert "Calendar download started." in page.evaluate("window.calendarAnnouncements")
-            assert Path(saved.value.path()).read_bytes() == data
-            expect(button).to_be_focused()
-    finally:
-        page.close()
+    # Both a remote visit and a folded public label are valid projections.
+    for data in (
+        fixture_calendar(location=None, time_zone="UTC"),
+        fixture_calendar(starts_at=datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)),
+        # Both occurrences of the autumn 01:30 in Denver are valid.
+        fixture_calendar(starts_at=datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)),
+        fixture_calendar(starts_at=datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc)),
+        fixture_calendar(location=r"; Clinic, room \north"),
+        fixture_calendar(
+            location="Clínica Norte, Suite 2; " + "ó" * 60,
+            ends_at=datetime(2026, 12, 7, 17, tzinfo=timezone.utc),
+        ),
+    ):
+        with browser.new_page(viewport={"width": 320, "height": 740}, accept_downloads=True) as page:
+            button = focus_calendar(page, base)
+            server.calendar_response = (200, "text/calendar", data)
+            keyboard_download(page, button, calendar_url, data)
 
 
 def main():
@@ -299,6 +316,7 @@ def main():
         server.calendar_requests = 0
         server.downloads = 0
         server.finish_failed_request = Event()
+        server.calendar_response = None
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

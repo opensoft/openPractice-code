@@ -146,6 +146,9 @@ verify_upgrade_image_source() {
 source_image_id=
 target_image_id=
 service_pull=()
+if [[ -n $target_manifest && ${GITHUB_ACTIONS:-} == true ]]; then
+  service_pull=(--pull=never)
+fi
 if [[ -n $local_image ]]; then
   service_pull=(--pull=never)
   target_image_id=$(docker image inspect --format '{{.Id}}' -- "$local_image")
@@ -241,13 +244,8 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   printf '::add-mask::%s\n' "$REGISTRY_DB_ROOT_PASSWORD" "$REGISTRY_TEST_PASSWORD"
 fi
 
-browser_port=()
-network_options=(--internal)
-if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
-  browser_port=(-p 127.0.0.1::8443)
-  network_options=()
-fi
-docker network create "${network_options[@]}" "$network" >/dev/null
+docker network create --internal "$network" >/dev/null
+[[ $(docker network inspect --format '{{.Internal}}' "$network") == true ]]
 docker volume create "$db_keys" >/dev/null
 docker run --rm "${service_pull[@]}" --platform "$platform" --network none --entrypoint bash \
   --mount "type=volume,src=$db_keys,dst=/run/registry-db-keys" "$mariadb_image" -euo pipefail -c '
@@ -307,7 +305,7 @@ docker run -d "${service_pull[@]}" --platform "$platform" --name "$db" --network
   --encrypt-tmp-disk-tables=ON --encrypt-tmp-files=ON --encrypt-binlog=ON >/dev/null
 docker run -d "${service_pull[@]}" --platform "$platform" --name "$redis" --network "$network" --network-alias redis \
   "$redis_image" >/dev/null
-docker run -d --pull=never --platform "$platform" --name "$bench" --network "$network" "${browser_port[@]}" \
+docker run -d --pull=never --platform "$platform" --name "$bench" --network "$network" \
   -e REGISTRY_DB_ROOT_PASSWORD -e REGISTRY_TEST_PASSWORD \
   -e "REGISTRY_BENCH_FIXTURE_MANIFEST=$bench_fixture_manifest" "$target_image_id" sleep infinity >/dev/null
 docker exec "$bench" env/bin/python -B -c "$check_assertions"
@@ -420,7 +418,7 @@ if [[ -n $upgrade_revision ]]; then
   docker exec -i "$upgrade_container" sh -ec 'umask 077; cat > /tmp/practicelab-registry-upgrade.json' \
     < "$work/upgrade-receipt.json"
   printf '%s\n' 'Replaced the PracticeLab source container with the registry candidate on the same sites volume.'
-  docker exec "$upgrade_container" bash -euc '
+  docker exec -e "REGISTRY_UPGRADE_IDLE_EXPIRY=$idle_expiry" "$upgrade_container" bash -euc '
     site=$1
     run_upgrade_fixture() (
       cd sites
@@ -644,11 +642,10 @@ if [[ -n ${REGISTRY_BROWSER_PYTHON:-} ]]; then
     PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
     "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_request_checks.py
   REGISTRY_BENCH_FRAPPE_VERSION="$expected_frappe" \
-  REGISTRY_BROWSER_ORIGIN="https://$(docker port "$bench" 8443/tcp)" \
     REGISTRY_TLS_CA="$tls_dir/ca.crt" NODE_EXTRA_CA_CERTS="$tls_dir/ca.crt" XDG_DATA_HOME="$browser_data" \
     REGISTRY_DIAGNOSTIC_PATIENT_FILE="$work/diagnostic-patient-id" \
     PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" \
-    REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" tests/registry/browser_acceptance.py
+    REGISTRY_BROWSER_SITE="$site" "$REGISTRY_BROWSER_PYTHON" deploy/registry/browser_relay.py "$bench"
   docker cp "$work/diagnostic-patient-id" "$bench:/tmp/diagnostic-patient-id"
   docker logs "$proxy" 2>&1 | docker exec -i --workdir "$bench_path/sites" "$bench" \
     "$bench_path/env/bin/python" /tmp/registry_bench_acceptance.py diagnostics \

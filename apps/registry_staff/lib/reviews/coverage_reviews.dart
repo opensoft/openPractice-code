@@ -14,6 +14,7 @@ class CoverageReviews extends StatefulWidget {
   const CoverageReviews({
     required this.api,
     required this.office,
+    required this.onAccessLost,
     this.notices = false,
     this.practiceNotices = false,
     this.guarantor = false,
@@ -22,6 +23,7 @@ class CoverageReviews extends StatefulWidget {
 
   final RegistryApi api;
   final Record office;
+  final ValueChanged<RegistryFailure> onAccessLost;
   final bool notices;
   final bool practiceNotices;
   final bool guarantor;
@@ -53,6 +55,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       busy = true;
       error = null;
@@ -60,6 +63,7 @@ class _CoverageReviewsState extends State<CoverageReviews> {
     try {
       await action();
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) notifyAccessLost(failure);
       if (!mounted) return;
       setState(() {
         error = failure.message;

@@ -1749,7 +1749,8 @@ class NativeJournalTests(TestCase):
         notice = self.peer.resolve(uid, "confirmed")
         self.version = notice["payload"]["applied_version"] + 1
         self.snapshot = dict(self.peer.applied[uid], preferred_name="Synthetic Since Link")
-        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        ack = self._receive_review(notice)
+        self.assertEqual(self._receive_review(notice), ack)
         self.assertEqual(self._worker().drain(limit=2), ["applied"])
         self.assertEqual(self.peer.applied[uid], self.snapshot)
         self.assertEqual(self.peer.updates[-1]["payload"]["changed_fields"], ["preferred_name"])
@@ -1767,7 +1768,8 @@ class NativeJournalTests(TestCase):
         uid, notice = self._decision()
         terminal = self.peer._send(uid, "link.review_resolved", dict(
             review_id=notice["payload"]["review_id"], resolved_by="reviewer", outcome="revoked"))
-        self.assertEqual(self._receive_review(terminal), self._receive_review(terminal))
+        ack = self._receive_review(terminal)
+        self.assertEqual(self._receive_review(terminal), ack)
         self.assertEqual(self.journal.receipt(uid)["status"], "revoked")
         self.assertEqual(self._receive_review(notice)["payload"]["reject_reason"], "link_revoked")
         self.assertFalse(self.db.execute("SELECT 1 FROM ehr_patient_link_hold").fetchall())
@@ -1812,7 +1814,8 @@ class NativeJournalTests(TestCase):
     def test_native_resolution_without_version_republishes_identical_snapshot_once(self):
         uid, notice = self._decision()
         del notice["payload"]["applied_version"]
-        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        ack = self._receive_review(notice)
+        self.assertEqual(self._receive_review(notice), ack)
         first, second = self._jobs()
         self.assertEqual(first[2], second[2])
         self.assertNotEqual(first[0], second[0])
@@ -1835,7 +1838,8 @@ class NativeJournalTests(TestCase):
         uid, notice = self._decision("reject")
         with self.assertRaises(EhrRefusal):
             self._receive_review(dict(notice, payload=dict(notice["payload"], held_versions=[self.version + 1])))
-        self.assertEqual(self._receive_review(notice), self._receive_review(notice))
+        ack = self._receive_review(notice)
+        self.assertEqual(self._receive_review(notice), ack)
         work = self.journal.entry(uid)["rejection"]
         self.assertEqual(work, dict(owner="registrar-1", versions=[self.version]))
         late = self.peer._send(uid, "link.review_resolved", dict(

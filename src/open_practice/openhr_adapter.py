@@ -209,48 +209,62 @@ class OpenHRAdapter:
             seen.add(name)
         return documents
 
-    def _require_current(self, doctype, scope_field, scope, documents):
+    def _require_current(self, doctype, scope_field, scope, expected_names):
         # Submitted projections are immutable. Recheck their ordered IDs, including an empty feed.
-        if self._submitted_names(doctype, scope_field, scope) != [doc["name"] for doc in documents]:
+        if self._submitted_names(doctype, scope_field, scope) != expected_names:
             raise OpenHRError("openHR staffing evidence changed during the read.")
 
     def get_staffing(self, roster_series: str) -> OpenHRStaffing:
         """Read one roster series and its latest reconciliation for the current revision."""
+        return self.get_staffing_batch((roster_series,))[0]
+
+    def get_staffing_batch(self, series: tuple[str, ...]) -> tuple[OpenHRStaffing, ...]:
+        """Verify the combined work dates against one consistent view of openHR."""
         try:
-            documents = self._submitted(ROSTER, "roster_series", roster_series)
-            if not documents:
-                raise OpenHRError("openHR has no published roster for this series.")
-            snapshots = []
-            for doc in documents:
-                rows = _json_array(doc, "assignments_json")
-                assignments = tuple(map(_assignment, rows))
-                snapshots.append(RosterSnapshot(
-                    doc["name"], datetime.fromisoformat(doc["recorded_at_iso"]), doc["modified_by"], doc["reason"], assignments,
-                ))
-            if snapshots != sorted(snapshots, key=lambda snapshot: snapshot.recorded_at):
-                raise ValueError("Roster timestamps must be in revision order.")
-            links = ()
-            if len(snapshots) > 1:
-                links = tuple(
-                    (row["coverage_request"], assignment)
-                    for row, assignment in zip(rows, assignments, strict=True)
-                    if row.get("coverage_request")
-                )
-            records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference)
-            attendance = None
-            if records:
-                record = records[-1]
-                exceptions = _json_array(record, "exceptions_json")
-                if any(not isinstance(reference, str) or not reference for reference in exceptions):
-                    raise ValueError("Attendance exceptions must be nonempty references.")
-                attendance = ApprovedAttendance(
-                    record["roster_revision"],
-                    tuple(map(_assignment, _json_array(record, "worked_intervals_json"))),
-                    tuple(exceptions),
-                )
-            # Check in reverse order so the roster check brackets both attendance reads.
-            self._require_current(ATTENDANCE, "roster_revision", snapshots[-1].reference, records)
-            self._require_current(ROSTER, "roster_series", roster_series, documents)
-            return OpenHRStaffing(snapshots[0], tuple(snapshots[1:]), attendance, links)
+            reads = [self._read_staffing(key) for key in series]
+            # A change to an earlier day can otherwise hide a gap while we read
+            # an overnight shift. Bracket the whole batch, including empty feeds.
+            for key, staffing, roster_ids, attendance_ids in reversed(reads):
+                self._require_current(ATTENDANCE, "roster_revision", staffing.current.reference, attendance_ids)
+                self._require_current(ROSTER, "roster_series", key, roster_ids)
+            return tuple(staffing for _, staffing, _, _ in reads)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise OpenHRError("openHR returned invalid roster or approved attendance evidence.") from None
+
+    def _read_staffing(self, roster_series):
+        documents = self._submitted(ROSTER, "roster_series", roster_series)
+        if not documents:
+            raise OpenHRError("openHR has no published roster for this series.")
+        snapshots = []
+        for doc in documents:
+            rows = _json_array(doc, "assignments_json")
+            assignments = tuple(map(_assignment, rows))
+            snapshots.append(RosterSnapshot(
+                doc["name"], datetime.fromisoformat(doc["recorded_at_iso"]), doc["modified_by"], doc["reason"], assignments,
+            ))
+        if snapshots != sorted(snapshots, key=lambda snapshot: snapshot.recorded_at):
+            raise ValueError("Roster timestamps must be in revision order.")
+        links = ()
+        if len(snapshots) > 1:
+            links = tuple(
+                (row["coverage_request"], assignment)
+                for row, assignment in zip(rows, assignments, strict=True)
+                if row.get("coverage_request")
+            )
+        records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference)
+        attendance = None
+        if records:
+            record = records[-1]
+            exceptions = _json_array(record, "exceptions_json")
+            if any(not isinstance(reference, str) or not reference for reference in exceptions):
+                raise ValueError("Attendance exceptions must be nonempty references.")
+            attendance = ApprovedAttendance(
+                record["roster_revision"],
+                tuple(map(_assignment, _json_array(record, "worked_intervals_json"))),
+                tuple(exceptions),
+            )
+        staffing = OpenHRStaffing(snapshots[0], tuple(snapshots[1:]), attendance, links)
+        # Keep only the IDs needed to recheck these immutable feeds across work dates.
+        roster_ids = [snapshot.reference for snapshot in snapshots]
+        attendance_ids = [record["name"] for record in records]
+        return roster_series, staffing, roster_ids, attendance_ids

@@ -190,7 +190,7 @@ class RegistryStaffingTest(TestCase):
         self.site.db.get_values.assert_not_called()
         self.audit.assert_not_called()
 
-    def configure_hr(self):
+    def configure_hr(self, *, real_adapter=False):
         from datetime import datetime
         from open_practice.staff_schedule_provider import StaffScheduleEvidence
         from open_practice.staffing_variance import TimeWindow
@@ -221,8 +221,13 @@ class RegistryStaffingTest(TestCase):
             return self.setup
 
         self.site.db.get_value.side_effect = lookup
+        if real_adapter:
+            return
         self.reader = self.enterContext(patch.object(sessions.session_coverage, "OpenHRAdapter")).return_value
         self.reader.get_staffing.return_value = self.confirmed
+        self.reader.get_staffing_batch.side_effect = lambda series: tuple(
+            self.reader.get_staffing(key) for key in series
+        )
 
     def check_hr(self, **kwargs):
         payload = dict(self.scope, coverage_location="clinic")
@@ -324,6 +329,98 @@ class RegistryStaffingTest(TestCase):
         self.assertIsNotNone(evidence)
         self.config["url"] = "https://changed.example.test"
         self.assertIsNone(self.finish_read(payload, evidence))
+
+    def _read_across_shift_change(self, change):
+        """Read two or three dates while corrections arrive for an earlier date."""
+        import json
+        from dataclasses import replace
+        from datetime import datetime
+
+        from open_practice.openhr_adapter import ATTENDANCE, REQUEST, ROSTER, FrappeClient
+        from open_practice.staff_schedule_provider import assignment_fields
+        from open_practice.staffing_variance import TimeWindow
+        from open_practice.tests.test_openhr_adapter import TestResources, serve_resources, submit
+
+        self.configure_hr(real_adapter=True)
+        previous = "previous"
+        self.config["series"]["office"]["clinic"]["2026-12-13"] = previous
+        resources = TestResources({key: {} for key in (ROSTER, ATTENDANCE, REQUEST)}, [])
+        url = serve_resources(self, resources)
+        self.setup.openhr_site = url
+        self.config.update(url=url, api_key="service", api_secret="test")
+        manager = FrappeClient(url, "manager", "test")
+        first, second = self.confirmed.published.assignments
+        overnight = replace(second, window=TimeWindow(
+            datetime.fromisoformat("2026-12-13T22:00-07:00"), second.window.ends_at,
+        ))
+
+        def publish(series, sequence, assignments):
+            return submit(manager, manager.create(ROSTER, {
+                "roster_series": series, "sequence_number": sequence, "reason": "Synthetic change",
+                "recorded_at_iso": f"2026-12-14T08:0{sequence}:00-07:00",
+                "assignments_json": json.dumps([assignment_fields(item) for item in assignments]),
+            }))["name"]
+
+        def approve(revision, sequence, worked):
+            submit(manager, manager.create(ATTENDANCE, {
+                "roster_revision": revision, "sequence_number": sequence,
+                "worked_intervals_json": json.dumps([assignment_fields(item) for item in worked]),
+                "exceptions_json": "[]",
+            }))
+
+        today = publish("series-1", 1, (first,))
+        prior = publish(previous, 1, (overnight,))
+        trigger = previous
+        view = "revised" if change == "roster" else "approved"
+        if change == "first-approval":
+            trigger = "following"
+            self.config["series"]["office"]["clinic"]["2026-12-15"] = trigger
+            publish(trigger, 1, ())
+            approve(today, 1, (first,))
+            self.assertIsNone(self.check_hr()["approved"])
+        else:
+            if change == "attendance":
+                approve(today, 1, (first,))
+                approve(prior, 1, ())
+            else:
+                publish(previous, 2, ())
+            self.assertEqual(self.check_hr()[view][0]["staff_minutes"], 10)
+        original = sessions.session_coverage.FrappeClient.names
+        changed = False
+
+        def change_between_dates(client, doctype, filters):
+            nonlocal changed
+            if not changed and doctype == ROSTER and filters[0][2] == trigger:
+                changed = True
+                if change == "first-approval":
+                    approve(prior, 1, ())
+                elif change == "attendance":
+                    approve(today, 2, ())
+                    approve(prior, 2, (overnight,))
+                else:
+                    publish("series-1", 2, ())
+                    publish(previous, 3, (overnight,))
+            return original(client, doctype, filters)
+
+        with patch.object(sessions.session_coverage.FrappeClient, "names", change_between_dates):
+            result = self.check_hr()
+        self.assertTrue(changed)
+        self.assertIsNone(result)
+        self.assertFalse(self.audit.call_args.kwargs["after"]["available"])
+        stable = self.check_hr()
+        self.assertEqual(stable["published"], [])
+        gap, = stable[view]
+        self.assertEqual((gap["headcount"], gap["staff_minutes"], gap["affected_visits"]), (1, 10, 2))
+        self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16]), ("09:10", "09:20"))
+
+    def test_roster_change_between_work_dates_discards_mixed_coverage(self):
+        self._read_across_shift_change("roster")
+
+    def test_attendance_change_between_work_dates_discards_mixed_coverage(self):
+        self._read_across_shift_change("attendance")
+
+    def test_prior_day_first_approval_during_following_day_read_invalidates_all_three(self):
+        self._read_across_shift_change("first-approval")
 
     def test_daytime_roster_does_not_prove_a_shortage_for_a_carry_in_procedure(self):
         self.configure_hr()
@@ -447,6 +544,7 @@ class RegistryStaffingTest(TestCase):
         following = StaffScheduleEvidence(roster, (), worked, ())
         self.reader.get_staffing.side_effect = [self.confirmed, following]
         result = self.check_hr()
+        self.reader.get_staffing_batch.assert_called_once_with(("series-1", "following"))
         self.assertEqual(result["published"], [])
         self.assertEqual(result["revised"], [])
         gap, = result["approved"]

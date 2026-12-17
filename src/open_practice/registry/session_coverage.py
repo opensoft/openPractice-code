@@ -66,7 +66,7 @@ def fetch(frappe, practice, office, location, day):
             timeout=2, total_timeout=6, allow_practicelab_qa=frappe.local.site == "practicelab.opensoft.dev",
         )
         adapter = OpenHRAdapter(client)
-        evidence = tuple(adapter.get_staffing(series) for series in route.series)
+        evidence = adapter.get_staffing_batch(route.series)
     except (OpenHRError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
     # Workflow hooks acquire Setup before Practice. Follow their order, but only after the provider I/O.

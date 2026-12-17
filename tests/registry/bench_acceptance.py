@@ -1300,16 +1300,23 @@ if __name__ == PROBE_MODULE:
                 "Registry Practice", {"setup_source": LEGACY_SETUP}, ("name", "primary_office"),
             )
             assert frappe.db.exists("Registry Patient Role", {"name": patient_id, "practice": practice, "office": office})
+            # This Desk booking uses the primary clinic. The HTTP tests use the ALF.
+            (clinic,) = frappe.get_all(
+                "Registry Session Location", filters={"office": office, "setup_source": LEGACY_SETUP},
+                pluck="name", limit_page_length=2,
+            )
+            assert clinic and clinic != "alf-bound-fixture"
             # The HTTP fixture changes the live identity after freezing its submission.
             frappe.db.set_value("Registry Patient Role", patient_id, "administrative_sex", "female")
             config, _, _, _ = configure_novitas_fixture(
                 frappe, practice, {"BILLING-TEST-000001": patient_id},
-                renderer_rules=[synthetic_renderer_rule(practice, office)],
+                renderer_rules=[synthetic_renderer_rule(practice, office, location_id=clinic)],
             )
             with patch.dict(frappe.conf, config):
                 settings = frappe.get_single("OpenPractice EDI Settings")
                 settings.update({**FLU_SETTINGS, "first_interchange_control": 720_001, "last_interchange_control": None})
                 settings.save()
+            return {"passed": True, "clinic_id": clinic}
         elif action == "inspect-sanctioned-redaction":
             assert_sanctioned_redaction(frappe, audit)
         elif action == "seed-staff-parent-booking":

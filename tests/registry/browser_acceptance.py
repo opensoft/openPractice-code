@@ -1570,6 +1570,8 @@ def verify_frozen_claim_desk(page, case_id):
     segments = parse(payload.decode("ascii"))
     assert segments[0][15] == "T"
     assert [row[1] for row in segments if row[0] == "CLM"] == [case_id]
+    assert [row[9] for row in segments if row[:2] == ["NM1", "82"]] == ["1111111112"]
+    assert b"synthetic-rendering-clinician" not in payload
     assert ["HI", "ABK:Z23"] in segments
     assert any(row[:2] == ["SV1", "HC:G0008"] for row in segments)
 
@@ -1772,7 +1774,7 @@ def verify_flu_billing_handoff(browser):
     try:
         day = "2026-11-22"
         patient = select_flu_patient(page)
-        run_audit_fixture(manager, "configure-browser-flu-billing", patient_id=patient["patient_id"])
+        fixture = run_audit_fixture(manager, "configure-browser-flu-billing", patient_id=patient["patient_id"])
         field(page, "Session date (YYYY-MM-DD)", day)
         click_method(page, "Load sessions", "list_sessions")
         field(page, "Start time (HH:MM)", "10:45")
@@ -1782,6 +1784,8 @@ def verify_flu_billing_handoff(browser):
         page.get_by_role("menuitem", name="In person", exact=True).click()
         visit = click_method(page, "Book session", "book_session")
         assert visit["patient_id"] == patient["patient_id"] and visit["day"] == day
+        assert visit["location_id"] == fixture["clinic_id"]
+        assert visit["provider_id"] == "synthetic-rendering-clinician"
         expect(button(page, "Prepare flu test claim")).to_have_count(0)
         for label, stage in STAGES:
             current = click_method(page, label, "advance_session")

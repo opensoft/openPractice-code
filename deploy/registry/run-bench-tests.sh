@@ -11,9 +11,10 @@ lock=deploy/registry/runtime-lock.yml
 target_revision=$(git rev-parse HEAD)
 target_manifest=
 local_image=
+participation=false
 case "$#:${1:-}" in
   0:) ;;
-  3:--published-v16|4:--local-v16)
+  3:--published-v16|4:--local-v16|4:--local-participation-v16)
     lock=deploy/registry/runtime-v16-lock.yml
     if [[ -n ${REGISTRY_UPGRADE_FROM:-}${REGISTRY_UPGRADE_SOURCE_IMAGE:-}${REGISTRY_UPGRADE_TARGET_IMAGE:-} ]]; then
       echo 'Do not mix legacy upgrade variables with a Frappe 16 run.' >&2
@@ -21,7 +22,8 @@ case "$#:${1:-}" in
     fi
     target_manifest=$3
     [[ $target_manifest =~ ^[0-9a-f]{64}$ ]] || { echo 'Expected the SHA-256 of the approved app manifest.' >&2; exit 2; }
-    if [[ $1 == --local-v16 ]]; then
+    if [[ $1 == --local-v16 || $1 == --local-participation-v16 ]]; then
+      if [[ $1 == --local-participation-v16 ]]; then participation=true; fi
       [[ -z ${CI:-}${GITHUB_ACTIONS:-} && $2 =~ ^sha256:[0-9a-f]{64}$ ]] ||
         { echo 'Local image IDs are only for offline rehearsals outside CI.' >&2; exit 2; }
       target_revision=$4
@@ -608,6 +610,18 @@ docker run -d "${service_pull[@]}" --platform "$platform" --name "$proxy" --netw
   "$proxy_image" -g 'daemon off;' >/dev/null
 docker exec "$bench" curl --fail --silent --show-error --retry 25 --retry-all-errors --retry-delay 2 \
   --cacert /tmp/registry-ca.crt "$bench_origin/api/method/ping" >/dev/null
+if [[ $participation == true ]]; then
+  # A separate local test. Never substitute this for the full acceptance job.
+  [[ -n $local_image && -z ${CI:-} && -z ${GITHUB_ACTIONS:-} ]]
+  docker cp tests/registry/participation_rehearsal.py "$bench:/tmp/participation_rehearsal.py"
+  docker cp src/open_practice/participation_release.py "$bench:/tmp/participation_release.py"
+  docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt -e "REGISTRY_BENCH_FRAPPE_VERSION=$expected_frappe" \
+    --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" -u /tmp/participation_rehearsal.py \
+    "$bench_origin" "$site" "$bench_path/sites"
+  echo 'Focused synthetic participation rehearsal passed. The full registry suite is separate.'
+  exit 0
+fi
+
 docker exec -e REGISTRY_TLS_CA=/tmp/registry-ca.crt -e "REGISTRY_BENCH_FRAPPE_VERSION=$expected_frappe" --workdir "$bench_path/sites" "$bench" \
   "$bench_path/env/bin/python" -u /tmp/registry_bench_acceptance.py http \
   --base-url "$bench_origin" --site "$site" --sites-path "$bench_path/sites" --idle-expiry "$idle_expiry"

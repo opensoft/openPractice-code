@@ -133,6 +133,31 @@ qualification.
 bash deploy/registry/run-bench-tests.sh --local-v16 "$local_image_id" "$manifest_sha256" "$candidate_commit"
 ```
 
+### Rehearse one synthetic enrollment approval
+
+Use the same local Frappe 16 runner and verified image inputs as above. Use
+a disposable site and synthetic data only. Run the full registry suite
+separately. CI refuses this focused mode.
+
+```sh
+bash deploy/registry/run-bench-tests.sh --local-participation-v16 "$local_image_id" "$manifest_sha256" "$candidate_commit"
+```
+
+The fixture loads the planner from the current checkout into the disposable
+test directory. The installed application supplies the original controller,
+frozen records and acknowledgment processing. The test supplies the held
+charges, an independent synthetic participation decision and a single
+rendering identity for that decision. It never contacts a payer.
+
+Of 25 visits at $25 each, 12 belong to another clinician, two fall outside
+the approved dates and one fails the new coverage check. The remaining ten
+should appear in one $250 file. Repeating the same decision after commit
+must preserve the original digest and 15 outstanding cases.
+
+This exercise does not configure a trusted participation source or enable
+the planner on ordinary Desk submissions. Keep test files local. The
+billing owner still needs to approve the mapping and evidence source.
+
 ### Legacy Frappe 15 rehearsal with published images
 
 Use a disposable Linux Docker runner with access to the approved registry. Take the source commit and both repository digest references from the release records. Check out the target source revision so the fixtures and runtime lock match the target image. Pull the images by digest before running the bench and use the pinned Playwright environment for staff browser acceptance.

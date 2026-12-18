@@ -552,7 +552,7 @@ class RegistryStaffingTest(TestCase):
         original = sessions.session_coverage.FrappeClient.names
         changed = False
 
-        def change_between_dates(client, doctype, filters):
+        def change_between_dates(client, doctype, filters, **options):
             nonlocal changed
             if not changed and doctype == ROSTER and filters[0][2] == trigger:
                 changed = True
@@ -564,7 +564,7 @@ class RegistryStaffingTest(TestCase):
                 else:
                     publish("series-1", 2, ())
                     publish(previous, 3, (overnight,))
-            return original(client, doctype, filters)
+            return original(client, doctype, filters, **options)
 
         with patch.object(sessions.session_coverage.FrappeClient, "names", change_between_dates):
             result = self.check_hr()

@@ -285,9 +285,9 @@ class OpenHRConcurrentReadTest(TestCase):
         names = self.service.names
         reads = 0
 
-        def read_names(doctype, filters):
+        def read_names(doctype, filters, **options):
             nonlocal reads
-            observed = list(names(doctype, filters))
+            observed = list(names(doctype, filters, **options))
             if doctype == ATTENDANCE:
                 reads += 1
                 if reads == on_read:

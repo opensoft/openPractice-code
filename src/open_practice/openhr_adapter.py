@@ -113,14 +113,18 @@ class FrappeClient:
     def create(self, doctype, values):
         return self.request(self._resource(doctype), method="POST", values=values)
 
-    def names(self, doctype, filters):
+    def names(self, doctype, filters, *, verify_end=True):
         # A cross-series listing can contain several independent revision 1s.
         scope = {ROSTER: "roster_series", ATTENDANCE: "roster_revision"}.get(doctype)
-        if scope and isinstance(filters, list) and ["docstatus", "=", 1] in filters and any(
-            isinstance(term, (list, tuple)) and len(term) == 3 and term[0] == scope and term[1] == "="
-            for term in filters
+        if (
+            scope and isinstance(filters, list) and len(filters) == 2
+            and ["docstatus", "=", 1] in filters
+            and any(
+                isinstance(term, (list, tuple)) and len(term) == 3 and term[0] == scope and term[1] == "="
+                for term in filters
+            )
         ):
-            rows = self._history(doctype, filters, ("name", "sequence_number"), listing=True)
+            rows = self.rows(doctype, filters, ("name", "sequence_number"), verify_end=verify_end)
         else:
             pages = self._pages(doctype, filters, ("name",), "sequence_number asc, name asc")
             rows = (row for page in pages for row in page)
@@ -151,13 +155,10 @@ class FrappeClient:
                 seen.add(row["name"])
             yield rows
 
-    def rows(self, doctype, filters, fields):
-        return self._history(doctype, filters, fields, listing=False)
-
-    def _history(self, doctype, filters, fields, *, listing):
-        # The two ID listings bracket one complete projection. Only the
-        # projection must read through an empty page. A provider may cap
-        # results exactly at the first of two conflicting revision ones.
+    def rows(self, doctype, filters, fields, *, verify_end=True):
+        # The final check must read past revision 1. A page cap can hide a
+        # conflicting first submission, even one added during a batch read.
+        # Earlier reads can stop at 1 only when a complete check will follow.
         history = []
         for page in self._pages(doctype, filters, fields, "sequence_number desc, name desc"):
             for row in page:
@@ -167,7 +168,7 @@ class FrappeClient:
                 ):
                     raise OpenHRError("openHR returned an inconsistent submission sequence.")
                 history.append(row)
-            if listing and history[-1]["sequence_number"] == 1:
+            if not verify_end and history[-1]["sequence_number"] == 1:
                 break
         if history and history[-1]["sequence_number"] != 1:
             raise OpenHRError("openHR returned an incomplete submission history.")
@@ -235,11 +236,9 @@ class OpenHRAdapter:
         if document.get("name") != request.correlation_id or any(document.get(k) != v for k, v in values.items()):
             raise OpenHRError("The coverage request reference is already bound to different requirements.")
 
-    def _submitted_names(self, doctype, scope_field, scope):
-        return list(self._client.names(doctype, _submitted_filters(scope_field, scope)))
-
-    def _submitted(self, doctype, scope_field, scope):
-        names = self._submitted_names(doctype, scope_field, scope)
+    def _submitted(self, doctype, scope_field, scope, *, recheck=False):
+        filters = _submitted_filters(scope_field, scope)
+        names = list(self._client.names(doctype, filters, verify_end=False))
         if not names:
             return []
         # Read only the projection in pages. Match every ID against the first
@@ -249,7 +248,7 @@ class OpenHRAdapter:
             ATTENDANCE: ("worked_intervals_json", "exceptions_json"),
         }[doctype]
         columns = ("name", scope_field, "docstatus", "sequence_number", *fields)
-        rows = self._client.rows(doctype, _submitted_filters(scope_field, scope), columns)
+        rows = self._client.rows(doctype, filters, columns, verify_end=not recheck)
         documents = []
         for position, (name, doc) in enumerate(zip(names, rows, strict=True), start=1):
             if (
@@ -263,7 +262,8 @@ class OpenHRAdapter:
 
     def _require_current(self, doctype, scope_field, scope, expected_names):
         # Submitted projections are immutable. Recheck their ordered IDs, including an empty feed.
-        if self._submitted_names(doctype, scope_field, scope) != expected_names:
+        filters = _submitted_filters(scope_field, scope)
+        if list(self._client.names(doctype, filters)) != expected_names:
             raise OpenHRError("openHR staffing evidence changed during the read.")
 
     def get_staffing(self, roster_series: str) -> OpenHRStaffing:
@@ -284,7 +284,7 @@ class OpenHRAdapter:
             raise OpenHRError("openHR returned invalid roster or approved attendance evidence.") from None
 
     def _read_staffing(self, roster_series):
-        documents = self._submitted(ROSTER, "roster_series", roster_series)
+        documents = self._submitted(ROSTER, "roster_series", roster_series, recheck=True)
         if not documents:
             raise OpenHRError("openHR has no published roster for this series.")
         snapshots = []
@@ -303,7 +303,7 @@ class OpenHRAdapter:
                 for row, assignment in zip(rows, assignments, strict=True)
                 if row.get("coverage_request")
             )
-        records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference)
+        records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference, recheck=True)
         attendance = None
         if records:
             record = records[-1]

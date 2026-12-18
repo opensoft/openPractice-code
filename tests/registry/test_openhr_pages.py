@@ -10,6 +10,33 @@ from open_practice.tests.test_openhr_adapter import TestResources, serve_resourc
 
 
 class WorkDateReadTest(TestCase):
+    def test_final_recheck_rejects_late_duplicate_first_submission(self):
+        client = FrappeClient(self.url, "service", "test")
+        adapter = OpenHRAdapter(client)
+        request = client.request
+        for kind, first, count in ((ROSTER, "today-roster-1", 5), (ATTENDANCE, "today-approval-1", 2)):
+            records = self.resources.records[kind]
+            duplicate = {**records[first], "name": "a-hidden-duplicate"}
+            for limit in (1, count):
+                with self.subTest(kind=kind, cap=limit), patch.dict(records):
+                    self.resources.page_cap = kind, limit
+
+                    def change_on_next_date(path):
+                        query = parse_qs(urlsplit(path).query)
+                        if query and json.loads(query["filters"][0])[0][2] == "following":
+                            records[duplicate["name"]] = duplicate
+                        return request(path)
+
+                    with patch.object(client, "request", side_effect=change_on_next_date):
+                        with self.assertRaises(OpenHRError):
+                            adapter.get_staffing_batch(("today", "following"))
+                    self.assertIn(duplicate["name"], records)
+
+    def test_filtered_name_lookup_is_not_an_entire_roster(self):
+        client = FrappeClient(self.url, "service", "test")
+        filters = [["roster_series", "=", "today"], ["docstatus", "=", 1], ["sequence_number", "=", 2]]
+        self.assertEqual(list(client.names(ROSTER, filters)), ["today-roster-2"])
+
     def test_server_cap_hides_duplicate_revision_one(self):
         client = FrappeClient(self.url, "service", "test")
         original = client.request
@@ -89,7 +116,7 @@ class WorkDateReadTest(TestCase):
 
     def test_three_dates_read_only_staffing_fields_within_one_deadline(self):
         elapsed, projections, result = self.timed_read(200)
-        # Each nonempty history has one final empty projection page, still
+        # Each nonempty history has one final empty ID page, still
         # under the shared six-second three-date deadline at 200 ms per call.
         self.assertEqual(elapsed, 4800)
         self.assertLess(elapsed, 6000)
@@ -97,14 +124,22 @@ class WorkDateReadTest(TestCase):
         roster = shared | {"roster_series", "recorded_at_iso", "modified_by", "reason", "assignments_json"}
         attendance = shared | {"roster_revision", "worked_intervals_json", "exceptions_json"}
         identifiers = {"name", "sequence_number"}
-        detailed = [identifiers, roster, roster, identifiers, attendance, attendance]
-        self.assertEqual(projections, detailed * 3 + [identifiers] * 6)
+        detailed = [identifiers, roster, identifiers, attendance]
+        self.assertEqual(projections, detailed * 3 + [identifiers] * 12)
         for day, evidence in zip(self.series, result, strict=True):
             snapshots = (evidence.published, *evidence.revisions)
             self.assertEqual([r.reference for r in snapshots], [f"{day}-roster-{n}" for n in range(1, 6)])
             self.assertEqual(evidence.attendance.unresolved_exceptions, (f"{day}-approval-2",))
         with self.assertRaisesRegex(OpenHRError, "time budget"):
             self.timed_read(400)
+
+    def test_capped_reads_withhold_incomplete_results_at_the_deadline(self):
+        for kind, cap in ((ROSTER, 3), (ATTENDANCE, 1)):
+            with self.subTest(kind=kind):
+                self.resources.page_cap = kind, cap
+                self.assertEqual(self.timed_read(100)[0], 3300)
+                with self.assertRaisesRegex(OpenHRError, "time budget"):
+                    self.timed_read(200)
 
     def test_native_attendance_readback_keeps_both_source_reports(self):
         client = FrappeClient(self.url, "service", "test")

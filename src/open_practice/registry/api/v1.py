@@ -593,8 +593,10 @@ def _audited_update(current, actor, write, changes, reason, request_id, *, corre
 
 
 def _include_ehr_work(patient, request_id):
-    from .. import ehr_correction_site, ehr_staff
+    from .. import ehr_correction_site, ehr_link_site, ehr_staff
 
+    if ehr_link_site.available(patient):
+        patient["staff_actions"].append("ehr_link")
     settings = frappe.conf.get("registry_ehr_corrections") or {}
     if patient["office_id"] not in settings.get(patient["practice_id"], {}):
         return
@@ -1105,7 +1107,7 @@ def _list_owner_link_notices(payload, practice, request_id):
     return owner_links.list_notices(actor, after=payload.get("after"), request_id=request_id)
 
 
-def _response(handler, capability, *, office_required=False, preflight=None, prefetch=None):
+def _response(handler, capability, *, office_required=False, preflight=None, prefetch=None, link_action=False):
     request_id = uuid4().hex
     frappe.flags.disable_traceback = True
     conflict_fact_id = None
@@ -1119,6 +1121,13 @@ def _response(handler, capability, *, office_required=False, preflight=None, pre
         practice = opaque_id(payload.get("practice_id"))
         if callable(capability):
             capability = capability(payload)
+        if link_action:
+            # Link actions preflight both patient.read and patient.ehr.link.
+            # The link service owns its connections and audit commits. Never
+            # hold the outer practice lock across an EHR read or write.
+            from .. import ehr_link_site
+            result = ehr_link_site.execute(handler, payload, practice)
+            return {"status": "ok", "request_id": request_id, "result": result}
         # Preflight prevents requests without a relevant grant from taking a
         # practice lock. The handler rechecks current grants under the lock.
         if preflight is not None:
@@ -1209,6 +1218,48 @@ def read_patient(request=None):
 @frappe.whitelist(methods=["POST"])
 def read_role_party(request=None):
     return _response(_read_role_party, guarantors.READ_CAPABILITY)
+
+
+def _link_response(action):
+    from ..ehr_link import LINK_CAPABILITY
+
+    return _response(action, LINK_CAPABILITY, office_required=True, link_action=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def preview_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.preview)
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.confirm)
+
+
+@frappe.whitelist(methods=["POST"])
+def reconcile_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.reconcile)
+
+
+@frappe.whitelist(methods=["POST"])
+def compare_pending_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.compare_pending)
+
+
+@frappe.whitelist(methods=["POST"])
+def compare_recovered_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.compare_recovered)
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_recovered_ehr_link(request=None):
+    from .. import ehr_staff
+    return _link_response(ehr_staff.confirm_recovered)
 
 
 @frappe.whitelist(methods=["POST"])

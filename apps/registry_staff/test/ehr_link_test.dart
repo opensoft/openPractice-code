@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:registry_staff/patients/ehr_link.dart';
+import 'package:registry_staff/patients/record.dart';
 import 'package:registry_staff/registry_api.dart';
 
 const patient = {
@@ -42,7 +43,269 @@ Future<void> compare(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+Widget scoped(RegistryApi api, String office, {VoidCallback? onAccessLost}) =>
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: EhrLink(
+            api: api,
+            patientId: 'patient-1',
+            scope: (practice: 'practice-1', office: office),
+            onAccessLost: onAccessLost,
+          ),
+        ),
+      ),
+    );
+
 void main() {
+  testWidgets(
+    'a stale confirmation checks the journal before allowing a new comparison',
+    (tester) async {
+      final requests = <String>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          final op = request.url.path.split('.').last;
+          requests.add(op);
+          if (op == 'preview_ehr_link') return comparison;
+          if (op == 'confirm_ehr_link')
+            return http.Response('{"message":{"code":"refresh_search"}}', 409);
+          expect(op, 'reconcile_ehr_link');
+          expect(jsonDecode(request.body)['request'], {
+            'patient_id': 'patient-1',
+            'office_id': 'office-1',
+            'practice_id': 'practice-1',
+          });
+          return http.Response(
+            '{"message":{"status":"ok","result":{"status":"revision_rejected"}}}',
+            200,
+          );
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(scoped(api, 'office-1'));
+      await compare(tester);
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm link'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('Create a new openChart patient'), findsNothing);
+      await tester.tap(find.text('Check latest request'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.textContaining('changed before linking'), findsOneWidget);
+      expect(requests, [
+        'preview_ehr_link',
+        'confirm_ehr_link',
+        'reconcile_ehr_link',
+      ]);
+    },
+  );
+  http.Response patientRecord() {
+    return http.Response(
+      jsonEncode({
+        'message': {
+          'status': 'ok',
+          'result': {
+            'patient_id': 'patient-1',
+            'practice_id': 'practice-1',
+            'office_id': 'office-1',
+            'facts_as_of': '2026-02-01',
+            'legal_name': {'single': 'Synthetic Patient'},
+            'birth_date': '1990-04-07',
+            'administrative_sex': 'female',
+            'contacts': {},
+            'staff_actions': ['ehr_link'],
+            'active': true,
+          },
+        },
+      }),
+      200,
+    );
+  }
+
+  testWidgets(
+    'scrolling and viewing history preserve unresolved confirmation',
+    (tester) async {
+      final reply = Completer<http.Response>();
+      final history = Completer<http.Response>();
+      final calls = <String>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          final method = request.url.path.split('.').last;
+          calls.add(method);
+          return switch (method) {
+            'read_patient' =>
+              calls.length == 1 ? patientRecord() : await history.future,
+            'preview_ehr_link' => comparison,
+            'confirm_ehr_link' => await reply.future,
+            'reconcile_ehr_link' => http.Response(
+              '{"message":{"status":"ok","result":{"status":"active"}}}',
+              200,
+            ),
+            _ => throw StateError(method),
+          };
+        }),
+        'synthetic',
+      );
+      await tester.binding.setSurfaceSize(const Size(650, 500));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PatientRecord(
+            api: api,
+            practiceId: 'practice-1',
+            patientId: 'patient-1',
+            onAccessLost: () => fail('unexpected denial'),
+            onPatientChanged: (_) {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(Finder f) async {
+        await tester.pump(const Duration(milliseconds: 350));
+        await Scrollable.ensureVisible(tester.element(f), alignment: 0.5);
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.tap(f);
+        await tester.pump();
+      }
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'openChart patient ID'),
+        'OC-1',
+      );
+      await tester.pumpAndSettle();
+      await tap(find.widgetWithText(FilledButton, 'Compare records'));
+      await tester.pumpAndSettle();
+      await tap(find.byType(Checkbox));
+      await tap(find.widgetWithText(FilledButton, 'Confirm link'));
+      expect(calls.last, 'confirm_ehr_link');
+      final scroll = tester.widget<ListView>(find.byType(ListView)).controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+      await tap(find.text('Show version history'));
+      expect(calls.last, 'read_patient');
+      reply.complete(
+        http.Response('{"message":{"code":"outcome_indeterminate"}}', 503),
+      );
+      await tester.pump();
+      history.complete(patientRecord());
+      await tester.pumpAndSettle();
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(find.text('Create a new openChart patient'), findsNothing);
+      expect(find.text('Check a link request'), findsOneWidget);
+      await tap(find.text('Check latest request'));
+      await tester.pumpAndSettle();
+      expect(find.text('Patient linked'), findsOneWidget);
+      expect(calls, [
+        'read_patient',
+        'preview_ehr_link',
+        'confirm_ehr_link',
+        'read_patient',
+        'reconcile_ehr_link',
+      ]);
+    },
+  );
+
+  testWidgets('a denied link wipes the active patient record', (tester) async {
+    var ended = 0;
+    final api = RegistryApi(
+      MockClient((request) async {
+        if (request.url.path.endsWith('.read_patient')) {
+          return patientRecord();
+        }
+        expect(request.url.path.endsWith('.preview_ehr_link'), isTrue);
+        expect(jsonDecode(request.body)['request']['office_id'], 'office-1');
+        return http.Response('{}', 403);
+      }),
+      'synthetic',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PatientRecord(
+          api: api,
+          practiceId: 'practice-1',
+          patientId: 'patient-1',
+          onAccessLost: () => ended++,
+          onPatientChanged: (_) {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Synthetic Patient'), findsOneWidget);
+    final input = find.widgetWithText(TextField, 'openChart patient ID');
+    await tester.ensureVisible(input);
+    await tester.enterText(input, 'OC-1');
+    final button = find.widgetWithText(FilledButton, 'Compare records');
+    await tester.ensureVisible(button);
+    await tester.pumpAndSettle();
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(ended, 1);
+    expect(find.byType(PatientRecord), findsOneWidget);
+    expect(find.byType(EhrLink), findsNothing);
+    expect(find.textContaining('Synthetic Patient'), findsNothing);
+    expect(find.textContaining('1990-04-07'), findsNothing);
+    expect(find.text('Reload patient record'), findsNothing);
+    expect(find.text('Access ended. Sign in again.'), findsOneWidget);
+  });
+  testWidgets(
+    'office-scoped link binds preview and confirmation and clears a previous comparison',
+    (tester) async {
+      final calls = <Record>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          calls.add(jsonDecode(request.body)['request'] as Record);
+          if (calls.length <= 2) return comparison;
+          return http.Response('{"message":{"code":"refresh_search"}}', 409);
+        }),
+        'synthetic',
+      );
+      await tester.pumpWidget(scoped(api, 'office-1'));
+      await compare(tester);
+      expect(calls.single['office_id'], 'office-1');
+      await tester.pumpWidget(scoped(api, 'office-2'));
+      expect(find.text('Synthetic Patient'), findsNothing);
+      expect(find.widgetWithText(FilledButton, 'Confirm link'), findsNothing);
+      await compare(tester);
+      expect(calls.last, {
+        'practice_id': 'practice-1',
+        'office_id': 'office-2',
+        'patient_id': 'patient-1',
+        'mode': 'link_existing',
+        'ehr_patient_id': 'OC-1',
+      });
+      await tester.tap(find.byType(Checkbox));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Confirm link'));
+      await tester.pumpAndSettle();
+      expect(calls.last, {
+        'practice_id': 'practice-1',
+        'office_id': 'office-2',
+        'comparison': 'opaque',
+        'confirmed': true,
+      });
+    },
+  );
+  testWidgets(
+    'access denial after leaving the link screen still ends the staff session',
+    (tester) async {
+      final pending = Completer<http.Response>();
+      final api = RegistryApi(MockClient((_) => pending.future), 'synthetic');
+      var ended = 0;
+      await tester.pumpWidget(
+        scoped(api, 'office-1', onAccessLost: () => ended++),
+      );
+      await tester.enterText(find.byType(TextField), 'OC-1');
+      await tester.tap(find.widgetWithText(FilledButton, 'Compare records'));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      pending.complete(http.Response('{}', 403));
+      await tester.pumpAndSettle();
+      expect(ended, 1);
+    },
+  );
   testWidgets(
     'only explicit confirmation sends the opaque ticket and stale comparisons clear',
     (tester) async {

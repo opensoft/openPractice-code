@@ -95,6 +95,11 @@ class NativeJournalTests(TestCase):
         with patch.object(self.peer, "exchange", stale), self.assertRaises(RevisionRejected):
             self.service.confirm(self.compare())
         self.open_site()
+        with patch.object(self.peer, "read_result", side_effect=AssertionError("terminal request")):
+            for _ in range(2):
+                self.assertEqual(self.service.reconcile({"patient_id": "patient-1"}),
+                                 {"status": "revision_rejected"})
+        self.assertFalse(self.peer.requests)
         self.assertEqual(self.service.confirm(self.compare())["status"], "active")
         rows = self.db.execute("SELECT state FROM ehr_patient_link ORDER BY seq").fetchall()
         self.assertEqual(rows, [("revision_rejected",), ("active",)])

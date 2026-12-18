@@ -416,7 +416,11 @@ class PatientLinks:
             self._verify_retry(actor, patient_id)
             if self.journal.latest_attempt(self.route, patient_id) is None:
                 return {"status": "no_request"}
-            approval = self.journal.recovery_reference(patient_id, actor)
+            approval = self.journal.recovery_reference(patient_id, actor, include_rejection=True)
+            # Only a correlated terminal no-write can release selection after
+            # a lost rejection. Preserve the refusal and never send it again.
+            if approval["state"] == "revision_rejected":
+                return {"status": "revision_rejected"}
 
         reply = state = None
         if approval["state"] == "pending":

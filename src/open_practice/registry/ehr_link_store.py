@@ -315,13 +315,14 @@ class SiteLinkJournal:
             active.add(target_key)
         return active
 
-    def recovery_reference(self, patient_id, actor):
+    def recovery_reference(self, patient_id, actor, *, include_rejection=False):
         """Recover only a signed decision in the current pair, office and patient."""
         self._guard()
         row = self._latest_row(patient_id)
         _check(row is not None)
         _check(row.get("signer") == self._index("signer", asdict(actor))
-               and row["actor"] == actor.roster_id and row["state"] != "revision_rejected")
+               and row["actor"] == actor.roster_id)
+        _check(include_rejection or row["state"] != "revision_rejected")
         # Older approvals did not preserve the original comparison target.
         # Never substitute a caller-supplied or currently displayed chart.
         _check("subject" in row and (row["mode"] != "link_existing" or "ehr_patient" in row["subject"]))

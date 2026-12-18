@@ -489,7 +489,7 @@ def _apply_billing_status(sessions, practice, office):
             clock = filing_clock(due)
             from open_practice.ehr_handoff import unsigned
             if unsigned(check[2], links[row["patient_id"]]):
-                row.update(documentation_hold=dict(clock, status="unsigned"))
+                row.update(documentation_hold=dict(clock, status="unsigned"), billing_case_id=None)
                 continue
             row["filing_clock"] = clock
         if reason:

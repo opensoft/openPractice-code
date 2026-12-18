@@ -61,3 +61,5 @@ scheduler_events = {
         "open_practice.registry.ehr_correction_site.escalate_due",
     ]}
 }
+
+openpractice_patient_link_peer = ["open_practice.ehr_handoff.peer"]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open_practice"
-version = "0.2.0rc1"
+version = "0.2.0"
 description = "openPractice Colorado Medicare Part B test workflow"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=50,<51", "jsonschema>=4.18,<5", "rfc3339-validator>=0.1.4,<1", "tzdata==2026.6; sys_platform == 'win32'"]

@@ -313,6 +313,10 @@ class ChartDouble:
             if (request["link_id"] != link_id
                     or request["subject"]["openpractice_patient"]["value"] != patient_id):
                 raise EhrRefusal()
+            if reply is None:
+                # The replay table holds a definitive precondition failure.
+                # A missing message above is still an unknown outcome.
+                raise RevisionRejected(link_id, message_id)
             return deepcopy(reply)
 
     def _exchange(self, message, if_match):

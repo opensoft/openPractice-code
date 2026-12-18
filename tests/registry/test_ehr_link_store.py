@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from open_practice.ehr_contract import EhrRefusal
 from open_practice.registry import ehr_staff
+from open_practice.registry.context import RegistryAccessDenied
 from open_practice.registry.ehr_link import RevisionRejected
 from open_practice.registry.ehr_link_store import SiteLinkJournal
 from open_practice.registry.transport import ApiFault
@@ -87,6 +88,158 @@ class NativeJournalTests(TestCase):
         self.assertFalse(self.peer.requests)
         for table in ("ehr_patient_link_guard", "ehr_patient_link"):
             self.assertFalse(self.db.execute(f"SELECT * FROM {table}").fetchall())
+
+    def _lost_rejection(self):
+        exchange = self.peer.exchange
+
+        def stale(request, **options):
+            self.peer.patients["OC-1"]["revision"] = "rev-new"
+            with self.assertRaises(RevisionRejected):
+                exchange(request, **options)
+            raise TimeoutError()
+
+        with patch.object(self.peer, "exchange", stale), self.assertRaises(TimeoutError):
+            self.service.confirm(self.compare())
+        self.open_site()
+        (request, reply), = self.peer.replies.values()
+        self.assertIsNone(reply)
+        self.assertEqual(self.journal.entry(request["link_id"])["state"], "pending")
+        return request
+
+    def test_recover_lost_revision_rejection_after_restart(self):
+        sent = self._lost_rejection()
+        link = sent["link_id"]
+        original = self.journal.entry(link)
+        with patch.object(self.peer, "exchange", side_effect=AssertionError("unexpected resend")):
+            with patch.object(self.peer, "read_result", wraps=self.peer.read_result) as lookup:
+                self.assertEqual(self._recover(), {"status": "revision_rejected"})
+                self.open_site()
+                self.assertEqual(self._recover(), {"status": "revision_rejected"})
+                lookup.assert_called_once_with("patient-1", link, sent["message_id"])
+        closed = self.journal.entry(link)
+        self.assertEqual(closed["state"], "revision_rejected")
+        for field in ("actor", "message_id", "binding", "confirmed_at"):
+            self.assertEqual(closed[field], original[field])
+        self.assertFalse(self.peer.requests)
+        self.assertFalse(self.peer.links)
+        self.assertFalse(self._jobs())
+        # Only a new, explicit comparison may issue the replacement request.
+        retry = self.compare()
+        self.assertFalse(self.peer.links)
+        receipt = self.service.confirm(retry)
+        self.assertEqual(receipt["status"], "active")
+        self.assertNotEqual(receipt["link_id"], link)
+        self.assertEqual(list(self.peer.links), [receipt["link_id"]])
+        self.assertEqual(self.journal.entry(link), closed)
+
+    def test_recover_revision_requires_exact_proof_and_same_signer(self):
+        sent = self._lost_rejection()
+        uid, message = sent["link_id"], sent["message_id"]
+        before = self.journal.entry(uid)
+        for proof in (RevisionRejected(str(uuid4()), message), RevisionRejected(uid, str(uuid4()))):
+            with patch.object(self.peer, "read_result", side_effect=proof), self.assertRaises(EhrRefusal):
+                self._recover()
+        with patch.object(self.peer, "read_result", side_effect=ApiFault(409, "refresh_search")):
+            with self.assertRaises(ApiFault):
+                self._recover()
+        with patch.object(self.peer, "read_result", return_value=None):
+            self.assertEqual(self._recover(), {"status": "pending", "link_id": uid})
+        with patch.object(self.trial, "grant", replace(self.trial.grant, party_id="other")):
+            with patch.object(self.peer, "read_result", side_effect=AssertionError), self.assertRaises(EhrRefusal):
+                self._recover()
+        self.assertEqual(self.journal.entry(uid), before)
+        self.assertFalse(self.peer.links)
+
+    def test_recover_revision_rechecks_patient_office_after_result_read(self):
+        sent = self._lost_rejection()
+        before = self.journal.entry(sent["link_id"])
+        lookup = self.peer.read_result
+
+        def changed(*args):
+            self.trial.patients["patient-1"]["office_id"] = "other-office"
+            return lookup(*args)
+
+        with patch.object(self.peer, "read_result", changed), self.assertRaises(RegistryAccessDenied):
+            self._recover()
+        self.assertEqual(self.journal.entry(sent["link_id"]), before)
+
+    def test_recover_revision_cannot_retire_create_new(self):
+        view = self.service.preview(dict(mode="create_new", patient_id="patient-1"))
+        with patch.object(self.peer, "exchange", side_effect=TimeoutError) as dispatch, self.assertRaises(TimeoutError):
+            self.service.confirm(dict(comparison=view["comparison"], confirmed=True))
+        request, = dispatch.call_args.args
+        self.open_site()
+        proof = RevisionRejected(request["link_id"], request["message_id"])
+        with patch.object(self.peer, "read_result", side_effect=proof), self.assertRaises(EhrRefusal):
+            self._recover()
+        self.assertEqual(self._recover(), {"link_id": request["link_id"], "status": "pending"})
+
+    def test_revocation_wins_during_recovery_of_lost_revision_rejection(self):
+        sent = self._lost_rejection()
+        lookup = self.peer.read_result
+
+        def during_lookup(*args):
+            self.revoke(sent["link_id"])
+            return lookup(*args)
+
+        with patch.object(self.peer, "read_result", during_lookup):
+            self.assertEqual(self._recover(), {"status": "revoked", "link_id": sent["link_id"]})
+        self.assertEqual(self.journal.entry(sent["link_id"])["state"], "revoked")
+        self.assertFalse(self.peer.links)
+
+    def test_recover_same_rejection_twice_in_flight(self):
+        sent = self._lost_rejection()
+        lookup = self.peer.read_result
+        other = self.service
+        self.open_site()
+        saved = []
+
+        def during_lookup(*args):
+            with patch.object(self.peer, "read_result", lookup):
+                self.assertEqual(other.reconcile({"patient_id": "patient-1"}), {"status": "revision_rejected"})
+                saved.append(self.journal.entry(sent["link_id"]))
+            return lookup(*args)
+
+        with patch.object(self.peer, "read_result", during_lookup):
+            self.assertEqual(self._recover(), {"status": "revision_rejected"})
+        self.assertEqual(self.journal.entry(sent["link_id"]), saved[0])
+
+    def test_late_rejection_cannot_release_a_replacement_approval(self):
+        sent = self._lost_rejection()
+        lookup = self.peer.read_result
+        other = self.service
+        self.open_site()
+
+        def during_lookup(*args):
+            with patch.object(self.peer, "read_result", lookup):
+                self.assertEqual(other.reconcile({"patient_id": "patient-1"}), {"status": "revision_rejected"})
+                retry = self.compare()
+                with patch.object(self.peer, "exchange", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                    other.confirm(retry)
+            return lookup(*args)
+
+        with patch.object(self.peer, "read_result", during_lookup), self.assertRaises(EhrRefusal):
+            self._recover()
+        receipt = self._recover()
+        self.assertEqual(receipt["status"], "pending")
+        self.assertNotEqual(receipt["link_id"], sent["link_id"])
+        self.assertFalse(self.peer.links)
+
+    def test_late_rejection_cannot_overwrite_a_saved_success(self):
+        ticket = self.compare()
+        with patch.object(self.peer, "exchange", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.service.confirm(ticket)
+        other = self.service
+        self.open_site()
+
+        def during_lookup(patient, uid, message):
+            self.assertEqual(other.confirm(ticket), {"status": "active", "link_id": uid})
+            raise RevisionRejected(uid, message)
+
+        with patch.object(self.peer, "read_result", during_lookup), self.assertRaises(EhrRefusal):
+            self._recover()
+        self.assertEqual(self._recover()["status"], "active")
+        self.assertEqual(len(self.peer.links), 1)
 
     def test_pre_write_refusal_retires_only_the_rejected_attempt(self):
         def stale(message, **options):

@@ -328,10 +328,22 @@ class SiteLinkJournal:
         _check("subject" in row and (row["mode"] != "link_existing" or "ehr_patient" in row["subject"]))
         return row
 
-    def current_approval(self, approval, actor):
-        current = self.recovery_reference(approval["patient"], actor)
+    def current_approval(self, approval, actor, *, include_rejection=False):
+        current = self.recovery_reference(approval["patient"], actor, include_rejection=include_rejection)
         _check(current["link_id"] == approval["link_id"] and current["binding"] == approval["binding"])
         return current
+
+    def recover_rejection(self, approval, actor):
+        """A late proof cannot retire another request or replace a receipt."""
+        current = self.current_approval(approval, actor, include_rejection=True)
+        _check(current["mode"] == "link_existing" and current["message_id"] == approval["message_id"])
+        if current["state"] == "revoked":
+            return self.receipt(current["link_id"])
+        if current["state"] == "pending":
+            self.reject_revision(current["link_id"])
+        else:
+            _check(current["state"] == "revision_rejected")
+        return {"status": "revision_rejected"}
 
     def reconcile(self, approval, actor, reply, state, comparison):
         current = self.current_approval(approval, actor)

@@ -81,7 +81,12 @@ exports a dotted factory name. The factory receives a `LinkRoute` and
 returns a peer that authenticates access, reads demographics by reference,
 checks the displayed revision at exchange and can read back the original
 result by its references. It must support linked demographics for a fresh
-comparison after a changed record. Never use the test peer on a serving site.
+comparison after a changed record. For an existing chart, the adapter may
+raise `RevisionRejected` during exchange or result lookup only when the
+original link and message IDs identify a permanent no-write decision.
+A missing response, timeout or ordinary conflict leaves the request pending.
+After a verified rejection, compare again and confirm a fresh request.
+Never use the test peer on a serving site.
 
 The site operator selects that installed factory under
 `registry_ehr_links[practice_id][office_id]` with exactly three keys,

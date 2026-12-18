@@ -114,24 +114,68 @@ class FrappeClient:
         return self.request(self._resource(doctype), method="POST", values=values)
 
     def names(self, doctype, filters):
-        offset = 0
+        # A cross-series listing can contain several independent revision 1s.
+        scope = {ROSTER: "roster_series", ATTENDANCE: "roster_revision"}.get(doctype)
+        if scope and isinstance(filters, list) and ["docstatus", "=", 1] in filters and any(
+            isinstance(term, (list, tuple)) and len(term) == 3 and term[0] == scope and term[1] == "="
+            for term in filters
+        ):
+            rows = self._history(doctype, filters, ("name", "sequence_number"), listing=True)
+        else:
+            pages = self._pages(doctype, filters, ("name",), "sequence_number asc, name asc")
+            rows = (row for page in pages for row in page)
+        return (row["name"] for row in rows)
+
+    def _pages(self, doctype, filters, fields, order):
+        seen = set()
         while True:
             query = urlencode({
                 "filters": json.dumps(filters),
-                "fields": '["name"]',
-                "order_by": "sequence_number asc, name asc",
-                "limit_start": offset,
+                "fields": json.dumps(fields),
+                "order_by": order,
+                "limit_start": len(seen),
                 "limit_page_length": PAGE_SIZE,
             })
             rows = self.request(self._resource(doctype) + "?" + query)
-            if not isinstance(rows, list) or any(
-                not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows
+            if not isinstance(rows, list) or len(rows) > PAGE_SIZE or any(
+                not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                or not row["name"] or any(field not in row for field in fields)
+                for row in rows
             ):
                 raise OpenHRError("openHR returned an invalid list of documents.")
-            yield from (row["name"] for row in rows)
-            if len(rows) < PAGE_SIZE:
+            if not rows:
                 return
-            offset += len(rows)
+            for row in rows:
+                if row["name"] in seen:
+                    raise OpenHRError("openHR returned a repeated submission.")
+                seen.add(row["name"])
+            yield rows
+
+    def rows(self, doctype, filters, fields):
+        return self._history(doctype, filters, fields, listing=False)
+
+    def _history(self, doctype, filters, fields, *, listing):
+        # The two ID listings bracket one complete projection. Only the
+        # projection must read through an empty page. A provider may cap
+        # results exactly at the first of two conflicting revision ones.
+        history = []
+        for page in self._pages(doctype, filters, fields, "sequence_number desc, name desc"):
+            for row in page:
+                sequence = row["sequence_number"]
+                if type(sequence) is not int or sequence < 1 or (
+                    history and sequence != history[-1]["sequence_number"] - 1
+                ):
+                    raise OpenHRError("openHR returned an inconsistent submission sequence.")
+                history.append(row)
+            if listing and history[-1]["sequence_number"] == 1:
+                break
+        if history and history[-1]["sequence_number"] != 1:
+            raise OpenHRError("openHR returned an incomplete submission history.")
+        yield from reversed(history)
+
+
+def _submitted_filters(scope_field, scope):
+    return [[scope_field, "=", scope], ["docstatus", "=", 1]]
 
 
 def _json_array(document, field):
@@ -192,21 +236,29 @@ class OpenHRAdapter:
             raise OpenHRError("The coverage request reference is already bound to different requirements.")
 
     def _submitted_names(self, doctype, scope_field, scope):
-        filters = [[scope_field, "=", scope], ["docstatus", "=", 1]]
-        return list(self._client.names(doctype, filters))
+        return list(self._client.names(doctype, _submitted_filters(scope_field, scope)))
 
     def _submitted(self, doctype, scope_field, scope):
+        names = self._submitted_names(doctype, scope_field, scope)
+        if not names:
+            return []
+        # Read only the projection in pages. Match every ID against the first
+        # listing before the final whole-batch recheck, including page boundaries.
+        fields = {
+            ROSTER: ("recorded_at_iso", "modified_by", "reason", "assignments_json"),
+            ATTENDANCE: ("worked_intervals_json", "exceptions_json"),
+        }[doctype]
+        columns = ("name", scope_field, "docstatus", "sequence_number", *fields)
+        rows = self._client.rows(doctype, _submitted_filters(scope_field, scope), columns)
         documents = []
-        seen = set()
-        for position, name in enumerate(self._submitted_names(doctype, scope_field, scope), start=1):
-            doc = self._client.get(doctype, name)
+        for position, (name, doc) in enumerate(zip(names, rows, strict=True), start=1):
             if (
-                doc["docstatus"] != 1 or doc[scope_field] != scope or doc["sequence_number"] != position
-                or doc["name"] != name or name in seen
+                type(doc["docstatus"]) is not int or doc["docstatus"] != 1
+                or doc[scope_field] != scope or doc["sequence_number"] != position
+                or doc["name"] != name
             ):
                 raise ValueError("The submitted evidence must form a continuous sequence for the requested scope.")
             documents.append(doc)
-            seen.add(name)
         return documents
 
     def _require_current(self, doctype, scope_field, scope, expected_names):

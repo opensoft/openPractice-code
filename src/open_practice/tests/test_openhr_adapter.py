@@ -130,8 +130,10 @@ def run_t26(test, service, manager):
 class TestResources:
     records: dict
     posted_requests: list
+    page_cap: tuple[str, int] | None = None
 
     def make_handler(self):
+        resources = self
         store = self.records
         posted_requests = self.posted_requests
 
@@ -166,9 +168,13 @@ class TestResources:
                 query = parse_qs(url.query)
                 filters = json.loads(query["filters"][0])
                 rows = [doc for doc in records.values() if all(doc.get(key) == value for key, _, value in filters)]
-                rows.sort(key=lambda row: (row["sequence_number"], row["name"]))
+                descending = query["order_by"] == ["sequence_number desc, name desc"]
+                rows.sort(key=lambda row: (row["sequence_number"], row["name"]), reverse=descending)
                 start, page_size = int(query["limit_start"][0]), int(query["limit_page_length"][0])
-                self.respond([{"name": row["name"]} for row in rows[start:start + page_size]])
+                if resources.page_cap and resources.page_cap[0] == doctype:
+                    page_size = min(page_size, resources.page_cap[1])
+                fields = json.loads(query["fields"][0])
+                self.respond([{key: row[key] for key in fields if key in row} for row in rows[start:start + page_size]])
 
             def do_POST(self):
                 actor = self.actor()
@@ -218,6 +224,7 @@ class OpenHRConcurrentReadTest(TestCase):
     def setUp(self):
         resources = TestResources({doctype: {} for doctype in (ROSTER, ATTENDANCE, REQUEST)}, [])
         url = serve_resources(self, resources)
+        self.resources = resources
         self.service = FrappeClient(url, "service", "test")
         self.manager = FrappeClient(url, "manager", "test")
         self.adapter = OpenHRAdapter(self.service)
@@ -291,14 +298,30 @@ class OpenHRConcurrentReadTest(TestCase):
             self.adapter.get_staffing(self.series)
         self.assertGreaterEqual(reads, on_read)
 
+    def test_short_roster_page_does_not_hide_float_withdrawal(self):
+        self.publish(replace(self.callout, recorded_at=at(9, 8), reason="Float withdrawn"), 4)
+        self.resources.page_cap = ROSTER, 3
+        self.assertEqual(self.read("pending", 10, None).published, self.baseline)
+
+    def test_short_attendance_page_does_not_credit_withdrawn_float(self):
+        self.approve(1, self.worked.worked_intervals)
+        self.approve(2, self.worked.worked_intervals[:1])
+        self.resources.page_cap = ATTENDANCE, 1
+        self.assertEqual(self.read("confirmed", 0, 10).published, self.baseline)
+        self.approve(3, self.worked.worked_intervals)
+        self.assertEqual(self.read("confirmed", 0, 2).published, self.baseline)
+
     def test_detail_must_belong_to_the_listed_revision(self):
-        get = self.service.get
+        request = self.service.request
 
-        def wrong_detail(doctype, name):
-            document = get(doctype, name)
-            return {**document, "name": "other-revision"} if name == self.confirmed else document
+        def wrong_detail(path):
+            rows = request(path)
+            for row in rows:
+                if row["name"] == self.confirmed and "assignments_json" in row:
+                    row["name"] = "other-revision"
+            return rows
 
-        with patch.object(self.service, "get", side_effect=wrong_detail), patch.object(
+        with patch.object(self.service, "request", side_effect=wrong_detail), patch.object(
             self.service, "names", wraps=self.service.names,
         ) as listings, self.assertRaises(OpenHRError):
             self.adapter.get_staffing(self.series)

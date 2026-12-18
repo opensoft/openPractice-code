@@ -237,6 +237,93 @@ class BambooHRConformanceTest(TestCase):
         self.assertEqual(evidence.attendance.unresolved_exceptions, ())
         self.assertNotIn("clockInLocation", json.dumps(evidence.as_provider_message("T18")))
 
+    def test_published_float_waits_for_claim_and_loses_coverage_on_withdrawal(self):
+        baseline, open_shift = self.callout_and_post()
+        called_out = self.read()
+        open_shift["employeeIds"] = [FLOAT]
+        pending = self.read()
+        self.check.expect_open_shift(pending, self.request, "pending")
+        self.assertEqual(self.variance(pending).revised_gaps, self.variance(called_out).revised_gaps)
+        self.assertEqual(pending.current, called_out.current)
+        self.assertEqual(pending.coverage_links, ())
+
+        self.api.claims[0]["status"] = "approved"
+        self.adapter = self.make_adapter()
+        approved = self.read()
+        self.check.expect_open_shift(approved, self.request, "confirmed")
+        self.assertEqual(self.variance(approved).revised_gaps, ())
+        self.api.timesheets[1] = timesheet(FLOAT)
+        worked = self.read()
+        gap, = self.variance(worked).approved_attendance_gaps
+        self.assertEqual((gap.starts_at, gap.ends_at, gap.staff_minutes), (at(9, 10), at(9, 12), 2))
+
+        self.api.claims.clear()
+        withdrawn = self.read()
+        self.check.expect_open_shift(withdrawn, self.request, "pending")
+        gap, = self.variance(withdrawn).revised_gaps
+        self.assertEqual((gap.starts_at, gap.ends_at, gap.staff_minutes), (at(9, 10), at(9, 20), 10))
+        self.assertEqual(withdrawn.published, baseline.published)
+        self.assertEqual(withdrawn.attendance.worked_intervals, worked.attendance.worked_intervals)
+        self.assertEqual(withdrawn.revisions[:-1], worked.revisions)
+        self.assertEqual(self.read().revisions, withdrawn.revisions)
+
+    def test_pending_published_shift_preserves_approved_work_after_removal(self):
+        _, open_shift = self.callout_and_post()
+        open_shift["employeeIds"] = [FLOAT]
+        self.api.timesheets[1] = timesheet(FLOAT)
+        pending = self.read()
+        self.assertEqual(self.variance(pending).approved_attendance_gaps[0].staff_minutes, 2)
+        self.assertEqual([g.staff_minutes for g in self.variance(pending).revised_gaps], [10])
+        self.api.shifts.remove(open_shift)
+        self.adapter = self.make_adapter()
+        self.assertEqual(self.read().attendance.worked_intervals, pending.attendance.worked_intervals)
+
+    def test_recovering_a_lost_post_cannot_count_a_pending_assignment(self):
+        self.read()
+        self.api.shifts.pop()
+        self.api.lose_post_response = True
+        with self.assertRaisesRegex(BambooHRError, "HTTP 503"):
+            self.adapter.post_open_shift(self.request)
+        open_shift = self.api.shifts[-1]
+        open_shift["employeeIds"] = [FLOAT]
+        pending = self.read()
+        self.check.expect_open_shift(pending, self.request, "pending")
+        self.assertEqual([g.staff_minutes for g in self.variance(pending).revised_gaps], [10])
+        self.adapter = self.make_adapter()
+        self.adapter.post_open_shift(self.request)
+        self.assertEqual(self.read().revisions, pending.revisions)
+        self.assertEqual(len(self.api.posts), 1)
+
+    def test_mixed_claims_count_only_the_approved_employee_for_each_slot(self):
+        baseline = self.read()
+        self.api.shifts.clear()
+        request = replace(self.request, headcount=2)
+        self.adapter.post_open_shift(request)
+        opened = self.api.shifts[-1]
+        opened["employeeIds"] = [FIRST, FLOAT]
+        self.api.claims.extend([
+            {"id": str(uuid4()), "shiftId": opened["id"], "employeeId": FIRST, "status": "approved"},
+            {"id": str(uuid4()), "shiftId": opened["id"], "employeeId": FLOAT, "status": "pending"},
+        ])
+        partial = self.read()
+        self.check.expect_open_shift(partial, request, "pending")
+        self.assertEqual([row.staff_id for row in partial.current.assignments], ["RN-01"])
+        self.assertEqual([g.staff_minutes for g in self.variance(partial).revised_gaps], [10])
+        self.api.claims[-1]["status"] = "approved"
+        full = self.read()
+        self.check.expect_open_shift(full, request, "confirmed")
+        self.assertEqual(self.variance(full).revised_gaps, ())
+        self.assertEqual(full.published, baseline.published)
+
+    def test_shorter_published_shift_does_not_partially_confirm_the_request(self):
+        _, open_shift = self.callout_and_post()
+        open_shift["employeeIds"] = [FLOAT]
+        open_shift["start"] = at(9, 12).isoformat()
+        self.api.claims[0]["status"] = "approved"
+        pending = self.read()
+        self.check.expect_open_shift(pending, self.request, "pending")
+        self.assertEqual([g.staff_minutes for g in self.variance(pending).revised_gaps], [10])
+
     def test_approved_claim_for_unqualified_float_keeps_coverage_pending(self):
         self.adapter = self.make_adapter(
             history_path=self.history_path.with_name("unqualified.sqlite"),
@@ -280,25 +367,32 @@ class BambooHRConformanceTest(TestCase):
         shift_reads = [params for path, params in self.api.requests if path == SHIFTS]
         self.assertEqual([params["page"] for params in shift_reads], ["1", "2"])
 
-    def test_approved_clock_entry_matches_the_exact_recurring_shift_instance(self):
+    def test_approved_clock_entry_needs_a_persisted_recurring_shift(self):
         first_shift = self.api.shifts[0]
         series_id = first_shift["id"]
         first_shift["id"] = f"{series_id}_20261126T091000"
-        later_window = TimeWindow(at(9, 20), at(9, 30))
-        later_shift = shift([FIRST], later_window)
+        later_shift = shift([FIRST], TimeWindow(at(9, 20), at(9, 30)))
         later_shift["id"] = f"{series_id}_20261126T092000"
         self.api.shifts.append(later_shift)
 
         clock_in, clock_out = at(9, 12), at(9, 20)
-        self.api.clock_entries.extend([
-            clock(FIRST, first_shift["id"], clock_in, clock_out),
-            {**clock(FIRST, f"{series_id}_20261126T093000", at(9, 22), at(9, 24)), "id": 9001},
-        ])
+        self.api.clock_entries.append(clock(FIRST, first_shift["id"], clock_in, clock_out))
+        virtual = self.read()
+        self.assertTrue(any(row.staff_id == WORKERS[FIRST].staff_id for row in virtual.published.assignments))
+        self.assertEqual(virtual.attendance.worked_intervals, ())
+        self.assertIn(f"bamboohr/clock/{FIRST + 2000}", virtual.attendance.unresolved_exceptions)
 
+        occurrence = shift([FIRST])
+        self.api.shifts[0] = occurrence
+        self.api.clock_entries[:] = [
+            clock(FIRST, occurrence["id"], clock_in, clock_out),
+            {**clock(FIRST, later_shift["id"], at(9, 22), at(9, 24)), "id": 9001},
+        ]
         attendance = self.read().attendance
         worked, = attendance.worked_intervals
         self.assertEqual((worked.staff_id, worked.location, worked.window),
                          (WORKERS[FIRST].staff_id, "Denver", TimeWindow(clock_in, clock_out)))
+        self.assertNotIn(f"bamboohr/clock/{FIRST + 2000}", attendance.unresolved_exceptions)
         self.assertIn("bamboohr/clock/9001", attendance.unresolved_exceptions)
 
     def test_retains_approved_work_after_schedule_removal_and_checks_edits(self):

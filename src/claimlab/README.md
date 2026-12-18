@@ -60,10 +60,13 @@ describe the outcome at each stage. Download these files from
 The prototype supports one ISA/IEA, GS/GE, and ST/SE for an 837P
 005010X222A1 batch using the * : ~ ^ delimiters and selected primary
 Medicare Part B validation rules. The sandbox knows 260 synthetic
-subscribers, SYNTH00001 through SYNTH00260. The first 25 are TAYLOR DEMO
-with birth dates January 1 through January 25, 1960 respectively. The
-25-claim example includes the original set. The seeded test corpus
-uses all 260 subscribers.
+subscribers, SYNTH00001 through SYNTH00260. Generated given names start
+with `DEMO-` so a name displayed by itself still identifies a test record.
+The 25-claim example uses DEMO-TAYLOR DEMO with birth dates January 1
+through January 25, 1960 respectively. The seeded corpus uses all 260
+subscribers. When replaying earlier files, the simulator also accepts the
+same member's original given name without that prefix. The surname and
+birth date must still match that member exactly.
 
 The API returns JSON simulations of a TA1 interchange acknowledgment,
 999 file acknowledgment, and 277CA claim acknowledgment. Issue codes
@@ -150,6 +153,11 @@ python -m unittest src.claimlab.test_corpus src.claimlab.test_sandbox
 ```
 
 ## CLI
+
+The bundled example uses a ClaimLab demo subscriber and a generic receiver.
+Use it to check formatting and field differences. The sandbox and openPractice
+rehearsal generate their own test IDs. Neither supplies an approved test
+roster or evidence of Novitasphere acceptance.
 
 ```sh
 python -m src.claimlab.x837p build src/claimlab/fixtures/sample_claim.json out.txt

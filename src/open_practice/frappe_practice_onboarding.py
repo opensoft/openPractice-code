@@ -71,8 +71,17 @@ def _practice_details(fields):
 
 
 def _draft(*, lock=False):
-    name = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user}, for_update=lock)
-    return frappe.get_doc(DOCTYPE, name, for_update=lock) if name else None
+    # Locking a missing admin can deadlock simultaneous inserts in the same InnoDB gap.
+    # Unique indexes on practice_admin and signup_domain arbitrate the first save.
+    name = frappe.db.get_value(DOCTYPE, {"practice_admin": frappe.session.user})
+    return _owned_draft(name, lock=lock) if name else None
+
+
+def _owned_draft(name, *, lock):
+    draft = frappe.get_doc(DOCTYPE, name, for_update=lock)
+    if draft.practice_admin != frappe.session.user:
+        raise frappe.PermissionError
+    return draft
 
 
 def _show(draft):
@@ -178,7 +187,7 @@ def save_setup(office_name, office_address, legal_entity_name, practice_type, np
 
 
 @frappe.whitelist(methods=["POST"])
-def connect_company(mode, company_id=None, confirmed=False):
+def connect_company(mode, company_id=None, confirmed=False, legal_entity_name=None):
     require_admin()
     if mode == "Link existing Company" and self_service_creator(frappe.session.user):
         raise frappe.PermissionError
@@ -189,6 +198,11 @@ def connect_company(mode, company_id=None, confirmed=False):
         return _show(draft)
     if mode not in ("Create Company", "Link existing Company"):
         frappe.throw("Choose how to connect the Company.")
+    # Compare with the locked setup. A second tab may have saved another entity.
+    # Older retries can only reconcile the existing, immutable create request.
+    retry = mode == "Create Company" and draft.create_submitted and legal_entity_name is None
+    if not retry and legal_entity_name != draft.legal_entity_name:
+        frappe.throw("Reload practice setup and check the saved legal entity before connecting a Company.")
     if mode == "Link existing Company":
         company_id = _required(company_id, 140)
         if confirmed not in (True, 1, "1", "true"):
@@ -234,7 +248,9 @@ def connect_company(mode, company_id=None, confirmed=False):
 
     if draft.create_submitted:
         # A retry can have finished reconciliation during the original HTTP call.
-        current = _draft(lock=True)
+        current = _owned_draft(draft.name, lock=True)
+        if current.request_id != draft.request_id:
+            raise frappe.PermissionError
         if current.openhr_company:
             return _show(current)
         current.openhr_company = draft.openhr_company

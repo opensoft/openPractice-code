@@ -58,17 +58,26 @@ def _invalid(_):
     raise Refused("schema_invalid")
 
 
+def pinned_schema(filename, expected):
+    path = Path(__file__).with_name("ehr_contracts") / filename
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise Refused("schema_invalid") from None
+    if sha256(raw).hexdigest() != expected:
+        raise Refused("schema_invalid")
+    return json.loads(raw)
+
+
 @lru_cache(maxsize=2)
 def validator(version):
     if version not in PINS:
         raise Refused("schema_invalid")
-    raw = (Path(__file__).with_name("ehr_contracts") / f"{CONTRACT}-{version}.schema.json").read_bytes()
-    if sha256(raw).hexdigest() != PINS[version]:
-        raise Refused("schema_invalid")
+    schema = pinned_schema(f"{CONTRACT}-{version}.schema.json", PINS[version])
     formats = FormatChecker()
     if not {"date-time", "uuid"}.issubset(formats.checkers):
         raise RuntimeError("clinical-facts format checkers unavailable")
-    return Draft202012Validator(json.loads(raw), format_checker=formats)
+    return Draft202012Validator(schema, format_checker=formats)
 
 
 @dataclass(frozen=True, repr=False)

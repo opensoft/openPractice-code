@@ -1,0 +1,88 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Review Notice",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "field_order": [
+    "practice",
+    "office",
+    "review",
+    "owner_review",
+    "person_link_review",
+    "owner_roster",
+    "state",
+    "due_at",
+    "acknowledged_at",
+    "roster_json"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "fieldtype": "Link",
+      "label": "Practice",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "office",
+      "fieldtype": "Link",
+      "label": "Office",
+      "options": "Registry Office"
+    },
+    {
+      "fieldname": "review",
+      "fieldtype": "Link",
+      "label": "Originating Review",
+      "options": "Registry Own Record Review"
+    },
+    {
+      "fieldname": "owner_review",
+      "fieldtype": "Link",
+      "label": "Owner Link Review",
+      "options": "Registry Owner Link Review"
+    },
+    {
+      "fieldname": "person_link_review",
+      "fieldtype": "Link",
+      "label": "Same-Person Link Review",
+      "options": "Registry Person Link Review"
+    },
+    {
+      "fieldname": "owner_roster",
+      "fieldtype": "Link",
+      "label": "Outside Accountant",
+      "options": "Registry Roster Binding",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "state",
+      "fieldtype": "Select",
+      "label": "Notice State",
+      "options": "open\nacknowledged",
+      "reqd": 1
+    },
+    {
+      "fieldname": "due_at",
+      "fieldtype": "Datetime",
+      "label": "Notice Due Time",
+      "reqd": 1
+    },
+    {
+      "fieldname": "acknowledged_at",
+      "fieldtype": "Datetime",
+      "label": "Acknowledged Time"
+    },
+    {
+      "fieldname": "roster_json",
+      "fieldtype": "Long Text",
+      "label": "Roster Roles",
+      "reqd": 1
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

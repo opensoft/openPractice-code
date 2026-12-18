@@ -11,6 +11,7 @@ import sqlite3
 from uuid import UUID, uuid4
 
 from .charting import _project_billing_facts
+from .claim_corrections import index_correction, index_withdrawal, withdrawal_refs
 from .ehr_history import History, fingerprint as _hash, initialize, snapshot_rows
 from .ehr_wire import CORRECT, FINAL, RETRACT, Refused, facts, identity, predecessors
 
@@ -141,6 +142,18 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS receipts(
                     issuer TEXT, event TEXT, content TEXT, outcome TEXT, accepted TEXT,
                     PRIMARY KEY(issuer,event));
+                CREATE TABLE IF NOT EXISTS correction_targets(
+                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, successor TEXT, digest TEXT,
+                    PRIMARY KEY(scope,ref,issuer,event));
+                CREATE TABLE IF NOT EXISTS withdrawal_targets(
+                    scope TEXT, ref TEXT, issuer TEXT, event TEXT, digest TEXT, reason TEXT, proof TEXT,
+                    PRIMARY KEY(scope,ref,issuer,event));
+                CREATE TABLE IF NOT EXISTS withdrawal_choices(
+                    submission TEXT, charge TEXT, choice TEXT NOT NULL, reason TEXT NOT NULL, basis TEXT NOT NULL,
+                    PRIMARY KEY(submission,charge));
+                CREATE TABLE IF NOT EXISTS correction_requests(
+                    submission TEXT, charge TEXT, login TEXT, actor TEXT, upload_digest TEXT, work TEXT,
+                    proof TEXT, requested TEXT, PRIMARY KEY(submission,charge));
                 CREATE TABLE IF NOT EXISTS reason_counts(
                     tenant TEXT, day TEXT, total INTEGER, PRIMARY KEY(tenant,day));
                 CREATE TABLE IF NOT EXISTS unresolved_withdrawals(
@@ -204,11 +217,22 @@ class Receiver:
         refs = facts(payload, encounter)
         scope = self.peer.scope
         history = _ReceivedHistory(db, scope)
+        # A later request cannot prove membership for an earlier withdrawal.
+        # Still apply independent guards that belong to this authenticated read.
+        pending, guarded = set(), set()
+        for key, request in db.execute(
+                """SELECT p.ref,p.nonce FROM provisional p JOIN pending q ON p.nonce=q.nonce
+                   WHERE q.scope=? AND q.encounter=?""", (scope, _hash(encounter))):
+            pending.add(key)
+            if request == nonce:
+                guarded.add(key)
         blocked = False
         for ref, content, previous in snapshot_rows(payload):
             key = _hash(identity(ref))
-            guarded = db.execute("SELECT 1 FROM provisional WHERE nonce=? AND ref=?", (nonce, key)).fetchone()
-            if not history.observe(ref, _hash(encounter), content, previous, guarded=bool(guarded)):
+            if key in pending and key not in guarded:
+                blocked = True
+                continue
+            if not history.observe(ref, _hash(encounter), content, previous, guarded=key in guarded):
                 blocked = True
         if blocked:
             return None
@@ -280,7 +304,7 @@ class Receiver:
         # The immutable receipt counts only proven matches at acceptance time.
         return False
 
-    def receive(self, packet):
+    def receive(self, packet, *, on_withdrawal=None, on_final=None):
         peer = self.peer
         message = peer.unpack("notify", packet)
         peer.validate(message)
@@ -306,6 +330,10 @@ class Receiver:
                 outcome = json.loads(previous[1])
             else:
                 outcome = self._first_delivery(db, issuer, message, content, unknown)
+                if kind == FINAL and on_final is not None:
+                    on_final(peer, message)
+                if kind == RETRACT and on_withdrawal is not None:
+                    on_withdrawal(peer, message)
             peer.require(kind)
             return peer.pack("receipt/" + event, outcome)
 
@@ -327,6 +355,10 @@ class Receiver:
         db.execute("DELETE FROM pending_deliveries WHERE issuer=? AND event=?", (issuer, event))
         db.execute("INSERT INTO receipts VALUES(?,?,?,?,?)",
                    (issuer, event, content, json.dumps(outcome), now.isoformat()))
+        if message["message_type"] == CORRECT:
+            index_correction(db, self.peer.scope, issuer, event, content, message["payload"])
+        elif message["message_type"] == RETRACT:
+            index_withdrawal(db, self.peer.scope, issuer, event, content, message["payload"], now.isoformat())
         return outcome
 
     def _apply(self, db, kind, payload):
@@ -349,8 +381,12 @@ class Receiver:
                 raise Refused("unexpected_predecessor")
             return {"action": "read_final_facts"}
         reason = payload["retraction_reason"]
-        extras = old if reason == "withdrawn" else []
-        targets = {identity(ref): ref for ref in refs + extras}
-        count = sum(self._withdraw(db, ref) for ref in targets.values())
+        targets = withdrawal_refs(payload)
+        if old and reason == "entered_in_error":
+            # Legacy extra pointers require reconciliation only. They must
+            # never install a guard or become evidence for a claim action.
+            for key in {_hash(identity(ref)) for ref in old}:
+                db.execute("INSERT OR IGNORE INTO unresolved_withdrawals VALUES(?,?)", (self.peer.scope, key))
+        count = sum(self._withdraw(db, ref) for ref in targets)
         return {"action": "review_withdrawal", "reason": reason, "count": count,
-                "reconcile": count != len(targets) or bool(old and not extras)}
+                "reconcile": count != len(targets) or bool(old and reason != "withdrawn")}

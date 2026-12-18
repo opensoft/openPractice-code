@@ -1,0 +1,1 @@
+"""Frappe DocTypes for openPractice."""

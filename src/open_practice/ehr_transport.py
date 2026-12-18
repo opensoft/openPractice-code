@@ -1,5 +1,6 @@
 """One installed Frappe peer per site. Configuration is server-owned, never request-derived."""
 
+import re
 from base64 import b64decode, b64encode
 from urllib.parse import urlsplit
 
@@ -35,8 +36,18 @@ def link_for(cfg, encounter):
     return matches[0]
 
 
+def require_link_version(cfg, uid, version, supported):
+    """Check the configured link and version before locking or decoding a receipt."""
+    check(isinstance(uid, str) and uid in cfg["links"], "binding_required")
+    check(isinstance(version, str), "schema_invalid")
+    check(re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version), "schema_invalid")
+    major = version.partition(".")[0]
+    check(any(v.partition(".")[0] == major for v in supported), "unsupported_major_version")
+    check(version in supported, "schema_invalid")
+
+
 def channel(cfg, uid, version, *, dispatching=False):
-    check(version in PINS and uid in cfg["links"], "binding_required")
+    require_link_version(cfg, uid, version, PINS)
     link = cfg["links"][uid]
     check(link["billing_access"] in ("active", "revoked", "superseded", "paused"), "not_authorized")
 

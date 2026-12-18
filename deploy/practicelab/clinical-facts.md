@@ -26,6 +26,88 @@ The initial QA run on December 12, 2026 used openPractice-code `9c9faa5` and ope
 
 The adapter suite uses a synthetic clinician source. The separate installed-site exercise below covers native billing, the outbox and cutover controls. Neither test grants permission to enable real clinical traffic. Qualify identity bindings, storage, retention, payload limits and recovery in the target environment before activation.
 
+## Manual charges on a signed test link (EB-17)
+
+The practice operator turns on `open_practice_manual_charge_entry = "linked"`
+only on the synthetic test site. Under the verified link, map each exact
+encounter from `encounters` in `billing_visits`. Use an explicit date from
+the authorized appointment. Never infer a visit from a day or patient alone.
+
+```json
+{
+  "billing_visits": {
+    "synthetic-encounter-1": {
+      "appointment_id": "visit-synthetic-1",
+      "service_date": "2026-11-20",
+      "practice_id": "practice-synthetic",
+      "office_id": "office-synthetic",
+      "patient_id": "patient-synthetic"
+    }
+  }
+}
+```
+
+These are private practice-side test identifiers. No change to either wire
+contract is required. On an unbooked test site without a registry, use only
+`service_date` under the exact encounter and enter that reference on the
+manual case. Keep the verified subscriber and encounter on the same link.
+
+On a wrapped registry visit, **Prepare flu test claim** checks support on
+demand. The list makes no chart calls. A signed negative capability opens an
+empty manual draft. Enter codes from clinician-signed documentation and
+confirm finality before saving charges. Each save and approval checks the
+capability again. A positive result routes a new visit to the signed chart
+and leaves service lines for the biller. Lack of diagnoses, a timeout, or
+an unsigned response never enables manual entry. Approved manual evidence
+remains manual after a capability change.
+
+## Staff review of a signed correction (EB-15)
+
+Migrate the practice site before accepting signed corrections. The receipt and
+its exact superseded and replacement pointer hashes are stored together.
+Earlier receipts have no verified pointer index. Never infer one from a
+diagnosis comparison or the general hold status.
+
+For a linked test case, the practice designates a reviewer in the server-side
+link's `claim_review` object with `practice_id`, `office_id` and `roster_id`.
+The roster must have current `patient.read` and `billing.claim.review` grants
+for that office. The reviewer also needs the normal billing roles, site
+operator permission and access to this uploaded case and its frozen pair.
+When a registry subscriber is bound, the office and practice must match it.
+Missing authority keeps the action closed.
+
+Use **Review clinical change** on the uploaded case, select **Request correction**
+and confirm. **Claim follow-up** on the batch shows the submitted diagnoses
+for the recorded request. This creates staff work only. It sends nothing,
+offers no void for a correction and never changes the submitted file.
+A signed correction requires an active link. On an ended link, only an
+explicit historical withdrawal entitlement permits local review of an
+accepted withdrawal. A paused link denies both. No chart read is made.
+A withdrawal of a fact on this submission
+takes precedence over an undecided correction. Staff may then request either
+a correction or a void. A later event never replaces a recorded decision.
+The original signed receipt and matching withdrawn pointer remain necessary
+even after the sender and receiver retire the replay response. Migrate before
+enabling this feature. Unindexed historical holds require separate review.
+
+## Private integration exceptions (EB-15, F-2 proposed)
+
+On the practice site only, bind `ehr_exchange.exception_scope` to the configured
+`tenant`, the `practice` issuer and the corresponding `registry_practice` ID.
+Use the same tenant and issuer values as the pair. Never reuse a ledger tenant
+for another practice. Without this binding the view is closed. The receiver
+continues to count independently of the operator assignment.
+
+Give exactly one active human Registry Roster Binding in that practice an
+active practice-wide `billing.integration.operate` grant (no office). Send
+that person the private path `/integration-exceptions`. A billing signer,
+office grant or service account alone gives no access. To transfer access,
+retire the previous grant and activate its replacement in one transaction.
+Conflicting assignees block disclosure. The page rechecks access on every
+read and shows only the stored period and count. Check the publisher's
+admitted codes if exceptions appear. This does not adopt a reporting period,
+change admission or enable any external traffic.
+
 ## Frappe site connection
 
 This integration is opt-in. With no `ehr_exchange` settings the background tasks do nothing. The site adapters require Frappe with MariaDB, its password encryption service, requests and cryptography with Ed25519 support. Configure only one ordered pair per site. Run the site migration after adding the binding so the site creates its own `ehr_*` tables. No clinical tables are shared. Keep the integration accounts, signing authority and billing staff separate.
@@ -60,6 +142,20 @@ A withdrawal can be accepted for transport while its clinical review is open. A 
 Use `withdraw` with `reason="entered_in_error"` only for a single current Condition or Procedure entered in error on an active link. All other withdrawals use `withdrawn`. Retain the same event and reason on retry. A partial withdrawal preserves the other signed facts. If it leaves a diagnosis rank gap, sign a corrected version with consecutive ranks before another billing read. A billing review checks the encounter, revision, accessible cases and evidence of portal transmission. Staff decide how to handle an affected submission.
 
 Patient-link revocations retry independently. The first revocation stores its effective end in Unix seconds. If a pre-existing row has no recorded time, reconcile it against historical evidence before relying on that date.
+
+## Retire a withdrawal reply
+
+Keep the full reply by default. Eight failures, a held row, elapsed time or a missing queue are insufficient. The openChart custodian verifies the exact scoped original message ID and sanitized binding in its own durable outbox, status `accepted`, acceptance time present, lease and envelope cleared, with no remaining retry, redrive or recovery obligation. The practice custodian compares the local receipt and retains the closure independently for recovery. Resolve uncertainty under the original ID before signing. A legacy inventory entry must also be closed as accepted in the current checkpoint.
+
+Both custodians sign the bytes `ehr-withdrawal-retirement-v1` followed by one NUL and canonical `ehr_wire.encode` of a record with exactly these fields.
+
+- `pair` is the existing admission pair digest. `ledger` is `site` (or `registry` for the separate isolated journal).
+- `event` is the canonical lowercase message UUID. `content` is the local sanitized comparison digest and `accepted` the verbatim UTC receipt timestamp.
+- `disposition` is `accepted_retry_and_redrive_closed`.
+
+Use the separate Ed25519 admission authorities. Never provide private keys to either application. A practice operator calls `open_practice.ehr_site.retire_withdrawal(event, signatures)` locally with only the two base64 signatures keyed by `chart` and `practice`. Commit the receipt and audit together or roll back on error. The signatures attest to the custodians’ checks. The receiver makes no remote queue query. Reconcile the independent retirement evidence and reapply missing retirements to a restored ledger before allowing traffic.
+
+An admitted equivalent retry then gets only `{"action":"outcome_retired"}`. An unexpected retry from an outstanding sender requires reconciliation. Never mark this code as a fresh acceptance. Keep the original receipt identity, sanitized comparison, acceptance time, clinical guards and billing review evidence. Never delete the acceptance row or reuse its identity.
 
 ## Isolated qualification
 

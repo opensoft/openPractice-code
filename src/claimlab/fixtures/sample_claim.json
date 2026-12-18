@@ -1,43 +1,43 @@
 {
   "submitter": {
-    "id": "SUBMITTER01",
-    "name": "Demo Clinic",
-    "contact": "Billing Contact",
-    "phone": "7875550100"
+    "id": "CLAIMLABTEST",
+    "name": "ClaimLab Demo",
+    "contact": "Test Contact",
+    "phone": "3035550100"
   },
   "receiver": {
-    "id": "RECEIVERID",
-    "name": "Novitas Solutions"
+    "id": "DEMORECEIVER",
+    "name": "Demo Receiver"
   },
   "billing_provider": {
-    "name": "Demo Clinic",
-    "npi": "1234567893",
-    "address": "100 Main St",
-    "city": "San Juan",
-    "state": "PR",
-    "zip": "00901",
-    "tax_id": "123456789"
+    "name": "ClaimLab Demo Pharmacy",
+    "npi": "0000000000",
+    "tax_id": "000000000",
+    "address": "1 Example Way",
+    "city": "Denver",
+    "state": "CO",
+    "zip": "802020000"
   },
   "claims": [
     {
       "patient": {
-        "last": "Doe",
-        "first": "Jane",
-        "member_id": "1EG4TE5MK73",
-        "address": "1 Example Ave",
-        "city": "San Juan",
-        "state": "PR",
-        "zip": "00901",
-        "dob": "19450101",
-        "sex": "F"
+        "first": "DEMO-TAYLOR",
+        "last": "DEMO",
+        "dob": "19600101",
+        "member_id": "SYNTH00001",
+        "address": "2 Example Way",
+        "city": "Denver",
+        "state": "CO",
+        "zip": "80202",
+        "sex": "U"
       },
       "payer": {
-        "name": "Medicare Part B",
-        "id": "12345",
+        "name": "Demo Payer",
+        "id": "DEMO01",
         "filing": "MB"
       },
       "claim": {
-        "id": "PATIENT001",
+        "id": "DEMO-CLI-01",
         "pos": "11",
         "diagnoses": [
           "E11.9"

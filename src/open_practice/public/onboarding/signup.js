@@ -164,9 +164,21 @@ if (join) {
 
   function showInvitation() {
     let fragment = location.hash;
-    if (!fragment) {
-      try { fragment = sessionStorage.getItem(storageKey) || ""; } catch {}
+    try {
+      const stored = sessionStorage.getItem(storageKey);
+      sessionStorage.removeItem(storageKey);
+      sessionStorage.removeItem("openpractice-login-email");
+      if (!fragment && stored) {
+        const {value, expires} = JSON.parse(stored);
+        if (typeof value === "string" && Number.isFinite(expires) && expires > Date.now()) {
+          fragment = value;
+        }
+      }
+    } catch {
+      // A fresh invitation link also works with session storage disabled.
     }
+    signIn.onclick = null;
+    signIn.hidden = true;
     const match = invitationPattern.exec(fragment);
     if (!match) return;
     if (location.hash) history.replaceState(null, "", location.pathname);
@@ -188,12 +200,17 @@ if (join) {
         location.assign(next.location);
         return;
       }
-      try {
-        sessionStorage.setItem(storageKey, "#join=" + token);
-        sessionStorage.setItem("openpractice-login-email", result.email);
-      } catch {
-        notice.textContent = "Sign in with your invited account, then reopen the invitation email.";
-      }
+      // Store the password handoff only when the user follows the sign-in link.
+      signIn.onclick = () => {
+        try {
+          sessionStorage.setItem(storageKey, JSON.stringify({
+            value: "#join=" + token, expires: Date.now() + 5 * 60 * 1000,
+          }));
+          sessionStorage.setItem("openpractice-login-email", result.email);
+        } catch {
+          notice.textContent = "Sign in with your invited account, then reopen the invitation email.";
+        }
+      };
       join.hidden = true;
       signIn.hidden = false;
       return;

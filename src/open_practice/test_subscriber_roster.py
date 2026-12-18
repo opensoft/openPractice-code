@@ -3,8 +3,11 @@
 import csv
 import io
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
 from hashlib import sha256
+from types import MappingProxyType
 
 
 SUBSCRIBER_REF = re.compile(r"BILLING-TEST-([0-9]{6})")
@@ -19,11 +22,16 @@ ROSTER_COLUMNS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ApprovedSyntheticRoster:
     approval_reference: str
     sha256: str
-    subscribers: dict[str, dict[str, str]]
+    subscribers: Mapping[str, Mapping[str, str]] = field(repr=False)
+
+    def __post_init__(self):
+        # Keep the parsed CSV rows fixed under their approval digest until the batch is frozen.
+        rows = {ref: MappingProxyType(dict(row)) for ref, row in self.subscribers.items()}
+        object.__setattr__(self, "subscribers", MappingProxyType(rows))
 
     def get_subscriber(self, subscriber_ref):
         if subscriber_ref not in self.subscribers:
@@ -63,14 +71,34 @@ def load_approved_synthetic_roster(path, approval_reference):
     return ApprovedSyntheticRoster(approval_reference, sha256(raw).hexdigest(), subscribers)
 
 
+class RehearsalRoster(Enum):
+    """Only the isolated synthetic journal can resume a previous edition."""
+
+    ORIGINAL = "original"
+    MARKED = "marked"
+
+    def get_subscriber(self, subscriber_ref):
+        row = _rehearsal_row(subscriber_ref)
+        if self is RehearsalRoster.ORIGINAL:
+            row["patient_last_name"] = row["patient_last_name"].removeprefix("DEMO-")
+        return row
+
+
+CURRENT = RehearsalRoster.MARKED
+
+
 def get_test_subscriber(subscriber_ref):
+    return CURRENT.get_subscriber(subscriber_ref)
+
+
+def _rehearsal_row(subscriber_ref):
     match = SUBSCRIBER_REF.fullmatch(subscriber_ref or "")
     if not match or not 1 <= int(match.group(1)) <= 25:
         raise ValueError("The charting handoff has no matching billing subscriber.")
     number = match.group(1)
     return {
         "patient_first_name": "EXAMPLE",
-        "patient_last_name": f"PATIENT{int(number)}",
+        "patient_last_name": f"DEMO-PATIENT{int(number)}",
         "date_of_birth": "1950-01-01",
         "administrative_sex": "F",
         "address": "20 EXAMPLE AVE",

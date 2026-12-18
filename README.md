@@ -117,9 +117,11 @@ bench --site test.localhost install-app open_practice
 ```
 
 1. Set up **OpenPractice EDI Settings** as a System Manager. Use the enrolled
-   JH submitter ID, provider identifiers and a range of unused
-   interchange control numbers. The settings form requires the first number
-   in that range. Keep portal sign-in credentials in Novitasphere.
+   JH submitter ID and provider identifiers. Set the first unused interchange
+   control number for the disposable site. If the submitter reserves a
+   numbered range for this test, enter its inclusive last number too. Each
+   released batch uses the next available number in that range. Keep portal
+   sign-in credentials in Novitasphere.
 2. Assign **OpenPractice Test Biller** to the biller. Start an **OpenPractice
    Billing Case** using a chart encounter reference from
    `OC-MOCK-000001` through `OC-MOCK-000025`. The mock openChart adapter reads
@@ -136,12 +138,443 @@ bench --site test.localhost install-app open_practice
    Colorado Part B receiver and payer ID `04112` and test flag `T`. Follow the
    enrollment instructions for the size and composition of the test batch.
 4. Use the enrolled test account to upload the file in **Novitasphere →
-   Claim Submission/ERA**. Record the transmission reference and results of the
-   matching **999** and **277CA** on the released batch. The transmission
-   reference is kept with that submission's release digest. `Accepted`
-   requires acceptance at both levels.
+   Claim Submission/ERA**. A biller with **OpenPractice Billing Evidence**
+   saves the portal transmission reference on the released batch and uses
+   **Import Novitas acknowledgment** to import the original **999** first
+   and then the original **277CA**. The import checks each report against the
+   frozen export, retains its original bytes in restricted evidence, and
+   records both digests with the transmission reference. A 999 can advance
+   to the 277CA stage when its file result is accepted. The batch shows
+   `Accepted` once every submitted claim has a matching acceptance in the
+   277CA. This is a front-end claim acknowledgment.
+
+   Any rejection marks the batch **Rejected**. Open **277CA claim results**
+   on the saved batch to see which cases passed and which need review.
+   A transaction or provider rejection is shown at its own level. Opening
+   a result sends nothing and records no payment. A biller needs both test
+   billing and evidence access, including access to the frozen offices.
+   Each read verifies the frozen file, upload reference, 999 and 277CA.
+   The original reports stay restricted.
+   Desk checks every frozen office before listing or opening a registry
+   submission. With both roles, a biller can follow a released case link
+   after the original roster is removed. The visit must still match the
+   approved patient binding and the biller must retain office access.
+   Preparing or releasing another registry case requires a current mapping.
+
+   The view matches each claim trace to the original billing case. An
+   accepted case shows its [payer claim number](https://x12.org/resources/requests-for-interpretation/rfi-1808-835-and-277ca-tracking)
+   from a single 2200D `REF*1K` with one to 50 letters or digits. Missing,
+   ambiguous or unsupported numbers display as **Unavailable**. Never substitute the
+   transmission reference or case name.
+
+   If Novitas returns a TA1 interchange rejection, import the original TA1
+   with the same action. Desk records the rejection code against the frozen
+   export and shows **Not generated** for the 999 and 277CA. [Novitas TA1
+   guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00004762)
 
 [Novitas JH 837P companion guide](https://www.novitas-solutions.com/webcenter/content/conn/UCM_Repository/uuid/dDocName%3A00198701) · [Novitasphere upload instructions](https://www.novitas-solutions.com/webcenter/portal/MedicareJL/pagebyid?contentId=00027493)
+
+For a registry-linked PracticeLab flu test, book and wrap an in-person session for a patient
+with an explicit synthetic subscriber link. Select **Prepare flu test claim** in the registry
+session desk. The saved draft can be reopened from the same session. A biller reviews the
+mock diagnosis and service line, verifies coverage, and selects the approved place of service
+before submitting the case.
+
+Wrap-up records the end of the administrative workflow. On both test desks, a biller
+sees **Waiting on clinical documentation** if the linked mock chart is unsigned.
+**Check documentation** reads the chart again. The server also checks the signature
+when preparing charges, even if the desk previously showed a signed result.
+
+On a disposable Novitas test site, set `open_practice_mock_unsigned_encounters` to a
+list of synthetic encounter references to exercise the hold. Set
+`open_practice_test_filing_deadlines` to a map from synthetic appointment IDs to
+payer-supplied timestamps with seconds and a UTC offset, such as
+`2026-12-03T15:00:00-07:00`. Use only synthetic identifiers. Missing or invalid
+deadlines display as unavailable. The countdown never releases a hold or sets a
+filing policy. Remove the fixture reference to simulate a newly signed chart.
+
+#### Compare synthetic patients before linking
+
+The isolated staff preview uses an in-process openChart double and a temporary
+SQLite journal. It has no live registry route. Use synthetic fixtures only.
+Staff choose an existing openChart ID or explicitly create a clinical patient.
+For an existing record they compare name, date of birth and administrative sex,
+then confirm. A matching name and date alone cannot create a link.
+
+Use the same spec checkout and clinical schema as the signed-visit checks below.
+Set `RATIFIED_PATIENT_LINK_SCHEMA` to the absolute path of the adjacent
+`openpractice-ehr-patient-link-1.0.schema.json`. Both files are byte-identical
+at `748903b` and `fb20b27`. With the registry QA dependencies, Chromium and the
+pinned Flutter SDK installed, run from the repository root.
+
+```sh
+export PYTHONPATH="$PWD/src"
+python -m unittest discover -s tests/registry -p test_ehr_link.py
+(
+  cd apps/registry_staff
+  flutter test --no-pub test/ehr_link_test.dart
+  flutter build web --release --no-pub --pwa-strategy=none --no-web-resources-cdn \
+    --base-href /assets/open_practice/registry_staff/ \
+    --target test/ehr_link_preview.dart --output build/ehr-link-preview
+)
+python tests/registry/browser_ehr_link.py
+```
+
+The browser intercepts every request. The synthetic registrar has both
+`patient.read` and `patient.ehr.link`. Confirmation uses a five-minute ticket
+bound to the actor, office, practice, EHR route and both displayed records.
+A lost reply can be retried with the same valid ticket and unchanged records.
+If the clinical side acted and the ticket expires or the records change, the
+approval alone never enables billing. Reconciliation across that boundary and
+the live integration still need acceptance.
+
+#### Check identity reviews and revocations locally
+
+Use the synthetic patient-link prerequisites above and run
+`python -m unittest discover -s tests/registry -p test_ehr_review.py`.
+The registrar needs a separate `patient.ehr.review` grant for local decisions.
+The system that opens the conflict owns its resolution. A second patient
+claiming the same EHR reference cannot be confirmed on either side. Either
+system can revoke independently. The registry saves the decision, coded audit
+event and queued notice in one transaction, then checks the link again on
+delivery. An expired or misdirected decision cannot restore billing access.
+
+Tests cover lost responses, temporary peer outages, an actual two-connection
+SQLite race, and suspension when the peer holds a dispatched date-of-birth
+change. The review tests supply dispatch metadata. The publication tests
+below start with real registry projections and a synthetic peer.
+
+#### Check demographic publication locally
+
+With the same prerequisites, run these tests from the repository root.
+
+```sh
+python -m unittest discover -s tests/registry -p test_ehr_publication.py
+(cd apps/registry_staff && flutter test --no-pub test/ehr_publication_test.dart)
+```
+
+The Chromium command above also exercises the patient record. At phone and
+desktop widths, it checks that a held update, a rejection and a delivery that
+ran out of retries are still visible after reload.
+
+In the isolated EB-06 and EB-07 harness, a trusted registry edit advances the
+patient version and queues an encrypted snapshot per active link in the same
+transaction. The publisher requires a dated contact and privacy lookup.
+Conflicting alternate destinations and unsupported address types create
+staff work. A separate worker reads a bounded batch for one EHR, checks
+the link again at dispatch and retries with the original message ID.
+The synthetic policy allows three attempts with 30-second worker leases.
+No delivery takes place during an edit.
+
+SQLite supplies the journal and the browser intercepts the patient read.
+The fixture key lasts for the trial, including database reopen. Durable key
+custody, a Frappe adapter, scheduled date changes, a running worker and live
+EHR acceptance remain open. There is no public method or live EHR credential
+in this test.
+
+#### Schedule registry changes on a native site
+
+The native registry checks dated contacts, confidential communications and
+administrative status once each practice day. Install or migrate the practice
+site with its EHR exchange configured so the link index and cron hook are
+present. Keep the existing site journal key stable and separate from the
+transport and link keys. Set `registry_ehr_calendar_owners` in the site's
+private configuration only for offices opting in. This synthetic example
+assigns blocked work to an active human roster entry with patient read access.
+
+```json
+{
+  "registry_ehr_calendar_owners": {
+    "practice-example": {"office-example": "roster-example"}
+  }
+}
+```
+
+With the Frappe scheduler enabled, `open_practice.registry.ehr_calendar.publish_due`
+runs every minute. Each pass indexes up to 64 legacy links and checks up to
+64 due links in configured offices. A backlog can take several passes. The next
+check follows local midnight, including daylight saving changes. The integration
+queues a sealed snapshot only when a version needs publication. During identity
+review it records the version locally. Missing or ambiguous destinations block
+unsafe updates. A `baseline_unavailable` alert means prior comparison evidence
+could not be verified. Restore the original evidence before retrying.
+
+The scheduler only writes local work. The separately operated `SiteDelivery`
+worker requires an admitted peer and an explicit retry policy. The native
+synthetic site test exercises this path with a chart double. No live exchange
+or credentials are required.
+
+#### Resume demographic delivery after a review
+
+Use the same synthetic setup and run
+`python -m unittest discover -s tests/registry -p test_ehr_resumption.py`.
+The EB-08 cases use the same registry journal as the publication tests.
+An EHR reviewer compares a specific version. If another edit arrives before
+confirmation, the reviewed version applies first. The registry queues its
+current snapshot once if the applied version is missing or older. A changed
+date of birth goes through review again. Revocation cancels queued updates.
+
+After a rejected date of birth, staff can correct the date or explicitly
+request another review of the displayed value. In the local trial, correction
+uses `patient.update`. Reassertion also requires `patient.ehr.review`.
+The registry checks both grants, the link, the review and the current patient
+version. It reads the snapshot itself. The intercepted browser checks cancel,
+a concurrent edit, reload and the new review at both widths.
+
+This is an isolated contract rehearsal. The EHR comparison and receipt
+handling use synthetic stores. The link-only test journal cannot resume a
+registry hold. Use the publisher's review service for registry-backed links.
+
+#### Review a proposed EHR correction locally
+
+Use the synthetic patient-link setup above and run these commands.
+
+```sh
+python -m unittest discover -s tests/registry -p test_ehr_corrections.py
+(cd apps/registry_staff && flutter test --no-pub test/ehr_corrections_test.dart)
+```
+
+For EB-09 the receiving registry acknowledges a proposed name or birth date
+and assigns it to a registrar. The registrar needs both `patient.ehr.review`
+and `patient.update`, and cannot review their own record. An identity hold
+hides the values and blocks both decisions. The clock keeps running. The
+fixture advances it by a day and runs the escalation worker explicitly so
+the cover and controller can see the overdue work. A revoked or superseded
+link closes pending requests locally without a resolution message.
+
+The intercepted Chromium test compares the current and proposed values,
+cancels a decision, rejects a stale comparison and verifies both approval and
+a coded decline after reload. Approval updates the shared party, advances the
+patient version and queues the update and resolution together. Only the
+originating EHR receives the request ID. A decline leaves the patient unchanged.
+
+The Chromium case uses an intercepted API. For the native site case, run
+`tests/registry/site_ehr_link.py` on a disposable bench as described above.
+Migrate the site with EHR exchange enabled to create the correction journal.
+Set `registry_ehr_corrections` in site configuration, keyed by practice ID
+and then office ID, with `owner`, `cover` and `controller` roster binding IDs
+and a positive integer `due_seconds` (default 86400). Configure human staff
+with read, update and EHR review grants for the office. Work keeps the
+assignment and deadline captured at receipt. The minute job raises up to
+100 due items per office per pass, including items awaiting identity review.
+
+An integration supplies the admitted peer and access to
+`registry.ehr_correction_site.receive`. Staff decide using a fresh comparison
+from the patient record. Approval and coded decline both queue a sealed
+resolution. The same integration runs `SiteDelivery.resolutions.drain(limit=...)`
+separately from the demographic queue. Supply the office route, journal key,
+follow-up roster, attempt limit and admitted peer with `access` and `accept`.
+Only the worker sends a decision. Every attempt checks the link, subject and
+signed decision again. A new hold pauses retries. Revocation suppresses
+outstanding decisions. A crashed worker's lease expires after 30 seconds.
+A retry reuses the saved envelope. An exhausted attempt becomes roster-owned
+work. The integration reads open message IDs and their assigned roster IDs
+with `SiteDelivery.resolutions.follow_up()`. A blocked record is deferred
+for repair without rewriting its sealed evidence. A late authenticated `message.ack` can settle a dispatched decision via
+`SiteDelivery.resolutions.acknowledge`. The synthetic site test exercises
+these integration methods with a simulated peer. Native peer transport and a
+browser against this site still need separate verification.
+
+#### Check EHR version admission and rejection privacy
+
+With both pinned 1.0 schemas configured, run
+`python -m unittest discover -s tests/registry -p test_ehr_boundary.py`.
+Use the patient-link setup above and the clinical-facts path below.
+
+The isolated registry and clinical reader both require a matching contract,
+version and schema digest for the authenticated peer. For a malformed
+correction, a trusted link with usable identifiers gets a rejected
+`correction.ack`. The acknowledgment uses the saved subject, the original
+message and request references, and a coded reason. The diagnostic contains
+only the message ID, link ID and reason. An invalid proposal creates no work
+and is never saved. If the return route cannot be verified, there is no
+acknowledgment. Transport timeouts remain retryable without exposing peer text.
+
+The shared-site test denies access to Frappe database methods during synthetic
+contract calls. This checks the local adapters. A real shared Frappe deployment
+and the openChart peer still require separate verification.
+
+#### Enter a manual charge in a synthetic test practice
+
+Manual entry is disabled by default. Use a test site with
+`open_practice_novitas_test` set to `1` and choose one explicit value for
+`open_practice_manual_charge_entry`.
+
+- `unlinked` uses a synthetic superbill with no EHR. Omit the mock clinical
+  facts, inactive link and unsigned encounter settings.
+- `linked` uses the signed-visit configuration below. Only a verified
+  `billable_facts_supported: false` response on an active link qualifies.
+  A timeout, a missing schema, a revoked link or an empty result cannot
+  authorize manual entry. Known unsigned visits remain on hold.
+
+On a standalone rehearsal site, sign in as a named **OpenPractice Test Biller**.
+Create an **OpenPractice Billing Case** and select **Manual**. Use visit
+`SB-0001` for the unlinked example or `OC-MOCK-FLU-000001` for the linked
+example, subscriber `BILLING-TEST-000001` and date `2026-11-20`. On a configured
+registry test site, open **Enter charges manually** from the wrapped in-person
+session instead. It supplies the visit, subscriber and date and leaves the
+diagnoses and lines blank.
+
+For this synthetic fixture, confirm final signed documentation, enter `Z23`
+and add one `G0008` line for $25.00 with one unit and diagnosis pointer `1`.
+Use POS `60` for this rehearsal only. Verify test coverage, save the charge,
+submit the case and release a test claim batch. No portal upload is involved.
+
+The server records the biller, UTC entry time and reason on the manual charge.
+Changing coverage alone preserves the coder. The restricted snapshot holds
+the entry provenance and the redacted record holds its digest. An authorized
+reviewer can reproduce the frozen bytes. Manual charges have no signed chart
+revision to compare. The filing exception has its own synthetic rehearsal below.
+
+Set `RATIFIED_CLINICAL_FACTS_SCHEMA` as described below. From the repository
+root with `src` on `PYTHONPATH`, run the following checks.
+
+```sh
+python -m unittest discover -s tests/registry -p 'test_manual*.py'
+python -m unittest discover -s tests/registry -p 'test_documentation.py'
+node --test tests/registry/coverage_review.test.cjs
+(cd apps/registry_staff && flutter test test/registration_test.dart)
+```
+
+#### Exercise clinical changes after billing
+
+The isolated EB-15 test links a synthetic patient, reads a signed mock
+openChart visit and uses the versioned Encounter, Condition and Procedure
+references to follow a charge in either direction. A named reviewer can look
+up one line's original references. The journal audits that lookup. A
+withdrawal can find every affected charge without asking for another read.
+
+A current, independently resolved billing grant for the historical link
+permits a pointer-only withdrawal after revocation or supersession. The
+receiver checks the issuer, practice, office, subject, operation and pinned
+clinical-facts 1.0 digest before looking up an earlier result. A repeated
+delivery returns its recorded outcome. An unknown withdrawal reason becomes
+`withdrawn` before fingerprinting. Only the designated integration operator
+can see the test installation's aggregate totals by UTC date.
+
+The SQLite fixture puts an unfinished charge on hold and assigns the work
+to a roster member. A submitted claim offers **Correct** for a versioned
+correction or **Correct** and **Void** for a withdrawal. A staff choice
+records a follow-up request. It does not send a replacement or void, change
+the frozen claim, or replace its simulated upload and acknowledgment evidence.
+
+Use the same absolute `RATIFIED_PATIENT_LINK_SCHEMA` and
+`RATIFIED_CLINICAL_FACTS_SCHEMA` paths as the link and signed-visit checks.
+From the code root with `src` on `PYTHONPATH`, run
+
+```sh
+python -m unittest discover -s tests/registry -p test_clinical_changes.py
+python -m unittest discover -s tests/registry -p test_clinical_release.py
+python -m unittest discover -s tests/registry -p test_claim_follow_up.py
+node --test tests/registry/coverage_review.test.cjs
+```
+
+The second suite drives the Billing Case and Claim Batch controllers with
+synthetic Frappe documents. A saved case binds the current link, signed
+revision and charge lines to the journal. The batch checks every binding
+under the same withdrawal lock as the receiver before freezing the pair.
+The first download, repeat downloads before upload and the first recorded
+portal reference all recheck the hold. A missing journal or incomplete line
+history stops release. The manual and unlinked paths use their existing rules.
+
+On a saved case, a biller with evidence access and an assigned registry
+review can choose **Review clinical change**. A held case offers no action.
+After a recorded transmission, the biller can request follow-up without
+changing the file or either acknowledgment. The test revokes the chart link
+and checks that reconstruction still works without another chart read.
+
+For a recorded transmission, choose **Request correction** or **Request
+void** on the Billing Case, as offered. Open **Claim follow-up** on the
+original Claim Batch to see your assigned requests. Each row shows when
+the biller acted, the EHR change and the diagnoses as submitted. Use
+**Open billing case** and **Compare diagnoses** to check the latest signed
+chart separately. An ended link allows historical review only.
+
+The journal records the decision and separate claim work together. Retrying
+the same request reuses that work. A conflicting choice is refused. The
+controller checks the original case, encounter, snapshot, file digest and
+transmission reference, and verifies any saved acknowledgment reports.
+The queue contains no subscriber details or copies of clinical facts.
+
+This is a review queue. The portal reference and file digest identify our
+submission. Neither supplies a payer claim control number. The action
+creates no replacement or void claim, makes no posting and sends nothing.
+Historical submissions without the original journal evidence cannot
+acquire a new request through this flow.
+
+Only the isolated test harness sets `open_practice_mock_clinical_review`
+and binds the request to a synthetic journal. It uses the rehearsal roster.
+The SQLite journal and Frappe doubles do not prove atomic persistence across
+a real site transaction. A downloaded file with uncertain transmission
+status still needs a policy decision. Hosted delivery, site migration,
+clinical-facts 2.0 adoption and payer acceptance remain pending.
+
+#### Exercise identity review at the filing threshold
+
+The EB-17 and EB-18 test starts with a synthetic visit held for identity review.
+When the filing threshold arrives, a named staff member must attest that they
+verified identity and that the visit documentation is final and signed. The
+biller then enters the charges manually. The link remains under review. A
+separate hold still blocks release.
+
+The local staff inbox shows the tier 3 cancellation deadline. The scheduler
+can freeze one test 837P only after the full cancellation window has elapsed,
+while the filing deadline is still in the future. The temporary SQLite journal
+keeps encrypted decisions, work versions and the restricted snapshot separate
+from the redacted submission. An authorized reader can reconstruct the exact
+bytes even if the live filing policy changes.
+
+The fixture uses 14 calendar days in Denver, a 30-minute window and either
+`photo_id` or `two_identifiers` as the verification basis. These are test
+inputs. There is no agent opt-in, hosted inbox, worker or transmission in
+this rehearsal. The 999 and 277CA responses are simulated.
+
+Set `RATIFIED_PATIENT_LINK_SCHEMA` to the patient-link 1.0 schema and
+`OPENPRACTICE_TEST_THREAD_SCHEMA` to the absolute path of
+`openspec/changes/define-revenue-cycle-core/contracts/openpractice-thread-1.0.schema.json`
+from the openPractice-spec draft at `1f9afb0fa6bdbf007f0c229294515012be8c52b5`.
+The draft is a test input only. With `src` on `PYTHONPATH`, run
+
+```sh
+python -m unittest discover -s tests/registry -p test_filing_review.py
+```
+
+#### Exercise the signed-visit contract locally
+
+The existing standalone fixtures work without an EHR. For the isolated EB-13
+rehearsal, use the clinical-facts 1.0 schema from
+`openPractice-spec/openspec/changes/define-mvp-practice-foundation/contracts/`
+at `fb20b27`. Set `RATIFIED_CLINICAL_FACTS_SCHEMA` to the absolute path of
+`openpractice-ehr-clinical-facts-1.0.schema.json`. With the test dependencies
+installed and `src` on `PYTHONPATH`, run the following from the code checkout.
+
+```sh
+python -m unittest open_practice.tests.test_clinical_handoff
+python -m unittest discover -s tests/registry -p test_documentation.py
+```
+
+For a disposable Novitas test site with the schema mounted read-only and the
+test dependencies available, set the following in the site configuration.
+
+```json
+{
+  "open_practice_mock_clinical_facts": {
+    "schema_path": "/fixtures/openpractice-ehr-clinical-facts-1.0.schema.json",
+    "billable_facts_supported": false
+  }
+}
+```
+
+With `false` and manual entry disabled, the desk reports that the linked chart
+cannot supply billing details.
+No chart read or automatic charge follows. Set the flag to `true` only to exercise
+the simulated signed-visit path. The mock supplies the billing session, capability,
+a single Encounter pointer and fresh facts. The flu fixture supplies one synthetic
+G0008 procedure and Z23. Switching between a static diagnosis-only fixture and a
+procedure-bearing response requires reviewing the draft again. Frozen claims retain
+their original bytes. To simulate a revoked link, put its synthetic link ID in
+`open_practice_mock_inactive_links`. Invalid configuration, missing schema bytes
+or a different digest stop the configured exchange. This test uses a mock peer and local billing session.
 
 The charting system owns the visit, clinical intake and signed diagnosis.
 openChart is the preferred integration and the example in this test slice.
@@ -208,16 +641,48 @@ different dates, diagnoses or services, align the fixture and billing lines
 with those instructions before releasing the batch.
 
 ```sh
-bench --site test.localhost set-config open_practice_novitas_roster_approval YOUR-EDI-CASE-REFERENCE
+bench --site test.localhost set-config -p open_practice_novitas_roster_approval \
+  '{"reference":"YOUR-EDI-CASE-REFERENCE","sha256":"APPROVED-CSV-SHA256"}'
 bench --site test.localhost set-config open_practice_novitas_roster_mode approved-synthetic
 ```
 
+Use the lowercase SHA-256 of the exact CSV authorized under the payer
+reference. Record the reference and digest together. If a site has an older
+reference-only setting, confirm the approved CSV before updating the setting
+for new work.
+
 The default `rehearsal` mode uses the built-in `SYNTH…` member IDs for local
-tests. In `approved-synthetic` mode, case approval requires a matching row
-and batch release requires the roster digest recorded at approval. Keep the
-roster fixed through release. The frozen batch records the approval reference
-and digest. Reconstruction reads the frozen records even if the roster is
-later removed or replaced.
+tests. In `approved-synthetic` mode, the CSV must match the digest in the
+payer approval before staff can approve a case or release a batch. Release
+also checks the digest recorded on each approved case. When the payer approves
+a replacement roster, staff approve the affected cases against its new digest.
+The frozen batch records the approval reference and digest. Reconstruction
+reads the frozen records even if the live roster is later removed or replaced.
+
+### Registry coverage for a synthetic claim
+
+On a registry-linked test site, set `open_practice_novitas_payer_party` to the
+registry organization ID for the approved test payer in that practice. Apply
+the DocType migration before testing this workflow. The site must already
+have an approved synthetic roster and a scoped subscriber-to-patient mapping.
+Do not put a member number in the payer setting.
+
+For each service date the biller verifies the patient's primary coverage.
+The payer, self-subscriber and member ID must match. An inactive, missing or
+ambiguous primary stops approval. A legacy test fixture can use the roster
+alone only when it has no registry coverage history and no payer configured.
+
+If coverage changes before release, open the submitted Billing Case and
+select **Review coverage**. Check the registry for that service date before
+confirming. A corrected member ID also requires a newly approved roster.
+The confirmation names both changes when the roster has changed. A different
+patient binding, a stale review or a case that already belongs to a released
+batch cannot be reapproved.
+
+The restricted snapshot keeps the version used for each claim. The redacted
+record stores a digest of those references. The outbound file still uses
+the approved roster. Corrections leave released claims and their original
+coverage references intact.
 
 To compare field mappings, export the same test cases from PC-ACE and compare the
 two files with `python -m src.claimlab.x837p diff pcace.dat openpractice.837`.

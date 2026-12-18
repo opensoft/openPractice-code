@@ -1,6 +1,7 @@
 """Read the openHR scheduling projections over Frappe REST for AP-11."""
 
 import json
+from time import monotonic
 from http.client import HTTPException
 from datetime import datetime
 from urllib.error import HTTPError
@@ -36,7 +37,8 @@ class _NoRedirect(HTTPRedirectHandler):
 class FrappeClient:
     """Call a single Frappe origin with the caller's API token."""
 
-    def __init__(self, base_url, api_key, api_secret, *, timeout=10, site_name=None, allow_practicelab_qa=False):
+    def __init__(self, base_url, api_key, api_secret, *, timeout=10, total_timeout=None, site_name=None,
+                 allow_practicelab_qa=False):
         url = urlsplit(base_url)
         secure = url.scheme == "https" or (
             url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
@@ -54,7 +56,31 @@ class FrappeClient:
         if site_name:
             self._headers["X-Frappe-Site-Name"] = site_name
         self._timeout = timeout
+        self._deadline = monotonic() + total_timeout if total_timeout is not None else None
         self._opener = build_opener(_NoRedirect)
+
+    def _time_left(self):
+        if self._deadline is None:
+            return self._timeout
+        remaining = self._deadline - monotonic()
+        if remaining <= 0:
+            raise OpenHRError("The openHR read exceeded its time budget.")
+        return min(self._timeout, remaining)
+
+    def _response_json(self, response):
+        if self._deadline is None:
+            return json.load(response)
+        body = bytearray()
+        while True:
+            self._time_left()
+            part = response.read1(65536)
+            if not part:
+                break
+            body.extend(part)
+        self._time_left()
+        result = json.loads(body)
+        self._time_left()
+        return result
 
     def request(self, path, *, method="GET", values=None, response_key="data"):
         if not path.startswith("/api/"):
@@ -66,8 +92,8 @@ class FrappeClient:
             body = json.dumps(values).encode("utf-8")
         request = Request(self._url + path, data=body, method=method, headers=headers)
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
-                return json.load(response)[response_key]
+            with self._opener.open(request, timeout=self._time_left()) as response:
+                return self._response_json(response)[response_key]
         except HTTPError as error:
             with error:
                 raise FrappeHTTPError(error.code) from None
@@ -165,53 +191,80 @@ class OpenHRAdapter:
         if document.get("name") != request.correlation_id or any(document.get(k) != v for k, v in values.items()):
             raise OpenHRError("The coverage request reference is already bound to different requirements.")
 
-    def _submitted(self, doctype, scope_field, scope):
+    def _submitted_names(self, doctype, scope_field, scope):
         filters = [[scope_field, "=", scope], ["docstatus", "=", 1]]
-        documents = [self._client.get(doctype, name) for name in self._client.names(doctype, filters)]
-        names = set()
-        for position, doc in enumerate(documents, start=1):
+        return list(self._client.names(doctype, filters))
+
+    def _submitted(self, doctype, scope_field, scope):
+        documents = []
+        seen = set()
+        for position, name in enumerate(self._submitted_names(doctype, scope_field, scope), start=1):
+            doc = self._client.get(doctype, name)
             if (
-                doc["docstatus"] != 1 or doc[scope_field] != scope
-                or doc["sequence_number"] != position or doc["name"] in names
+                doc["docstatus"] != 1 or doc[scope_field] != scope or doc["sequence_number"] != position
+                or doc["name"] != name or name in seen
             ):
                 raise ValueError("The submitted evidence must form a continuous sequence for the requested scope.")
-            names.add(doc["name"])
+            documents.append(doc)
+            seen.add(name)
         return documents
+
+    def _require_current(self, doctype, scope_field, scope, expected_names):
+        # Submitted projections are immutable. Recheck their ordered IDs, including an empty feed.
+        if self._submitted_names(doctype, scope_field, scope) != expected_names:
+            raise OpenHRError("openHR staffing evidence changed during the read.")
 
     def get_staffing(self, roster_series: str) -> OpenHRStaffing:
         """Read one roster series and its latest reconciliation for the current revision."""
+        return self.get_staffing_batch((roster_series,))[0]
+
+    def get_staffing_batch(self, series: tuple[str, ...]) -> tuple[OpenHRStaffing, ...]:
+        """Verify the combined work dates against one consistent view of openHR."""
         try:
-            documents = self._submitted(ROSTER, "roster_series", roster_series)
-            if not documents:
-                raise OpenHRError("openHR has no published roster for this series.")
-            snapshots = []
-            for doc in documents:
-                rows = _json_array(doc, "assignments_json")
-                assignments = tuple(map(_assignment, rows))
-                snapshots.append(RosterSnapshot(
-                    doc["name"], datetime.fromisoformat(doc["recorded_at_iso"]), doc["modified_by"], doc["reason"], assignments,
-                ))
-            if snapshots != sorted(snapshots, key=lambda snapshot: snapshot.recorded_at):
-                raise ValueError("Roster timestamps must be in revision order.")
-            links = ()
-            if len(snapshots) > 1:
-                links = tuple(
-                    (row["coverage_request"], assignment)
-                    for row, assignment in zip(rows, assignments, strict=True)
-                    if row.get("coverage_request")
-                )
-            records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference)
-            attendance = None
-            if records:
-                record = records[-1]
-                exceptions = _json_array(record, "exceptions_json")
-                if any(not isinstance(reference, str) or not reference for reference in exceptions):
-                    raise ValueError("Attendance exceptions must be nonempty references.")
-                attendance = ApprovedAttendance(
-                    record["roster_revision"],
-                    tuple(map(_assignment, _json_array(record, "worked_intervals_json"))),
-                    tuple(exceptions),
-                )
-            return OpenHRStaffing(snapshots[0], tuple(snapshots[1:]), attendance, links)
+            reads = [self._read_staffing(key) for key in series]
+            # A change to an earlier day can otherwise hide a gap while we read
+            # an overnight shift. Bracket the whole batch, including empty feeds.
+            for key, staffing, roster_ids, attendance_ids in reversed(reads):
+                self._require_current(ATTENDANCE, "roster_revision", staffing.current.reference, attendance_ids)
+                self._require_current(ROSTER, "roster_series", key, roster_ids)
+            return tuple(staffing for _, staffing, _, _ in reads)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise OpenHRError("openHR returned invalid roster or approved attendance evidence.") from None
+
+    def _read_staffing(self, roster_series):
+        documents = self._submitted(ROSTER, "roster_series", roster_series)
+        if not documents:
+            raise OpenHRError("openHR has no published roster for this series.")
+        snapshots = []
+        for doc in documents:
+            rows = _json_array(doc, "assignments_json")
+            assignments = tuple(map(_assignment, rows))
+            snapshots.append(RosterSnapshot(
+                doc["name"], datetime.fromisoformat(doc["recorded_at_iso"]), doc["modified_by"], doc["reason"], assignments,
+            ))
+        if snapshots != sorted(snapshots, key=lambda snapshot: snapshot.recorded_at):
+            raise ValueError("Roster timestamps must be in revision order.")
+        links = ()
+        if len(snapshots) > 1:
+            links = tuple(
+                (row["coverage_request"], assignment)
+                for row, assignment in zip(rows, assignments, strict=True)
+                if row.get("coverage_request")
+            )
+        records = self._submitted(ATTENDANCE, "roster_revision", snapshots[-1].reference)
+        attendance = None
+        if records:
+            record = records[-1]
+            exceptions = _json_array(record, "exceptions_json")
+            if any(not isinstance(reference, str) or not reference for reference in exceptions):
+                raise ValueError("Attendance exceptions must be nonempty references.")
+            attendance = ApprovedAttendance(
+                record["roster_revision"],
+                tuple(map(_assignment, _json_array(record, "worked_intervals_json"))),
+                tuple(exceptions),
+            )
+        staffing = OpenHRStaffing(snapshots[0], tuple(snapshots[1:]), attendance, links)
+        # Keep only the IDs needed to recheck these immutable feeds across work dates.
+        roster_ids = [snapshot.reference for snapshot in snapshots]
+        attendance_ids = [record["name"] for record in records]
+        return roster_series, staffing, roster_ids, attendance_ids

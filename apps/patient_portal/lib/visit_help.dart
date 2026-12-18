@@ -45,6 +45,9 @@ class _VisitHelpState extends State<VisitHelp> {
     if (download == null || _state == _DownloadState.downloading) return;
     final generation = _downloadGeneration;
     setState(() => _state = _DownloadState.downloading);
+    // A fast repeat can finish in the same frame. Let the live region
+    // show the pending state before publishing the same outcome again.
+    final preparing = WidgetsBinding.instance.endOfFrame;
     var result = _DownloadState.started;
     try {
       final attachment = await download.load();
@@ -53,6 +56,7 @@ class _VisitHelpState extends State<VisitHelp> {
     } catch (_) {
       result = _DownloadState.failed;
     }
+    await preparing;
     if (mounted && generation == _downloadGeneration) {
       setState(() => _state = result);
     }
@@ -99,7 +103,8 @@ class _VisitHelpState extends State<VisitHelp> {
         if (widget.download != null) ...[
           OutlinedButton(
             // Keep keyboard focus while the download is in progress.
-            onPressed: _download,
+            // Keep the visible pending button inert until the result paints.
+            onPressed: _state == _DownloadState.downloading ? () {} : _download,
             child: const Text('Download calendar entry'),
           ),
           Semantics(liveRegion: true, child: Text(status)),

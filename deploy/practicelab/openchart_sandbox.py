@@ -65,8 +65,9 @@ def run(run_id, transport=post):
     finally:
         status, response = transport("/release", json.dumps({"releaseToken": lease["releaseToken"]}).encode())
         proof = json.loads(response)
-        require(status == 200 and proof == dict(databaseRemoved=True, databaseUserRemoved=True,
-                                                siteDirectoryRemoved=True), "release")
+        expected = {"databaseRemoved", "databaseUserRemoved", "siteDirectoryRemoved"}
+        require(status == 200 and isinstance(proof, dict) and proof.keys() == expected
+                and all(value is True for value in proof.values()), "release")
     require(transport("/billing", stale)[0] == 410, "post-release read")
     return dict(run=run_id, fixture=request["fixture"], version=version, created=True, capability=True,
                 apps=lease["apps"], databaseVersion=lease["database"],

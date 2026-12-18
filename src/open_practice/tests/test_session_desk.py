@@ -1,6 +1,6 @@
 import json
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +12,9 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from open_practice.session_desk import SessionDesk, make_server
+from open_practice.session_desk_staffing import PROCEDURE_VISIT, VISIT_REQUIREMENTS
 from open_practice.staff_schedule_provider import StaffScheduleEvidence
+from open_practice.staffing_demand import StaffingWindow
 from open_practice.staffing_variance import ApprovedAttendance, RosterSnapshot, StaffingAssignment, TimeWindow
 
 
@@ -23,7 +25,8 @@ ADDRESS = {
     "region": "CO",
     "postal_code": "80202",
 }
-SITE = {"legal_name": "Practice Example Company", "npi": "1234567893", **ADDRESS}
+# Synthetic 90000000x provider fixtures. See tests/registry/fixture-provenance.md.
+SITE = {"legal_name": "Practice Example Company", "npi": "9000000015", **ADDRESS}
 INSURANCE = {
     "payer_name": "Example Health",
     "payer_id": "10000",
@@ -31,6 +34,10 @@ INSURANCE = {
     "member_id": "SYNTHETIC-001",
     "group_number": "EXAMPLE-GRP",
 }
+
+
+def synthetic_patient(**details):
+    return {"first_name": "Synthetic Practice", "last_name": "Synthetic Example", **details}
 
 
 class SessionDeskTest(TestCase):
@@ -71,6 +78,9 @@ class SessionDeskTest(TestCase):
         self.assertEqual(span["booking_ids"], sorted(ids))
         self.assertEqual((span["starts_at"][11:16], span["ends_at"][11:16], span["headcount"], span["staff_minutes"]),
                          ("09:10", "09:20", 2, 20))
+        bucket, = report["half_hour_demand"]
+        self.assertEqual((bucket["starts_at"][11:16], bucket["ends_at"][11:16],
+                          bucket["peak_headcount"], bucket["staff_minutes"]), ("09:00", "09:30", 2, 20))
 
         start, end = (datetime.fromisoformat(span[key]) for key in ("starts_at", "ends_at"))
         arrival = start.replace(minute=12)
@@ -96,6 +106,7 @@ class SessionDeskTest(TestCase):
         pending = report_for(StaffScheduleEvidence(published, (callout_roster,), None, ()))
         self.assertEqual(pending["published"], [])
         self.assertIsNone(pending["approved"])
+        self.assertIsNone(pending["unresolved_attendance_exceptions"])
         gap, = pending["revised"]
         self.assertEqual((gap["headcount"], gap["staff_minutes"], gap["booking_ids"]), (1, 10, sorted(ids)))
 
@@ -104,6 +115,96 @@ class SessionDeskTest(TestCase):
         self.assertEqual(confirmed["revised"], [])
         gap, = confirmed["approved"]
         self.assertEqual((gap["starts_at"][11:16], gap["ends_at"][11:16], gap["staff_minutes"]), ("09:10", "09:12", 2))
+        self.assertEqual(confirmed["unresolved_attendance_exceptions"], 0)
+
+        later_attendance = ApprovedAttendance("replacement", (
+            original, StaffingAssignment("float", "clinic", "RN", "procedure-qualified",
+                                         TimeWindow(arrival.replace(second=30), end)),
+        ))
+        precise = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), later_attendance, ()))
+        gap, = precise["approved"]
+        self.assertEqual((gap["starts_at"], gap["ends_at"], gap["staff_minutes"]),
+                         ("2027-01-12T09:10-07:00", "2027-01-12T09:12:30-07:00", 2.5))
+
+        with_exception = ApprovedAttendance("replacement", attendance.worked_intervals, ("provider-reference-1",))
+        flagged = report_for(StaffScheduleEvidence(published, (callout_roster, replacement), with_exception, ()))
+        self.assertEqual(flagged["approved"], confirmed["approved"])
+        self.assertEqual(flagged["unresolved_attendance_exceptions"], 1)
+        self.assertNotIn("provider-reference-1", json.dumps(flagged))
+
+    def test_original_staffing_windows_survive_a_visit_definition_change(self):
+        day = "2027-01-12"
+        values = {
+            "location": "clinic", "mode": "in-person", "day": day, "time": "09:10",
+            "visit_type": PROCEDURE_VISIT,
+        }
+        self.request("/api/appointments", dict(values, patient="demo-02"))
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            for field in ("staffing_windows", "staffing_first_day", "staffing_last_day"):
+                connection.execute(f"ALTER TABLE appointments DROP COLUMN {field}")
+        SessionDesk(self.database)
+        original = self.request("/api/appointments", dict(values, patient="demo-01"))
+
+        revised = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=15)),)
+        with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: revised}):
+            retried = self.request("/api/appointments", dict(values, patient="demo-01"))
+            self.assertEqual(retried["id"], original["id"])
+            report, = self.request(f"/api/staffing/{day}")
+            original_span, = report["demand"]
+            self.assertEqual(
+                (original_span["starts_at"][11:16], original_span["ends_at"][11:16],
+                 original_span["headcount"], original_span["staff_minutes"]),
+                ("09:10", "09:20", 2, 20),
+            )
+            new = self.request("/api/appointments", dict(values, patient="demo-03", time="10:10"))
+
+        report, = SessionDesk(self.database).staffing(date.fromisoformat(day))
+        new_window = next(row for row in report["demand"] if row["booking_ids"] == [str(new["id"])])
+        self.assertEqual(
+            (new_window["starts_at"][11:16], new_window["ends_at"][11:16], new_window["staff_minutes"]),
+            ("10:05", "10:25", 20),
+        )
+
+    def test_staffing_reports_preparation_on_the_day_it_occurs(self):
+        overnight = (StaffingWindow("RN", "procedure-qualified", -timedelta(minutes=5), timedelta(minutes=5)),)
+        with patch.dict(VISIT_REQUIREMENTS, {PROCEDURE_VISIT: overnight}):
+            appointment = self.request("/api/appointments", {
+                "patient": "demo-01", "location": "clinic", "mode": "in-person",
+                "day": "2027-01-13", "time": "00:03", "visit_type": PROCEDURE_VISIT,
+            })
+
+        def check_prep():
+            prep_report, = self.request("/api/staffing/2027-01-12")
+            prep, = prep_report["demand"]
+            self.assertEqual(
+                (prep["starts_at"][11:16], prep["ends_at"][11:16], prep["staff_minutes"], prep["booking_ids"]),
+                ("23:58", "00:00", 2, [str(appointment["id"])]),
+            )
+
+        check_prep()
+        day_report, = self.request("/api/staffing/2027-01-13")
+        day, = day_report["demand"]
+        self.assertEqual(
+            (day["starts_at"][11:16], day["ends_at"][11:16], day["staff_minutes"]),
+            ("00:00", "00:08", 8),
+        )
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            for field in ("staffing_first_day", "staffing_last_day"):
+                connection.execute(f"ALTER TABLE appointments DROP COLUMN {field}")
+        SessionDesk(self.database)
+        check_prep()
+
+    def test_staffing_summary_splits_procedure_time_at_the_half_hour(self):
+        day = "2027-01-12"
+        values = {"location": "clinic", "mode": "in-person", "day": day, "visit_type": "procedure-rn-10"}
+        for patient, slot in (("demo-02", "09:25"), ("demo-03", "09:29")):
+            self.request("/api/appointments", dict(values, patient=patient, time=slot))
+
+        report, = self.request(f"/api/staffing/{day}")
+        self.assertEqual([
+            (row["starts_at"][11:16], row["ends_at"][11:16], row["peak_headcount"], row["staff_minutes"])
+            for row in report["half_hour_demand"]
+        ], [("09:00", "09:30", 2, 6), ("09:30", "10:00", 2, 14)])
 
     def test_each_location_can_host_either_visit_mode(self):
         for location, pos_code in (("clinic", "11"), ("alf", "13")):
@@ -170,13 +271,13 @@ class SessionDeskTest(TestCase):
         with rejected.exception as response:
             self.assertEqual(response.code, 400)
         self.request("/api/facilities", {
-            "reference": pharmacy["reference"], "name": "Renamed Pharmacy", **{**SITE, "npi": "0123456788"},
+            "reference": pharmacy["reference"], "name": "Renamed Pharmacy", **{**SITE, "npi": "9000000056"},
         })
         self.request(f"/api/facilities/{pharmacy['reference']}/archive", {})
         kept = self.request("/api/facilities", {"reference": facility["reference"], "name": facility["name"]})
         self.assertEqual(kept["contract_pharmacy_reference"], pharmacy["reference"])
         self.assertEqual(kept["contract_pharmacy_name"], "Renamed Pharmacy")
-        self.assertEqual(self.book(facility["reference"])["contract_pharmacy_npi"], "0123456788")
+        self.assertEqual(self.book(facility["reference"])["contract_pharmacy_npi"], "9000000056")
         with self.assertRaises(HTTPError) as rejected:
             self.request("/api/facilities", {
                 **values, "name": "Another Office", "contract_pharmacy_reference": pharmacy["reference"],
@@ -312,7 +413,7 @@ class SessionDeskTest(TestCase):
         self.assertIsNone(booked["pos_code"])
 
         edit = {"reference": named["reference"], "name": named["name"]}
-        self.request("/api/facilities", {**edit, "city": "Denver", "npi": "1234567893"})
+        self.request("/api/facilities", {**edit, "city": "Denver", "npi": "9000000015"})
         changed = self.request("/api/facilities", {**edit, "npi": ""})
         self.assertEqual(changed["city"], "Denver")
         self.assertEqual(changed["npi"], "")
@@ -379,15 +480,15 @@ class SessionDeskTest(TestCase):
         }
         secondary = {**primary, "address_1": "10 EXAMPLE ST", "address_2": "STE 2"}
         organization = {
-            "number": 1234567893, "enumeration_type": "NPI-2",
+            "number": 9000000015, "enumeration_type": "NPI-2",
             "basic": {"organization_name": "Example Medical LLC", "status": "A"},
             "addresses": [primary],
         }
         records = [
-            {**organization, "number": 1234567894},
+            {**organization, "number": 9000000140},
             {**organization, "practiceLocations": [secondary]},
-            {**organization, "number": 1234567895, "enumeration_type": "NPI-1"},
-            {**organization, "number": 1234567896, "basic": {"status": "D"}},
+            {**organization, "number": 9000000150, "enumeration_type": "NPI-1"},
+            {**organization, "number": 9000000160, "basic": {"status": "D"}},
         ]
         responses = [BytesIO(json.dumps({"results": items}).encode()) for items in ([], records)]
         path = "/api/facilities/npi/search"
@@ -405,7 +506,7 @@ class SessionDeskTest(TestCase):
             "limit": ["50"], "city": ["Denver"], "state": ["CO"], "postal_code": ["80202"],
             "organization_name": ["EXAMPLE MEDICAL*"],
         })
-        self.assertEqual([match["npi"] for match in result["matches"]], ["1234567893", "1234567894"])
+        self.assertEqual([match["npi"] for match in result["matches"]], ["9000000015", "9000000140"])
         self.assertEqual(result["matches"][0]["fields"]["street_address"], "10 EXAMPLE ST")
         self.assertEqual(result["matches"][0]["fields"]["address_line_2"], "STE 2")
         self.assertEqual([row["reference"] for row in self.request("/api/facilities")], ["clinic"])
@@ -415,7 +516,7 @@ class SessionDeskTest(TestCase):
             result = self.request(path, {**ADDRESS, "name": "Unregistered venue name"})
             address_query = parse_qs(urlsplit(registry.call_args.args[0].full_url).query)
         self.assertNotIn("organization_name", address_query)
-        self.assertEqual([match["npi"] for match in result["matches"]], ["1234567893"])
+        self.assertEqual([match["npi"] for match in result["matches"]], ["9000000015"])
 
     def test_facility_npi_search_handles_missing_criteria_no_matches_and_unavailable_registry(self):
         path = "/api/facilities/npi/search"
@@ -467,7 +568,7 @@ class SessionDeskTest(TestCase):
         values = {
             "patient": patient, "location_kind": "home", "location": reference,
             "mode": "in-person", "day": "2026-11-26", "time": "09:00",
-            "new_patient": {"first_name": "Practice", "last_name": "Example"},
+            "new_patient": synthetic_patient(),
             "new_location": {"living_arrangement": "with_caregiver", **ADDRESS},
         }
         booked = self.request("/api/appointments", values)
@@ -486,12 +587,14 @@ class SessionDeskTest(TestCase):
             self.assertEqual(response.code, 400)
         again = self.request("/api/appointments", {**saved, "time": "10:00", "mode": "telemedicine"})
         self.assertEqual(again["location"], reference)
+        for field, value in synthetic_patient().items():
+            self.assertEqual(again["patient_details"][field], value)
         self.assertEqual(again["pos_code"], "12")
         self.assertEqual(SessionDesk(self.database).appointments(), [booked, again])
 
     def test_booking_registers_patient_once_and_reuses_the_record(self):
         patient = "patient-" + "a" * 32
-        details = {"first_name": "Practice", "last_name": "Example", "date_of_birth": "1980-04-03", "chart_reference": "OC-TEST-01"}
+        details = synthetic_patient(date_of_birth="1980-04-03", chart_reference="OC-TEST-01")
         values = {
             "patient": patient, "new_patient": details, "location": "alf", "mode": "telemedicine",
             "day": "2026-11-26", "time": "09:00",
@@ -499,6 +602,13 @@ class SessionDeskTest(TestCase):
         booked = self.request("/api/appointments", values)
         self.assertEqual(self.request("/api/appointments", values)["id"], booked["id"])
         self.assertEqual(booked["patient_details"], details)
+        reopened = SessionDesk(self.database).appointment_patients(booked["id"])
+        self.assertEqual(len(reopened), 1)
+        self.assertEqual(reopened[0]["reference"], patient)
+        for field in ("first_name", "last_name"):
+            with self.subTest(field=field):
+                self.assertTrue(reopened[0][field].startswith("Synthetic "))
+                self.assertEqual(reopened[0][field], details[field])
         self.assertEqual([row for row in self.request("/api/patients") if row["reference"] == patient], [
             {"reference": patient, **details},
         ])
@@ -518,7 +628,7 @@ class SessionDeskTest(TestCase):
                 {"patient": "demo-01"},
                 {
                     "patient": patient,
-                    "new_patient": {"first_name": "Practice", "last_name": "Example", "chart_reference": "GROUP-01"},
+                    "new_patient": synthetic_patient(chart_reference="GROUP-01"),
                     "insurance": INSURANCE,
                 },
             ],
@@ -538,7 +648,8 @@ class SessionDeskTest(TestCase):
         roster = self.request(path)
         self.assertEqual([entry["reference"] for entry in roster], ["demo-01", patient])
         self.assertIsNone(roster[0]["insurance"])
-        self.assertEqual(roster[1]["chart_reference"], "GROUP-01")
+        for field, value in synthetic_patient(chart_reference="GROUP-01").items():
+            self.assertEqual(roster[1][field], value)
         self.assertEqual(roster[1]["insurance"], INSURANCE)
 
         first_patient_insurance = {**INSURANCE, "member_id": "SYNTHETIC-002"}
@@ -552,6 +663,10 @@ class SessionDeskTest(TestCase):
         moved = self.request(f"/api/appointments/{booked['id']}/advance", {"stage": "scheduled"})
         self.assertEqual((moved["stage"], moved["member_count"]), ("available", 2))
         self.assertEqual(SessionDesk(self.database).appointments(), [moved, individual])
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            connection.execute("UPDATE appointments SET time = ? WHERE id = ?",
+                               ("09:00-07:00", moved["id"]))
+        self.assertEqual(self.request("/api/appointments", values), {**moved, "time": "09:00-07:00"})
 
     def test_group_booking_rejects_invalid_roster_and_coverage_atomically(self):
         values = {
@@ -559,7 +674,7 @@ class SessionDeskTest(TestCase):
         }
         patient = {
             "patient": "patient-" + "a" * 32,
-            "new_patient": {"first_name": "Practice", "last_name": "Example"},
+            "new_patient": synthetic_patient(),
         }
         before = self.request("/api/patients")
         for roster in (
@@ -593,6 +708,52 @@ class SessionDeskTest(TestCase):
         self.assertEqual(self.request("/api/patients/demo-01/homes"), [])
         self.assertEqual(self.request("/api/patients/demo-02/homes"), [{"reference": booked["location"], **ADDRESS}])
 
+    def test_booking_rejects_utc_offsets_without_creating_another_appointment(self):
+        values = {
+            "patient": "demo-01", "location": "clinic", "mode": "in-person",
+            "day": "2027-01-12", "time": "09:10",
+        }
+        original = self.request("/api/appointments", values)
+        for offset in ("+00:00", "-07:00"):
+            with self.subTest(offset=offset):
+                with self.assertRaises(HTTPError) as rejected:
+                    self.request("/api/appointments", {**values, "time": values["time"] + offset})
+                with rejected.exception as response:
+                    self.assertEqual(response.code, 400)
+        self.assertEqual(self.request("/api/appointments", values)["id"], original["id"])
+        self.assertEqual(self.request("/api/appointments"), [original])
+
+    def test_canonical_retry_preserves_legacy_appointment_and_detects_a_collision(self):
+        values = {
+            "patient": "demo-01", "location": "clinic", "mode": "in-person",
+            "day": "2027-01-12", "time": "09:10", "visit_type": PROCEDURE_VISIT,
+        }
+        original = self.request("/api/appointments", values)
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            connection.execute("UPDATE appointments SET time = ? WHERE id = ?",
+                               ("09:10-07:00", original["id"]))
+            stored = connection.execute("SELECT * FROM appointments WHERE id = ?", (original["id"],)).fetchone()
+        previous = self.request("/api/appointments")[0]
+        staffing = self.request("/api/staffing/2027-01-12")
+        self.assertEqual(self.request("/api/appointments", values), previous)
+        self.assertEqual(self.request("/api/appointments"), [previous])
+        self.assertEqual(self.request("/api/staffing/2027-01-12"), staffing)
+        with closing(SessionDesk(self.database).connect()) as connection, connection:
+            self.assertEqual(
+                tuple(connection.execute("SELECT * FROM appointments WHERE id = ?", (original["id"],)).fetchone()),
+                tuple(stored),
+            )
+            connection.execute(
+                "INSERT INTO appointments (patient, location, mode, day, time, visit_type, events) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("demo-01", "clinic", "in-person", "2027-01-12", "09:10+00:00", PROCEDURE_VISIT, stored["events"]),
+            )
+        with self.assertRaises(HTTPError) as conflict:
+            self.request("/api/appointments", values)
+        with conflict.exception as response:
+            self.assertEqual(response.code, 409)
+        self.assertEqual(len(self.request("/api/appointments")), 2)
+
     def test_rejected_bookings_leave_patient_directory_unchanged(self):
         values = {
             "patient": "patient-" + "a" * 32, "location": "clinic", "mode": "in-person",
@@ -600,17 +761,17 @@ class SessionDeskTest(TestCase):
         }
         before = self.request("/api/patients")
         for wrong in (
-            {**values, "new_patient": {"first_name": "Practice"}},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example", "date_of_birth": "2026-02-30"}},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example"}, "time": "25:00"},
-            {**values, "new_patient": {"first_name": "Practice", "last_name": "Example"}, "location": "unregistered"},
+            {**values, "new_patient": {"first_name": "Synthetic Practice"}},
+            {**values, "new_patient": synthetic_patient(date_of_birth="2026-02-30")},
+            {**values, "new_patient": synthetic_patient(), "time": "25:00"},
+            {**values, "new_patient": synthetic_patient(), "location": "unregistered"},
             {
-                **values, "new_patient": {"first_name": "Practice", "last_name": "Example"},
+                **values, "new_patient": synthetic_patient(),
                 "location": "clinic-" + "e" * 32, "location_kind": "clinic",
                 "new_location": {"name": "Bad NPI Clinic", **SITE, "npi": "invalid"},
             },
             {
-                **values, "new_patient": {"first_name": "Practice", "last_name": "Example"},
+                **values, "new_patient": synthetic_patient(),
                 "location": "home-" + "f" * 32, "location_kind": "home",
                 "new_location": {"living_arrangement": "", **ADDRESS},
             },

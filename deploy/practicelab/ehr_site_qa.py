@@ -85,7 +85,7 @@ def provision_user(email, role=None):
                 "doctype": "User",
                 "email": email,
                 "first_name": "Synthetic",
-                "last_name": "Operator",
+                "last_name": "Operator Demo",
                 "enabled": 1,
                 "send_welcome_email": 0,
                 "user_type": "System User",
@@ -152,7 +152,7 @@ def provision():
             tokens[role] = provision_user(INTEGRATION)
             operators[role] = provision_user(ACTOR[role], "Synthetic " + role)
             if role == "practice":
-                frappe.get_doc("User", ACTOR[role]).add_roles("OpenPractice Test Biller")
+                frappe.get_doc("User", ACTOR[role]).add_roles("OpenPractice Test Biller", "OpenPractice Billing Evidence")
     cfg = dict(
         chart="SYN-CHART",
         practice="SYN-PRACTICE",
@@ -391,11 +391,17 @@ def billing_review(visit, revision, target):
             assert receiver.review_status(visit, revision) == "unchanged"
             peer = channel(frappe.conf.ehr_exchange, LINK, "2.0")
             ledger = SiteLedger()
+            frappe.db.savepoint("before_withdrawal")
             assert Receiver(peer, ledger)._withdraw(ledger, target)
             assert receiver.review_status(visit, revision) == "hold_for_review"
-            # Local synthetic transmission evidence only. No outbound claim.
+            batch.portal_reference = "SYN-SENT"
+            refuse(batch.save)
+            frappe.db.rollback(save_point="before_withdrawal")
+            # Compare the other ordering using local synthetic evidence only.
+            batch.reload()
             batch.portal_reference = "SYN-SENT"
             batch.save()
+            assert Receiver(peer, ledger)._withdraw(ledger, target)
             assert receiver.review_status(visit, revision) == "review_correction_or_void"
             batch.reload()
             assert frozen == (batch.frozen_billing, batch.file_sha256, batch.phi_snapshot_ref)
@@ -714,7 +720,10 @@ def qualify():
     assert before["diagnosis_count"] == 1 and status(before["revision"]) == "unchanged"
     with site("practice"):
         frappe.set_user(ACTOR["practice"])
-        case = frappe.get_doc({"doctype": "OpenPractice Billing Case", "chart_encounter_ref": EVENT})
+        case = frappe.get_doc({
+            "doctype": "OpenPractice Billing Case", "chart_encounter_ref": EVENT,
+            "charges": [{"procedure_code": "99213", "charge": "149.90", "units": 1, "diagnosis_pointers": "1"}],
+        })
         case.validate()
         assert case.chart_revision == before["revision"] and case.diagnosis_count == 1
     print("1.0 sign, authorization, event deduplication and cross-site read passed", flush=True)

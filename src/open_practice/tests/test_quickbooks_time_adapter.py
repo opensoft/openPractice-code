@@ -92,6 +92,8 @@ class SyntheticTimeAPI:
                 filters = {key: values[0] for key, values in parse_qs(url.query).items()}
                 api.calls.append((self.command, url.path, filters))
                 if self.headers.get("Authorization") != f"Bearer {api.bearer}":
+                    # A rejected write can arrive in two packets. Drain it before closing with a 401.
+                    self.rfile.read(int(self.headers.get("Content-Length", 0)))
                     self.send_json(401, {"message": "invalid test token"})
                     return None, filters
                 resource = url.path.removeprefix("/api/v1/")
@@ -352,6 +354,52 @@ class QuickBooksTimeConformanceTest(TestCase):
         _, withdrawn = read()
         self.assertEqual(withdrawn.attendance.worked_intervals, expected_work.worked_intervals[:1])
         self.assertEqual(withdrawn.revised, after_approval.revised)
+
+    def test_overlapping_timecards_preserve_the_confirmed_float_and_other_approved_work(self):
+        published = self.check.read(self.adapter).published
+        shifts = self.api.resources["schedule_events"]
+        shifts[102]["active"] = False
+        request = self.request()
+        self.adapter.post_open_shift(request)
+        self.check.expect_open_shift(self.check.read(self.adapter), request, "pending")
+        shifts[901].update(draft=False, assigned_user_ids="13", unassigned=False)
+        for user in (11, 13):
+            self.api.resources["users"][user]["approved_to"] = "2026-11-26"
+        cards = self.api.resources["timesheets"]
+        cards[501] = timesheet(501, 11, at(9, 10), at(9, 20))
+        cards[502] = timesheet(502, 13, at(9, 12), at(9, 20))
+        cards[503] = timesheet(503, 13, at(9, 14), at(9, 16))
+
+        conflicted = self.check.read(self.make_adapter())
+        self.check.expect_open_shift(conflicted, request, "confirmed")
+        self.assertEqual(conflicted.published, published)
+        self.assertEqual([a.staff_id for a in conflicted.attendance.worked_intervals], ["assigned-rn-1"])
+        self.assertCountEqual(conflicted.attendance.unresolved_exceptions,
+                              ["timesheet/502", "timesheet/503", "schedule-event/901/user/13"])
+        raw = self.adapter.get_clock_events(REPORTING_PERIOD)
+        validate_provider_message(self.check.validator, raw)
+        self.assertEqual(len(raw["data"]["records"]), 6)
+
+        del cards[503]
+        corrected = self.check.read(self.make_adapter())
+        self.assertEqual(corrected.revisions, conflicted.revisions)
+        self.assertEqual(corrected.coverage_links, conflicted.coverage_links)
+        self.assertEqual(corrected.attendance.unresolved_exceptions, ())
+        self.assertEqual(corrected.attendance.worked_intervals, rn_callout_scenario()[3].worked_intervals)
+
+    def test_nested_and_chained_timecards_leave_adjacent_work_intact(self):
+        self.api.resources["users"][11]["approved_to"] = "2026-11-26"
+        cards = self.api.resources["timesheets"]
+        # Provider IDs are not in time order. The long card conflicts with both shorter ones.
+        for ref, start, end in [(501, 16, 19), (502, 12, 13), (503, 11, 17), (504, 19, 20), (505, 10, 11)]:
+            cards[ref] = timesheet(ref, 11, at(9, start), at(9, end))
+        attendance = self.check.read(self.adapter).attendance
+        self.assertCountEqual([a.window for a in attendance.worked_intervals], [
+            TimeWindow(at(9, 10), at(9, 11)), TimeWindow(at(9, 19), at(9, 20)),
+        ])
+        self.assertCountEqual(attendance.unresolved_exceptions, [
+            "timesheet/501", "timesheet/502", "timesheet/503", "schedule-event/102/user/12",
+        ])
 
     def test_approval_changed_during_the_timecard_read_requires_a_fresh_read(self):
         before = self.check.read(self.adapter)

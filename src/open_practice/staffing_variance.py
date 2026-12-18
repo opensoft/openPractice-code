@@ -121,6 +121,12 @@ class StaffingVariance:
         return self.revisions[-1] if self.revisions else self.published
 
 
+def assignment_gaps(demand, assignments, period):
+    """Compare independently confirmed assignments across work dates in one reporting period."""
+    relevant = (item for item in assignments if item.window.overlaps(period))
+    return _coverage_gaps(demand, _checked_assignments(relevant), period)
+
+
 def _coverage_gaps(demand, assignments, period):
     windows = defaultdict(list)
     for item in assignments:
@@ -226,9 +232,10 @@ class ReplacementCandidate:
     roster_eligible: bool = True
 
 
-def _available_for(availability, window):
+def covers_window(intervals: Iterable[TimeWindow], window: TimeWindow) -> bool:
+    """Return whether the union of intervals spans the entire requested window."""
     available_through = window.starts_at
-    for slot in sorted(availability, key=lambda item: item.starts_at):
+    for slot in sorted(intervals, key=lambda item: item.starts_at):
         if slot.starts_at > available_through:
             break
         available_through = max(available_through, slot.ends_at)
@@ -259,6 +266,6 @@ def rank_replacements(
             and (skill.expires_at is None or skill.expires_at >= window.ends_at)
             for skill in candidate.qualifications
         )
-        and _available_for(candidate.availability, window)
+        and covers_window(candidate.availability, window)
     ]
     return sorted(eligible, key=lambda candidate: (priority[candidate.coverage_type], candidate.staff_id))

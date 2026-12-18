@@ -1,0 +1,10 @@
+[pre_model_sync]
+
+[post_model_sync]
+open_practice.patches.bind_registry_practices
+open_practice.patches.archive_manual_novitas_acknowledgments
+open_practice.patches.register_setup_clinics
+open_practice.patches.close_277ca_after_rejected_999
+open_practice.patches.index_desk_appointment_minutes
+open_practice.patches.reserve_self_accounts
+open_practice.patches.review_accepted_277ca

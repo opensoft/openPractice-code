@@ -1,0 +1,111 @@
+{
+  "doctype": "DocType",
+  "name": "Registry Same Person Edge",
+  "module": "Open Practice",
+  "autoname": "hash",
+  "engine": "InnoDB",
+  "allow_rename": 0,
+  "field_order": [
+    "practice",
+    "party_a",
+    "party_b",
+    "opened_at",
+    "ended_at",
+    "end_reason",
+    "end_signer",
+    "end_signer_party",
+    "end_event",
+    "signer",
+    "evidence_ref",
+    "review",
+    "revision"
+  ],
+  "fields": [
+    {
+      "fieldname": "practice",
+      "label": "Practice",
+      "fieldtype": "Link",
+      "options": "Registry Practice",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_a",
+      "label": "First Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "party_b",
+      "label": "Second Party",
+      "fieldtype": "Link",
+      "options": "Registry Party",
+      "reqd": 1,
+      "search_index": 1
+    },
+    {
+      "fieldname": "opened_at",
+      "label": "Opened At",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    },
+    {
+      "fieldname": "ended_at",
+      "label": "Ended At",
+      "fieldtype": "Datetime"
+    },
+    {
+      "fieldname": "end_reason",
+      "label": "Ending Reason",
+      "fieldtype": "Data"
+    },
+    {
+      "fieldname": "end_signer",
+      "label": "Ending Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding"
+    },
+    {
+      "fieldname": "end_signer_party",
+      "label": "Ending Signer's Party",
+      "fieldtype": "Link",
+      "options": "Registry Party"
+    },
+    {
+      "fieldname": "end_event",
+      "label": "Signed Ending Event",
+      "fieldtype": "Link",
+      "options": "Registry Audit Event"
+    },
+    {
+      "fieldname": "signer",
+      "label": "Signing Roster Member",
+      "fieldtype": "Link",
+      "options": "Registry Roster Binding",
+      "reqd": 1
+    },
+    {
+      "fieldname": "evidence_ref",
+      "label": "Verified Evidence Reference",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "review",
+      "label": "Signing Review",
+      "fieldtype": "Link",
+      "options": "Registry Person Link Review"
+    },
+    {
+      "fieldname": "revision",
+      "label": "Edge Revision",
+      "fieldtype": "Data",
+      "length": 32
+    }
+  ],
+  "permissions": [],
+  "sort_field": "modified",
+  "sort_order": "DESC"
+}

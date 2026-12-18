@@ -1,14 +1,18 @@
 """Exercise the PracticeLab account boundary against a disposable Keycloak."""
 
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
 import re
 from secrets import token_hex
 from ssl import create_default_context
+from threading import Barrier
+from urllib.error import HTTPError
+from urllib.parse import quote
 import subprocess
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -23,6 +27,8 @@ CLIENT = "openpractice-test"
 APPLICANT = "oidc-applicant@example.org"
 OUTSIDER = "oidc-outsider@example.org"
 NEW_PROVIDER = "oidc-provider@example.org"
+FIRST_PRACTICE_DOMAIN = "first-practice.example.org"
+LATE_PROSPECT = f"unconfirmed@{FIRST_PRACTICE_DOMAIN}"
 CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
 INVITE = re.compile(r'https?://[^"\s]+/start#invite=[a-f0-9]{64}\.[a-f0-9]{64}')
 
@@ -33,6 +39,7 @@ MY_PRACTICE = "My Practice"
 REVIEWED_OFFICE = "Synthetic Reviewed Office"
 EXISTING_OFFICE = "Synthetic Signup Office"
 SETUP_API = "/api/method/open_practice.frappe_practice_onboarding.get_setup"
+SAVE_SETUP_API = "/api/method/open_practice.frappe_practice_onboarding.save_setup"
 VERIFY_EMAIL = "Verify work email"
 NEW_PRACTICE = "/new-practice"
 SIGNUP_REVIEW = "/signup-review"
@@ -72,7 +79,7 @@ def test_certificate(folder):
 def start_keycloak(origin, password):
     client_secret = token_hex(28)
     users = {}
-    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER):
+    for email in (FRESH, APPLICANT, OUTSIDER, PROVIDER, NEW_PROVIDER, LATE_PROSPECT):
         users[email] = {
             "id": token_hex(16), "username": email, "email": email,
             "emailVerified": email != NEW_PROVIDER, "enabled": True, "firstName": "Synthetic", "lastName": "QA",
@@ -146,7 +153,7 @@ def confirm_keycloak_logout(page, destination):
 
 def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_domain_signup", "1", parse=True)
-    address = "new-practice@first-practice.example.org"
+    address = f"new-practice@{FIRST_PRACTICE_DOMAIN}"
     setup = SETUP_API
 
     prospect = browser.new_page()
@@ -186,6 +193,15 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(replay.get_by_role("status")).to_contain_text("This link is no longer valid")
     assert replay.request.get(origin + setup).status in (401, 403)
 
+    unconfirmed = browser.new_page()
+    unconfirmed.goto(origin + "/start")
+    unconfirmed.get_by_label("Work email").fill(LATE_PROSPECT)
+    unconfirmed.get_by_role("button", name="Next", exact=True).click()
+    expect(unconfirmed.get_by_role("heading", name="Check your work email")).to_be_visible()
+    [unconfirmed_message] = captures(mailbox, LATE_PROSPECT)
+    unconfirmed_link = mail_link(mailbox, unconfirmed_message, VERIFY_LINK)
+    unconfirmed.close()
+
     recipient.get_by_label(OFFICE_NAME).fill("Synthetic Domain First Office")
     recipient.get_by_label("Office address").fill("1 Synthetic Avenue")
     recipient.get_by_label(LEGAL_ENTITY).fill("Synthetic Domain First LLC")
@@ -206,7 +222,23 @@ def verify_domain_signup(browser, origin, password, mailbox):
     expect(recipient.get_by_role("link", name="Start setup")).to_have_count(0)
     expect(recipient.get_by_role("heading", name=PRACTICE, exact=True)).to_have_count(0)
 
-    same_domain = "other@first-practice.example.org"
+    late = browser.new_page()
+    late.goto(unconfirmed_link)
+    late.get_by_role("button", name=VERIFY_EMAIL).click()
+    expect(late.get_by_role("status")).to_contain_text("This link is no longer valid")
+    assert late.request.get(origin + setup).status in (401, 403)
+    late.goto(origin + "/")
+    expect(late.get_by_role("heading", name="Welcome to openPractice")).to_be_visible()
+
+    start(late, origin, LATE_PROSPECT, password)
+    expect(late.get_by_role("button", name="Request access")).to_be_visible()
+    assert late.request.get(origin + setup).status in (401, 403)
+    late.get_by_role("button", name="Request access").click()
+    expect(late.get_by_role("status")).to_have_text("Access requested. A QA operator will review your request.")
+    assert late.request.get(origin + setup).status in (401, 403)
+    assert [item["ID"] for item in captures(mailbox, LATE_PROSPECT)] == [unconfirmed_message["ID"]]
+
+    same_domain = f"other@{FIRST_PRACTICE_DOMAIN}"
     teammate = browser.new_page()
     teammate.goto(origin + "/start")
     teammate.get_by_label("Work email").fill(same_domain)
@@ -241,6 +273,13 @@ def verify_domain_signup(browser, origin, password, mailbox):
     operator = browser.new_page()
     assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
     operator.goto(origin + SIGNUP_REVIEW)
+    user_path = "/api/resource/User/" + quote(LATE_PROSPECT, safe="")
+    assert operator.request.get(origin + user_path).status == 404
+    access = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Access",
+        params={"filters": json.dumps([["email", "=", LATE_PROSPECT]])},
+    )
+    assert access.ok and access.json()["data"] == []
     assert post(operator, origin, "associate_signup_domain", registration).ok
     known_domain = browser.new_page()
     known_domain.goto(origin + "/start")
@@ -253,6 +292,86 @@ def verify_domain_signup(browser, origin, password, mailbox):
     config("open_practice_staff_sso_only", "0", parse=True)
     config("open_practice_domain_signup", "0", parse=True)
     print("PASS: Domain-first signup verified the prospect by email, kept existing sign-in, and rejected replay.")
+    print("PASS: Domain association refused the earlier unused link and left Keycloak access request-only.")
+
+
+def verify_concurrent_domain_claim(browser, origin, password, mailbox):
+    config("open_practice_domain_signup", "1", parse=True)
+    domain = "concurrent-practice.example.org"
+    contenders = []
+    for address in (f"first@{domain}", f"second@{domain}"):
+        page = browser.new_page()
+        page.goto(origin + "/start")
+        page.get_by_label("Work email").fill(address)
+        page.get_by_role("button", name="Next", exact=True).click()
+        expect(page.get_by_role("heading", name="Check your work email")).to_be_visible()
+        [message] = captures(mailbox, address)
+        page.goto(mail_link(mailbox, message, VERIFY_LINK))
+        page.get_by_role("button", name=VERIFY_EMAIL).click()
+        expect(page).to_have_url(origin + NEW_PRACTICE, timeout=20_000)
+        assert page.request.get(origin + SETUP_API).json()["message"] == {}
+
+        details = {
+            "office_name": f"Synthetic {address.split('@')[0]} Office",
+            "office_address": "1 Synthetic Avenue",
+            "legal_entity_name": f"Synthetic {address.split('@')[0]} Practice LLC",
+            "practice_type": "Group",
+        }
+        csrf = page.locator('meta[name="practicelab-csrf"]').get_attribute("content")
+        cookie = "; ".join(f"{item['name']}={item['value']}" for item in page.context.cookies([origin]))
+        request = Request(origin + SAVE_SETUP_API, data=json.dumps(details).encode(), headers={
+            "Content-Type": "application/json", "X-Frappe-CSRF-Token": csrf, "Cookie": cookie,
+        })
+        contenders.append((address, page, details, request))
+
+    # The independent HTTP clients start the first save with both sessions already verified.
+    ready = Barrier(2, timeout=10)
+
+    def save_first(request):
+        ready.wait()
+        try:
+            with urlopen(request, timeout=25) as result:
+                return result.status
+        except HTTPError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        statuses = list(clients.map(save_first, [contender[3] for contender in contenders]))
+    assert sorted(statuses) == [200, 417], statuses
+    winner, winner_page, winning_details, _ = contenders[statuses.index(200)]
+    loser, loser_page, _, _ = contenders[statuses.index(417)]
+
+    operator = browser.new_page()
+    assert operator.request.post(origin + "/api/method/login", data={"usr": "Administrator", "pwd": password}).ok
+    records = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Setup",
+        params={
+            "filters": json.dumps([["signup_domain", "=", domain]]),
+            "fields": json.dumps(["name", "practice_admin", "legal_entity_name"]),
+        },
+    )
+    assert records.ok
+    [record] = records.json()["data"]
+    assert record["practice_admin"] == winner
+    assert record["legal_entity_name"] == winning_details["legal_entity_name"]
+    assert loser_page.request.get(origin + SETUP_API).json()["message"] == {}
+    assert loser_page.request.get(origin + "/?practice=" + record["name"]).status == 403
+    access = operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Access",
+        params={"filters": json.dumps([["email", "=", loser]])},
+    )
+    assert access.ok and access.json()["data"] == []
+
+    retry = winner_page.request.post(origin + SAVE_SETUP_API, data=winning_details, headers={
+        "X-Frappe-CSRF-Token": winner_page.locator('meta[name="practicelab-csrf"]').get_attribute("content"),
+    })
+    assert retry.ok and retry.json()["message"]["legal_entity_name"] == record["legal_entity_name"]
+    assert operator.request.get(
+        origin + "/api/resource/OpenPractice%20Practice%20Setup",
+        params={"filters": json.dumps([["signup_domain", "=", domain]])},
+    ).json()["data"] == [{"name": record["name"]}]
+    config("open_practice_domain_signup", "0", parse=True)
+    print("PASS: Concurrent verified prospects created one domain association and the other gained no access.")
 
 
 def verify(playwright, origin, password, pin):
@@ -436,6 +555,7 @@ def verify(playwright, origin, password, pin):
     expect(existing.get_by_role("link", name="Start now", exact=True)).to_be_visible()
 
     verify_domain_signup(browser, origin, password, mailbox)
+    verify_concurrent_domain_claim(browser, origin, password, mailbox)
 
     toggle_signup("0")
     returning = browser.new_page()

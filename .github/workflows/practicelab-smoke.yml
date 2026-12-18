@@ -13,17 +13,28 @@ jobs:
     timeout-minutes: 10
     env:
       CONTRACTS_DIR: ${{ github.workspace }}/.ci/openpractice-spec/contracts
+      CLINICAL_FACTS_SCHEMA: >-
+        ${{ github.workspace }}/.ci/openpractice-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
+      RATIFIED_CLINICAL_FACTS_SCHEMA: >-
+        ${{ github.workspace }}/.ci/openpractice-spec-ratified/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
       PYTHONPATH: ${{ github.workspace }}/src
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check out the provider contract at the assembly spec pin
+      - name: Check out the provider contract and draft clinical-facts schema
         uses: actions/checkout@v4
         with:
           repository: opensoft/openPractice-spec
-          ref: 275f5950c0bc1f8ba4bc9b639e78eb6f6dc6bb09
+          ref: e54702f312c26209c2a00eedeb3ef1bc8cd1edc1
           path: .ci/openpractice-spec
+          persist-credentials: false
+      - name: Check out the owner-ratified clinical-facts schema
+        uses: actions/checkout@v4
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 748903bb7c7e9de4ca7edd5d827376daae8a0901
+          path: .ci/openpractice-spec-ratified
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -33,6 +44,12 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
       - name: Run the full openPractice regression suite
         run: python -m unittest discover -s src/open_practice/tests -v
+
+      - name: Verify signed-visit billing on both synthetic session desks
+        run: python -m unittest discover -s tests/registry -p test_documentation.py -v
+
+      - name: Verify OpenChart receipt checks and recovery with offline replies
+        run: python -m unittest discover -s deploy/practicelab -p test_openchart_receipts.py -v
 
       - name: Verify hosted session cleanup retries
         shell: pwsh
@@ -45,6 +62,7 @@ jobs:
       PRACTICELAB_URL: http://127.0.0.1:8000
       PRACTICELAB_SMOKE_USER: scheduler@example.org
       PRACTICELAB_SMOKE_CHECK_DESK: "1"
+      PRACTICELAB_SMOKE_STAFFING_OUTAGE: "1"
       PRACTICELAB_OPENHR_TEST_SITE_NAME: openhr.localhost
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +117,11 @@ jobs:
             bench --site practicelab.localhost execute open_practice.practicelab_smoke.create_user
             bench use practicelab.localhost
           '
+          docker cp deploy/practicelab/openhr_staffing_fixture.py practice:/home/frappe/frappe-bench/openhr_staffing_fixture.py
+          docker exec practice bench --site practicelab.localhost set-config -p open_practice_desk_openhr \
+            '{"url":"http://127.0.0.1:8012","api_key":"synthetic-ap10-key","api_secret":"synthetic-ap10-secret","series":{"clinic":{"2027-01-12":"synthetic-ap10-2027-01-12"}}}'
+          docker exec -d practice env/bin/python openhr_staffing_fixture.py
+          docker exec practice curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:8012/ready
           docker exec -d practice bash -c \
             'bench --site practicelab.localhost serve --port 8000 --noreload >/tmp/frappe-http.log 2>&1'
           if ! curl -fsS --retry 15 --retry-all-errors --retry-delay 2 "$PRACTICELAB_URL/api/method/ping"; then
@@ -110,6 +133,7 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           python -m playwright install --with-deps chromium
           python deploy/practicelab/smoke.py
+          PYTHONPATH=src python deploy/practicelab/session_desk_legacy_smoke.py
       - name: Verify Staffing QA receipt ordering and failure projection on MariaDB
         run: docker exec practice bench --site practicelab.localhost execute open_practice.practicelab_smoke.verify_staffing_receipts
       - name: Select saved procedures and verify Staffing QA results
@@ -176,6 +200,42 @@ jobs:
           '
       - name: Verify practice create, link, and lost response in the browser
         run: python deploy/practicelab/onboarding_smoke.py
+
+      - name: Check out the pinned provider contract for native T-26
+        uses: actions/checkout@v4
+        with:
+          repository: opensoft/openPractice-spec
+          ref: de65b804297fc5875ca016a2aceab789e47a0412
+          path: .ci/openpractice-spec
+          persist-credentials: false
+      - name: Verify native T-26 callout and two-company isolation
+        run: |
+          docker cp deploy/practicelab/seed_openhr_native_ci.py practice:/tmp/seed_openhr_native_ci.py
+          docker cp .ci/openpractice-spec/contracts practice:/tmp/openpractice-contracts
+          docker exec -e PRACTICELAB_OPENHR_NATIVE_DISPOSABLE=1 practice bash -euc '
+            umask 077
+            credentials=$(mktemp)
+            trap "rm -f -- $credentials" EXIT
+            export OPENHR_T26_NATIVE=1 OPENHR_T26_SITE_NAME=openhr.localhost
+            export CONTRACTS_DIR=/tmp/openpractice-contracts
+            export OPENHR_T26_URL=http://127.0.0.1:8010
+            env/bin/python /tmp/seed_openhr_native_ci.py setup >"$credentials"
+            set -a
+            source "$credentials"
+            set +a
+            env/bin/python apps/open_practice/scripts/setup_openhr_t26.py
+            printf "%s\n" openhr_ext >> sites/apps.txt
+            bench --site openhr.localhost install-app openhr_ext
+            env/bin/python /tmp/seed_openhr_native_ci.py actors >"$credentials"
+            set -a
+            source "$credentials"
+            set +a
+            env/bin/gunicorn --chdir sites --bind 127.0.0.1:8014 --workers 2 frappe.app:application >/tmp/openhr-native.log 2>&1 &
+            export OPENHR_T26_URL=http://127.0.0.1:8014
+            curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 6 \
+              -H "X-Frappe-Site-Name: $OPENHR_T26_SITE_NAME" "$OPENHR_T26_URL/api/method/ping" >/dev/null
+            env/bin/python -m unittest -v open_practice.tests.test_openhr_native.OpenHRNativeSiteAcceptanceTest
+          '
 
       - name: Collect disposable site diagnostics
         if: failure()

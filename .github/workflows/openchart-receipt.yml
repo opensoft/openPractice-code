@@ -23,6 +23,8 @@ jobs:
         run: |
           import json, os, re, time, urllib.request, uuid
 
+          from http.client import IncompleteRead
+
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args):
                   return None
@@ -50,13 +52,15 @@ jobs:
               checks = ("created", "capability", "otherEncounterEmpty", "otherLinkDenied",
                         "afterReleaseGone", "databaseRemoved", "databaseUserRemoved",
                         "siteDirectoryRemoved", "providerVerified", "workerParked")
-              return ((row["id"],row["head"],row["run"],row["attempt"]) == (uid,head,run,attempt)
+              return (type(row.get("run")) is int and type(row.get("attempt")) is int
+                      and (row["id"], row["head"], row["run"], row["attempt"]) == (uid, head, run, attempt)
                       and row["status"] == result["status"] == "completed"
                       and result["test"] == "completed-office-visit" and proof["head"] == head
                       and re.fullmatch("[a-f0-9]{64}", row["fingerprint"])
                       and proof["fingerprint"] == row["fingerprint"]
                       and proof["version"] == "2.0" and proof["diagnoses"] == ["E11.9", "I10"]
-                      and proof["serviceDate"] == "2026-11-20" and proof["workerPods"] == 0
+                      and proof["serviceDate"] == "2026-11-20"
+                      and type(proof.get("workerPods")) is int and proof["workerPods"] == 0
                       and all(proof.get(k) is True for k in checks))
 
           passed = False
@@ -65,7 +69,7 @@ jobs:
                   try:
                       passed = bool(verified())
                       break
-                  except (OSError, ValueError, KeyError, TypeError):
+                  except (OSError, IncompleteRead, ValueError, KeyError, TypeError, AttributeError):
                       time.sleep(4)
           state = "success" if passed else "failure"
           description = ("Verified signed billing facts, patient isolation and cleanup" if passed

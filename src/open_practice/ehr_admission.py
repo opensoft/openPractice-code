@@ -2,10 +2,11 @@
 
 import base64
 import json
+import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -35,21 +36,42 @@ def pair_id(cfg):
     return fingerprint([cfg["tenant"], cfg["chart"], cfg["practice"], CONTRACT, PINS])
 
 
-def verify(cfg, proof):
+def _signatures(cfg, proof, payload):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    record = proof["record"]
-    check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT and record["pins"] == PINS)
-    check(record["legacy_reconciled"] is True and type(record["sequence"]) is int)
     keys = [base64.b64decode(cfg["approvers"][role], validate=True) for role in ("chart", "practice")]
     check(keys[0] != keys[1] and all(k != bytes.fromhex(cfg["transport_key"]) for k in keys))
     for role, key in zip(("chart", "practice"), keys, strict=True):
         try:
             signature = base64.b64decode(proof[role], validate=True)
-            Ed25519PublicKey.from_public_bytes(key).verify(signature, b"ehr-admission-v1\0" + encode(record))
-        except (ValueError, InvalidSignature):
+            Ed25519PublicKey.from_public_bytes(key).verify(signature, payload)
+        except (KeyError, TypeError, ValueError, InvalidSignature):
             raise Refused("approval_invalid") from None
+
+
+def retirement_proof(cfg, ledger, event, content, accepted, signatures):
+    """Both custodians attest final acceptance and closure of retry and redrive."""
+    check(isinstance(content, str) and re.fullmatch("[a-f0-9]{64}", content), "invalid_receipt")
+    try:
+        stamp = datetime.fromisoformat(accepted)
+    except (TypeError, ValueError):
+        raise Refused("invalid_receipt") from None
+    check(stamp.tzinfo == timezone.utc and stamp.isoformat() == accepted, "invalid_receipt")
+    check(isinstance(signatures, dict) and set(signatures) == {"chart", "practice"}, "approval_invalid")
+    check(all(isinstance(s, str) and len(s) == 88 for s in signatures.values()), "approval_invalid")
+    record = dict(pair=pair_id(cfg), ledger=ledger, event=event, content=content, accepted=accepted,
+                  disposition="accepted_retry_and_redrive_closed")
+    _signatures(cfg, signatures, b"ehr-withdrawal-retirement-v1\0" + encode(record))
+    return dict(record=record, **signatures)
+
+
+def verify(cfg, proof):
+    record = proof.get("record") if isinstance(proof, dict) else None
+    check(isinstance(record, dict) and record.get("pins") == PINS, "schema_invalid")
+    check(record["pair"] == pair_id(cfg) and record["contract"] == CONTRACT)
+    check(record["legacy_reconciled"] is True and type(record["sequence"]) is int)
+    _signatures(cfg, proof, b"ehr-admission-v1\0" + encode(record))
     entries = record["entries"]
     check(isinstance(entries, dict) and len(entries) <= MAX_LEGACY)
     for event, entry in entries.items():
@@ -149,7 +171,13 @@ class Gate:
     def observe(self, message):
         # Track incompatibilities even on subsequently ended links. Never
         # reconstruct a legacy identity from a hash, round it, or edit it.
-        if not validator("2.0").is_valid(dict(message, contract_version="2.0")):
+        probe = dict(message, contract_version="2.0")
+        if message["contract_version"] == "1.0" and message["message_type"] == RETRACT:
+            # The legacy envelope was validated by admit(). Probe every identity,
+            # including extra pointers, without imposing 2.0 target placement.
+            payload = message["payload"]
+            probe["payload"] = {"resource_refs": payload["resource_refs"] + payload.get("supersedes", [])}
+        if not validator("2.0").is_valid(probe):
             check(self.phase == "legacy", "legacy_incompatible")
             import frappe
 

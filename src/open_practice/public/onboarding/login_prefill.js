@@ -1,5 +1,17 @@
 "use strict";
 
+// Discard an abandoned password handoff when the user leaves its route.
+try {
+  const passwordHandoff = location.pathname === "/login"
+    && new URLSearchParams(location.search).get("redirect-to") === "/start";
+  if (!passwordHandoff && location.pathname !== "/start") {
+    sessionStorage.removeItem("openpractice-provider-invitation");
+  }
+  if (location.pathname !== "/login") sessionStorage.removeItem("openpractice-login-email");
+} catch {
+  // The user can always reopen the emailed link.
+}
+
 if (location.pathname === "/login") {
   document.addEventListener("DOMContentLoaded", () => {
     try {

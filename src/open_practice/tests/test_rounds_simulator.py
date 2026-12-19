@@ -76,6 +76,34 @@ class RouteTests(TestCase):
         self.assertIn("capacity", result.reasons["too-long"])
         self.assertEqual(result.best.remaining_minutes, 40)
 
+    def test_original_stop_with_unknown_duration_keeps_its_travel_and_setup(self):
+        visits = [Visit("a", "A", 20), Visit("b", "B", None)]
+        travel = {("home", "A"): 5, ("A", "office"): 5, ("A", "B"): 5, ("B", "office"): 5}
+        result = simulate(self.block, visits, travel, self.overhead, baseline=("A", "B"))
+        self.assertFalse(result.missing_travel)
+        self.assertEqual(result.baseline.order, ("A", "B"))
+        self.assertEqual(result.baseline.drive_minutes, 15)
+        self.assertEqual(result.baseline.overhead_minutes, 10)
+        self.assertEqual(result.baseline.pending, ("b",))
+        self.assertEqual(result.best.order, ("A",))
+        self.assertEqual(result.best.drive_minutes, 10)
+        self.assertEqual(result.best.pending, ("b",))
+        self.assertIn("review", result.reasons["b"])
+
+    def test_unknown_duration_does_not_bypass_baseline_constraints(self):
+        visits = [Visit("a", "A", 20), Visit("b", "B", None)]
+        for change in (
+            dict(block=replace(self.block, eligible_sites=frozenset({"A"}))),
+            dict(block=replace(self.block, minutes=60)),
+            dict(required=("C",)),
+            dict(travel={("home", "A"): 5, ("A", "office"): 5}),
+            dict(overhead={"A": 5}),
+        ):
+            args = dict(block=self.block, visits=visits, travel=self.travel,
+                        overhead=self.overhead, baseline=("A", "B"))
+            with self.subTest(change=change):
+                self.assertIsNone(simulate(**{**args, **change}).baseline)
+
     def test_do_not_drop_a_required_site_when_an_optional_stop_would_fit(self):
         visits = [Visit("only", "A", 130)]
         self.assertEqual(simulate(self.block, visits, self.travel, self.overhead).best.pending, ())
@@ -181,6 +209,16 @@ class RebalanceTests(TestCase):
             self.assertEqual(result.moved_sites, ())
             self.assertEqual(result.saved_minutes, 0)
 
+    def test_earlier_pending_request_cannot_block_a_safe_regrouping(self):
+        visits = [Visit("E1", "E1", 60), Visit("pending", "E1", 60),
+                  Visit("W1", "W1", 30), Visit("E2", "E2", 30), Visit("W2", "W2", 60)]
+        result = self.compare(visits=visits, protected=("E1", "W2"))
+        self.assertEqual([p.order for p in result.proposal], [("E1", "E2"), ("W1", "W2")])
+        self.assertEqual(result.saved_minutes, 60)
+        for pair in (result.baseline, result.proposal):
+            self.assertEqual([ref for p in pair for ref in p.pending], ["pending"])
+            self.assertCountEqual([ref for p in pair for ref in p.scheduled], ["E1", "W1", "E2", "W2"])
+
     def test_no_travel_saving_can_displace_an_existing_visit(self):
         # A pair of 65-minute visits exceeds a geographically grouped day's capacity.
         visits = [replace(v, minutes=65 if v.site.startswith("E") else 20) for v in self.visits]
@@ -237,6 +275,21 @@ class EstimateTests(TestCase):
         self.assertEqual(quote.retainer_fees - p.cost * 52, 7020)
         self.assertEqual(coverage_quote(p.cost, 25, 53).monthly, 2385)
         self.assertEqual(coverage_quote(455, 25, 52).per_round, Decimal("606.67"))
+
+    def test_quote_uses_exact_labor_cost_before_rounding_either_option(self):
+        # Cost per round is 590/3. Rounding even at 28 significant digits
+        # before converting to a retainer can push the price up one cent.
+        economics = profitability(0, 110, 65, 140, 15, 30)
+        self.assertEqual(f"{economics.cost:,.2f}", "196.67")
+        quote = coverage_quote(economics, 20, 36)
+        self.assertEqual(quote.per_round, Decimal("245.84"))
+        self.assertEqual(quote.monthly, Decimal("737.50"))
+        self.assertEqual(quote.round_fees, Decimal("8850.24"))
+        self.assertEqual(quote.retainer_fees, Decimal("8850.00"))
+
+    def test_exact_scalar_cost_just_above_a_cent_boundary_still_rounds_up(self):
+        quote = coverage_quote(Decimal("196.6666666666666666666666666667"), 20, 36)
+        self.assertEqual(quote.monthly, Decimal("737.51"))
 
     def test_independent_rounding_and_invalid_commercial_assumptions(self):
         quote = coverage_quote(1, 25, 52)

@@ -164,6 +164,38 @@ class RoundsPlan:
     pending: tuple[Need, ...]
 
 
+def _search_dates(day: date | None, through: date | None) -> tuple[date, date]:
+    if day is not None:
+        _date(day)
+    if through is not None:
+        _date(through)
+        if day is None or day > through:
+            raise ValueError("Invalid date range.")
+    return day or date.min, through or day or date.max
+
+
+def _candidate_starts(windows: list[Window], first_minutes: int, latest_start: int, step: int) -> set[int]:
+    starts = set()
+    for window in windows:
+        last_start = min(window.end - first_minutes, latest_start)
+        starts.update(range(window.start, last_start + 1, step))
+    return starts
+
+
+def _rounds_capacity(segments: Iterable[Segment]) -> list[Segment]:
+    capacity = sorted(
+        (s for s in segments if s.mode != "on-demand" or s.confirmed),
+        key=lambda s: (s.day, s.start, s.provider),
+    )
+    last_end = {}
+    for segment in capacity:
+        key = (segment.day, segment.provider)
+        if last_end.get(key, 0) > segment.start and segment.minutes:
+            raise ValueError("Provider segments overlap.")
+        last_end[key] = max(last_end.get(key, 0), segment.start + segment.minutes)
+    return capacity
+
+
 class GroupSchedule:
     """One shared instance per practice. Callbacks must not mutate the schedule.
 
@@ -234,12 +266,7 @@ class GroupSchedule:
         _minutes(step)
         if provider is not None:
             _references(provider)
-        if day is not None:
-            _date(day)
-        if through is not None:
-            _date(through)
-            if day is None or day > through:
-                raise ValueError("Invalid date range.")
+        first_day, last_day = _search_dates(day, through)
         visits = tuple(visits)
         with self._lock:
             self._check_family(actor, site, visits)
@@ -248,12 +275,9 @@ class GroupSchedule:
             for (local_day, clinician), windows in self._site_windows(site).items():
                 if provider is not None and clinician != provider:
                     continue
-                if day is not None and not day <= local_day <= (through or day):
+                if not first_day <= local_day <= last_day:
                     continue
-                starts = set()
-                for window in windows:
-                    last_start = min(window.end - visits[0].minutes, latest - duration)
-                    starts.update(range(window.start, last_start + 1, step))
+                starts = _candidate_starts(windows, visits[0].minutes, latest - duration, step)
                 for start in starts:
                     block = Block(self._practice, actor, local_day, site, clinician, start, visits)
                     if start >= earliest and self._available(block, windows):
@@ -297,9 +321,8 @@ class GroupSchedule:
             appointment = self._appointments.get(reference)
             if appointment is None or self._authorize(actor, appointment.site, appointment.patient) is not True:
                 raise PermissionError("Cannot cancel this appointment.")
-            cancelled = replace(appointment, cancelled=True)
-            self._appointments[reference] = cancelled
-            return cancelled
+            self._appointments[reference] = replace(appointment, cancelled=True)
+            return self._appointments[reference]
 
     def _visible(self, actor: str, site: str) -> tuple[Need, ...]:
         return tuple(
@@ -341,17 +364,7 @@ class GroupSchedule:
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
         minutes as its current approved limit. On-demand time needs confirmation.
         """
-        capacity = sorted(
-            (s for s in segments if s.mode != "on-demand" or s.confirmed),
-            key=lambda s: (s.day, s.start, s.provider),
-        )
-        last_end = {}
-        for segment in capacity:
-            key = (segment.day, segment.provider)
-            if last_end.get(key, 0) > segment.start and segment.minutes:
-                raise ValueError("Provider segments overlap.")
-            last_end[key] = max(last_end.get(key, 0), segment.start + segment.minutes)
-
+        capacity = _rounds_capacity(segments)
         demand = self.demand(actor, site)
         # Reserve constrained opportunities before filling from undated requests.
         pending = dict.fromkeys(sorted(demand, key=lambda n: (n.day is None, n.provider is None)))

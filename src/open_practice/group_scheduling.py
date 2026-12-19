@@ -1,0 +1,356 @@
+"""Practice-local group scheduling for the synthetic portal.
+
+A schedule belongs to one practice and one local time zone. A trusted adapter
+supplies visit lengths, service requirements, eligible windows and per-subject
+operation checks. Pass trusted objects, never client-supplied booking terms.
+Windows use half-open minute intervals on a single unambiguous local date.
+The lock covers this instance only. There are no durable or external writes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import date, timedelta
+from threading import Lock
+from typing import Callable, Iterable
+from uuid import uuid4
+
+
+def _references(*values: str) -> None:
+    if any(not isinstance(value, str) or not value or value != value.strip() for value in values):
+        raise ValueError("Expected a nonempty reference without surrounding whitespace.")
+
+
+def _minutes(value: int, minimum: int = 1) -> None:
+    if type(value) is not int or not minimum <= value <= 1440:
+        raise ValueError("Expected whole minutes within one day.")
+
+
+def _date(value: date) -> None:
+    if type(value) is not date:
+        raise ValueError("Expected a local calendar date.")
+
+
+def _interval(start: int, end: int) -> None:
+    _minutes(start, 0)
+    _minutes(end)
+    if start >= end:
+        raise ValueError("End must follow start.")
+
+
+@dataclass(frozen=True)
+class Visit:
+    patient: str
+    minutes: int
+    visit_type: str = "standard"
+    resources: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.resources, tuple):
+            raise ValueError("Use a tuple of required resource references.")
+        _references(self.patient, self.visit_type, *self.resources)
+        _minutes(self.minutes)
+
+
+@dataclass(frozen=True)
+class Window:
+    day: date
+    site: str
+    provider: str
+    start: int
+    end: int
+    visit_types: tuple[str, ...] = ("standard",)
+    resources: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        _date(self.day)
+        _interval(self.start, self.end)
+        if not isinstance(self.visit_types, tuple) or not isinstance(self.resources, tuple):
+            raise ValueError("Use tuples of visit types and available resources.")
+        _references(self.site, self.provider, *self.visit_types, *self.resources)
+
+
+@dataclass(frozen=True)
+class Block:
+    practice: str
+    actor: str
+    day: date
+    site: str
+    provider: str
+    start: int
+    visits: tuple[Visit, ...]
+
+    @property
+    def end(self) -> int:
+        return self.start + sum(visit.minutes for visit in self.visits)
+
+    def slots(self):
+        start = self.start
+        for visit in self.visits:
+            end = start + visit.minutes
+            yield visit, start, end
+            start = end
+
+
+@dataclass(frozen=True)
+class Appointment:
+    reference: str
+    group: str
+    day: date
+    site: str
+    provider: str
+    patient: str
+    start: int
+    end: int
+    visit_type: str
+    resources: tuple[str, ...]
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class Need:
+    """One distinct resident need. A date restricts the occurrence to that day."""
+
+    patient: str
+    reference: str
+    minutes: int | None = None
+    day: date | None = None
+    provider: str | None = None
+
+    def __post_init__(self):
+        _references(self.patient, self.reference)
+        if self.minutes is not None:
+            _minutes(self.minutes)
+        if self.day is not None:
+            _date(self.day)
+        if self.provider is not None:
+            _references(self.provider)
+
+    def recurring(self, *, every_days: int, count: int) -> tuple[Need, ...]:
+        """Expand a finite series, including the first occurrence."""
+        if self.day is None or type(every_days) is not int or every_days < 1:
+            raise ValueError("Choose a start day and positive whole-day spacing.")
+        if type(count) is not int or count < 1 or (count - 1) * every_days > (date.max - self.day).days:
+            raise ValueError("Choose a positive count within the supported calendar.")
+        return tuple(replace(self, day=self.day + timedelta(days=i * every_days)) for i in range(count))
+
+
+@dataclass(frozen=True)
+class Segment:
+    """One eligible provider's usable patient minutes after travel and overhead."""
+
+    day: date
+    provider: str
+    minutes: int
+    mode: str = "fixed"
+    confirmed: bool = False
+    start: int = 0
+
+    def __post_init__(self):
+        _date(self.day)
+        _references(self.provider)
+        _minutes(self.minutes, 0)
+        _minutes(self.start, 0)
+        if self.start + self.minutes > 1440:
+            raise ValueError("Segment crosses midnight.")
+        if self.mode not in ("fixed", "flexible", "on-demand") or type(self.confirmed) is not bool:
+            raise ValueError("Invalid rounds mode or coverage confirmation.")
+
+
+@dataclass(frozen=True)
+class RoundsPlan:
+    assigned: tuple[tuple[Need, Segment], ...]
+    pending: tuple[Need, ...]
+
+
+class GroupSchedule:
+    """One shared instance per practice. Callbacks must not mutate the schedule.
+
+    authorize(actor, site, patient) resolves current subject grants. eligible,
+    when supplied, checks individual visit restrictions for a given window
+    and exact start minute. Availability can change before confirmation.
+    """
+
+    def __init__(
+        self, practice: str, *,
+        authorize: Callable[[str, str, str], bool],
+        windows: Callable[[], Iterable[Window]],
+        eligible: Callable[[Window, Visit, int], bool] | None = None,
+    ):
+        _references(practice)
+        self._practice = practice
+        self._authorize = authorize
+        self._windows = windows
+        self._eligible = eligible
+        self._lock = Lock()
+        self._appointments: dict[str, Appointment] = {}
+        self._bookings: dict[tuple[str, str], tuple[Block, tuple[str, ...]]] = {}
+        self._needs: dict[tuple[str, str, str, date | None], Need] = {}
+
+    def _check_family(self, actor: str, site: str, visits: tuple[Visit, ...]) -> None:
+        _references(actor, site)
+        if not isinstance(visits, tuple) or not visits or any(not isinstance(v, Visit) for v in visits):
+            raise ValueError("Select at least one visit.")
+        if len({v.patient for v in visits}) != len(visits):
+            raise ValueError("Select each patient once.")
+        if any(self._authorize(actor, site, v.patient) is not True for v in visits):
+            raise PermissionError("Cannot schedule the full selection.")
+
+    def _available(self, block: Block, window: Window) -> bool:
+        if (window.day, window.site, window.provider) != (block.day, block.site, block.provider):
+            return False
+        if block.start < window.start or block.end > window.end:
+            return False
+        for visit, start, end in block.slots():
+            if visit.visit_type not in window.visit_types or not set(visit.resources).issubset(window.resources):
+                return False
+            if self._eligible is not None and self._eligible(window, visit, start) is not True:
+                return False
+            for appt in self._appointments.values():
+                if appt.cancelled or appt.day != block.day or appt.start >= end or appt.end <= start:
+                    continue
+                if (appt.provider == block.provider or appt.patient == visit.patient
+                        or not set(appt.resources).isdisjoint(visit.resources)):
+                    return False
+        return True
+
+    def family_options(
+        self, actor: str, site: str, visits: Iterable[Visit], *,
+        day: date | None = None, through: date | None = None, provider: str | None = None,
+        earliest: int = 0, latest: int = 1440, step: int = 15,
+    ) -> tuple[Block, ...]:
+        """Search one day, an inclusive day range, or all supplied windows."""
+        _interval(earliest, latest)
+        _minutes(step)
+        if provider is not None:
+            _references(provider)
+        if day is not None:
+            _date(day)
+        if through is not None:
+            _date(through)
+            if day is None or day > through:
+                raise ValueError("Invalid date range.")
+        visits = tuple(visits)
+        with self._lock:
+            self._check_family(actor, site, visits)
+            duration = sum(v.minutes for v in visits)
+            options = set()
+            for window in self._windows():
+                if window.site != site or (provider is not None and window.provider != provider):
+                    continue
+                if day is not None and not day <= window.day <= (through or day):
+                    continue
+                last_start = min(window.end, latest) - duration
+                for start in range(window.start, last_start + 1, step):
+                    if start >= earliest:
+                        block = Block(self._practice, actor, window.day, site, window.provider, start, visits)
+                        if self._available(block, window):
+                            options.add(block)
+            return tuple(sorted(options, key=lambda b: (b.day, b.start, b.provider)))
+
+    def confirm(self, actor: str, block: Block, key: str) -> tuple[Appointment, ...]:
+        """Recheck the whole selection in one critical section before recording it."""
+        _references(key)
+        if actor != block.actor or block.practice != self._practice:
+            raise PermissionError("This selection belongs to another account or practice.")
+        _date(block.day)
+        _minutes(block.start, 0)
+        with self._lock:
+            self._check_family(actor, block.site, block.visits)
+            request = (actor, key)
+            if request in self._bookings:
+                original, refs = self._bookings[request]
+                if original != block:
+                    raise ValueError("This request key was already used for another selection.")
+                return tuple(self._appointments[ref] for ref in refs)
+            if not any(self._available(block, window) for window in self._windows()):
+                raise ValueError("The complete block is unavailable. Search again.")
+            group = uuid4().hex
+            appointments = tuple(
+                Appointment(uuid4().hex, group, block.day, block.site, block.provider,
+                            visit.patient, start, end, visit.visit_type, visit.resources)
+                for visit, start, end in block.slots()
+            )
+            self._appointments.update((a.reference, a) for a in appointments)
+            self._bookings[request] = (block, tuple(a.reference for a in appointments))
+            return appointments
+
+    def cancel(self, actor: str, reference: str) -> Appointment:
+        """Release only this individual slot and preserve the original visit."""
+        _references(actor, reference)
+        with self._lock:
+            appointment = self._appointments.get(reference)
+            if appointment is None or self._authorize(actor, appointment.site, appointment.patient) is not True:
+                raise PermissionError("Cannot cancel this appointment.")
+            cancelled = replace(appointment, cancelled=True)
+            self._appointments[reference] = cancelled
+            return cancelled
+
+    def _visible(self, actor: str, site: str) -> tuple[Need, ...]:
+        return tuple(
+            need for (location, *_), need in self._needs.items()
+            if location == site and self._authorize(actor, site, need.patient) is True
+        )
+
+    def demand(self, actor: str, site: str) -> tuple[Need, ...]:
+        """Show only outstanding requests still in the actor's authorized roster."""
+        _references(actor, site)
+        with self._lock:
+            return self._visible(actor, site)
+
+    def add_to_rounds(self, actor: str, site: str, needs: Iterable[Need]) -> tuple[Need, ...]:
+        """Submit a batch, preserving distinct needs and an unresolved time estimate."""
+        _references(actor, site)
+        batch = tuple(needs)
+        with self._lock:
+            staged = {}
+            for need in batch:
+                if self._authorize(actor, site, need.patient) is not True:
+                    raise PermissionError("Cannot request these visits.")
+                key = (site, need.patient, need.reference, need.day)
+                prior = staged.get(key, self._needs.get(key))
+                if prior and prior != need:
+                    if prior.provider != need.provider or (
+                        prior.minutes is not None and need.minutes not in (None, prior.minutes)
+                    ):
+                        raise ValueError("Conflicting request details require review.")
+                    if prior.minutes is not None:
+                        continue
+                staged[key] = need
+            self._needs.update(staged)
+            return self._visible(actor, site)
+
+    def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment]) -> RoundsPlan:
+        """Preview first-fit allocation of visible demand into prequalified capacity.
+
+        Keep the queue unchanged. Treat each fixed or flexible segment's supplied
+        minutes as its current approved limit. On-demand time needs confirmation.
+        """
+        capacity = sorted(
+            (s for s in segments if s.mode != "on-demand" or s.confirmed),
+            key=lambda s: (s.day, s.start, s.provider),
+        )
+        last_end = {}
+        for segment in capacity:
+            key = (segment.day, segment.provider)
+            if last_end.get(key, 0) > segment.start and segment.minutes:
+                raise ValueError("Provider segments overlap.")
+            last_end[key] = max(last_end.get(key, 0), segment.start + segment.minutes)
+
+        demand = self.demand(actor, site)
+        # Reserve constrained opportunities before filling from undated requests.
+        pending = sorted(demand, key=lambda n: (n.day is None, n.provider is None))
+        assigned = []
+        for segment in capacity:
+            remaining = segment.minutes
+            unplaced = []
+            for need in pending:
+                if (need.minutes is None or need.minutes > remaining
+                        or need.day not in (None, segment.day)
+                        or need.provider not in (None, segment.provider)):
+                    unplaced.append(need)
+                    continue
+                assigned.append((need, segment))
+                remaining -= need.minutes
+            pending = unplaced
+        return RoundsPlan(tuple(assigned), tuple(pending))

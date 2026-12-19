@@ -1,6 +1,12 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
 from lab import DAY, FAMILY, PRACTICE, ROSTERS, SITES, sim, weekly_example
 
+SIGN_IN = "Sign in"
+
+
+def patient_name(ref):
+    return FAMILY[ref][0] + " Lane"
+
 
 def button(label, action, kind="primary"):
     icon = '<span aria-hidden="true">→</span>' if kind == "tile" else ""
@@ -67,11 +73,11 @@ def welcome(_):
 
 
 def login(_):
-    return (title("Cedar Grove Family Care", "Sign in", "Explore one of two sample accounts. "
+    return (title("Cedar Grove Family Care", SIGN_IN, "Explore one of two sample accounts. "
                   "No passwords, personal information or real email required.")
             + '<div class="grid"><section><h2>Returning user</h2>'
             + '<p>Explore Maya’s existing facility and staff roles and add her family.</p>'
-            + button("Sign in", "signin") + '</section><section><h2>New here?</h2>'
+            + button(SIGN_IN, "signin") + '</section><section><h2>New here?</h2>'
             + '<p>Start fresh as a parent without invitations or workplace access.</p>'
             + button("Register", "signup", "secondary") + '</section></div>')
 
@@ -85,13 +91,13 @@ def verify(_):
 def verified(_):
     return (title("Registration", "Email verified", "Sign in to add your first patient. "
                   "Verification alone gives no access to patient records.")
-            + button("Sign in", "signin"))
+            + button(SIGN_IN, "signin"))
 
 
 def accounts(lab):
     patients = lab.patients(operation=None)
     schedulable = set(lab.patients())
-    family = "".join(line(FAMILY[p][0] + " Lane",
+    family = "".join(line(patient_name(p),
                           ("Self" if p == "maya" else "Child")
                           + ("" if p in schedulable else " · Scheduling unavailable"))
                      for p in patients)
@@ -118,7 +124,7 @@ def accounts(lab):
 
 
 def add(lab):
-    people = "".join(check("person", p, FAMILY[p][0] + " Lane",
+    people = "".join(check("person", p, patient_name(p),
                            "Self" if p == "maya" else "Child", True)
                      for p in lab.unregistered())
     return (title("Add Login", "Register your family",
@@ -136,7 +142,7 @@ def review(lab):
 
 def family(lab):
     lab.access("patient")
-    people = "".join(check("person", p, FAMILY[p][0] + " Lane", f"{FAMILY[p][1]} min", True)
+    people = "".join(check("person", p, patient_name(p), f"{FAMILY[p][1]} min", True)
                      for p in lab.patients())
     return (title("Patients", "Schedule family",
                   "Choose who needs a visit. We’ll look for consecutive times with the same provider.")

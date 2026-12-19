@@ -6,6 +6,8 @@ from playwright.sync_api import expect, sync_playwright
 
 from server import serve
 
+MY_ACCOUNTS = "My Accounts"
+
 
 def exercise(page, url):
     page.set_default_timeout(5000)
@@ -23,7 +25,7 @@ def exercise(page, url):
     fits()
     click("Login")
     click("Sign in")
-    visible("My Accounts")
+    visible(MY_ACCOUNTS)
     click("Add Login")
     click("Register selected")
     visible("Awaiting review")
@@ -34,14 +36,14 @@ def exercise(page, url):
     visible("90 min together")
     click("9:00 AM – 10:30 AM")
     visible("4 appointments confirmed")
-    click("My Accounts")
+    click(MY_ACCOUNTS)
     click("Willow Court")
     fits()
     page.get_by_label("Resident A4").check()
     click("Add to rounds")
     visible("4 requests")
     assert "Resident B1" not in page.locator("main").inner_text()
-    click("My Accounts")
+    click(MY_ACCOUNTS)
     click("Plan rounds")
     visible("1 pending")
     fits()
@@ -59,7 +61,7 @@ def exercise(page, url):
     click("Simulate email verification")
     visible("Email verified")
     click("Sign in")
-    visible("My Accounts")
+    visible(MY_ACCOUNTS)
     for label in ("Nia", "Willow Court", "Plan rounds"):
         assert label not in page.locator("main").inner_text()
     click("Add Login")

@@ -149,10 +149,25 @@ class Lab:
             raise PermissionError
 
     def act(self, action, fields):
-        if action == "logout" and self.session:
+        if not self.session:
+            self._login(action)
+        elif action == "logout":
             self.session.logout()
             self.__init__()
-            return
+        elif action == "accounts":
+            self.page, self.selection, self.options = "accounts", None, ()
+        elif self.page == "accounts":
+            self._choose_account(action)
+        elif self.page in ("add", "review"):
+            self._intake(action, fields)
+        elif self.page in ("family", "options"):
+            self._family_booking(action, fields)
+        elif self.page in ("roster", "planner", "week"):
+            self._rounds(action, fields)
+        else:
+            raise PermissionError
+
+    def _login(self, action):
         if self.page == "welcome" and action == "login":
             self.page = "login"
             return
@@ -168,24 +183,24 @@ class Lab:
             self.session = self.store.sign_in(self.actor, verified=True)
             self.page = "accounts"
             return
-        if not self.session:
+        raise PermissionError
+
+    def _choose_account(self, action):
+        if action == "pending" and self.pending:
+            self.page = "review"
+        elif action == "add" and "patient" in self.session.add_choices() and self.unregistered():
+            self.page = "add"
+        elif action == "family":
+            self.open_account("patient")
+        elif action == "planner":
+            self.open_account("staff")
+        elif action.startswith("site-"):
+            self.open_account("facility", action[5:])
+        else:
             raise PermissionError
-        if action == "accounts":
-            self.page, self.selection, self.options = "accounts", None, ()
-        elif self.page == "accounts":
-            if action == "pending" and self.pending:
-                self.page = "review"
-            elif action == "add" and "patient" in self.session.add_choices() and self.unregistered():
-                self.page = "add"
-            elif action == "family":
-                self.open_account("patient")
-            elif action == "planner":
-                self.open_account("staff")
-            elif action.startswith("site-"):
-                self.open_account("facility", action[5:])
-            else:
-                raise PermissionError
-        elif self.page == "add" and action == "register":
+
+    def _intake(self, action, fields):
+        if self.page == "add" and action == "register":
             refs = selected(fields.get("person"), self.unregistered())
             members = [Member(p, "self" if p == "maya" else "dependent") for p in refs]
             receipts = self.session.register_family(PRACTICE, uuid4().hex, members)
@@ -198,7 +213,11 @@ class Lab:
                                            operations={"view", "schedule"})
             self.pending.clear()
             self.page = "accounts"
-        elif self.page == "family" and action == "find":
+        else:
+            raise PermissionError
+
+    def _family_booking(self, action, fields):
+        if self.page == "family" and action == "find":
             refs = selected(fields.get("person"), self.patients())
             self.preview = self.session.require_patients(PRACTICE, refs, "schedule",
                                                          selection=self.selection)
@@ -213,7 +232,11 @@ class Lab:
             self.check_preview(block.visits)
             self.booked = self.schedule.confirm(self.actor, block, uuid4().hex)
             self.page = "confirmed"
-        elif self.page == "roster" and action == "submit":
+        else:
+            raise PermissionError
+
+    def _rounds(self, action, fields):
+        if self.page == "roster" and action == "submit":
             site = self.access("facility", "roster").site
             refs = selected(fields.get("resident"), ROSTERS[site])
             self.schedule.add_to_rounds(self.actor, site, [self.need(p) for p in refs])

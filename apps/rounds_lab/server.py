@@ -73,6 +73,7 @@ class Handler(BaseHTTPRequestHandler):
         self.show(lab)
 
     def log_message(self, *_):
+        # Keep the local fixture quiet and avoid persisting request details.
         pass
 
 

@@ -16,7 +16,9 @@ Open [the local exercise](http://127.0.0.1:8030/). Every fresh visit to the root
 2. From **My Accounts** open **Willow Court**. Choose **Resident A4** and **Add to rounds**. The practice gets a request without a provider or date. Adding A5 leaves a separate request awaiting a duration estimate. This exercise never confirms a facility visit.
 3. Return to **My Accounts** and choose **Plan rounds**. The default 180 minutes include 45 minutes of driving, 15 minutes of setup and 15 minutes of buffer. Seven 15-minute visits fit. The previous order takes 65 minutes of driving and fits five. Change either endpoint, the window or the margin and recalculate. **Rebalance week** uses an independent four-site example. It keeps East 1 on Monday and saves 60 minutes of driving over two days.
 
-Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visits-only estimate is separate. There is no contract, invoice or guarantee.
+The returning fixture has separate scheduling and coverage management grants on its staff assignment. Scheduling alone lets staff compare routes. Only coverage managers can see labor costs, change margins and calculate coverage prices.
+
+Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visit estimate is separate. Both fee options use the full cost calculation to avoid rounding fractional provider hours too early. There is no contract, invoice or guarantee.
 
 ## Repeat the checks
 

@@ -226,7 +226,7 @@ def planner(lab):
 def coverage(lab, plan):
     lab.access("staff", "manage_coverage")
     economics = sim.profitability(len(plan.scheduled), 110, lab.minutes, 120, 15, 30)
-    quote = sim.coverage_quote(economics.cost, lab.margin, 52)
+    quote = sim.coverage_quote(economics, lab.margin, 52)
     return f"""
         <section><h2>Coverage at zero visits</h2>
         <p>52 rounds per year · {lab.margin}% target margin</p>

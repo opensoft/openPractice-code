@@ -1,0 +1,360 @@
+"""Practice-only, offline comparisons for confirmed blocks of rounds.
+
+The caller supplies authorized synthetic references, a directed travel snapshot
+for the selected departure period and requests in priority order. Screen staff,
+resources, committed visits and time windows before calling. This planner has
+no calendar, persistence, routing service, payroll or billing connection.
+"""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from itertools import combinations, pairwise, permutations
+
+
+def _count(value: int, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"Expected a whole number of at least {minimum}.")
+    return value
+
+
+def _reference(value: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Provide a nonempty reference.")
+
+
+def _sites(values: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise ValueError("Provide a collection of site references.")
+    sites = tuple(values)
+    for site in sites:
+        _reference(site)
+    if len(set(sites)) != len(sites):
+        raise ValueError("A route can include each site only once.")
+    return sites
+
+
+@dataclass(frozen=True)
+class Block:
+    """Minutes available after other commitments. Endpoints stay private."""
+
+    provider: str
+    minutes: int
+    start: str = field(repr=False)
+    end: str = field(repr=False)
+    eligible_sites: frozenset[str]
+    buffer: int = 0
+    transition: int = 0
+
+    def __post_init__(self):
+        for ref in (self.provider, self.start, self.end):
+            _reference(ref)
+        object.__setattr__(self, "eligible_sites", frozenset(_sites(self.eligible_sites)))
+        if _count(self.buffer) > _count(self.minutes, 1):
+            raise ValueError("The buffer exceeds the block.")
+        _count(self.transition)
+
+
+@dataclass(frozen=True)
+class Visit:
+    """A distinct need, with None indicating a duration awaiting review."""
+
+    id: str
+    site: str
+    minutes: int | None
+
+    def __post_init__(self):
+        _reference(self.id)
+        _reference(self.site)
+        if self.minutes is not None:
+            _count(self.minutes, 1)
+
+
+@dataclass(frozen=True)
+class Stop:
+    site: str
+    scheduled: tuple[str, ...]
+    patient_minutes: int
+    overhead_minutes: int
+
+
+@dataclass(frozen=True)
+class Plan:
+    stops: tuple[Stop, ...]
+    drive_minutes: int
+    buffer_minutes: int
+    remaining_minutes: int
+    pending: tuple[str, ...]
+
+    @property
+    def order(self) -> tuple[str, ...]:
+        return tuple(stop.site for stop in self.stops)
+
+    @property
+    def scheduled(self) -> tuple[str, ...]:
+        return tuple(visit for stop in self.stops for visit in stop.scheduled)
+
+    @property
+    def patient_minutes(self) -> int:
+        return sum(stop.patient_minutes for stop in self.stops)
+
+    @property
+    def overhead_minutes(self) -> int:
+        """Includes setup at each site and transitions between residents."""
+        return sum(stop.overhead_minutes for stop in self.stops)
+
+
+@dataclass(frozen=True)
+class Simulation:
+    best: Plan | None
+    baseline: Plan | None
+    alternatives: tuple[Plan, ...]
+    reasons: dict[str, str]
+    missing_travel: bool
+
+
+Travel = Mapping[tuple[str, str], int]
+Overhead = Mapping[str, int]
+
+
+def _fit(block: Block, visits: tuple[Visit, ...], order: tuple[str, ...],
+         driving: int, overhead: Overhead) -> Plan | None:
+    free = block.minutes - block.buffer - driving - sum(overhead[site] for site in order)
+    if free < 0:
+        return None
+
+    # Select in priority order first, then show the selected visits in route order.
+    selected = {site: [] for site in order}
+    patient = dict.fromkeys(order, 0)
+    pending = []
+    for visit in visits:
+        if visit.site not in selected or visit.minutes is None:
+            pending.append(visit.id)
+            continue
+        transition = block.transition if selected[visit.site] else 0
+        if free < transition + visit.minutes:
+            pending.append(visit.id)
+            continue
+        selected[visit.site].append(visit.id)
+        patient[visit.site] += visit.minutes
+        free -= transition + visit.minutes
+    stops = tuple(
+        Stop(site, tuple(selected[site]), patient[site],
+             overhead[site] + max(0, len(selected[site]) - 1) * block.transition)
+        for site in order
+    )
+    return Plan(stops, driving, block.buffer, free, tuple(pending))
+
+
+def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Overhead,
+             *, required: Iterable[str] = (), baseline: Iterable[str] | None = None) -> Simulation:
+    """Compare all orders of up to three candidate sites in a single block.
+
+    Select the earliest requested visits that fit, breaking ties on driving,
+    overhead and site reference. Optional stops require a scheduled resident.
+    Required stops reserve travel and setup even with no residents. Missing
+    legs are never reversed or treated as free. An infeasible baseline or
+    proposal is returned as None. No private endpoints appear in the result.
+    """
+    requests = tuple(visits)
+    if len({v.id for v in requests}) != len(requests):
+        raise ValueError("Each visit needs a unique reference.")
+    mandatory = frozenset(_sites(required))
+    original = _sites(baseline) if baseline is not None else ()
+    eligible = block.eligible_sites
+    sites = mandatory | ({v.site for v in requests if v.minutes is not None} & eligible)
+    if not mandatory <= eligible:
+        raise ValueError("The provider is ineligible for a required site.")
+    if len(sites) > 3:
+        raise ValueError("Select at most three eligible sites per simulation.")
+    for site in sites:
+        if site not in overhead:
+            raise ValueError("Supply a reviewed overhead estimate for every candidate site.")
+        _count(overhead[site])
+
+    plans = []
+    current = None
+    reachable = set()
+    missing_travel = False
+    for size in range(max(1, len(mandatory)), len(sites) + 1):
+        for order in permutations(sorted(sites), size):
+            if not mandatory.issubset(order):
+                continue
+            legs = tuple((a, b) for a, b in pairwise((block.start, *order, block.end)) if a != b)
+            if any(leg not in travel for leg in legs):
+                missing_travel = True
+                continue
+            reachable.update(order)
+            driving = sum(_count(travel[leg]) for leg in legs)
+            plan = _fit(block, requests, order, driving, overhead)
+            if plan is None:
+                continue
+            if order == original:
+                current = plan
+            if all(stop.scheduled or stop.site in mandatory for stop in plan.stops):
+                plans.append(plan)
+
+    def rank(plan: Plan):
+        pending = set(plan.pending)
+        return tuple(v.id in pending for v in requests), plan.drive_minutes, plan.overhead_minutes, plan.order
+
+    plans.sort(key=rank)
+    best = plans[0] if plans else None
+    assigned = set(best.scheduled) if best else set()
+    reasons = {}
+    for visit in requests:
+        if visit.id in assigned:
+            continue
+        if visit.site not in eligible:
+            reason = "Provider ineligible for site"
+        elif visit.minutes is None:
+            reason = "Duration needs review"
+        elif visit.site not in reachable:
+            reason = "Missing travel estimate"
+        else:
+            reason = "Insufficient capacity on selected route"
+        reasons[visit.id] = reason
+    return Simulation(best, current, tuple(plans[1:]), reasons, missing_travel)
+
+
+@dataclass(frozen=True)
+class Rebalance:
+    baseline: tuple[Plan, Plan]
+    proposal: tuple[Plan, Plan]
+    moved_sites: tuple[str, ...]
+
+    @property
+    def saved_minutes(self) -> int:
+        return sum(p.drive_minutes for p in self.baseline) - sum(p.drive_minutes for p in self.proposal)
+
+
+def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel: Travel,
+                   overhead: Overhead, baseline: tuple[tuple[str, ...], tuple[str, ...]],
+                   *, protected: Iterable[str] = ()) -> Rebalance:
+    """Compare two distinct flexible windows with at most three stops each.
+
+    Move whole sites only. A site appears once in this pair. Protect its
+    window with 'protected', and exclude time-locked work from both inputs.
+    Supply only visits cleared for either window and a comparable travel
+    snapshot. Retain every stop and each previously fitting visit.
+    """
+    a, b = (_sites(order) for order in baseline)
+    sites = _sites(a + b)
+    if not 1 <= len(a) <= 3 or not 1 <= len(b) <= 3:
+        raise ValueError("Each window needs one to three distinct stops.")
+    fixed = frozenset(_sites(protected))
+    requests = tuple(visits)
+    if not fixed.issubset(sites) or any(v.site not in sites for v in requests):
+        raise ValueError("Each visit and protected site must belong to the baseline.")
+    if len({v.id for v in requests}) != len(requests):
+        raise ValueError("Each visit needs a unique reference.")
+
+    def options(block, order):
+        subset = (v for v in requests if v.site in order)
+        return simulate(block, subset, travel, overhead, required=order, baseline=order)
+
+    start = options(first, a).baseline, options(second, b).baseline
+    if None in start:
+        raise ValueError("Each baseline route needs verified travel and enough time for its stops.")
+
+    def rank(pair):
+        pending = {ref for plan in pair for ref in plan.pending}
+        return tuple(v.id in pending for v in requests), sum(p.drive_minutes for p in pair)
+
+    must_keep = set(start[0].scheduled + start[1].scheduled)
+    proposal = Rebalance(start, start, ())
+    score = rank(start), 0
+    for count in range(max(1, len(sites) - 3), min(3, len(sites) - 1) + 1):
+        for left in combinations(sites, count):
+            right = tuple(site for site in sites if site not in left)
+            moved = tuple(site for site in sites if (site in left) != (site in a))
+            if fixed.intersection(moved):
+                continue
+            if not first.eligible_sites.issuperset(left) or not second.eligible_sites.issuperset(right):
+                continue
+            one, two = options(first, left).best, options(second, right).best
+            if one is None or two is None or not must_keep.issubset(one.scheduled + two.scheduled):
+                continue
+            candidate = rank((one, two)), len(moved)
+            if candidate < score:
+                score = candidate
+                proposal = Rebalance(start, (one, two), moved)
+    return proposal
+
+
+def learned_minutes(samples: Iterable[int], default: int, minimum: int = 0,
+                    min_samples: int = 3) -> int:
+    """Ceiling mean of reviewed, comparable actuals, one kind per call.
+
+    Group visit contact, a directional leg or fixed setup separately. Exclude
+    charting and exceptional delays before use. Never lower a policy floor.
+    """
+    observations = tuple(_count(value) for value in samples)
+    estimate = _count(default)
+    if len(observations) >= _count(min_samples, 1):
+        estimate = -(-sum(observations) // len(observations))
+    return max(_count(minimum), estimate)
+
+
+def territory_gap(demand_minutes: int, capacity_minutes: int) -> int:
+    """Shortage within one area, skill and window after subtracting travel."""
+    return max(0, _count(demand_minutes) - _count(capacity_minutes))
+
+
+Money = Decimal | int
+_CENT = Decimal("0.01")
+
+
+def _amount(value: Money) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise ValueError("Supply an integer or exact decimal amount.")
+    amount = Decimal(value)
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Supply a finite nonnegative amount.")
+    return amount
+
+
+@dataclass(frozen=True)
+class Economics:
+    revenue: Decimal
+    contribution: Decimal
+    cost: Decimal
+    profit: Decimal
+    margin_percent: Decimal | None
+
+
+def profitability(visits: int, net_per_visit: Money, provider_minutes: int, hourly_cost: Money,
+                  direct_cost: Money, overhead: Money) -> Economics:
+    """Estimate period results. Include all paid travel and setup minutes once."""
+    revenue = _count(visits) * _amount(net_per_visit)
+    direct = _count(provider_minutes) * _amount(hourly_cost) / 60 + _amount(direct_cost)
+    cost = direct + _amount(overhead)
+    profit = revenue - cost
+    margin = (100 * profit / revenue).quantize(_CENT, rounding=ROUND_HALF_UP) if revenue else None
+    return Economics(revenue, revenue - direct, cost, profit, margin)
+
+
+@dataclass(frozen=True)
+class CoverageQuote:
+    per_round: Decimal
+    monthly: Decimal
+    round_fees: Decimal
+    retainer_fees: Decimal
+
+
+def coverage_quote(cost: Money, margin_percent: Money, rounds: int, months: int = 12) -> CoverageQuote:
+    """Price a constant reserved cost per round with no clinical receipts.
+
+    Supply the actual number of covered dates and full monthly periods.
+    Each option rounds independently from the underlying cost.
+    """
+    _count(rounds, 1)
+    _count(months, 1)
+    target = _amount(margin_percent)
+    if target >= 100:
+        raise ValueError("The target margin must be below 100 percent.")
+    basis = _amount(cost) * 100
+    divisor = 100 - target
+    per_round = (basis / divisor).quantize(_CENT, rounding=ROUND_CEILING)
+    monthly = (basis * rounds / (divisor * months)).quantize(_CENT, rounding=ROUND_CEILING)
+    return CoverageQuote(per_round, monthly, per_round * rounds, monthly * months)

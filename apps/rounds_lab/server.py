@@ -29,7 +29,12 @@ class Handler(BaseHTTPRequestHandler):
     def show(self, lab, error=False):
         # Each form has one use. No sessions survive process exit or move between tabs.
         token = token_urlsafe(24)
-        page = document(lab, token, error)
+        try:
+            page = document(lab, token, error)
+        except PermissionError:
+            # An expired selection can invalidate the page as well as the action.
+            lab.act("accounts", {})
+            page = document(lab, token, error=True)
         with self.server.pool_lock:
             pool = self.server.walkthroughs
             pool[token] = lab

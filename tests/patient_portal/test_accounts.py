@@ -47,6 +47,21 @@ class AccountTests(TestCase):
         with self.assertRaises(PermissionError):
             self.login.require(None, "schedule")
 
+    def test_lazy_rights_can_read_existing_grants_without_reentering_the_store_lock(self):
+        requests = self.login.register_family("north", "batch", self.family[:2])
+        prior = self.approve(requests[0], "p1")
+
+        def reviewed_rights():
+            # Fail immediately instead of hanging the suite if iteration moves under the lock.
+            self.assertFalse(self.store._lock.locked())
+            yield from self.login.my_accounts()[0].operations
+
+        child = self.approve(requests[1], "p2", operations=reviewed_rights())
+        staff = self.store.add_login("parent", "north", "staff", "employee-1",
+                                     evidence="assignment", operations=reviewed_rights())
+        self.assertEqual(child.operations, prior.operations)
+        self.assertEqual(staff.operations, prior.operations)
+
     def test_no_invite_independent_intake_and_retry_after_partial_review(self):
         ids = self.login.register_family("north", "batch", self.family)
         self.assertEqual(len(set(ids)), 4)

@@ -89,8 +89,11 @@ def verified(_):
 
 
 def accounts(lab):
-    patients = lab.patients()
-    family = "".join(line(FAMILY[p][0] + " Lane", "Self" if p == "maya" else "Child")
+    patients = lab.patients(operation=None)
+    schedulable = set(lab.patients())
+    family = "".join(line(FAMILY[p][0] + " Lane",
+                          ("Self" if p == "maya" else "Child")
+                          + ("" if p in schedulable else " · Scheduling unavailable"))
                      for p in patients)
     if not patients:
         family = "<p>No patient profiles yet. Register yourself, your children or both.</p>"
@@ -98,7 +101,7 @@ def accounts(lab):
         family += button("Review pending registrations", "pending", "link")
     if lab.unregistered():
         family += button("Add Login", "add")
-    if patients:
+    if schedulable:
         family += button("Schedule family", "family")
     grants = [g for g in lab.session.my_accounts() if g.practice == PRACTICE]
     facilities = "".join(button(SITES[g.site], "site-" + g.site, "tile")
@@ -107,7 +110,7 @@ def accounts(lab):
     if facilities:
         cards.append("<h2>Facilities</h2><p>Open a resident roster to request rounds.</p>" + facilities)
     if any(g.kind == "staff" and "schedule" in g.operations for g in grants):
-        cards.append("<h2>Staff</h2><p>One scheduler profile. Compare routes and model coverage.</p>"
+        cards.append("<h2>Staff</h2><p>Compare routes and see which visits fit.</p>"
                      + button("Plan rounds", "planner", "secondary"))
     entries = "".join(f"<section><i>{i:02}</i>{card}</section>" for i, card in enumerate(cards, 1))
     return (title("Welcome, Maya", "My Accounts", "Choose who you are acting for at Cedar Grove.")
@@ -144,8 +147,7 @@ def options(lab):
     if not lab.options:
         return title("Patients", "No complete block", "No appointments were booked. Try a smaller group.")
     first = lab.options[0]
-    lab.session.require_patients(first.practice, [v.patient for v in first.visits],
-                                 "schedule", selection=lab.selection)
+    lab.check_preview(first.visits)
     choices = "".join(button(f"{time(b.start)} – {time(b.end)}", f"book-{i}", "secondary")
                       for i, b in enumerate(lab.options))
     return (title("Family appointments", f"{first.end-first.start} min together",
@@ -154,8 +156,7 @@ def options(lab):
 
 
 def confirmed(lab):
-    lab.session.require_patients(lab.preview[0].practice, [a.patient for a in lab.booked],
-                                 "schedule", selection=lab.selection)
+    lab.check_preview(lab.booked)
     booked = "".join(line(FAMILY[a.patient][0], f"{time(a.start)} – {time(a.end)}")
                      for a in lab.booked)
     count = len(lab.booked)
@@ -166,18 +167,21 @@ def confirmed(lab):
 
 def roster(lab):
     site = lab.access("facility", "roster").site
-    requests = {r.patient: r.minutes for r in lab.requests(site)}
-    total = sum(m or 0 for m in requests.values())
-    unknown = sum(m is None for m in requests.values())
+    requests = lab.requests(site)
+    total = sum(r.minutes or 0 for r in requests)
+    unknown = sum(r.minutes is None for r in requests)
     people = ""
+    submit = ""
     for p in ROSTERS[site]:
-        minutes = lab.need(p).minutes
-        duration = f"{minutes} min" if minutes else "Estimate pending"
-        if p in requests:
-            people += line("Resident " + p, "Requested · " + duration)
-        else:
+        default = lab.need(p)
+        needs = [r for r in requests if r.patient == p]
+        for i, need in enumerate(needs, 1):
+            duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
+            people += line("Resident " + p, f"Request {i} · {duration}")
+        if not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
+            duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
             people += check("resident", p, "Resident " + p, duration)
-    submit = button("Add to rounds", "submit") if len(requests) < len(ROSTERS[site]) else ""
+            submit = button("Add to rounds", "submit")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
                   "Requests remain pending until the practice confirms capacity.")
             + f'<section><h2>{len(requests)} requests</h2>'
@@ -187,12 +191,14 @@ def roster(lab):
 def planner(lab):
     result = lab.routes()
     plan = result.best
+    management = "manage_coverage" in lab.access("staff").operations
     controls = (select("start", "Start from", ("home", "office"), lab.start)
                 + select("end", "Return to", ("office", "home"), lab.end)
-                + select("minutes", "Time window", (120, 150, 180, 210, 240), lab.minutes, " min")
-                + select("margin", "Target margin", (0, 15, 20, 25, 30, 35), lab.margin, "%"))
+                + select("minutes", "Time window", (120, 150, 180, 210, 240), lab.minutes, " min"))
+    if management:
+        controls += select("margin", "Target margin", (0, 15, 20, 25, 30, 35), lab.margin, "%")
     lead = (title("Practice staff · Dr. Choi", "Plan rounds", "Three required sites. "
-                  "Try different endpoints, time windows and target margins. Changes are previews only.")
+                  "Try different endpoints and time windows. Changes are previews only.")
             + f'<section class="controls">{controls}{button("Recalculate","recalculate")}</section>')
     if plan is None:
         return lead + '<section>No feasible itinerary. Try a longer time window.</section>'
@@ -207,14 +213,21 @@ def planner(lab):
     pending = "".join(line(f"Resident {p}", result.reasons[p]) for p in plan.pending)
     timing = (f"{plan.patient_minutes} min with residents · {plan.overhead_minutes} min on site setup · "
               f"{plan.buffer_minutes} min buffer · {plan.remaining_minutes} min free")
-    economics = sim.profitability(len(plan.scheduled), 110, lab.minutes, 120, 15, 30)
-    quote = sim.coverage_quote(economics.cost, lab.margin, 52)
-    return lead + f"""
-        <div class="grid">
+    itinerary = f"""
         <section><h2>Suggested order</h2><div class="stats">
         {metric("Visits that fit", len(plan.scheduled))}{metric("Driving", str(plan.drive_minutes)+" min")}
         </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
-        {pending}{button("Rebalance week", "week", "secondary")}</section>
+        {pending}{button("Rebalance week", "week", "secondary")}</section>"""
+    if not management:
+        return lead + itinerary
+    return lead + '<div class="grid">' + itinerary + coverage(lab, plan) + '</div>'
+
+
+def coverage(lab, plan):
+    lab.access("staff", "manage_coverage")
+    economics = sim.profitability(len(plan.scheduled), 110, lab.minutes, 120, 15, 30)
+    quote = sim.coverage_quote(economics.cost, lab.margin, 52)
+    return f"""
         <section><h2>Coverage at zero visits</h2>
         <p>52 rounds per year · {lab.margin}% target margin</p>
         {metric("Per round", f"${quote.per_round:,.2f}")}
@@ -222,8 +235,7 @@ def planner(lab):
         {line("Reserved cost", f"${economics.cost:,.2f}")}
         <p class="note">$120 per provider hour, plus $15 direct cost and $30 overhead. Fees exclude clinical receipts.</p>
         <h3>Visits alone</h3>{line("Projected profit", f"${economics.profit:,.2f}")}
-        <p class="note">Assumes $110 net per completed visit, without a coverage fee.</p></section>
-        </div>"""
+        <p class="note">Assumes $110 net per completed visit, without a coverage fee.</p></section>"""
 
 
 def week(lab):

@@ -48,6 +48,7 @@ def exercise(page, url):
     page.get_by_label("Start from").select_option("office")
     page.get_by_label("Target margin").select_option("30")
     click("Recalculate")
+    visible("2 pending")
     visible("$578.58")
     click("Rebalance week")
     visible("60 min saved")

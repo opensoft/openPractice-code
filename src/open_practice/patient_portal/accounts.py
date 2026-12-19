@@ -17,7 +17,7 @@ from uuid import uuid4
 _OPERATIONS = {
     "patient": {"view", "schedule", "intake", "documents", "balances", "pay"},
     "facility": {"roster", "schedule", "finance", "audit", "administer", "coordinate"},
-    "staff": {"view", "schedule", "review"},
+    "staff": {"view", "schedule", "review", "manage_coverage"},
 }
 _DENIED = "This account cannot perform the requested operation."
 
@@ -99,12 +99,13 @@ class PortalAccounts:
     def approve_patient(self, request_id: str, patient_id: str, *, evidence: str,
                         operations: Iterable[str], expires_at: datetime | None = None) -> Grant:
         """Resolve a single request after practice registry review and proof of authority."""
+        rights = frozenset(operations)
         with self._lock:
             if request_id not in self._requests:
                 raise ValueError("Unknown intake request.")
             actor, practice, member = self._requests[request_id]
             return self._issue(actor, practice, "patient", patient_id, None, member.relationship,
-                               evidence, operations, expires_at, request_id)
+                               evidence, rights, expires_at, request_id)
 
     def add_login(self, actor: str, practice: str, kind: str, subject: str, *,
                   evidence: str, operations: Iterable[str], site: str | None = None,
@@ -114,14 +115,14 @@ class PortalAccounts:
             _references(site)
         elif kind != "staff" or site is not None:
             raise ValueError("Expected a staff assignment or facility membership.")
+        rights = frozenset(operations)
         with self._lock:
             return self._issue(actor, practice, kind, subject, site, kind,
-                               evidence, operations, expires_at, None)
+                               evidence, rights, expires_at, None)
 
     def _issue(self, actor, practice, kind, subject, site, relationship,
-               evidence, operations, expires_at, request_id):
+               evidence, rights, expires_at, request_id):
         _references(actor, practice, subject, evidence)
-        rights = frozenset(operations)
         if not rights or not rights <= _OPERATIONS[kind]:
             raise ValueError("Choose explicit operations permitted for this account.")
         now = _instant(self._clock())

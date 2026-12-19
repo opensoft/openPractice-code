@@ -1,15 +1,53 @@
 """Exercise the integration of the three independent models with fictional identities."""
+from contextlib import closing
 from http.client import HTTPConnection
 import re
 from threading import Thread
 import unittest
 from urllib.parse import urlencode
 
-from lab import Lab
+from open_practice.patient_portal.accounts import Member
+
+from lab import ACTOR, PRACTICE, Lab, groups
 from server import serve
+from views import document
 
 
 class PreviewForms(unittest.TestCase):
+    def test_access_change_during_booking_returns_a_fresh_account_picker(self):
+        self.check_stale_picker(reapprove=False)
+
+    def test_reapproval_during_booking_requires_a_fresh_search(self):
+        self.check_stale_picker(reapprove=True)
+
+    def check_stale_picker(self, reapprove):
+        lab = Lab()
+        for action in ("login", "signin", "add", "register", "review", "family", "find"):
+            lab.act(action, {"person": ["nia", "eli"]})
+        lab.store.revoke(next(g.id for g in lab.session.my_accounts() if g.subject == "eli"))
+        if reapprove:
+            fresh, = lab.session.register_family(PRACTICE, "fresh", [Member("eli", "dependent")])
+            lab.store.approve_patient(fresh, "eli", evidence="new-review", operations={"view", "schedule"})
+        with serve(port=0) as server:
+            server.walkthroughs["old"] = lab
+            with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as connection:
+                connection.request("POST", "/", urlencode({"token": "old", "action": "book-0"}),
+                                   {"Content-Type": "application/x-www-form-urlencoded"})
+                server.handle_request()
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                page = response.read().decode()
+            self.assertIn('role="alert"', page)
+            self.assertIn("My Accounts", page)
+            self.assertIn("Nia Lane", page)
+            self.assertEqual("Eli Lane" in page, reapprove)
+            self.assertNotIn("40 min together", page)
+            self.assertNotIn("book-0", page)
+            self.assertFalse(lab.booked)
+            self.assertFalse(lab.options)
+            self.assertIsNone(lab.selection)
+            self.assertIn(re.search('name="token" value="([^"]+)"', page)[1], server.walkthroughs)
+
     def test_a_stale_form_cannot_replay_and_tabs_stay_separate(self):
         with serve(port=0) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
@@ -100,6 +138,65 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.act("book-0")
         self.assertFalse(self.lab.booked)
+
+    def test_view_only_patient_is_linked_but_cannot_block_another_patient(self):
+        self.act("add")
+        self.act("register", person=["nia", "eli"])
+        for subject, rights in (("nia", {"view"}), ("eli", {"schedule"})):
+            self.lab.store.approve_patient(self.lab.pending.pop(subject), subject,
+                                           evidence="verified-" + subject, operations=rights)
+        self.act("accounts")
+        self.assertIn("Nia Lane", document(self.lab, "example"))
+        self.assertNotIn("nia", self.lab.unregistered())
+        self.act("family")
+        html = document(self.lab, "example")
+        self.assertNotIn("Nia Lane", html)
+        self.assertIn("Eli Lane", html)
+        self.act("find", person=["eli"])
+        self.act("book-0")
+        self.assertEqual(len(self.lab.booked), 1)
+
+    def test_new_review_after_revocation_requires_fresh_evidence(self):
+        self.act("add")
+        self.act("register", person=["nia"])
+        self.act("review")
+        prior = next(g for g in self.lab.session.my_accounts() if g.subject == "nia")
+        self.lab.store.revoke(prior.id)
+        self.act("add")
+        self.act("register", person=["nia"])
+        self.assertEqual(self.lab.patients(), [])
+        self.act("review")
+        current = next(g for g in self.lab.session.my_accounts() if g.subject == "nia")
+        self.assertNotEqual(current.id, prior.id)
+
+    def test_scheduler_without_management_access_can_only_model_capacity(self):
+        staff = next(g for g in self.lab.session.my_accounts() if g.kind == "staff")
+        self.lab.store.revoke(staff.id)
+        self.lab.store.add_login(ACTOR, PRACTICE, "staff", staff.subject,
+                                 evidence="schedule-only", operations={"schedule"})
+        self.act("planner")
+        fields = dict(start=["office"], end=["home"], minutes=["150"])
+        with self.assertRaises(PermissionError):
+            self.act("recalculate", margin=["35"], **fields)
+        self.assertEqual((self.lab.minutes, self.lab.margin), (180, 25))
+        self.act("recalculate", **fields)
+        html = document(self.lab, "example")
+        self.assertIn("Visits that fit", html)
+        for term in ("$", "Target margin", "Reserved cost", "Projected profit"):
+            self.assertNotIn(term, html)
+
+    def test_distinct_requests_for_one_resident_survive_roster_and_route(self):
+        self.act("site-A")
+        self.lab.schedule.add_to_rounds(ACTOR, "A", [groups.Need("A1", "follow-up", 25)])
+        html = document(self.lab, "example")
+        self.assertIn("4 requests", html)
+        self.assertIn("70 estimated minutes", html)
+        self.assertIn("25 min", html)
+        self.act("accounts")
+        self.act("planner")
+        plan = self.lab.routes().best
+        self.assertEqual(len(set(plan.scheduled + plan.pending)), 8)
+        self.assertIn("Suggested order", document(self.lab, "example"))
 
     def test_facility_changes_demand_but_not_the_schedule(self):
         self.act("site-A")

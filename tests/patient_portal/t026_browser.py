@@ -15,6 +15,8 @@ from playwright.sync_api import expect, sync_playwright
 ORIGIN = "https://127.0.0.1:8443"
 ROUTE = ORIGIN + "/api/method/open_practice._t026.screen"
 traffic = Counter()
+PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),
+                 ("Call billing", "720.555.0131", "7205550131"))
 
 
 # Counts only. Never read or report cookie contents or browser storage entries.
@@ -69,8 +71,11 @@ def check(page, reply, status=200, *, anchor=""):
         assert reply.request.header_value("origin") == ORIGIN
         assert reply.request.header_value("referer") == ROUTE
     assert page.evaluate("isSecureContext && document.documentElement.scrollWidth <= innerWidth")
-    assert page.get_by_role("link", name="Call scheduling").is_visible()
-    assert page.get_by_role("link", name="Call billing").is_visible()
+    for label, display, dial in PHONE_ACTIONS:
+        action = page.get_by_role("link", name=label, exact=True)
+        expect(action).to_be_visible()
+        expect(action).to_have_attribute("href", "tel:" + dial)
+        expect(page.locator("#practice-help")).to_contain_text(display)
     if status != 200:
         content = page.locator("body").inner_text()
         assert "Request unavailable" in content
@@ -552,7 +557,7 @@ def practice_help(page, *, link):
     expect(page.get_by_role("status")).to_have_attribute("aria-live", "polite")
     page.keyboard.press("Enter")
     expect(page.locator("#practice-help")).to_be_focused()
-    for label, number in (("Call scheduling", "+13035550120"), ("Call billing", "+13035550121")):
+    for label, _, number in PHONE_ACTIONS:
         page.keyboard.press("Tab")
         action = page.get_by_role("link", name=label)
         expect(action).to_be_focused()

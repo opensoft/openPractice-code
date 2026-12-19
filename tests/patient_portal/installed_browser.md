@@ -43,6 +43,19 @@ tablespace check in the disposable registry harness.
    installed app's `open_practice/__init__.py` in the temporary container.
    This is the only step that makes the test method reachable. No production
    hooks, route changes or site patches are required.
+   Before starting any browser mode, configure the two fictional phone
+   numbers for this disposable site. The public help shown by this
+   fixture belongs to practice A. Use only the supplied test numbers.
+
+   ```sh
+   bench --site registry.localhost set-config open_practice_scheduling_phone '+1 (720) 555-0130'
+   bench --site registry.localhost set-config open_practice_billing_phone '720.555.0131'
+   ```
+
+   Check the visible numbers and both phone targets on the normal and
+   unavailable pages without placing calls. A missing or invalid number
+   must show its own unavailable message and leave the other action usable.
+
 3. Before starting the web workers for the default and `--patient-first`
    runs, set the synthetic HealthLinc destination on the disposable site.
    This is a separate site setting from the scheduler. The test browser

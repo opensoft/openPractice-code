@@ -15,6 +15,9 @@ from open_practice.patient_portal.workflows import Held, opaque
 from synthetic_site import ALICE, STAFF, Site
 
 
+PHONES = dict(scheduling_phone="+1 (720) 555-0130", billing_phone="720.555.0131")
+
+
 @contextmanager
 def page_for(browser, site, identity, metrics, touch):
     guard, handle = opaque(), opaque()
@@ -46,12 +49,12 @@ def page_for(browser, site, identity, metrics, touch):
                         raise Held()
                     data = {k: v[0] for k, v in fields.items()}
                 with site.command() as api:
-                    screen = Screen(api, identity, guard)
+                    screen = Screen(api, identity, guard, **PHONES)
                     response = screen.handle(data)
                 status = 200
             except (Held, KeyError, ValueError, TypeError):
                 status = 403
-                response = Screen(None, identity, guard).page(
+                response = Screen(None, identity, guard, **PHONES).page(
                     '<a href="/">Return to practice</a>', "Unavailable. Contact the practice.")
             self.send_response(status)
             self.send_header("Cache-Control", "private, no-store")

@@ -226,9 +226,15 @@ def response(body, status=200):
     return Response(body, status=status, headers=headers, mimetype=kind)
 
 
+def practice_phones():
+    # This isolated site serves the single published practice, even on error pages.
+    return dict(scheduling_phone=frappe.conf.get("open_practice_scheduling_phone"),
+                billing_phone=frappe.conf.get("open_practice_billing_phone"))
+
+
 def unavailable(code):
-    message = "Request unavailable. Refresh or call the practice."
-    return response(Screen(None, Context("guest"), "").page("", message), code)
+    message = "Request unavailable. Refresh or contact the practice."
+    return response(Screen(None, Context("guest"), "", **practice_phones()).page("", message), code)
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
@@ -253,7 +259,8 @@ def screen(**kwargs):
             context = scope()
             token, guard = restore(context, request.cookies.get(COOKIE))
             view = FormScreen(api, context, guard,
-                              healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"))
+                              healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"),
+                              **practice_phones())
             view.csrf = csrf
             result = view.handle(fields)
             api.record_response(result)

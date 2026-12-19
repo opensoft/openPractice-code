@@ -169,10 +169,11 @@ class GuestContacts(TestCase):
         for purpose in ("payment", "visit"):
             secret = self.send(purpose)
             with self.site.service().command() as service:
-                page = Screen(service, Context("guest"), "fixture").handle(
-                    dict(op=purpose, secret=secret, guard="fixture"))
-            self.assertIn("Call scheduling", page)
-            self.assertIn("Call billing", page)
+                screen = Screen(service, Context("guest"), "fixture",
+                                scheduling_phone="+1 (720) 555-0130", billing_phone="720.555.0131")
+                page = screen.handle(dict(op=purpose, secret=secret, guard="fixture"))
+            self.assertIn('href="tel:+17205550130">Call scheduling</a>', page)
+            self.assertIn('href="tel:7205550131">Call billing</a>', page)
             self.assertNotIn("HealthLinc", page)
             self.assertNotIn(secret, page)
 

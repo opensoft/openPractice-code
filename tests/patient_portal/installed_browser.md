@@ -219,6 +219,23 @@ can no longer display the old visit. The replacement needs its own acknowledgmen
 and stays usable after revocation of protected access. This fixture covers
 only standard quarter-hour visits.
 
+### Calendar when a clinic visit moves
+
+On a fresh seeded site, run
+`timeout 540 python3 -u t026_bridge.py "$bench" "$browser" --cancellation`.
+The patient downloads the original 10:00 appointment by keyboard and touch.
+Staff decline an initial cancellation. The patient moves the visit to 11:00,
+downloads it again, then requests cancellation and downloads the pending
+appointment. Each file must contain one neutral 15-minute event for Demo
+clinic. Compare both UTC timestamps and the Denver description to the
+Desk date and slot. All four files must use the same calendar UID.
+
+After staff approve cancellation, an earlier page must receive a refusal
+without a download. The refreshed record must have no calendar button.
+Expect four calendar audit events and four matching registry disclosures.
+Only counts and outcomes belong in the report. Delete each temporary file
+after reading it and keep its UID out of the report.
+
 ## Checking balances and existing documents
 
 The disposable owner exposes two synthetic balances through a local database

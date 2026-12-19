@@ -1,11 +1,14 @@
 """Chromium acceptance through the disposable Frappe HTTPS site."""
 
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
 import re
 import sys
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1627,9 +1630,52 @@ def exercise_without_healthlinc(browser):
                 moved_same_thread=True, tls="1.3", external_messages=0, callbacks=0)
 
 
+def check_clinic_event(payload, day, slot):
+    """Compare a downloaded event to the synthetic Desk schedule, independently of the renderer."""
+    lines = payload.decode("utf-8").split("\r\n")
+    assert lines[:2] == ["BEGIN:VCALENDAR", "VERSION:2.0"]
+    assert lines[2].startswith("PRODID:") and lines[3] == "BEGIN:VEVENT"
+    assert lines[-3:] == ["END:VEVENT", "END:VCALENDAR", ""]
+    # All fields in the short, public clinic fixture fit on a single line.
+    fields = dict(line.split(":", 1) for line in lines[4:-3])
+    assert len(fields) == len(lines[4:-3])
+    assert fields.keys() == {"UID", "DTSTAMP", "DTSTART", "DTEND", "SUMMARY", "DESCRIPTION", "LOCATION"}
+    assert fields["SUMMARY"] == "Appointment" and fields["LOCATION"] == "Demo clinic"
+    assert fields["DESCRIPTION"] == f"Appointment time {day} {slot} (America/Denver)"
+    assert re.fullmatch(r"\d{8}T\d{6}Z", fields["DTSTAMP"])
+    local = datetime.fromisoformat(f"{day}T{slot}").replace(tzinfo=ZoneInfo("America/Denver"))
+    start = local.astimezone(timezone.utc)
+    assert fields["DTSTART"] == start.strftime("%Y%m%dT%H%M%SZ")
+    assert fields["DTEND"] == (start + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    uid = UUID(fields["UID"])
+    assert uid.version == 4
+    return uid
+
+
+def clinic_download(patient, row, day, slot, *, touch):
+    button = row.get_by_role("button", name="Download calendar entry", exact=True)
+    with patient.expect_download() as pending:
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            button.press("Enter")
+    download = pending.value
+    try:
+        assert download.suggested_filename == "appointment.ics"
+        return check_clinic_event(download.path().read_bytes(), day, slot)
+    finally:
+        download.delete()
+
+
 def exercise_cancellation(browser):
     """A later cancellation on the same visit must require a fresh staff decision."""
     staff, patient, visit, original = verified_clinic_booking(browser)
+
+    day = control("status")["day"]
+    print("STEP compare the clinic calendar on keyboard and touch with the Desk booking", flush=True)
+    uid = clinic_download(patient, visit("10:00"), day, "10:00", touch=False)
+    assert clinic_download(patient, visit("10:00"), day, "10:00", touch=True) == uid
 
     def detail_tab():
         tab = staff.context.new_page()
@@ -1648,6 +1694,8 @@ def exercise_cancellation(browser):
     assert "Status · confirmed" in visit("10:00").inner_text()
     moved = move_clinic_booking(patient, visit, original)
 
+    assert moved["day"] == day
+    assert clinic_download(patient, visit("11:00"), day, "11:00", touch=True) == uid
     print("STEP request cancellation of the replacement and submit both old forms", flush=True)
     press(patient, "Request cancellation", within=visit("11:00"), touch=True)
     notice(patient, "Cancellation pending staff review")
@@ -1666,6 +1714,11 @@ def exercise_cancellation(browser):
     press(patient, "Refresh my record", touch=True)
     assert "Cancellation pending staff review" in patient.locator("main").inner_text()
 
+    assert clinic_download(patient, visit("11:00"), day, "11:00", touch=False) == uid
+    earlier = patient.context.new_page()
+    home(earlier)
+    expect(earlier.get_by_role("button", name="Download calendar entry")).to_be_visible()
+
     print("STEP interrupt current approval after commit and retry from the other current view", flush=True)
     control("after")
     press(stale_approve, "Approve cancellation", 503)
@@ -1676,15 +1729,25 @@ def exercise_cancellation(browser):
     press(stale_decline, "Approve cancellation")
     notice(stale_decline, "This cancellation request has changed. Review the current appointment.")
     assert not stale_decline.get_by_role("button", name="Approve cancellation").count()
+    print("STEP check the pending view after staff approve cancellation", flush=True)
+    unexpected = []
+    earlier.on("download", lambda _: unexpected.append(True))
+    press(earlier, "Download calendar entry", 403)
+    assert not unexpected
+    earlier.close()
     press(patient, "Refresh my record", touch=True)
     assert "No confirmed upcoming visit" in patient.locator("main").inner_text()
     assert "Status · cancelled" in visit("11:00").inner_text()
     assert patient.get_by_role("button", name=re.compile("^Book .*11:00 ")).count() == 1
     final = control("status")
+    assert not patient.get_by_role("button", name="Download calendar entry").count()
+    assert final["audit_counts"]["patient.calendar.download"] == final["disclosures"]["portal_calendar"] == 4
     assert final["desk"] == approved["desk"] and final["audit_counts"] == approved["audit_counts"]
     assert final["cancellations"] == final["no_fee"] == final["visits"] == 1 and final["history"] == 2
     assert final["checkout"] == final["paid"] == final["receipts"] == 0
-    return dict(counts=final, old_approval_held=True, old_decline_held=True, approval_replayed=True,
+    return dict(counts=final, calendar=dict(exports=4, stable_uid=True, moved=True, pending=True,
+                                            refused_after_approval=True, keyboard=True, touch=True),
+                old_approval_held=True, old_decline_held=True, approval_replayed=True,
                 capacity_restored=True, pages=dict(traffic), tls="1.3", external_messages=0, callbacks=0)
 
 

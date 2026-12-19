@@ -72,7 +72,8 @@ class StaffingFixture(BaseHTTPRequestHandler):
         document = roster()
         attendance = approved_attendance(document)
         if path in (ROSTER, ATTENDANCE):
-            filters = json.loads(parse_qs(request.query).get("filters", ["[]"])[0])
+            query = parse_qs(request.query)
+            filters = json.loads(query.get("filters", ["[]"])[0])
             expected = (
                 [["roster_series", "=", SERIES], ["docstatus", "=", 1]]
                 if path == ROSTER
@@ -85,7 +86,19 @@ class StaffingFixture(BaseHTTPRequestHandler):
                 Path(RECEIPT).touch()
                 self.send_error(503)
                 return
-            self._send([{"name": (document if path == ROSTER else attendance)["name"]}])
+            record = document if path == ROSTER else attendance
+            try:
+                fields = json.loads(query.get("fields", ['["name"]'])[0])
+                start = int(query.get("limit_start", ["0"])[0])
+                size = int(query.get("limit_page_length", ["20"])[0])
+                if not isinstance(fields, list) or not fields or start < 0 or size < 1:
+                    raise ValueError
+                row = {field: record[field] for field in fields}
+            except (KeyError, TypeError, ValueError):
+                self.send_error(400)
+                return
+            # Each scoped feed has one revision. Readers verify the empty page after it.
+            self._send([row] if start == 0 else [])
         elif path == f"{ROSTER}/{document['name']}" and not request.query:
             self._send(document)
         elif path == f"{ATTENDANCE}/{attendance['name']}" and not request.query:

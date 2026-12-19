@@ -159,24 +159,15 @@ def _fit(block: Block, visits: tuple[Visit, ...], order: tuple[str, ...],
     return Plan(stops, driving, block.buffer, free, tuple(pending))
 
 
-def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Overhead,
-             *, required: Iterable[str] = (), baseline: Iterable[str] | None = None) -> Simulation:
-    """Compare all orders of up to three candidate sites in a single block.
-
-    Select the earliest requested visits that fit, breaking ties on driving,
-    overhead and site reference. Optional stops require a scheduled resident.
-    Required stops reserve travel and setup even with no residents. Missing
-    legs are never reversed or treated as free. An infeasible baseline or
-    proposal is returned as None. No private endpoints appear in the result.
-    """
-    requests = tuple(visits)
+def _validate_requests(requests: tuple[Visit, ...]) -> None:
     if len({v.id for v in requests}) != len(requests):
         raise ValueError("Each visit needs a unique reference.")
-    mandatory = frozenset(_sites(required))
-    original = _sites(baseline) if baseline is not None else ()
-    eligible = block.eligible_sites
-    sites = mandatory | ({v.site for v in requests if v.minutes is not None} & eligible)
-    if not mandatory <= eligible:
+
+
+def _candidate_orders(block: Block, requests: tuple[Visit, ...], mandatory: frozenset[str],
+                      original: tuple[str, ...], overhead: Overhead) -> Iterable[tuple[str, ...]]:
+    sites = mandatory | ({v.site for v in requests if v.minutes is not None} & block.eligible_sites)
+    if not mandatory <= block.eligible_sites:
         raise ValueError("The provider is ineligible for a required site.")
     if len(sites) > 3 or len(original) > 3:
         raise ValueError("Select at most three eligible sites per simulation.")
@@ -185,43 +176,31 @@ def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Ov
             raise ValueError("Supply a reviewed overhead estimate for every candidate site.")
         _count(overhead[site])
 
+    candidates = sorted(sites)
+    for size in range(max(1, len(mandatory)), len(sites) + 1):
+        for order in permutations(candidates, size):
+            if mandatory.issubset(order):
+                yield order
+
+
+def _baseline(block: Block, requests: tuple[Visit, ...], mandatory: frozenset[str],
+              original: tuple[str, ...], travel: Travel, overhead: Overhead) -> tuple[Plan | None, bool]:
     # The baseline can include stops whose residents still need a time
     # estimate. Charge for those stops without proposing them as optional work.
-    current = None
-    missing_travel = False
-    if (original and mandatory.issubset(original) and eligible.issuperset(original)
-            and all(site in overhead for site in original)):
-        for site in original:
-            _count(overhead[site])
-        driving = _driving(block, original, travel)
-        if driving is None:
-            missing_travel = True
-        else:
-            current = _fit(block, requests, original, driving, overhead)
+    if not original or not mandatory.issubset(original):
+        return None, False
+    if not block.eligible_sites.issuperset(original) or not all(site in overhead for site in original):
+        return None, False
+    for site in original:
+        _count(overhead[site])
+    driving = _driving(block, original, travel)
+    if driving is None:
+        return None, True
+    return _fit(block, requests, original, driving, overhead), False
 
-    plans = []
-    reachable = set()
-    for size in range(max(1, len(mandatory)), len(sites) + 1):
-        for order in permutations(sorted(sites), size):
-            if not mandatory.issubset(order):
-                continue
-            driving = _driving(block, order, travel)
-            if driving is None:
-                missing_travel = True
-                continue
-            reachable.update(order)
-            plan = _fit(block, requests, order, driving, overhead)
-            if plan is None:
-                continue
-            if all(stop.scheduled or stop.site in mandatory for stop in plan.stops):
-                plans.append(plan)
 
-    def rank(plan: Plan):
-        pending = set(plan.pending)
-        return tuple(v.id in pending for v in requests), plan.drive_minutes, plan.overhead_minutes, plan.order
-
-    plans.sort(key=rank)
-    best = plans[0] if plans else None
+def _pending_reasons(requests: tuple[Visit, ...], best: Plan | None, eligible: frozenset[str],
+                     reachable: set[str]) -> dict[str, str]:
     assigned = set(best.scheduled) if best else set()
     reasons = {}
     for visit in requests:
@@ -236,6 +215,47 @@ def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Ov
         else:
             reason = "Insufficient capacity on selected route"
         reasons[visit.id] = reason
+    return reasons
+
+
+def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Overhead,
+             *, required: Iterable[str] = (), baseline: Iterable[str] | None = None) -> Simulation:
+    """Compare all orders of up to three candidate sites in a single block.
+
+    Select the earliest requested visits that fit, breaking ties on driving,
+    overhead and site reference. Optional stops require a scheduled resident.
+    Required stops reserve travel and setup even with no residents. Missing
+    legs are never reversed or treated as free. An infeasible baseline or
+    proposal is returned as None. No private endpoints appear in the result.
+    """
+    requests = tuple(visits)
+    _validate_requests(requests)
+    mandatory = frozenset(_sites(required))
+    original = _sites(baseline) if baseline is not None else ()
+    orders = tuple(_candidate_orders(block, requests, mandatory, original, overhead))
+    current, missing_travel = _baseline(block, requests, mandatory, original, travel, overhead)
+
+    plans = []
+    reachable = set()
+    for order in orders:
+        driving = _driving(block, order, travel)
+        if driving is None:
+            missing_travel = True
+            continue
+        reachable.update(order)
+        plan = _fit(block, requests, order, driving, overhead)
+        if plan is None:
+            continue
+        if all(stop.scheduled or stop.site in mandatory for stop in plan.stops):
+            plans.append(plan)
+
+    def rank(plan: Plan):
+        pending = set(plan.pending)
+        return tuple(v.id in pending for v in requests), plan.drive_minutes, plan.overhead_minutes, plan.order
+
+    plans.sort(key=rank)
+    best = plans[0] if plans else None
+    reasons = _pending_reasons(requests, best, block.eligible_sites, reachable)
     return Simulation(best, current, tuple(plans[1:]), reasons, missing_travel)
 
 
@@ -250,6 +270,32 @@ class Rebalance:
         return sum(p.drive_minutes for p in self.baseline) - sum(p.drive_minutes for p in self.proposal)
 
 
+def _partitions(first: Block, second: Block, sites: tuple[str, ...], original_left: tuple[str, ...],
+                fixed: frozenset[str]):
+    """Distribute all stops once across eligible blocks of up to three sites."""
+    for count in range(max(1, len(sites) - 3), min(3, len(sites) - 1) + 1):
+        for left in combinations(sites, count):
+            right = tuple(site for site in sites if site not in left)
+            moved = tuple(site for site in sites if (site in left) != (site in original_left))
+            if fixed.intersection(moved):
+                continue
+            if not first.eligible_sites.issuperset(left) or not second.eligible_sites.issuperset(right):
+                continue
+            yield left, right, moved
+
+
+def _validate_windows(a: tuple[str, ...], b: tuple[str, ...], protected: Iterable[str],
+                      requests: tuple[Visit, ...]) -> tuple[tuple[str, ...], frozenset[str]]:
+    sites = _sites(a + b)
+    if not 1 <= len(a) <= 3 or not 1 <= len(b) <= 3:
+        raise ValueError("Each window needs one to three distinct stops.")
+    fixed = frozenset(_sites(protected))
+    if not fixed.issubset(sites) or any(v.site not in sites for v in requests):
+        raise ValueError("Each visit and protected site must belong to the baseline.")
+    _validate_requests(requests)
+    return sites, fixed
+
+
 def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel: Travel,
                    overhead: Overhead, baseline: tuple[tuple[str, ...], tuple[str, ...]],
                    *, protected: Iterable[str] = ()) -> Rebalance:
@@ -261,15 +307,8 @@ def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel:
     snapshot. Retain every stop and each previously fitting visit.
     """
     a, b = (_sites(order) for order in baseline)
-    sites = _sites(a + b)
-    if not 1 <= len(a) <= 3 or not 1 <= len(b) <= 3:
-        raise ValueError("Each window needs one to three distinct stops.")
-    fixed = frozenset(_sites(protected))
     requests = tuple(visits)
-    if not fixed.issubset(sites) or any(v.site not in sites for v in requests):
-        raise ValueError("Each visit and protected site must belong to the baseline.")
-    if len({v.id for v in requests}) != len(requests):
-        raise ValueError("Each visit needs a unique reference.")
+    sites, fixed = _validate_windows(a, b, protected, requests)
 
     def options(block, order, keep=frozenset()):
         subset = [v for v in requests if v.site in order]
@@ -290,22 +329,15 @@ def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel:
     must_keep = set(start[0].scheduled + start[1].scheduled)
     proposal = Rebalance(start, start, ())
     score = rank(start), 0
-    for count in range(max(1, len(sites) - 3), min(3, len(sites) - 1) + 1):
-        for left in combinations(sites, count):
-            right = tuple(site for site in sites if site not in left)
-            moved = tuple(site for site in sites if (site in left) != (site in a))
-            if fixed.intersection(moved):
-                continue
-            if not first.eligible_sites.issuperset(left) or not second.eligible_sites.issuperset(right):
-                continue
-            one = options(first, left, must_keep).best
-            two = options(second, right, must_keep).best
-            if one is None or two is None or not must_keep.issubset(one.scheduled + two.scheduled):
-                continue
-            candidate = rank((one, two)), len(moved)
-            if candidate < score:
-                score = candidate
-                proposal = Rebalance(start, (one, two), moved)
+    for left, right, moved in _partitions(first, second, sites, a, fixed):
+        one = options(first, left, must_keep).best
+        two = options(second, right, must_keep).best
+        if one is None or two is None or not must_keep.issubset(one.scheduled + two.scheduled):
+            continue
+        candidate = rank((one, two)), len(moved)
+        if candidate < score:
+            score = candidate
+            proposal = Rebalance(start, (one, two), moved)
     return proposal
 
 
@@ -390,12 +422,13 @@ def coverage_quote(cost: Money | Economics, margin_percent: Money, rounds: int,
     _count(rounds, 1)
     _count(months, 1)
     target = Fraction(_amount(margin_percent))
-    if target >= 100:
+    denominator = 100 - target
+    if denominator <= 0:
         raise ValueError("The target margin must be below 100 percent.")
     basis = cost.exact_cost if isinstance(cost, Economics) else Fraction(_amount(cost))
     if basis < 0:
         raise ValueError("Cost cannot be negative.")
-    required_cents = basis * 100 / (1 - target / 100)
+    required_cents = basis * 10_000 / denominator
     per_round = Decimal(ceil(required_cents)).scaleb(-2)
     monthly = Decimal(ceil(required_cents * rounds / months)).scaleb(-2)
     return CoverageQuote(per_round, monthly, per_round * rounds, monthly * months)

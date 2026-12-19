@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - 'apps/patient_portal/**'
+      - 'apps/rounds_lab/**'
+      - 'src/open_practice/group_scheduling.py'
+      - 'src/open_practice/rounds_simulator.py'
+      - 'src/open_practice/tests/test_rounds_simulator.py'
+      - 'tests/test_group_scheduling.py'
       - 'src/open_practice/patient_portal/**'
       - 'tests/patient_portal/**'
       - 'deploy/registry/runtime-lock.yml'
@@ -28,12 +33,15 @@ jobs:
         with:
           python-version: '3.10'
           update-environment: false
-      - name: Test the neutral calendar renderer on Python 3.10
+      - name: Test calendar, portal accounts, group scheduling and rounds on Python 3.10
         env:
           PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
         run: |
           "$PORTAL_PYTHON" --version
-          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_calendar.py -v
+          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
+          "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator -v
+          "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
       - name: Test and build the Flutter browser fixture
         run: |
           lock=deploy/registry/runtime-lock.yml
@@ -50,10 +58,11 @@ jobs:
           "$sdk/bin/flutter" analyze --no-pub
           "$sdk/bin/flutter" test --no-pub
           "$sdk/bin/flutter" build web --release --no-pub --no-web-resources-cdn --target tool/browser_fixture.dart
-      - name: Verify download, practice help, and the fallback in Chromium
+      - name: Verify visit tools and synthetic portal journeys in Chromium
         run: |
           python3 -m venv "$RUNNER_TEMP/portal-browser"
           python="$RUNNER_TEMP/portal-browser/bin/python"
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
           "$python" -m playwright install --with-deps chromium
           "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web
+          "$python" apps/rounds_lab/browser_check.py

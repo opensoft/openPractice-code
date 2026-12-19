@@ -1,0 +1,86 @@
+"""Local Chromium exercise of the synthetic walkthrough. No external site or credentials."""
+import os
+from threading import Thread
+
+from playwright.sync_api import expect, sync_playwright
+
+from server import serve
+
+
+def exercise(page, url):
+    page.set_default_timeout(5000)
+    page.goto(url)
+
+    def click(label):
+        page.get_by_role("button", name=label, exact=True).click()
+
+    def visible(label):
+        expect(page.get_by_text(label, exact=True)).to_be_visible()
+
+    def fits():
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    fits()
+    click("Login")
+    click("Sign in")
+    visible("My Accounts")
+    click("Add Login")
+    click("Register selected")
+    visible("Awaiting review")
+    click("Simulate practice approval")
+    click("Schedule family")
+    fits()
+    click("Find appointments")
+    visible("90 min together")
+    click("9:00 AM – 10:30 AM")
+    visible("4 appointments confirmed")
+    click("My Accounts")
+    click("Willow Court")
+    fits()
+    page.get_by_label("Resident A4").check()
+    click("Add to rounds")
+    visible("4 requests")
+    assert "Resident B1" not in page.locator("main").inner_text()
+    click("My Accounts")
+    click("Plan rounds")
+    visible("1 pending")
+    fits()
+    page.get_by_label("Start from").select_option("office")
+    page.get_by_label("Target margin").select_option("30")
+    click("Recalculate")
+    visible("$578.58")
+    click("Rebalance week")
+    visible("60 min saved")
+    fits()
+    click("Sign out")
+    click("Login")
+    click("Register")
+    click("Simulate email verification")
+    visible("Email verified")
+    click("Sign in")
+    visible("My Accounts")
+    for label in ("Nia", "Willow Court", "Plan rounds"):
+        assert label not in page.locator("main").inner_text()
+    click("Add Login")
+    page.get_by_label("Maya Lane").uncheck()
+    click("Register selected")
+    click("Simulate practice approval")
+    click("Schedule family")
+    click("Find appointments")
+    visible("60 min together")
+    fits()
+
+
+if __name__ == "__main__":
+    with serve("127.0.0.1", 0) as server, sync_playwright() as pw:
+        Thread(target=server.serve_forever, daemon=True).start()
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+        try:
+            for width in (1280, 390):
+                page = browser.new_page(viewport={"width": width, "height": 880})
+                exercise(page, f"http://127.0.0.1:{server.server_port}/")
+                print(f"Passed at {width}px")
+                page.close()
+        finally:
+            browser.close()
+            server.shutdown()

@@ -44,8 +44,9 @@ class FamilyTests(TestCase):
         )
         self.assertEqual(self.schedule.confirm("parent", block, "order"), result)
         self.assertEqual(self.choices(), ())
+        reordered = replace(block, visits=FAMILY[::-1])
         with self.assertRaises(ValueError):
-            self.schedule.confirm("parent", replace(block, visits=FAMILY[::-1]), "order")
+            self.schedule.confirm("parent", reordered, "order")
 
     def test_adjacent_windows_cannot_be_combined_across_providers_sites_or_days(self):
         self.windows = [
@@ -242,8 +243,9 @@ class FamilyTests(TestCase):
             replace(self.office, visit_types="standard")
         with self.assertRaises(ValueError):
             Visit("child1", 20, resources="portable")
+        block, = self.choices()
         with self.assertRaises(ValueError):
-            self.schedule.confirm("parent", self.choices()[0], " ")
+            self.schedule.confirm("parent", block, " ")
 
 
 class RoundsTests(TestCase):
@@ -283,10 +285,12 @@ class RoundsTests(TestCase):
 
     def test_conflict_or_unauthorized_submission_does_not_overwrite_a_queue(self):
         saved = self.schedule.add_to_rounds("nurse", "east", self.residents[:1])
+        conflict = replace(saved[0], minutes=5)
         with self.assertRaises(ValueError):
-            self.schedule.add_to_rounds("nurse", "east", [self.residents[1], replace(saved[0], minutes=5)])
+            self.schedule.add_to_rounds("nurse", "east", [self.residents[1], conflict])
+        new_need = Need("r1", "new", 15)
         with self.assertRaises(PermissionError):
-            self.schedule.add_to_rounds("second", "east", [Need("r1", "new", 15), self.residents[1]])
+            self.schedule.add_to_rounds("second", "east", [new_need, self.residents[1]])
         self.assertEqual(self.schedule.demand("nurse", "east"), saved)
 
     def test_fixed_flexible_and_on_demand_capacity_do_not_silently_expand(self):
@@ -322,8 +326,9 @@ class RoundsTests(TestCase):
     def test_parallel_provider_capacity_must_be_distinct(self):
         self.schedule.add_to_rounds("nurse", "east", self.residents)
         first = Segment(MON, "doc", 45)
+        overlap = replace(first, start=30)
         with self.assertRaises(ValueError):
-            self.schedule.plan_rounds("nurse", "east", [first, replace(first, start=30)])
+            self.schedule.plan_rounds("nurse", "east", [first, overlap])
         second = Segment(MON, "other", 45)
         plan = self.schedule.plan_rounds("nurse", "east", [first, second])
         self.assertEqual(len(plan.assigned), 4)
@@ -372,10 +377,12 @@ class RoundsTests(TestCase):
     def test_invalid_rounds_inputs(self):
         with self.assertRaises(ValueError):
             Need("r1", "a", 0)
+        undated = Need("r1", "a")
         with self.assertRaises(ValueError):
-            Need("r1", "a").recurring(every_days=1, count=2)
+            undated.recurring(every_days=1, count=2)
+        dated = Need("r1", "a", 15, MON)
         with self.assertRaises(ValueError):
-            Need("r1", "a", 15, MON).recurring(every_days=1, count=-1)
+            dated.recurring(every_days=1, count=-1)
         with self.assertRaises(ValueError):
             Segment(MON, "doc", -10)
         with self.assertRaises(ValueError):

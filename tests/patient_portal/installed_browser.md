@@ -272,8 +272,13 @@ same fixed destination each time with no referrer, opener or cookie.
 Confirm the visit, practice contacts and refresh still work. No external
 request is needed. Repeat phone navigation after protected access is revoked.
 
-Repeat the guest's acknowledgment from the patient page. Check polite
-status markup, one completion and the original guest actor. Browser focus
+Open the same patient's visit in two tabs before a guest acknowledges the
+instructions. Follow View visit tasks by keyboard and touch. Check focus on
+the correct visit heading. After guest completion, refresh one tab and check
+for the completed message with no repeat button. Submit the earlier form and
+check polite status, one completion and the original guest actor. Moving the
+visit must show a new task. In the household run, complete the task as the
+patient, retry from an earlier tab and check the completed state on reload. Browser focus
 and markup do not establish physical screen-reader or app association results.
 
 ## Invitation lifecycle

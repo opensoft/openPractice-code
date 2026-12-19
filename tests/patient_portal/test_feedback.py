@@ -14,6 +14,7 @@ class Summary(HTMLParser):
         self.next = []
         self.result = []
         self.target = None
+        self.markup = markup
         self.feed(markup)
 
     def handle_starttag(self, tag, attrs):
@@ -125,3 +126,50 @@ class AppointmentFeedback(TestCase):
         self.assertIn("Appointment cancelled", " ".join(replay.result))
         self.assertEqual(self.site.count("cancellations"), 1)
         self.assertEqual(self.site.count("audit"), before + 1)
+
+    def test_signed_in_visit_task_persists_and_is_specific_to_one_booking(self):
+        self.site.call("book", self.user.epoch, "later", "second")
+        self.view("task", thread=self.thread, version="1/1")
+        screen = self.view().markup
+        self.assertIn('href="#visit-tasks-1"', screen)
+        self.assertIn('href="#visit-tasks-2"', screen)
+        first, second = screen.split('id="visit-tasks-2"')
+        self.assertIn('id="visit-tasks-1"', first)
+        self.assertIn("Arrival instructions acknowledged", first)
+        self.assertNotIn("Acknowledge arrival instructions", first)
+        self.assertIn("Acknowledge arrival instructions", second)
+        self.assertNotIn("Arrival instructions acknowledged", second)
+
+    def test_guest_acknowledgment_survives_signed_in_retry_and_move_reopens_task(self):
+        self.site.call("issue", STAFF, "a", "visit", self.thread)
+        self.site.call("guest_ack", self.site.sent[-1][2])
+        self.assertIn("Arrival instructions acknowledged", self.view().markup)
+        self.view("task", thread=self.thread, version="1/1")
+        with self.site.connection() as db:
+            self.assertEqual([row["actor"] for row in db.execute("SELECT actor FROM acknowledgments")],
+                             ["guest"])
+        moved = self.view("book", nonce="move", slot="second", thread=self.thread, version="1")
+        self.assertIn("Acknowledge arrival instructions", moved.markup)
+        self.assertNotIn("Arrival instructions acknowledged", moved.markup)
+
+    def test_assisted_completion_applies_only_to_current_instructions(self):
+        self.site.call("assist", STAFF, "a", self.thread, "1/1")
+        self.assertIn("Arrival instructions acknowledged", self.view().markup)
+        self.site.change("UPDATE slots SET revision=2, instructions='Use entrance B' WHERE id='first'")
+        changed = self.view().markup
+        self.assertIn("Use entrance B", changed)
+        self.assertIn("Acknowledge arrival instructions", changed)
+        self.assertNotIn("Arrival instructions acknowledged", changed)
+        self.view("task", thread=self.thread, version="1/2")
+        self.assertIn("Arrival instructions acknowledged", self.view().markup)
+        self.assertEqual(self.site.count("acknowledgments"), 2)
+
+    def test_no_task_target_for_empty_instructions_or_pending_cancellation(self):
+        self.assertIn('href="#visit-tasks-1"', self.view().markup)
+        self.site.change("UPDATE slots SET instructions='' WHERE id='first'")
+        self.assertNotIn("visit-tasks-", self.view().markup)
+        self.site.change("UPDATE slots SET instructions='Use entrance B' WHERE id='first'")
+        self.view("cancel", nonce="cancel", thread=self.thread, version="1")
+        pending = self.view().markup
+        self.assertNotIn("visit-tasks-", pending)
+        self.assertNotIn("Use entrance B", pending)

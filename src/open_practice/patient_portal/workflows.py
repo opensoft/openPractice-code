@@ -130,6 +130,11 @@ def require(test):
         raise Held()
 
 
+def instruction_version(visit):
+    """Completion belongs to one visit revision and one edition of its instructions."""
+    return f"{visit['version']}/{visit['revision']}"
+
+
 def opaque():
     return token_urlsafe(24)
 
@@ -343,7 +348,14 @@ class Portal:
         if self.schedule:
             for visit in visits:
                 self.schedule.verify(p, visit)
-        return visits
+        completed = self.sql(
+            "SELECT a.visit,a.version FROM acknowledgments a JOIN visits v ON v.id=a.visit "
+            "JOIN slots s ON s.id=v.slot WHERE v.patient=? AND s.practice=? AND s.office=? "
+            "AND v.state='confirmed' AND v.eligible=1 AND s.starts>?",
+            p["id"], p["practice"], p["office"], self.now,
+        ).fetchall()
+        keys = {(row["visit"], row["version"]) for row in completed}
+        return [dict(v, instructions_done=(v["thread"], instruction_version(v)) in keys) for v in visits]
 
     def staff_visits(self, actor, patient):
         """Find published Desk visits for staff even if the patient has never signed in."""
@@ -561,7 +573,7 @@ class Portal:
             v = self._visit(p["id"], target)
             require(v["eligible"] and v["state"] == "confirmed" and v["starts"] > self.now
                     and v["instructions"])
-            return v, f"{v['version']}/{v['revision']}"
+            return v, instruction_version(v)
         require(purpose == "payment")
         row = self._bill(p["id"], target)
         require(row["guest"] and row["eligible"])

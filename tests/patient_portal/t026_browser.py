@@ -1211,6 +1211,9 @@ def exercise(browser, *, patient_first=False, installed=False):
     calendar.value.delete()
 
     billing = exercise_billing(browser, staff, patient)
+    earlier = patient.context.new_page()
+    home(earlier)
+    check_visit_task(earlier, done=False)
     print("STEP held delivery, access disabled and independent guest tasks", flush=True)
     control("hold")
     press(staff, "Patient details")
@@ -1310,14 +1313,20 @@ def exercise(browser, *, patient_first=False, installed=False):
         patient.get_by_role("button", name="Download Receipt").tap()
     assert download.value.path().read_bytes() == b"Paid USD 12.75"
     download.value.delete()
-    press(patient, "Acknowledge arrival instructions", touch=True)
-    notice(patient, "Acknowledged")
-    expect(patient.get_by_role("status")).to_have_attribute("aria-live", "polite")
+    check_visit_task(patient, done=True, touch=True)
+    press(earlier, "Acknowledge arrival instructions", touch=True)
+    notice(earlier, "Acknowledged")
+    expect(earlier.get_by_role("status")).to_have_attribute("aria-live", "polite")
+    check_visit_task(earlier, done=True)
+    earlier.close()
+    home(patient)
     repeated = control("status")
     assert repeated["audit_counts"]["guest.instructions.completed"] == 1
     assert repeated["acknowledgments"] == repeated["completed"] == repeated["by_guest"] == 1
     help_checks.update(acknowledgment_preserved=True, polite_status=True)
     schedule.update(compete(staff, patient))
+    check_visit_task(patient, done=False, touch=True)
+    help_checks.update(task_link=True, guest_completion_visible=True, moved_task_due=True)
     print("STEP moved visit retires old arrival link and requires fresh acknowledgment", flush=True)
     press(guest, "Refresh", 403, touch=True)
     assert control("status")["acknowledgments"] == 1
@@ -1778,18 +1787,39 @@ def registry_api(desk, statuses):
     return api
 
 
+def check_visit_task(page, *, done, touch=False):
+    link = page.get_by_role("link", name=re.compile("^View visit tasks for "))
+    expect(link).to_have_attribute("href", "#visit-tasks-1")
+    if touch:
+        link.tap()
+    else:
+        link.focus()
+        link.press("Enter")
+    expect(page.locator("#visit-tasks-1")).to_be_focused()
+    expect(page.get_by_text("Arrival instructions acknowledged", exact=True)).to_have_count(int(done))
+    expect(page.get_by_role("button", name="Acknowledge arrival instructions")).to_have_count(int(not done))
+
+
 def exercise_household(browser):
     """Two adult patients with a shared mailbox and one verified non-self guarantor."""
     staff, patient, _, booking = verified_clinic_booking(browser)
     practice, _, primary, other, _, _ = control("booking")
     # The shared-mailbox rehearsal starts with the patient acting before any helper.
-    for _ in range(2):
-        press(patient, "Acknowledge arrival instructions", touch=True)
-        notice(patient, "Acknowledged")
+    earlier = patient.context.new_page()
+    home(earlier)
+    check_visit_task(earlier, done=False)
+    check_visit_task(patient, done=False, touch=True)
+    for tab in (patient, earlier):
+        press(tab, "Acknowledge arrival instructions", touch=tab is patient)
+        notice(tab, "Acknowledged")
+        check_visit_task(tab, done=True)
         task = control("status")
         assert task["desk"] == [booking] and task["by_guest"] == 0
         assert task["acknowledgments"] == task["completed"] == 1
         assert task["audit_counts"]["patient.instructions.completed"] == 1
+    earlier.close()
+    home(patient)
+    check_visit_task(patient, done=True, touch=True)
     control("shared")
     statuses = Counter()
     registrar = staff.context.new_page()
@@ -1898,6 +1928,7 @@ def exercise_household(browser):
     assert final["second_views"]["portal_statement"] == 3 and final["second_views"]["portal_record"] == 3
     assert final["reads"] == 5 and final["unread"] == final["pending"] == 0
     return dict(counts=final, pages=dict(traffic), registry=dict(statuses), relationship_retained=True,
+                visit_tasks=dict(keyboard=True, touch=True, retry=True, persisted=True),
                 independent_activation=True, unavailable_and_zero=True, assignment_replayed=True,
                 tls="1.3", external_messages=0, callbacks=2)
 

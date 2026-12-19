@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .workflows import CancellationChanged, Held, SlotTaken, opaque, require
+from .workflows import CancellationChanged, Held, SlotTaken, instruction_version, opaque, require
 
 
 @dataclass
@@ -191,7 +191,7 @@ class Screen:
                     content += self.form("Send arrival link", "issue", purpose="visit", target=thread, patient=key)
                 if self.allowed(key, "assist"):
                     content += self.form("Record assisted acknowledgment", "assist", patient=key,
-                                         thread=thread, version=f"{item['version']}/{item['revision']}")
+                                         thread=thread, version=instruction_version(item))
         if self.allowed(key, "issue_payment"):
             for bill in api.sql("SELECT id FROM money WHERE patient=? AND guest=1 AND eligible=1 "
                                 "AND readable=1 AND amount>0", key):
@@ -266,6 +266,7 @@ class Screen:
         else:
             content += "No confirmed upcoming visit"
         content += "</section><h2>Visits and history</h2>"
+        tasks = []
         for row in visits:
             uid = row["thread"]
             content += f'<section>{timing(row)}<p>Status · {text(row["state"])}</p>'
@@ -273,9 +274,17 @@ class Screen:
                 content += self.form("Download calendar entry", "calendar", thread=uid)
                 if row["state"] == "confirmed":
                     if row["instructions"]:
-                        content += f'<p>{text(row["instructions"])}</p>'
-                        content += self.form("Acknowledge arrival instructions", "task", thread=uid,
-                                             version=f"{row['version']}/{row['revision']}")
+                        anchor = f"visit-tasks-{len(tasks) + 1}"
+                        content += (f'<a href="#{anchor}" aria-label="View visit tasks for {timing(row)}">'
+                                    'View visit tasks</a>')
+                        task = (f'<h3 id="{anchor}" tabindex="-1">{timing(row)}</h3>'
+                                f'<p>{text(row["instructions"])}</p>')
+                        if row["instructions_done"]:
+                            task += "<p>Arrival instructions acknowledged</p>"
+                        else:
+                            task += self.form("Acknowledge arrival instructions", "task", thread=uid,
+                                              version=instruction_version(row))
+                        tasks.append(task)
                     if row["enabled"] and row["cutoff"] > api.now:
                         for offer in choices:
                             content += self.form("Move to "+timing(offer), "book", thread=uid, nonce=opaque(),
@@ -283,6 +292,8 @@ class Screen:
                         content += self.form("Request cancellation", "cancel", thread=uid,
                                              version=row["version"], nonce=opaque())
             content += "</section>"
+        if tasks:
+            content += "<section><h2>Visit tasks</h2>" + "".join(tasks) + "</section>"
         content += "<section><h2>Book a visit</h2>"
         for offer in choices:
             content += self.form("Book "+timing(offer), "book", slot=offer["id"], nonce=opaque(),

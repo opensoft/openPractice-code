@@ -56,6 +56,29 @@ class FamilyTests(TestCase):
         ]
         self.assertEqual(self.choices(), ())
 
+    def test_adjacent_windows_cover_individual_visits_and_recheck_resources(self):
+        family = (Visit("mother", 30), Visit("child1", 30, "child", ("assistant",)))
+        first = replace(self.office, end=570)
+        second = replace(self.office, start=570, end=600, visit_types=("child",), resources=("assistant",))
+        self.windows = [second, first]
+        block, = self.choices(family)
+        self.assertEqual((block.start, block.end), (540, 600))
+        for unavailable in (replace(second, resources=()), replace(second, visit_types=("standard",)),
+                            replace(second, start=571), replace(second, provider="another"),
+                            replace(second, day=WED), replace(second, site="west")):
+            with self.subTest(unavailable=unavailable):
+                self.windows = [first, unavailable]
+                self.assertEqual(self.choices(family), ())
+                with self.assertRaises(ValueError):
+                    self.schedule.confirm("parent", block, "order")
+        self.windows = [first, second]
+        booked = self.schedule.confirm("parent", block, "order")
+        self.assertEqual([(a.start, a.end) for a in booked], [(540, 570), (570, 600)])
+
+    def test_a_single_visit_cannot_span_partial_windows(self):
+        self.windows = [replace(self.office, end=570), replace(self.office, start=570, end=600)]
+        self.assertEqual(self.choices((Visit("mother", 40), Visit("child1", 20))), ())
+
     def test_patient_subset_order_date_provider_and_time_preferences(self):
         self.windows.extend([self.office, replace(self.office, provider="other", day=WED)])
         self.assertEqual(len(self.choices()), 2)
@@ -282,6 +305,35 @@ class RoundsTests(TestCase):
         second = Segment(MON, "other", 45)
         plan = self.schedule.plan_rounds("nurse", "east", [first, second])
         self.assertEqual(len(plan.assigned), 4)
+        self.assertFalse(plan.pending)
+
+    def test_parallel_providers_cannot_see_one_resident_at_overlapping_times(self):
+        first = Need("r1", "a", 30)
+        second = Need("r1", "b", 30)
+        other = Need("r2", "c", 30)
+        self.schedule.add_to_rounds("nurse", "east", [first, second, other])
+        early = Segment(MON, "doc", 30, start=540)
+        for start in (540, 555, 569):
+            with self.subTest(start=start):
+                parallel = Segment(MON, "other", 30, start=start)
+                plan = self.schedule.plan_rounds("nurse", "east", [early, parallel])
+                self.assertEqual(plan.assigned, ((first, early), (other, parallel)))
+                self.assertEqual(plan.pending, (second,))
+        parallel = Segment(MON, "other", 30, start=540)
+        for later in (Segment(MON, "third", 30, start=570), Segment(WED, "third", 30, start=540)):
+            with self.subTest(later=later):
+                plan = self.schedule.plan_rounds("nurse", "east", [later, early, parallel])
+                self.assertEqual(plan.assigned, ((first, early), (other, parallel), (second, later)))
+                self.assertFalse(plan.pending)
+
+    def test_resident_is_free_outside_actual_visit_even_in_overlapping_segments(self):
+        first, second = Need("r1", "a", 30, provider="doc"), Need("r1", "b", 30, provider="other")
+        other = Need("r2", "c", 30, provider="doc")
+        self.schedule.add_to_rounds("nurse", "east", [first, other, second])
+        early = Segment(MON, "doc", 60, start=540)
+        later = Segment(MON, "other", 30, start=570)
+        plan = self.schedule.plan_rounds("nurse", "east", [early, later])
+        self.assertEqual(plan.assigned, ((first, early), (other, early), (second, later)))
         self.assertFalse(plan.pending)
 
     def test_invalid_rounds_inputs(self):

@@ -196,15 +196,24 @@ class GroupSchedule:
         if any(self._authorize(actor, site, v.patient) is not True for v in visits):
             raise PermissionError("Cannot schedule the full selection.")
 
-    def _available(self, block: Block, window: Window) -> bool:
-        if (window.day, window.site, window.provider) != (block.day, block.site, block.provider):
-            return False
-        if block.start < window.start or block.end > window.end:
-            return False
+    def _site_windows(self, site: str) -> dict[tuple[date, str], list[Window]]:
+        grouped = {}
+        for window in self._windows():
+            if window.site == site:
+                grouped.setdefault((window.day, window.provider), []).append(window)
+        return grouped
+
+    def _available(self, block: Block, windows: list[Window]) -> bool:
+        # Each visit must fit a single eligible window for the same day, site
+        # and provider. Adjacent visits may require different types or resources.
         for visit, start, end in block.slots():
-            if visit.visit_type not in window.visit_types or not set(visit.resources).issubset(window.resources):
-                return False
-            if self._eligible is not None and self._eligible(window, visit, start) is not True:
+            if not any(
+                window.start <= start and end <= window.end
+                and visit.visit_type in window.visit_types
+                and set(visit.resources).issubset(window.resources)
+                and (self._eligible is None or self._eligible(window, visit, start) is True)
+                for window in windows
+            ):
                 return False
             for appt in self._appointments.values():
                 if appt.cancelled or appt.day != block.day or appt.start >= end or appt.end <= start:
@@ -234,18 +243,20 @@ class GroupSchedule:
         with self._lock:
             self._check_family(actor, site, visits)
             duration = sum(v.minutes for v in visits)
-            options = set()
-            for window in self._windows():
-                if window.site != site or (provider is not None and window.provider != provider):
+            options = []
+            for (local_day, clinician), windows in self._site_windows(site).items():
+                if provider is not None and clinician != provider:
                     continue
-                if day is not None and not day <= window.day <= (through or day):
+                if day is not None and not day <= local_day <= (through or day):
                     continue
-                last_start = min(window.end, latest) - duration
-                for start in range(window.start, last_start + 1, step):
-                    if start >= earliest:
-                        block = Block(self._practice, actor, window.day, site, window.provider, start, visits)
-                        if self._available(block, window):
-                            options.add(block)
+                starts = set()
+                for window in windows:
+                    last_start = min(window.end - visits[0].minutes, latest - duration)
+                    starts.update(range(window.start, last_start + 1, step))
+                for start in starts:
+                    block = Block(self._practice, actor, local_day, site, clinician, start, visits)
+                    if start >= earliest and self._available(block, windows):
+                        options.append(block)
             return tuple(sorted(options, key=lambda b: (b.day, b.start, b.provider)))
 
     def confirm(self, actor: str, block: Block, key: str) -> tuple[Appointment, ...]:
@@ -263,7 +274,8 @@ class GroupSchedule:
                 if original != block:
                     raise ValueError("This request key was already used for another selection.")
                 return tuple(self._appointments[ref] for ref in refs)
-            if not any(self._available(block, window) for window in self._windows()):
+            windows = self._site_windows(block.site).get((block.day, block.provider), [])
+            if not self._available(block, windows):
                 raise ValueError("The complete block is unavailable. Search again.")
             group = uuid4().hex
             appointments = tuple(
@@ -341,16 +353,24 @@ class GroupSchedule:
         # Reserve constrained opportunities before filling from undated requests.
         pending = sorted(demand, key=lambda n: (n.day is None, n.provider is None))
         assigned = []
+        resident_slots: dict[tuple[date, str], list[tuple[int, int]]] = {}
         for segment in capacity:
-            remaining = segment.minutes
+            cursor = segment.start
+            stop = segment.start + segment.minutes
             unplaced = []
             for need in pending:
-                if (need.minutes is None or need.minutes > remaining
+                if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
                         or need.provider not in (None, segment.provider)):
                     unplaced.append(need)
                     continue
+                end = cursor + need.minutes
+                busy = resident_slots.setdefault((segment.day, need.patient), [])
+                if any(cursor < prior_end and end > prior_start for prior_start, prior_end in busy):
+                    unplaced.append(need)
+                    continue
                 assigned.append((need, segment))
-                remaining -= need.minutes
+                busy.append((cursor, end))
+                cursor = end
             pending = unplaced
         return RoundsPlan(tuple(assigned), tuple(pending))

@@ -115,6 +115,28 @@ class FamilyTests(TestCase):
         with self.assertRaises(PermissionError):
             self.schedule.confirm("parent", block, "request")
 
+    def test_revocation_during_last_eligibility_check_aborts_the_entire_booking(self):
+        grant = ("parent", "office", "mother")
+        revoke = False
+
+        def check_eligibility(window, visit, start):
+            if revoke and visit.patient == "child3":
+                self.grants.discard(grant)
+            return True
+
+        schedule = GroupSchedule(
+            "practice", windows=lambda: self.windows, eligible=check_eligibility,
+            authorize=lambda actor, site, patient: (actor, site, patient) in self.grants,
+        )
+        block, = schedule.family_options("parent", "office", FAMILY)
+        revoke = True
+        with self.assertRaises(PermissionError):
+            schedule.confirm("parent", block, "order")
+        revoke = False
+        self.grants.add(grant)
+        self.assertEqual(schedule.family_options("parent", "office", FAMILY), (block,))
+        self.assertEqual(len(schedule.confirm("parent", block, "order")), 4)
+
     def test_changed_calendar_and_patient_eligibility_are_rechecked(self):
         ineligible = set()
         schedule = GroupSchedule(
@@ -325,6 +347,17 @@ class RoundsTests(TestCase):
                 plan = self.schedule.plan_rounds("nurse", "east", [later, early, parallel])
                 self.assertEqual(plan.assigned, ((first, early), (other, parallel), (second, later)))
                 self.assertFalse(plan.pending)
+
+    def test_deferred_resident_fits_after_another_visit_in_the_same_segment(self):
+        first = Need("r1", "a", 30, provider="doc")
+        second = Need("r1", "b", 30, provider="other")
+        third = Need("r2", "c", 30, provider="other")
+        self.schedule.add_to_rounds("nurse", "east", [first, second, third])
+        early = Segment(MON, "doc", 30, start=540)
+        parallel = Segment(MON, "other", 60, start=540)
+        plan = self.schedule.plan_rounds("nurse", "east", [early, parallel])
+        self.assertEqual(plan.assigned, ((first, early), (third, parallel), (second, parallel)))
+        self.assertFalse(plan.pending)
 
     def test_resident_is_free_outside_actual_visit_even_in_overlapping_segments(self):
         first, second = Need("r1", "a", 30, provider="doc"), Need("r1", "b", 30, provider="other")

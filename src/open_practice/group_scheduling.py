@@ -9,6 +9,7 @@ The lock covers this instance only. There are no durable or external writes.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from threading import Lock
@@ -283,6 +284,8 @@ class GroupSchedule:
                             visit.patient, start, end, visit.visit_type, visit.resources)
                 for visit, start, end in block.slots()
             )
+            # Availability lookups may outlive a grant checked at entry.
+            self._check_family(actor, block.site, block.visits)
             self._appointments.update((a.reference, a) for a in appointments)
             self._bookings[request] = (block, tuple(a.reference for a in appointments))
             return appointments
@@ -351,26 +354,30 @@ class GroupSchedule:
 
         demand = self.demand(actor, site)
         # Reserve constrained opportunities before filling from undated requests.
-        pending = sorted(demand, key=lambda n: (n.day is None, n.provider is None))
+        pending = dict.fromkeys(sorted(demand, key=lambda n: (n.day is None, n.provider is None)))
         assigned = []
         resident_slots: dict[tuple[date, str], list[tuple[int, int]]] = {}
         for segment in capacity:
             cursor = segment.start
             stop = segment.start + segment.minutes
-            unplaced = []
-            for need in pending:
+            candidates = deque(pending)
+            deferred = []
+            while candidates and cursor < stop:
+                need = candidates.popleft()
                 if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
                         or need.provider not in (None, segment.provider)):
-                    unplaced.append(need)
                     continue
                 end = cursor + need.minutes
                 busy = resident_slots.setdefault((segment.day, need.patient), [])
                 if any(cursor < prior_end and end > prior_start for prior_start, prior_end in busy):
-                    unplaced.append(need)
+                    deferred.append(need)
                     continue
                 assigned.append((need, segment))
+                del pending[need]
                 busy.append((cursor, end))
                 cursor = end
-            pending = unplaced
+                # Only a resident conflict can clear as the start time advances.
+                candidates.extendleft(reversed(deferred))
+                deferred.clear()
         return RoundsPlan(tuple(assigned), tuple(pending))

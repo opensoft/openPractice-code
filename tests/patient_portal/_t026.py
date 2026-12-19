@@ -53,16 +53,20 @@ def retain(medium, destination, value):
         return
     expected = {"email": fixture.EMAIL, "visit": fixture.EMAIL, "payment": fixture.SMS}
     require(medium in expected and destination == expected[medium])
-    body = cipher().encrypt(json.dumps([medium, value]).encode()).decode()
+    use_mail = frappe.conf.get("t026_invitation_inbox") == "mailpit"
+    if use_mail:
+        import t026_mail
+
+    # An account-free payment text stays in the sealed synthetic inbox.
+    payload = t026_mail.guest_message(medium, value) if use_mail and medium == "payment" else value
+    body = cipher().encrypt(json.dumps([medium, payload]).encode()).decode()
     frappe.db.sql("INSERT INTO t026_inbox (channel, payload) VALUES (%s, %s)", (medium, body))
     # The private controller can interrupt a partial write before acceptance.
     if medium == "email" and FAULT.exists() and FAULT.read_text() == "delivery-timeout":
         FAULT.unlink()
         raise TimeoutError()
-    if medium == "email" and frappe.conf.get("t026_invitation_inbox") == "mailpit":
-        import t026_mail
-
-        t026_mail.on_commit(destination, value)
+    if use_mail and medium in ("email", "visit"):
+        t026_mail.on_commit(destination, value, medium)
 
 
 class WebConnection(t026_store.Connection):
@@ -243,10 +247,16 @@ def response(body, status=200):
     return Response(body, status=status, headers=headers, mimetype=kind)
 
 
+def practice_phones():
+    # This isolated site serves the single published practice, even on error pages.
+    return dict(scheduling_phone=frappe.conf.get("open_practice_scheduling_phone"),
+                billing_phone=frappe.conf.get("open_practice_billing_phone"))
+
+
 def unavailable(code):
-    message = "Request unavailable. Return to the portal or call the practice."
+    message = "Request unavailable. Return to the portal or contact the practice."
     restart = f'<a href="{PATH}">Return to portal</a>'
-    return response(Screen(None, Context("guest"), "").page(restart, message), code)
+    return response(Screen(None, Context("guest"), "", **practice_phones()).page(restart, message), code)
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
@@ -279,7 +289,8 @@ def screen(**kwargs):
                 context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
             )
             view = FormScreen(api, context, guard,
-                              healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"))
+                              healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"),
+                              **practice_phones())
             view.csrf = csrf
             result = view.handle(fields)
             api.record_response(result)

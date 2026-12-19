@@ -7,6 +7,9 @@ from open_practice.patient_portal.views import Context, Screen
 from synthetic_site import ALICE, STAFF, Site
 
 
+PHONES = dict(scheduling_phone="+1 (720) 555-0130", billing_phone="720.555.0131")
+
+
 class Page(HTMLParser):
     def __init__(self, markup):
         super().__init__()
@@ -55,7 +58,8 @@ class KeyboardEntry(TestCase):
 
     def page(self, op="home", context=None, **values):
         with self.site.command() as api:
-            markup = Screen(api, context or self.guest, "test").handle(dict(op=op, guard="test", **values))
+            screen = Screen(api, context or self.guest, "test", **PHONES)
+            markup = screen.handle(dict(op=op, guard="test", **values))
         return Page(markup)
 
     def open_link(self, kind):
@@ -98,7 +102,7 @@ class KeyboardEntry(TestCase):
                       "https://example.test/app#help", "https://user@example.test", "https://example.test/a b",
                       "https://example.test/app\\link"):
             with self.subTest(value=value), self.site.command() as api:
-                page = Page(Screen(api, patient, "test", healthlinc_url=value).handle({}))
+                page = Page(Screen(api, patient, "test", healthlinc_url=value, **PHONES).handle({}))
                 self.assertNotIn("Open HealthLinc", page.words)
                 self.assertIn("Call scheduling", page.words)
                 self.assertIn("Call billing", page.words)
@@ -143,3 +147,86 @@ class KeyboardEntry(TestCase):
                        amount=1275, currency="USD", event="synthetic")
         self.refresh("No payment due")
         self.assertEqual(self.site.count("paid"), 1)
+
+    def test_guest_message_links_have_distinct_code_targets_without_access(self):
+        self.site.change("UPDATE practices SET enabled=0 WHERE id='A'")
+        page = self.page()
+        for kind in ("visit", "payment"):
+            self.assertEqual([key for key, _ in page.targets].count(kind + "-code"), 1)
+        self.assertFalse(self.guest.guest)
+        self.assertEqual(self.site.count("access"), 0)
+        self.assertNotIn("USD", " ".join(page.words))
+        self.assertNotIn("Arrive ten minutes early", " ".join(page.words))
+
+    def test_guest_delivery_keeps_the_code_out_of_the_link_and_matches_its_purpose(self):
+        from t026_mail import guest_message, read_guest_message
+
+        code = "Q2-x" * 8
+        for kind, other in (("visit", "payment"), ("payment", "visit")):
+            body = guest_message(kind, code)
+            link, received = read_guest_message(kind, body)
+            self.assertEqual(received, code)
+            self.assertEqual(read_guest_message(kind, body.replace("\n", "\r\n")), (link, code))
+            self.assertEqual(link, "https://127.0.0.1:8443/api/method/open_practice._t026.screen#"+kind+"-code")
+            self.assertNotIn(code, link)
+            self.assertEqual(body.count(code), 1)
+            if kind == "payment":
+                self.assertLessEqual(len(body), 160)
+                self.assertTrue(body.isascii())
+            with self.assertRaises(ValueError):
+                read_guest_message(other, body)
+
+    def test_guest_delivery_accepts_only_the_two_local_templates(self):
+        from t026_mail import guest_message, read_guest_message
+
+        code = "Y" * 32
+        for kind in ("email", "assisted", "other"):
+            with self.assertRaises(ValueError):
+                guest_message(kind, code)
+        for invalid in ("", code[:-1], code+" ", code[:-1]+"\n"):
+            with self.assertRaises(ValueError):
+                guest_message("visit", invalid)
+        body = guest_message("visit", code)
+        for changed in (body.replace("127.0.0.1", "example.invalid"),
+                        body.replace("#", "?value="+code+"#"), body+"Extra", body.replace(code, "")):
+            with self.assertRaises(ValueError):
+                read_guest_message("visit", changed)
+
+    def test_practice_help_without_contacts_never_dials_another_practice(self):
+        screen = Screen(None, self.guest, "test")
+        page = Page(screen.page("", "Request unavailable."))
+        self.assertFalse(any(link.startswith("tel:") for link in page.links))
+        self.assertIn("The scheduling phone number is unavailable.", page.words)
+        self.assertIn("The billing phone number is unavailable.", page.words)
+
+    def test_practice_help_uses_only_the_configured_phone_actions(self):
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=self.site.enroll())
+        for identity in (self.guest, patient, Context("staff", actor=STAFF)):
+            page = self.page(context=identity, scheduling_phone="5550101", billing_phone="5550102")
+            self.assertEqual([url for url in page.links if url.startswith("tel:")],
+                             ["tel:+17205550130", "tel:7205550131"])
+            for number in PHONES.values():
+                self.assertIn(number, page.words)
+        other = Screen(None, self.guest, "", scheduling_phone="303 555 0142", billing_phone="303 555 0143")
+        self.assertEqual(Page(other.page("")).links, ["#practice-help", "tel:3035550142", "tel:3035550143"])
+
+    def test_invalid_scheduling_contact_keeps_billing_and_booking_available(self):
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=self.site.enroll())
+        for invalid in (None, False, 1234, "", [], "12", "1" * 16, "tel:7205550123", "303-555-0123 ext 1"):
+            with self.subTest(invalid=invalid), self.site.command() as api:
+                page = Page(Screen(api, patient, "", scheduling_phone=invalid,
+                                   billing_phone=PHONES["billing_phone"]).handle({}))
+                self.assertIn("The scheduling phone number is unavailable.", page.words)
+                self.assertIn("Call billing", page.words)
+                self.assertEqual([u for u in page.links if u.startswith("tel:")], ["tel:7205550131"])
+                self.assertTrue(any(label.startswith("Book ") for label in page.words))
+
+    def test_balance_unavailable_with_no_billing_phone_keeps_scheduling(self):
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=self.site.enroll())
+        self.site.change("UPDATE money SET readable=0, version=2 WHERE patient='a'")
+        with self.site.command() as api:
+            page = Page(Screen(api, patient, "", scheduling_phone=PHONES["scheduling_phone"]).handle({}))
+        self.assertIn("Balance unavailable.", page.words)
+        self.assertIn("The billing phone number is unavailable.", page.words)
+        self.assertNotIn("Call billing", " ".join(page.words))
+        self.assertIn("tel:+17205550130", page.links)

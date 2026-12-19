@@ -16,6 +16,8 @@ from playwright.sync_api import expect, sync_playwright
 ORIGIN = "https://127.0.0.1:8443"
 ROUTE = ORIGIN + "/api/method/open_practice._t026.screen"
 traffic = Counter()
+PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),
+                 ("Call billing", "720.555.0131", "7205550131"))
 
 
 # Counts only. Never read or report cookie contents or browser storage entries.
@@ -54,11 +56,11 @@ def control(action):
     return json.loads(sys.stdin.readline())
 
 
-def check(page, reply, status=200):
+def check(page, reply, status=200, *, anchor=""):
     if not reply or reply.status != status:
         print("STEP unexpected HTTP status", reply.status if reply else 0, status, flush=True)
         raise AssertionError("Unexpected response")
-    assert reply.url == ROUTE and page.url == ROUTE
+    assert reply.url == ROUTE and page.url == ROUTE + anchor
     tls = reply.security_details()
     assert tls["protocol"] == "TLS 1.3" and "openPractice registry acceptance CA" in tls["issuer"]
     assert "no-store" in reply.headers.get("cache-control", "")
@@ -72,8 +74,11 @@ def check(page, reply, status=200):
         assert reply.request.header_value("origin") == ORIGIN
         assert reply.request.header_value("referer") == ROUTE
     assert page.evaluate("isSecureContext && document.documentElement.scrollWidth <= innerWidth")
-    assert page.get_by_role("link", name="Call scheduling").is_visible()
-    assert page.get_by_role("link", name="Call billing").is_visible()
+    for label, display, dial in PHONE_ACTIONS:
+        action = page.get_by_role("link", name=label, exact=True)
+        expect(action).to_be_visible()
+        expect(action).to_have_attribute("href", "tel:" + dial)
+        expect(page.locator("#practice-help")).to_contain_text(display)
     if status != 200:
         content = page.locator("body").inner_text()
         assert "Request unavailable" in content
@@ -86,7 +91,7 @@ def home(page, status=200):
     check(page, page.goto(ROUTE), status)
 
 
-def session(browser, user=None, *, mobile=False, status=200):
+def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
     context = browser.new_context(viewport={"width": 360 if mobile else 1200, "height": 780}, has_touch=mobile)
     context.on("console", lambda message: report("console", message.text))
     context.on("weberror", lambda error: report("page_errors", str(error.error)))
@@ -101,7 +106,12 @@ def session(browser, user=None, *, mobile=False, status=200):
             return result.status;
         }""", [user, os.environ["REGISTRY_TEST_PASSWORD"]])
         assert login == 200, login
-    home(page, status)
+    if guest_link:
+        assert not user and guest_link in (ROUTE + "#visit-code", ROUTE + "#payment-code")
+        check(page, page.goto(guest_link), anchor=guest_link[len(ROUTE):])
+        assert "USD" not in page.locator("main").inner_text() and "Check in" not in page.locator("main").inner_text()
+    else:
+        home(page, status)
     return page
 
 
@@ -122,10 +132,12 @@ def notice(page, expected):
     assert page.locator("#notice[role=status]").inner_text() == expected, expected
 
 
-def receive(kind):
+def receive(kind, *, with_link=False):
     first = control(kind)
     assert first == control(kind)
     assert control("received")["unread"] == 0
+    if with_link:
+        return first[1], first[2] if len(first) == 3 else None
     return first[1]
 
 
@@ -555,7 +567,7 @@ def practice_help(page, *, link):
     expect(page.get_by_role("status")).to_have_attribute("aria-live", "polite")
     page.keyboard.press("Enter")
     expect(page.locator("#practice-help")).to_be_focused()
-    for label, number in (("Call scheduling", "+13035550120"), ("Call billing", "+13035550121")):
+    for label, _, number in PHONE_ACTIONS:
         page.keyboard.press("Tab")
         action = page.get_by_role("link", name=label)
         expect(action).to_be_focused()
@@ -969,12 +981,33 @@ def exercise_invitations(browser, staff, original, patient):
                 verified_access_preserved=True, fully_revoked=403, final=result)
 
 
+def open_guest_message(browser, kind, delivery, *, mobile=False):
+    code, link = delivery
+    if link:
+        assert link == ROUTE + "#" + kind + "-code" and code not in link
+    page = session(browser, mobile=mobile, guest_link=link)
+    field = page.get_by_label(kind.title() + " link code", exact=True)
+    if link:
+        expect(field).to_have_attribute("id", kind + "-code")
+        expect(page.locator("input:target")).to_have_attribute("id", kind + "-code")
+        expect(field).to_be_focused()
+        expect(field).to_be_in_viewport()
+    field.fill(code)
+    if link:
+        # Exercise actual Tab order before the generic activation helper runs.
+        page.keyboard.press("Tab")
+        label = {"visit": "See arrival instructions", "payment": "View permitted amount"}[kind]
+        action = page.get_by_role("button", name=label, exact=True)
+        expect(action).to_be_focused()
+        expect(action).to_be_in_viewport()
+    return page
+
+
 def exercise_contact_window(browser, staff, original, detail, issue, arrival):
     """Keep guest links independent of assisted completion and of patient enrollment."""
     def payment():
-        code = issue("Send payment link", "payment")
-        page = session(browser)
-        page.get_by_label("Payment link").fill(code)
+        delivery = issue("Send payment link", "payment")
+        page = open_guest_message(browser, "payment", delivery)
         press(page, "View permitted amount")
         assert "USD 12.75" in page.locator("main").inner_text()
         return page
@@ -1065,12 +1098,13 @@ def exercise_account_free(browser, *, contact_window=False):
         detail()
         press(staff, label)
         notice(staff, "Link issued")
-        return receive(kind)
+        delivery = receive(kind, with_link=True)
+        assert bool(delivery[1]) == ("mailpit" in original)
+        return delivery
 
     def arrival():
-        code = issue("Send arrival link", "visit")
-        page = session(browser, mobile=True)
-        page.get_by_label("Visit link").fill(code)
+        delivery = issue("Send arrival link", "visit")
+        page = open_guest_message(browser, "visit", delivery, mobile=True)
         press(page, "See arrival instructions", touch=True)
         assert "USD" not in page.locator("main").inner_text()
         return page
@@ -1120,9 +1154,8 @@ def exercise_account_free(browser, *, contact_window=False):
     print("STEP payment without a patient login", flush=True)
     control("correct")
     for revoke in (True, False):
-        code = issue("Send payment link", "payment")
-        money = session(browser)
-        money.get_by_label("Payment link").fill(code)
+        delivery = issue("Send payment link", "payment")
+        money = open_guest_message(browser, "payment", delivery)
         press(money, "View permitted amount")
         body = money.locator("main").inner_text()
         assert "USD 12.75" in body and "Visit share" in body and "Use main entrance" not in body
@@ -1159,6 +1192,9 @@ def exercise_account_free(browser, *, contact_window=False):
     assert final["acknowledgments"] == 2 and final["assisted"] == final["by_guest"] == 1
     assert final["checkout"] == final["paid"] == final["posted"] == final["receipts"] == 1
     assert final["unread"] == 0 and final["inbox"] == 5
+    if "mailpit" in final:
+        assert final["mailpit"] == dict(messages=3, reads=6)
+        assert final["guest_delivery"] == dict(visit_emails=3, payment_texts=2, text_reads=4)
     assert final["account_free"] and final["anchor"] > final["initial_anchor"]
     assert "portal_patient" not in final["viewers"] and final["viewers"]["portal_guest"] == 5
     assert final["disclosures"]["portal_guest_visit"] == 6

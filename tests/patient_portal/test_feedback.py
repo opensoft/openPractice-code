@@ -114,6 +114,8 @@ class AppointmentFeedback(TestCase):
         request = dict(nonce="move", slot="second", target_revision="2", thread=self.thread, version="1")
         failed = self.view("book", **request)
         self.assertIn("still booked", " ".join(failed.result))
+        self.assertIn("Choose another time.", " ".join(failed.result))
+        self.assertNotIn("call scheduling", " ".join(failed.result))
         self.assertIn("West clinic", " ".join(failed.next))
         self.assertEqual(self.site.count("history"), 2)
         next_offer = dict(request, slot="extra", target_revision="1", nonce="alternative")

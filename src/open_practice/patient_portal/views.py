@@ -62,8 +62,20 @@ def healthlinc_link(destination):
     return f'<a rel="noopener noreferrer" target="_blank" href="{text(destination)}">Open HealthLinc</a>'
 
 
+def phone_action(service, number):
+    """Use the same dial format as the practice's Flutter visit help."""
+    if not isinstance(number, str):
+        return ""
+    dial = re.sub(r"[\s().-]", "", number)
+    if not re.fullmatch(r"\+?[0-9]{3,15}", dial):
+        return ""
+    return f'<a href="tel:{dial}">Call {service}</a> {text(number.strip())}'
+
+
 class Screen:
-    def __init__(self, owner, context, guard, *, healthlinc_url=None):
+    def __init__(self, owner, context, guard, *, healthlinc_url=None, scheduling_phone=None, billing_phone=None):
+        self.scheduling = phone_action("scheduling", scheduling_phone)
+        self.billing = phone_action("billing", billing_phone)
         self.healthlinc_url = healthlinc_url
         self.owner, self.ctx, self.guard = owner, context, guard
 
@@ -73,8 +85,10 @@ class Screen:
         return f'<form method="post" action="/">{data}{fields}<button>{text(label)}</button></form>'
 
     @staticmethod
-    def prompt(label, name):
-        return f'<label>{text(label)}<input name="{text(name)}" required maxlength="180" autocomplete="off"></label>'
+    def prompt(label, name, *, target=""):
+        anchor = f' id="{text(target)}"' if target else ""
+        return (f'<label>{text(label)}<input{anchor} name="{text(name)}" required '
+                'maxlength="180" autocomplete="off"></label>')
 
     def page(self, content, status=""):
         app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
@@ -95,7 +109,8 @@ class Screen:
         <main><h1>Practice visits</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
         <a href="#practice-help" autofocus aria-describedby="notice">Skip to practice help</a>
         {content}</main><footer id="practice-help" tabindex="-1"><h2>Practice help</h2>
-        <p><a href="tel:+13035550120">Call scheduling</a> · <a href="tel:+13035550121">Call billing</a></p>
+        <p>{self.scheduling or "The scheduling phone number is unavailable."}</p>
+        <p>{self.billing or "The billing phone number is unavailable."}</p>
         {app_link}</footer></body></html>"""
 
     def staff(self, op, data):
@@ -257,7 +272,7 @@ class Screen:
                 status = "That time is no longer available."
                 if data["thread"]:
                     status += " Your original appointment is still booked."
-                status += " Choose another time or call scheduling."
+                status += " Choose another time or call scheduling." if self.scheduling else " Choose another time."
             else:
                 status = ("Appointment confirmed" if outcome == "confirmed" else
                           "Request already processed. See Visits and history for the current status.")
@@ -332,7 +347,8 @@ class Screen:
         content += "</section><section><h2>My balance</h2>"
         bills = api.balances(epoch)
         if not bills:
-            content += "<p>Balance unavailable. Call billing for help.</p>"
+            message = "Balance unavailable. Call billing for help." if self.billing else "Balance unavailable."
+            content += f"<p>{message}</p>"
         for bill in bills:
             content += f'<p>USD {money(bill["amount"])} · {text(bill["explanation"])}</p>'
             if bill["held"]:
@@ -357,8 +373,11 @@ class Screen:
             ctx.kind, ctx.guest, ctx.generation = op, data["secret"], opaque()
         if not ctx.guest:
             require(op == "home")
-            return self.page(self.form("See arrival instructions", "visit", fields=self.prompt("Visit link", "secret"))
-                             + self.form("View permitted amount", "payment", fields=self.prompt("Payment link", "secret")))
+            visit = self.prompt("Visit link code", "secret", target="visit-code")
+            payment = self.prompt("Payment link code", "secret", target="payment-code")
+            return self.page("<p>Enter the code from your message. No account is needed.</p>"
+                             + self.form("See arrival instructions", "visit", fields=visit)
+                             + self.form("View permitted amount", "payment", fields=payment))
         result = ""
         if op in ("ack", "checkout", "refresh"):
             require(data.get("generation") == ctx.generation)

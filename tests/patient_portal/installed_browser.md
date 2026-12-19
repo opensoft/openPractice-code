@@ -43,6 +43,19 @@ tablespace check in the disposable registry harness.
    installed app's `open_practice/__init__.py` in the temporary container.
    This is the only step that makes the test method reachable. No production
    hooks, route changes or site patches are required.
+   Before starting any browser mode, configure the two fictional phone
+   numbers for this disposable site. The public help shown by this
+   fixture belongs to practice A. Use only the supplied test numbers.
+
+   ```sh
+   bench --site registry.localhost set-config open_practice_scheduling_phone '+1 (720) 555-0130'
+   bench --site registry.localhost set-config open_practice_billing_phone '720.555.0131'
+   ```
+
+   Check the visible numbers and both phone targets on the normal and
+   unavailable pages without placing calls. A missing or invalid number
+   must show its own unavailable message and leave the other action usable.
+
 3. Before starting the web workers for the default and `--patient-first`
    runs, set the synthetic HealthLinc destination on the disposable site.
    This is a separate site setting from the scheduler. The test browser
@@ -410,7 +423,7 @@ The example roster, clinician, POS 60 and upload reference are local test
 inputs only. This exercise does not connect to openChart or Novitasphere.
 It cannot establish payer approval, portal delivery or live settlement.
 
-## Invitations through a disposable SMTP inbox
+## Invitations and guest messages on the disposable bench
 
 To verify email receipt, include `t026_mail.py` and `t026_mail.sh` from
 this directory. Use the pinned Mailpit image locally. Before starting
@@ -420,18 +433,39 @@ existing cleanup trap before the bench container and run
 bench network namespace and keeps its database on temporary memory storage.
 
 Run the ordinary workflow or the installed HealthLinc workflow. In either
-checkout order expect seven invitation messages and fourteen reads. A
+checkout order expect seven invitation emails plus one email per successful
+visit link. Read each message twice. A
 pre-commit interruption must leave the receiver empty. A lost response
 after commit must leave one message. Reissue from Flutter search and
 detail must produce distinct codes. Run `--delivery-timeout` separately
 on a fresh bench and expect zero emails with working in-person recovery.
 
-The controller checks every message against the committed invitation
-audit count and reads each one twice by Message-ID. Only the code parsed
-from the received plain text reaches the browser in this mode. Inspect
-aggregate counts only. Never print the mailbox, messages or invitation
-values. The ordinary fixture without this setup keeps its private inbox.
-Guest visit and payment links use their existing test channels.
+Run `--account-free` on a fresh site with this receiver. With patient
+sign-in disabled and no patient account, check three visit emails and two
+simulated payment texts. Frappe sends visit emails to the local inbox on
+commit. Texts stay in the encrypted fixture inbox. No SMS provider is used.
+Check the message counts against the issued actions and read each twice
+before clearing its pending payload. Repeat the contact and expiration checks
+on a fresh site with `--contact-window`.
+
+Open the static link from each message in a new signed-out browser. It
+targets the visit or payment field and carries no code or patient data.
+Check that opening the link alone displays no instructions or balance.
+Verify focus on the matching code field before entering anything. Enter
+the separate code, then press Tab once. The focused button must be
+**See arrival instructions** for a visit or **View permitted amount** for
+payment. Check both the accessible name and the visible focus indicator.
+Submit with Enter or tap. Verify the original actor survives an assisted
+retry and one simulated payment posts once.
+
+For a screen-reader run, record what the reader announces on the first
+Tab before returning to the field. Repeat with the staff window still
+open, using a separate guest context in the same browser. Record focus
+and spoken output separately. A keyboard test alone cannot establish
+what was announced.
+
+Inspect only aggregate counts. Never print messages or codes. Without the
+local receiver the existing private inbox still supplies the test codes.
 
 This exercises Frappe's message builder, post-commit callback and SMTP
 client with a fixed synthetic destination. The local inbox still accepts

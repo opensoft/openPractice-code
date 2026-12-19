@@ -410,7 +410,7 @@ The example roster, clinician, POS 60 and upload reference are local test
 inputs only. This exercise does not connect to openChart or Novitasphere.
 It cannot establish payer approval, portal delivery or live settlement.
 
-## Invitations through a disposable SMTP inbox
+## Invitations and guest messages on the disposable bench
 
 To verify email receipt, include `t026_mail.py` and `t026_mail.sh` from
 this directory. Use the pinned Mailpit image locally. Before starting
@@ -420,18 +420,29 @@ existing cleanup trap before the bench container and run
 bench network namespace and keeps its database on temporary memory storage.
 
 Run the ordinary workflow or the installed HealthLinc workflow. In either
-checkout order expect seven invitation messages and fourteen reads. A
+checkout order expect seven invitation emails plus one email per successful
+visit link. Read each message twice. A
 pre-commit interruption must leave the receiver empty. A lost response
 after commit must leave one message. Reissue from Flutter search and
 detail must produce distinct codes. Run `--delivery-timeout` separately
 on a fresh bench and expect zero emails with working in-person recovery.
 
-The controller checks every message against the committed invitation
-audit count and reads each one twice by Message-ID. Only the code parsed
-from the received plain text reaches the browser in this mode. Inspect
-aggregate counts only. Never print the mailbox, messages or invitation
-values. The ordinary fixture without this setup keeps its private inbox.
-Guest visit and payment links use their existing test channels.
+Run `--account-free` on a fresh site with this receiver. With patient
+sign-in disabled and no patient account, check three visit emails and two
+simulated payment texts. Frappe sends visit emails to the local inbox on
+commit. Texts stay in the encrypted fixture inbox. No SMS provider is used.
+Check the message counts against the issued actions and read each twice
+before clearing its pending payload. Repeat the contact and expiration checks
+on a fresh site with `--contact-window`.
+
+Open the static link from each message in a new signed-out browser. It
+targets the visit or payment field and carries no code or patient data.
+Check that the link alone displays no instructions or balance. Enter the
+separate code from that message and submit the form. Verify the original
+actor survives an assisted retry and one simulated payment posts once.
+
+Inspect only aggregate counts. Never print messages or codes. Without the
+local receiver the existing private inbox still supplies the test codes.
 
 This exercises Frappe's message builder, post-commit callback and SMTP
 client with a fixed synthetic destination. The local inbox still accepts

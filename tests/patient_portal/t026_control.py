@@ -324,8 +324,12 @@ def snapshot(state):
                 and row["outcome"] == "verified"} == {f.pid, f.other}
     if "mail" in state:
         delivered = len(state["mail"].messages())
-        assert delivered == result["sent_email"]
+        visits = result["audit_counts"].get("staff.guest_visit.issued", 0)
+        payments = result["audit_counts"].get("staff.guest_payment.issued", 0)
+        assert delivered == result["sent_email"] + visits
+        assert result["inbox"] == delivered + payments
         result["mailpit"] = dict(messages=delivered, reads=state["reads"])
+        result["guest_delivery"] = dict(visit_emails=visits, payment_texts=payments, text_reads=state["text_reads"])
     result.update(verified_disclosures(state, result["audit_counts"]))
     assert not frappe.db.exists("Registry Contact Hold", {"practice": f.B})
     if state["account_free"]:
@@ -499,13 +503,18 @@ def control(action, state):
         index, medium, body = rows[0]
         channel, value = json.loads(app.cipher().decrypt(body.encode(), ttl=600))
         assert channel == medium and value not in body
-        if medium == "email" and "mail" in state:
-            received = state["mail"].receive(index)
-            assert received == value
-            value = received
-            state["reads"] += 1
+        link = None
+        if "mail" in state:
+            if medium == "payment":
+                link, value = state["mail"].read_guest_message(medium, value)
+                state["text_reads"] += 1
+            else:
+                link, received = state["mail"].receive(index, medium)
+                assert received == value
+                value = received
+                state["reads"] += 1
         state["delivery"] = index
-        return [index, value]
+        return [index, value, link] if link else [index, value]
     elif action == "received":
         f.db.lock()
         frappe.db.sql("UPDATE t026_inbox SET payload=NULL WHERE id=%s", (state.pop("delivery"),))
@@ -630,7 +639,7 @@ def serve():
             import t026_mail
 
             assert not t026_mail.messages()
-            state.update(mail=t026_mail, reads=0)
+            state.update(mail=t026_mail, reads=0, text_reads=0)
         state["opened"] = datetime.now(timezone.utc)
         initial_anchor = seed(state["account_free"], claim=state["claim"], household=state["household"])
         t026_store.check_browser_storage(installed=True)
@@ -666,6 +675,8 @@ def serve():
             print(json.dumps(result), flush=True)
         if "mail" in state:
             assert state["reads"] == 2 * len(state["mail"].messages())
+            payments = frappe.db.sql("SELECT COUNT(*) FROM t026_inbox WHERE channel='payment'")[0][0]
+            assert state["text_reads"] == 2 * payments
         t026_store.check_browser_storage(installed=True)
     finally:
         frappe.db.rollback()

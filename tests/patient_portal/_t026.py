@@ -46,16 +46,20 @@ def retain(medium, destination, value):
         return
     expected = {"email": fixture.EMAIL, "visit": fixture.EMAIL, "payment": fixture.SMS}
     require(medium in expected and destination == expected[medium])
-    body = cipher().encrypt(json.dumps([medium, value]).encode()).decode()
+    use_mail = frappe.conf.get("t026_invitation_inbox") == "mailpit"
+    if use_mail:
+        import t026_mail
+
+    # An account-free payment text stays in the sealed synthetic inbox.
+    payload = t026_mail.guest_message(medium, value) if use_mail and medium == "payment" else value
+    body = cipher().encrypt(json.dumps([medium, payload]).encode()).decode()
     frappe.db.sql("INSERT INTO t026_inbox (channel, payload) VALUES (%s, %s)", (medium, body))
     # The private controller can interrupt a partial write before acceptance.
     if medium == "email" and FAULT.exists() and FAULT.read_text() == "delivery-timeout":
         FAULT.unlink()
         raise TimeoutError()
-    if medium == "email" and frappe.conf.get("t026_invitation_inbox") == "mailpit":
-        import t026_mail
-
-        t026_mail.on_commit(destination, value)
+    if use_mail and medium in ("email", "visit"):
+        t026_mail.on_commit(destination, value, medium)
 
 
 class WebConnection(t026_store.Connection):

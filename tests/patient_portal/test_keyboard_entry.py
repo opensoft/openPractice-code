@@ -143,3 +143,47 @@ class KeyboardEntry(TestCase):
                        amount=1275, currency="USD", event="synthetic")
         self.refresh("No payment due")
         self.assertEqual(self.site.count("paid"), 1)
+
+    def test_guest_message_links_have_distinct_code_targets_without_access(self):
+        self.site.change("UPDATE practices SET enabled=0 WHERE id='A'")
+        page = self.page()
+        for kind in ("visit", "payment"):
+            self.assertEqual([key for key, _ in page.targets].count(kind + "-code"), 1)
+        self.assertFalse(self.guest.guest)
+        self.assertEqual(self.site.count("access"), 0)
+        self.assertNotIn("USD", " ".join(page.words))
+        self.assertNotIn("Arrive ten minutes early", " ".join(page.words))
+
+    def test_guest_delivery_keeps_the_code_out_of_the_link_and_matches_its_purpose(self):
+        from t026_mail import guest_message, read_guest_message
+
+        code = "Q2-x" * 8
+        for kind, other in (("visit", "payment"), ("payment", "visit")):
+            body = guest_message(kind, code)
+            link, received = read_guest_message(kind, body)
+            self.assertEqual(received, code)
+            self.assertEqual(read_guest_message(kind, body.replace("\n", "\r\n")), (link, code))
+            self.assertEqual(link, "https://127.0.0.1:8443/api/method/open_practice._t026.screen#"+kind+"-code")
+            self.assertNotIn(code, link)
+            self.assertEqual(body.count(code), 1)
+            if kind == "payment":
+                self.assertLessEqual(len(body), 160)
+                self.assertTrue(body.isascii())
+            with self.assertRaises(ValueError):
+                read_guest_message(other, body)
+
+    def test_guest_delivery_accepts_only_the_two_local_templates(self):
+        from t026_mail import guest_message, read_guest_message
+
+        code = "Y" * 32
+        for kind in ("email", "assisted", "other"):
+            with self.assertRaises(ValueError):
+                guest_message(kind, code)
+        for invalid in ("", code[:-1], code+" ", code[:-1]+"\n"):
+            with self.assertRaises(ValueError):
+                guest_message("visit", invalid)
+        body = guest_message("visit", code)
+        for changed in (body.replace("127.0.0.1", "example.invalid"),
+                        body.replace("#", "?value="+code+"#"), body+"Extra", body.replace(code, "")):
+            with self.assertRaises(ValueError):
+                read_guest_message("visit", changed)

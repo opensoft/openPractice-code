@@ -69,8 +69,10 @@ class Screen:
         return f'<form method="post" action="/">{data}{fields}<button>{text(label)}</button></form>'
 
     @staticmethod
-    def prompt(label, name):
-        return f'<label>{text(label)}<input name="{text(name)}" required maxlength="180" autocomplete="off"></label>'
+    def prompt(label, name, *, target=""):
+        anchor = f' id="{text(target)}"' if target else ""
+        return (f'<label>{text(label)}<input{anchor} name="{text(name)}" required '
+                'maxlength="180" autocomplete="off"></label>')
 
     def page(self, content, status=""):
         app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
@@ -319,8 +321,11 @@ class Screen:
             ctx.kind, ctx.guest, ctx.generation = op, data["secret"], opaque()
         if not ctx.guest:
             require(op == "home")
-            return self.page(self.form("See arrival instructions", "visit", fields=self.prompt("Visit link", "secret"))
-                             + self.form("View permitted amount", "payment", fields=self.prompt("Payment link", "secret")))
+            visit = self.prompt("Visit link code", "secret", target="visit-code")
+            payment = self.prompt("Payment link code", "secret", target="payment-code")
+            return self.page("<p>Enter the code from your message. No account is needed.</p>"
+                             + self.form("See arrival instructions", "visit", fields=visit)
+                             + self.form("View permitted amount", "payment", fields=payment))
         result = ""
         if op in ("ack", "checkout", "refresh"):
             require(data.get("generation") == ctx.generation)

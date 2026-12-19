@@ -8,8 +8,10 @@ no calendar, persistence, routing service, payroll or billing connection.
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
+from fractions import Fraction
 from itertools import combinations, pairwise, permutations
+from math import ceil
 
 
 def _count(value: int, minimum: int = 0) -> int:
@@ -117,6 +119,17 @@ Travel = Mapping[tuple[str, str], int]
 Overhead = Mapping[str, int]
 
 
+def _driving(block: Block, order: tuple[str, ...], travel: Travel) -> int | None:
+    minutes = 0
+    for start, end in pairwise((block.start, *order, block.end)):
+        if start == end:
+            continue
+        if (start, end) not in travel:
+            return None
+        minutes += _count(travel[start, end])
+    return minutes
+
+
 def _fit(block: Block, visits: tuple[Visit, ...], order: tuple[str, ...],
          driving: int, overhead: Overhead) -> Plan | None:
     free = block.minutes - block.buffer - driving - sum(overhead[site] for site in order)
@@ -165,32 +178,41 @@ def simulate(block: Block, visits: Iterable[Visit], travel: Travel, overhead: Ov
     sites = mandatory | ({v.site for v in requests if v.minutes is not None} & eligible)
     if not mandatory <= eligible:
         raise ValueError("The provider is ineligible for a required site.")
-    if len(sites) > 3:
+    if len(sites) > 3 or len(original) > 3:
         raise ValueError("Select at most three eligible sites per simulation.")
     for site in sites:
         if site not in overhead:
             raise ValueError("Supply a reviewed overhead estimate for every candidate site.")
         _count(overhead[site])
 
-    plans = []
+    # The baseline can include stops whose residents still need a time
+    # estimate. Charge for those stops without proposing them as optional work.
     current = None
-    reachable = set()
     missing_travel = False
+    if (original and mandatory.issubset(original) and eligible.issuperset(original)
+            and all(site in overhead for site in original)):
+        for site in original:
+            _count(overhead[site])
+        driving = _driving(block, original, travel)
+        if driving is None:
+            missing_travel = True
+        else:
+            current = _fit(block, requests, original, driving, overhead)
+
+    plans = []
+    reachable = set()
     for size in range(max(1, len(mandatory)), len(sites) + 1):
         for order in permutations(sorted(sites), size):
             if not mandatory.issubset(order):
                 continue
-            legs = tuple((a, b) for a, b in pairwise((block.start, *order, block.end)) if a != b)
-            if any(leg not in travel for leg in legs):
+            driving = _driving(block, order, travel)
+            if driving is None:
                 missing_travel = True
                 continue
             reachable.update(order)
-            driving = sum(_count(travel[leg]) for leg in legs)
             plan = _fit(block, requests, order, driving, overhead)
             if plan is None:
                 continue
-            if order == original:
-                current = plan
             if all(stop.scheduled or stop.site in mandatory for stop in plan.stops):
                 plans.append(plan)
 
@@ -249,8 +271,12 @@ def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel:
     if len({v.id for v in requests}) != len(requests):
         raise ValueError("Each visit needs a unique reference.")
 
-    def options(block, order):
-        subset = (v for v in requests if v.site in order)
+    def options(block, order, keep=frozenset()):
+        subset = [v for v in requests if v.site in order]
+        if keep:
+            # Reserve baseline work before filling gaps. A stable sort retains
+            # the practice's order within both groups and leaves requests intact.
+            subset.sort(key=lambda v: v.id not in keep)
         return simulate(block, subset, travel, overhead, required=order, baseline=order)
 
     start = options(first, a).baseline, options(second, b).baseline
@@ -272,7 +298,8 @@ def rebalance_pair(first: Block, second: Block, visits: Iterable[Visit], travel:
                 continue
             if not first.eligible_sites.issuperset(left) or not second.eligible_sites.issuperset(right):
                 continue
-            one, two = options(first, left).best, options(second, right).best
+            one = options(first, left, must_keep).best
+            two = options(second, right, must_keep).best
             if one is None or two is None or not must_keep.issubset(one.scheduled + two.scheduled):
                 continue
             candidate = rank((one, two)), len(moved)
@@ -314,24 +341,34 @@ def _amount(value: Money) -> Decimal:
     return amount
 
 
+def _decimal(amount: Fraction) -> Decimal:
+    return Decimal(amount.numerator) / amount.denominator
+
+
 @dataclass(frozen=True)
 class Economics:
     revenue: Decimal
     contribution: Decimal
-    cost: Decimal
+    exact_cost: Fraction
     profit: Decimal
     margin_percent: Decimal | None
+
+    @property
+    def cost(self) -> Decimal:
+        """Display cost. Pass the full Economics object to coverage_quote."""
+        return _decimal(self.exact_cost)
 
 
 def profitability(visits: int, net_per_visit: Money, provider_minutes: int, hourly_cost: Money,
                   direct_cost: Money, overhead: Money) -> Economics:
     """Estimate period results. Include all paid travel and setup minutes once."""
     revenue = _count(visits) * _amount(net_per_visit)
-    direct = _count(provider_minutes) * _amount(hourly_cost) / 60 + _amount(direct_cost)
-    cost = direct + _amount(overhead)
-    profit = revenue - cost
+    labor = _count(provider_minutes) * Fraction(_amount(hourly_cost)) / 60
+    direct = labor + Fraction(_amount(direct_cost))
+    cost = direct + Fraction(_amount(overhead))
+    profit = _decimal(Fraction(revenue) - cost)
     margin = (100 * profit / revenue).quantize(_CENT, rounding=ROUND_HALF_UP) if revenue else None
-    return Economics(revenue, revenue - direct, cost, profit, margin)
+    return Economics(revenue, _decimal(Fraction(revenue) - direct), cost, profit, margin)
 
 
 @dataclass(frozen=True)
@@ -342,19 +379,23 @@ class CoverageQuote:
     retainer_fees: Decimal
 
 
-def coverage_quote(cost: Money, margin_percent: Money, rounds: int, months: int = 12) -> CoverageQuote:
+def coverage_quote(cost: Money | Economics, margin_percent: Money, rounds: int,
+                   months: int = 12) -> CoverageQuote:
     """Price a constant reserved cost per round with no clinical receipts.
 
-    Supply the actual number of covered dates and full monthly periods.
-    Each option rounds independently from the underlying cost.
+    Supply the full profitability result to retain fractional labor costs,
+    or an exact scalar amount. Each option rounds only its final fee to cents.
+    Use the actual count of covered dates and full monthly periods.
     """
     _count(rounds, 1)
     _count(months, 1)
-    target = _amount(margin_percent)
+    target = Fraction(_amount(margin_percent))
     if target >= 100:
         raise ValueError("The target margin must be below 100 percent.")
-    basis = _amount(cost) * 100
-    divisor = 100 - target
-    per_round = (basis / divisor).quantize(_CENT, rounding=ROUND_CEILING)
-    monthly = (basis * rounds / (divisor * months)).quantize(_CENT, rounding=ROUND_CEILING)
+    basis = cost.exact_cost if isinstance(cost, Economics) else Fraction(_amount(cost))
+    if basis < 0:
+        raise ValueError("Cost cannot be negative.")
+    required_cents = basis * 100 / (1 - target / 100)
+    per_round = Decimal(ceil(required_cents)).scaleb(-2)
+    monthly = Decimal(ceil(required_cents * rounds / months)).scaleb(-2)
     return CoverageQuote(per_round, monthly, per_round * rounds, monthly * months)

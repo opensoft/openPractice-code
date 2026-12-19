@@ -36,6 +36,7 @@ class RegistryApi {
   final http.Client _client;
   final String _csrf;
   final Duration timeout;
+  final bool portalInvitations;
 
   // A fresh sign-in creates a new client. Once access is lost, even an
   // earlier request that succeeds must not restore this session's data.
@@ -55,6 +56,9 @@ class RegistryApi {
     this._client,
     this._csrf, {
     this.timeout = const Duration(seconds: 20),
+    this.portalInvitations = const bool.fromEnvironment(
+      'OPENPRACTICE_SYNTHETIC_PORTAL',
+    ),
   });
 
   // A response may arrive after the patient route has closed. Only this
@@ -207,7 +211,11 @@ class RegistryApi {
     try {
       response = await _client
           .post(
-            Uri(path: '/api/method/open_practice.registry.api.v1.$operation'),
+            Uri(
+              path: portalInvitations && operation == 'portal_invitation'
+                  ? '/api/method/open_practice._t026.invitation_v1'
+                  : '/api/method/open_practice.registry.api.v1.$operation',
+            ),
             headers: {
               'content-type': 'application/json',
               'x-frappe-csrf-token': _csrf,

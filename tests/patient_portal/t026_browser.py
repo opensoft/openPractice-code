@@ -1,0 +1,1927 @@
+"""Chromium acceptance through the disposable Frappe HTTPS site."""
+
+from collections import Counter
+from hashlib import sha256
+import json
+import os
+import re
+import sys
+
+from playwright.sync_api import expect, sync_playwright
+
+ORIGIN = "https://127.0.0.1:8443"
+ROUTE = ORIGIN + "/api/method/open_practice._t026.screen"
+traffic = Counter()
+
+
+# Counts only. Never read or report cookie contents or browser storage entries.
+observations = Counter()
+counts = Counter()
+markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal guest",
+           "synthetic second guest", "1991-04-13", "1993-02-03", "synthetic.portal@registry.test",
+           "synthetic.household@registry.test", "synthetic.registrar@registry.test", "visit share",
+           "statement usd", "paid usd", "check in at", "test-person", "second-person")
+
+
+def report(kind, value):
+    observations[kind] += 1
+    if any(marker in value.lower() for marker in markers):
+        observations["matching_" + kind] += 1
+
+
+def observe(page):
+    report("urls", page.url)
+    sizes = page.evaluate("""async () => ({
+      local: localStorage.length,
+      session: sessionStorage.length,
+      databases: (await indexedDB.databases()).length,
+      caches: (await caches.keys()).length,
+      workers: (await navigator.serviceWorker.getRegistrations()).length
+    })""")
+    for key, size in sizes.items():
+        counts[key] = max(counts[key], size)
+    observations["registry" if page.url.endswith("/registry-staff") else "portal"] += 1
+
+
+def control(action):
+    print("CONTROL " + action, flush=True)
+    return json.loads(sys.stdin.readline())
+
+
+def check(page, reply, status=200):
+    if not reply or reply.status != status:
+        print("STEP unexpected HTTP status", reply.status if reply else 0, status, flush=True)
+        raise AssertionError("Unexpected response")
+    assert reply.url == ROUTE and page.url == ROUTE
+    tls = reply.security_details()
+    assert tls["protocol"] == "TLS 1.3" and "openPractice registry acceptance CA" in tls["issuer"]
+    assert "no-store" in reply.headers.get("cache-control", "")
+    assert reply.headers.get("referrer-policy") == "same-origin"
+    assert reply.headers.get("x-content-type-options") == "nosniff"
+    assert reply.headers.get("x-frame-options") == "DENY"
+    policy = reply.headers.get("content-security-policy", "")
+    assert all(rule in policy.split("; ") for rule in ("default-src 'none'", "form-action 'self'",
+                                                      "base-uri 'none'", "frame-ancestors 'none'"))
+    if reply.request.method == "POST":
+        assert reply.request.header_value("origin") == ORIGIN
+        assert reply.request.header_value("referer") == ROUTE
+    assert page.evaluate("isSecureContext && document.documentElement.scrollWidth <= innerWidth")
+    assert page.get_by_role("link", name="Call scheduling").is_visible()
+    assert page.get_by_role("link", name="Call billing").is_visible()
+    if status != 200:
+        content = page.locator("body").inner_text()
+        assert "Request unavailable" in content
+        assert not any(term in content for term in ("Test", "Visit share", "Check in", "USD", "Receipt"))
+    observe(page)
+    traffic[str(status)] += 1
+
+
+def home(page, status=200):
+    check(page, page.goto(ROUTE), status)
+
+
+def session(browser, user=None, *, mobile=False, status=200):
+    context = browser.new_context(viewport={"width": 360 if mobile else 1200, "height": 780}, has_touch=mobile)
+    context.on("console", lambda message: report("console", message.text))
+    context.on("weberror", lambda error: report("page_errors", str(error.error)))
+    context.on("request", lambda request: report("requests", request.url))
+    page = context.new_page()
+    page.set_default_timeout(8500)
+    if user:
+        assert page.goto(ORIGIN + "/api/method/ping").ok
+        login = page.evaluate("""async ([usr,pwd]) => {
+            const result = await fetch('/api/method/login', {
+              method:'POST', body:new URLSearchParams({usr,pwd})});
+            return result.status;
+        }""", [user, os.environ["REGISTRY_TEST_PASSWORD"]])
+        assert login == 200, login
+    home(page, status)
+    return page
+
+
+def press(page, label, status=200, *, touch=False, within=None):
+    scope = page if within is None else within
+    button = scope.get_by_role("button", name=label, exact=True)
+    with page.expect_navigation(wait_until="domcontentloaded") as pending:
+        if touch:
+            button.tap()
+        else:
+            button.focus()
+            button.press("Enter")
+    check(page, pending.value, status)
+
+
+def notice(page, expected):
+    # The verification reference also has an implicit status role.
+    assert page.locator("#notice[role=status]").inner_text() == expected, expected
+
+
+def receive(kind):
+    first = control(kind)
+    assert first == control(kind)
+    assert control("received")["unread"] == 0
+    return first[1]
+
+
+def fingerprint(value):
+    return sha256(value.encode()).hexdigest()
+
+
+def field(page, label, value):
+    target = page.get_by_role("textbox", name=label, exact=True)
+    target.click()
+    expect(target).to_be_focused()
+    expect(target).to_have_attribute("autocomplete", "off")
+    # Flutter can replace the focused input while attaching the keyboard.
+    target.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    expect(target).to_be_focused()
+    expect(target).to_have_attribute("autocomplete", "off")
+    target.press("ControlOrMeta+a")
+    if value:
+        target.press_sequentially(value, delay=15)
+    else:
+        target.press("Backspace")
+    expect(target).to_have_value(value)
+
+
+def desk_read(page, snapshot, *, open_patient=False, search_only=False, can_invite=True):
+    def click(label, method):
+        url = ORIGIN + "/api/method/open_practice.registry.api.v1." + method
+        observed = []
+
+        def capture(route):
+            print("STEP staff request", method, flush=True)
+            reply = route.fetch(max_retries=0, max_redirects=0, timeout=12000)
+            print("STEP staff response", method, reply.status, flush=True)
+            observed.append(reply.json()["message"]["result"])
+            route.fulfill(response=reply)
+            reply.dispose()
+
+        print("STEP waiting for", method, flush=True)
+        page.get_by_role("button", name=label, exact=True).click(trial=True)
+        page.route(url, capture, times=1)
+        with page.expect_response(url) as response:
+            page.get_by_role("button", name=label, exact=True).click()
+        reply = response.value
+        assert reply.ok and reply.request.method == "POST" and "no-store" in reply.headers["cache-control"]
+        result, = observed
+        return result
+
+    if open_patient:
+        reply = page.reload() if page.url.endswith("/registry-staff") else page.goto(ORIGIN + "/registry-staff")
+        assert reply.ok and "no-store" in reply.headers.get("cache-control", "")
+        assert reply.security_details()["protocol"] == "TLS 1.3"
+        page.get_by_role("button", name=re.compile("^Practice and office")).click()
+        page.get_by_role("menuitem", name=re.compile("^Synthetic Portal Practice.*Portal test office$")).click()
+        page.get_by_role("checkbox", name="Patient uses one legal name").click()
+        field(page, "Legal name", "Synthetic Portal Guest")
+        field(page, "Birth date (YYYY-MM-DD)", "1991-04-13")
+        # Wait for the asynchronous invitation row before interacting with the
+        # patient tile. Flutter replaces its semantics nodes when the row loads.
+        with page.expect_response(ORIGIN + "/api/method/open_practice._t026.invitation_v1") as pending:
+            assert len(click("Search patients", "search_candidates")["items"]) == 1
+        reply = pending.value
+        print("STEP registry invitation status", reply.status, flush=True)
+        assert reply.request.post_data_json["request"]["action"] == "status"
+        if not can_invite:
+            assert reply.status == 404 and "no-store" in reply.headers["cache-control"]
+            expect(page.get_by_role("button", name="Invite to portal", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Synthetic Portal Guest Select patient")).to_be_visible()
+        else:
+            assert reply.ok
+            expect(page.get_by_role("button", name="Invite to portal", exact=True)).to_be_visible()
+        tile = page.get_by_role("button", name="Synthetic Portal Guest Select patient", exact=True)
+        expect(tile).to_have_count(1)
+        expect(tile.get_by_role("button", name="Invite to portal", exact=True)).to_have_count(0)
+        if search_only:
+            return
+        click("Synthetic Portal Guest Select patient", "list_sessions")
+        field(page, "Session date (YYYY-MM-DD)", snapshot["day"])
+    result = click("Load sessions", "list_sessions")
+    active = {slot: ref for slot, stage, _, ref, _ in snapshot["desk"] if stage == "scheduled"}
+    # The API reads the office day. Flutter filters that list to the selected patient.
+    other = {slot: ref for slot, stage, ref in snapshot["other"] if stage == "scheduled"}
+    assert len(result["sessions"]) == len(active) + len(other)
+    _, _, primary, second, day, clinician = control("booking")
+    assert day == snapshot["day"] and clinician == "synthetic-rendering-clinician"
+    for item in result["sessions"]:
+        assert item["stage"] == "scheduled" and not item["ready_for_billing"]
+        assert item["provider_id"] == clinician and item["day"] == day
+        if item["patient_id"] == primary:
+            assert item["mode"] == "in-person" and item["location_id"] == "clinic"
+            assert active[item["time"]] == fingerprint(item["appointment_id"])
+        else:
+            assert item["patient_id"] == second
+            assert item["mode"] == "telemedicine" and item["location_id"] == "t026-alf"
+            assert other[item["time"]] == fingerprint(item["appointment_id"])
+    for slot in other:
+        details = re.compile(re.escape(slot) + r"[\s\S]*telemedicine")
+        expect(page.get_by_text(details).or_(page.get_by_label(details))).to_have_count(0)
+    actions = page.get_by_role("button", name="Mark available", exact=True)
+    expect(actions).to_have_count(len(active))
+    for slot in active:
+        details = re.compile(re.escape(slot) + r"[\s\S]*in-person[\s\S]*Demo clinic[\s\S]*Synthetic Visit Clinician")
+        expect(page.get_by_text(details).or_(page.get_by_label(details)).first).to_be_visible()
+    return result["sessions"]
+
+
+def start_staff_booking(page, booking, slot, *, second=False, key=None):
+    practice, office, patient, other, day, clinician = booking
+    request = dict(practice_id=practice, office_id=office, patient_id=other if second else patient,
+                   provider_id=clinician, location_id="t026-alf" if second else "clinic",
+                   mode="telemedicine" if second else "in-person", day=day, time=slot)
+    page.evaluate("""([request,key]) => {
+        const csrf = document.querySelector('meta[name="registry-csrf"]').content;
+        window.bookingResult = fetch('/api/method/open_practice.registry.api.v1.book_session', {
+            method:'POST', headers:{'Content-Type':'application/json', 'X-Frappe-CSRF-Token':csrf,
+                'Idempotency-Key':key || crypto.randomUUID(), 'Cache-Control':'no-store'},
+            body:JSON.stringify({request})
+        }).then(async r => [r.status, (await r.json()).message]);
+    }""", [request, key])
+
+
+def staff_result(page, expected):
+    status, body = page.evaluate("() => window.bookingResult")
+    print("STEP staff booking", status, flush=True)
+    assert status == expected
+    if status == 409:
+        assert body["code"] == "session_conflict"
+        return
+    assert body["result"]["stage"] == "scheduled"
+    return fingerprint(body["result"]["appointment_id"])
+
+
+def originate(staff):
+    print("STEP independent registry booking before portal invitation", flush=True)
+    desk = staff.context.new_page()
+    desk_url = ORIGIN + "/registry-staff"
+    response = desk.goto(desk_url)
+    assert response.ok and desk.url == desk_url
+    assert desk.locator('meta[name="registry-csrf"]').count() == 1
+    booking = control("booking")
+    for attempt in range(2):
+        start_staff_booking(desk, booking, "09:00", key="synthetic-desk-origination")
+        reference = staff_result(desk, 200)
+        state = control("status")
+        assert state["visits"] == state["history"] == state["linked"] == 0
+        assert state["desk"] == [["09:00", "scheduled", None, reference, None]]
+    desk.close()
+    return reference
+
+
+def compete(staff, patient):
+    print("STEP concurrent clinic moves and ALF telemedicine for a different patient", flush=True)
+    desk = staff.context.new_page()
+    assert desk.goto(ORIGIN + "/registry-staff").ok
+    booking = control("booking")
+    original = control("status")
+    assert original["history"] == 3 and original["linked"] == 1
+    # The approved cancellation must have released capacity to the other patient.
+    start_staff_booking(desk, booking, "11:05", second=True)
+    released = staff_result(desk, 200)
+
+    def race(hour, staff_first):
+        visit = patient.locator("section").filter(has_text=re.compile(r"^\d{4}-\d{2}-\d{2} 09:00")).filter(has_text="Status")
+        button = visit.get_by_role("button", name=re.compile(f"^Move to .*{hour}:00 "))
+        expect(button).to_be_visible()
+        form = button.evaluate("el => el.form.cloneNode(true).outerHTML")
+
+        def send_staff():
+            start_staff_booking(desk, booking, f"{hour}:05", second=True)
+
+        def send_patient():
+            button.evaluate("el => { setTimeout(() => el.click(), 0); }")
+
+        first, second = (send_staff, send_patient) if staff_first else (send_patient, send_staff)
+        if not staff_first:
+            control("after")
+        with patient.expect_navigation(wait_until="domcontentloaded", timeout=25000) as done:
+            assert control("lock")
+            first()
+            assert control("first")
+            second()
+            assert control("release")
+        check(patient, done.value, 200 if staff_first else 503)
+        return staff_result(desk, 200 if staff_first else 409), form
+
+    winner, _ = race(12, True)
+    notice(patient, "That time is no longer available. Your original appointment is still booked. "
+                    "Choose another time or call scheduling.")
+    lost = control("status")
+    assert lost["desk"] == original["desk"] and lost["history"] == original["history"]
+    assert lost["other"] == [["11:05", "scheduled", released], ["12:05", "scheduled", winner]]
+    assert "12:00" not in patient.locator("main").inner_text()
+    assert "North ALF" not in patient.locator("main").inner_text()
+    print("STEP patient wins, committed response lost, same move repeated", flush=True)
+    _, retry = race(13, False)
+    saved = control("status")
+    assert saved["other"] == lost["other"] and saved["history"] == 4
+    assert saved["desk"][0] == ["09:00", "cancelled", None, original["desk"][0][3], None]
+    assert saved["desk"][-1][:3] == ["13:00", "scheduled", "confirmed"]
+    assert saved["desk"][-1][-1] == original["desk"][0][-1]
+    with patient.expect_navigation(wait_until="domcontentloaded") as replay:
+        patient.evaluate("""html => {
+            const form = new DOMParser().parseFromString(html, "text/html").querySelector("form");
+            document.body.append(form);
+            form.requestSubmit();
+        }""", retry)
+    check(patient, replay.value)
+    notice(patient, "Appointment confirmed")
+    home(patient)
+    assert "13:00" in patient.locator("section").filter(has_text="Next appointment").inner_text()
+    final = control("status")
+    assert final["desk"] == saved["desk"] and final["other"] == saved["other"]
+    assert final["history"] == 4 and final["visits"] == 2 and final["linked"] == 1
+    start_staff_booking(desk, booking, "09:00", key="synthetic-desk-origination")
+    staff_result(desk, 409)
+    assert control("status")["desk"] == saved["desk"]
+    desk.close()
+    return dict(writers_waiting=2, staff_won=winner, retained=original["desk"][0][3], released=released,
+                patient_won=final["desk"][-1][3], same_thread=True, stale_staff_retry=409, move_replayed=True)
+
+
+def exercise_desk(staff, patient, reference):
+    desk = staff.context.new_page()
+    desk.set_viewport_size({"width": 1440, "height": 1600})
+    desk.set_default_timeout(18000)
+    print("STEP load real Flutter registry and existing Session Desk appointment", flush=True)
+    initial = control("status")
+    assert initial["audit_counts"]["staff.identity.verified"] == 1
+    assert initial["audit_counts"]["patient.identity.pending"] == 1
+    assert initial["audit_counts"]["schedule.appointment.linked"] == 1
+    assert initial["visits"] == initial["history"] == initial["linked"] == 1
+    assert initial["desk"][0][:4] == ["09:00", "scheduled", "confirmed", reference]
+    assert "09:00" in patient.locator("section").filter(has_text="Next appointment").inner_text()
+
+    def choice():
+        return patient.get_by_role("button", name=re.compile("^Book .*10:00 .*Demo clinic$")).inner_text()
+
+    def visit(slot):
+        return patient.locator("section").filter(has_text=re.compile(r"^"+r"\d{4}-\d{2}-\d{2} "+slot)).filter(has_text="Status")
+
+    print("STEP reject withdrawn rendering clinician and roll back interrupted booking", flush=True)
+    withdrawn = control("undesignate")
+    press(patient, choice(), 403, touch=True)
+    designated = control("designate")
+    assert designated["desk"] == initial["desk"]
+    assert designated["disclosures"] == withdrawn["disclosures"]
+    home(patient)
+    prior = control("before")["disclosures"]
+    press(patient, choice(), 503, touch=True)
+    rolled_back = control("status")
+    assert rolled_back["disclosures"] == prior
+    assert rolled_back["desk"] == initial["desk"]
+    assert rolled_back["audit_counts"] == initial["audit_counts"]
+    # Flutter can refresh invitation status while rendering the staff view.
+    # Compare all disclosures before that independent read can begin.
+    desk_read(desk, initial, open_patient=True)
+    home(patient)
+    # Keep a separate rendering of the original form, including its nonce, for a genuine retry.
+    retry_form = patient.get_by_role("button", name=choice(), exact=True).evaluate(
+        "el => el.form.cloneNode(true).outerHTML"
+    )
+    ready = control("after")["disclosures"]
+    press(patient, choice(), 503, touch=True)
+    booked = control("status")
+    # A prepared response can be lost after commit. Retry is a separate read.
+    assert booked["disclosures"]["portal_record"] == ready["portal_record"] + 1
+    assert booked["visits"] == booked["history"] == 2
+    assert booked["desk"][1][:3] == ["10:00", "scheduled", "confirmed"]
+    print("STEP retry same committed booking and compare linked Desk read after reload", flush=True)
+    with patient.expect_navigation(wait_until="domcontentloaded") as resubmitted:
+        patient.evaluate("""html => {
+          const form = new DOMParser().parseFromString(html, "text/html").querySelector("form");
+          document.body.append(form);
+          form.requestSubmit();
+        }""", retry_form)
+    assert resubmitted.value.request.method == "POST"
+    check(patient, resubmitted.value)
+    notice(patient, "Appointment confirmed")
+    assert "Status · confirmed" in visit("10:00").inner_text()
+    thread = visit("10:00").locator('form:has(button:text("Download calendar entry")) input[name="thread"]').input_value()
+    assert booked["desk"][1][-1] == fingerprint(thread)
+    retried = control("status")
+    assert retried["disclosures"]["portal_record"] == booked["disclosures"]["portal_record"] + 1
+    assert retried["audit_counts"] == booked["audit_counts"]
+    assert booked["audit_counts"]["patient.appointment.confirmed"] == 1
+    assert retried["history"] == 2 and retried["desk"] == booked["desk"]
+    desk_read(desk, retried, open_patient=True)
+
+    print("STEP preserve original on failed move then commit replacement on same thread", flush=True)
+    def move():
+        return visit("10:00").get_by_role("button", name=re.compile("^Move to .*11:00 ")).inner_text()
+
+    control("before")
+    press(patient, move(), 503, within=visit("10:00"), touch=True)
+    unchanged = control("status")
+    assert unchanged["desk"] == booked["desk"] and unchanged["audit_counts"] == booked["audit_counts"]
+    home(patient)
+    press(patient, move(), within=visit("10:00"), touch=True)
+    notice(patient, "Appointment confirmed")
+    moved = control("status")
+    assert moved["audit_counts"]["patient.appointment.confirmed"] == 2
+    assert moved["visits"] == 2 and moved["history"] == 3
+    assert moved["desk"][1] == ["10:00", "cancelled", None, booked["desk"][1][3], None]
+    assert moved["desk"][2][:3] == ["11:00", "scheduled", "confirmed"]
+    assert moved["desk"][2][-1] == fingerprint(thread)
+    desk_read(desk, moved)
+
+    print("STEP keep pending capacity, check grant again and retire approved session", flush=True)
+    press(patient, "Request cancellation", within=visit("11:00"), touch=True)
+    notice(patient, "Cancellation pending staff review")
+    pending = control("status")
+    assert pending["cancellations"] == 0 and pending["desk"][2][2] == "pending"
+    assert pending["desk"][2][3:] == moved["desk"][2][3:]
+    appointments = desk_read(desk, pending)
+    start_staff_booking(desk, control("booking"), "11:05", second=True)
+    staff_result(desk, 409)
+    assert not control("status")["other"]
+    press(staff, "Patient details")
+    control("unschedule")
+    press(staff, "Approve cancellation", 403)
+    denied = control("reschedule")
+    assert denied["desk"] == pending["desk"] and denied["audit_counts"] == pending["audit_counts"]
+    assert pending["audit_counts"]["patient.cancel.pending"] == 1
+    assert "staff.cancel.cancelled" not in pending["audit_counts"]
+    home(staff)
+    press(staff, "Patient details")
+    press(staff, "Approve cancellation")
+    notice(staff, "Cancellation reviewed")
+    approved = control("status")
+    assert approved["audit_counts"]["staff.cancel.cancelled"] == 1
+    assert approved["cancellations"] == 1
+    assert approved["desk"][2] == ["11:00", "cancelled", "cancelled", *pending["desk"][2][3:]]
+    assert approved["desk"][0] == initial["desk"][0]
+    press(patient, "Refresh my record", touch=True)
+    assert "Status · cancelled" in visit("11:00").inner_text()
+    assert patient.get_by_role("button", name=re.compile("^Book .*11:00 ")).count() == 1
+    # Submit a real stale staff action while the old screen still displays both visits.
+    assert appointments[-1]["time"] == "11:00"
+    with desk.expect_response(ORIGIN + "/api/method/open_practice.registry.api.v1.advance_session") as stale:
+        desk.get_by_role("button", name="Mark available", exact=True).last.click()
+    assert stale.value.status == 409 and stale.value.json()["message"]["code"] == "session_conflict"
+    desk_read(desk, approved, open_patient=True)
+    assert control("status")["desk"] == approved["desk"]
+    desk.close()
+    return dict(native_desk=True, independent=reference, pending_conflict=409, same_booking_on_retry=True, moved_same_thread=True, rollback_preserved=True,
+                pending_active=True, cancelled_on_reload=True, stale_advance=409, grant_rechecked=True,
+                roster_rechecked=True, confirmed=booked["desk"][1][3], replacement=approved["desk"][2][3])
+
+
+def statement(patient, expected):
+    with patient.expect_download() as download:
+        patient.get_by_role("button", name="Download Statement", exact=True).tap()
+    assert download.value.path().read_bytes() == expected
+    download.value.delete()
+
+
+def exercise_billing(browser, staff, patient):
+    print("STEP scoped statements and unavailable billing feed", flush=True)
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "USD 15.40" in view and "88.44" not in view and "Restricted" not in view
+    assert "Family statement" not in view
+    downloads = patient.get_by_role("button", name=re.compile("^Download ")).all_inner_texts()
+    assert sorted(downloads) == ["Download Statement", "Download calendar entry"]
+    original = control("status")
+    assert original["documents"] == 3 and original["reads"] == 0
+    statement(patient, b"Issued USD 15.40")
+    statement(patient, b"Issued USD 15.40")
+    downloaded = control("status")
+    assert downloaded["documents"] == 3 and downloaded["issued"] == original["issued"]
+    assert downloaded["reads"] == 2 and downloaded["receipts"] == 0
+
+    # Keep two real pages open while the authoritative projection changes.
+    stale = patient.context.new_page()
+    home(stale)
+    press(staff, "Patient details")
+    press(staff, "Send payment link")
+    older = session(browser)
+    older.get_by_label("Payment link").fill(receive("payment"))
+    press(older, "View permitted amount")
+    assert "USD 15.40" in older.locator("main").inner_text()
+    control("offline")
+    press(patient, "Download Statement", 403, touch=True)
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "Balance unavailable. Call billing for help." in view
+    assert "USD" not in view and "Visit share" not in view and "09:00" in view
+    assert not patient.get_by_role("button", name=re.compile("^(Pay now|Download (Statement|Receipt))")).count()
+    restored = control("online")
+    assert restored["issued"] == original["issued"]
+    assert restored["audit_counts"]["patient.document.Statement"] == 2
+    home(patient)
+    assert "USD 15.40" in patient.locator("main").inner_text()
+
+    print("STEP replace issued statement and refuse old download and both payment paths", flush=True)
+    revised = control("correct")
+    assert revised["documents"] == 4 and revised["issued"]["first"] == original["issued"]["first"]
+    press(patient, "Download Statement", 403, touch=True)
+    press(stale, "Pay now", 403)
+    stale.close()
+    press(older, "Pay now", 403)
+    blocked = control("status")
+    assert blocked["disclosures"] == revised["disclosures"]
+    assert blocked["audit_counts"] == revised["audit_counts"]
+    assert blocked["reads"] == 2 and blocked["checkout"] == blocked["paid"] == blocked["receipts"] == 0
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "USD 12.75" in view and "15.40" not in view and "88.44" not in view
+    statement(patient, b"Corrected USD 12.75")
+    latest = control("status")
+    assert latest["issued"] == revised["issued"] and latest["reads"] == 3
+    return dict(unavailable=True, withheld_family=True, outage_download=403, stale_download=403,
+                stale_signed_payment=403, stale_guest_payment=403, checkout_after_refusal=0,
+                original=original["issued"]["first"], corrected=latest["issued"]["corrected"])
+
+
+def practice_help(page, *, link):
+    skip = page.get_by_role("link", name="Skip to practice help")
+    expect(skip).to_be_focused()
+    expect(skip).to_have_attribute("aria-describedby", "notice")
+    expect(page.get_by_role("status")).to_have_attribute("aria-live", "polite")
+    page.keyboard.press("Enter")
+    expect(page.locator("#practice-help")).to_be_focused()
+    for label, number in (("Call scheduling", "+13035550120"), ("Call billing", "+13035550121")):
+        page.keyboard.press("Tab")
+        action = page.get_by_role("link", name=label)
+        expect(action).to_be_focused()
+        expect(action).to_have_attribute("href", "tel:" + number)
+    target = page.get_by_role("link", name="Open HealthLinc")
+    if link:
+        page.keyboard.press("Tab")
+        expect(target).to_be_focused()
+    else:
+        expect(target).to_have_count(0)
+
+
+def installed_fallback(patient):
+    origin = "https://healthlinc.example.test"
+    start, end = origin + "/app", origin + "/intake"
+    context = patient.context
+    reports = []
+    for action in ("keyboard", "touch"):
+        print("STEP installed HealthLinc web fallback", action, flush=True)
+        practice_help(patient, link=True)
+        practice_url = patient.url
+        assert practice_url == ROUTE + "#practice-help"
+        prior_visit = patient.locator("main").inner_text()
+        assert "09:00" in prior_visit and "Demo clinic" in prior_visit
+        link = patient.get_by_role("link", name="Open HealthLinc")
+        expect(link).to_have_attribute("href", start)
+        with context.expect_event("response", predicate=lambda r: r.url == end, timeout=22000) as target:
+            with context.expect_event("response", predicate=lambda r: r.url == start, timeout=22000) as hop:
+                with context.expect_page(timeout=22000) as launch:
+                    if action == "keyboard":
+                        patient.keyboard.press("Enter")
+                    else:
+                        link.tap()
+        page = launch.value
+        first, last = hop.value, target.value
+        print("STEP installed web responses", first.status, last.status, flush=True)
+        assert first.status == 302 and last.status == 200
+        assert last.request.redirected_from.url == start
+        for response in (first, last):
+            request = response.request
+            assert request.method == "GET" and not request.post_data
+            assert request.is_navigation_request() and request.resource_type == "document"
+            assert not request.header_value("referer") and not request.header_value("authorization")
+            if action == "keyboard":
+                assert not request.header_value("cookie")
+            tls = response.security_details()
+            assert tls["protocol"] == "TLS 1.3" and "openPractice registry acceptance CA" in tls["issuer"]
+        assert "no-store" in last.headers.get("cache-control", "")
+        expect(page).to_have_title("Your health intake")
+        expect(page.get_by_role("heading", name="Your health intake")).to_be_visible()
+        login = page.get_by_role("link", name="Sign in to start your intake")
+        expect(login).to_have_attribute("href", "/login?redirect-to=/intake")
+        assert page.locator("form").count() == 0
+        assert page.url == end and page.evaluate("isSecureContext && !window.opener && !document.referrer")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.close()
+        patient.bring_to_front()
+        assert patient.url == practice_url
+        assert patient.locator("main").inner_text() == prior_visit
+        print("STEP original URL including practice help fragment and visit retained", flush=True)
+        press(patient, "Refresh my record", touch=action == "touch")
+        assert "Demo clinic" in patient.locator("main").inner_text()
+        assert "Check in" in patient.locator("main").inner_text()
+        reports.append(dict(action=action, viewport=patient.viewport_size, alias=first.status,
+                            landing=last.status, signed_in=False, sign_in_offered=True,
+                            form=False, no_store=True, tls="1.3", opener=False, referrer=False,
+                            no_authorization=True, initial_cookie_absence_checked=action == "keyboard",
+                            static_get=True, returned=True, fragment_preserved=True, same_visit=True))
+    return reports
+
+
+def visit_help(patient, *, installed=False):
+    print("STEP keyboard help, neutral HealthLinc fallback and unavailable destination", flush=True)
+    destination = "https://healthlinc.example.test/app"
+    expect(patient.get_by_role("link", name="Open HealthLinc")).to_have_attribute("href", destination)
+    seen = []
+    # In two-site mode only the outage is simulated. Successful launches
+    # use the companion after the synthetic route has been removed.
+    responses = [503] if installed else [200, 503]
+
+    def fallback(route):
+        request = route.request
+        assert request.method == "GET" and request.url == destination
+        assert not request.header_value("referer") and not request.header_value("cookie")
+        status = responses[len(seen)]
+        seen.append(status)
+        route.fulfill(status=status, content_type="text/html", body=f"<title>Synthetic destination {status}</title>")
+
+    route = "https://healthlinc.example.test/**"
+    patient.context.route(route, fallback)
+    try:
+        practice_help(patient, link=True)
+        assert not seen
+        for status in responses:
+            with patient.context.expect_page() as launch:
+                if status == 200:
+                    patient.keyboard.press("Enter")
+                else:
+                    patient.get_by_role("link", name="Open HealthLinc").tap()
+            popup = launch.value
+            expect(popup).to_have_title(f"Synthetic destination {status}")
+            assert popup.url == destination and popup.evaluate("!window.opener && !document.referrer")
+            popup.close()
+            patient.bring_to_front()
+            assert "09:00" in patient.locator("main").inner_text()
+            expect(patient.get_by_role("link", name="Call scheduling")).to_be_visible()
+        assert seen == responses
+    finally:
+        patient.context.unroute(route, fallback)
+    press(patient, "Refresh my record", touch=True)
+    assert "Demo clinic" in patient.locator("main").inner_text()
+    assert "Check in" in patient.locator("main").inner_text()
+    result = dict(keyboard_help=True, touch=True, synthetic_destination=seen, opener=False,
+                  referrer=False, current_visit_preserved=True)
+    if installed:
+        result["installed"] = installed_fallback(patient)
+    return result
+
+
+def invitation_controls(staff):
+    print("STEP Flutter search and detail invitation readback", flush=True)
+    route = ORIGIN + "/api/method/open_practice._t026.invitation_v1"
+    listing = staff.context.new_page()
+    record = staff.context.new_page()
+    operations = []
+    for tab in (listing, record):
+        tab.set_viewport_size({"width": 1440, "height": 1800})
+        tab.set_default_timeout(15000)
+
+    def check_status(page, expected):
+        observe(page)
+        text = re.compile("Invitation · " + expected)
+        expect(page.get_by_text(text).or_(page.get_by_label(text)).first).to_be_visible()
+
+    def action(page, label, operation, expected, status=200):
+        print("STEP Flutter invitation", operation, status, flush=True)
+        button = page.get_by_role("button", name=label, exact=True)
+        button.click(trial=True)
+        # Capture the one real response before Chromium discards the body.
+        # Forward it unchanged, without redirects or a second command.
+        observed = []
+
+        def capture(request):
+            actual = request.fetch(max_retries=0, max_redirects=0, timeout=12000)
+            try:
+                observed.append(actual.json()["message"])
+                request.fulfill(response=actual)
+            finally:
+                actual.dispose()
+
+        page.route(route, capture, times=1)
+        with page.expect_response(route) as response:
+            button.click()
+        reply = response.value
+        print("STEP invitation reply", reply.status, flush=True)
+        assert reply.status == status
+        assert reply.url == route and page.evaluate("isSecureContext")
+        assert "no-store" in reply.headers["cache-control"]
+        assert reply.request.method == "POST"
+        body = reply.request.post_data_json["request"]
+        assert body["action"] == operation and set(body) == {
+            "practice_id", "office_id", "patient_id", "action", "revision"}
+        message, = observed
+        if status == 409:
+            assert message["code"] == "stale_revision"
+            expect(page.get_by_role("button", name="Refresh invitation status")).to_be_visible()
+            return
+        result = message["result"]
+        assert "registry@example.invalid" not in repr(result)
+        assert not (set(result) & {"secret", "key", "invite", "token", "actor", "patient"})
+        assert result["state"] == expected
+        operations.append(operation)
+        check_status(page, expected)
+        return result
+
+    return route, listing, record, operations, check_status, action
+
+
+def exercise_registry_invitations(staff, present, household, assert_status, before):
+    route, listing, record, operations, check_status, action = invitation_controls(staff)
+
+    def issue(page):
+        result = action(page, "Invite to portal", "preview", "preview")
+        assert result["masked"] == "r***@example.invalid"
+        preview = re.compile(r"Confirm Synthetic Portal Guest · r\*\*\*@example\.invalid")
+        expect(page.get_by_text(preview).or_(page.get_by_label(preview)).first).to_be_visible()
+        action(page, "Confirm invitation", "confirm", "confirmed")
+        action(page, "Dispatch invitation", "dispatch", "sent")
+        return receive("email")
+
+    desk_read(listing, before, open_patient=True, search_only=True)
+    check_status(listing, "stopped")
+    first = issue(listing)
+    assert_status("sent")
+    desk_read(record, before, open_patient=True)
+    check_status(record, "sent")
+    with record.expect_response(route) as readback:
+        record.get_by_role("button", name="Open patient record", exact=True).click()
+    assert readback.value.ok and readback.value.request.post_data_json["request"]["action"] == "status"
+    check_status(record, "sent")
+    replacement = issue(record)
+    assert first != replacement
+    present(household, first, 403)
+    action(listing, "Revoke invitation", "revoke", None, 409)
+    present(household, replacement)
+    assert control("status")["pending"] == 1
+    action(record, "Revoke invitation", "revoke", "stopped")
+    present(household, replacement, 403)
+    assert_status("stopped")
+    print("STEP Flutter restriction and assisted alternative", flush=True)
+    checkpoint = control("no-email")
+    result = action(record, "Invite to portal", "preview", "stopped")
+    assert result["held"] and result["assist"] and result["masked"] is None
+    expect(record.get_by_role("button", name="Dispatch invitation")).to_have_count(0)
+    assisted = action(record, "Assist in person", "assist", "preview")
+    assert assisted["masked"] == "In person"
+    action(record, "Revoke invitation", "revoke", "stopped")
+    final = control("allow-email")
+    assert final["inbox"] == checkpoint["inbox"] == before["inbox"] + 2
+    assert final["sent_email"] == before["sent_email"] + 2
+    assert final["revoked"] == before["revoked"] + 2
+    assert final["access"] == final["pending"] == final["unread"] == final["waiting"] == 0
+    assert final["desk"] == before["desk"] and final["issued"] == before["issued"]
+    desk_read(listing, final, open_patient=True, search_only=True)
+    check_status(listing, "stopped")
+    print("STEP withdrawn staff authority and fresh search after restoration", flush=True)
+    baseline = final
+    action(listing, "Invite to portal", "preview", "preview")
+    action(listing, "Confirm invitation", "confirm", "confirmed")
+    # Losing assisted authority alone must not cancel an ordinary email.
+    assert control("withdraw-assist")["stopped"] == baseline["stopped"]
+    control("restore-assist")
+    stopped = control("withdraw-invite")
+    assert stopped["stopped"] == baseline["stopped"] + 1
+    desk_read(record, stopped, open_patient=True, search_only=True, can_invite=False)
+    control("restore-invite")
+    action(listing, "Dispatch invitation", "dispatch", None, 409)
+    desk_read(listing, stopped, open_patient=True, search_only=True)
+    check_status(listing, "stopped")
+    control("no-email")
+    action(listing, "Invite to portal", "preview", "stopped")
+    action(listing, "Assist in person", "assist", "preview")
+    action(listing, "Confirm invitation", "confirm", "confirmed")
+    control("withdraw-assist")
+    control("restore-assist")
+    action(listing, "Dispatch invitation", "dispatch", None, 409)
+    final = control("allow-email")
+    assert final["inbox"] == baseline["inbox"] and final["in_person"] == baseline["in_person"]
+    assert final["waiting"] == final["pending"] == final["access"] == final["unread"] == 0
+    assert final["stopped"] >= baseline["stopped"] + 3
+    # Count only the two Flutter tabs. Verify each channel separately.
+    expected = {"email": {"preview": 3, "confirmed": 3, "sent": 2},
+                "assisted": {"preview": 2, "confirmed": 1, "sent": 0}}
+    for channel, outcomes in expected.items():
+        for outcome, count in outcomes.items():
+            assert final["invite_audit"][channel][outcome] - before["invite_audit"][channel][outcome] == count
+    assert_status("stopped")
+    desk_read(record, final, open_patient=True, search_only=True)
+    check_status(record, "stopped")
+    listing.close()
+    record.close()
+    return dict(search=True, detail=True, shared_status=True, reload=True, masked=True,
+                old_proof=403, revoked_proof=403, stale_revoke=409, replacement_pending=True,
+                assisted=True, restricted_dispatches=0, ungranted=404, stale_dispatches=[409, 409],
+                unrelated_preserved=True, grant_restored=True, operations=operations, final=final)
+
+
+def exercise_invitations(browser, staff, original):
+    print("STEP shared email, list invitation and detail reissue", flush=True)
+    assert original["sent_email"] == 1 and original["verified"] == 1
+    assert original["access"] == original["pending"] == 0
+    control("shared")
+    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
+    household = session(browser, "synthetic.household@registry.test")
+    press(patient, "Sign in with HealthLinc", touch=True)
+    press(household, "Sign in with HealthLinc")
+
+    def patient_row():
+        return staff.locator("section").filter(has=staff.get_by_role("heading", name="Test", exact=True))
+
+    def detail():
+        home(staff)
+        sibling = staff.locator("section").filter(has=staff.get_by_role("heading", name="Second guest", exact=True))
+        assert "Invitation · none" in sibling.inner_text()
+        press(staff, "Patient details", within=patient_row())
+        assert "Second guest" not in staff.locator("main").inner_text()
+
+    def assert_status(status):
+        home(staff)
+        assert "Invitation · " + status in patient_row().inner_text()
+        press(staff, "Patient details", within=patient_row())
+        assert "Invitation · " + status in patient_row().inner_text()
+
+    def confirm(*, from_detail=False):
+        if from_detail:
+            detail()
+        else:
+            home(staff)
+        press(staff, "Invite to portal", within=patient_row())
+        view = staff.locator("main").inner_text()
+        assert "Confirm Test · r***@example.invalid" in view and "registry@example.invalid" not in view
+        press(staff, "Confirm invitation")
+
+    def invite(*, from_detail=False):
+        confirm(from_detail=from_detail)
+        press(staff, "Dispatch invitation")
+        notice(staff, "sent")
+        code = receive("email")
+        assert_status("sent")
+        return code
+
+    def present(page, code, status=200):
+        home(page)
+        page.get_by_label("Invitation", exact=True).fill(code)
+        press(page, "Present invitation", status)
+        if status == 200:
+            notice(page, "Awaiting identity verification")
+            assert "Visit share" not in page.locator("main").inner_text()
+            return page.locator("output").inner_text()
+
+    def verify(proof, status):
+        detail()
+        staff.get_by_label("Verification reference").fill(proof)
+        staff.get_by_label("Identity verified in person").check()
+        press(staff, "Activate access", status)
+
+    first = invite()
+    old = present(household, first)
+    press(household, "Open my record", 403)
+    before = control("status")
+    assert before["pending"] == 1 and before["access"] == 0
+    second = invite(from_detail=True)
+    assert first != second and control("status")["pending"] == 0
+    present(household, first, 403)
+    verify(old, 403)
+    held = present(patient, second)
+    detail()
+    press(staff, "Revoke invitation")
+    notice(staff, "Invitation revoked")
+    assert_status("stopped")
+    verify(held, 403)
+    present(patient, second, 403)
+    state = control("status")
+    assert state["pending"] == state["access"] == 0 and state["revoked"] == 1
+
+    print("STEP invitation at 23:59:59 and 24:00:00 on the private portal clock", flush=True)
+    control("freeze")
+    expires = invite(from_detail=True)
+    control("last-second")
+    proof = present(patient, expires)
+    control("expire")
+    assert_status("expired")
+    verify(proof, 403)
+    present(patient, expires, 403)
+    assert control("status")["access"] == 0
+
+    print("STEP registry forbids email after confirmation, assisted recovery", flush=True)
+    confirm()
+    checkpoint = control("no-email")
+    press(staff, "Dispatch invitation")
+    notice(staff, "Invitation stopped. Check delivery permission or offer in-person help.")
+    assert_status("stopped")
+    press(staff, "Invite to portal")
+    notice(staff, "Delivery held. Offer in-person help.")
+    assert not staff.get_by_role("button", name="Confirm invitation").count()
+    detail()
+    press(staff, "Assist in person")
+    assert "Confirm Test · In person" in staff.locator("main").inner_text()
+    press(staff, "Confirm invitation")
+    press(staff, "Dispatch invitation")
+    assisted = control("status")
+    assert assisted["inbox"] == checkpoint["inbox"] and assisted["unread"] == 0
+    assert assisted["in_person"] == assisted["waiting"] == 1
+    handoff = control("hand")
+    proof = present(patient, handoff)
+    press(patient, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 0
+    verify(proof, 200)
+    notice(staff, "Access activated")
+    assert_status("used")
+    present(household, handoff, 403)
+    home(household)
+    press(household, "Open my record", 403)
+    home(patient)
+    press(patient, "Open my record", touch=True)
+    assert "Visit share" in patient.locator("main").inner_text()
+    recovered = control("allow-email")
+    assert recovered["verified"] == 2 and recovered["waiting"] == 0 and recovered["access"] == 1
+
+    print("STEP revoke only the new invitation and preserve active access", flush=True)
+    active = invite()
+    present(household, active)
+    detail()
+    press(staff, "Revoke invitation")
+    present(household, active, 403)
+    home(patient)
+    assert "Visit share" in patient.locator("main").inner_text()
+    kept = control("status")
+    assert kept["access"] == 1 and kept["pending"] == 0 and kept["revoked"] == 2
+    detail()
+    press(staff, "Revoke access")
+    home(patient, 403)
+    result = control("status")
+    assert result["pending"] == result["access"] == result["waiting"] == result["unread"] == 0
+    assert result["inbox"] == original["inbox"] + 4 and result["sent_email"] == 5
+    assert result["stopped"] >= original["stopped"] + 6
+    assert result["desk"] == original["desk"] and result["issued"] == original["issued"]
+    flutter = exercise_registry_invitations(staff, present, household, assert_status, result)
+    return dict(flutter=flutter, list_and_detail=True, two_patients=True, masked=True, shared_unverified=403, reissue_invalidated=True,
+                revoked_proof=403, before_expiry=86399, expired_at=86400, stopped_before_dispatch=True,
+                restricted_delivery_count=0, assisted_verified=True, consumed=403,
+                verified_access_preserved=True, fully_revoked=403, final=result)
+
+
+def exercise_contact_window(browser, staff, original, detail, issue, arrival):
+    """Keep guest links independent of assisted completion and of patient enrollment."""
+    def payment():
+        code = issue("Send payment link", "payment")
+        page = session(browser)
+        page.get_by_label("Payment link").fill(code)
+        press(page, "View permitted amount")
+        assert "USD 12.75" in page.locator("main").inner_text()
+        return page
+
+    def no_delivery(label, purpose):
+        detail()
+        prior = control("status")
+        press(staff, label)
+        notice(staff, "Delivery held. Check contact permission or offer practice help.")
+        current = control("status")
+        assert current["unread"] == current["waiting"] == 0
+        assert current["inbox"] == prior["inbox"]
+        for outcome in ("held", "contact_changed"):
+            assert current["audit_counts"][f"staff.guest_{purpose}.{outcome}"] == 1
+
+    print("STEP links valid one second before 24 hours, expired at the boundary", flush=True)
+    control("correct")
+    control("window-open")
+    old_visit, old_money = arrival(), payment()
+    control("window-last")
+    press(old_visit, "Refresh", touch=True)
+    notice(old_visit, "Acknowledgment needed")
+    press(old_money, "Refresh")
+    notice(old_money, "Payment due")
+    control("window-expired")
+    press(old_visit, "Acknowledge", 403, touch=True)
+    press(old_money, "Pay now", 403)
+    expired = control("status")
+    assert expired["acknowledgments"] == expired["checkout"] == expired["paid"] == 0
+
+    print("STEP no email, staff assistance, no additional delivery", flush=True)
+    prior_visit = arrival()
+    control("no-email")
+    no_delivery("Send arrival link", "visit")
+    detail()
+    press(staff, "Record assisted acknowledgment")
+    notice(staff, "Acknowledged")
+    control("allow-email")
+    press(prior_visit, "Refresh", 403, touch=True)
+
+    print("STEP no text, no checkout after permission returns", flush=True)
+    prior_money = payment()
+    control("hold")
+    no_delivery("Send payment link", "payment")
+    control("lift")
+    press(prior_money, "Pay now", 403)
+    prior = control("status")
+    assert prior["assisted"] == prior["acknowledgments"] == 1
+    assert prior["by_guest"] == prior["checkout"] == prior["paid"] == 0
+
+    print("STEP new instructions and visit deadline independent of payment", flush=True)
+    control("instructions")
+    active, money = arrival(), payment()
+    assert "Use main entrance" in active.locator("main").inner_text()
+    control("visit-last")
+    press(active, "Refresh", touch=True)
+    notice(active, "Acknowledgment needed")
+    detail()
+    expect(staff.get_by_role("button", name="Record assisted acknowledgment", exact=True)).to_be_visible()
+    control("visit-start")
+    press(active, "Acknowledge", 403, touch=True)
+    press(staff, "Record assisted acknowledgment", 403)
+    detail()
+    for label in ("Send arrival link", "Record assisted acknowledgment"):
+        expect(staff.get_by_role("button", name=label, exact=True)).to_have_count(0)
+    press(money, "Refresh")
+    notice(money, "Payment due")
+    final = control("status")
+    assert final["desk"] == original["desk"] and final["history"] == final["linked"] == 1
+    assert final["account_free"] and final["unread"] == 0 and final["inbox"] == 6
+    assert final["acknowledgments"] == final["assisted"] == final["completed"] == 1
+    assert final["by_guest"] == final["checkout"] == final["paid"] == final["receipts"] == 0
+    return dict(counts=final, pages=dict(traffic), tls="1.3", contact_window=True,
+                independent_guest=True, callbacks=0, external_messages=0)
+
+
+def exercise_account_free(browser, *, contact_window=False):
+    """No patient account, invitation or prior visit projection exists on this site."""
+    print("STEP guest-only booking on the staff registry", flush=True)
+    staff = session(browser, "synthetic.registrar@registry.test")
+    reference = originate(staff)
+
+    def detail():
+        home(staff)
+        press(staff, "Patient details")
+
+    def issue(label, kind):
+        detail()
+        press(staff, label)
+        notice(staff, "Link issued")
+        return receive(kind)
+
+    def arrival():
+        code = issue("Send arrival link", "visit")
+        page = session(browser, mobile=True)
+        page.get_by_label("Visit link").fill(code)
+        press(page, "See arrival instructions", touch=True)
+        assert "USD" not in page.locator("main").inner_text()
+        return page
+
+    detail()
+    assert staff.get_by_role("button", name="Send arrival link").count() == 1
+    detail()
+    original = control("status")
+    assert original["account_free"] and original["linked"] == original["history"] == original["visits"] == 1
+    assert original["desk"][0][:4] == ["09:00", "scheduled", "confirmed", reference]
+    if contact_window:
+        return exercise_contact_window(browser, staff, original, detail, issue, arrival)
+
+    print("STEP revoke the visit grant then complete with a fresh visit link", flush=True)
+    first = arrival()
+    assert "Check in" in first.locator("main").inner_text()
+    detail()
+    press(staff, "Revoke visit link")
+    notice(staff, "Link revoked")
+    press(first, "Refresh", 403, touch=True)
+    visit = arrival()
+    press(visit, "Acknowledge", touch=True)
+    notice(visit, "Acknowledged")
+    detail()
+    press(staff, "Record assisted acknowledgment")
+    notice(staff, "Acknowledged")
+    once = control("status")
+    assert once["acknowledgments"] == once["by_guest"] == 1 and once["assisted"] == 0
+
+    print("STEP revised instructions, staff assistance and unchanged visit", flush=True)
+    control("instructions")
+    press(visit, "Refresh", 403, touch=True)
+    revised = arrival()
+    assert "Use main entrance" in revised.locator("main").inner_text()
+    detail()
+    press(staff, "Record assisted acknowledgment")
+    notice(staff, "Acknowledged")
+    # A guest with the prior page open retries the same, already completed task.
+    press(revised, "Acknowledge", touch=True)
+    press(revised, "Refresh", touch=True)
+    notice(revised, "Already acknowledged")
+    done = control("status")
+    assert done["acknowledgments"] == done["completed"] == 2
+    assert done["by_guest"] == done["assisted"] == 1
+    assert done["desk"] == original["desk"] and done["checkout"] == done["paid"] == done["receipts"] == 0
+
+    print("STEP payment without a patient login", flush=True)
+    control("correct")
+    for revoke in (True, False):
+        code = issue("Send payment link", "payment")
+        money = session(browser)
+        money.get_by_label("Payment link").fill(code)
+        press(money, "View permitted amount")
+        body = money.locator("main").inner_text()
+        assert "USD 12.75" in body and "Visit share" in body and "Use main entrance" not in body
+        if revoke:
+            detail()
+            press(staff, "Revoke payment link")
+            notice(staff, "Link revoked")
+            press(money, "Refresh", 403)
+            assert control("status")["checkout"] == 0
+    press(money, "Pay now")
+    notice(money, "Payment pending processor confirmation")
+    pending = control("status")
+    assert pending["checkout"] == 1 and pending["paid"] == pending["receipts"] == 0
+    assert control("settle") == control("settle")
+    press(money, "Refresh")
+    notice(money, "No payment due")
+
+    print("STEP staff arrival retires pre-visit controls", flush=True)
+    desk = staff.context.new_page()
+    # Match the staff scheduling test viewport so the lazy session list is rendered.
+    desk.set_viewport_size({"width": 1440, "height": 1600})
+    desk.set_default_timeout(18000)
+    desk_read(desk, done, open_patient=True, can_invite=False)
+    with desk.expect_response(ORIGIN + "/api/method/open_practice.registry.api.v1.advance_session") as advanced:
+        desk.get_by_role("button", name="Mark available", exact=True).click()
+    assert advanced.value.status == 200
+    detail()
+    for label in ("Send arrival link", "Record assisted acknowledgment"):
+        expect(staff.get_by_role("button", name=label, exact=True)).to_have_count(0)
+    press(revised, "Refresh", 403, touch=True)
+    final = control("status")
+    assert final["desk"][0][1] == "available" and final["desk"][0][3:] == done["desk"][0][3:]
+    assert final["linked"] == final["history"] == final["visits"] == 1
+    assert final["acknowledgments"] == 2 and final["assisted"] == final["by_guest"] == 1
+    assert final["checkout"] == final["paid"] == final["posted"] == final["receipts"] == 1
+    assert final["unread"] == 0 and final["inbox"] == 5
+    assert final["account_free"] and final["anchor"] > final["initial_anchor"]
+    assert "portal_patient" not in final["viewers"] and final["viewers"]["portal_guest"] == 5
+    assert final["disclosures"]["portal_guest_visit"] == 6
+    assert final["disclosures"]["portal_guest_payment"] == 4
+    return dict(counts=final, pages=dict(traffic), tls="1.3", independent_guest=True, callbacks=2,
+                changed_instructions=True, available=True, revoked_both=True, external_messages=0)
+
+
+def exercise(browser, *, patient_first=False, installed=False):
+    print("STEP Frappe staff, patient and other-practice sessions", flush=True)
+    staff = session(browser, "synthetic.registrar@registry.test")
+    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
+    other = session(browser, "synthetic.other-registrar@registry.test", status=403)
+    assert other.get_by_role("button").count() == 0
+    reference = originate(staff)
+    assert control("withdraw")["access"] == 0
+    home(staff, 403)
+    control("restore")
+    home(staff)
+    print("STEP invitation, undelivered rollback and committed inbox after response loss", flush=True)
+    press(staff, "Invite to portal")
+    press(staff, "Confirm invitation")
+    control("before")
+    press(staff, "Dispatch invitation", 503)
+    assert control("status")["inbox"] == 0
+    home(staff)
+    press(staff, "Invite to portal")
+    press(staff, "Confirm invitation")
+    control("after")
+    press(staff, "Dispatch invitation", 503)
+    state = control("status")
+    assert state["inbox"] == state["unread"] == 1
+    invitation = receive("email")
+    home(staff)
+    assert "Invitation · sent" in staff.locator("main").inner_text()
+    press(patient, "Sign in with HealthLinc", touch=True)
+    patient.get_by_label("Invitation", exact=True).fill(invitation)
+    press(patient, "Present invitation", touch=True)
+    proof = patient.locator("output").inner_text()
+    assert proof and control("status")["pending"] == 1
+    press(patient, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 0
+    press(staff, "Patient details")
+    staff.get_by_label("Verification reference").fill(proof)
+    staff.get_by_label("Identity verified in person").check()
+    press(staff, "Activate access")
+    notice(staff, "Access activated")
+    home(patient)
+    press(patient, "Open my record", touch=True)
+    assert "Visit share" in patient.locator("main").inner_text()
+    assert control("status")["access"] == 1
+
+    help_checks = visit_help(patient, installed=installed)
+    schedule = exercise_desk(staff, patient, reference)
+    with patient.expect_download() as calendar:
+        patient.get_by_role("button", name="Download calendar entry").tap()
+    payload = calendar.value.path().read_bytes()
+    assert payload.count(b"BEGIN:VEVENT") == 1 and b"Visit share" not in payload and b"Check in" not in payload
+    calendar.value.delete()
+
+    billing = exercise_billing(browser, staff, patient)
+    print("STEP held delivery, access disabled and independent guest tasks", flush=True)
+    control("hold")
+    press(staff, "Patient details")
+    control("before")
+    press(staff, "Send payment link", 503)
+    state = control("status")
+    assert "staff.guest_payment.held" not in state["audit_counts"]
+    assert state["held"] == state["holds"] == state["unread"] == 0
+    home(staff)
+    press(staff, "Patient details")
+    control("after")
+    press(staff, "Send payment link", 503)
+    held = control("status")
+    assert held["audit_counts"]["staff.guest_payment.held"] == 1
+    assert held["holds"] == held["held"] == 1 and held["unread"] == 0
+    assert held["anchor"] > state["anchor"]
+    control("lift")
+    control("disable")
+    home(patient, 403)
+    home(staff)
+    press(staff, "Patient details")
+    press(staff, "Send arrival link")
+    visit = receive("visit")
+    press(staff, "Patient details")
+    press(staff, "Send payment link")
+    payment = receive("payment")
+    guest = session(browser, mobile=True)
+    expect(guest.get_by_role("link", name="Open HealthLinc")).to_have_count(0)
+    guest.get_by_label("Visit link").fill(visit)
+    press(guest, "See arrival instructions", touch=True)
+    assert "Check in" in guest.locator("main").inner_text()
+    assert "Visit share" not in guest.locator("body").inner_text()
+    control("after")
+    press(guest, "Acknowledge", 503, touch=True)
+    home(guest)
+    press(guest, "Refresh", touch=True)
+    notice(guest, "Already acknowledged")
+    assert control("status")["acknowledgments"] == 1
+
+    print("STEP payment rollback, pending readback, duplicate event and receipt", flush=True)
+    money = session(browser)
+    money.get_by_label("Payment link").fill(payment)
+    press(money, "View permitted amount")
+    assert "USD 12.75" in money.locator("main").inner_text()
+    assert "Check in" not in money.locator("body").inner_text()
+    initiator = "patient" if patient_first else "guest"
+    if patient_first:
+        control("enable")
+        home(patient)
+    payer = patient if patient_first else money
+    prior = control("before")["disclosures"]
+    press(payer, "Pay now", 503, touch=patient_first)
+    reverted = control("status")
+    assert reverted["disclosures"] == prior
+    assert reverted["checkout"] == 0
+    assert not any(key.endswith(".checkout.pending") for key in reverted["audit_counts"])
+    home(payer)
+    control("after")
+    press(payer, "Pay now", 503, touch=patient_first)
+    home(payer)
+    state = control("status")
+    checkout_event = initiator + ".checkout.pending"
+    assert state["audit_counts"][checkout_event] == 1
+    assert "processor.payment.posted" not in state["audit_counts"]
+    assert state["checkout"] == 1 and state["paid"] == state["receipts"] == 0
+    if patient_first:
+        control("disable")
+    press(money, "Refresh")
+    notice(money, "Awaiting confirmation")
+    if not patient_first:
+        control("enable")
+        home(patient)
+    view = patient.locator("main").inner_text()
+    assert "Awaiting confirmation" in view and "USD 12.75" in view and "Download Receipt" not in view
+    retry = money if patient_first else patient
+    press(retry, "Pay now", touch=not patient_first)
+    notice(retry, "Payment pending processor confirmation")
+    after_retry = control("status" if patient_first else "disable")
+    assert after_retry["checkout"] == 1 and after_retry["paid"] == after_retry["receipts"] == 0
+    attempts = {k: n for k, n in after_retry["audit_counts"].items() if k.endswith(".checkout.pending")}
+    assert attempts == {checkout_event: 1}
+    billing.update(shared_checkout=True, awaiting_confirmation=True, initiated_by=initiator)
+    settled = control("settle")
+    assert settled == control("settle")
+    assert settled["audit_counts"]["processor.payment.posted"] == 1
+    assert settled["audit_counts"][checkout_event] == 1
+    press(money, "Refresh")
+    notice(money, "No payment due")
+    assert money.get_by_role("button", name="Pay now").count() == 0
+    control("enable")
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "USD 0.00" in view and "Balance unavailable" not in view and "Awaiting confirmation" not in view
+    assert "Pay now" not in view and "USD 88.44" not in view
+    statement(patient, b"Corrected USD 12.75")
+    with patient.expect_download() as download:
+        patient.get_by_role("button", name="Download Receipt").tap()
+    assert download.value.path().read_bytes() == b"Paid USD 12.75"
+    download.value.delete()
+    press(patient, "Acknowledge arrival instructions", touch=True)
+    notice(patient, "Acknowledged")
+    expect(patient.get_by_role("status")).to_have_attribute("aria-live", "polite")
+    repeated = control("status")
+    assert repeated["audit_counts"]["guest.instructions.completed"] == 1
+    assert repeated["acknowledgments"] == repeated["completed"] == repeated["by_guest"] == 1
+    help_checks.update(acknowledgment_preserved=True, polite_status=True)
+    schedule.update(compete(staff, patient))
+    print("STEP moved visit retires old arrival link and requires fresh acknowledgment", flush=True)
+    press(guest, "Refresh", 403, touch=True)
+    assert control("status")["acknowledgments"] == 1
+    press(staff, "Patient details")
+    press(staff, "Send arrival link")
+    current = session(browser, mobile=True)
+    current.get_by_label("Visit link").fill(receive("visit"))
+    press(current, "See arrival instructions", touch=True)
+    press(current, "Refresh", touch=True)
+    notice(current, "Acknowledgment needed")
+    press(staff, "Patient details")
+    press(staff, "Revoke access")
+    home(patient, 403)
+    practice_help(patient, link=False)
+    help_checks.update(denied_help=True)
+    press(current, "Acknowledge", touch=True)
+    press(current, "Refresh", touch=True)
+    notice(current, "Already acknowledged")
+    schedule.update(expired_after_move=403, fresh_ack_required=True)
+    final = control("status")
+    assert final["anchor"] > final["initial_anchor"]
+    assert final["inbox"] == 5 and final["unread"] == final["access"] == final["pending"] == 0
+    assert final["completed"] == final["acknowledgments"] == 2
+    assert final["checkout"] == final["paid"] == final["posted"] == final["receipts"] == 1
+    assert final["documents"] == 5 and final["reads"] == 5
+    assert final["issued"] == {"first": billing["original"], "corrected": billing["corrected"]}
+    billing.update(authorized_zero=True, receipt_after_confirmation=True, issued_history_preserved=True)
+    invitations = exercise_invitations(browser, staff, final)
+    journal = invitations["flutter"]["final"]
+    assert journal["viewers"]["portal_patient"] == 2
+    assert journal["viewers"]["portal_guest"] >= 2
+    for kind in ("portal_staff_list", "portal_staff_detail", "portal_invitation"):
+        assert journal["disclosures"][kind] > 0
+    events = journal["audit_counts"]
+    assert events["staff.access.revoked"] == events["staff.identity.verified"] == 2
+    assert events["staff.guest_visit.issued"] == events["guest.instructions.completed"] == 2
+    assert events["patient.calendar.download"] == events["patient.document.Receipt"] == 1
+    assert events["patient.document.Statement"] == 4
+    assert events["patient.appointment.confirmed"] == 3
+    assert events["guest.visit.read"] >= 2 and events["guest.payment.read"] >= 2
+    assert sum(events.values()) == invitations["flutter"]["final"]["rows"]
+    return dict(visit_help=help_checks, schedule=schedule, billing=billing, counts=final,
+                invitations=invitations, pages=dict(traffic), delivery_replays=11, callbacks=2,
+                tls="1.3", page_headers=["no-store", "same-origin", "nosniff", "DENY", "CSP"],
+                normal_login=True, synthetic_healthlinc=True, mobile_touch=True,
+                keyboard=True, booking_cancel_review=True, calendar=True, receipt_download=True, withheld_before_verification=True,
+                other_practice_denied=True, disabled_protected_denied=True, revoked_protected_denied=True,
+                independent_guest=True, pending_then_paid=True, external_messages=0)
+
+
+def verified_clinic_booking(browser):
+    staff = session(browser, "synthetic.registrar@registry.test")
+    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
+    print("STEP activate synthetic patient and book a clinic visit", flush=True)
+    press(staff, "Invite to portal")
+    press(staff, "Confirm invitation")
+    press(staff, "Dispatch invitation")
+    invitation = receive("email")
+    home(staff)
+    assert "Invitation · sent" in staff.locator("main").inner_text()
+    press(patient, "Sign in with HealthLinc", touch=True)
+    patient.get_by_label("Invitation", exact=True).fill(invitation)
+    press(patient, "Present invitation", touch=True)
+    proof = patient.locator("output").inner_text()
+    assert proof and control("status")["pending"] == 1
+    press(patient, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 0
+    press(staff, "Patient details")
+    staff.get_by_label("Verification reference").fill(proof)
+    staff.get_by_label("Identity verified in person").check()
+    press(staff, "Activate access")
+    notice(staff, "Access activated")
+    home(patient)
+    press(patient, "Open my record", touch=True)
+    assert "Visit share" in patient.locator("main").inner_text()
+    assert control("status")["access"] == 1
+
+    def choice():
+        return patient.get_by_role("button", name=re.compile("^Book .*10:00 .*Demo clinic$")).inner_text()
+
+    def visit(slot):
+        return patient.locator("section").filter(has_text=re.compile(r"^"+r"\d{4}-\d{2}-\d{2} "+slot)).filter(has_text="Status")
+
+    press(patient, choice(), touch=True)
+    notice(patient, "Appointment confirmed")
+    booked = control("status")
+    original, = booked["desk"]
+    assert original[:3] == ["10:00", "scheduled", "confirmed"] and original[-1]
+    return staff, patient, visit, original
+
+
+def move_clinic_booking(patient, visit, original):
+    move = visit("10:00").get_by_role("button", name=re.compile("^Move to .*11:00 ")).inner_text()
+    press(patient, move, within=visit("10:00"), touch=True)
+    notice(patient, "Appointment confirmed")
+    moved = control("status")
+    assert moved["audit_counts"]["patient.appointment.confirmed"] == 2
+    assert moved["visits"] == 1 and moved["history"] == 2
+    old, new = moved["desk"]
+    assert old == ["10:00", "cancelled", None, original[3], None]
+    assert new[:3] == ["11:00", "scheduled", "confirmed"] and new[-1] == original[-1]
+    assert new[3] != old[3]
+    return moved
+
+
+def exercise_delivery_timeout(browser):
+    """Lose the isolated handoff after writing to the transactional inbox."""
+    staff = session(browser, "synthetic.registrar@registry.test")
+    print("STEP invitation timeout from patient details", flush=True)
+    press(staff, "Patient details")
+    press(staff, "Invite to portal")
+    press(staff, "Confirm invitation")
+    control("delivery-timeout")
+    press(staff, "Dispatch invitation", 403)
+    home(staff)
+    assert "Invitation · stopped" in staff.locator("main").inner_text()
+    failed = control("status")
+    assert failed["stopped"] == 1 and failed["inbox"] == failed["sent_email"] == 0
+
+    print("STEP invitation timeout from Flutter search", flush=True)
+    _, listing, _, _, check_status, action = invitation_controls(staff)
+    desk_read(listing, failed, open_patient=True, search_only=True)
+    check_status(listing, "stopped")
+    action(listing, "Invite to portal", "preview", "preview")
+    action(listing, "Confirm invitation", "confirm", "confirmed")
+    control("delivery-timeout")
+    result = action(listing, "Dispatch invitation", "dispatch", "stopped")
+    assert result["held"] and result["assist"] and not result["revoke"]
+    expect(listing.get_by_role("button", name="Dispatch invitation")).to_have_count(0)
+    denied = control("status")
+    assert denied["stopped"] == 2 and denied["pending"] == denied["access"] == 0
+    assert denied["inbox"] == denied["unread"] == denied["sent_email"] == 0
+    desk_read(listing, denied, open_patient=True, search_only=True)
+    check_status(listing, "stopped")
+
+    print("STEP fresh assisted confirmation and practice verification", flush=True)
+    home(staff)
+    press(staff, "Patient details")
+    press(staff, "Assist in person")
+    press(staff, "Confirm invitation")
+    press(staff, "Dispatch invitation")
+    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
+    press(patient, "Sign in with HealthLinc", touch=True)
+    patient.get_by_label("Invitation", exact=True).fill(control("hand"))
+    press(patient, "Present invitation", touch=True)
+    proof = patient.locator("output").inner_text()
+    assert proof and control("status")["pending"] == 1
+    press(patient, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 0
+    home(staff)
+    press(staff, "Patient details")
+    staff.get_by_label("Verification reference").fill(proof)
+    staff.get_by_label("Identity verified in person").check()
+    press(staff, "Activate access")
+    notice(staff, "Access activated")
+    home(patient)
+    press(patient, "Open my record", touch=True)
+    assert "Visit share" in patient.locator("main").inner_text()
+    final = control("status")
+    assert final["inbox"] == final["sent_email"] == final["waiting"] == final["pending"] == 0
+    assert final["verified"] == final["access"] == final["in_person"] == 1
+    assert final["invite_audit"]["email"] == dict(preview=2, confirmed=2, stopped=2, sent=0)
+    assert final["invite_audit"]["assisted"] == dict(preview=1, confirmed=1, stopped=0, sent=1)
+    return dict(counts=final, pages=dict(traffic), failed_handoffs=2, recovered=True,
+                tls="1.3", external_messages=0, callbacks=0)
+
+
+def exercise_idle(browser, *, default_interval=False):
+    """Check inactivity on a disposable site with real elapsed time."""
+    from time import monotonic, sleep, time
+
+    def open_record():
+        page = session(browser, "synthetic.portal@registry.test", mobile=True)
+        press(page, "Sign in with HealthLinc", touch=True)
+        press(page, "Open my record", touch=True)
+        assert "Visit share" in page.locator("main").inner_text()
+        return page
+
+    staff, patient, visit, original = verified_clinic_booking(browser)
+    home(staff)
+    press(staff, "Patient details")
+    press(staff, "Send arrival link")
+    arrival = receive("visit")
+    press(staff, "Patient details")
+    press(staff, "Send payment link")
+    pay = receive("payment")
+    guest = session(browser, mobile=True)
+    guest.get_by_label("Visit link").fill(arrival)
+    press(guest, "See arrival instructions", touch=True)
+    money = session(browser)
+    money.get_by_label("Payment link").fill(pay)
+    press(money, "View permitted amount")
+    assert "Check in" in guest.locator("main").inner_text()
+    balance = money.locator("main").inner_text()
+    assert "USD 15.40" in balance and balance.count("USD") == 1 and "88.44" not in balance
+
+    download = open_record()
+    active = open_record()
+    home(staff)
+    press(patient, "Refresh my record", touch=True)
+    expect(staff.get_by_role("button", name="Patient details")).to_be_visible()
+    expect(patient.get_by_role("button", name="Acknowledge arrival instructions")).to_be_visible()
+    expect(download.get_by_role("button", name="Download calendar entry")).to_be_visible()
+    received = []
+    download.on("download", lambda _: received.append(True))
+    duration = control("idle-seconds")
+    print("STEP idle policy in seconds", duration, flush=True)
+    assert duration == (900 if default_interval else 60)
+    if default_interval:
+        expect(guest.get_by_role("button", name="Acknowledge", exact=True)).to_be_visible()
+        expect(money.get_by_role("button", name="Refresh", exact=True)).to_be_visible()
+    started, wall = monotonic(), time()
+
+    def elapsed():
+        return min(monotonic() - started, time() - wall)
+
+    def wait_until(deadline):
+        while elapsed() < deadline:
+            assert monotonic() - started < deadline + 20
+            sleep(min(0.25, max(0, deadline - elapsed())))
+
+    # With the standard interval, both the Frappe and the guest views expire.
+    refresh_at = 540 if default_interval else 39
+    print("STEP idle views waiting for active patient refresh at", refresh_at, flush=True)
+    wait_until(refresh_at)
+    press(active, "Refresh my record", touch=True)
+    assert "Visit share" in active.locator("main").inner_text()
+    refreshed = int(elapsed())
+    assert refresh_at <= refreshed < duration
+    print("STEP active patient refreshed after", refreshed, flush=True)
+    before = control("status")
+    assert before["acknowledgments"] == before["checkout"] == 0
+    assert before["desk"] == [original] and before["access"] == 1
+    wait_until(duration + 3)
+    expired = int(elapsed())
+    print("STEP idle staff read, patient acknowledgment and calendar download", flush=True)
+    press(staff, "Patient details", 403)
+    press(patient, "Acknowledge arrival instructions", 403, touch=True)
+    press(download, "Download calendar entry", 403, touch=True)
+    expired_pages = [staff, patient, download]
+    if default_interval:
+        press(guest, "Acknowledge", 403, touch=True)
+        press(money, "Refresh", 403)
+        expired_pages.extend([guest, money])
+    print("STEP denied inactive actions", len(expired_pages), flush=True)
+    for page in expired_pages:
+        home(page)
+        expect(page.get_by_role("button", name="See arrival instructions")).to_be_visible()
+        expect(page.get_by_role("button", name="View permitted amount")).to_be_visible()
+        assert not any(term in page.locator("main").inner_text()
+                       for term in ("Check in", "Visit share", "10:00", "Patient details", "USD"))
+    after = control("status")
+    assert not received
+    for key in ("anchor", "disclosures", "audit_counts", "desk", "history", "access", "acknowledgments",
+                "checkout", "posted", "paid", "receipts", "inbox", "unread"):
+        assert before[key] == after[key], key
+
+    print("STEP active patient and independent guest tasks after the original deadline", flush=True)
+    assert elapsed() - refreshed < duration
+    press(active, "Refresh my record", touch=True)
+    assert "10:00" in active.locator("main").inner_text()
+    if default_interval:
+        # An expired view and the visit or payment link have different lifetimes.
+        guest.get_by_label("Visit link").fill(arrival)
+        press(guest, "See arrival instructions", touch=True)
+        money.get_by_label("Payment link").fill(pay)
+        press(money, "View permitted amount")
+        assert control("idle-seconds") == duration
+    press(guest, "Refresh", touch=True)
+    notice(guest, "Acknowledgment needed")
+    press(guest, "Acknowledge", touch=True)
+    press(money, "Refresh")
+    balance = money.locator("main").inner_text()
+    assert "USD 15.40" in balance and balance.count("USD") == 1 and "88.44" not in balance
+    assert "Check in" not in money.locator("main").inner_text()
+    assert "USD" not in guest.locator("main").inner_text()
+    restored = open_record()
+    assert "10:00" in restored.locator("main").inner_text()
+    fresh_staff = session(browser, "synthetic.registrar@registry.test")
+    press(fresh_staff, "Patient details")
+    expect(fresh_staff.get_by_role("button", name="Revoke access")).to_be_visible()
+    final = control("status")
+    assert final["desk"] == [original] and final["access"] == 1 and final["history"] == 1
+    assert final["acknowledgments"] == final["by_guest"] == 1
+    assert final["checkout"] == final["paid"] == final["receipts"] == 0
+    assert final["sent_email"] == 1 and final["anchor"] > after["anchor"]
+    return dict(counts=final, pages=dict(traffic), idle_seconds=duration, refresh_at=refreshed, checked_at=expired,
+                staff_read_denied=True, patient_write_denied=True, download_denied=True, downloads=len(received),
+                protected_unchanged=True, anchor_before=before["anchor"], anchor_after=after["anchor"],
+                active_continued=True, guest_acknowledged=True, guest_payment_available=True, fresh_access=True,
+                inactive_denials=len(expired_pages), guest_views_expired=default_interval,
+                tls="1.3", external_messages=0, callbacks=0)
+
+
+def exercise_without_healthlinc(browser):
+    """Missing and invalid destinations leave the practice usable."""
+    staff, patient, visit, original = verified_clinic_booking(browser)
+    practice_help(patient, link=False)
+    press(patient, "Refresh my record", touch=True)
+    assert "Check in" in patient.locator("main").inner_text()
+    moved = move_clinic_booking(patient, visit, original)
+    practice_help(patient, link=False)
+    press(patient, "Refresh my record", touch=True)
+    assert "11:00" in patient.locator("main").inner_text()
+    expect(patient.get_by_role("link", name="Open HealthLinc")).to_have_count(0)
+    final = control("status")
+    assert final["desk"] == moved["desk"] and final["access"] == 1
+    assert final["checkout"] == final["paid"] == final["receipts"] == 0
+    return dict(counts=final, pages=dict(traffic), practice_help=True, healthlinc=False,
+                moved_same_thread=True, tls="1.3", external_messages=0, callbacks=0)
+
+
+def exercise_cancellation(browser):
+    """A later cancellation on the same visit must require a fresh staff decision."""
+    staff, patient, visit, original = verified_clinic_booking(browser)
+
+    def detail_tab():
+        tab = staff.context.new_page()
+        home(tab)
+        press(tab, "Patient details")
+        return tab
+
+    print("STEP keep two staff views of the first request and decline it", flush=True)
+    press(patient, "Request cancellation", within=visit("10:00"), touch=True)
+    notice(patient, "Cancellation pending staff review")
+    stale_approve, stale_decline = detail_tab(), detail_tab()
+    press(staff, "Patient details")
+    press(staff, "Decline cancellation")
+    notice(staff, "Cancellation reviewed")
+    press(patient, "Refresh my record", touch=True)
+    assert "Status · confirmed" in visit("10:00").inner_text()
+    moved = move_clinic_booking(patient, visit, original)
+
+    print("STEP request cancellation of the replacement and submit both old forms", flush=True)
+    press(patient, "Request cancellation", within=visit("11:00"), touch=True)
+    notice(patient, "Cancellation pending staff review")
+    pending = control("status")
+    assert pending["desk"][0] == moved["desk"][0]
+    assert pending["desk"][1] == ["11:00", "scheduled", "pending", *moved["desk"][1][3:]]
+    assert pending["audit_counts"]["patient.cancel.pending"] == 2
+    assert pending["audit_counts"]["staff.cancel.declined"] == 1
+    for tab, label in ((stale_approve, "Approve cancellation"), (stale_decline, "Decline cancellation")):
+        press(tab, label)
+        notice(tab, "This cancellation request has changed. Review the current appointment.")
+        assert "11:00" in tab.locator("main").inner_text()
+        current = control("status")
+        assert current["desk"] == pending["desk"] and current["audit_counts"] == pending["audit_counts"]
+        assert current["cancellations"] == current["no_fee"] == 0
+    press(patient, "Refresh my record", touch=True)
+    assert "Cancellation pending staff review" in patient.locator("main").inner_text()
+
+    print("STEP interrupt current approval after commit and retry from the other current view", flush=True)
+    control("after")
+    press(stale_approve, "Approve cancellation", 503)
+    approved = control("status")
+    assert approved["cancellations"] == approved["no_fee"] == 1
+    assert approved["desk"][1] == ["11:00", "cancelled", "cancelled", *pending["desk"][1][3:]]
+    assert approved["audit_counts"]["staff.cancel.cancelled"] == 1
+    press(stale_decline, "Approve cancellation")
+    notice(stale_decline, "This cancellation request has changed. Review the current appointment.")
+    assert not stale_decline.get_by_role("button", name="Approve cancellation").count()
+    press(patient, "Refresh my record", touch=True)
+    assert "No confirmed upcoming visit" in patient.locator("main").inner_text()
+    assert "Status · cancelled" in visit("11:00").inner_text()
+    assert patient.get_by_role("button", name=re.compile("^Book .*11:00 ")).count() == 1
+    final = control("status")
+    assert final["desk"] == approved["desk"] and final["audit_counts"] == approved["audit_counts"]
+    assert final["cancellations"] == final["no_fee"] == final["visits"] == 1 and final["history"] == 2
+    assert final["checkout"] == final["paid"] == final["receipts"] == 0
+    return dict(counts=final, old_approval_held=True, old_decline_held=True, approval_replayed=True,
+                capacity_restored=True, pages=dict(traffic), tls="1.3", external_messages=0, callbacks=0)
+
+
+def registry_api(desk, statuses):
+    def api(method, request, expected=200, fault=None, *, key=None):
+        status, cache, body = desk.evaluate("""async ([method, request, key]) => {
+            const csrf = document.querySelector('meta[name="registry-csrf"]').content;
+            const response = await fetch('/api/method/open_practice.registry.api.v1.' + method, {
+                method:'POST', headers:{'Content-Type':'application/json', 'X-Frappe-CSRF-Token':csrf,
+                    'Cache-Control':'no-store', ...(key ? {'Idempotency-Key':key} : {})},
+                body:JSON.stringify({request})
+            });
+            const body = await response.json().catch(() => ({}));
+            return [response.status, response.headers.get('cache-control'), body.message || {}];
+        }""", [method, request, key])
+        if status != expected:
+            print("STEP unexpected Desk status", method, status, expected, flush=True)
+        assert status == expected and "no-store" in cache.lower() and body["request_id"]
+        statuses[str(status)] += 1
+        if fault:
+            if body.get("code") != fault:
+                print("STEP unexpected Desk fault", method, status, flush=True)
+            assert body["code"] == fault and "result" not in body
+            return
+        assert body["status"] == "ok"
+        return body["result"]
+
+    return api
+
+
+def exercise_household(browser):
+    """Two adult patients with a shared mailbox and one verified non-self guarantor."""
+    staff, patient, _, booking = verified_clinic_booking(browser)
+    practice, _, primary, other, _, _ = control("booking")
+    # The shared-mailbox rehearsal starts with the patient acting before any helper.
+    for _ in range(2):
+        press(patient, "Acknowledge arrival instructions", touch=True)
+        notice(patient, "Acknowledged")
+        task = control("status")
+        assert task["desk"] == [booking] and task["by_guest"] == 0
+        assert task["acknowledgments"] == task["completed"] == 1
+        assert task["audit_counts"]["patient.instructions.completed"] == 1
+    control("shared")
+    statuses = Counter()
+    registrar = staff.context.new_page()
+    verifier = session(browser, "synthetic.concurrent-registrar@registry.test", status=403)
+    for page in (registrar, verifier):
+        assert page.goto(ORIGIN + "/registry-staff").ok
+    save, verify = registry_api(registrar, statuses), registry_api(verifier, statuses)
+    selected = dict(practice_id=practice, patient_id=primary)
+    record = save("read_patient", selected)
+    spouse = verify("read_patient", dict(practice_id=practice, patient_id=other))
+    assert record["party_id"] != spouse["party_id"]
+    print("STEP verify the existing adult spouse and record one guarantor assignment", flush=True)
+    common = dict(selected, expected_revision=record["revision"], effective_on=record["facts_as_of"])
+    party = spouse["party_id"]
+    contact = dict(kind="email", address="registry@example.invalid")
+    proof = verify("verify_guarantor_assignment", dict(
+        common, relationship="spouse", party_id=party, legal_name=spouse["legal_name"],
+        birth_date=spouse["birth_date"], contact=contact, source_ref="synthetic-spouse-evidence",
+    ), key="synthetic-spouse-verification")
+    existing = dict(party_id=party, evidence_ref=proof["evidence_ref"], contact=contact)
+    command = dict(common, action="create", fact_kind="guarantor_assignment",
+                   values=dict(relationship="spouse", existing_guarantor=existing))
+    saved = save("change_patient_fact", command, key="synthetic-spouse-assignment")
+    replay = save("change_patient_fact", command, key="synthetic-spouse-assignment")
+    assert saved["fact"]["party_id"] == party and saved["revision"] == replay["revision"]
+    assigned = dict(relationship="spouse", party_id=party)
+    assert save("read_patient", selected)["guarantor"] == assigned
+    assert control("household-billing")["verified_assignment"]
+
+    print("STEP withhold old statement and payment when the projection is withdrawn", flush=True)
+    press(patient, "Download Statement", 403, touch=True)
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "Balance unavailable. Call billing for help." in view and "USD" not in view
+    assert "Download Statement" not in view and "Pay now" not in view and "10:00" in view
+    assert "Second guest" not in view and "Restricted" not in view
+    second = session(browser, "synthetic.household@registry.test", mobile=True)
+    press(second, "Sign in with HealthLinc", touch=True)
+    press(second, "Open my record", 403, touch=True)
+    home(second)
+
+    def second_row():
+        home(staff)
+        return staff.locator("section").filter(has=staff.get_by_role("heading", name="Second guest", exact=True))
+
+    print("STEP separately verify the second portal patient at the shared address", flush=True)
+    press(staff, "Invite to portal", within=second_row())
+    press(staff, "Confirm invitation")
+    press(staff, "Dispatch invitation")
+    second.get_by_label("Invitation", exact=True).fill(receive("email"))
+    press(second, "Present invitation", touch=True)
+    ticket = second.locator("output").inner_text()
+    press(second, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 1
+    press(staff, "Patient details", within=second_row())
+    staff.get_by_label("Verification reference").fill(ticket)
+    staff.get_by_label("Identity verified in person").check()
+    press(staff, "Activate access")
+    home(second)
+    press(second, "Open my record", touch=True)
+    active = control("status")
+    assert active["access"] == active["verified"] == active["sent_email"] == 2
+
+    def check_second():
+        view = second.locator("main").inner_text()
+        assert "USD 0.00" in view and "Personal account" in view and view.count("USD") == 1
+        assert "No confirmed upcoming visit" in view
+        assert not any(x in view for x in ("Download Receipt", "Pay now", "Visit share", "Family statement",
+                                            "Restricted", "Download calendar entry", "Awaiting confirmation"))
+        statement(second, b"Own USD 0.00")
+
+    check_second()
+    print("STEP release one patient share and post the matching payment once", flush=True)
+    control("patient-share")
+    home(patient)
+    view = patient.locator("main").inner_text()
+    assert "USD 12.75" in view and view.count("USD") == 1 and "Visit share" in view
+    assert "Personal account" not in view and "Family statement" not in view and "Restricted" not in view
+    statement(patient, b"Corrected USD 12.75")
+    press(patient, "Pay now", touch=True)
+    notice(patient, "Payment pending processor confirmation")
+    home(second)
+    check_second()
+    assert control("settle") == control("settle")
+    home(second)
+    check_second()
+    home(patient)
+    assert "USD 0.00" in patient.locator("main").inner_text()
+    with patient.expect_download() as receipt:
+        patient.get_by_role("button", name="Download Receipt", exact=True).tap()
+    assert receipt.value.path().read_bytes() == b"Paid USD 12.75"
+    receipt.value.delete()
+
+    print("STEP revoke the guarantor's portal access and retain the registry relationship", flush=True)
+    press(staff, "Patient details", within=second_row())
+    press(staff, "Revoke access")
+    home(second, 403)
+    home(patient)
+    assert patient.get_by_role("button", name="Download Receipt").count() == 1
+    assert save("read_patient", selected)["guarantor"] == assigned
+    final = control("status")
+    assert final["access"] == 1 and final["desk"] == [booking]
+    assert final["acknowledgments"] == final["audit_counts"]["patient.instructions.completed"] == 1
+    assert final["checkout"] == final["paid"] == final["posted"] == final["receipts"] == 1
+    assert final["viewers"]["portal_patient"] == final["second_views"]["portal_staff_detail"] == 2
+    assert final["second_views"]["portal_statement"] == 3 and final["second_views"]["portal_record"] == 3
+    assert final["reads"] == 5 and final["unread"] == final["pending"] == 0
+    return dict(counts=final, pages=dict(traffic), registry=dict(statuses), relationship_retained=True,
+                independent_activation=True, unavailable_and_zero=True, assignment_replayed=True,
+                tls="1.3", external_messages=0, callbacks=2)
+
+
+def exercise_claim(browser):
+    """A portal reschedule must produce just one billable visit in the installed Desk."""
+    staff, patient, visit, original = verified_clinic_booking(browser)
+    moved = move_clinic_booking(patient, visit, original)
+    old, new = moved["desk"]
+    practice, office, _, _, day, _ = control("booking")
+    print("STEP enable unsigned mock chart for the replacement appointment", flush=True)
+    retired, active = control("claim-hold")
+    assert [fingerprint(retired), fingerprint(active)] == [old[3], new[3]]
+    scope = dict(practice_id=practice, office_id=office)
+    selected = dict(scope, appointment_id=active)
+    desk = staff.context.new_page()
+    assert desk.goto(ORIGIN + "/registry-staff").ok
+    statuses = Counter()
+
+    api = registry_api(desk, statuses)
+
+    def replacement():
+        row, = api("list_sessions", dict(scope, day=day))["sessions"]
+        assert row["appointment_id"] == active and row["stage"] == "wrapped"
+        return row
+
+    print("STEP hold cancelled and incomplete visits and require wrap confirmation", flush=True)
+    api("prepare_mock_billing", dict(scope, appointment_id=retired), 409, "action_held")
+    api("prepare_mock_billing", selected, 409, "action_held")
+    stages = ["scheduled", "available", "ready", "started", "ended", "wrapped"]
+    for before, after in zip(stages[:-1], stages[1:], strict=True):
+        request = dict(selected, stage=before)
+        if before == "ended":
+            api("advance_session", request, 400, "chart_confirmation_required")
+            request["chart_complete"] = True
+        result = api("advance_session", request)
+        assert result["stage"] == after and result["appointment_id"] == active
+    held = replacement()
+    assert not held["ready_for_billing"] and not held.get("can_prepare_mock_billing")
+    assert held["documentation_hold"]["status"] == "unsigned" and not held.get("billing_case_id")
+    api("prepare_mock_billing", selected, 409, "action_held")
+    print("STEP finalize mock chart and compare the repeated preparation", flush=True)
+    assert control("claim-final")
+    ready = replacement()
+    assert ready["can_prepare_mock_billing"] and "documentation_hold" not in ready
+    first = api("prepare_mock_billing", selected)["billing_case_id"]
+    assert first and api("prepare_mock_billing", selected)["billing_case_id"] == first
+    print("STEP freeze Meds Rx test claim and replay synthetic 999 and 277CA", flush=True)
+    assert control("claim-freeze") == fingerprint(first)
+    ledger = control("claim-readback")
+    final = control("status")
+    assert final["checkout"] == final["paid"] == final["receipts"] == 0
+    assert final["desk"] == [old, [new[0], "wrapped", *new[2:]]]
+    assert final["audit_counts"] == moved["audit_counts"]
+    assert final["anchor"] >= ledger["anchor"] > moved["anchor"]
+    return dict(claim=ledger, pages=dict(traffic), registry=dict(statuses), stages=stages,
+                history=final["history"], visits=final["visits"], portal_audit=final["audit_counts"],
+                held=["cancelled", "scheduled", "unsigned"], duplicate_preparation=False,
+                tls="1.3", external_messages=0, callbacks=0, portal_payments=final["paid"])
+
+
+if __name__ == "__main__":
+    with sync_playwright() as driver:
+        installed = sys.argv[1:2] == ["--installed-healthlinc"]
+        args = ["--host-resolver-rules=MAP healthlinc.example.test 127.0.0.1:9443"] if installed else []
+        browser = driver.chromium.launch(executable_path="/usr/bin/chromium", args=args)
+        try:
+            if sys.argv[1:] == ["--delivery-timeout"]:
+                result = exercise_delivery_timeout(browser)
+            elif sys.argv[1:] in (["--idle"], ["--idle-default"]):
+                result = exercise_idle(browser, default_interval=sys.argv[1:] == ["--idle-default"])
+            elif sys.argv[1:] == ["--no-healthlinc"]:
+                result = exercise_without_healthlinc(browser)
+            elif sys.argv[1:] == ["--household"]:
+                result = exercise_household(browser)
+            elif sys.argv[1:] == ["--cancellation"]:
+                result = exercise_cancellation(browser)
+            elif sys.argv[1:] == ["--claim-rehearsal"]:
+                result = exercise_claim(browser)
+            elif sys.argv[1:] in (["--account-free"], ["--contact-window"]):
+                result = exercise_account_free(browser, contact_window=sys.argv[1] == "--contact-window")
+            else:
+                result = exercise(browser, patient_first="--patient-first" in sys.argv[1:], installed=installed)
+            assert observations["portal"] == sum(traffic.values())
+            assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
+            result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers))
+            result["chromium"] = browser.version
+            print("RESULT " + json.dumps(result), flush=True)
+        finally:
+            browser.close()

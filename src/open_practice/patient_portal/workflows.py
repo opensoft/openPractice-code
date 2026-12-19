@@ -1,0 +1,657 @@
+"""Local synthetic patient owner contracts. Never registered as production routes."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
+
+from .calendar import render_appointment_calendar
+
+
+SCHEMA = """
+PRAGMA foreign_keys=ON;
+CREATE TABLE practices(id TEXT PRIMARY KEY, enabled INTEGER, account TEXT UNIQUE);
+CREATE TABLE people(id TEXT PRIMARY KEY, practice TEXT, office TEXT, display TEXT,
+ active INTEGER, email TEXT, sms TEXT, email_revision INTEGER, sms_revision INTEGER);
+CREATE TABLE grants(actor TEXT, practice TEXT, office TEXT, capability TEXT,
+ PRIMARY KEY(actor,practice,office,capability));
+CREATE TABLE invites(id TEXT PRIMARY KEY, patient TEXT, actor TEXT, destination TEXT,
+ version INTEGER, expires INTEGER, state TEXT, secret TEXT UNIQUE, assisted INTEGER);
+CREATE TABLE pending(ticket TEXT PRIMARY KEY, invite TEXT, subject TEXT, expires INTEGER);
+CREATE TABLE access(subject TEXT PRIMARY KEY, patient TEXT UNIQUE, epoch TEXT UNIQUE);
+CREATE TABLE clinicians(practice TEXT, clinician TEXT, enabled INTEGER, human INTEGER, designated INTEGER,
+ PRIMARY KEY(practice,clinician));
+CREATE TABLE slots(id TEXT PRIMARY KEY, practice TEXT, office TEXT, clinician TEXT,
+ location TEXT, starts INTEGER, ends INTEGER, zone TEXT, enabled INTEGER, review INTEGER,
+ cutoff INTEGER, instructions TEXT, revision INTEGER);
+CREATE TABLE visits(id TEXT PRIMARY KEY, patient TEXT, slot TEXT, state TEXT,
+ version INTEGER, uid TEXT UNIQUE, eligible INTEGER);
+CREATE TABLE commands(patient TEXT, nonce TEXT, action TEXT, outcome TEXT, visit TEXT,
+ PRIMARY KEY(patient,nonce));
+CREATE TABLE history(visit TEXT, prior_slot TEXT, next_slot TEXT, at INTEGER);
+CREATE TABLE cancellations(visit TEXT PRIMARY KEY, actor TEXT, at INTEGER, reason TEXT, disposition TEXT);
+CREATE TABLE money(id TEXT PRIMARY KEY, patient TEXT, amount INTEGER, explanation TEXT,
+ version INTEGER, readable INTEGER, eligible INTEGER, guest INTEGER);
+CREATE TABLE documents(id TEXT PRIMARY KEY, bill TEXT, version INTEGER,
+ kind TEXT, body TEXT, issued INTEGER, current INTEGER, single_patient INTEGER);
+CREATE TABLE checkout(id TEXT PRIMARY KEY, bill TEXT, version INTEGER, amount INTEGER,
+ account TEXT, UNIQUE(bill,version));
+CREATE TABLE paid(checkout TEXT PRIMARY KEY, event TEXT UNIQUE, receipt TEXT UNIQUE, at INTEGER);
+CREATE TABLE links(secret TEXT PRIMARY KEY, id TEXT UNIQUE, patient TEXT, purpose TEXT,
+ target TEXT, version TEXT, destination TEXT, expires INTEGER, revoked INTEGER);
+CREATE TABLE acknowledgments(visit TEXT, version TEXT, actor TEXT, at INTEGER, PRIMARY KEY(visit,version));
+CREATE TABLE audit(at INTEGER, actor TEXT, patient TEXT, action TEXT, outcome TEXT);
+CREATE TRIGGER audit_stopped AFTER UPDATE OF state ON invites
+WHEN NEW.state='stopped' AND OLD.state!='stopped'
+BEGIN
+ INSERT INTO audit VALUES(portal_now(),NEW.actor,NEW.patient,
+ CASE NEW.assisted WHEN 1 THEN 'assisted' ELSE 'email' END,'stopped');
+END;
+CREATE TRIGGER revision_floor BEFORE UPDATE OF version ON money WHEN NEW.version<OLD.version
+BEGIN SELECT RAISE(ABORT,'Stale financial version'); END;
+CREATE TRIGGER revise_money AFTER UPDATE OF patient,readable,eligible,guest,explanation,amount ON money
+WHEN NEW.version=OLD.version AND (
+ OLD.patient IS NOT NEW.patient OR OLD.readable IS NOT NEW.readable
+ OR OLD.eligible IS NOT NEW.eligible OR OLD.guest IS NOT NEW.guest
+ OR OLD.explanation IS NOT NEW.explanation OR (OLD.amount IS NOT NEW.amount AND
+ NOT (NEW.amount=0 AND EXISTS(SELECT 1 FROM checkout c JOIN paid p ON c.id=p.checkout
+ WHERE c.bill=NEW.id AND c.version=NEW.version))))
+BEGIN UPDATE money SET version=version+1 WHERE id=NEW.id; END;
+CREATE TRIGGER revise_task AFTER UPDATE OF instructions,starts,ends,location,clinician ON slots
+WHEN NEW.revision<=OLD.revision
+BEGIN UPDATE slots SET revision=OLD.revision+1 WHERE id=NEW.id; END;
+CREATE TRIGGER task_floor BEFORE UPDATE OF revision ON slots WHEN NEW.revision<OLD.revision
+BEGIN SELECT RAISE(ABORT,'Stale instruction version'); END;
+CREATE TRIGGER revise_thread AFTER UPDATE OF slot,patient ON visits WHEN NEW.version<=OLD.version
+BEGIN UPDATE visits SET version=OLD.version+1 WHERE id=NEW.id; END;
+CREATE TRIGGER thread_floor BEFORE UPDATE OF version ON visits WHEN NEW.version<OLD.version
+BEGIN SELECT RAISE(ABORT,'Stale visit version'); END;
+CREATE TRIGGER stop_changed_invitation AFTER UPDATE OF email,email_revision,active,office,practice ON people
+WHEN OLD.email IS NOT NEW.email OR OLD.email_revision!=NEW.email_revision OR OLD.active!=NEW.active
+ OR OLD.office!=NEW.office OR OLD.practice!=NEW.practice
+BEGIN
+ UPDATE invites SET state='stopped' WHERE patient=NEW.id AND state IN ('preview','confirmed','sent');
+ UPDATE links SET revoked=1 WHERE patient=NEW.id AND purpose='visit';
+END;
+CREATE TRIGGER stop_sms AFTER UPDATE OF sms,sms_revision ON people
+WHEN OLD.sms IS NOT NEW.sms OR OLD.sms_revision!=NEW.sms_revision
+BEGIN UPDATE links SET revoked=1 WHERE patient=NEW.id AND purpose='payment'; END;
+CREATE TRIGGER stop_changed_scope AFTER UPDATE OF active,practice,office ON people
+WHEN OLD.active!=NEW.active OR OLD.practice!=NEW.practice OR OLD.office!=NEW.office
+BEGIN
+ DELETE FROM access WHERE patient=NEW.id;
+ UPDATE links SET revoked=1 WHERE patient=NEW.id;
+ UPDATE visits SET eligible=0 WHERE patient=NEW.id AND state IN ('confirmed','pending');
+END;
+CREATE TRIGGER stop_withdrawn_grant AFTER DELETE ON grants WHEN OLD.capability IN ('invite','assist')
+BEGIN
+ UPDATE invites SET state='stopped' WHERE actor=OLD.actor AND state IN ('preview','confirmed')
+ AND (OLD.capability='invite' OR assisted=1) AND patient IN (SELECT id FROM people WHERE office=OLD.office AND practice=OLD.practice);
+END;
+CREATE TRIGGER stop_bill_change AFTER UPDATE OF readable,eligible,guest,version,patient ON money
+BEGIN UPDATE links SET revoked=1 WHERE purpose='payment' AND target=NEW.id; END;
+CREATE TRIGGER stop_visit_change AFTER UPDATE OF state,version,slot,eligible,patient ON visits
+BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target=NEW.id; END;
+CREATE TRIGGER stop_instruction_change AFTER UPDATE OF instructions,revision,starts,ends,location,clinician ON slots
+BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target IN (SELECT id FROM visits WHERE slot=NEW.id); END;
+"""
+
+
+class Held(Exception):
+    """Generic denial. No patient details in diagnostic output."""
+
+
+class InvitationUnavailable(Held):
+    """The isolated handoff failed and its confirmation has been retired."""
+
+
+class ContactRestricted(Exception):
+    """The registry confirmed that this channel has no permitted destination."""
+
+
+class _ContactChanged(Held):
+    def __init__(self, ref, *, restricted):
+        super().__init__()
+        self.ref = ref
+        self.restricted = restricted
+
+
+class CancellationChanged(Held):
+    """The pending request shown to staff is no longer current."""
+
+
+class SlotTaken(Held):
+    """The authorized offering conflicted before the booking committed."""
+
+
+def require(test):
+    if not test:
+        raise Held()
+
+
+def opaque():
+    return token_urlsafe(24)
+
+
+def digest(value):
+    require(isinstance(value, str) and 0 < len(value) <= 512)
+    return sha256(value.encode()).hexdigest()
+
+
+class Portal:
+    """One connection per request. Identity and delivery adapters are server-owned."""
+
+    def __init__(self, db, clock, deliver, *, registry_email, schedule=None):
+        self.contacts = registry_email
+        self.schedule = schedule
+        self.db, self.clock, self.deliver = db, clock, deliver
+        self.db.create_function("portal_now", 0, clock)
+
+    @contextmanager
+    def command(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        self.now = self.clock()
+        self.queue = []
+        stopped = False
+        try:
+            self.db.execute("SAVEPOINT portal_request")
+            try:
+                yield self
+            except _ContactChanged as changed:
+                # Discard all effects of the denied request, then retain only
+                # the observed contact revocation under the same write lock.
+                self.db.execute("ROLLBACK TO portal_request")
+                link = self.sql("SELECT patient,purpose FROM links WHERE id=? AND revoked=0",
+                                changed.ref).fetchone()
+                if link:
+                    self._stop_contact("guest", link["patient"], link["purpose"],
+                                       ref=None if changed.restricted else changed.ref)
+                self.db.commit()
+                raise Held() from None
+            # Isolated handoff is synchronous and in memory. Serialize permission
+            # changes through acceptance. External delivery needs its own outbox.
+            for attempt, delivery in self.queue:
+                try:
+                    self.deliver(*delivery)
+                except (TimeoutError, ConnectionError):
+                    if attempt is None:
+                        raise  # Guest link issuance rolls back as before.
+                    # Discard the provisional send, inbox row and response. The
+                    # invitation trigger audits the stop under the same lock.
+                    self.db.execute("ROLLBACK TO portal_request")
+                    self.sql("UPDATE invites SET state='stopped',secret=NULL "
+                             "WHERE id=? AND state='confirmed'", attempt)
+                    stopped = True
+                    break
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        if stopped:
+            # The registry may own the outer commit. Do not roll back the stop.
+            raise InvitationUnavailable()
+
+    def sql(self, statement, *args):
+        return self.db.execute(statement, args)
+
+    def one(self, statement, *args):
+        row = self.sql(statement, *args).fetchone()
+        require(row is not None)
+        return row
+
+    def audit(self, actor, patient, action, outcome):
+        self.sql("INSERT INTO audit VALUES(?,?,?,?,?)", self.now, actor, patient, action, outcome)
+
+    def patient(self, key, *, portal=True):
+        row = self.one("SELECT p.*,s.enabled,s.account FROM people p JOIN practices s "
+                       "ON p.practice=s.id WHERE p.id=? AND p.active=1", key)
+        require(not portal or row["enabled"])
+        return row
+
+    def staff(self, actor, patient, capability):
+        p = self.patient(patient, portal=False)
+        self.one("SELECT 1 FROM grants WHERE actor=? AND practice=? AND office=? AND capability=?",
+                 actor, p["practice"], p["office"], capability)
+        return p
+
+    def roster(self, actor):
+        return self.sql("SELECT p.id,p.display,coalesce((SELECT CASE WHEN state IN "
+                        "('sent','preview','confirmed') AND expires<=? THEN 'expired' ELSE state END FROM invites WHERE patient=p.id "
+                        "ORDER BY rowid DESC LIMIT 1),'none') AS state FROM people p JOIN grants g "
+                        "ON g.office=p.office AND g.practice=p.practice WHERE g.actor=? "
+                        "AND g.capability='invite' AND p.active=1 ORDER BY p.id", self.now, actor).fetchall()
+
+    def outstanding(self, actor, patient):
+        self.staff(actor, patient, "revoke")
+        row = self.sql("SELECT id FROM invites WHERE patient=? AND state IN "
+                       "('preview','confirmed','sent') AND expires>? ORDER BY rowid DESC LIMIT 1",
+                       patient, self.now).fetchone()
+        return row["id"] if row else None
+
+    def revoke_invitation(self, actor, patient, key):
+        """A stale detail page must not cancel a replacement or remove verified access."""
+        require(key and self.outstanding(actor, patient) == key)
+        self.sql("UPDATE invites SET state='stopped',secret=NULL WHERE id=? AND patient=?", key, patient)
+        self.sql("DELETE FROM pending WHERE invite=?", key)
+        self.audit(actor, patient, "invitation", "revoked")
+
+    def revoke(self, actor, patient):
+        self.staff(actor, patient, "revoke")
+        self.sql("DELETE FROM access WHERE patient=?", patient)
+        self._stop(patient)
+        self.audit(actor, patient, "access", "revoked")
+
+    def _stop(self, patient):
+        self.sql("UPDATE invites SET state='stopped',secret=NULL WHERE patient=? AND state IN "
+                 "('preview','confirmed','sent')", patient)
+        self.sql("DELETE FROM pending WHERE invite IN "
+                 "(SELECT id FROM invites WHERE patient=? AND state='stopped')", patient)
+
+    def preview(self, actor, patient, *, assisted=False):
+        p = self.staff(actor, patient, "invite")
+        require(p["enabled"])
+        self._stop(patient)
+        if assisted:
+            self.staff(actor, patient, "assist")
+        key = opaque()
+        contact = None if assisted else self.contacts(actor, p, key)
+        state = "preview" if assisted or contact else "stopped"
+        self.sql("INSERT INTO invites VALUES(?,?,?,?,?,?,?,NULL,?)", key, patient, actor,
+                 contact[1] if contact else None, p["email_revision"],
+                 self.now+86400, state, int(assisted))
+        self.audit(actor, patient, "assisted" if assisted else "email", state)
+        masked = "Contact held"
+        if contact:
+            local, _, domain = contact[0].partition("@")
+            masked = local[:1]+"***@"+domain
+        return key, state, ("In person" if assisted else masked)
+
+    def advance(self, actor, key, *, dispatch=False):
+        item = self.one("SELECT * FROM invites WHERE id=? AND actor=?", key, actor)
+        patient = item["patient"]
+        require(item["state"] == ("confirmed" if dispatch else "preview"))
+        destination = actor
+        try:
+            p = self.staff(actor, patient, "invite")
+            require(p["enabled"] and item["expires"] > self.now)
+            if item["assisted"]:
+                self.staff(actor, patient, "assist")
+            else:
+                contact = self.contacts(actor, p, key)
+                require(contact and item["version"] == p["email_revision"])
+                destination, binding = contact
+                require(binding == item["destination"])
+        except Held:
+            self._stop(patient)
+            self.audit(actor, patient, "invitation", "stopped")
+            return "stopped"
+        state = "sent" if dispatch else "confirmed"
+        secret = opaque() if dispatch else None
+        self.sql("UPDATE invites SET state=?,secret=? WHERE id=?", state,
+                 digest(secret) if secret else None, key)
+        if dispatch:
+            medium = "assisted" if item["assisted"] else "email"
+            self.queue.append((key, (medium, destination, secret)))
+        self.audit(actor, patient, "assisted" if item["assisted"] else "email", state)
+        return state
+
+    def pending(self, identity, secret):
+        issuer, audience, subject = identity
+        require(issuer == "HealthLinc" and audience == "synthetic-patient" and subject)
+        invite = self.one("SELECT * FROM invites WHERE secret=? AND state='sent' AND expires>?",
+                          digest(secret), self.now)
+        self.patient(invite["patient"])
+        ticket = opaque()
+        self.sql("INSERT INTO pending VALUES(?,?,?,?)", digest(ticket), invite["id"], subject,
+                 min(self.now+600, invite["expires"]))
+        self.audit("patient", invite["patient"], "identity", "pending")
+        return ticket
+
+    def activate(self, verifier, patient, ticket, *, verified_in_person):
+        self.staff(verifier, patient, "verify")
+        self.patient(patient)
+        require(verified_in_person is True)
+        row = self.one("SELECT p.subject,i.id FROM pending p JOIN invites i ON i.id=p.invite "
+                       "WHERE p.ticket=? AND p.expires>? AND i.state='sent' AND i.expires>? AND i.patient=?",
+                       digest(ticket), self.now, self.now, patient)
+        require(not self.sql("SELECT 1 FROM access WHERE patient=? OR subject=?",
+                             patient, row["subject"]).fetchone())
+        self.sql("INSERT INTO access VALUES(?,?,?)", row["subject"], patient, opaque())
+        self.sql("UPDATE invites SET state='used',secret=NULL WHERE id=?", row["id"])
+        self.sql("DELETE FROM pending WHERE invite=?", row["id"])
+        self.audit(verifier, patient, "identity", "verified")
+
+    def login(self, identity):
+        issuer, audience, subject = identity
+        require(issuer == "HealthLinc" and audience == "synthetic-patient" and subject)
+        epoch = self.one("SELECT epoch FROM access WHERE subject=?", subject)["epoch"]
+        self.bound(epoch)
+        return epoch
+
+    def bound(self, epoch):
+        patient = self.one("SELECT patient FROM access WHERE epoch=?", epoch)["patient"]
+        return self.patient(patient)
+
+    def visits(self, epoch):
+        p = self.bound(epoch)
+        if self.schedule:
+            self.schedule.reconcile(p, self.now)
+        visits = self.sql("SELECT v.id AS thread,v.state,v.version,v.eligible,s.* FROM visits v JOIN slots s "
+                          "ON v.slot=s.id WHERE v.patient=? AND s.practice=? AND s.office=? "
+                          "ORDER BY s.starts,v.id", p["id"], p["practice"], p["office"]).fetchall()
+        if self.schedule:
+            for visit in visits:
+                self.schedule.verify(p, visit)
+        return visits
+
+    def staff_visits(self, actor, patient):
+        """Find published Desk visits for staff even if the patient has never signed in."""
+        for capability in ("schedule", "assist", "issue_visit"):
+            try:
+                person = self.staff(actor, patient, capability)
+            except Held:
+                continue
+            break
+        else:
+            return
+        if self.schedule:
+            self.schedule.reconcile(person, self.now)
+        for row in self.sql("SELECT id FROM visits WHERE patient=? AND eligible=1 AND state IN "
+                            "('confirmed','pending')", patient):
+            visit = self._visit(patient, row["id"])
+            if visit["eligible"] and visit["starts"] > self.now:
+                yield visit
+
+    def _visit(self, patient, key):
+        p = self.patient(patient, portal=False)
+        visit = self.one("SELECT v.id AS thread,v.state,v.version,v.uid,v.eligible,s.* FROM visits v "
+                         "JOIN slots s ON s.id=v.slot WHERE v.id=? AND v.patient=? "
+                         "AND s.practice=? AND s.office=?", key, patient, p["practice"], p["office"])
+        if self.schedule:
+            self.schedule.verify(p, visit)
+        return visit
+
+    def calendar(self, epoch, key):
+        p = self.bound(epoch)
+        row = self._visit(p["id"], key)
+        require(row["eligible"] and row["state"] in ("confirmed", "pending") and row["starts"] > self.now)
+        self.audit("patient", p["id"], "calendar", "download")
+        return render_appointment_calendar(
+            calendar_uid=UUID(row["uid"]), starts_at=datetime.fromtimestamp(row["starts"], timezone.utc),
+            ends_at=datetime.fromtimestamp(row["ends"], timezone.utc), time_zone=row["zone"],
+            location=row["location"], issued_at=datetime.fromtimestamp(self.now, timezone.utc),
+        )
+
+    def _offering(self, p, slot, exclude, *, override=False):
+        s = self.one("SELECT s.* FROM slots s JOIN clinicians c ON c.practice=s.practice "
+                     "AND c.clinician=s.clinician WHERE s.id=? AND s.practice=? AND s.office=? "
+                     "AND s.enabled=1 AND c.enabled=1 AND c.human=1 AND c.designated=1 "
+                     "AND s.starts>? AND s.cutoff>? AND s.ends>s.starts",
+                     slot, p["practice"], p["office"], self.now, self.now)
+        conflicts = self.sql("SELECT v.patient FROM visits v JOIN slots s ON s.id=v.slot "
+                             "WHERE v.id<>? AND v.state IN ('confirmed','pending') AND s.practice=? "
+                             "AND s.starts<? AND s.ends>? AND (s.clinician=? OR v.patient=?)",
+                             exclude, p["practice"], s["ends"], s["starts"], s["clinician"], p["id"]).fetchall()
+        if conflicts and not (override and all(c[0] != p["id"] for c in conflicts)):
+            raise SlotTaken()
+        if self.schedule:
+            self.schedule.available(p, s, exclude, override=override)
+        return s
+
+    def offerings(self, epoch):
+        p = self.bound(epoch)
+        rows = []
+        for row in self.sql("SELECT id FROM slots WHERE practice=? AND office=? ORDER BY starts,id",
+                            p["practice"], p["office"]):
+            try:
+                rows.append(self._offering(p, row[0], ""))
+            except Held:
+                continue
+        return rows
+
+    def book(self, epoch, nonce, slot, *, thread="", version=0):
+        return self._reserve(self.bound(epoch), nonce, slot, thread, version, "patient", "")
+
+    def staff_book(self, actor, patient, nonce, slot, *, reason=""):
+        p = self.staff(actor, patient, "schedule")
+        if reason:
+            self.staff(actor, patient, "override")
+            require(reason == "approved_extra_capacity")
+        return self._reserve(p, nonce, slot, "", 0, actor, reason)
+
+    def _retry(self, p, nonce, action):
+        require(isinstance(nonce, str) and 1 <= len(nonce) <= 150)
+        row = self.sql("SELECT * FROM commands WHERE patient=? AND nonce=?", p, nonce).fetchone()
+        if row:
+            require(row["action"] == action)
+            return row["outcome"], row["visit"]
+
+    def _reserve(self, p, nonce, slot, thread, version, actor, reason):
+        patient = p["id"]
+        action = repr(("reserve", slot, thread, version, actor, reason))
+        result = self._retry(patient, nonce, action)
+        if result:
+            return result
+        previous = self._visit(patient, thread) if thread else None
+        if previous:
+            require(previous["eligible"] and previous["state"] == "confirmed"
+                    and previous["version"] == version and previous["cutoff"] > self.now
+                    and previous["enabled"] and previous["id"] != slot)
+        offer = self._offering(p, slot, thread, override=bool(reason))
+        if previous:
+            self.sql("UPDATE visits SET slot=?,version=version+1 WHERE id=?", slot, thread)
+        else:
+            thread = opaque()
+            self.sql("INSERT INTO visits VALUES(?,?,?,'confirmed',1,?,1)", thread, patient, slot, str(uuid4()))
+        if self.schedule:
+            self.schedule.save(p, thread, offer, previous)
+        self.sql("INSERT INTO history VALUES(?,?,?,?)", thread, previous["id"] if previous else None, slot, self.now)
+        self.sql("INSERT INTO commands VALUES(?,?,?,'confirmed',?)", patient, nonce, action, thread)
+        self.audit(actor, patient, "appointment", reason or "confirmed")
+        return "confirmed", thread
+
+    def cancel(self, epoch, nonce, thread, version):
+        patient = self.bound(epoch)["id"]
+        action = repr(("cancel", thread, version))
+        retry = self._retry(patient, nonce, action)
+        if retry:
+            return retry
+        old = self._visit(patient, thread)
+        require(old["eligible"] and old["version"] == version and old["state"] == "confirmed"
+                and old["cutoff"] > self.now and old["enabled"])
+        state = "pending" if old["review"] else "cancelled"
+        self.sql("INSERT INTO commands VALUES(?,?,?,?,?)", patient, nonce, action, state, thread)
+        if state == "pending":
+            self.sql("UPDATE visits SET state='pending' WHERE id=?", thread)
+            self.audit("patient", patient, "cancel", state)
+        else:
+            self._finish(patient, thread, "patient", "requested")
+        return state, thread
+
+    def resolve_cancel(self, actor, patient, thread, *, version, approve):
+        self.staff(actor, patient, "schedule")
+        visit = self._visit(patient, thread)
+        # Declines and moves advance the version while preserving the visit thread.
+        # Match the request staff saw inside the transaction that resolves it.
+        if visit["state"] != "pending" or visit["version"] != version:
+            raise CancellationChanged()
+        if approve:
+            self._finish(patient, thread, actor, "approved")
+        else:
+            self.sql("UPDATE visits SET state='confirmed',version=version+1 WHERE id=?", thread)
+            self.sql("UPDATE commands SET outcome='declined' WHERE visit=? AND outcome='pending'", thread)
+            self.audit(actor, patient, "cancel", "declined")
+
+    def _finish(self, patient, thread, actor, reason):
+        if self.schedule:
+            self.schedule.retire(self._visit(patient, thread), reason)
+        self.sql("UPDATE visits SET state='cancelled',version=version+1 WHERE id=?", thread)
+        self.sql("UPDATE commands SET outcome='cancelled' WHERE visit=? AND outcome='pending'", thread)
+        self.sql("INSERT INTO cancellations VALUES(?,?,?,?,'no_fee')", thread, actor, self.now, reason)
+        self.audit(actor, patient, "cancel", "cancelled")
+
+    def balances(self, epoch):
+        patient = self.bound(epoch)["id"]
+        return self.sql("SELECT m.id,m.amount,m.explanation,m.version,m.eligible,"
+                        "EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id AND c.version=m.version "
+                        "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS pending FROM money m "
+                        "WHERE patient=? AND readable=1 AND amount>=0 ORDER BY id", patient).fetchall()
+
+    def documents(self, epoch):
+        patient = self.bound(epoch)["id"]
+        return self.sql("SELECT d.id,d.kind,d.issued FROM documents d JOIN money m ON d.bill=m.id "
+                        "WHERE d.current=1 AND d.single_patient=1 AND d.version=m.version "
+                        "AND m.patient=? AND m.readable=1 AND d.issued<=? ORDER BY d.issued", patient, self.now).fetchall()
+
+    def document(self, epoch, key):
+        patient = self.bound(epoch)["id"]
+        doc = self.one("SELECT d.body,d.kind FROM documents d JOIN money m ON d.bill=m.id "
+                       "WHERE d.id=? AND d.current=1 AND d.single_patient=1 AND d.version=m.version "
+                       "AND m.patient=? AND m.readable=1 AND d.issued<=?", key, patient, self.now)
+        self.audit("patient", patient, "document", doc["kind"])
+        return doc["body"].encode("utf-8")
+
+    def _bill(self, patient, key):
+        return self.one("SELECT * FROM money WHERE id=? AND patient=? AND readable=1 AND amount>=0",
+                        key, patient)
+
+    def checkout(self, epoch, key, version):
+        p = self.bound(epoch)
+        row = self._bill(p["id"], key)
+        require(row["version"] == version)
+        return self._checkout(p, row, "patient")
+
+    def _checkout(self, p, row, actor):
+        require(row["amount"] > 0 and row["eligible"] and p["account"])
+        key = row["id"]
+        prior = self.sql("SELECT * FROM checkout WHERE bill=? AND version=?", key, row["version"]).fetchone()
+        if prior:
+            require(prior["amount"] == row["amount"] and prior["account"] == p["account"])
+            return prior["id"]
+        code = opaque()
+        self.sql("INSERT INTO checkout VALUES(?,?,?,?,?)", code, key, row["version"],
+                 row["amount"], p["account"])
+        self.audit(actor, p["id"], "checkout", "pending")
+        return code
+
+    def confirm_processor(self, *, checkout, account, currency, amount, event):
+        """Trusted processor adapter only. A browser return cannot invoke this command."""
+        row = self.one("SELECT * FROM checkout WHERE id=?", checkout)
+        require(type(amount) is int and currency == "USD" and amount == row["amount"]
+                and account == row["account"] and isinstance(event, str) and 0 < len(event) <= 150)
+        existing = self.sql("SELECT * FROM paid WHERE checkout=? OR event=?", checkout, event).fetchall()
+        if existing:
+            require(len(existing) == 1 and existing[0]["checkout"] == checkout)
+            return existing[0]["receipt"]
+        bill = self.one("SELECT m.* FROM money m JOIN people p ON m.patient=p.id "
+                        "JOIN practices s ON s.id=p.practice WHERE m.id=? AND m.amount=? "
+                        "AND m.version=? AND m.readable=1 AND m.eligible=1 AND p.active=1 AND s.account=?",
+                        row["bill"], amount, row["version"], account)
+        receipt = opaque()
+        self.sql("INSERT INTO paid VALUES(?,?,?,?)", checkout, event, receipt, self.now)
+        self.sql("UPDATE money SET amount=0 WHERE id=?", row["bill"])
+        self.sql("INSERT INTO documents VALUES(?,?,?,'Receipt',?,?,1,1)",
+                 receipt, row["bill"], row["version"], f"Paid USD {amount//100}.{amount%100:02}", self.now)
+        self.audit("processor", bill["patient"], "payment", "posted")
+        return receipt
+
+    def _resource(self, p, purpose, target):
+        if purpose == "visit":
+            v = self._visit(p["id"], target)
+            require(v["eligible"] and v["state"] == "confirmed" and v["starts"] > self.now
+                    and v["instructions"])
+            return v, f"{v['version']}/{v['revision']}"
+        require(purpose == "payment")
+        row = self._bill(p["id"], target)
+        require(row["guest"] and row["eligible"])
+        return row, str(row["version"])
+
+    def issue(self, actor, patient, purpose, target):
+        require(purpose in ("visit", "payment"))
+        p = self.staff(actor, patient, "issue_"+purpose)
+        obj, version = self._resource(p, purpose, target)
+        expires = self.now+86400
+        if purpose == "visit":
+            expires = min(obj["starts"], expires)
+        else:
+            require(obj["amount"] > 0)
+        ref = opaque()
+        try:
+            contact = self.contacts.issue_guest(actor, p, purpose, ref)
+        except ContactRestricted:
+            self._stop_contact(actor, patient, purpose)
+            contact = None
+        if not contact:
+            self.audit(actor, patient, "guest_"+purpose, "held")
+            return None
+        destination, binding = contact
+        self.sql("UPDATE links SET revoked=1 WHERE patient=? AND purpose=? AND target=?",
+                 patient, purpose, target)
+        secret = opaque()
+        self.sql("INSERT INTO links VALUES(?,?,?,?,?,?,?,?,0)", digest(secret), ref,
+                 patient, purpose, target, version, binding, expires)
+        self.queue.append((None, (purpose, destination, secret)))
+        self.audit(actor, patient, "guest_"+purpose, "issued")
+        return ref
+
+    def _stop_contact(self, actor, patient, purpose, *, ref=None):
+        # A restriction covers all current deliveries on this channel. A valid
+        # different binding only proves that the presented link is obsolete.
+        updated = self.sql("UPDATE links SET revoked=1 WHERE patient=? AND purpose=? AND revoked=0 "
+                           "AND (? IS NULL OR id=?)", patient, purpose, ref, ref)
+        if updated.rowcount:
+            self.audit(actor, patient, "guest_"+purpose, "contact_changed")
+
+    def revoke_link(self, actor, patient, ref):
+        item = self.one("SELECT purpose FROM links WHERE patient=? AND id=?", patient, ref)
+        self.staff(actor, patient, "issue_"+item["purpose"])
+        self.sql("UPDATE links SET revoked=1 WHERE id=?", ref)
+        self.audit(actor, patient, "guest_"+item["purpose"], "revoked")
+
+    def _grant(self, secret, purpose):
+        link = self.one("SELECT * FROM links WHERE secret=? AND purpose=? AND revoked=0 AND expires>?",
+                        digest(secret), purpose, self.now)
+        p = self.patient(link["patient"], portal=False)
+        obj, version = self._resource(p, purpose, link["target"])
+        require(version == link["version"])
+        binding = self.contacts.guest_binding(p, purpose, link["id"])
+        if not binding or binding != link["destination"]:
+            raise _ContactChanged(link["id"], restricted=not binding)
+        return p, link, obj
+
+    def guest(self, secret, purpose):
+        p, link, obj = self._grant(secret, purpose)
+        self.audit("guest", p["id"], purpose, "read")
+        if purpose == "visit":
+            done = self.sql("SELECT 1 FROM acknowledgments WHERE visit=? AND version=?",
+                            link["target"], link["version"]).fetchone()
+            return dict(instructions=obj["instructions"], done=bool(done))
+        pending = self.sql("SELECT 1 FROM checkout c WHERE c.bill=? AND c.version=? AND "
+                           "NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)",
+                           obj["id"], obj["version"]).fetchone()
+        return dict(amount=obj["amount"], explanation=obj["explanation"], pending=bool(pending))
+
+    def guest_checkout(self, secret):
+        p, _, obj = self._grant(secret, "payment")
+        return self._checkout(p, obj, "guest")
+
+    def guest_ack(self, secret):
+        p, link, _ = self._grant(secret, "visit")
+        return self._ack(p, link["target"], link["version"], "guest")
+
+    def assist(self, actor, patient, thread, version):
+        p = self.staff(actor, patient, "assist")
+        return self._ack(p, thread, version, actor)
+
+    def patient_ack(self, epoch, thread, version):
+        return self._ack(self.bound(epoch), thread, version, "patient")
+
+    def _ack(self, p, thread, version, actor):
+        _, expected = self._resource(p, "visit", thread)
+        require(version == expected)
+        inserted = self.sql("INSERT OR IGNORE INTO acknowledgments VALUES(?,?,?,?)",
+                            thread, version, actor, self.now).rowcount
+        if inserted:
+            self.audit(actor, p["id"], "instructions", "completed")
+        return "Acknowledged"

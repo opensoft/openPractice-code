@@ -1,0 +1,418 @@
+# T026 on the isolated Frappe bench
+
+Use a fresh two-practice Frappe 16 acceptance site with the same code revision
+as the tests. The harness uses the seed, audit anchor, TLS proxy and synthetic
+registrars from `deploy/registry/run-bench-tests.sh`. Run once after seeding
+and migration. Use a separate site from `installed_recovery.py`.
+
+The local runner creates a random `openpractice-registry-t026-` prefix with
+`-bench`, `-proxy` and `-browser` containers. Keep the Docker network internal.
+The proxy and browser share the bench's network namespace. Publish no ports.
+The runner owns the cleanup trap for those containers, Redis, MariaDB, the
+network, volumes, certificate files and browser profile.
+
+## Setup
+
+### Database checks
+
+On a fresh disposable site, run the registry harness's `verify_storage` setup
+before loading synthetic portal records. It converts legacy Frappe tables to
+InnoDB and verifies encrypted tablespaces. Apply the same setup to a separate
+HealthLinc fixture when present. Never point this harness at an existing site.
+
+The controller checks the openPractice database session and schema before
+seeding, before browser access and after the browser finishes. It requires
+TLS 1.2 or 1.3, secure transport, forced table encryption and InnoDB for all
+base tables. A fresh site must have no `t026_` objects. The completed fixture
+must have 24 base tables and the `t026_money` view.
+
+For storage evidence, repeat the registry metadata checks after browser exit
+on both sites **without** a conversion step. Compare all base tables with
+InnoDB totals and all dictionary entries with active encryption and key
+versions. Include the newly created portal tables. The controller checks
+the application connection and storage policy only. Keep the privileged
+tablespace check in the disposable registry harness.
+
+### Browser setup
+
+1. Verify the installed app manifest before adding any test hooks. Keep
+   `registry_bench_acceptance` enabled only on `registry.localhost`. Use the
+   bench helper already copied as `/tmp/registry_bench_acceptance.py`.
+2. In the bench container copy `installed_recovery.py`, `t026_store.py` and
+   `t026_control.py` from this folder to `/tmp/`. Copy `_t026.py` beside the
+   installed app's `open_practice/__init__.py` in the temporary container.
+   This is the only step that makes the test method reachable. No production
+   hooks, route changes or site patches are required.
+3. Before starting the web workers for the default and `--patient-first`
+   runs, set the synthetic HealthLinc destination on the disposable site.
+   This is a separate site setting from the scheduler. The test browser
+   uses this address only inside the private network.
+
+   ```sh
+   bench --site registry.localhost set-config open_practice_healthlinc_url https://healthlinc.example.test/app
+   ```
+
+   Use a static HTTPS destination without credentials, a query or a
+   fragment. A missing or invalid setting omits the link. Practice help,
+   booking and guest tasks remain available.
+
+4. From the bench directory run the following server, then start the normal
+   registry HTTPS test proxy on loopback port 8443. Serve the pinned app's
+   built Flutter files at `/assets/open_practice/registry_staff/` on the same
+   proxy. Preserve the build marker exclusion. Use JavaScript and WASM MIME
+   types. Record the SHA-256 of `main.dart.js`.
+
+   ```sh
+   env/bin/gunicorn --chdir sites --pythonpath /tmp --bind 127.0.0.1:8000 --workers 2 --timeout 70 frappe.app:application
+   ```
+
+5. The browser container needs Chromium at `/usr/bin/chromium`, Playwright
+   at `/opt/isolated-pw/bin/python` and `t026_browser.py` under `/tmp/`.
+   Give its temporary Chromium home an NSS profile trusting the one-day
+   registry acceptance CA. Preserve certificate checks. Pass only the
+   disposable fixture password through `-e REGISTRY_TEST_PASSWORD`. The
+   browser requires no access to the database, audit material or Docker.
+6. From this folder on the Docker host, use the same Docker context as
+   the site runner and run the relay under the runner's cleanup trap.
+
+   ```sh
+   timeout 260 python3 -u t026_bridge.py "$bench" "$browser"
+   ```
+
+### Installed companion on two disposable sites
+
+For PP-07, run the full workflow with `--installed-healthlinc`. In this
+mode only the 503 outage uses a browser stub. Both successful launches
+go to the installed HealthLinc page. Never point this at a shared site.
+
+1. Use the isolated bench image containing HealthLinc
+   `8c9b6f8c5d5d1becaa44c7c73dd78a42eb4f8cb5`. Copy the three
+   `t026_healthlinc.*` files into the temporary runner directory. Generate
+   `health.sha256` there from the pinned HealthLinc source. The setup
+   checks the manifest digest and the installed files.
+
+   ```sh
+   rev=8c9b6f8c5d5d1becaa44c7c73dd78a42eb4f8cb5
+   git -C "$healthlinc" archive "$rev" -- healthlinc contracts |
+     tar -xf - -C "$empty_source_dir"
+   (cd "$empty_source_dir" && find healthlinc contracts -type f -print0 |
+     LC_ALL=C sort -z | xargs -0 sha256sum) > health.sha256
+   ```
+
+2. After the primary migration and before starting web workers, run
+   `bash t026_healthlinc.sh "$bench"`. The script creates the companion
+   under the registry test harness's reserved recovery name. Use a
+   separate run from any restore. Run `verify_storage` for the companion
+   as well. Include `DNS:healthlinc.example.test` in the temporary
+   certificate and insert `t026_healthlinc.conf` inside the test proxy's
+   `http` block. Keep both HTTPS listeners private.
+3. Copy the browser and bridge unchanged. Configure the `/app` destination
+   from step 3 of browser setup. Under the original cleanup trap, run
+   `timeout 540 python3 -u t026_bridge.py "$bench" "$browser" --installed-healthlinc`.
+   Append `--patient-first` on another fresh bench for the reverse checkout
+   order. The test browser resolves the synthetic name on loopback only.
+4. Require the signed-out intake page through a 302 followed by 200 over
+   TLS. Verify Enter and touch, no referrer or opener, and return to the
+   same visit and help fragment. Do not follow the sign-in link. Compare
+   the two `STATS health_*` snapshots. User counts must match, with zero
+   website patients, drafts and telemetry. Verify the storage metadata
+   again and let the runner clean up both sites.
+
+The browser counts storage and checks its diagnostic text and URLs for
+synthetic markers. It records only counts. These checks do not establish
+cross-site authentication, app association or hosted acceptance.
+
+### Idle expiry on a fresh disposable site
+
+Append `--idle` to the relay command for a separate run. Use a new site
+and the standard cleanup trap. The controller saves the original Frappe
+System Settings interval, uses the registry fixture to set one minute,
+then restores and verifies the original interval on exit. Require both
+the result and the `STEP IDLE RESTORED` confirmation. Allow at least
+63 seconds for the real clock interval in addition to the browser steps.
+
+The staff list, a patient acknowledgment form and a calendar form remain
+idle while a separate patient browser refreshes after 39 seconds. Require
+three denials after the deadline, no download or new disclosure, unchanged
+booking and audit, and an active patient who can still refresh. Verify
+both guest flows stay independently usable and fresh staff and patient
+sign-ins open the original records. This exercises the underlying Frappe
+idle setting, independently of the portal view's 900-second lifetime.
+
+### Full idle interval
+
+Run the same relay on a separate fresh site with `--idle-default`. Allow
+1,200 seconds for the relay. This mode reads the standard 900-second
+interval and leaves System Settings unchanged. Keep the guest instruction
+and payment views open and idle along with the three authenticated views.
+The active patient refreshes at nine minutes. After at least 903 seconds
+all five idle actions must return practice assistance without a new
+disclosure, appointment change, acknowledgment, checkout or download.
+
+The active patient must still see the appointment. From the signed-out
+start screen, use the original, still-valid guest links. One visit
+acknowledgment must succeed and only the authorized amount may appear.
+Verify fresh staff and patient sign-in and the unchanged 900-second policy.
+This exercise samples the next request after inactivity. It does not
+measure when already displayed information leaves the screen.
+
+### Invitation handoff timeout
+
+Run the relay on a fresh disposable site with `--delivery-timeout`. The
+controller interrupts two synthetic email handoffs after the local inbox
+insert, before commit. Patient detail and Flutter search must both show a
+stopped attempt on reload, with no inbox rows or successful sends.
+Confirm a new in-person handoff. The patient still needs independent
+practice verification before opening the record. This mode uses no
+external sender. It does not simulate a message already accepted by a
+remote provider or replace the separate lost-response test.
+
+## Results
+
+Require zero exit status and a single `RESULT` record. The relay passes only
+synthetic test controls and replies between two private pipes. The test never
+prints invitation or guest credentials. No control method is exposed over HTTP.
+The isolated inbox accepts a sealed message in the same transaction as its
+issuance. Reading again before acknowledgment must return the same delivery.
+Acknowledgment clears its payload.
+
+A single-use interruption marker is written only by the local controller.
+A failed commit must roll back the associated changes. An interrupted
+response after commit must leave those changes visible on the next request.
+The independent process-exit checks remain in `installed_recovery.py`.
+
+The staff identity and office grant come from this bench. A separate
+authenticated synthetic account represents the HealthLinc subject. No actual
+identity-provider redirect, email, text message or financial settlement
+occurs. Documents, bills, offerings and delivery are fixtures. This command
+cannot qualify a hosted service or grant facility access.
+
+## Checking both scheduling views
+
+The synthetic practice publishes 15-minute in-person appointments in Denver
+clinic time. The staff browser posts the first booking to the registry API
+before the patient has portal access. Its retry returns the same occurrence.
+The signed-in patient's second booking uses the same appointment service.
+The test correlates the opaque portal thread with the staff appointment
+using the installed database and compares the returned ID with the real
+Flutter staff view. It checks the clinician and site, interrupted commits,
+a repeated POST, a failed and successful move, pending and approved
+cancellation, and a stale check-in. Keep the cancelled occurrence for history.
+The portal staff review screen adjudicates the request. Refresh the standard
+staff schedule to check active sessions.
+
+On the disposable site only, run
+`bench --site registry.localhost set-config open_practice_portal_schedule synthetic-qa-practice-a`
+before starting the web workers. The profile uses one 15-minute capacity pool
+per patient or clinician in this practice. The portal attaches exact published
+staff bookings on the patient's first authenticated schedule read. Unpublished
+visits still occupy capacity. No automatic publication or duration inference
+is enabled for other practices.
+
+Keep two HTTP workers available. The controller holds the practice row and
+checks MariaDB for both queued writers before releasing it. The patient tries
+to move a clinic visit while staff book a different patient for telemedicine
+at an ALF five minutes later. Check each order, including an interrupted move
+and retry. Check a pending cancellation still blocks the same staff request
+and approval releases it. After the move, confirm the stale arrival link
+can no longer display the old visit. The replacement needs its own acknowledgment
+and stays usable after revocation of protected access. This fixture covers
+only standard quarter-hour visits.
+
+## Checking balances and existing documents
+
+The disposable owner exposes two synthetic balances through a local database
+view. One is restricted. The other starts at $15.40. A second statement
+covers more than one patient and must stay hidden. Download the authorized
+statement twice and verify the issue record is unchanged. Withdraw the feed,
+check billing help and continued schedule access, then restore it. A corrected
+$12.75 statement supersedes the first one. Before issuing another link, try
+the old download and both old payment forms. Expect no checkout.
+
+Use the current guest payment link during portal disablement. Reopen the
+protected portal and verify pending status. The protected action must reuse
+the pending checkout. Confirm twice through the isolated processor. Verify
+one payment, one receipt, an authorized zero, the unchanged original issuance
+history and the existing corrected statement. No processor traffic leaves
+the site. The owner feed is a fixture, including its outage and correction.
+
+## Checking visit help and the HealthLinc destination
+
+Run `--no-healthlinc` on two fresh sites. On the first, omit
+`open_practice_healthlinc_url`. On the second, set it to the incomplete
+address `/intake` before starting the web workers. The link must be absent
+on both sites. Verify that the two phone links work by keyboard and that a
+signed-in patient can book, reschedule and refresh the same visit thread.
+
+For the default and `--patient-first` runs, use the configured synthetic
+address from the setup instructions.
+
+On the 360-pixel patient page, use the initial skip link, Enter and Tab to
+reach the two practice phone actions and Open HealthLinc. Intercept the
+synthetic destination inside the browser. Return a local web page on the
+keyboard launch and a simulated outage on the touch launch. Require the
+same fixed destination each time with no referrer, opener or cookie.
+Confirm the visit, practice contacts and refresh still work. No external
+request is needed. Repeat phone navigation after protected access is revoked.
+
+Repeat the guest's acknowledgment from the patient page. Check polite
+status markup, one completion and the original guest actor. Browser focus
+and markup do not establish physical screen-reader or app association results.
+
+## Invitation lifecycle
+
+The test uses the installed portal's staff list and detail pages. The separate
+Flutter Session Desk supplies appointment readback. A second registry patient
+shares the first patient's permitted email, with distinct synthetic sign-ins.
+Verify the masked confirmation and sent state from both entry points.
+A pending reference alone cannot open the record. A replacement invalidates
+both the first invitation and its pending verification. Revoke the outstanding
+invitation without affecting a verified sign-in. Check full access revocation
+separately.
+
+The private controller freezes only the portal's business clock. Test presentation
+one second before the 24-hour deadline and refusal of presentation and activation
+at the deadline. The clock does not affect login, delivery or transport.
+
+Apply the registry's no-email instruction between confirmation and dispatch.
+Recheck the held preview. Neither action sends a message. Test assisted recovery
+using a sealed, single-use private handoff outside the inbox, followed by an
+independent staff verification. Check the original actor, patient, timestamp,
+channel and disposition in the synthetic audit. The controller does not print
+an invitation or identity proof. This test does not exercise real delivery or
+a live identity provider.
+
+### Registry staff controls in the isolated build
+
+Use the pinned offline staff build with the additional Flutter argument
+`--dart-define=OPENPRACTICE_SYNTHETIC_PORTAL=true`. Serve that bundle in
+the disposable site's registry asset mount. Keep the flag off for normal
+builds. The matching POST handler lives only in the test site module.
+Do not install it in a shared environment.
+
+The staff search row and current patient record use the same signed-in
+registry request, practice lock, portal invitation owner and local inbox.
+The browser issues from search, checks the masked destination, opens the
+record in a second tab, and replaces the invitation. The first tab must
+refresh before it can revoke the replacement. The pending proof is retired
+when staff revoke the invitation in the record. With email restricted,
+the staff member can preview an in-person handoff without dispatching it.
+Reload the search to check the final state. Retain only counts and results.
+
+For the grant check, withdraw assisted authority during an email confirmation.
+The email confirmation remains valid. Withdraw invitation authority and verify
+that search still finds the patient but omits invitation controls. Restore
+authority before attempting dispatch from the older screen. Repeat the
+withdrawal and restoration with a confirmed in-person handoff and assisted
+authority. Both old dispatches must require a refresh and deliver nothing.
+
+On the detail test day, the staff API includes two telemedicine bookings
+for the other patient at the assisted living facility. Check both against
+the independent fixture snapshot. The selected patient view should show
+only that patient's clinic session and its available actions.
+
+### Business audit on the disposable site
+
+The controller checks each portal row against the primary synthetic patient,
+practice and office. It checks staff against the seeded roster binding and
+validates the other actor labels, actions, outcomes and time bounds. Prior
+events must still be present at each subsequent snapshot, including any
+repeated events within the same second. Only aggregate counts with known
+labels cross the controller boundary.
+
+Check those counts with the browser results for interrupted writes, booking
+replay, the cancellation decision, stale billing operations, held delivery,
+guest completion and duplicate processor confirmation. The patient and guest
+actors describe roles. This fixture does not establish individual attribution
+for those roles, an audit of every refusal, or independent anchoring of the
+portal table. The registry anchor covers the registry journal separately.
+
+Run the bridge a second time on a fresh fixture with the final argument
+`--patient-first`. The default run starts checkout through the guest link.
+The second run starts it in the verified portal and retries through the
+guest link while protected access is off. In both orders, interrupt before
+commit and again after commit. Verify one pending checkout attributed to
+the originating role, no receipt before confirmation, and one posting and
+receipt after repeated synthetic confirmation.
+
+### Never-enrolled patient
+
+Use a new fixture and pass `--account-free` to the bridge. The controller
+omits both patient sign-ins and disables protected access before staff book
+the visit. No patient invitation, pending proof or account may appear.
+
+From a native staff booking, open patient detail twice. The same published
+appointment must support one visit thread without a prior patient login.
+Revoke and replace each guest link. Complete the first instruction as a
+guest and the revised instruction with staff assistance. Retries from the
+other screen must preserve the first actor for each version. Confirm that
+acknowledgment alone leaves the booking scheduled and creates no checkout.
+Verify one guest payment and one receipt after two synthetic confirmations.
+Use the staff desk to record arrival and verify that pre-visit actions end.
+
+### Contact restrictions and deadlines
+
+Run the bridge with `--contact-window` on another fresh account-free site.
+Only the fixture advances its own portal clock. Issue both links 25 hours
+before the scheduled visit and check the last valid second and the exact
+24-hour deadline. Confirm expired actions create no acknowledgment or checkout.
+
+Use the registry to restrict email, then text. For each channel verify the
+attempted replacement is held, the inbox receives nothing and the old link
+remains unusable after delivery is allowed again. Staff must still be able to
+record the acknowledgment during the email hold.
+
+Revise the instructions and send new links one hour before the visit. Check
+the final second before the visit, then submit both the guest and staff forms
+at the exact start. Neither may complete the revised task. The independent
+payment view must remain available. No checkout, receipt, patient enrollment
+or Session Desk change is expected.
+
+## Replacement visit through synthetic billing
+
+Use a fresh disposable site on the internal test network with outbound
+delivery off. Install the matching `src/claimlab` with `src/open_practice`.
+Run `timeout 540 python3 -u t026_bridge.py "$bench" "$browser" --claim-rehearsal`.
+Allow two minutes for worker configuration caches to expire. Discard the
+site and private fixture files after the exercise.
+
+A verified synthetic patient moves the 10:00 clinic booking to 11:00 in
+Chromium. Use the staff session and installed Desk API to advance the
+replacement. Confirm that the cancelled visit, an incomplete visit and
+unsigned mock documentation cannot create a billing case. Finalize the
+mock fixture and prepare twice. Verify one case, one frozen Meds Rx test
+837P and one restricted snapshot for the replacement. Replay each synthetic
+999 and 277CA twice and read back the same digest and two correlated reports.
+
+The example roster, clinician, POS 60 and upload reference are local test
+inputs only. This exercise does not connect to openChart or Novitasphere.
+It cannot establish payer approval, portal delivery or live settlement.
+
+## Invitations through a disposable SMTP inbox
+
+To verify email receipt, include `t026_mail.py` and `t026_mail.sh` from
+this directory. Use the pinned Mailpit image locally. Before starting
+web workers on the fresh internal bench, add `"$bench-mail"` to the
+existing cleanup trap before the bench container and run
+`bash t026_mail.sh "$bench"`. Publish no ports. The receiver shares the
+bench network namespace and keeps its database on temporary memory storage.
+
+Run the ordinary workflow or the installed HealthLinc workflow. In either
+checkout order expect seven invitation messages and fourteen reads. A
+pre-commit interruption must leave the receiver empty. A lost response
+after commit must leave one message. Reissue from Flutter search and
+detail must produce distinct codes. Run `--delivery-timeout` separately
+on a fresh bench and expect zero emails with working in-person recovery.
+
+The controller checks every message against the committed invitation
+audit count and reads each one twice by Message-ID. Only the code parsed
+from the received plain text reaches the browser in this mode. Inspect
+aggregate counts only. Never print the mailbox, messages or invitation
+values. The ordinary fixture without this setup keeps its private inbox.
+Guest visit and payment links use their existing test channels.
+
+This exercises Frappe's message builder, post-commit callback and SMTP
+client with a fixed synthetic destination. The local inbox still accepts
+delivery in the issuing transaction. This test does not configure a
+production sender or cover background retries, provider acceptance,
+hosted mail delivery or patient identity verification by HealthLinc.

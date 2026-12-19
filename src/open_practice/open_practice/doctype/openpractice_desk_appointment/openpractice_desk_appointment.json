@@ -140,7 +140,7 @@
       "fieldtype": "Select",
       "reqd": 1,
       "default": "scheduled",
-      "options": "scheduled\navailable\nready\nstarted\nended\nwrapped"
+      "options": "scheduled\navailable\nready\nstarted\nended\nwrapped\ncancelled"
     }
   ],
   "permissions": [

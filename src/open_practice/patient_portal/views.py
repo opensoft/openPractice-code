@@ -1,0 +1,350 @@
+"""Server-rendered views for the isolated patient profile. No installed site route."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from html import escape
+import re
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from .workflows import CancellationChanged, Held, SlotTaken, opaque, require
+
+
+@dataclass
+class Context:
+    """The host owns this state and supplies trusted actor and identity adapters."""
+    role: str
+    actor: str = ""
+    identity: tuple = ()
+    signed_in: bool = False
+    epoch: str = ""
+    guest: str = ""
+    kind: str = ""
+    generation: str = ""
+
+
+def text(value):
+    return escape(str(value), quote=True)
+
+
+def money(cents):
+    return f"{cents//100}.{cents%100:02}"
+
+
+def timing(row):
+    date = datetime.fromtimestamp(row["starts"], ZoneInfo(row["zone"]))
+    return text(f"{date:%Y-%m-%d %H:%M} {row['zone']} · {row['clinician']} · {row['location']}")
+
+
+def healthlinc_link(destination):
+    """Use only the static HTTPS destination supplied by the site."""
+    if not isinstance(destination, str) or not destination:
+        return ""
+    if any(c.isspace() or ord(c) < 32 or c in "\x7f\\?#" for c in destination):
+        return ""
+    try:
+        url = urlsplit(destination)
+        if url.scheme != "https" or not url.hostname or url.username is not None:
+            return ""
+        if ":" not in url.hostname:
+            labels = url.hostname.removesuffix(".").encode("idna").decode("ascii").split(".")
+            if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label, re.I) for label in labels):
+                return ""
+        # Accessing port also checks its syntax and range.
+        if url.port == 0 or url.netloc.endswith(":"):
+            return ""
+    except ValueError:
+        return ""
+    return f'<a rel="noopener noreferrer" target="_blank" href="{text(destination)}">Open HealthLinc</a>'
+
+
+class Screen:
+    def __init__(self, owner, context, guard, *, healthlinc_url=None):
+        self.healthlinc_url = healthlinc_url
+        self.owner, self.ctx, self.guard = owner, context, guard
+
+    def form(self, label, op, *, fields="", **values):
+        hidden = dict(op=op, guard=self.guard, **values)
+        data = "".join(f'<input type=hidden name="{text(k)}" value="{text(v)}">' for k, v in hidden.items())
+        return f'<form method="post" action="/">{data}{fields}<button>{text(label)}</button></form>'
+
+    @staticmethod
+    def prompt(label, name):
+        return f'<label>{text(label)}<input name="{text(name)}" required maxlength="180" autocomplete="off"></label>'
+
+    def page(self, content, status=""):
+        app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
+        return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Practice visits · Skip to practice help with the first link · Synthetic only</title>
+        <style>
+        html{{scroll-padding-block:min(8rem,25vh)}}
+        body{{margin:0 auto;max-width:44rem;padding:1rem;font:1rem/1.5 system-ui;color:#152c3d;
+        background:#f3f8f8;overflow-wrap:anywhere}}section{{background:#fff;border:1px solid #ccdcdc;
+        border-radius:12px;margin:1rem 0;padding:1rem}}button,input{{padding:.75rem;
+        max-width:100%;box-sizing:border-box;font:inherit;margin:.25rem 0;border-radius:8px}}
+        button{{border:0;background:#075d5e;color:white;cursor:pointer}}a{{color:#074c76}}
+        a[href="#practice-help"]{{display:inline-block;padding:.625rem 0}}
+        label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
+        small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
+        </style><body><small>OPENPRACTICE · SYNTHETIC ONLY</small>
+        <main><h1>Practice visits</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
+        <a href="#practice-help" autofocus aria-describedby="notice">Skip to practice help</a>
+        {content}</main><footer id="practice-help" tabindex="-1"><h2>Practice help</h2>
+        <p><a href="tel:+13035550120">Call scheduling</a> · <a href="tel:+13035550121">Call billing</a></p>
+        {app_link}</footer></body></html>"""
+
+    def staff(self, op, data):
+        api, actor = self.owner, self.ctx.actor
+        status = ""
+        panel = ""
+        patient = data.get("patient", "")
+        if op in ("invite", "assist_invite"):
+            key, state, contact = api.preview(actor, patient, assisted=op == "assist_invite")
+            if state == "preview":
+                name = api.staff(actor, patient, "invite")["display"]
+                panel = f'<section>Confirm {text(name)} · {text(contact)}'
+                panel += self.form("Confirm invitation", "confirm", key=key)+"</section>"
+            else:
+                status = "Delivery held. Offer in-person help."
+        elif op in ("confirm", "dispatch"):
+            status = api.advance(actor, data["key"], dispatch=op == "dispatch")
+            if status == "confirmed":
+                panel = self.form("Dispatch invitation", "dispatch", key=data["key"])
+            elif status == "stopped":
+                status = "Invitation stopped. Check delivery permission or offer in-person help."
+        elif op == "verify":
+            api.activate(actor, patient, data["ticket"], verified_in_person=data.get("in_person") == "yes")
+            status = "Access activated"
+        elif op == "revoke_invitation":
+            api.revoke_invitation(actor, patient, data["key"])
+            status = "Invitation revoked"
+        elif op == "revoke":
+            api.revoke(actor, patient)
+            status = "Access revoked"
+        elif op == "assist":
+            status = api.assist(actor, patient, data["thread"], data["version"])
+        elif op == "issue":
+            sent = api.issue(actor, patient, data["purpose"], data["target"])
+            status = "Link issued" if sent else "Delivery held. Check contact permission or offer practice help."
+        elif op == "stop":
+            api.revoke_link(actor, patient, data["ref"])
+            status = "Link revoked"
+        elif op in ("approve", "decline"):
+            try:
+                api.resolve_cancel(actor, patient, data["thread"], version=int(data["version"]), approve=op == "approve")
+            except CancellationChanged:
+                status = "This cancellation request has changed. Review the current appointment."
+                op = "detail"
+            else:
+                status = "Cancellation reviewed"
+        else:
+            require(op in ("home", "detail"))
+        content = panel + self.form("All patients", "home")
+        rows = api.roster(actor)
+        if op == "detail":
+            rows = [r for r in rows if r["id"] == patient]
+            require(rows)
+        for row in rows:
+            key = row["id"]
+            content += f'<section><h2>{text(row["display"])}</h2><p>Invitation · {text(row["state"])}</p>'
+            content += self.form("Invite to portal", "invite", patient=key)
+            if op != "detail":
+                content += self.form("Patient details", "detail", patient=key)
+            else:
+                if self.allowed(key, "revoke"):
+                    attempt = api.outstanding(actor, key)
+                    if attempt:
+                        content += self.form("Revoke invitation", "revoke_invitation", patient=key, key=attempt)
+                    content += self.form("Revoke access", "revoke", patient=key)
+                if self.allowed(key, "assist"):
+                    content += self.form("Assist in person", "assist_invite", patient=key)
+                proof = self.prompt("Verification reference", "ticket")
+                proof += '<label><input type="checkbox" name="in_person" value="yes" required>Identity verified in person</label>'
+                if self.allowed(key, "verify"):
+                    content += self.form("Activate access", "verify", patient=key, fields=proof)
+                content += self.staff_tasks(key)
+            content += "</section>"
+        return self.page(content, status)
+
+    def allowed(self, key, capability):
+        try:
+            self.owner.staff(self.ctx.actor, key, capability)
+        except Held:
+            return False
+        return True
+
+    def staff_tasks(self, key):
+        api = self.owner
+        content = ""
+        if not any(self.allowed(key, cap) for cap in ("schedule", "assist", "issue_visit", "issue_payment")):
+            return content
+        for item in api.staff_visits(self.ctx.actor, key):
+            thread = item["thread"]
+            content += f"<p>{timing(item)}</p>"
+            if item["state"] == "pending" and self.allowed(key, "schedule"):
+                request = dict(patient=key, thread=thread, version=item["version"])
+                content += self.form("Approve cancellation", "approve", **request)
+                content += self.form("Decline cancellation", "decline", **request)
+            elif item["state"] == "confirmed":
+                if self.allowed(key, "issue_visit"):
+                    content += self.form("Send arrival link", "issue", purpose="visit", target=thread, patient=key)
+                if self.allowed(key, "assist"):
+                    content += self.form("Record assisted acknowledgment", "assist", patient=key,
+                                         thread=thread, version=f"{item['version']}/{item['revision']}")
+        if self.allowed(key, "issue_payment"):
+            for bill in api.sql("SELECT id FROM money WHERE patient=? AND guest=1 AND eligible=1 "
+                                "AND readable=1 AND amount>0", key):
+                content += self.form("Send payment link", "issue", purpose="payment", target=bill[0], patient=key)
+        for row in api.sql("SELECT * FROM links WHERE patient=? AND revoked=0", key):
+            if not self.allowed(key, "issue_"+row["purpose"]):
+                continue
+            content += self.form("Revoke "+row["purpose"]+" link", "stop", ref=row["id"], patient=key)
+        return content
+
+    def patient(self, op, data):
+        api, ctx = self.owner, self.ctx
+        if op == "sign":
+            require(ctx.identity and ctx.identity[:2] == ("HealthLinc", "synthetic-patient"))
+            ctx.signed_in = True
+        if not ctx.signed_in:
+            require(op == "home")
+            return self.page(self.form("Sign in with HealthLinc", "sign"))
+        if op == "pending":
+            ticket = api.pending(ctx.identity, data["invite"])
+            content = f"<p>Show this reference to practice staff in person.</p><output>{text(ticket)}</output>"
+            return self.page(content+self.form("Open my record", "enter"), "Awaiting identity verification")
+        if op == "enter":
+            ctx.epoch = api.login(ctx.identity)
+        if not ctx.epoch:
+            require(op in ("home", "sign"))
+            return self.page(self.form("Present invitation", "pending", fields=self.prompt("Invitation", "invite"))
+                             + self.form("Open my record", "enter"))
+        epoch = ctx.epoch
+        api.bound(epoch)
+        status = ""
+        if op == "book":
+            try:
+                api.book(epoch, data["nonce"], data["slot"], thread=data["thread"], version=int(data["version"]))
+            except SlotTaken:
+                status = "That time is no longer available."
+                if data["thread"]:
+                    status += " Your original appointment is still booked."
+                status += " Choose another time or call scheduling."
+            else:
+                status = "Appointment confirmed"
+        elif op == "cancel":
+            state, _ = api.cancel(epoch, data["nonce"], data["thread"], int(data["version"]))
+            status = {
+                "pending": "Cancellation pending staff review",
+                "cancelled": "Appointment cancelled",
+                "declined": "Cancellation declined. See Visits and history for the current status.",
+            }[state]
+        elif op == "pay":
+            api.checkout(epoch, data["bill"], int(data["version"]))
+            status = "Payment pending processor confirmation"
+        elif op == "task":
+            status = api.patient_ack(epoch, data["thread"], data["version"])
+        elif op == "calendar":
+            return ("appointment.ics", "text/calendar", api.calendar(epoch, data["thread"]))
+        elif op == "document":
+            return ("document.txt", "text/plain", api.document(epoch, data["key"]))
+        else:
+            require(op in ("home", "enter"))
+        return self.page(self.patient_home(epoch), status)
+
+    def patient_home(self, epoch):
+        api = self.owner
+        visits, choices = api.visits(epoch), api.offerings(epoch)
+        active = [v for v in visits if v["starts"] > api.now and v["eligible"]
+                  and v["state"] in ("confirmed", "pending")]
+        content = '<section><h2>Next appointment</h2>'
+        if active:
+            visit = active[0]
+            state = "Cancellation pending staff review" if visit["state"] == "pending" else "Confirmed"
+            content += timing(visit) + f"<p>{state}</p>"
+        else:
+            content += "No confirmed upcoming visit"
+        content += "</section><h2>Visits and history</h2>"
+        for row in visits:
+            uid = row["thread"]
+            content += f'<section>{timing(row)}<p>Status · {text(row["state"])}</p>'
+            if row in active:
+                content += self.form("Download calendar entry", "calendar", thread=uid)
+                if row["state"] == "confirmed":
+                    if row["instructions"]:
+                        content += f'<p>{text(row["instructions"])}</p>'
+                        content += self.form("Acknowledge arrival instructions", "task", thread=uid,
+                                             version=f"{row['version']}/{row['revision']}")
+                    if row["enabled"] and row["cutoff"] > api.now:
+                        for offer in choices:
+                            content += self.form("Move to "+timing(offer), "book", thread=uid, nonce=opaque(),
+                                                 version=row["version"], slot=offer["id"])
+                        content += self.form("Request cancellation", "cancel", thread=uid,
+                                             version=row["version"], nonce=opaque())
+            content += "</section>"
+        content += "<section><h2>Book a visit</h2>"
+        for offer in choices:
+            content += self.form("Book "+timing(offer), "book", slot=offer["id"], nonce=opaque(),
+                                 thread="", version=0)
+        content += "</section><section><h2>My balance</h2>"
+        bills = api.balances(epoch)
+        if not bills:
+            content += "<p>Balance unavailable. Call billing for help.</p>"
+        for bill in bills:
+            content += f'<p>USD {money(bill["amount"])} · {text(bill["explanation"])}</p>'
+            if bill["pending"]:
+                content += "<p>Awaiting confirmation</p>"
+            if bill["eligible"] and bill["amount"]:
+                content += self.form("Pay now", "pay", bill=bill["id"], version=bill["version"])
+        for doc in api.documents(epoch):
+            content += self.form("Download "+doc["kind"], "document", key=doc["id"])
+        return content+"</section>"+self.form("Refresh my record", "home")
+
+    def guest(self, op, data):
+        api, ctx = self.owner, self.ctx
+        if op in ("visit", "payment"):
+            api.guest(data["secret"], op)
+            ctx.kind, ctx.guest, ctx.generation = op, data["secret"], opaque()
+        if not ctx.guest:
+            require(op == "home")
+            return self.page(self.form("See arrival instructions", "visit", fields=self.prompt("Visit link", "secret"))
+                             + self.form("View permitted amount", "payment", fields=self.prompt("Payment link", "secret")))
+        result = ""
+        if op in ("ack", "checkout", "refresh"):
+            require(data.get("generation") == ctx.generation)
+        if op == "ack":
+            result = api.guest_ack(ctx.guest)
+        elif op == "checkout":
+            api.guest_checkout(ctx.guest)
+            result = "Payment pending processor confirmation"
+        else:
+            require(op in ("home", "visit", "payment", "refresh"))
+        obj = api.guest(ctx.guest, ctx.kind)
+        if ctx.kind == "visit":
+            content = f'<h2>Arrival instructions</h2><p>{text(obj["instructions"])}</p>'
+            if op == "refresh":
+                result = "Already acknowledged" if obj["done"] else "Acknowledgment needed"
+            elif obj["done"]:
+                content += "<p>Already acknowledged</p>"
+            if not obj["done"]:
+                content += self.form("Acknowledge", "ack", generation=ctx.generation)
+        else:
+            content = f'<h2>Patient Money View</h2><p>USD {money(obj["amount"])} · {text(obj["explanation"])}</p>'
+            if op == "refresh":
+                if obj["pending"]:
+                    result = "Awaiting confirmation"
+                else:
+                    result = "Payment due" if obj["amount"] else "No payment due"
+            elif obj["pending"]:
+                content += "<p>Awaiting confirmation</p>"
+            if obj["amount"]:
+                content += self.form("Pay now", "checkout", generation=ctx.generation)
+        return self.page(content+self.form("Refresh", "refresh", generation=ctx.generation), result)
+
+    def handle(self, data):
+        op = data.get("op", "home")
+        require(self.ctx.role in ("staff", "patient", "guest"))
+        if data:
+            require(data.get("guard") == self.guard)
+        return {"staff": self.staff, "patient": self.patient, "guest": self.guest}[self.ctx.role](op, data)

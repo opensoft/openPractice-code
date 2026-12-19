@@ -1,6 +1,7 @@
 """Practice-scoped scheduling for patients registered in the versioned registry."""
 
 from collections import Counter
+from datetime import date, timedelta
 from hashlib import sha256
 import json
 from unicodedata import normalize
@@ -356,7 +357,8 @@ def list_sessions(payload, practice, request_id):
     locations = _location_rows(office)
     kinds = {row.location_id: row.kind for row in locations}
     rows = frappe.get_all(
-        desk.APPOINTMENT, filters={"registry_practice": practice, "registry_office": office, "day": day},
+        desk.APPOINTMENT, filters={"registry_practice": practice, "registry_office": office, "day": day,
+                                   "stage": ["!=", "cancelled"]},
         fields=SESSION_FIELDS, order_by="slot asc, name asc",
     )
     audit.record_event(
@@ -541,6 +543,51 @@ def _booking_receipt(actor, patient, intent):
     return name, digest, reference
 
 
+def shared_schedule(practice):
+    """Only the practice explicitly enrolled in the pilot shares this 15-minute pool."""
+    return frappe.conf.get("open_practice_portal_schedule") == practice
+
+
+def capacity_available(db, booking, *, previous=None, override=False, staff=False):
+    """Both writers hold the practice lock. Read the current winner after waiting."""
+    day = date.fromisoformat(booking["day"])
+    start = _minute(booking["slot"])
+    days = [day.isoformat()]
+    if start < 14 and day > date.min:
+        days.append((day - timedelta(days=1)).isoformat())
+    if start > 1425 and day < date.max:
+        days.append((day + timedelta(days=1)).isoformat())
+    rows = db.get_values(
+        desk.APPOINTMENT, {"registry_practice": booking["registry_practice"], "day": ["in", days]},
+        ("name", "registry_office", "registry_provider", "registry_patient", "location", "mode", "day", "slot", "stage"),
+        as_dict=True, for_update=True,
+    )
+    for row in rows:
+        if row.name == previous or row.stage == "cancelled":
+            continue
+        same_patient = row.registry_patient == booking["registry_patient"]
+        if not same_patient and (override or row.registry_provider != booking["registry_provider"]):
+            continue
+        minute = local_booking_minute(row.slot)
+        if not minute:
+            return False
+        offset = (date.fromisoformat(str(row.day)) - day).days * 1440 + _minute(minute) - start
+        if abs(offset) >= 15:
+            continue
+        if staff and same_patient and offset == 0 and all(
+            row[key] == booking[key] for key in ("registry_office", "location", "mode")
+        ):
+            # The Desk validates the full natural-key match and any original receipt.
+            continue
+        return False
+    return True
+
+
+def _minute(value):
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
+
+
 def book_session(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"patient_id", "provider_id", "location_id", "day", "time", "mode"}, {"visit_type"})
     office, actor = _scope(payload, practice)
@@ -569,6 +616,12 @@ def book_session(payload, practice, request_id):
         "roster": "[]", "visit_type": visit, "registry_provider": provider,
     }
     receipt, digest, replay_of = _booking_receipt(actor, patient, {**payload, "visit_type": visit})
+    if shared_schedule(practice):
+        if replay_of is None and not capacity_available(frappe.db, booking, staff=True):
+            raise ApiFault(409, "session_conflict")
+        # A fresh request after cancellation needs a new occurrence. Stale
+        # retries still have to identify the saved occurrence via replay_of.
+        reference = "visit-" + sha256(receipt.encode()).hexdigest()
     try:
         reference = desk.save_session_booking(reference, booking, replay_of=replay_of)
     except TransitionConflict:

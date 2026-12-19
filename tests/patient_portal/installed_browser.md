@@ -450,9 +450,19 @@ on a fresh site with `--contact-window`.
 
 Open the static link from each message in a new signed-out browser. It
 targets the visit or payment field and carries no code or patient data.
-Check that the link alone displays no instructions or balance. Enter the
-separate code from that message and submit the form. Verify the original
-actor survives an assisted retry and one simulated payment posts once.
+Check that opening the link alone displays no instructions or balance.
+Verify focus on the matching code field before entering anything. Enter
+the separate code, then press Tab once. The focused button must be
+**See arrival instructions** for a visit or **View permitted amount** for
+payment. Check both the accessible name and the visible focus indicator.
+Submit with Enter or tap. Verify the original actor survives an assisted
+retry and one simulated payment posts once.
+
+For a screen-reader run, record what the reader announces on the first
+Tab before returning to the field. Repeat with the staff window still
+open, using a separate guest context in the same browser. Record focus
+and spoken output separately. A keyboard test alone cannot establish
+what was announced.
 
 Inspect only aggregate counts. Never print messages or codes. Without the
 local receiver the existing private inbox still supplies the test codes.

@@ -981,8 +981,16 @@ def open_guest_message(browser, kind, delivery, *, mobile=False):
     if link:
         expect(field).to_have_attribute("id", kind + "-code")
         expect(page.locator("input:target")).to_have_attribute("id", kind + "-code")
+        expect(field).to_be_focused()
         expect(field).to_be_in_viewport()
     field.fill(code)
+    if link:
+        # Exercise actual Tab order before the generic activation helper runs.
+        page.keyboard.press("Tab")
+        label = {"visit": "See arrival instructions", "payment": "View permitted amount"}[kind]
+        action = page.get_by_role("button", name=label, exact=True)
+        expect(action).to_be_focused()
+        expect(action).to_be_in_viewport()
     return page
 
 

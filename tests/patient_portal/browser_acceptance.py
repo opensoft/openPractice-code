@@ -19,7 +19,7 @@ PHONES = dict(scheduling_phone="+1 (720) 555-0130", billing_phone="720.555.0131"
 
 
 @contextmanager
-def page_for(browser, site, identity, metrics, touch):
+def page_for(browser, site, identity, metrics, touch, *, fragment=""):
     guard, handle = opaque(), opaque()
 
     class Adapter(BaseHTTPRequestHandler):
@@ -92,7 +92,7 @@ def page_for(browser, site, identity, metrics, touch):
         try:
             page = context.new_page()
             page.set_default_timeout(8000)
-            assert page.goto(origin+"/").ok
+            assert page.goto(origin + "/" + fragment).ok
             yield page
             assert not forbidden and not context.cookies()
             assert page.url == origin+"/"
@@ -297,34 +297,50 @@ def guest_only(browser, site, touch):
     site.call("issue", STAFF, "a", "visit", thread)
     site.call("issue", STAFF, "a", "payment", "a1")
 
-    def press(page, title):
+    def enter_code(page, kind, code):
+        field = page.get_by_role("textbox", name=kind.title() + " link code", exact=True)
+        expect(page.locator("input:target")).to_have_attribute("id", kind + "-code")
+        # Check before fill, which would move focus and hide a broken link.
+        expect(field).to_be_focused()
+        expect(field).to_be_in_viewport()
+        field.fill(code)
+
+    def press(page, title, *, tabs=1):
         button = page.get_by_role("button", name=title, exact=True)
+        if not touch:
+            for _ in range(tabs):
+                page.keyboard.press("Tab")
+            expect(button).to_be_focused()
+            expect(button).to_be_in_viewport()
         with page.expect_navigation(wait_until="domcontentloaded") as response:
             if touch:
                 button.tap()
             else:
-                button.focus()
                 page.keyboard.press("Enter")
+        # DOMContentLoaded can precede focus settling on the new page.
+        if not touch and response.value.status == 200:
+            expect(page.get_by_role("link", name="Skip to practice help", exact=True)).to_be_focused()
         return response.value.status
 
-    with page_for(browser, site, Context("guest"), metrics, touch) as guest:
-        guest.get_by_label("Visit link").fill(site.sent[0][2])
+    with page_for(browser, site, Context("guest"), metrics, touch, fragment="#visit-code") as guest:
+        enter_code(guest, "visit", site.sent[0][2])
         assert press(guest, "See arrival instructions") == 200
         assert press(guest, "Acknowledge") == 200
         assert press(guest, "Refresh") == 200
         expect(guest.get_by_text("Already acknowledged")).to_be_visible()
-    with page_for(browser, site, Context("guest"), metrics, touch) as guest:
-        guest.get_by_label("Payment link").fill(site.sent[1][2])
+    with page_for(browser, site, Context("guest"), metrics, touch, fragment="#payment-code") as guest:
+        enter_code(guest, "payment", site.sent[1][2])
         assert press(guest, "View permitted amount") == 200
         assert press(guest, "Pay now") == 200
-        assert press(guest, "Refresh") == 200
+        # The pending view keeps Pay now before Refresh until settlement is visible.
+        assert press(guest, "Refresh", tabs=2) == 200
         expect(guest.get_by_text("Awaiting confirmation")).to_be_visible()
         assert site.count("paid") == 0
         with site.connection() as db:
             code = db.execute("SELECT id FROM checkout").fetchone()[0]
         site.call("confirm_processor", checkout=code, account="merchant-A", amount=1275,
                   currency="USD", event="anonymous-event")
-        assert press(guest, "Refresh") == 200
+        assert press(guest, "Refresh", tabs=2) == 200
         expect(guest.get_by_text("USD 0.00", exact=False)).to_be_visible()
         site.now += 86400
         assert press(guest, "Refresh") == 403

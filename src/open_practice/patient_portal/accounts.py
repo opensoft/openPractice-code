@@ -68,6 +68,25 @@ class _Approval:
     issued_at: datetime
     request_id: str | None
 
+    def matches_scope(self, actor: str, practice: str, kind: str, subject: str) -> bool:
+        # Staff bindings are global and survive the end of a practice assignment.
+        if kind == self.grant.kind == "staff":
+            if (self.actor == actor) != (self.grant.subject == subject):
+                raise ValueError("Conflicting staff identity.")
+        return (self.actor, self.grant.practice, self.grant.kind) == (actor, practice, kind)
+
+    def is_replay(self, *, active: bool, same_account: bool, request_id: str | None,
+                  evidence: str, rights: frozenset[str], end: datetime | None) -> bool:
+        """A repeated request or account proof must reproduce the active decision."""
+        same_request = request_id is not None and self.request_id == request_id
+        same_proof = same_account and self.evidence == evidence
+        if not same_request and not same_proof:
+            return False
+        if (active and same_proof and self.request_id == request_id
+                and self.grant.operations == rights and self.grant.expires_at == end):
+            return True
+        raise ValueError("A prior decision cannot be changed by retrying.")
+
 
 @dataclass(frozen=True, slots=True)
 class AccessDecision:
@@ -123,7 +142,7 @@ class PortalAccounts:
     def _issue(self, actor, practice, kind, subject, site, relationship,
                evidence, rights, expires_at, request_id):
         _references(actor, practice, subject, evidence)
-        if not rights or not rights <= _OPERATIONS[kind]:
+        if not rights or not rights.issubset(_OPERATIONS[kind]):
             raise ValueError("Choose explicit operations permitted for this account.")
         now = _instant(self._clock())
         end = None if expires_at is None else _instant(expires_at)
@@ -131,22 +150,14 @@ class PortalAccounts:
             raise ValueError("Approval has expired.")
 
         for approval in self._approvals.values():
-            prior = approval.grant
-            if kind == prior.kind == "staff":
-                # Ending a practice assignment never remaps the employee's login.
-                if (approval.actor == actor) != (prior.subject == subject):
-                    raise ValueError("Conflicting staff identity.")
-            if approval.actor != actor or prior.practice != practice or kind != prior.kind:
+            if not approval.matches_scope(actor, practice, kind, subject):
                 continue
-            same_request = request_id is not None and approval.request_id == request_id
-            same_account = prior.subject == subject and prior.site == site
+            prior = approval.grant
+            same_account = (prior.subject, prior.site) == (subject, site)
             active = self._active(prior, now)
-            if same_request or (same_account and approval.evidence == evidence):
-                if (active and same_account and approval.request_id == request_id
-                        and approval.evidence == evidence and prior.operations == rights
-                        and prior.expires_at == end):
-                    return prior
-                raise ValueError("A prior decision cannot be changed by retrying.")
+            if approval.is_replay(active=active, same_account=same_account, request_id=request_id,
+                                  evidence=evidence, rights=rights, end=end):
+                return prior
             if active and (same_account or relationship == prior.relationship == "self"):
                 raise ValueError("Review the existing approval before changing it.")
 

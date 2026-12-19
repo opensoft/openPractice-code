@@ -255,6 +255,16 @@ class AccountTests(TestCase):
                 action()
         self.assertEqual(len(self.store.sign_in("parent", verified=True).my_accounts()), 1)
 
+    def test_one_permitted_operation_cannot_mask_an_unauthorized_operation(self):
+        request, = self.login.register_family("north", "batch", self.family[:1])
+        with self.assertRaises(ValueError):
+            self.approve(request, "p1", operations={"view", "manage_coverage"})
+        with self.assertRaises(ValueError):
+            self.store.add_login("parent", "north", "staff", "employee-1",
+                                 evidence="assignment", operations={"review", "pay"})
+        self.assertEqual(self.login.my_accounts(), ())
+        self.assertIn("staff", self.login.add_choices())
+
     def test_validation_prevents_assignment_without_trusted_review(self):
         request, = self.login.register_family("north", "batch", self.family[:1])
         for forms in ([], [self.family[0], Member("form-5", "self")], [self.family[1]] * 2):

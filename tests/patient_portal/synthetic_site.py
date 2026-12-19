@@ -92,10 +92,12 @@ class Site:
     @contextmanager
     def command(self):
         with self.connection() as db:
-            service = Portal(db, lambda: self.now, lambda *args: self.sent.append(args),
+            deliveries = []
+            service = Portal(db, lambda: self.now, lambda *args: deliveries.append(args),
                              registry_email=self.registry_email)
             with service.command() as portal:
                 yield portal
+            self.sent.extend(deliveries)
 
     def call(self, method, *args, **kwargs):
         with self.command() as api:

@@ -3,13 +3,15 @@
 from datetime import datetime
 from importlib import import_module
 from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import open_practice
 import open_practice.registry as registry
-from open_practice.patient_portal.workflows import Held, SlotTaken
+from open_practice.patient_portal.workflows import Held, Portal, SlotTaken
+from synthetic_site import STAFF, Site
 
 
 with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock()}):
@@ -32,8 +34,10 @@ class DeskBooking(TestCase):
         self.enterContext(patch.object(owner, "frappe", self.api))
         self.enterContext(patch.object(owner.desk, "enabled", return_value=True))
         self.activity = self.enterContext(patch.object(owner.lifecycle, "allows_activity", return_value=True))
-        self.providers = self.enterContext(patch.object(owner.sessions, "_clinicians",
-                                                       return_value=[{"label": "Example Clinician"}]))
+        self.clinicians = owner.sessions._clinicians
+        self.providers = self.enterContext(patch.object(owner.sessions, "_clinicians", return_value=[
+            {"provider_id": "person", "label": "Example Clinician", "raw_label": "Example Clinician"},
+        ]))
         self.locations = self.enterContext(patch.object(owner.sessions, "_location_rows",
                                                        return_value=[Record(location_id="clinic", label="West")]))
         self.db = Mock(practice="practice")
@@ -94,10 +98,13 @@ class DeskBooking(TestCase):
         self.check()
 
     def test_never_adopt_an_existing_desk_record_or_retire_on_save_failure(self):
-        with patch.object(owner.desk, "save_session_booking", return_value="staff-appointment"), \
+        later = dict(self.offer, starts=self.offer["starts"] + 900, ends=self.offer["ends"] + 900)
+        with patch.object(owner.desk, "save_session_booking", return_value="staff-appointment") as save, \
+                patch.object(owner.desk, "_one", return_value=self.row), \
                 patch.object(self.schedule, "retire") as retire:
             with self.assertRaises(Held):
-                self.schedule.save(self.patient, "thread", self.offer, self.visit)
+                self.schedule.save(self.patient, "thread", later, self.visit)
+            save.assert_called_once()
             retire.assert_not_called()
             self.db.bind.assert_not_called()
 
@@ -184,3 +191,184 @@ class DeskBooking(TestCase):
             self.api.db.get_values.return_value = [Record(self.row, **{field: "different"})]
             self.schedule.reconcile(self.patient, 103)
         self.db.bind.assert_called_once()
+
+    def test_capacity_list_batches_days_and_rechecks_under_write_lock(self):
+        self.schedule.publications["other"] = self.schedule.publications["s"]
+        later = dict(self.offer, id="other", starts=self.offer["starts"] + 900, ends=self.offer["ends"] + 900)
+        other_day = dict(later, id="tomorrow", starts=later["starts"] + 86400, ends=later["ends"] + 86400)
+        self.schedule.publications["tomorrow"] = self.schedule.publications["s"]
+        targets = {"": None, "thread": "original-slot"}
+        choices = self.schedule.choices(self.patient, [self.offer, later, other_day], targets)
+        self.assertEqual(choices[""], [self.offer, later, other_day])
+        self.assertEqual(choices["thread"], choices[""])
+        self.assertEqual(self.api.db.get_values.call_count, 2)
+        self.assertEqual(self.activity.call_count, 2)
+        self.assertEqual(self.providers.call_count, 2)  # One selected lock and one display roster.
+        self.assertEqual(self.locations.call_count, 1)
+        self.api.db.get_values.return_value = [self.row]
+        with self.assertRaises(SlotTaken):
+            self.check()
+        self.assertEqual(self.api.db.get_values.call_count, 3)
+        self.assertEqual(self.providers.call_count, 3)
+        self.providers.assert_called_with("practice", selected="person")
+
+    def test_publication_uses_provider_id_even_for_matching_labels(self):
+        self.providers.return_value = [{"provider_id": "different", "label": "Example Clinician"}]
+        with self.assertRaises(Held):
+            self.check()
+        self.providers.return_value = [{"provider_id": "person", "label": "Example Clinician"}]
+        self.api.db.get_values.return_value = [Record(self.row, registry_provider="other", registry_patient="bob")]
+        self.check()
+
+    def test_namesakes_use_distinct_patient_labels_and_locked_provider_ids(self):
+        self.schedule.publications["other"] = owner.Publication("second", "clinic", "in-person")
+        self.schedule.publications["third"] = owner.Publication("unique", "clinic", "in-person")
+        self.api.db.sql.return_value = [
+            SimpleNamespace(provider_id=key, legal_name_json='{"single":"'+name+'"}')
+            for key, name in (("second", "Example Clinician"), ("person", "Example Clinician"), ("unique", "Dr West"))
+        ]
+        offers = [self.offer, dict(self.offer, id="other", clinician="Example Clinician (second)"),
+                  dict(self.offer, id="third", clinician="Dr West")]
+        with patch.object(owner.sessions, "_clinicians", self.clinicians), \
+                patch.object(owner.desk, "_one", return_value=self.row):
+            displayed = self.schedule.choices(self.patient, offers, {"": None})[""]
+            self.assertEqual([row["clinician"] for row in displayed], [
+                "Example Clinician (clinician 1)", "Example Clinician (clinician 2)", "Dr West",
+            ])
+            self.schedule.verify(self.patient, self.visit)
+            self.assertEqual(self.visit["clinician"], displayed[0]["clinician"])
+            self.assertEqual(offers[1]["clinician"], "Example Clinician (second)")
+            self.schedule.available(self.patient, offers[1], "", override=False)
+            query, params = self.api.db.sql.call_args.args
+            self.assertIn("FOR UPDATE", query)
+            self.assertEqual(params["selected"], "second")
+            self.api.db.sql.return_value = self.api.db.sql.return_value[1:]
+            with self.assertRaises(Held):
+                self.schedule.available(self.patient, offers[1], "", override=False)
+
+    def test_same_minute_move_saves_before_retiring_only_the_verified_source(self):
+        self.schedule.publications["other"] = owner.Publication("second", "clinic", "in-person")
+        replacement = dict(self.offer, id="other", clinician="Dr West")
+        self.providers.return_value = [{"provider_id": "second", "label": "Dr West", "raw_label": "Dr West"}]
+        self.api.db.get_values.return_value = [self.row]
+        self.api.session.user = "synthetic"
+        saved = []
+        def insert(table, reference, **values):
+            self.assertEqual(values["registry_provider"], "second")
+            self.api.db.set_value.assert_not_called()
+            self.db.bind.assert_not_called()
+            saved.append(reference)
+
+        with patch.object(owner.desk, "frappe", self.api), patch.object(owner.desk, "_one", return_value=self.row), \
+                patch.object(owner.desk, "_insert", side_effect=insert):
+            self.schedule.available(self.patient, replacement, "thread", override=False)
+            self.schedule.save(self.patient, "thread", replacement, self.visit)
+        self.assertEqual(len(saved), 1)
+        self.db.bind.assert_called_once_with("thread", saved[0])
+        self.assertEqual(self.api.db.set_value.call_args.args[1], "original")
+        self.assertEqual(self.api.db.set_value.call_args.args[2]["stage"], "cancelled")
+
+    def test_same_minute_move_cannot_exclude_another_occurrence_or_checked_in_source(self):
+        self.schedule.publications["other"] = owner.Publication("second", "clinic", "in-person")
+        replacement = dict(self.offer, id="other", clinician="Dr West")
+        other = Record(self.row, name="another", registry_provider="second")
+        with patch.object(owner.desk, "frappe", self.api), patch.object(owner.desk, "_insert") as insert, \
+                patch.object(owner.desk, "_one", side_effect=[self.row, other]) as read:
+            self.api.db.get_values.return_value = [self.row, other]
+            with self.assertRaises(Held):
+                self.schedule.save(self.patient, "thread", replacement, self.visit)
+            read.side_effect = None
+            read.return_value = Record(self.row, stage="available", events='[{"stage":"available"}]')
+            with self.assertRaises(Held):
+                self.schedule.save(self.patient, "thread", replacement, self.visit)
+            insert.assert_not_called()
+            self.api.db.set_value.assert_not_called()
+            self.db.bind.assert_not_called()
+
+    def test_pending_cancellation_superseded_once_on_desk_progression(self):
+        for first in ("visits", "staff", "retry"):
+            with self.subTest(first=first), TemporaryDirectory() as root:
+                site = Site(root)
+                site.change("DELETE FROM visits WHERE id='history'")
+                epoch = site.enroll()
+                _, key = site.call("book", epoch, "one", "first")
+                self.assertEqual(site.call("cancel", epoch, "review", key, 1), ("pending", key))
+                self.db.practice = self.api.conf["open_practice_portal_schedule"] = "A"
+                self.row.update(registry_patient="a", stage="available",
+                                events='[{"stage":"scheduled"},{"stage":"available"}]')
+                with site.connection() as db, patch.object(owner.desk, "_one", return_value=self.row), \
+                        patch.object(self.schedule, "_booking", return_value={
+                            "registry_patient": "a", "registry_provider": "person", "registry_practice": "practice",
+                        }):
+                    # Installed reads yield mutable rows. Keep the transactional SQL real.
+                    db.row_factory = lambda cur, row: Record(zip((col[0] for col in cur.description), row))
+                    self.db.execute.side_effect = db.execute
+                    portal = Portal(db, lambda: site.now, None, registry_email=None, schedule=self.schedule)
+                    with portal.command():
+                        if first == "visits":
+                            visit, = portal.visits(epoch)
+                            self.assertEqual((visit["state"], visit["eligible"]), ("available", 0))
+                        elif first == "staff":
+                            self.assertFalse(list(portal.staff_visits(STAFF, "a")))
+                        else:
+                            self.assertEqual(portal.cancel(epoch, "review", key, 1), ("superseded", key))
+                    with portal.command():
+                        self.assertEqual(portal.cancel(epoch, "review", key, 1), ("superseded", key))
+                        self.assertFalse(list(portal.staff_visits(STAFF, "a")))
+                        visit, = portal.visits(epoch)
+                        self.assertEqual(visit["version"], 2)
+                    events = db.execute("SELECT actor,patient,action FROM audit WHERE outcome='superseded'").fetchall()
+                    self.assertEqual(events, [dict(actor="schedule", patient="a", action="cancel")])
+                    self.assertFalse(db.execute("SELECT * FROM cancellations").fetchall())
+
+
+class BookingChoices(TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        self.site = Site(root)
+        self.epoch = self.site.enroll()
+
+    def test_pending_stays_reviewable_at_start(self):
+        _, key = self.site.call("book", self.epoch, "one", "first")
+        self.site.call("cancel", self.epoch, "cancel", key, 1)
+        self.site.now += 2 * 86400
+        with self.site.command() as api:
+            pending, = api.staff_visits(STAFF, "a")
+            self.assertEqual((pending["thread"], pending["state"]), (key, "pending"))
+            api.resolve_cancel(STAFF, "a", key, version=1, approve=True)
+        self.assertEqual(self.site.call("cancel", self.epoch, "cancel", key, 1), ("cancelled", key))
+        self.assertEqual(self.site.count("cancellations"), 1)
+
+    def test_same_time_move_only_excludes_own_occurrence(self):
+        _, key = self.site.call("book", self.epoch, "one", "first")
+        with self.site.command() as api:
+            choices = api.booking_choices(self.epoch, api.visits(self.epoch))
+            self.assertNotIn("remote", [s["id"] for s in choices[""]])
+            self.assertNotIn("first", [s["id"] for s in choices[key]])
+            self.assertIn("remote", [s["id"] for s in choices[key]])
+            api.staff_book("lead", "b", "exception", "remote", reason="approved_extra_capacity")
+            current = api.booking_choices(self.epoch, api.visits(self.epoch))
+            self.assertNotIn("remote", [s["id"] for s in current[key]])
+        with self.assertRaises(SlotTaken):
+            self.site.call("book", self.epoch, "move", "remote", thread=key, version=1, target_revision=1)
+
+    def test_changed_publication_fails_before_booking_or_move(self):
+        self.site.change("UPDATE slots SET location='New address' WHERE id='second'")
+        with self.assertRaises(SlotTaken):
+            self.site.call("book", self.epoch, "new", "second", target_revision=1)
+        _, key = self.site.call("book", self.epoch, "one", "first", target_revision=1)
+        move = dict(thread=key, version=1, target_revision=1)
+        with self.assertRaises(SlotTaken):
+            self.site.call("book", self.epoch, "move", "second", **move)
+        self.assertEqual(self.site.call("visits", self.epoch)[1]["id"], "first")
+        self.assertEqual(self.site.count("history"), 1)
+        updated = dict(move, target_revision=2)
+        for _ in range(2):
+            self.assertEqual(self.site.call("book", self.epoch, "move", "second", **updated), ("confirmed", key))
+        with self.assertRaises(Held):
+            self.site.call("book", self.epoch, "move", "second", **move)
+        self.site.call("cancel", self.epoch, "cancel", key, 2)
+        self.assertEqual(self.site.call("book", self.epoch, "move", "second", **updated), ("changed", key))
+        self.assertEqual(self.site.call("book", self.epoch, "one", "first", target_revision=1), ("changed", key))
+        self.assertEqual(self.site.count("history"), 2)
+        self.assertEqual(self.site.count("cancellations"), 1)

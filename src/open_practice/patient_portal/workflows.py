@@ -36,7 +36,7 @@ CREATE TABLE money(id TEXT PRIMARY KEY, patient TEXT, amount INTEGER, explanatio
 CREATE TABLE documents(id TEXT PRIMARY KEY, bill TEXT, version INTEGER,
  kind TEXT, body TEXT, issued INTEGER, current INTEGER, single_patient INTEGER);
 CREATE TABLE checkout(id TEXT PRIMARY KEY, bill TEXT, version INTEGER, amount INTEGER,
- account TEXT, UNIQUE(bill,version));
+ account TEXT, held_event TEXT UNIQUE, held_at INTEGER, UNIQUE(bill,version));
 CREATE TABLE paid(checkout TEXT PRIMARY KEY, event TEXT UNIQUE, receipt TEXT UNIQUE, at INTEGER);
 CREATE TABLE links(secret TEXT PRIMARY KEY, id TEXT UNIQUE, patient TEXT, purpose TEXT,
  target TEXT, version TEXT, destination TEXT, expires INTEGER, revoked INTEGER);
@@ -58,7 +58,7 @@ WHEN NEW.version=OLD.version AND (
  NOT (NEW.amount=0 AND EXISTS(SELECT 1 FROM checkout c JOIN paid p ON c.id=p.checkout
  WHERE c.bill=NEW.id AND c.version=NEW.version))))
 BEGIN UPDATE money SET version=version+1 WHERE id=NEW.id; END;
-CREATE TRIGGER revise_task AFTER UPDATE OF instructions,starts,ends,location,clinician ON slots
+CREATE TRIGGER revise_task AFTER UPDATE OF instructions,starts,ends,location,clinician,zone ON slots
 WHEN NEW.revision<=OLD.revision
 BEGIN UPDATE slots SET revision=OLD.revision+1 WHERE id=NEW.id; END;
 CREATE TRIGGER task_floor BEFORE UPDATE OF revision ON slots WHEN NEW.revision<OLD.revision
@@ -93,7 +93,7 @@ CREATE TRIGGER stop_bill_change AFTER UPDATE OF readable,eligible,guest,version,
 BEGIN UPDATE links SET revoked=1 WHERE purpose='payment' AND target=NEW.id; END;
 CREATE TRIGGER stop_visit_change AFTER UPDATE OF state,version,slot,eligible,patient ON visits
 BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target=NEW.id; END;
-CREATE TRIGGER stop_instruction_change AFTER UPDATE OF instructions,revision,starts,ends,location,clinician ON slots
+CREATE TRIGGER stop_instruction_change AFTER UPDATE OF instructions,revision,starts,ends,location,clinician,zone ON slots
 BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target IN (SELECT id FROM visits WHERE slot=NEW.id); END;
 """
 
@@ -108,6 +108,12 @@ class InvitationUnavailable(Held):
 
 class ContactRestricted(Exception):
     """The registry confirmed that this channel has no permitted destination."""
+
+
+class _StaleConfirmation(Held):
+    def __init__(self, checkout, event):
+        super().__init__()
+        self.checkout, self.event = checkout, event
 
 
 class _ContactChanged(Held):
@@ -163,6 +169,14 @@ class Portal:
             self.db.execute("SAVEPOINT portal_request")
             try:
                 yield self
+            except _StaleConfirmation as stale:
+                # Retain only the verified evidence for owner reconciliation.
+                # Never attribute the old payment to a new responsible party.
+                self.db.execute("ROLLBACK TO portal_request")
+                self.sql("UPDATE checkout SET held_event=?,held_at=? WHERE id=? AND held_event IS NULL",
+                         stale.event, self.now, stale.checkout)
+                self.db.commit()
+                raise Held() from None
             except _ContactChanged as changed:
                 # Discard all effects of the denied request, then retain only
                 # the observed contact revocation under the same write lock.
@@ -221,11 +235,16 @@ class Portal:
         return p
 
     def roster(self, actor):
-        return self.sql("SELECT p.id,p.display,coalesce((SELECT CASE WHEN state IN "
-                        "('sent','preview','confirmed') AND expires<=? THEN 'expired' ELSE state END FROM invites WHERE patient=p.id "
-                        "ORDER BY rowid DESC LIMIT 1),'none') AS state FROM people p JOIN grants g "
-                        "ON g.office=p.office AND g.practice=p.practice WHERE g.actor=? "
-                        "AND g.capability='invite' AND p.active=1 ORDER BY p.id", self.now, actor).fetchall()
+        return self.sql(
+            "SELECT p.id,p.display,CASE WHEN EXISTS(SELECT 1 FROM grants g WHERE g.actor=? "
+            "AND g.practice=p.practice AND g.office=p.office AND g.capability='invite') "
+            "THEN coalesce((SELECT CASE WHEN state IN ('sent','preview','confirmed') AND expires<=? "
+            "THEN 'expired' ELSE state END FROM invites WHERE patient=p.id ORDER BY rowid DESC LIMIT 1),"
+            "'none') END AS state FROM people p WHERE p.active=1 AND EXISTS(SELECT 1 FROM grants g "
+            "WHERE g.actor=? AND g.practice=p.practice AND g.office=p.office "
+            "AND g.capability IN ('invite','schedule','assist','verify','revoke','issue_visit','issue_payment')) "
+            "ORDER BY p.id", actor, self.now, actor,
+        ).fetchall()
 
     def outstanding(self, actor, patient):
         self.staff(actor, patient, "revoke")
@@ -372,7 +391,7 @@ class Portal:
         for row in self.sql("SELECT id FROM visits WHERE patient=? AND eligible=1 AND state IN "
                             "('confirmed','pending')", patient):
             visit = self._visit(patient, row["id"])
-            if visit["eligible"] and visit["starts"] > self.now:
+            if visit["eligible"] and (visit["state"] == "pending" or visit["starts"] > self.now):
                 yield visit
 
     def _visit(self, patient, key):
@@ -381,7 +400,7 @@ class Portal:
                          "JOIN slots s ON s.id=v.slot WHERE v.id=? AND v.patient=? "
                          "AND s.practice=? AND s.office=?", key, patient, p["practice"], p["office"])
         if self.schedule:
-            self.schedule.verify(p, visit)
+            self.schedule.verify(p, visit, now=self.now)
         return visit
 
     def calendar(self, epoch, key):
@@ -395,42 +414,72 @@ class Portal:
             location=row["location"], issued_at=datetime.fromtimestamp(self.now, timezone.utc),
         )
 
+    def _published(self, p, slot=None):
+        # Installed publications identify providers through the native roster.
+        # Only the standalone fixture uses a clinician label as its local key.
+        return self.sql(
+            "SELECT s.* FROM slots s WHERE s.practice=? AND s.office=? AND s.enabled=1 "
+            "AND s.starts>? AND s.cutoff>? AND s.ends>s.starts AND (? IS NULL OR s.id=?) "
+            "AND (?=1 OR EXISTS(SELECT 1 FROM clinicians c WHERE c.practice=s.practice "
+            "AND c.clinician=s.clinician AND c.enabled=1 AND c.human=1 AND c.designated=1)) "
+            "ORDER BY s.starts,s.id",
+            p["practice"], p["office"], self.now, self.now, slot, slot, int(self.schedule is not None),
+        ).fetchall()
+
     def _offering(self, p, slot, exclude, *, override=False):
-        s = self.one("SELECT s.* FROM slots s JOIN clinicians c ON c.practice=s.practice "
-                     "AND c.clinician=s.clinician WHERE s.id=? AND s.practice=? AND s.office=? "
-                     "AND s.enabled=1 AND c.enabled=1 AND c.human=1 AND c.designated=1 "
-                     "AND s.starts>? AND s.cutoff>? AND s.ends>s.starts",
-                     slot, p["practice"], p["office"], self.now, self.now)
-        conflicts = self.sql("SELECT v.patient FROM visits v JOIN slots s ON s.id=v.slot "
-                             "WHERE v.id<>? AND v.state IN ('confirmed','pending') AND s.practice=? "
-                             "AND s.starts<? AND s.ends>? AND (s.clinician=? OR v.patient=?)",
-                             exclude, p["practice"], s["ends"], s["starts"], s["clinician"], p["id"]).fetchall()
-        if conflicts and not (override and all(c[0] != p["id"] for c in conflicts)):
-            raise SlotTaken()
+        require(slot)
+        rows = self._published(p, slot)
+        require(len(rows) == 1)
+        s, = rows
         if self.schedule:
             self.schedule.available(p, s, exclude, override=override)
+        else:
+            conflicts = self.sql("SELECT v.patient FROM visits v JOIN slots s ON s.id=v.slot "
+                                 "WHERE v.id<>? AND v.state IN ('confirmed','pending') AND s.practice=? "
+                                 "AND s.starts<? AND s.ends>? AND (s.clinician=? OR v.patient=?)",
+                                 exclude, p["practice"], s["ends"], s["starts"], s["clinician"], p["id"]).fetchall()
+            if conflicts and not (override and all(c[0] != p["id"] for c in conflicts)):
+                raise SlotTaken()
         return s
 
-    def offerings(self, epoch):
+    def booking_choices(self, epoch, visits):
+        """Project new bookings and all eligible moves together. Never reuse this read for a write."""
         p = self.bound(epoch)
-        rows = []
-        for row in self.sql("SELECT id FROM slots WHERE practice=? AND office=? ORDER BY starts,id",
-                            p["practice"], p["office"]):
-            try:
-                rows.append(self._offering(p, row[0], ""))
-            except Held:
-                continue
-        return rows
+        targets = {"": None}
+        for visit in visits:
+            if (visit["eligible"] and visit["state"] == "confirmed" and visit["enabled"]
+                    and visit["starts"] > self.now and visit["cutoff"] > self.now):
+                targets[visit["thread"]] = visit["id"]
+        offers = self._published(p)
+        if self.schedule:
+            return self.schedule.choices(p, offers, targets)
+        reservations = self.sql(
+            "SELECT v.id AS thread,v.patient,s.clinician,s.starts,s.ends FROM visits v "
+            "JOIN slots s ON s.id=v.slot WHERE v.state IN ('confirmed','pending') AND s.practice=? AND s.ends>?",
+            p["practice"], self.now,
+        ).fetchall()
+        choices = {key: [] for key in targets}
+        for offer in offers:
+            conflicts = {r["thread"] for r in reservations
+                         if (r["patient"] == p["id"] or r["clinician"] == offer["clinician"])
+                         and r["starts"] < offer["ends"] and r["ends"] > offer["starts"]}
+            for thread, previous in targets.items():
+                if previous != offer["id"] and not conflicts - {thread}:
+                    choices[thread].append(offer)
+        return choices
 
-    def book(self, epoch, nonce, slot, *, thread="", version=0):
-        return self._reserve(self.bound(epoch), nonce, slot, thread, version, "patient", "")
+    def offerings(self, epoch):
+        return self.booking_choices(epoch, ())[""]
 
-    def staff_book(self, actor, patient, nonce, slot, *, reason=""):
+    def book(self, epoch, nonce, slot, *, thread="", version=0, target_revision=None):
+        return self._reserve(self.bound(epoch), nonce, slot, thread, version, "patient", "", target_revision)
+
+    def staff_book(self, actor, patient, nonce, slot, *, reason="", target_revision=None):
         p = self.staff(actor, patient, "schedule")
         if reason:
             self.staff(actor, patient, "override")
             require(reason == "approved_extra_capacity")
-        return self._reserve(p, nonce, slot, "", 0, actor, reason)
+        return self._reserve(p, nonce, slot, "", 0, actor, reason, target_revision)
 
     def _retry(self, p, nonce, action):
         require(isinstance(nonce, str) and 1 <= len(nonce) <= 150)
@@ -439,11 +488,20 @@ class Portal:
             require(row["action"] == action)
             return row["outcome"], row["visit"]
 
-    def _reserve(self, p, nonce, slot, thread, version, actor, reason):
+    def _reserve(self, p, nonce, slot, thread, version, actor, reason, target_revision):
         patient = p["id"]
-        action = repr(("reserve", slot, thread, version, actor, reason))
+        intent = ("reserve", slot, thread, version, actor, reason)
+        if target_revision is not None:
+            require(type(target_revision) is int)
+            intent += (target_revision,)
+        action = repr(intent)
         result = self._retry(patient, nonce, action)
         if result:
+            current = self._visit(patient, result[1])
+            if (not current["eligible"] or current["state"] != "confirmed" or current["id"] != slot
+                    or current["version"] != (version + 1 if thread else 1)
+                    or (target_revision is not None and current["revision"] != target_revision)):
+                return "changed", result[1]
             return result
         previous = self._visit(patient, thread) if thread else None
         if previous:
@@ -451,6 +509,8 @@ class Portal:
                     and previous["version"] == version and previous["cutoff"] > self.now
                     and previous["enabled"] and previous["id"] != slot)
         offer = self._offering(p, slot, thread, override=bool(reason))
+        if target_revision is not None and offer["revision"] != target_revision:
+            raise SlotTaken()
         if previous:
             self.sql("UPDATE visits SET slot=?,version=version+1 WHERE id=?", slot, thread)
         else:
@@ -468,6 +528,10 @@ class Portal:
         action = repr(("cancel", thread, version))
         retry = self._retry(patient, nonce, action)
         if retry:
+            if self.schedule and retry[0] == "pending":
+                # A check-in can supersede this request before any other read.
+                self._visit(patient, thread)
+                return self._retry(patient, nonce, action)
             return retry
         old = self._visit(patient, thread)
         require(old["eligible"] and old["version"] == version and old["state"] == "confirmed"
@@ -506,6 +570,7 @@ class Portal:
     def balances(self, epoch):
         patient = self.bound(epoch)["id"]
         return self.sql("SELECT m.id,m.amount,m.explanation,m.version,m.eligible,"
+                        "EXISTS(SELECT 1 FROM checkout WHERE bill=m.id AND held_event IS NOT NULL) AS held,"
                         "EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id AND c.version=m.version "
                         "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS pending FROM money m "
                         "WHERE patient=? AND readable=1 AND amount>=0 ORDER BY id", patient).fetchall()
@@ -534,15 +599,19 @@ class Portal:
         require(row["version"] == version)
         return self._checkout(p, row, "patient")
 
+    def _require_payable(self, key):
+        require(not self.sql("SELECT 1 FROM checkout WHERE bill=? AND held_event IS NOT NULL", key).fetchone())
+
     def _checkout(self, p, row, actor):
         require(row["amount"] > 0 and row["eligible"] and p["account"])
         key = row["id"]
+        self._require_payable(key)
         prior = self.sql("SELECT * FROM checkout WHERE bill=? AND version=?", key, row["version"]).fetchone()
         if prior:
             require(prior["amount"] == row["amount"] and prior["account"] == p["account"])
             return prior["id"]
         code = opaque()
-        self.sql("INSERT INTO checkout VALUES(?,?,?,?,?)", code, key, row["version"],
+        self.sql("INSERT INTO checkout(id,bill,version,amount,account) VALUES(?,?,?,?,?)", code, key, row["version"],
                  row["amount"], p["account"])
         self.audit(actor, p["id"], "checkout", "pending")
         return code
@@ -554,12 +623,17 @@ class Portal:
                 and account == row["account"] and isinstance(event, str) and 0 < len(event) <= 150)
         existing = self.sql("SELECT * FROM paid WHERE checkout=? OR event=?", checkout, event).fetchall()
         if existing:
-            require(len(existing) == 1 and existing[0]["checkout"] == checkout)
+            require(len(existing) == 1 and existing[0]["checkout"] == checkout
+                    and existing[0]["event"] == event)
             return existing[0]["receipt"]
-        bill = self.one("SELECT m.* FROM money m JOIN people p ON m.patient=p.id "
+        require(not self.sql("SELECT 1 FROM checkout WHERE held_event=?", event).fetchone())
+        self._require_payable(row["bill"])
+        bill = self.sql("SELECT m.* FROM money m JOIN people p ON m.patient=p.id "
                         "JOIN practices s ON s.id=p.practice WHERE m.id=? AND m.amount=? "
                         "AND m.version=? AND m.readable=1 AND m.eligible=1 AND p.active=1 AND s.account=?",
-                        row["bill"], amount, row["version"], account)
+                        row["bill"], amount, row["version"], account).fetchone()
+        if not bill:
+            raise _StaleConfirmation(checkout, event)
         receipt = opaque()
         self.sql("INSERT INTO paid VALUES(?,?,?,?)", checkout, event, receipt, self.now)
         self.sql("UPDATE money SET amount=0 WHERE id=?", row["bill"])
@@ -576,6 +650,7 @@ class Portal:
             return v, instruction_version(v)
         require(purpose == "payment")
         row = self._bill(p["id"], target)
+        self._require_payable(target)
         require(row["guest"] and row["eligible"])
         return row, str(row["version"])
 

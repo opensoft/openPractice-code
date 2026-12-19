@@ -46,6 +46,52 @@ class AppointmentFeedback(TestCase):
             markup = Screen(api, self.user, "synthetic").handle(dict(guard="synthetic", op=op, **args))
         return Summary(markup)
 
+    def test_schedule_only_roster_can_resolve_without_invitation_details(self):
+        self.view("cancel", nonce="request", thread=self.thread, version="1")
+        with self.site.command() as api:
+            screen = Screen(api, Context("staff", actor="lead"), "synthetic")
+            home = screen.handle({})
+            self.assertEqual(home.count("Alice Test"), 1)
+            self.assertNotIn("Dawn Example", home)
+            self.assertNotIn("Carol Test", home)
+            detail = screen.handle(dict(guard="synthetic", op="detail", patient="a"))
+            for text in ("Invitation", "Invite to portal", "Revoke access", "Activate access"):
+                self.assertNotIn(text, detail)
+            self.assertIn("Approve cancellation", detail)
+            screen.handle(dict(guard="synthetic", op="approve", patient="a", thread=self.thread, version="1"))
+        self.assertEqual(self.site.count("cancellations"), 1)
+
+    def test_move_offers_exclude_only_the_original_visit(self):
+        page = self.view().markup
+        self.assertRegex(page, r">Move to [^<]+Video visit<")
+        self.assertNotRegex(page, r">Book [^<]+Video visit<")
+        self.assertIn('name="target_revision" value="2"', page)
+        self.assertNotRegex(page, r">Move to [^<]+West clinic<")
+
+    def test_changed_offer_cannot_book_or_replace_a_visit(self):
+        self.site.change("UPDATE slots SET location='Other clinic' WHERE id='second'")
+        for thread, version in (("", "0"), (self.thread, "1")):
+            summary = self.view("book", thread=thread, nonce="stale", slot="second",
+                                version=version, target_revision="2")
+            self.assertIn("no longer available", " ".join(summary.result))
+            self.assertIn("West clinic", " ".join(summary.next))
+        self.assertEqual(self.site.count("history"), 1)
+        self.view("book", thread=self.thread, nonce="fresh", slot="second", version="1", target_revision="3")
+        self.assertEqual(self.site.count("history"), 2)
+
+    def test_booking_replay_after_move_then_cancellation_shows_no_false_confirmation(self):
+        first = dict(nonce="new", slot="second", thread="", version="0", target_revision="2")
+        self.view("book", **first)
+        with self.site.connection() as db:
+            thread = db.execute("SELECT id FROM visits WHERE slot='second'").fetchone()[0]
+        move = dict(nonce="move", slot="extra", thread=thread, version="1", target_revision="1")
+        self.view("book", **move)
+        self.assertIn("already processed", " ".join(self.view("book", **first).result))
+        self.view("cancel", thread=thread, nonce="stop", version="2")
+        self.assertIn("already processed", " ".join(self.view("book", **move).result))
+        self.assertEqual(self.site.count("history"), 3)
+        self.assertEqual(self.site.count("cancellations"), 1)
+
     def test_summary_keeps_pending_visit_then_shows_next_confirmed(self):
         self.site.call("book", self.user.epoch, "later", "second")
         first = " ".join(self.view().next)
@@ -65,12 +111,12 @@ class AppointmentFeedback(TestCase):
 
     def test_competing_move_preserves_original_then_allows_another_time(self):
         self.site.call("staff_book", STAFF, "b", "competing", "second")
-        request = dict(nonce="move", slot="second", thread=self.thread, version="1")
+        request = dict(nonce="move", slot="second", target_revision="2", thread=self.thread, version="1")
         failed = self.view("book", **request)
         self.assertIn("still booked", " ".join(failed.result))
         self.assertIn("West clinic", " ".join(failed.next))
         self.assertEqual(self.site.count("history"), 2)
-        next_offer = dict(request, slot="extra", nonce="alternative")
+        next_offer = dict(request, slot="extra", target_revision="1", nonce="alternative")
         for _ in range(2):
             moved = self.view("book", **next_offer)
             self.assertIn("North clinic", " ".join(moved.next))
@@ -80,7 +126,7 @@ class AppointmentFeedback(TestCase):
 
     def test_competing_first_booking_makes_no_new_visit(self):
         self.site.call("staff_book", STAFF, "b", "competing", "second")
-        result = self.view("book", nonce="new", slot="second", thread="", version="0")
+        result = self.view("book", nonce="new", slot="second", target_revision="2", thread="", version="0")
         self.assertIn("no longer available", " ".join(result.result))
         self.assertNotIn("still booked", " ".join(result.result))
         self.assertEqual(self.site.count("visits"), 3)
@@ -90,7 +136,7 @@ class AppointmentFeedback(TestCase):
         self.site.call("resolve_cancel", STAFF, "a", self.thread, version=1, approve=True)
         self.site.call("staff_book", STAFF, "b", "competing", "second")
         with self.assertRaises(Held):
-            self.view("book", nonce="move", slot="second", thread=self.thread, version="1")
+            self.view("book", nonce="move", slot="second", target_revision="2", thread=self.thread, version="1")
         self.assertIn("No confirmed upcoming visit", " ".join(self.view().next))
 
     def test_earlier_approval_cannot_cancel_the_replacement(self):
@@ -109,7 +155,7 @@ class AppointmentFeedback(TestCase):
         staff("decline", version="1")
         if move:
             self.site.change("UPDATE slots SET review=1 WHERE id='second'")
-            self.view("book", nonce="move", slot="second", thread=self.thread, version="2")
+            self.view("book", nonce="move", slot="second", target_revision="2", thread=self.thread, version="2")
         version = "3" if move else "2"
         self.view("cancel", nonce="later", thread=self.thread, version=version)
         before = self.site.count("audit")
@@ -148,7 +194,7 @@ class AppointmentFeedback(TestCase):
         with self.site.connection() as db:
             self.assertEqual([row["actor"] for row in db.execute("SELECT actor FROM acknowledgments")],
                              ["guest"])
-        moved = self.view("book", nonce="move", slot="second", thread=self.thread, version="1")
+        moved = self.view("book", nonce="move", slot="second", target_revision="2", thread=self.thread, version="1")
         self.assertIn("Acknowledge arrival instructions", moved.markup)
         self.assertNotIn("Arrival instructions acknowledged", moved.markup)
 
@@ -173,3 +219,34 @@ class AppointmentFeedback(TestCase):
         pending = self.view().markup
         self.assertNotIn("visit-tasks-", pending)
         self.assertNotIn("Use entrance B", pending)
+
+    def test_staff_distinguishes_active_links_and_sees_current_instructions(self):
+        def detail():
+            with self.site.command() as api:
+                return Screen(api, Context("staff", actor=STAFF), "synthetic").handle(
+                    dict(guard="synthetic", op="detail", patient="a"))
+        self.site.change("INSERT INTO money VALUES('other','a',1175,'Other share',1,1,1,1)")
+        one, two = [self.site.call("issue", STAFF, "a", "payment", k) for k in ("a1", "other")]
+        self.site.change("UPDATE slots SET instructions='Use new entrance' WHERE id='first'")
+        page = detail()
+        self.assertIn("Use new entrance", page)
+        first, second = page.split("Balance 2")
+        self.assertIn("Your visit share", first)
+        self.assertIn(one, first)
+        self.assertNotIn(two, first)
+        self.assertIn("Other share", second)
+        self.assertIn(two, second)
+        self.site.call("revoke_link", STAFF, "a", one)
+        self.assertNotIn(one, detail())
+        self.assertIn(two, detail())
+        self.site.change("UPDATE slots SET instructions='' WHERE id='first'")
+        self.assertNotIn("Send arrival link", detail())
+        self.assertNotIn("Record assisted acknowledgment", detail())
+        self.site.now += 86400
+        self.assertNotIn("Revoke payment link", detail())
+
+    def test_offering_labels_escape_once(self):
+        self.site.change("UPDATE slots SET location='A & B' WHERE id='extra'")
+        page = self.view().markup
+        self.assertIn("A &amp; B", page)
+        self.assertNotIn("A &amp;amp; B", page)

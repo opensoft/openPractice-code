@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:registry_staff/patients/portal_invitation.dart';
 import 'package:registry_staff/registry_api.dart';
+import 'package:registry_staff/workspace.dart';
 
 http.Response reply(Record data) => http.Response.bytes(
   utf8.encode(
@@ -36,6 +37,145 @@ Widget view(
 );
 
 void main() {
+  Future<void> search(
+    WidgetTester tester,
+    List<String> lookups, {
+    bool canRead = true,
+    Completer<http.Response>? preview,
+  }) async {
+    Record patient(String id) => {
+      'patient_id': id,
+      'legal_name': {'single': 'Test $id'},
+      'active': true,
+    };
+
+    final api = RegistryApi(
+      MockClient((request) async {
+        final body = jsonDecode(request.body)['request'];
+        switch (request.url.path.split('.').last) {
+          case 'staff_contexts':
+            return reply({
+              'contexts': [
+                {
+                  'practice_id': 'practice',
+                  'office_id': 'office',
+                  'practice_label': 'Synthetic Practice',
+                  'office_label': 'Synthetic Office',
+                  'can_search': true,
+                  'can_read': canRead,
+                },
+              ],
+            });
+          case 'search_candidates':
+            return reply({
+              'items': [
+                patient('first'),
+                {
+                  ...patient('second'),
+                  'identity_group': {
+                    'group_id': 'linked',
+                    'members': [
+                      {...patient('second'), 'role_kind': 'patient'},
+                    ],
+                  },
+                },
+              ],
+            });
+          case 'read_patient':
+            return reply({
+              ...patient(body['patient_id'] as String),
+              'office_id': 'office',
+              'facts_as_of': '2026-12-01',
+              'birth_date': '1990-01-01',
+              'administrative_sex': 'unknown',
+              'contacts': {'phones': [], 'emails': [], 'addresses': []},
+              'coverages': [],
+            });
+          case 'invitation_v1':
+            if (body['action'] == 'preview') return preview!.future;
+            expect(body['action'], 'status');
+            lookups.add(body['patient_id'] as String);
+            if (!canRead) return http.Response('', 403);
+            return reply({'available': true, 'revision': 'r', 'state': 'none'});
+          default:
+            throw StateError('Unexpected registry request');
+        }
+      }),
+      'csrf',
+      portalInvitations: true,
+    );
+    tester.view.physicalSize = const Size(1200, 1500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RegistryWorkspace(api: api, goHome: () {}),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), 'Test');
+    await tester.enterText(fields.at(1), 'First');
+    await tester.enterText(fields.at(2), '1990-01-01');
+    await tester.tap(find.text('Search patients'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> openRecord(WidgetTester tester, String id) async {
+    await tester.tap(find.text('Test $id'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open patient record'));
+    await tester.pumpAndSettle();
+    expect(find.text('Contact and coverage'), findsOneWidget);
+  }
+
+  testWidgets('search-only staff never request invitation status', (
+    tester,
+  ) async {
+    final lookups = <String>[];
+    await search(tester, lookups, canRead: false);
+    expect(lookups, isEmpty);
+    expect(find.text('Test first'), findsOneWidget);
+    expect(find.text('Test second'), findsOneWidget);
+    expect(find.byType(PortalInvitation), findsNothing);
+  });
+
+  testWidgets('Back refreshes only the visited invitation in search', (
+    tester,
+  ) async {
+    final lookups = <String>[];
+    await search(tester, lookups);
+    expect(lookups, unorderedEquals(['first', 'second']));
+    for (final id in ['first', 'second', 'first']) {
+      await openRecord(tester, id);
+      lookups.clear();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(lookups, [id]);
+      expect(find.byType(PortalInvitation), findsNWidgets(2));
+    }
+  });
+
+  testWidgets('a denial after Back clears the replacement patient record', (
+    tester,
+  ) async {
+    final preview = Completer<http.Response>();
+    await search(tester, [], preview: preview);
+    await openRecord(tester, 'first');
+    await tester.tap(find.text('Invite to portal'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await openRecord(tester, 'second');
+    preview.complete(http.Response('', 403));
+    await tester.pumpAndSettle();
+    expect(find.text('Return home to sign in'), findsOneWidget);
+    expect(find.text('Test first'), findsNothing);
+    expect(find.text('Test second'), findsNothing);
+    expect(find.text('Contact and coverage'), findsNothing);
+  });
+
   testWidgets('standard registry build does not call the synthetic owner', (
     tester,
   ) async {

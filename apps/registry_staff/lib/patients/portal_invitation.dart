@@ -56,6 +56,8 @@ class _PortalInvitationState extends State<PortalInvitation> {
     final request = ++sequence;
     final api = widget.api;
     if (!api.portalInvitations) return;
+    // The workspace still owns the session after Back or list disposal.
+    final notifyAccessLost = widget.onAccessLost;
     setState(() {
       waiting = true;
       retry = false;
@@ -76,12 +78,11 @@ class _PortalInvitationState extends State<PortalInvitation> {
             : null;
       });
     } on RegistryFailure catch (failure) {
-      if (!mounted || widget.api != api) return;
       if (failure.accessLost) {
-        widget.onAccessLost(failure);
+        if (!mounted || widget.api == api) notifyAccessLost(failure);
         return;
       }
-      if (request != sequence) return;
+      if (!mounted || request != sequence) return;
       setState(() {
         result = null;
         waiting = false;

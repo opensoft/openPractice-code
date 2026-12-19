@@ -12,7 +12,11 @@ assert options in (["--installed-healthlinc"], ["--installed-healthlinc", "--pat
                    ["--no-healthlinc"], ["--idle"], ["--idle-default"], ["--delivery-timeout"])
 assert bench.startswith("openpractice-registry-t026-") and browser == bench.removesuffix("-bench") + "-browser"
 base = "/home/frappe/frappe-bench"
-env = {"PATH": os.environ.get("PATH", os.defpath), "DOCKER_HOST": os.environ["DOCKER_HOST"]}
+# Use the same Docker endpoint as the isolated host runner. A default
+# local socket has no DOCKER_HOST. Named contexts also need the config path.
+env = {key: os.environ[key] for key in (
+    "PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "XDG_RUNTIME_DIR",
+) if key in os.environ}
 
 
 def companion():

@@ -31,9 +31,13 @@ def money(cents):
     return f"{cents//100}.{cents%100:02}"
 
 
-def timing(row):
+def timing_label(row):
     date = datetime.fromtimestamp(row["starts"], ZoneInfo(row["zone"]))
-    return text(f"{date:%Y-%m-%d %H:%M} {row['zone']} · {row['clinician']} · {row['location']}")
+    return f"{date:%Y-%m-%d %H:%M} {row['zone']} · {row['clinician']} · {row['location']}"
+
+
+def timing(row):
+    return text(timing_label(row))
 
 
 def healthlinc_link(destination):
@@ -86,7 +90,7 @@ class Screen:
         button{{border:0;background:#075d5e;color:white;cursor:pointer}}a{{color:#074c76}}
         a[href="#practice-help"]{{display:inline-block;padding:.625rem 0}}
         label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
-        small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
+        fieldset{{min-width:0}}legend{{max-width:100%}}small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
         </style><body><small>OPENPRACTICE · SYNTHETIC ONLY</small>
         <main><h1>Practice visits</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
         <a href="#practice-help" autofocus aria-describedby="notice">Skip to practice help</a>
@@ -147,8 +151,10 @@ class Screen:
             require(rows)
         for row in rows:
             key = row["id"]
-            content += f'<section><h2>{text(row["display"])}</h2><p>Invitation · {text(row["state"])}</p>'
-            content += self.form("Invite to portal", "invite", patient=key)
+            content += f'<section><h2>{text(row["display"])}</h2>'
+            if row["state"] is not None:
+                content += f'<p>Invitation · {text(row["state"])}</p>'
+                content += self.form("Invite to portal", "invite", patient=key)
             if op != "detail":
                 content += self.form("Patient details", "detail", patient=key)
             else:
@@ -157,7 +163,7 @@ class Screen:
                     if attempt:
                         content += self.form("Revoke invitation", "revoke_invitation", patient=key, key=attempt)
                     content += self.form("Revoke access", "revoke", patient=key)
-                if self.allowed(key, "assist"):
+                if row["state"] is not None and self.allowed(key, "assist"):
                     content += self.form("Assist in person", "assist_invite", patient=key)
                 proof = self.prompt("Verification reference", "ticket")
                 proof += '<label><input type="checkbox" name="in_person" value="yes" required>Identity verified in person</label>'
@@ -177,29 +183,49 @@ class Screen:
     def staff_tasks(self, key):
         api = self.owner
         content = ""
-        if not any(self.allowed(key, cap) for cap in ("schedule", "assist", "issue_visit", "issue_payment")):
+        grants = {cap for cap in ("schedule", "assist", "issue_visit", "issue_payment")
+                  if self.allowed(key, cap)}
+        if not grants:
             return content
+        links = {(r["purpose"], r["target"]): r["id"] for r in api.sql(
+            "SELECT id,purpose,target FROM links WHERE patient=? AND revoked=0 AND expires>?", key, api.now
+        )}
+
+        def revoke(purpose, target):
+            ref = links.get((purpose, target))
+            if ref and "issue_"+purpose in grants:
+                return self.form("Revoke "+purpose+" link", "stop", ref=ref, patient=key)
+            return ""
+
         for item in api.staff_visits(self.ctx.actor, key):
             thread = item["thread"]
-            content += f"<p>{timing(item)}</p>"
-            if item["state"] == "pending" and self.allowed(key, "schedule"):
+            content += f'<fieldset><legend>{timing(item)}</legend>'
+            if item["state"] == "pending" and "schedule" in grants:
                 request = dict(patient=key, thread=thread, version=item["version"])
                 content += self.form("Approve cancellation", "approve", **request)
                 content += self.form("Decline cancellation", "decline", **request)
-            elif item["state"] == "confirmed":
-                if self.allowed(key, "issue_visit"):
+            elif item["state"] == "confirmed" and item["instructions"]:
+                if "issue_visit" in grants:
                     content += self.form("Send arrival link", "issue", purpose="visit", target=thread, patient=key)
-                if self.allowed(key, "assist"):
+                if "assist" in grants:
+                    content += f'<p>{text(item["instructions"])}</p>'
                     content += self.form("Record assisted acknowledgment", "assist", patient=key,
                                          thread=thread, version=instruction_version(item))
-        if self.allowed(key, "issue_payment"):
-            for bill in api.sql("SELECT id FROM money WHERE patient=? AND guest=1 AND eligible=1 "
-                                "AND readable=1 AND amount>0", key):
-                content += self.form("Send payment link", "issue", purpose="payment", target=bill[0], patient=key)
-        for row in api.sql("SELECT * FROM links WHERE patient=? AND revoked=0", key):
-            if not self.allowed(key, "issue_"+row["purpose"]):
-                continue
-            content += self.form("Revoke "+row["purpose"]+" link", "stop", ref=row["id"], patient=key)
+            content += revoke("visit", thread) + "</fieldset>"
+        if "issue_payment" in grants:
+            bills = api.sql("SELECT m.id,m.amount,m.explanation FROM money m WHERE m.patient=? AND m.guest=1 "
+                            "AND m.eligible=1 AND m.readable=1 AND NOT EXISTS(SELECT 1 FROM checkout c "
+                            "WHERE c.bill=m.id AND c.held_event IS NOT NULL) ORDER BY m.id", key)
+            for number, bill in enumerate(bills, 1):
+                stop = revoke("payment", bill["id"])
+                if not bill["amount"] and not stop:
+                    continue
+                content += (f'<fieldset><legend>Balance {number} \u00b7 {text(bill["explanation"])} '
+                            f'\u00b7 USD {money(bill["amount"])}</legend>')
+                if bill["amount"] > 0:
+                    content += self.form("Send payment link", "issue", purpose="payment",
+                                         target=bill["id"], patient=key)
+                content += stop + "</fieldset>"
         return content
 
     def patient(self, op, data):
@@ -225,18 +251,21 @@ class Screen:
         status = ""
         if op == "book":
             try:
-                api.book(epoch, data["nonce"], data["slot"], thread=data["thread"], version=int(data["version"]))
+                outcome, _ = api.book(epoch, data["nonce"], data["slot"], thread=data["thread"],
+                                      version=int(data["version"]), target_revision=int(data["target_revision"]))
             except SlotTaken:
                 status = "That time is no longer available."
                 if data["thread"]:
                     status += " Your original appointment is still booked."
                 status += " Choose another time or call scheduling."
             else:
-                status = "Appointment confirmed"
+                status = ("Appointment confirmed" if outcome == "confirmed" else
+                          "Request already processed. See Visits and history for the current status.")
         elif op == "cancel":
             state, _ = api.cancel(epoch, data["nonce"], data["thread"], int(data["version"]))
             status = {
                 "pending": "Cancellation pending staff review",
+                "superseded": "This visit has changed. The cancellation request is no longer pending.",
                 "cancelled": "Appointment cancelled",
                 "declined": "Cancellation declined. See Visits and history for the current status.",
             }[state]
@@ -255,7 +284,8 @@ class Screen:
 
     def patient_home(self, epoch):
         api = self.owner
-        visits, choices = api.visits(epoch), api.offerings(epoch)
+        visits = api.visits(epoch)
+        choices = api.booking_choices(epoch, visits)
         active = [v for v in visits if v["starts"] > api.now and v["eligible"]
                   and v["state"] in ("confirmed", "pending")]
         content = '<section><h2>Next appointment</h2>'
@@ -286,24 +316,28 @@ class Screen:
                                               version=instruction_version(row))
                         tasks.append(task)
                     if row["enabled"] and row["cutoff"] > api.now:
-                        for offer in choices:
-                            content += self.form("Move to "+timing(offer), "book", thread=uid, nonce=opaque(),
-                                                 version=row["version"], slot=offer["id"])
+                        for offer in choices.get(uid, ()):
+                            content += self.form("Move to "+timing_label(offer), "book", thread=uid, nonce=opaque(),
+                                                 version=row["version"], slot=offer["id"],
+                                                 target_revision=offer["revision"])
                         content += self.form("Request cancellation", "cancel", thread=uid,
                                              version=row["version"], nonce=opaque())
             content += "</section>"
         if tasks:
             content += "<section><h2>Visit tasks</h2>" + "".join(tasks) + "</section>"
         content += "<section><h2>Book a visit</h2>"
-        for offer in choices:
-            content += self.form("Book "+timing(offer), "book", slot=offer["id"], nonce=opaque(),
-                                 thread="", version=0)
+        for offer in choices[""]:
+            content += self.form("Book "+timing_label(offer), "book", slot=offer["id"], nonce=opaque(),
+                                 thread="", version=0, target_revision=offer["revision"])
         content += "</section><section><h2>My balance</h2>"
         bills = api.balances(epoch)
         if not bills:
             content += "<p>Balance unavailable. Call billing for help.</p>"
         for bill in bills:
             content += f'<p>USD {money(bill["amount"])} · {text(bill["explanation"])}</p>'
+            if bill["held"]:
+                content += "<p>Payment under review. Contact billing before paying again.</p>"
+                continue
             if bill["pending"]:
                 content += "<p>Awaiting confirmation</p>"
             if bill["eligible"] and bill["amount"]:
@@ -314,6 +348,10 @@ class Screen:
 
     def guest(self, op, data):
         api, ctx = self.owner, self.ctx
+        if op == "switch":
+            require(ctx.guest and data.get("generation") == ctx.generation)
+            ctx.kind = ctx.guest = ctx.generation = ""
+            op = "home"
         if op in ("visit", "payment"):
             api.guest(data["secret"], op)
             ctx.kind, ctx.guest, ctx.generation = op, data["secret"], opaque()
@@ -351,7 +389,8 @@ class Screen:
                 content += "<p>Awaiting confirmation</p>"
             if obj["amount"]:
                 content += self.form("Pay now", "checkout", generation=ctx.generation)
-        return self.page(content+self.form("Refresh", "refresh", generation=ctx.generation), result)
+        content += self.form("Refresh", "refresh", generation=ctx.generation)
+        return self.page(content+self.form("Use another link", "switch", generation=ctx.generation), result)
 
     def handle(self, data):
         op = data.get("op", "home")

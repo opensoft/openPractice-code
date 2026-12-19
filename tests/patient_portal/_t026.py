@@ -41,8 +41,15 @@ def retain(medium, destination, value):
     """The local inbox accepts delivery in the issuing transaction."""
     if medium == "assisted":
         require(destination == fixture.STAFF and frappe.session.user == fixture.bench.REGISTRAR)
-        # A single private in-person handoff. Never queue it for delivery.
-        frappe.db.sql("INSERT INTO t026_handoff VALUES (1, %s)", (cipher().encrypt(value.encode()).decode(),))
+        # The owner has staged the invitation in this transaction. Bind one
+        # private handoff to its reference, never to a global waiting slot.
+        rows = frappe.db.sql(
+            "SELECT id FROM t026_invites WHERE actor=%s AND assisted=1 AND state='sent' AND secret=%s FOR UPDATE",
+            (destination, digest(value)),
+        )
+        require(len(rows) == 1)
+        frappe.db.sql("INSERT INTO t026_handoff (invitation, sealed) VALUES (%s, %s)",
+                      (rows[0][0], cipher().encrypt(value.encode()).decode()))
         return
     expected = {"email": fixture.EMAIL, "visit": fixture.EMAIL, "payment": fixture.SMS}
     require(medium in expected and destination == expected[medium])
@@ -136,15 +143,24 @@ class WebPortal(Portal):
     def staff(self, actor, patient, capability):
         person = super().staff(actor, patient, capability)
         if capability == "schedule":
-            grant = resolve_staff_actor(frappe.session.user, practice_id=person["practice"], office_id=person["office"],
-                                        capability="session.schedule", for_update=True)
+            try:
+                grant = resolve_staff_actor(
+                    frappe.session.user, practice_id=person["practice"], office_id=person["office"],
+                    capability="session.schedule", for_update=True,
+                )
+            except RegistryAccessDenied:
+                raise Held() from None
             require(grant.roster_id == actor)
         return person
 
     def patient(self, key, *, portal=True):
         person = super().patient(key, portal=portal)
-        live = patients.get_patient(fixture.A, key)
-        require(live["active"] and live["practice_id"] == person["practice"] == fixture.A
+        try:
+            live = patients.get_patient(fixture.A, key)
+        except patients.PatientNotFound:
+            # Portal.advance must commit the stop even if this role later returns.
+            raise Held() from None
+        require(live["active"] and live["patient_id"] == key and live["practice_id"] == person["practice"] == fixture.A
                 and live["office_id"] == person["office"] == fixture.OFF)
         return person
 
@@ -170,10 +186,15 @@ def portal_time():
     return rows[0][0] if rows else int(time.time())
 
 
-def scope():
+def scope(api, *, fields=None, payload=None):
     user = frappe.session.user
     if user == fixture.bench.REGISTRAR:
-        staff = fixture.actor()
+        try:
+            staff = fixture.actor()
+        except RegistryAccessDenied:
+            if (fields and fields.get("op") == "dispatch") or (payload and payload["action"] == "dispatch"):
+                stop_withdrawn_dispatch(api, fields=fields, payload=payload)
+            raise
         require(staff.roster_id == fixture.STAFF)
         return Context("staff", actor=staff.roster_id)
     if user in (PATIENT, SHARED):
@@ -223,13 +244,15 @@ def response(body, status=200):
 
 
 def unavailable(code):
-    message = "Request unavailable. Refresh or call the practice."
-    return response(Screen(None, Context("guest"), "").page("", message), code)
+    message = "Request unavailable. Return to the portal or call the practice."
+    restart = f'<a href="{PATH}">Return to portal</a>'
+    return response(Screen(None, Context("guest"), "").page(restart, message), code)
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 def screen(**kwargs):
     t026_store.check_site()
+    reset_on_denial = False
     try:
         request = frappe.request
         require(request.host == "127.0.0.1:8443" and not request.query_string)
@@ -246,8 +269,15 @@ def screen(**kwargs):
         owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
                                  v1._practice_day, v1._handle_key())
         with WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db)).command() as api:
-            context = scope()
+            context = scope(api, fields=fields)
             token, guard = restore(context, request.cookies.get(COOKIE))
+            # Retire a denied current task, never the newer task in another tab.
+            # An existing grant survives a temporary practice disablement.
+            current_task = (fields.get("guard") == guard and fields.get("op") in ("ack", "checkout", "refresh")
+                            and fields.get("generation") == context.generation)
+            reset_on_denial = bool(context.guest and (request.method == "GET" or current_task)) or bool(
+                context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
+            )
             view = FormScreen(api, context, guard,
                               healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"))
             view.csrf = csrf
@@ -257,8 +287,13 @@ def screen(**kwargs):
         answer = response(result)
         answer.set_cookie(COOKIE, token, max_age=TTL, secure=True, httponly=True, samesite="Strict", path="/")
         return answer
-    except (Held, InvalidToken, RegistryAccessDenied, patients.PatientNotFound, KeyError, ValueError):
-        return unavailable(403)
+    except (Held, InvalidToken, RegistryAccessDenied, patients.PatientNotFound, KeyError, ValueError) as error:
+        reset_on_denial |= isinstance(error, InvalidToken) and request.method == "GET"
+        denied = unavailable(403)
+        # A normal GET can now start over without replaying a denied form.
+        if reset_on_denial and request.cookies.get(COOKIE):
+            denied.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
+        return denied
     except InterruptedError:
         return unavailable(503)
 
@@ -280,8 +315,51 @@ def invitation_state(api, actor, patient):
     return key, state, revision
 
 
-def invitation_result(api, actor, practice, office, patient, action, masked):
-    key, state, revision = invitation_state(api, actor, patient)
+def stop_unavailable_invitation(api, actor, patient, action, revision):
+    """Retire only the issuer's displayed attempt. Withhold patient and status data."""
+    expected = {"confirm": "preview", "dispatch": "confirmed"}.get(action)
+    require(expected)
+    api.one("SELECT 1 FROM people p JOIN grants g ON g.practice=p.practice AND g.office=p.office "
+            "WHERE p.id=? AND p.practice=? AND p.office=? AND g.actor=? AND g.capability='invite'",
+            patient, fixture.A, fixture.OFF, actor)
+    key, state, current = invitation_state(api, actor, patient)
+    require(key and state == expected and revision == current)
+    changed = api.sql("UPDATE invites SET state='stopped',secret=NULL "
+                      "WHERE id=? AND actor=? AND patient=? AND state=?", key, actor, patient, expected)
+    require(changed.rowcount == 1)
+    # The installed trigger records the stop. Raising here would roll it back.
+    return {"available": False}
+
+
+def stop_withdrawn_dispatch(api, *, fields, payload):
+    """A withdrawn communication grant permits no disclosure or delivery."""
+    # Scope already matched the registrar session. Require the same named
+    # office role independently before retiring its own confirmed attempt.
+    staff = resolve_staff_actor(frappe.session.user, practice_id=fixture.A, office_id=fixture.OFF,
+                                capability="patient.read", for_update=True)
+    require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
+            == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
+    if payload is not None:
+        # The registry transport already checked the office and closed field set.
+        patient, revision = payload["patient_id"], payload["revision"]
+    else:
+        # A denied screen request has not reached Screen.handle's guard yet.
+        require(frappe.request.method == "POST" and fields.get("key"))
+        _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
+        require(fields["guard"] == guard)
+        patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=? AND state='confirmed'",
+                          fields["key"], staff.roster_id)["patient"]
+        key, _, revision = invitation_state(api, staff.roster_id, patient)
+        require(key == fields["key"])
+    api.staff(staff.roster_id, patient, "invite")
+    stop_unavailable_invitation(api, staff.roster_id, patient, "dispatch", revision)
+    # The only write so far is the terminal stop and its audit trigger. Anchor
+    # it before both entry points roll back the rejected request.
+    audit.commit_and_anchor(fixture.A)
+
+
+def invitation_result(api, actor, practice, office, patient, action, masked, *, current=None):
+    _, state, revision = current or invitation_state(api, actor, patient)
     active = state in ("sent", "preview", "confirmed")
     held = state == "stopped" and action in ("preview", "confirm", "dispatch")
     permissions = {row["capability"] for row in api.sql(
@@ -312,10 +390,16 @@ def registry_invitation(payload, practice, request_id):
                              v1._practice_day, v1._handle_key())
     try:
         with WebPortal(RegistryInvitationConnection(practice), portal_time, retain, registry_email=owner).command() as api:
-            actor = scope().actor
-            require(api.staff(actor, patient, "invite")["enabled"])
-            key, state, revision = invitation_state(api, actor, patient)
-            if action != "status" and payload["revision"] != revision:
+            actor = scope(api, payload=payload).actor
+            try:
+                require(api.staff(actor, patient, "invite")["enabled"])
+            except Held:
+                return stop_unavailable_invitation(api, actor, patient, action, payload.get("revision"))
+            current = invitation_state(api, actor, patient)
+            if action == "status":
+                return invitation_result(api, actor, practice, office, patient, action, None, current=current)
+            key, state, revision = current
+            if payload["revision"] != revision:
                 raise v1.ApiFault(409, "stale_revision")
             masked = None
             if action in ("preview", "assist"):

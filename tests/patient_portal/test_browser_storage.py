@@ -61,3 +61,42 @@ class BrowserStorage(TestCase):
             with self.subTest(wrong_kind=name), self.assertRaises(RuntimeError):
                 wrong = ("BASE TABLE", "InnoDB") if name == "t026_money" else ("VIEW", None)
                 self.check(other + [(name, *wrong)])
+
+
+class BrowserEvidence(TestCase):
+    def setUp(self):
+        spec = spec_from_file_location("t026_browser", Path(__file__).with_name("t026_browser.py"))
+        self.runner = module_from_spec(spec)
+        with patch.dict("sys.modules", {"playwright": Mock(), "playwright.sync_api": Mock()}):
+            spec.loader.exec_module(self.runner)
+
+    def test_raw_encoded_and_clean_observations(self):
+        for value in ("synthetic+portal+guest", "synthetic%20portal%20guest", "registry%40example.invalid",
+                      "registry@example.invalid", "https://127.0.0.1:8443/"):
+            self.runner.report("urls", value)
+        self.assertEqual(self.runner.observations, {"urls": 5, "matching_urls": 4})
+
+    def test_desk_retry_cannot_substitute_another_occurrence(self):
+        page = Mock()
+        desk = page.context.new_page.return_value
+        desk.url = self.runner.ORIGIN + "/registry-staff"
+        desk.locator.return_value.count.return_value = 1
+        snapshots = [dict(visits=0, history=0, linked=0, desk=[["09:00", "scheduled", None, k, None]])
+                     for k in ("first", "replacement")]
+        self.runner.control = Mock(side_effect=[{}, *snapshots])
+        self.runner.start_staff_booking = Mock()
+        self.runner.staff_result = Mock(side_effect=["first", "replacement"])
+        with self.assertRaises(AssertionError):
+            self.runner.originate(page)
+        self.assertEqual(self.runner.staff_result.call_count, 2)
+
+    def test_relay_preserves_default_and_named_contexts(self):
+        import runpy
+        name = "openpractice-registry-t026-fixture"
+        for settings in ({}, {"DOCKER_CONTEXT": "isolated", "HOME": "/local", "DOCKER_CONFIG": "/config"}):
+            with patch.dict("os.environ", dict(settings, UNRELATED="omit"), clear=True), \
+                    patch("sys.argv", ["bridge", name+"-bench", name+"-browser"]), \
+                    patch("subprocess.Popen", side_effect=InterruptedError) as start:
+                with self.assertRaises(InterruptedError):
+                    runpy.run_path(str(Path(__file__).with_name("t026_bridge.py")))
+                self.assertEqual(start.call_args.kwargs["env"], settings)

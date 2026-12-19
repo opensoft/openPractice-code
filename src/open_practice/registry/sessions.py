@@ -40,7 +40,7 @@ def _scope(payload, practice):
     )
 
 
-def _clinicians(practice, *, selected=None):
+def _clinicians(practice, *, selected=None, include_raw=False):
     """Only explicit human clinicians. Scheduling access alone confers no eligibility."""
     # Recheck eligibility with a locking read on booking, even if earlier
     # practice or patient reads established a transaction snapshot.
@@ -73,6 +73,9 @@ def _clinicians(practice, *, selected=None):
         choices.append({"provider_id": row.provider_id, "label": label})
     counts = Counter(_location_key(item["label"]) for item in choices)
     for item in choices:
+        if include_raw:
+            # Portal display must not copy the internal roster ID suffix.
+            item["raw_label"] = item["label"]
         if counts[_location_key(item["label"])] > 1:
             suffix = f" ({item['provider_id']})"
             item["label"] += suffix

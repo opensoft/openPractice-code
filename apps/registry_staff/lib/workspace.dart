@@ -55,6 +55,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   final time = TextEditingController(text: '09:00');
   List<Record> contexts = [];
   List<Record> matches = [];
+  final _invitationRefresh = <String, int>{};
   List<Record> guarantors = [];
   List<Record> identityPicks = [];
   String? identityNotice;
@@ -112,6 +113,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   void _clearSearch() {
+    _invitationRefresh.clear();
     matches = [];
     guarantors = [];
     issuedEvidence = null;
@@ -323,8 +325,6 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
-  int _invitationRefresh = 0;
-
   Future<void> _openPatientRecord() async {
     final office = scope!;
     final practiceId = office['practice_id'] as String;
@@ -366,8 +366,13 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ),
       ),
     );
-    if (mounted && widget.api.portalInvitations && identical(scope, office)) {
-      setState(() => _invitationRefresh++);
+    if (mounted &&
+        widget.api.portalInvitations &&
+        identical(scope, office) &&
+        _hasCandidates) {
+      setState(() {
+        _invitationRefresh.update(patientId, (n) => n + 1, ifAbsent: () => 1);
+      });
     }
   }
 
@@ -1190,6 +1195,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           : null,
     );
     if (!widget.api.portalInvitations ||
+        scope?['can_read'] != true ||
         patient['active'] == false ||
         patient['patient_id'] is! String ||
         scope?['office_id'] is! String)
@@ -1199,7 +1205,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
       children: [
         Semantics(container: true, child: tile),
         PortalInvitation(
-          key: ValueKey(_invitationRefresh),
+          key: ValueKey(_invitationRefresh[patient['patient_id']] ?? 0),
           api: widget.api,
           practice: scope!['practice_id'] as String,
           office: scope!['office_id'] as String,

@@ -42,6 +42,33 @@ class Journeys(TestCase):
         ref = self.call("issue", STAFF, "a", purpose, target)
         return ref, self.s.sent[-1][2]
 
+    def test_commit_failure_does_not_publish_delivery(self):
+        from contextlib import contextmanager
+        from sqlite3 import OperationalError
+        from unittest.mock import Mock, patch
+        key = self.call("preview", STAFF, "a")[0]
+        self.call("advance", STAFF, key)
+        before = self.s.count("audit")
+        connection = self.s.connection
+
+        @contextmanager
+        def broken():
+            with connection() as db:
+                wrapped = Mock(wraps=db)
+                wrapped.commit.side_effect = OperationalError("failed commit")
+                yield wrapped
+
+        with patch.object(self.s, "connection", broken):
+            with self.assertRaises(OperationalError):
+                self.call("advance", STAFF, key, dispatch=True)
+            with self.assertRaises(OperationalError):
+                self.call("issue", STAFF, "a", "payment", "a1")
+        self.assertEqual(self.s.sent, [])
+        self.assertEqual(self.s.count("audit"), before)
+        self.assertEqual(self.s.count("links"), 0)
+        self.assertEqual(self.call("advance", STAFF, key, dispatch=True), "sent")
+        self.assertEqual(len(self.s.sent), 1)
+
     def test_dispatch_timeout_retires_only_that_confirmation(self):
         for assisted, error in ((False, TimeoutError), (True, ConnectionError)):
             with self.subTest(assisted=assisted):
@@ -235,6 +262,41 @@ class Journeys(TestCase):
         self.deny("checkout", a, "a1", 1)
         self.deny("document", a, "statement")
 
+    def test_processor_retry_requires_same_checkout_and_event(self):
+        epoch = self.s.enroll()
+        self.s.change("INSERT INTO money VALUES('other','a',1275,'Other balance',1,1,1,1)")
+        first, second = (self.call("checkout", epoch, key, 1) for key in ("a1", "other"))
+        fields = dict(account="merchant-A", amount=1275, currency="USD")
+        receipt = self.call("confirm_processor", checkout=first, event="one", **fields)
+        self.deny("confirm_processor", checkout=first, event="two", **fields)
+        self.deny("confirm_processor", checkout=second, event="one", **fields)
+        self.assertEqual(receipt, self.call("confirm_processor", checkout=first, event="one", **fields))
+        self.assertEqual(self.s.count("paid"), 1)
+        self.assertNotEqual(receipt, self.call("confirm_processor", checkout=second, event="two", **fields))
+
+    def test_owner_hold_survives_stale_confirmation_retry(self):
+        epoch = self.s.enroll()
+        code = self.call("checkout", epoch, "a1", 1)
+        self.s.change("UPDATE money SET explanation='Revised' WHERE id='a1'")
+        _, secret = self.issue("payment", "a1")
+        fields = dict(account="merchant-A", amount=1275, currency="USD")
+        self.deny("confirm_processor", checkout=code, event="late", **fields)
+        observed = self.s.now
+        self.s.now += 1
+        self.deny("confirm_processor", checkout=code, event="late", **fields)
+        self.deny("checkout", epoch, "a1", 2)
+        self.deny("guest_checkout", secret)
+        self.deny("issue", STAFF, "a", "payment", "a1")
+        self.assertTrue(self.call("balances", epoch)[0]["held"])
+        with self.s.connection() as db:
+            row = db.execute("SELECT held_event,held_at FROM checkout WHERE id=?", (code,)).fetchone()
+            self.assertEqual(tuple(row), ("late", observed))
+        self.s.change("INSERT INTO money VALUES('other','a',1275,'Other balance',1,1,1,1)")
+        other = self.call("checkout", epoch, "other", 1)
+        self.deny("confirm_processor", checkout=other, event="late", **fields)
+        self.assertEqual(self.s.count("paid"), 0)
+        self.call("confirm_processor", checkout=other, event="other", **fields)
+
     def test_checkout_and_verified_payment(self):
         a = self.s.enroll()
         _, token = self.issue("payment", "a1")
@@ -402,6 +464,23 @@ class Journeys(TestCase):
         self.assertEqual(self.s.count("access"), 0)
         self.assertEqual(self.s.count("invites"), 0)
         self.assertFalse(self.s.sent)
+
+    def test_switch_between_guest_tasks_retires_the_previous_form(self):
+        from open_practice.patient_portal.views import Context
+        ctx = Context("guest")
+        thread = self.call("staff_book", STAFF, "a", "next", "first")[1]
+        _, link = self.issue("visit", thread)
+        self.assertIn("Use another link", self.screen(ctx, "visit", secret=link))
+        old = ctx.generation
+        self.assertIn("Payment link", self.screen(ctx, "switch", generation=old))
+        _, pay = self.issue("payment", "a1")
+        self.screen(ctx, "payment", secret=pay)
+        for action in ("switch", "ack", "checkout"):
+            with self.assertRaises(Held):
+                self.screen(ctx, action, generation=old)
+        self.assertEqual(self.s.count("acknowledgments"), 0)
+        self.assertEqual(self.s.count("checkout"), 0)
+        self.screen(ctx, "checkout", generation=ctx.generation)
 
     def test_guest_form_matches_presented_task(self):
         from open_practice.patient_portal.views import Context

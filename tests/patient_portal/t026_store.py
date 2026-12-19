@@ -40,7 +40,7 @@ CREATE TABLE t026_money(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), amoun
 CREATE TABLE t026_documents(id VARCHAR(150) PRIMARY KEY, bill VARCHAR(150), version BIGINT,
  kind VARCHAR(150), body TEXT, issued BIGINT, current BIGINT, single_patient BIGINT);
 CREATE TABLE t026_checkout(id VARCHAR(150) PRIMARY KEY, bill VARCHAR(150), version BIGINT, amount BIGINT,
- account VARCHAR(150), UNIQUE(bill,version));
+ account VARCHAR(150), held_event VARCHAR(150) UNIQUE, held_at BIGINT, UNIQUE(bill,version));
 CREATE TABLE t026_paid(checkout VARCHAR(150) PRIMARY KEY, event VARCHAR(150) UNIQUE, receipt VARCHAR(150) UNIQUE, at BIGINT);
 CREATE TABLE t026_links(secret VARCHAR(150) PRIMARY KEY, id VARCHAR(150) UNIQUE, patient VARCHAR(150), purpose VARCHAR(150),
  target VARCHAR(150), version VARCHAR(150), destination TEXT, expires BIGINT, revoked BIGINT);
@@ -91,6 +91,17 @@ def install():
           IF NEW.state='stopped' AND OLD.state!='stopped' THEN
             INSERT INTO t026_audit VALUES (UNIX_TIMESTAMP(),NEW.actor,NEW.patient,
               CASE NEW.assisted WHEN 1 THEN 'assisted' ELSE 'email' END,'stopped');
+          END IF;
+        END""")
+    frappe.db.sql_ddl("""
+        CREATE TRIGGER t026_revise_offer BEFORE UPDATE ON t026_slots FOR EACH ROW
+        BEGIN
+          IF NOT (NEW.instructions <=> OLD.instructions AND NEW.starts <=> OLD.starts
+                  AND NEW.ends <=> OLD.ends AND NEW.location <=> OLD.location
+                  AND NEW.clinician <=> OLD.clinician AND NEW.zone <=> OLD.zone) THEN
+            SET NEW.revision = GREATEST(NEW.revision, OLD.revision + 1);
+          ELSEIF NEW.revision < OLD.revision THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Stale instruction version';
           END IF;
         END""")
     # Match the local portal owner. Re-granting a capability must not make

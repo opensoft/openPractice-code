@@ -23,6 +23,52 @@ class Publication:
     mode: str
 
 
+class _OfferRead:
+    """A single locked list projection. Never passed to the reservation writer."""
+
+    def __init__(self):
+        self.lookups = {}
+        self.days = {}
+
+    def get_values(self, table, filters, fields, **options):
+        # Use the Desk's overlap logic, including its adjacent-day checks, but
+        # fetch each practice day only once across offers and source visits.
+        operator, days = filters["day"]
+        require(table == desk.APPOINTMENT and operator == "in")
+        rows = []
+        for day in days:
+            key = (filters["registry_practice"], day)
+            if key not in self.days:
+                self.days[key] = frappe.db.get_values(table, {**filters, "day": day}, fields, **options)
+            rows.extend(self.days[key])
+        return rows
+
+
+def _lookup(batch, key, reader):
+    if batch is None:
+        return reader()
+    if key not in batch.lookups:
+        batch.lookups[key] = reader()
+    return batch.lookups[key]
+
+
+def _patient_labels(practice):
+    """Keep raw names when unique. Number namesakes consistently across offers and visits."""
+    rows = sessions._clinicians(practice, include_raw=True)
+    taken = {sessions._location_key(row["raw_label"]) for row in rows}
+    labels = {}
+    for row in sorted(rows, key=lambda item: item["provider_id"]):
+        raw = label = row["raw_label"]
+        if raw != row["label"]:
+            number = 0
+            while sessions._location_key(label) in taken:
+                number += 1
+                label = f"{raw} (clinician {number})"
+            taken.add(sessions._location_key(label))
+        labels[row["provider_id"]] = (raw, row["label"], label)
+    return labels
+
+
 class RegistrySchedule:
     """Use the same practice lock, DB transaction and live roster as staff.
 
@@ -34,14 +80,36 @@ class RegistrySchedule:
     def __init__(self, connection, publications):
         self.db = connection
         self.publications = publications
+        self._reconciled_at = None
+        self._labels = None
 
-    def _booking(self, patient, offer):
+    def _names(self, practice, provider):
+        # Display only. The selected clinician is always checked again under lock.
+        if self._labels is None:
+            self._labels = _patient_labels(practice)
+        return self._labels.get(provider)
+
+    def _display(self, booking, offer):
+        provider = booking["registry_provider"]
+        names = self._names(booking["registry_practice"], provider)
+        if names and offer["clinician"] in names[:2]:
+            return names[2]
+        # Previously booked providers can retire or change their names.
+        label = offer["clinician"]
+        suffix = f" ({provider})"
+        while label.endswith(suffix):
+            label = label.removesuffix(suffix)
+        return label
+
+    def _booking(self, patient, offer, *, batch=None):
         practice, office = patient["practice"], patient["office"]
         require(desk.enabled() and sessions.shared_schedule(practice) and practice == self.db.practice == offer["practice"]
                 and office == offer["office"])
         publication = self.publications.get(offer["id"])
         require(publication and publication.mode in ("in-person", "telemedicine"))
-        zone = frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True)
+        zone = _lookup(batch, ("zone", practice), lambda: frappe.db.get_value(
+            "Registry Practice", practice, "time_zone", for_update=True,
+        ))
         require(zone and zone == offer["zone"])
         start = datetime.fromtimestamp(offer["starts"], ZoneInfo(zone))
         require(start.replace(fold=0).utcoffset() == start.replace(fold=1).utcoffset()
@@ -64,10 +132,13 @@ class RegistrySchedule:
         )
         fields = ("registry_practice", "registry_office", "registry_patient", "registry_provider",
                   "location", "mode", "day", "slot", "visit_type", "roster")
+        self._reconciled_at = now
+        self._labels = None
+        batch = _OfferRead()
         matches = {}
         for offer in offers:
             if offer["id"] in self.publications:
-                booking = self._booking(patient, offer)
+                booking = self._booking(patient, offer, batch=batch)
                 matches.setdefault(tuple(booking[k] for k in fields), []).append(offer)
         rows = frappe.db.get_values(
             desk.APPOINTMENT, {"registry_practice": practice, "registry_office": office,
@@ -79,7 +150,7 @@ class RegistrySchedule:
             if len(candidates) != 1 or row.stage != "scheduled" or self.db.linked(row.name):
                 continue
             offer, = candidates
-            self._eligible(patient, offer)
+            self._eligible(patient, offer, batch=batch)
             thread = opaque()
             self.db.execute("INSERT INTO visits VALUES(?,?,?,'confirmed',1,?,1)",
                             (thread, key, offer["id"], str(uuid4())))
@@ -88,32 +159,79 @@ class RegistrySchedule:
             self.db.execute("INSERT INTO audit VALUES(?,?,?,?,?)",
                             (now, "schedule", key, "appointment", "linked"))
 
-    def verify(self, patient, visit):
+    def _locked_occurrence(self, patient, visit):
         booking = self._booking(patient, visit)
         reference = self.db.appointment(visit["thread"])
         require(reference)
         row = desk._one(desk.APPOINTMENT, reference, (*booking, "stage", "events"), for_update=True)
         require(row and row.name == reference and all(str(row[key]) == value for key, value in booking.items()))
         require(row.stage == json.loads(row.events)[-1]["stage"])
+        return booking, row
+
+    def verify(self, patient, visit, *, now=None):
+        booking, row = self._locked_occurrence(patient, visit)
+        visit["clinician"] = self._display(booking, visit)
         if visit["state"] == "cancelled":
             require(row.stage == "cancelled")
         elif row.stage != "scheduled":
             # Staff may have checked the patient in since the last page load.
             # Keep the rest of the record usable, but retire pre-visit actions.
             require(row.stage in STAGES[1:])
+            if visit["state"] == "pending":
+                self._supersede(patient, visit, row.stage, self._reconciled_at if now is None else now)
             visit.update(eligible=0, state=row.stage)
 
-    def _eligible(self, patient, offer):
-        booking = self._booking(patient, offer)
+    def _supersede(self, patient, visit, stage, now):
+        """Desk progression wins over an unreviewed request. This is not a cancellation."""
+        require(now is not None)
+        key, thread = patient["id"], visit["thread"]
+        changed = self.db.execute(
+            "UPDATE visits SET eligible=0,state=?,version=version+1 WHERE patient=? AND id=? "
+            "AND state='pending' AND version=?", (stage, key, thread, visit["version"]),
+        )
+        require(changed.rowcount == 1)
+        pending = self.db.execute(
+            "UPDATE commands SET outcome='superseded' WHERE patient=? AND visit=? AND outcome='pending'",
+            (key, thread),
+        )
+        require(pending.rowcount == 1)
+        self.db.execute("INSERT INTO audit VALUES(?,?,?,?,?)", (now, "schedule", key, "cancel", "superseded"))
+        visit["version"] += 1
+
+    def _eligible(self, patient, offer, *, batch=None):
+        booking = self._booking(patient, offer, batch=batch)
         practice, office = patient["practice"], patient["office"]
-        require(frappe.db.get_value("Registry Office", {"practice": practice, "name": office, "active": 1},
-                                    "name", for_update=True) == office)
-        require(lifecycle.allows_activity(practice, patient["id"], booking["day"], office=office))
-        providers = sessions._clinicians(practice, selected=booking["registry_provider"])
-        require(providers and providers[0]["label"] == offer["clinician"])
-        require(any(site.location_id == booking["location"] and site.label == offer["location"]
-                    for site in sessions._location_rows(office)))
+        require(_lookup(batch, ("office", office), lambda: frappe.db.get_value(
+            "Registry Office", {"practice": practice, "name": office, "active": 1}, "name", for_update=True,
+        )) == office)
+        require(_lookup(batch, ("activity", booking["day"]), lambda: lifecycle.allows_activity(
+            practice, patient["id"], booking["day"], office=office,
+        )))
+        provider = booking["registry_provider"]
+        providers = _lookup(batch, ("provider", provider), lambda: sessions._clinicians(practice, selected=provider))
+        require(len(providers) == 1 and providers[0]["provider_id"] == provider)
+        raw = providers[0]["label"]
+        if raw != offer["clinician"]:
+            names = self._names(practice, provider)
+            require(names and names[:2] == (raw, offer["clinician"]))
+        sites = _lookup(batch, ("sites", office), lambda: sessions._location_rows(office))
+        require(any(site.location_id == booking["location"] and site.label == offer["location"] for site in sites))
         return booking
+
+    def choices(self, patient, offers, targets):
+        batch = _OfferRead()
+        prior = {thread: self.db.appointment(thread) if thread else None for thread in targets}
+        choices = {thread: [] for thread in targets}
+        for offer in offers:
+            try:
+                booking = self._eligible(patient, offer, batch=batch)
+            except Held:
+                continue
+            displayed = dict(offer, clinician=self._display(booking, offer))
+            for thread, previous in targets.items():
+                if previous != offer["id"] and sessions.capacity_available(batch, booking, previous=prior[thread]):
+                    choices[thread].append(displayed)
+        return choices
 
     def available(self, patient, offer, exclude, *, override):
         booking = self._eligible(patient, offer)
@@ -124,9 +242,15 @@ class RegistrySchedule:
 
     def save(self, patient, thread, offer, previous):
         booking = self._booking(patient, offer)
+        replacing = None
+        if previous:
+            require(previous["thread"] == thread and previous["state"] == "confirmed" and previous["eligible"])
+            source, row = self._locked_occurrence(patient, previous)
+            require(row.stage == "scheduled" and source != booking)
+            replacing = row.name
         reference = "visit-" + digest(opaque())
         try:
-            saved = desk.save_session_booking(reference, booking)
+            saved = desk.save_session_booking(reference, booking, replacing=replacing)
         except TransitionConflict:
             raise Held() from None
         # Never claim a pre-existing staff visit through natural-key matching.

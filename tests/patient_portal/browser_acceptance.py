@@ -102,19 +102,27 @@ def page_for(browser, site, identity, metrics, touch):
     metrics["closed"] += 1
 
 
-def check_visit_focus(page):
+def check_visit_focus(page, *, has_task):
     """Allow room for the focus outline even when a long slot wraps at 320px."""
     expect(page.locator('a[href="#practice-help"]')).to_be_focused()
-    buttons = page.get_by_role("button")
-    for index in range(buttons.count()):
+    # Confirm the task link is present only after booking. Include it in
+    # the tab order without skipping the checks on the surrounding buttons.
+    task = page.get_by_role("link", name="View visit tasks")
+    expect(task).to_have_count(int(has_task))
+    if has_task:
+        expect(task).to_have_attribute("href", "#visit-tasks-1")
+        expect(page.locator("#visit-tasks-1")).to_be_visible()
+    controls = page.locator('main button, main a[href^="#visit-tasks-"]')
+    expect(controls).to_have_count(page.get_by_role("button").count() + int(has_task))
+    for index in range(controls.count()):
         page.keyboard.press("Tab")
-        current = buttons.nth(index)
+        current = controls.nth(index)
         expect(current).to_be_focused()
         # Firefox may still be scrolling when focus changes.
         page.wait_for_function("""() => {
-            const button = document.activeElement;
-            const rect = button.getBoundingClientRect();
-            const style = getComputedStyle(button);
+            const control = document.activeElement;
+            const rect = control.getBoundingClientRect();
+            const style = getComputedStyle(control);
             const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
             return ring > 0 && rect.top >= ring && rect.bottom <= innerHeight - ring
                 && rect.left >= ring && rect.right <= document.documentElement.clientWidth - ring;
@@ -190,14 +198,14 @@ def check(browser, site, touch):
         expect(patient.get_by_text("USD 12.75", exact=False)).to_be_visible()
         expect(patient.get_by_text("Restricted", exact=False)).to_have_count(0)
         if not touch:
-            check_visit_focus(patient)
+            check_visit_focus(patient, has_task=False)
         download("Download Statement", b"Statement USD 12.75")
         labels = patient.get_by_role("button").all_text_contents()
         click(patient, next(x for x in labels if x.startswith("Book ") and "West clinic" in x))
         status(patient, "Appointment confirmed")
         expect(patient.get_by_text("Bring your ID", exact=False)).to_be_visible()
         if not touch:
-            check_visit_focus(patient)
+            check_visit_focus(patient, has_task=True)
         download("Download calendar entry", b"SUMMARY:Appointment")
         labels = patient.get_by_role("button").all_text_contents()
         click(patient, next(x for x in labels if x.startswith("Move to") and "Remote consultation" in x))

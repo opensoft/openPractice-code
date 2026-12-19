@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import unquote_plus
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -28,7 +29,9 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
 
 def report(kind, value):
     observations[kind] += 1
-    if any(marker in value.lower() for marker in markers):
+    raw = value.lower()
+    decoded = unquote_plus(value).lower()
+    if any(marker in raw or marker in decoded for marker in markers):
         observations["matching_" + kind] += 1
 
 
@@ -264,7 +267,10 @@ def originate(staff):
     booking = control("booking")
     for attempt in range(2):
         start_staff_booking(desk, booking, "09:00", key="synthetic-desk-origination")
-        reference = staff_result(desk, 200)
+        observed = staff_result(desk, 200)
+        if attempt == 0:
+            reference = observed
+        assert observed == reference
         state = control("status")
         assert state["visits"] == state["history"] == state["linked"] == 0
         assert state["desk"] == [["09:00", "scheduled", None, reference, None]]
@@ -442,6 +448,10 @@ def exercise_desk(staff, patient, reference):
     press(staff, "Patient details")
     control("unschedule")
     press(staff, "Approve cancellation", 403)
+    home(staff)
+    press(staff, "Patient details")
+    expect(staff.get_by_role("button", name="Approve cancellation")).to_have_count(0)
+    expect(staff.get_by_role("button", name="Revoke access")).to_be_visible()
     denied = control("reschedule")
     assert denied["desk"] == pending["desk"] and denied["audit_counts"] == pending["audit_counts"]
     assert pending["audit_counts"]["patient.cancel.pending"] == 1
@@ -813,12 +823,11 @@ def exercise_registry_invitations(staff, present, household, assert_status, befo
                 unrelated_preserved=True, grant_restored=True, operations=operations, final=final)
 
 
-def exercise_invitations(browser, staff, original):
+def exercise_invitations(browser, staff, original, patient):
     print("STEP shared email, list invitation and detail reissue", flush=True)
     assert original["sent_email"] == 1 and original["verified"] == 1
     assert original["access"] == original["pending"] == 0
     control("shared")
-    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
     household = session(browser, "synthetic.household@registry.test")
     press(patient, "Sign in with HealthLinc", touch=True)
     press(household, "Sign in with HealthLinc")
@@ -1332,7 +1341,10 @@ def exercise(browser, *, patient_first=False, installed=False):
     assert control("status")["acknowledgments"] == 1
     press(staff, "Patient details")
     press(staff, "Send arrival link")
-    current = session(browser, mobile=True)
+    with guest.expect_navigation(wait_until="domcontentloaded") as recovery:
+        guest.get_by_role("link", name="Return to portal").tap()
+    check(guest, recovery.value, 200)
+    current = guest
     current.get_by_label("Visit link").fill(receive("visit"))
     press(current, "See arrival instructions", touch=True)
     press(current, "Refresh", touch=True)
@@ -1341,6 +1353,10 @@ def exercise(browser, *, patient_first=False, installed=False):
     press(staff, "Revoke access")
     home(patient, 403)
     practice_help(patient, link=False)
+    with patient.expect_navigation(wait_until="domcontentloaded") as recovery:
+        patient.get_by_role("link", name="Return to portal").tap()
+    check(patient, recovery.value, 200)
+    expect(patient.get_by_role("button", name="Sign in with HealthLinc")).to_be_visible()
     help_checks.update(denied_help=True)
     press(current, "Acknowledge", touch=True)
     press(current, "Refresh", touch=True)
@@ -1354,7 +1370,8 @@ def exercise(browser, *, patient_first=False, installed=False):
     assert final["documents"] == 5 and final["reads"] == 5
     assert final["issued"] == {"first": billing["original"], "corrected": billing["corrected"]}
     billing.update(authorized_zero=True, receipt_after_confirmation=True, issued_history_preserved=True)
-    invitations = exercise_invitations(browser, staff, final)
+    invitations = exercise_invitations(browser, staff, final, patient)
+    invitations.update(same_browser_recovery=True)
     journal = invitations["flutter"]["final"]
     assert journal["viewers"]["portal_patient"] == 2
     assert journal["viewers"]["portal_guest"] >= 2

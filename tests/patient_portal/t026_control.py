@@ -7,7 +7,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 import frappe
 import installed_recovery as f
 import t026_store
@@ -60,11 +60,19 @@ def seed(account_free, *, claim=False, household=False):
         frappe.db.commit()
     for sql in (
         "t026_inbox(id BIGINT AUTO_INCREMENT PRIMARY KEY, channel VARCHAR(20), payload TEXT)",
-        "t026_handoff(singleton BIGINT PRIMARY KEY, sealed TEXT)",
+        "t026_handoff(invitation VARCHAR(150) PRIMARY KEY, sealed TEXT NOT NULL)",
         "t026_clock(frozen BIGINT PRIMARY KEY)",
         "t026_views(handle VARCHAR(64) PRIMARY KEY, body TEXT, expires BIGINT)",
     ):
         frappe.db.sql_ddl("CREATE TABLE " + sql + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin")
+    # Keep the temporary handoff only while its specific invitation is live.
+    frappe.db.sql_ddl("""
+        CREATE TRIGGER t026_retire_handoff BEFORE UPDATE ON t026_invites FOR EACH ROW
+        BEGIN
+          IF OLD.assisted=1 AND OLD.state='sent' AND NEW.state!='sent' THEN
+            DELETE FROM t026_handoff WHERE invitation=OLD.id;
+          END IF;
+        END""")
     with os.fdopen(os.open(app.KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
         out.write(Fernet.generate_key())
     if claim:
@@ -145,7 +153,7 @@ AUDIT_RESULTS = {
         "instructions": {"completed"},
         "document": {"Statement", "Receipt"}, "calendar": {"download"},
     },
-    "schedule": {"appointment": {"linked"}},
+    "schedule": {"appointment": {"linked"}, "cancel": {"superseded"}},
     "guest": {
         "visit": {"read"}, "payment": {"read"}, "instructions": {"completed"}, "checkout": {"pending"},
     },
@@ -291,7 +299,10 @@ def snapshot(state):
     result.update(
         sent_email=sum(row["action"] == "email" and row["outcome"] == "sent" for row in attempts),
         in_person=sum(row["action"] == "assisted" and row["outcome"] == "sent" for row in attempts),
-        waiting=frappe.db.sql("SELECT COUNT(*) FROM t026_handoff")[0][0],
+        waiting=frappe.db.sql(
+            "SELECT COUNT(*) FROM t026_handoff h JOIN t026_invites i ON i.id=h.invitation "
+            "WHERE i.assisted=1 AND i.state='sent' AND i.expires>%s", (app.portal_time(),),
+        )[0][0],
         stopped=sum(row["outcome"] == "stopped" for row in attempts),
         revoked=sum(row["actor"] == f.STAFF and row["patient"] == f.pid and row["action"] == "invitation"
                     and row["outcome"] == "revoked" for row in audit),
@@ -480,6 +491,35 @@ def set_idle_window(expiry):
         frappe.set_user(user)
 
 
+def take_handoff(patient):
+    """Release one current assisted invitation to the named fixture recipient only."""
+    f.db.lock()
+    rows = frappe.db.sql(
+        "SELECT h.invitation,h.sealed,i.secret FROM t026_handoff h JOIN t026_invites i ON i.id=h.invitation "
+        "JOIN t026_people p ON p.id=i.patient JOIN t026_practices s ON s.id=p.practice "
+        "WHERE i.patient=%s AND i.actor=%s AND p.practice=%s AND p.office=%s AND p.active=1 AND s.enabled=1 "
+        "AND i.assisted=1 AND i.state='sent' AND i.expires>%s FOR UPDATE",
+        (patient, f.STAFF, f.A, f.OFF, app.portal_time()),
+    )
+    if len(rows) != 1:
+        return None
+    invitation, body, expected = rows[0]
+    try:
+        staff = f.actor()
+        live = f.patients.get_patient(f.A, patient)
+        if not (staff.roster_id == f.STAFF and live["active"] and live["patient_id"] == patient
+                and live["practice_id"] == f.A and live["office_id"] == f.OFF):
+            return None
+        code = app.cipher().decrypt(body.encode(), ttl=600).decode()
+    except (InvalidToken, app.RegistryAccessDenied, f.patients.PatientNotFound):
+        return None
+    if not code or app.digest(code) != expected:
+        return None
+    frappe.db.sql("DELETE FROM t026_handoff WHERE invitation=%s", (invitation,))
+    f.db.commit()
+    return code
+
+
 def control(action, state):
     if action == "idle-seconds" and sys.argv[1:] in (["--idle"], ["--idle-default"]):
         from frappe.sessions import get_expiry_in_seconds
@@ -530,13 +570,7 @@ def control(action, state):
         f.db.execute("UPDATE money SET readable=1 WHERE id='n'")
         f.db.commit()
     elif action == "hand":
-        f.db.lock()
-        (body,), = frappe.db.sql("SELECT sealed FROM t026_handoff FOR UPDATE")
-        code = app.cipher().decrypt(body.encode(), ttl=600).decode()
-        assert code and code not in body
-        frappe.db.sql("DELETE FROM t026_handoff WHERE singleton=1")
-        f.db.commit()
-        return code
+        return take_handoff(f.pid)
     elif action == "freeze":
         f.db.lock()
         state["start"] = issued()

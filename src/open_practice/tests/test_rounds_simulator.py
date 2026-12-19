@@ -164,9 +164,10 @@ class RouteTests(TestCase):
             replace(self.block, buffer=181)
         with self.assertRaises(ValueError):
             Visit("v", "A", 0)
-        with self.assertRaises(ValueError):
-            simulate(replace(self.block, eligible_sites=frozenset("ABCD")),
-                     (*self.visits, Visit("extra", "D", 30)), self.travel, self.overhead)
+        four_sites = replace(self.block, eligible_sites=frozenset("ABCD"))
+        extra_visits = (*self.visits, Visit("extra", "D", 30))
+        with self.assertRaisesRegex(ValueError, "at most three"):
+            simulate(four_sites, extra_visits, self.travel, self.overhead)
 
 
 class RebalanceTests(TestCase):
@@ -229,8 +230,9 @@ class RebalanceTests(TestCase):
     def test_missing_travel_and_ambiguous_assignments_need_review(self):
         with self.assertRaises(ValueError):
             self.compare(travel={})
-        with self.assertRaises(ValueError):
-            self.compare(visits=self.visits + [Visit("visit-E1", "W2", 15)])
+        duplicate_visits = self.visits + [Visit("visit-E1", "W2", 15)]
+        with self.assertRaisesRegex(ValueError, "unique reference"):
+            self.compare(visits=duplicate_visits)
         with self.assertRaises(ValueError):
             self.compare(protected=("wrong",))
         with self.assertRaises(ValueError):
@@ -290,6 +292,11 @@ class EstimateTests(TestCase):
     def test_exact_scalar_cost_just_above_a_cent_boundary_still_rounds_up(self):
         quote = coverage_quote(Decimal("196.6666666666666666666666666667"), 20, 36)
         self.assertEqual(quote.monthly, Decimal("737.51"))
+
+    def test_fractional_margin_just_below_one_hundred_percent(self):
+        quote = coverage_quote(1, Decimal("99.99"), 12)
+        self.assertEqual(quote.per_round, Decimal("10000.00"))
+        self.assertEqual(quote.monthly, Decimal("10000.00"))
 
     def test_independent_rounding_and_invalid_commercial_assumptions(self):
         quote = coverage_quote(1, 25, 52)

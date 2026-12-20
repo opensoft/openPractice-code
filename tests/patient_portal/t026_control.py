@@ -60,7 +60,7 @@ def verified_actor(account):
     if frappe.conf.get("t026_keycloak") == 1:
         from t026_host import portal_site
 
-        return portal_site.IDP._verified_subject(test_subjects[account]).actor
+        return portal_site.login().provider._verified_subject(test_subjects[account]).actor
     subject = "test-person" if account == app.PATIENT else "second-person"
     return app.IDP._verified_subject(subject).actor
 
@@ -81,13 +81,22 @@ def seed(account_free, *, claim=False, household=False):
         from t026_host import portal_site
 
         # Even on a site with no patient accounts the link issuer is a signed-in registrar.
+        staff_only = account_free and frappe.conf.get("t026_native_staff") == 1
+        if staff_only:
+            assert not frappe.conf.get("open_practice_portal_sign_in")
+            assert "open_practice_portal_keycloak" not in frappe.conf
+            assert not Path("/tmp/t026-client").exists()
+            issuer = frappe_keycloak.configuration()[1]
+        else:
+            login = portal_site.login()
+            issuer = login.provider.issuer
         expected = {f.bench.REGISTRAR}
         if sys.argv[1:] == ["--native-staff"]:
             from open_practice.frappe_account_signup import _new_website_user
 
             assert frappe.conf.get("t026_native_staff") == 1 and portal_site.split_clients()
             assert frappe_keycloak.configuration()[:3] == (
-                portal_site.ORIGIN, portal_site.ISSUER, "openpractice-t026-staff")
+                login.origin, issuer, "openpractice-t026-staff")
             admin = "synthetic.practice-admin@registry.test"
             _new_website_user(admin, "/new-practice", creator=True)
             f.bench.seed_user(frappe, portal_site.FACILITY, password)
@@ -104,7 +113,7 @@ def seed(account_free, *, claim=False, household=False):
         test_subjects.clear()
         test_subjects.update(subjects)
         for local_user, subject in subjects.items():
-            frappe_keycloak._bind(local_user, portal_site.ISSUER, subject)
+            frappe_keycloak._bind(local_user, issuer, subject)
     if use_keycloak or not account_free:
         frappe.db.commit()
     for sql in (

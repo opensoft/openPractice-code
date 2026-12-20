@@ -25,7 +25,9 @@ def fixture_users(options):
     raise ValueError("Unexpected fixture mode")
 
 
-def make_clients(*, split, native_staff=False):
+def make_clients(*, split, native_staff=False, staff_only=False):
+    if staff_only and not native_staff:
+        raise ValueError("The guest-only site needs the native registrar.")
     if native_staff and not split:
         raise ValueError("Practice signup needs its own client.")
 
@@ -35,10 +37,13 @@ def make_clients(*, split, native_staff=False):
                     directAccessGrantsEnabled=False, attributes={"pkce.code.challenge.method": "S256"},
                     redirectUris=["https://127.0.0.1:8443/api/method/" + module + ".callback"])
 
-    clients = [registration("openpractice-t026", "open_practice.patient_portal.sign_in")]
-    clients[0]["attributes"]["post.logout.redirect.uris"] = (
-        "https://127.0.0.1:8443/api/method/open_practice.patient_portal.sign_in.entry"
-    )
+    clients = []
+    if not staff_only:
+        portal = registration("openpractice-t026", "open_practice.patient_portal.sign_in")
+        portal["attributes"]["post.logout.redirect.uris"] = (
+            "https://127.0.0.1:8443/api/method/open_practice.patient_portal.sign_in.entry"
+        )
+        clients.append(portal)
     if split:
         module = "open_practice.frappe_keycloak" if native_staff else "t026_host._t026_staff_oidc"
         clients.append(registration("openpractice-t026-staff", module))
@@ -61,12 +66,20 @@ if __name__ == "__main__":
         people.append(dict(id=subjects[local], username=username, email=username + "@example.invalid",
                            enabled=True, emailVerified=True, firstName="Synthetic", lastName=username.title(),
                            credentials=[dict(type="password", value=password, temporary=False)]))
-    clients = make_clients(split=split, native_staff=registrars or options == ["--split-clients", "--native-staff"])
+    native = registrars or options == ["--split-clients", "--native-staff"]
+    staff_only = registrars and options[2:] == ["--staff-only"]
+    clients = make_clients(split=split, native_staff=native, staff_only=staff_only)
     config = dict(realm="portal-test", enabled=True, registrationAllowed=False, sslRequired="all",
                   users=people, clients=clients)
-    write(bench, "/tmp/t026-client", clients[0]["secret"])
+    if not staff_only:
+        host = "keycloak.test" if native else "localhost"
+        registration = dict(origin="https://127.0.0.1:8443", issuer=f"https://{host}:9444/realms/portal-test",
+                            client=clients[0]["clientId"])
+        subprocess.run(["docker", "exec", bench, "bench", "--site", "registry.localhost", "set-config",
+                        "open_practice_portal_keycloak", json.dumps(registration), "--parse"], check=True)
+        write(bench, "/tmp/t026-client", clients[0]["secret"])
     if split:
-        write(bench, "/tmp/t026-staff-client", clients[1]["secret"])
+        write(bench, "/tmp/t026-staff-client", clients[-1]["secret"])
     write(bench, "/tmp/t026-subjects", json.dumps(subjects))
     write(browser, "/tmp/t026-users", json.dumps(accounts))
     write(realm, "/opt/keycloak/data/import/portal-test-realm.json", json.dumps(config))

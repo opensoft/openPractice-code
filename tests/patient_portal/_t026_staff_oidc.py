@@ -19,8 +19,10 @@ def admits_registrar(user):
     )
 
 
-LOGIN = PortalLogin(Keycloak(portal.ISSUER, "openpractice-t026-staff"), portal.ORIGIN,
-                    "/api/method/t026_host._t026_staff_oidc.callback", admit_user=admits_registrar)
+def login():
+    site = portal.login()
+    return PortalLogin(Keycloak(site.provider.issuer, "openpractice-t026-staff"), site.origin,
+                       "/api/method/t026_host._t026_staff_oidc.callback", admit_user=admits_registrar)
 
 
 def controller():
@@ -29,7 +31,7 @@ def controller():
     portal.check()
     require(portal.split_clients())
     # The ordinary landing resolves the current registry reader and portal duties.
-    return PortalEntry(LOGIN, _t026.PATH, Path("/tmp/t026-staff-client").read_text, lambda person: None)
+    return PortalEntry(login(), _t026.PATH, Path("/tmp/t026-staff-client").read_text, lambda person: None)
 
 
 @frappe.whitelist(allow_guest=True, methods=["GET"])

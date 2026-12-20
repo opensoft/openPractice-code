@@ -65,6 +65,38 @@ class PortalScreenTests(TestCase):
         result.set_cookie.assert_called_once_with(web.COOKIE, "view", max_age=900, secure=True, httponly=True,
                                                   samesite="Strict", path="/")
 
+    def test_delayed_denial_only_retires_its_own_guest_task(self):
+        web = self.load()
+        for newer in (False, True):
+            with self.subTest(newer=newer):
+                self.binding(web)
+                self.context.guest, self.context.kind, self.context.generation = "initial", "visit", "first"
+                controller = self.host.screen_controller.return_value
+
+                def restore(context, token):
+                    if context is not self.context:
+                        context.kind = "payment" if newer else "visit"
+                        context.generation = "second" if newer else "first"
+                        context.guest = "next" if newer else "initial"
+                    return "view", "guard"
+
+                controller.restore.side_effect = restore
+                self.request.cookies = {web.COOKIE: "view"}
+                self.request.method = "POST"
+                data = {"op": "refresh", "guard": "guard", "generation": "first"}
+                with patch.object(web, "form_fields", return_value=data), patch.object(
+                    web.FormScreen, "handle", side_effect=Held()
+                ):
+                    reply = web.screen()
+                self.assertEqual(reply.status, 403)
+                reply.delete_cookie.assert_not_called()
+                reply.set_cookie.assert_not_called()
+                self.assertEqual(controller.restore.call_count, 2)
+                if newer:
+                    self.save.assert_not_called()
+                else:
+                    self.save.assert_called_once_with(Context("guest"), "view", "guard")
+
     def test_each_request_requires_the_same_enabled_site_and_https_origin(self):
         web = self.load()
         self.binding(web)

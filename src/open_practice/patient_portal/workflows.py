@@ -60,11 +60,15 @@ WHEN NEW.version=OLD.version AND (
  WHERE c.bill=NEW.id AND c.version=NEW.version))))
 BEGIN UPDATE money SET version=version+1 WHERE id=NEW.id; END;
 CREATE TRIGGER revise_task AFTER UPDATE OF instructions,starts,ends,location,clinician,zone ON slots
-WHEN NEW.revision<=OLD.revision
+WHEN NEW.revision<=OLD.revision AND (
+ OLD.instructions IS NOT NEW.instructions OR OLD.starts IS NOT NEW.starts
+ OR OLD.ends IS NOT NEW.ends OR OLD.location IS NOT NEW.location
+ OR OLD.clinician IS NOT NEW.clinician OR OLD.zone IS NOT NEW.zone)
 BEGIN UPDATE slots SET revision=OLD.revision+1 WHERE id=NEW.id; END;
 CREATE TRIGGER task_floor BEFORE UPDATE OF revision ON slots WHEN NEW.revision<OLD.revision
 BEGIN SELECT RAISE(ABORT,'Stale instruction version'); END;
-CREATE TRIGGER revise_thread AFTER UPDATE OF slot,patient ON visits WHEN NEW.version<=OLD.version
+CREATE TRIGGER revise_thread AFTER UPDATE OF slot,patient ON visits
+WHEN NEW.version<=OLD.version AND (OLD.slot IS NOT NEW.slot OR OLD.patient IS NOT NEW.patient)
 BEGIN UPDATE visits SET version=OLD.version+1 WHERE id=NEW.id; END;
 CREATE TRIGGER thread_floor BEFORE UPDATE OF version ON visits WHEN NEW.version<OLD.version
 BEGIN SELECT RAISE(ABORT,'Stale visit version'); END;
@@ -104,10 +108,20 @@ BEGIN
  AND (OLD.capability='invite' OR assisted=1) AND patient IN (SELECT id FROM people WHERE office=OLD.office AND practice=OLD.practice);
 END;
 CREATE TRIGGER stop_bill_change AFTER UPDATE OF readable,eligible,guest,version,patient ON money
+WHEN OLD.readable IS NOT NEW.readable OR OLD.eligible IS NOT NEW.eligible
+ OR OLD.guest IS NOT NEW.guest OR OLD.version IS NOT NEW.version
+ OR OLD.patient IS NOT NEW.patient
 BEGIN UPDATE links SET revoked=1 WHERE purpose='payment' AND target=NEW.id; END;
 CREATE TRIGGER stop_visit_change AFTER UPDATE OF state,version,slot,eligible,patient ON visits
+WHEN OLD.state IS NOT NEW.state OR OLD.version IS NOT NEW.version
+ OR OLD.slot IS NOT NEW.slot OR OLD.eligible IS NOT NEW.eligible
+ OR OLD.patient IS NOT NEW.patient
 BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target=NEW.id; END;
 CREATE TRIGGER stop_instruction_change AFTER UPDATE OF instructions,revision,starts,ends,location,clinician,zone ON slots
+WHEN OLD.instructions IS NOT NEW.instructions OR OLD.starts IS NOT NEW.starts
+ OR OLD.ends IS NOT NEW.ends OR OLD.location IS NOT NEW.location
+ OR OLD.clinician IS NOT NEW.clinician OR OLD.zone IS NOT NEW.zone
+ OR OLD.revision IS NOT NEW.revision
 BEGIN UPDATE links SET revoked=1 WHERE purpose='visit' AND target IN (SELECT id FROM visits WHERE slot=NEW.id); END;
 """
 

@@ -708,12 +708,14 @@ payment. Check both the accessible name and the visible focus indicator.
 Submit with Enter or tap. Verify the original actor survives an assisted
 retry and one simulated payment posts once.
 
-For a screen-reader run, record the link name, the first Tab into the
-field and the next Tab to the action separately. Use the desktop
-keyboard on the first attempt before any programmatic entry or retry. Repeat with the staff window still
-open, using a separate guest context in the same browser. Record focus
-and spoken output separately. A keyboard test alone cannot establish
-what was announced.
+Record the title and opening link announcements separately before any
+keypress. On a delivered link, use Tab or Enter to reach the matching
+field. Check the label and next action before typing on the desktop
+keyboard. Press Tab once from the field and check the button name and
+role. Retain silence on the first pass even if Shift+Tab and Tab work.
+For a plain address or after switching tasks, navigate from practice
+help with Tab. Repeat with staff still open in a separate context and
+again in a fresh browser. Record visible focus and speech separately.
 
 Inspect only aggregate counts. Never print messages or codes. Without the
 local receiver the existing private inbox still supplies the test codes.

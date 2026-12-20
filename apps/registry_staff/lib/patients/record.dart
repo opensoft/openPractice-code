@@ -1637,6 +1637,7 @@ class _PatientRecordState extends State<PatientRecord> {
           asOf == null &&
           patient['active'] == true)
         PortalInvitation(
+          key: ValueKey((widget.practiceId, widget.patientId)),
           api: widget.api,
           practice: widget.practiceId,
           office: patient['office_id'] as String,

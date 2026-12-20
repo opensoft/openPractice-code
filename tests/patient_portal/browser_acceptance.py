@@ -121,15 +121,21 @@ def check_visit_focus(page, *, has_task):
         page.keyboard.press("Tab")
         current = controls.nth(index)
         expect(current).to_be_focused()
-        # Firefox may still be scrolling when focus changes.
-        page.wait_for_function("""() => {
-            const control = document.activeElement;
-            const rect = control.getBoundingClientRect();
-            const style = getComputedStyle(control);
-            const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
-            return ring > 0 && rect.top >= ring && rect.bottom <= innerHeight - ring
-                && rect.left >= ring && rect.right <= document.documentElement.clientWidth - ring;
-        }""", timeout=2500)
+        check_focus_ring(page)
+
+
+def check_focus_ring(page):
+    # Firefox may still be scrolling when focus changes.
+    page.wait_for_function("""() => {
+        const control = document.activeElement;
+        const rect = control.getBoundingClientRect();
+        const style = getComputedStyle(control);
+        const width = parseFloat(style.outlineWidth);
+        if (!(width > 0) || ["none", "hidden"].includes(style.outlineStyle)) return false;
+        const ring = width + parseFloat(style.outlineOffset);
+        return control.matches(":focus-visible") && ring > 0 && rect.top >= ring && rect.bottom <= innerHeight - ring
+            && rect.left >= ring && rect.right <= document.documentElement.clientWidth - ring;
+    }""", timeout=2500)
 
 
 def check(browser, site, touch):
@@ -298,9 +304,9 @@ def guest_only(browser, site, touch):
     site.call("issue", STAFF, "a", "payment", "a1")
 
     def enter_code(page, kind, code):
-        expect(page).to_have_title("Enter a visit or payment code · Press Tab to reach the code field · Skip to practice help with the first link · Synthetic only")
+        expect(page).to_have_title("Enter a visit or payment code · Press Tab until you reach your code field · Skip to practice help with the first link · Synthetic only")
         expect(page.get_by_role("heading", name="Enter a visit or payment code", exact=True)).to_be_visible()
-        expect(page.get_by_text("Tap the field or press Tab to enter the code from your message.", exact=False)).to_be_visible()
+        expect(page.get_by_text("Tap your code field or press Tab until you reach it.", exact=False)).to_be_visible()
         field = page.get_by_role("textbox", name=kind.title() + " link code", exact=True)
         start = page.locator("a.code-start:target")
         expect(start).to_have_attribute("id", kind + "-code")
@@ -317,6 +323,8 @@ def guest_only(browser, site, touch):
         # Check before entry. Filling a field can silently move focus.
         expect(field).to_be_focused()
         expect(field).to_be_in_viewport()
+        if not touch:
+            check_focus_ring(page)
         if touch:
             field.fill(code)
         else:
@@ -330,6 +338,7 @@ def guest_only(browser, site, touch):
                 page.keyboard.press("Tab")
             expect(button).to_be_focused()
             expect(button).to_be_in_viewport()
+            check_focus_ring(page)
         with page.expect_navigation(wait_until="domcontentloaded") as response:
             if touch:
                 button.tap()
@@ -339,6 +348,23 @@ def guest_only(browser, site, touch):
         if not touch and response.value.status == 200:
             expect(page.get_by_role("link", name="Skip to practice help", exact=True)).to_be_focused()
         return response.value.status
+
+    def check_both_fields(page):
+        expect(page.locator(".code-start:visible")).to_have_count(0)
+        expect(page.get_by_role("link", name="Skip to practice help", exact=True)).to_be_focused()
+        for kind in ("Visit", "Payment"):
+            page.keyboard.press("Tab")
+            field = page.get_by_role("textbox", name=kind + " link code", exact=True)
+            expect(field).to_be_focused()
+            check_focus_ring(page)
+            expect(field).to_have_value("")
+            if kind == "Visit":
+                page.keyboard.press("Tab")
+                expect(page.get_by_role("button", name="See arrival instructions")).to_be_focused()
+
+    if not touch:
+        with page_for(browser, site, Context("guest"), metrics, touch) as guest:
+            check_both_fields(guest)
 
     # Following the entry link only moves focus. It never submits a code.
     for kind in ("visit", "payment"):
@@ -352,6 +378,8 @@ def guest_only(browser, site, touch):
             field = guest.get_by_role("textbox", name=kind.title() + " link code", exact=True)
             expect(field).to_be_focused()
             expect(field).to_be_in_viewport()
+            if not touch:
+                check_focus_ring(guest)
             expect(field).to_have_value("")
             expect(guest.locator(".code-start:visible")).to_have_count(0)
             assert guest.url.endswith(f"#{kind}-code-input")
@@ -363,6 +391,9 @@ def guest_only(browser, site, touch):
         assert press(guest, "Acknowledge") == 200
         assert press(guest, "Refresh") == 200
         expect(guest.get_by_text("Already acknowledged")).to_be_visible()
+        if not touch:
+            assert press(guest, "Use another link", tabs=2) == 200
+            check_both_fields(guest)
     with page_for(browser, site, Context("guest"), metrics, touch, fragment="#payment-code") as guest:
         enter_code(guest, "payment", site.sent[1][2])
         assert press(guest, "View permitted amount") == 200

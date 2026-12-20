@@ -233,7 +233,8 @@ def home(page, status=200):
 
 
 def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
-    context = browser.new_context(viewport={"width": 360 if mobile else 1200, "height": 780}, has_touch=mobile)
+    viewport = {"width": 320, "height": 740} if guest_link else {"width": 360 if mobile else 1200, "height": 780}
+    context = browser.new_context(viewport=viewport, has_touch=mobile)
     context.on("console", lambda message: report("console", message.text))
     context.on("weberror", lambda error: report("page_errors", str(error.error)))
     context.on("request", lambda request: report("requests", request.url))
@@ -1165,12 +1166,24 @@ def open_guest_message(browser, kind, delivery, *, mobile=False):
     code, link = delivery
     if link:
         assert link == ROUTE + "#" + kind + "-code" and code not in link
+        # Try both input modes on fresh contexts, keeping staff open. Only
+        # the requested mode may submit, and the first visit uses real Tabs.
+        preview = session(browser, mobile=not mobile, guest_link=link)
+        try:
+            enter_guest_code(preview, kind, code, mobile=not mobile, linked=True)
+        finally:
+            preview.context.close()
     page = session(browser, mobile=mobile, guest_link=link)
-    expect(page).to_have_title("Enter a visit or payment code · Press Tab to reach the code field · Skip to practice help with the first link · Synthetic only")
+    enter_guest_code(page, kind, code, mobile=mobile, linked=bool(link))
+    return page
+
+
+def enter_guest_code(page, kind, code, *, mobile, linked):
+    expect(page).to_have_title("Enter a visit or payment code · Press Tab until you reach your code field · Skip to practice help with the first link · Synthetic only")
     expect(page.get_by_role("heading", name="Enter a visit or payment code", exact=True)).to_be_visible()
-    expect(page.get_by_text("Tap the field or press Tab to enter the code from your message.", exact=False)).to_be_visible()
+    expect(page.get_by_text("Tap your code field or press Tab until you reach it.", exact=False)).to_be_visible()
     field = page.get_by_label(kind.title() + " link code", exact=True)
-    if link:
+    if linked:
         start = page.locator("a.code-start:target")
         expect(start).to_have_attribute("id", kind + "-code")
         expect(start).to_be_focused()
@@ -1186,19 +1199,18 @@ def open_guest_message(browser, kind, delivery, *, mobile=False):
         # Check before entry. Filling a field can silently move focus.
         expect(field).to_be_focused()
         expect(field).to_be_in_viewport()
-    if link and not mobile:
+    if linked and not mobile:
         page.keyboard.type(code)
     else:
         field.fill(code)
     assert field.input_value() == code
-    if link:
+    if linked:
         # Exercise actual Tab order before the generic activation helper runs.
         page.keyboard.press("Tab")
         label = {"visit": "See arrival instructions", "payment": "View permitted amount"}[kind]
         action = page.get_by_role("button", name=label, exact=True)
         expect(action).to_be_focused()
         expect(action).to_be_in_viewport()
-    return page
 
 
 def exercise_contact_window(browser, staff, original, detail, issue, arrival):

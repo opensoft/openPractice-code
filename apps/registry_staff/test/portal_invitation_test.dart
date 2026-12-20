@@ -46,6 +46,7 @@ void main() {
     Completer<http.Response>? preview,
     Completer<http.Response>? revoke,
     Completer<http.Response>? sessions,
+    Completer<void>? history,
   }) async {
     Record patient(String id) => {
       'patient_id': id,
@@ -87,6 +88,7 @@ void main() {
               ],
             });
           case 'read_patient':
+            if (body['include_history'] == true) await history?.future;
             return reply({
               ...patient(body['patient_id'] as String),
               'office_id': 'office',
@@ -100,7 +102,8 @@ void main() {
             return sessions!.future;
           case 'invitation_v1':
             expect(request.url.path, '/api/method/$_testMethod');
-            if (sessions != null && body['patient_id'] == 'first') {
+            if ((sessions != null || history != null) &&
+                body['patient_id'] == 'first') {
               if (body['action'] == 'preview') {
                 return reply({
                   'available': true,
@@ -214,6 +217,32 @@ void main() {
     await tester.pumpAndSettle();
     expect(lookups, isEmpty);
     expect(find.text('Dispatch invitation'), findsOneWidget);
+  });
+
+  testWidgets('record history preserves a confirmed invitation', (
+    tester,
+  ) async {
+    final history = Completer<void>();
+    final lookups = <String>[];
+    await search(tester, lookups, history: history);
+    await openRecord(tester, 'first');
+    await tester.tap(find.text('Invite to portal'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm invitation'));
+    await tester.pumpAndSettle();
+    expect(find.text('Dispatch invitation'), findsOneWidget);
+    lookups.clear();
+    final show = find.text('Show version history');
+    await tester.ensureVisible(show);
+    await tester.tap(show);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    history.complete();
+    await tester.pumpAndSettle();
+    expect(lookups, isEmpty);
+    expect(find.text('Dispatch invitation'), findsOneWidget);
+    expect(find.text('Hide version history'), findsOneWidget);
   });
 
   testWidgets('Back waits for a pending revoke before refreshing search', (

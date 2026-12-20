@@ -132,6 +132,33 @@ receiver in the run. Preserve the existing storage and disclosure checks.
    the realm, temporary client material and browser profile. Keep integrated
    acceptance pending for the actual deployment and delivery configuration.
 
+### Shared mailbox and delivery recovery with Keycloak
+
+For the shared mailbox, create a four-person realm on a fresh site.
+Each adult, the registrar and the independent verifier must sign in once.
+The verifier checks the existing spouse in the registry. Confirm that
+revoking the second adult’s portal access preserves the guarantor relationship.
+
+```sh
+bash t026_keycloak.sh "$bench" "$browser" --household
+python3 -u t026_bridge.py "$bench" "$browser" --household
+```
+
+On another fresh site use the default realm for the two simulated
+delivery failures. Only the registrar and first patient sign in. Check
+that neither invitation was sent and that assisted activation succeeds
+after independent verification.
+
+```sh
+bash t026_keycloak.sh "$bench" "$browser"
+python3 -u t026_bridge.py "$bench" "$browser" --delivery-timeout
+```
+
+The default realm also supports cancellation, claim rehearsal and the
+missing HealthLinc destination with the same pair of sign-ins. Idle tests
+use two registrar and four patient sign-ins across browser contexts.
+Only the full journey checks the facility member without an assignment.
+
 ### Keycloak registrar for guest-only journeys
 
 Use the same private TLS and browser setup on a fresh site for each run.

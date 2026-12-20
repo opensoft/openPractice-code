@@ -13,14 +13,22 @@ def write(container, destination, value):
                    input=value.encode(), check=True)
 
 
+def fixture_users(options):
+    if options == ["--staff-only"]:
+        return ("registrar",)
+    if options == ["--household"]:
+        return ("registrar", "portal", "household", "concurrent-registrar")
+    if not options:
+        return ("registrar", "other-registrar", "portal", "household", "facility")
+    raise ValueError("Unexpected fixture mode")
+
+
 if __name__ == "__main__":
     bench, browser, realm, *options = sys.argv[1:]
-    if options not in ([], ["--staff-only"]):
-        raise ValueError("Unexpected fixture mode")
+    users = fixture_users(options)
     assert bench.startswith("openpractice-registry-t026-") and bench.endswith("-bench")
     assert browser == bench.removesuffix("-bench") + "-browser" and realm == bench + "-keycloak"
     people, accounts, subjects = [], {}, {}
-    users = ("registrar",) if options else ("registrar", "other-registrar", "portal", "household", "facility")
     for username in users:
         local = f"synthetic.{username}@registry.test"
         password = token_urlsafe(40)

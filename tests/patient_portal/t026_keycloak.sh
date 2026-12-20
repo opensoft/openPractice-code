@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run after the private TLS proxy and browser start. The parent trap owns teardown.
 set -euo pipefail
-[[ $# == 2 || ( $# == 3 && $3 == --staff-only ) ]] || exit 2
+[[ $# == 2 || ( $# == 3 && ( $3 == --staff-only || $3 == --household ) ) ]] || exit 2
 bench=$1
 browser=$2
 [[ $bench =~ ^openpractice-registry-t026-[a-f0-9]{16}-bench$ ]]

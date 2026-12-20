@@ -48,6 +48,33 @@ if KEYCLOAK:
     assert not os.environ.get("REGISTRY_TEST_PASSWORD")
 
 
+def keycloak_result(options, accounts, callbacks, result):
+    """Check the imported realm separately from sign-ins made during this journey."""
+    realm = {"registrar", "other-registrar", "portal", "household", "facility"}
+    evidence = dict(logins=dict(callbacks), tls="1.3", native_callback=True, password_path=False)
+    if options in (["--account-free"], ["--contact-window"]):
+        assert result["counts"]["account_free"]
+        realm = {"registrar"}
+        expected = Counter(registrar=1)
+        evidence["staff_only"] = True
+    elif options == ["--household"]:
+        realm = {"registrar", "concurrent-registrar", "portal", "household"}
+        expected = Counter(realm)
+    elif options in (["--delivery-timeout"], ["--cancellation"], ["--claim-rehearsal"], ["--no-healthlinc"]):
+        expected = Counter(registrar=1, portal=1)
+    elif options in (["--idle"], ["--idle-default"]):
+        expected = Counter(registrar=2, portal=4)
+    elif options in ([], ["--patient-first"], ["--installed-healthlinc"],
+                     ["--installed-healthlinc", "--patient-first"]):
+        expected = Counter(realm) + Counter(portal=1)
+        evidence["facility_without_assignment_denied"] = True
+    else:
+        raise ValueError("Unexpected browser journey")
+    assert set(accounts) == {f"synthetic.{role}@registry.test" for role in realm}
+    assert callbacks == expected
+    return evidence
+
+
 def keycloak_login(page, *, touch=False, status=200):
     user = pending_login[page]
     username, password = identities[user]
@@ -2178,16 +2205,8 @@ if __name__ == "__main__":
             assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
             result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers),
                                           guest_deliveries=len(delivery_markers))
-            if KEYCLOAK and sys.argv[1:] in (["--account-free"], ["--contact-window"]):
-                assert set(identities) == {"synthetic.registrar@registry.test"}
-                assert result["counts"]["account_free"] and logins == Counter(registrar=1)
-                result["keycloak"] = dict(logins=dict(logins), tls="1.3", native_callback=True,
-                                          staff_only=True, password_path=False)
-            elif KEYCLOAK:
-                assert logins == Counter(registrar=1, portal=2, household=1, facility=1,
-                                        **{"other-registrar": 1})
-                result["keycloak"] = dict(logins=dict(logins), tls="1.3", native_callback=True,
-                                          facility_without_assignment_denied=True, password_path=False)
+            if KEYCLOAK:
+                result["keycloak"] = keycloak_result(sys.argv[1:], identities, logins, result)
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

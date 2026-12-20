@@ -76,7 +76,9 @@ def seed(account_free, *, claim=False, household=False):
 
         # Even on a site with no patient accounts the link issuer is a signed-in registrar.
         expected = {f.bench.REGISTRAR}
-        if not account_free:
+        if household:
+            expected.update((app.PATIENT, app.SHARED, f.bench.RACE_REGISTRAR))
+        elif not account_free:
             f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
             expected.update((app.PATIENT, app.SHARED, _t026_oidc.FACILITY, "synthetic.other-registrar@registry.test"))
         path = Path("/tmp/t026-subjects")

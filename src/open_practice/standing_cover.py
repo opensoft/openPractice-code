@@ -8,6 +8,7 @@ on every action. No changes are made to bookings, attendance or payroll.
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import groupby
 from threading import Lock
 from uuid import uuid4
 
@@ -17,13 +18,14 @@ from .standing_book import Reservation
 
 _DENIED = "Recheck access and the current coverage proposal."
 _DECISIONS = {"accept": "accepted", "decline": "declined"}
+Coverage = Segment | tuple[Segment, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class Offer:
     reference: str
     originals: tuple[Reservation, ...]
-    segment: Segment
+    segment: Coverage
     proposed_by: str
     status: str = "proposed"
     decided_by: str | None = None
@@ -44,25 +46,43 @@ def _validate_visit(visit: Reservation, segment: Segment) -> None:
         raise ValueError("The substitute must cover each original time in full.")
 
 
-def _validate(originals: tuple[Reservation, ...], segment: Segment) -> None:
-    if not originals or type(segment) is not Segment or not segment.confirmed:
+def _assignments(segment: Coverage, count: int) -> tuple[Segment, ...]:
+    """A split supplies one segment per visit, with exactly one change of clinician."""
+    if type(segment) is Segment:
+        if segment.confirmed:
+            return (segment,) * count
+        raise ValueError("Select confirmed replacement capacity.")
+    if type(segment) is not tuple or len(segment) != count:
+        raise ValueError("Supply one replacement segment per original visit.")
+    if any(type(s) is not Segment or not s.confirmed for s in segment):
+        raise ValueError("Both replacement windows must be confirmed.")
+    # Group by the entire window so a clinician cannot silently change terms mid-run.
+    runs = [window for window, _ in groupby(segment)]
+    if len(runs) != 2 or runs[0].provider == runs[1].provider:
+        raise ValueError("Split coverage requires two clinicians with one handoff.")
+    return segment
+
+
+def _validate(originals: tuple[Reservation, ...], segment: Coverage) -> None:
+    if not originals:
         raise ValueError("Select booked visits and confirmed replacement capacity.")
-    for visit in originals:
-        _validate_visit(visit, segment)
-    if len({v.provider for v in originals}) != 1:
-        raise ValueError("Select visits for one absent clinician.")
+    assignments = _assignments(segment, len(originals))
+    for visit, window in zip(originals, assignments):
+        _validate_visit(visit, window)
+    if len({(v.provider, v.need.day) for v in originals}) != 1:
+        raise ValueError("Select visits for one absent clinician on one date.")
     if len({(v.need.patient, v.need.reference) for v in originals}) != len(originals):
         raise ValueError("Include each occurrence only once.")
-    ordered = sorted(originals, key=lambda v: v.start)
+    ordered = originals if type(segment) is tuple else sorted(originals, key=lambda v: v.start)
     if any(left.end > right.start for left, right in zip(ordered, ordered[1:])):
-        raise ValueError("One replacement clinician cannot cover overlapping visits.")
+        raise ValueError("Supply nonoverlapping visits in chronological order.")
 
 
 class CoverBook:
     """One decision per proposal. The authorization callback must not re-enter the book."""
 
     def __init__(
-        self, *, authorize: Callable[[str, str, tuple[Reservation, ...], Segment], bool],
+        self, *, authorize: Callable[[str, str, tuple[Reservation, ...], Coverage], bool],
     ):
         self._authorize = authorize
         self._lock = Lock()
@@ -80,11 +100,11 @@ class CoverBook:
         with self._lock:
             return self._history[-1] if self._history else None
 
-    def _require(self, actor: str, action: str, originals: tuple[Reservation, ...], segment: Segment) -> None:
+    def _require(self, actor: str, action: str, originals: tuple[Reservation, ...], segment: Coverage) -> None:
         if self._authorize(actor, action, originals, segment) is not True:
             raise PermissionError(_DENIED)
 
-    def propose(self, actor: str, originals: Iterable[Reservation], segment: Segment, key: str) -> Offer:
+    def propose(self, actor: str, originals: Iterable[Reservation], segment: Coverage, key: str) -> Offer:
         """Retain the original visits unchanged. Only a decline allows a new proposal."""
         _references(actor, key)
         visits = tuple(originals)
@@ -101,7 +121,8 @@ class CoverBook:
                 last = self._history[-1]
                 if last.status != "declined":
                     raise ValueError("This day already has a coverage proposal or decision.")
-                if (last.segment.day, last.originals[0].provider) != (segment.day, visits[0].provider):
+                original = last.originals[0]
+                if (original.need.day, original.provider) != (visits[0].need.day, visits[0].provider):
                     raise ValueError("Use a separate book for another day or absent clinician.")
             offer = Offer(uuid4().hex, visits, segment, actor)
             self._require(actor, "propose", visits, segment)

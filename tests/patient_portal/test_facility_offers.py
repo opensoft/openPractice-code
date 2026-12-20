@@ -89,8 +89,8 @@ class FacilityOfferTests(TestCase):
         for _ in range(15):
             self.assertEqual(self.listings(), (a, b))
         self.assertEqual(len(self.offers._tokens[self.session]), 2)
-        expected = set(self.rows)
-        self.assertEqual({self.resolve(a.token), self.resolve(b.token)}, expected)
+        resolved = {self.resolve(a.token), self.resolve(b.token)}
+        self.assertSetEqual(resolved, {FIRST, SECOND})
         removed = self.resolve(a.token)
         del self.rows[removed]
         with self.assertRaises(PermissionError):

@@ -59,8 +59,8 @@ class ReliefCoverageTests(TestCase):
         equal = replace(self.backup, block=replace(self.backup.block, start="office"))
         for order in ((equal, self.local), (self.local, equal)):
             first, second = self.options(candidates=order, needs=self.needs[:1])
-            expected = tuple(c.block.provider for c in order)
-            self.assertEqual((first.provider, second.provider), expected)
+            self.assertEqual(first.provider, order[0].block.provider)
+            self.assertEqual(second.provider, order[1].block.provider)
 
     def test_skip_unknown_oversized_and_incompatible_needs_in_supplied_order(self):
         first = Need("first", "rounds", 40)

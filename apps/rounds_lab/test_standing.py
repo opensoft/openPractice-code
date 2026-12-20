@@ -242,18 +242,21 @@ class StandingTests(TestCase):
         self.select()
         remaining = self.book.remaining
         schedule = self.example.schedule
-        reads = []
+        covered = self.book._covered
 
         def refresh():
             rows = schedule()
-            reads.append(True)
-            if len(reads) == 2:
-                change()
+            change()
             return rows
 
-        with patch.object(self.example, "schedule", refresh):
+        def final_read(segments):
+            with patch.object(self.example, "schedule", refresh):
+                return covered(segments)
+
+        with patch.object(self.book, "_covered", side_effect=final_read) as checked:
             with self.assertRaises(PermissionError):
                 self.act(CONFIRM)
+            checked.assert_called_once()
         self.assertEqual(self.book.remaining, remaining)
         self.assertFalse(self.book.bookings)
 

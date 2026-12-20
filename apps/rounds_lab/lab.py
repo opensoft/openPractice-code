@@ -321,27 +321,35 @@ class Lab:
         else:
             self._rounds_page(action, fields)
 
-    def _rounds_page(self, action, fields):
-        if self.page in ("publication", "calendar"):
-            self.wednesday.act(action, fields)
-        elif self.page == "planner" and action == "publication":
+    def _planner_action(self, action, fields):
+        if action == "publication":
             self.wednesday.enter_provider()
-        elif self.page == "roster" and action == "calendar":
-            self.wednesday.enter_calendar()
-        elif self.page == "planner" and action == "transfer":
+        elif action == "transfer":
             self.simulate_transfer()
-        elif self.page == "planner" and action in ("split", "timing", "team"):
+        elif action in ("split", "timing", "team"):
             self.access("staff")
             self.page = action
+        elif action == "week":
+            self._week(action)
+        else:
+            self._rounds(action, fields)
+
+    def _rounds_page(self, action, fields):
+        if self.page == "planner":
+            self._planner_action(action, fields)
+        elif self.page in ("publication", "calendar"):
+            self.wednesday.act(action, fields)
+        elif self.page == "roster" and action == "calendar":
+            self.wednesday.enter_calendar()
         elif self.page in ("split", "timing"):
             self._planning(action, fields)
         elif self.page == "team":
             self._compare_team(action, fields)
-        elif self.page == "week" or (self.page == "planner" and action == "week"):
+        elif self.page == "week":
             self._week(action)
         elif self.page == "series" or (self.page == "roster" and action == "series"):
             self._series(action, fields)
-        elif self.page in ("roster", "planner"):
+        elif self.page == "roster":
             self._rounds(action, fields)
         else:
             raise PermissionError

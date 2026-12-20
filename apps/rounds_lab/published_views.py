@@ -6,6 +6,10 @@ WEDNESDAY = "Willow Court · Wednesday, January 6"
 CALENDAR = "Round calendar"
 
 
+def resident_name(ref):
+    return f"Resident {ref}"
+
+
 def _controls(example):
     if example.book:
         return ""
@@ -64,7 +68,7 @@ def publication(lab, clock):
 
 
 def _appointments(example, rows):
-    content = "".join(line("Resident " + row.resident,
+    content = "".join(line(resident_name(row.resident),
                            f"{row.start:%H:%M} – {row.end:%H:%M} · {row.provider}") for row in rows)
     if not rows:
         content = "<p>No visits booked yet.</p>"
@@ -80,7 +84,7 @@ def _requests(example):
     content = ""
     for resident, (need, _) in choices.items():
         detail = f"{need.minutes} min" if need.minutes else "Estimate needed"
-        content += check("visit", resident, "Resident " + resident, detail)
+        content += check("visit", resident, resident_name(resident), detail)
     if choices:
         content += ("<p>Visits fill in request order. Extra visits and those without estimates "
                     "stay pending for practice review.</p>" + button("Book or request selected", "reserve"))
@@ -88,7 +92,7 @@ def _requests(example):
         content = "<p>Add more residents to rounds from the roster.</p>"
     if pending:
         content += "<h3>Awaiting review</h3>"
-        content += "".join(line("Resident " + person, reason) for person, reason in pending.items())
+        content += "".join(line(resident_name(person), reason) for person, reason in pending.items())
     return panel("Outstanding requests", content)
 
 

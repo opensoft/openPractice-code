@@ -7,7 +7,7 @@ from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 from pricing_example import MARGINS, pricing
 from published_example import OPERATOR, SITE
-from published_views import CALENDAR, calendar, publication
+from published_views import CALENDAR, calendar, publication, resident_name
 from representatives import representatives
 from visit_prep import preparation
 
@@ -208,6 +208,18 @@ def confirmed(lab):
             + button("Prepare for visits", "prepare"))
 
 
+def _resident_row(default, needs, booked):
+    name = resident_name(default.patient)
+    row = line(name, f"Booked · {booked.start:%a %b %d, %H:%M}") if booked else ""
+    for index, need in enumerate(needs, 1):
+        duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
+        row += line(name, f"Request {index} · {duration}")
+    if booked or any((n.reference, n.day) == (default.reference, default.day) for n in needs):
+        return row, False
+    duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
+    return row + check("resident", default.patient, name, duration), True
+
+
 def roster(lab):
     site = lab.access("facility", "roster").site
     requests = lab.requests(site)
@@ -221,16 +233,9 @@ def roster(lab):
         entries = lab.wednesday.calendar.entries(lab.session, lab.selection)
         booked = {row.resident: row for row in entries}
     for p in lab.roster.residents(lab.session, lab.selection):
-        if p in booked:
-            people += line("Resident " + p, f"Booked · {booked[p].start:%a %b %d, %H:%M}")
-        default = lab.need(p)
-        needs = [r for r in requests if r.patient == p]
-        for i, need in enumerate(needs, 1):
-            duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
-            people += line("Resident " + p, f"Request {i} · {duration}")
-        if p not in booked and not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
-            duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
-            people += check("resident", p, "Resident " + p, duration)
+        row, available = _resident_row(lab.need(p), [r for r in requests if r.patient == p], booked.get(p))
+        people += row
+        if available:
             submit = button("Add to rounds", "submit")
     if people:
         submit += button("Recurring rounds", "series", "secondary")

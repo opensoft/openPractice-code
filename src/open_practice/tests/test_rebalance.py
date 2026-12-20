@@ -1,0 +1,175 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import date, timedelta
+from itertools import permutations
+from unittest import TestCase
+
+from open_practice.rebalance import RebalanceReview, WeekInputs
+from open_practice.rounds_simulator import Block, Visit
+
+
+MONDAY = date(2027, 1, 4)
+STAFF = "scheduler"
+REVIEWER = "manager"
+PRACTICE = "practice-a"
+
+
+class RebalanceReviewTests(TestCase):
+    def setUp(self):
+        sites = ("E1", "W1", "E2", "W2")
+        block = Block("doctor", 180, "private", "private", frozenset(sites), buffer=15)
+        self.visits = [Visit(site, site, 30) for site in sites]
+        self.travel = {(a, b): 5 if a[0] == b[0] else 35 for a, b in permutations(sites, 2)}
+        for site in sites:
+            self.travel["private", site] = self.travel[site, "private"] = 15
+        self.overhead = dict.fromkeys(sites, 5)
+        self.baseline = [list(sites[:2]), list(sites[2:])]
+        self.inputs = WeekInputs(block, block, self.visits, self.travel, self.overhead,
+                                 self.baseline, protected=("E1",), revision=1)
+        self.staff = {(actor, PRACTICE) for actor in (STAFF, REVIEWER)}
+        self.staff.add(("outside", "practice-b"))
+        self.reads = []
+        self.board = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff,
+                                     read=self.read)
+
+    def read(self, practice, week):
+        self.reads.append((practice, week))
+        return self.inputs
+
+    def test_manual_and_weekly_share_one_review_for_the_same_week(self):
+        proposal = self.board.propose(STAFF, MONDAY, trigger="weekly")
+        sunday = MONDAY + timedelta(days=6)
+        self.assertEqual(self.board.propose(REVIEWER, sunday), proposal)
+        self.assertEqual((proposal.week, proposal.revision, proposal.trigger), (MONDAY, 1, "weekly"))
+        self.assertEqual(self.reads, [(PRACTICE, MONDAY)] * 2)
+        result = proposal.result
+        self.assertEqual([p.drive_minutes for p in result.baseline], [65, 65])
+        self.assertEqual([p.drive_minutes for p in result.proposal], [35, 35])
+        self.assertEqual(result.saved_minutes, 60)
+        self.assertEqual(set(result.moved_sites), {"E2", "W1"})
+        self.assertIn("E1", result.proposal[0].order)
+        self.assertEqual(self.board.history(STAFF), (proposal,))
+        self.assertEqual(len(self.board.audit(STAFF)), 1)
+
+    def test_approval_keeps_baseline_unchanged_and_cannot_be_replayed(self):
+        original = self.board.propose(STAFF, MONDAY)
+        approved = self.board.review(REVIEWER, original.id, "approve")
+        self.assertEqual((approved.status, approved.reviewer), ("approved", REVIEWER))
+        self.assertEqual(self.board.propose(STAFF, MONDAY), approved)
+        self.assertEqual(self.inputs.baseline, (("E1", "W1"), ("E2", "W2")))
+        self.assertEqual(approved.result, original.result)
+        self.assertEqual(original.status, "pending")
+        with self.assertRaises(ValueError):
+            self.board.review(STAFF, original.id, "decline")
+        events = self.board.audit(STAFF)
+        self.assertEqual([(e.actor, e.action, e.status, e.revision) for e in events],
+                         [(STAFF, "manual", "pending", 1), (REVIEWER, "approve", "approved", 1)])
+        self.assertNotIn("private", repr((events, approved, self.inputs)))
+
+    def test_new_booking_invalidates_approval_and_preserves_review_history(self):
+        proposal = self.board.propose(STAFF, MONDAY)
+        booking = Visit("booked", "W1", 15)
+        self.inputs = replace(self.inputs, visits=(*self.visits, booking),
+                              protected=("E1", "W1"), revision=2)
+        stale = self.board.review(REVIEWER, proposal.id, "approve")
+        self.assertEqual(stale.status, "stale")
+        event = self.board.audit(STAFF)[-1]
+        self.assertEqual((event.revision, event.observed_revision), (1, 2))
+        current = self.board.propose(STAFF, MONDAY)
+        self.assertNotEqual(stale.id, current.id)
+        self.assertIn("booked", current.result.proposal[0].scheduled)
+        self.assertEqual(current.result.moved_sites, ())
+        self.assertEqual(self.board.history(REVIEWER), (stale, current))
+        self.assertEqual(stale.result.saved_minutes, 60)
+
+    def test_supersede_before_review_and_keep_unresolved_demand(self):
+        first = self.board.propose(STAFF, MONDAY)
+        pending = Visit("needs-review", "W2", None)
+        self.inputs = replace(self.inputs, revision=2, visits=(*self.visits, pending))
+        second = self.board.propose(STAFF, MONDAY)
+        self.assertEqual(self.board.history(STAFF)[0].status, "stale")
+        self.assertEqual(second.result.proposal[1].pending, ("needs-review",))
+        with self.assertRaises(ValueError):
+            self.board.review(STAFF, first.id, "approve")
+        self.assertEqual([e.action for e in self.board.audit(STAFF)], ["manual", "supersede", "manual"])
+
+    def test_declined_proposal_stays_closed_and_next_week_is_independent(self):
+        proposal = self.board.propose(STAFF, MONDAY)
+        declined = self.board.review(REVIEWER, proposal.id, "decline")
+        self.assertEqual(declined.status, "declined")
+        self.assertEqual(self.board.propose(STAFF, MONDAY, trigger="weekly"), declined)
+        next_week = self.board.propose(STAFF, MONDAY + timedelta(days=7))
+        self.assertEqual(next_week.status, "pending")
+        self.assertEqual(self.board.history(STAFF), (declined, next_week))
+
+    def test_snapshot_copies_inputs_and_detects_travel_change_without_revision(self):
+        first = self.board.propose(STAFF, MONDAY)
+        self.travel["E1", "E2"] = 7
+        self.overhead["W1"] = 80
+        self.baseline[0].reverse()
+        self.visits.clear()
+        self.assertEqual(self.inputs.compare(), first.result)
+        self.inputs = replace(self.inputs, travel=self.travel)
+        self.assertEqual(self.board.review(STAFF, first.id, "approve").status, "stale")
+        with self.assertRaises(ValueError):
+            self.board.propose(STAFF, MONDAY)
+
+    def test_capacity_change_and_revision_only_change_each_require_review(self):
+        proposal = self.board.propose(STAFF, MONDAY)
+        self.inputs = replace(self.inputs, first=replace(self.inputs.first, minutes=170))
+        self.assertEqual(self.board.review(STAFF, proposal.id, "approve").status, "stale")
+        self.inputs = replace(self.inputs, revision=2)
+        proposal = self.board.propose(STAFF, MONDAY)
+        self.inputs = replace(self.inputs, revision=3)
+        self.assertEqual(self.board.review(STAFF, proposal.id, "approve").status, "stale")
+
+    def test_staff_grants_checked_for_every_operation(self):
+        proposal = self.board.propose(STAFF, MONDAY)
+        self.staff.remove((STAFF, PRACTICE))
+        for actor in (STAFF, "outside"):
+            with self.assertRaises(PermissionError):
+                self.board.review(actor, proposal.id, "approve")
+            with self.assertRaises(PermissionError):
+                self.board.history(actor)
+            with self.assertRaises(PermissionError):
+                self.board.audit(actor)
+            with self.assertRaises(PermissionError):
+                self.board.propose(actor, MONDAY)
+        self.assertEqual(self.board.history(REVIEWER), (proposal,))
+        self.assertEqual(len(self.reads), 1)
+
+    def test_access_lost_during_refresh_cannot_complete_approval(self):
+        def read_and_revoke(practice, week):
+            self.staff.discard((REVIEWER, practice))
+            return self.read(practice, week)
+
+        board = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff,
+                                read=read_and_revoke)
+        proposal = board.propose(STAFF, MONDAY)
+        self.staff.add((REVIEWER, PRACTICE))
+        with self.assertRaises(PermissionError):
+            board.review(REVIEWER, proposal.id, "approve")
+        self.assertEqual(board.history(STAFF), (proposal,))
+
+    def test_concurrent_manual_and_weekly_triggers_share_the_decision(self):
+        def run(trigger):
+            return self.board.propose(STAFF, MONDAY, trigger=trigger)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            proposals = list(pool.map(run, ["manual", "weekly"] * 5))
+        self.assertEqual(len({p.id for p in proposals}), 1)
+        self.assertEqual(len(self.board.history(STAFF)), 1)
+
+    def test_invalid_actions_and_unknown_proposal_are_rejected(self):
+        with self.assertRaises(ValueError):
+            replace(self.inputs, revision=True)
+        with self.assertRaises(ValueError):
+            replace(self.inputs, protected="E1")
+        with self.assertRaises(ValueError):
+            self.board.propose(STAFF, MONDAY, trigger="auto")
+        with self.assertRaises(ValueError):
+            self.board.review(STAFF, "other-practice-id", "approve")
+        proposal = self.board.propose(STAFF, MONDAY)
+        with self.assertRaises(ValueError):
+            self.board.review(STAFF, proposal.id, "publish")
+        self.assertEqual(self.board.history(STAFF), (proposal,))

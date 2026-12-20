@@ -43,6 +43,7 @@ void main() {
     WidgetTester tester,
     List<String> lookups, {
     bool canRead = true,
+    bool lifecycle = false,
     Completer<http.Response>? preview,
     Completer<http.Response>? revoke,
     Completer<http.Response>? sessions,
@@ -68,6 +69,7 @@ void main() {
                   'office_label': 'Synthetic Office',
                   'can_search': true,
                   'can_read': canRead,
+                  'can_review_patient_lifecycle': lifecycle,
                   'can_schedule': sessions != null,
                 },
               ],
@@ -86,6 +88,18 @@ void main() {
                   },
                 },
               ],
+            });
+          case 'list_patient_lifecycle_reviews':
+            return reply({
+              'items': [
+                {'kind': 'hard_delete', 'review_id': 'removal1'},
+              ],
+            });
+          case 'read_review':
+            return reply({
+              'review_id': 'removal1',
+              'patient_id': 'first',
+              'blocker': 'linked_activity',
             });
           case 'read_patient':
             if (body['include_history'] == true) await history?.future;
@@ -243,6 +257,39 @@ void main() {
     expect(lookups, isEmpty);
     expect(find.text('Dispatch invitation'), findsOneWidget);
     expect(find.text('Hide version history'), findsOneWidget);
+  });
+
+  testWidgets('lifecycle record revoke refreshes the matching search row', (
+    tester,
+  ) async {
+    final revoke = Completer<http.Response>();
+    final lookups = <String>[];
+    await search(tester, lookups, lifecycle: true, revoke: revoke);
+    expect(find.text('Invitation · sent'), findsOneWidget);
+    for (final label in [
+      'Patient lifecycle reviews',
+      'Review removal',
+      'Open patient record',
+      'Revoke invitation',
+    ]) {
+      await tester.ensureVisible(find.text(label));
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    revoke.complete(
+      reply({'available': true, 'revision': 'new', 'state': 'stopped'}),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Invitation · stopped'), findsOneWidget);
+    lookups.clear();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Invitation · stopped'), findsOneWidget);
+    expect(find.text('Invitation · sent'), findsNothing);
+    expect(find.text('Revoke invitation'), findsNothing);
+    expect(lookups, ['first']);
   });
 
   testWidgets('Back waits for a pending revoke before refreshing search', (

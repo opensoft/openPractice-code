@@ -99,14 +99,26 @@ class AccessDecision:
     allowed: bool
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Invitation:
+    """An undelivered synthetic invitation for one verified local account."""
+
+    reference: str
+    actor: str
+    operations: frozenset[str]
+    issued_at: datetime
+    expires_at: datetime
+
+
 class PortalAccounts:
     """Practice authority. One lock serializes review, revocation and policy checks."""
 
     def __init__(self, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
         self._clock = clock
         self._lock = Lock()
-        self._submissions: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        self._submissions: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
         self._requests: dict[str, tuple[str, str, Member]] = {}
+        self._invitations: dict[tuple[str, str], _Invitation] = {}
         self._approvals: dict[str, _Approval] = {}
         self._revoked: dict[str, datetime] = {}
         self._decisions: list[AccessDecision] = []
@@ -115,6 +127,51 @@ class PortalAccounts:
         """Accept an existing, verified local account from the login adapter."""
         return PortalSession(self, actor, verified=verified)
 
+    def invite_patient(self, actor: str, practice: str, patient_id: str, *,
+                       operations: Iterable[str], expires_at: datetime) -> str:
+        """Record a trusted decision to invite. A replacement retires the previous reference."""
+        _references(actor, practice, patient_id)
+        rights = frozenset(operations)
+        if not rights or not rights.issubset(_OPERATIONS["patient"]):
+            raise ValueError("Choose explicit patient operations.")
+        end = _instant(expires_at)
+        with self._lock:
+            now = _instant(self._clock())
+            if end <= now:
+                raise ValueError("Invitation has expired.")
+            invite = _Invitation(uuid4().hex, actor, rights, now, end)
+            self._invitations[practice, patient_id] = invite
+            return invite.reference
+
+    def revoke_invitation(self, reference: str) -> None:
+        """Retiring an outdated reference cannot cancel its replacement."""
+        with self._lock:
+            key = next((scope for scope, invite in self._invitations.items()
+                        if invite.reference == reference), None)
+            if key is not None:
+                del self._invitations[key]
+
+    def accept_invitation(self, session: "PortalSession", reference: str, *,
+                          actor: str, practice: str, patient_id: str, evidence: str) -> Grant:
+        """Bind once after independent verification of this actor, practice and patient.
+
+        The adapter supplies the verified scope and proof reference. The invite sets
+        the allowed operations and redemption deadline. It is never its own proof.
+        """
+        _references(actor, practice, patient_id, evidence)
+        with self._lock:
+            session._check_session()
+            invite = self._invitations.get((practice, patient_id))
+            now = _instant(self._clock())
+            if (session._store is not self or session._actor != actor or invite is None
+                    or invite.actor != actor or invite.reference != reference
+                    or not invite.issued_at <= now < invite.expires_at or evidence == reference):
+                raise PermissionError(_DENIED)
+            grant = self._issue(actor, practice, "patient", patient_id, None, "self",
+                                evidence, invite.operations, None, uuid4().hex, now=now)
+            del self._invitations[practice, patient_id]
+            return grant
+
     def approve_patient(self, request_id: str, patient_id: str, *, evidence: str,
                         operations: Iterable[str], expires_at: datetime | None = None) -> Grant:
         """Resolve a single request after practice registry review and proof of authority."""
@@ -122,9 +179,11 @@ class PortalAccounts:
         with self._lock:
             if request_id not in self._requests:
                 raise ValueError("Unknown intake request.")
+            if evidence == request_id:
+                raise ValueError("An intake receipt cannot verify authority.")
             actor, practice, member = self._requests[request_id]
             return self._issue(actor, practice, "patient", patient_id, None, member.relationship,
-                               evidence, rights, expires_at, request_id)
+                               evidence, rights, expires_at, request_id, now=_instant(self._clock()))
 
     def add_login(self, actor: str, practice: str, kind: str, subject: str, *,
                   evidence: str, operations: Iterable[str], site: str | None = None,
@@ -137,14 +196,13 @@ class PortalAccounts:
         rights = frozenset(operations)
         with self._lock:
             return self._issue(actor, practice, kind, subject, site, kind,
-                               evidence, rights, expires_at, None)
+                               evidence, rights, expires_at, None, now=_instant(self._clock()))
 
     def _issue(self, actor, practice, kind, subject, site, relationship,
-               evidence, rights, expires_at, request_id):
+               evidence, rights, expires_at, request_id, *, now):
         _references(actor, practice, subject, evidence)
         if not rights or not rights.issubset(_OPERATIONS[kind]):
             raise ValueError("Choose explicit operations permitted for this account.")
-        now = _instant(self._clock())
         end = None if expires_at is None else _instant(expires_at)
         if end is not None and end <= now:
             raise ValueError("Approval has expired.")
@@ -219,7 +277,16 @@ class PortalSession:
                 or len({m.ref for m in forms}) != len(forms)
                 or sum(m.relationship == "self" for m in forms) > 1):
             raise ValueError("Provide distinct intake forms and at most one self registration.")
-        key = self._actor, practice, submission_id
+        return self._submit(practice, "register", submission_id, forms)
+
+    def request_link(self, practice: str, submission_id: str, form_ref: str) -> str:
+        """Request private matching for oneself without claiming a patient identifier."""
+        _references(practice, submission_id)
+        return self._submit(practice, "link", submission_id, (Member(form_ref, "self"),))[0]
+
+    def _submit(self, practice: str, purpose: str, submission_id: str,
+                forms: tuple[Member, ...]) -> tuple[str, ...]:
+        key = self._actor, practice, purpose, submission_id
         with self._store._lock:
             self._check_session()
             if key in self._store._submissions:

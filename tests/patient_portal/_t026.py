@@ -1,11 +1,9 @@
 """Private T026 bench endpoint. Only copied to the temporary acceptance container."""
 
-from collections import namedtuple
 from dataclasses import asdict
 import json
 from pathlib import Path
 import time
-from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 import frappe
@@ -91,20 +89,10 @@ def schedule(db):
     return RegistrySchedule(db, {key: clinic for key in ("s", "next", "move", "noon", "later")})
 
 
-# Shape consumed by the journal writer only. These are references, never staff grants.
-Viewer = namedtuple("Viewer", "practice_id office_id roster_id role")
-
-
 def prepared(actor, action, subjects):
-    """One protected response prepared under the practice lock, before commit.
-
-    Use the private journal writer only in this fixture. The normal registry
-    interface labels events as staff API calls. A lost reply can follow commit.
-    """
     t026_store.check_site()
-    require((actor.practice_id, actor.office_id) == (fixture.A, fixture.OFF))
-    audit._append_event(actor, "portal_" + action, uuid4().hex, subjects,
-                        "prepared", {}, source="patient_portal")
+    audit.record_portal_response(actor, practice_id=fixture.A, office_id=fixture.OFF,
+                                 action=action, subjects=subjects)
 
 
 class WebPortal(Portal):
@@ -123,7 +111,7 @@ class WebPortal(Portal):
 
     def bound(self, epoch):
         person = super().bound(epoch)
-        viewer = Viewer(person["practice"], person["office"], digest("activation:" + epoch), "portal_patient")
+        viewer = audit.PortalViewer(person["practice"], person["office"], digest("activation:" + epoch), "activation")
         self.disclosure = (viewer, "record", [person["id"]])
         return person
 
@@ -131,7 +119,7 @@ class WebPortal(Portal):
         person, link, resource = super()._grant(secret, purpose)
         # The link reference is independent of the guest's secret.
         require(link["purpose"] in ("visit", "payment"))
-        viewer = Viewer(person["practice"], person["office"], link["id"], "portal_guest")
+        viewer = audit.PortalViewer(person["practice"], person["office"], link["id"], link["purpose"])
         self.disclosure = (viewer, "guest_" + link["purpose"], [person["id"]])
         return person, link, resource
 
@@ -240,7 +228,7 @@ def facility_screen(api, identity):
     ):
         roster.admit(resident, ServicePeriod(scope, organization, location, resident, start))
     residents = roster.residents(session, selection)
-    viewer = Viewer(practice, office, digest("membership:" + actor), "portal_facility")
+    viewer = audit.PortalViewer(practice, office, digest("membership:" + actor), "membership")
     prepared(viewer, "facility_roster", list(residents))
     rows = "".join(f"<li>Synthetic {escape(resident.title())}</li>" for resident in residents)
     body = f"<h2>{escape(label)} roster</h2><ul>{rows}</ul>"

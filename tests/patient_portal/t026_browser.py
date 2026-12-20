@@ -56,7 +56,9 @@ if KEYCLOAK:
 
 
 def native_member_count(options):
-    if options in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
+    """Count completed staff returns, including a fresh sign-in after inactivity."""
+    if options in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"],
+                   ["--idle"], ["--idle-default"]):
         return 2
     if options in (["--delivery-timeout"], ["--account-free"], ["--contact-window"],
                    ["--claim-rehearsal"], ["--cancellation"], ["--no-healthlinc"]):

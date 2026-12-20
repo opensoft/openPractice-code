@@ -13,6 +13,7 @@ import t026_store
 from open_practice.patient_portal import registry_invitations, web
 from open_practice.patient_portal.web import COOKIE, PATH, TTL, practice_phones
 from open_practice.patient_portal.registry_email import RegistryContacts
+from open_practice.patient_portal.staff import StaffInvitations
 from open_practice.patient_portal.registry_sessions import Publication, RegistrySchedule
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.patient_portal.views import Context, Screen
@@ -308,25 +309,21 @@ class RegistryInvitationConnection(t026_store.Connection):
         pass
 
 
-def stop_withdrawn_attempt(api, action, *, fields=None, request=None, reader=None):
+def stop_withdrawn_attempt(api, action, *, fields):
     """A withdrawn communication grant permits no disclosure or delivery."""
     # Resolve the current office reader again before retiring their own attempt.
     staff = resolve_staff_actor(frappe.session.user, practice_id=fixture.A, office_id=fixture.OFF,
                                 capability="patient.read", for_update=True)
-    if request is not None:
-        require(staff == reader)
-        patient, revision = request.patient, request.revision
-    else:
-        require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
-                == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
-        # A denied screen request has not reached Screen.handle's guard yet.
-        require(frappe.request.method == "POST" and fields.get("key"))
-        _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
-        require(fields["guard"] == guard)
-        patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=?",
-                          fields["key"], staff.roster_id)["patient"]
-        key, _, revision = registry_invitations.invitation_state(api, staff.roster_id, patient)
-        require(key == fields["key"])
+    require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
+            == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
+    # A denied screen request has not reached Screen.handle's guard yet.
+    require(frappe.request.method == "POST" and fields.get("key"))
+    _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
+    require(fields["guard"] == guard)
+    patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=?",
+                      fields["key"], staff.roster_id)["patient"]
+    key, _, revision = registry_invitations.invitation_state(api, staff.roster_id, patient)
+    require(key == fields["key"])
     api.staff(staff.roster_id, patient, "invite")
     registry_invitations.stop_unavailable_invitation(api, staff, patient, action, revision)
     # The only write so far is the terminal stop and its audit trigger. Anchor
@@ -334,7 +331,7 @@ def stop_withdrawn_attempt(api, action, *, fields=None, request=None, reader=Non
     audit.commit_and_anchor(fixture.A)
 
 
-def registry_invitation(payload, practice, request_id):
+def invitation_controller():
     def principal():
         if frappe.conf.get("t026_keycloak") == 1:
             from open_practice import portal_site
@@ -343,28 +340,9 @@ def registry_invitation(payload, practice, request_id):
         # Only the disposable bench can substitute its local test identity.
         return IDP._verified_subject(frappe.session.user)
 
-    def reader():
-        return v1.authorize_request(practice_id=fixture.A, office_id=fixture.OFF,
-                                    capability="patient.read", for_update=True)
-
     def open_portal():
         owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
                                  v1._practice_day, v1._handle_key())
         return WebPortal(RegistryInvitationConnection(fixture.A), portal_time, retain, registry_email=owner)
 
-    def stop(portal, request, staff):
-        stop_withdrawn_attempt(portal, request.action, request=request, reader=staff)
-
-    return registry_invitations.RegistryInvitationHandler(
-        practice=fixture.A, office=fixture.OFF, principal=principal, read=reader,
-        issuer=fixture.actor, open_portal=open_portal, prepared=prepared, stop_withdrawn=stop,
-    ).handle(payload, practice)
-
-
-@frappe.whitelist(methods=["POST"])
-def invitation_v1(request=None):
-    """Only installed in the disposable T026 site alongside its synthetic staff build."""
-    t026_store.check_site()
-    if frappe.request.host != "127.0.0.1:8443" or frappe.request.headers.get("Origin") != ORIGIN:
-        raise frappe.PermissionError
-    return v1._response(registry_invitation, "patient.read", office_required=True)
+    return StaffInvitations(ORIGIN, fixture.A, fixture.OFF, principal, open_portal)

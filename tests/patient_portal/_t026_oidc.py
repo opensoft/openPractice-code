@@ -79,3 +79,10 @@ def screen_controller():
     from open_practice import _t026
 
     return _t026.screen_controller()
+
+
+def invitation_controller():
+    from open_practice import _t026
+
+    check()
+    return _t026.invitation_controller()

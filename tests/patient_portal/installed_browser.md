@@ -488,7 +488,7 @@ a live identity provider.
 ### Registry staff controls in the isolated build
 
 Use the pinned offline staff build. For the disposable site only, add
-`--dart-define=OPENPRACTICE_PORTAL_INVITATION_METHOD=open_practice._t026.invitation_v1`
+`--dart-define=OPENPRACTICE_PORTAL_INVITATION_METHOD=open_practice.patient_portal.staff.invitation_v1`
 to the Flutter web build and serve it in the registry asset mount.
 The earlier boolean `OPENPRACTICE_SYNTHETIC_PORTAL` no longer selects a
 method. Leave the method unset for ordinary builds.
@@ -500,9 +500,17 @@ An unset or invalid method hides the controls and blocks both invitation
 call paths before sending a request. Check that search and record reads
 still use the registry API.
 
-The test POST handler exists only in the isolated site. Do not install
-it in a shared environment. Selecting a method supplies no permissions.
-A hosted build still needs an accepted site handler and delivery service.
+The application supplies an authenticated POST method. To exercise it on the
+disposable site, set `OPEN_PRACTICE_PORTAL_INVITATIONS=1` on the worker and
+run `bench --site registry.localhost set-config open_practice_portal_invitations 1 --parse`.
+Use the isolated Keycloak binding in `portal_site.py` with a separate staff
+client for these checks. Its `invitation_controller()` supplies the trusted
+HTTPS origin, practice, office, principal reader and portal factory. It must
+share the registry transaction. The portal connection defers commit to the
+registry response and leaves authorization, disclosure and audit checks on.
+The staff endpoint is independent of patient sign-in and guest access.
+Leave it disabled elsewhere. A hosted build needs accepted bindings and
+an approved delivery service.
 
 The staff search row and current patient record use the same signed-in
 registry request, practice lock, portal invitation owner and local inbox.

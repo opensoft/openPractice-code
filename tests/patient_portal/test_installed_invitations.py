@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import open_practice
 from open_practice.patient_portal.workflows import Held, digest, opaque
-from open_practice.registry import patients, transport
+from open_practice.registry import patients, privacy, transport
 from open_practice.registry.context import RegistryAccessDenied, RegistryActor
 from open_practice.registry.transport import ApiFault
 from synthetic_site import STAFF, Site
@@ -52,9 +52,10 @@ class InstalledInvitations(TestCase):
             "werkzeug.wrappers": Mock(), "open_practice.patient_portal.registry_sessions": Mock(),
             "open_practice.patient_portal.registry_email": Mock(),
             "open_practice.registry.frappe_context": Mock(), "open_practice.registry.api": SimpleNamespace(v1=api),
-            "open_practice.registry": SimpleNamespace(audit=Mock(), patients=self.people, guarantors=Mock()),
+            "open_practice.registry": SimpleNamespace(audit=Mock(), patients=self.people, privacy=privacy, guarantors=Mock()),
         }):
             self.app = load("_t026")
+            from open_practice.patient_portal import staff
             with patch.object(open_practice, "_t026", self.app, create=True):
                 self.control = load("t026_control")
         # The shared web module may already be loaded by a different fixture.
@@ -62,6 +63,21 @@ class InstalledInvitations(TestCase):
         self.app.RegistryInvitationConnection = lambda practice: self.db
         self.app.RegistryContacts = Mock(return_value=self.site.registry_email)
         self.app.prepared = Mock()
+
+        def resolve(user, **options):
+            if options["capability"] == privacy.RESOLVE_CAPABILITY:
+                self.assertEqual((user, options), (frappe.session.user, dict(
+                    practice_id="A", office_id="west", capability=privacy.RESOLVE_CAPABILITY, for_update=True,
+                )))
+                return fixture.actor()
+            return self.app.resolve_staff_actor(user, **options)
+
+        def prepared(actor, *, practice_id, office_id, action, subjects):
+            self.assertEqual((practice_id, office_id), ("A", "west"))
+            self.app.prepared(actor, action, subjects)
+
+        self.enterContext(patch.object(staff, "resolve_staff_actor", resolve))
+        self.app.audit.record_portal_response.side_effect = prepared
         self.app.portal_time = lambda: self.site.now
         sealed = {}
         self.app.cipher = Mock()
@@ -78,7 +94,7 @@ class InstalledInvitations(TestCase):
         payload = dict(action=action, practice_id="A", office_id="west", patient_id=patient)
         if previous:
             payload["revision"] = previous["revision"]
-        return self.app.registry_invitation(payload, "A", "request")
+        return self.app.invitation_controller().handle(payload, "A", "request")
 
     def preview(self, patient="a"):
         return self.request("assist", self.request("status", patient=patient), patient)
@@ -122,7 +138,7 @@ class InstalledInvitations(TestCase):
         with patch.object(self.app, "RegistryInvitationConnection") as connect:
             for office in ("east", "west"):
                 with self.subTest(office=office), self.assertRaises(ApiFault) as error:
-                    self.app.registry_invitation(dict(action="status", practice_id="A", office_id=office,
+                    self.app.invitation_controller().handle(dict(action="status", practice_id="A", office_id=office,
                                                       patient_id="a"), "A", "request")
                 self.assertEqual(error.exception.status, 404)
             connect.assert_not_called()

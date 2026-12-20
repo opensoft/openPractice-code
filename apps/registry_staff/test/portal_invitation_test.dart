@@ -36,7 +36,7 @@ Widget view(
   ),
 );
 
-const _testMethod = 'open_practice._t026.invitation_v1';
+const _testMethod = 'open_practice.patient_portal.staff.invitation_v1';
 
 void main() {
   Future<void> search(
@@ -484,7 +484,7 @@ void main() {
           expect(request.method, 'POST');
           expect(
             request.url.path,
-            '/api/method/open_practice._t026.invitation_v1',
+            '/api/method/open_practice.patient_portal.staff.invitation_v1',
           );
           expect(request.headers['x-frappe-csrf-token'], 'csrf');
           final action = steps[count];

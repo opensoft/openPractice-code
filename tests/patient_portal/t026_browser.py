@@ -345,7 +345,7 @@ def desk_read(page, snapshot, *, open_patient=False, search_only=False, can_invi
         field(page, "Birth date (YYYY-MM-DD)", "1991-04-13")
         # Wait for the asynchronous invitation row before interacting with the
         # patient tile. Flutter replaces its semantics nodes when the row loads.
-        with page.expect_response(ORIGIN + "/api/method/open_practice._t026.invitation_v1") as pending:
+        with page.expect_response(ORIGIN + "/api/method/open_practice.patient_portal.staff.invitation_v1") as pending:
             assert len(click("Search patients", "search_candidates")["items"]) == 1
         reply = pending.value
         print("STEP registry invitation status", reply.status, flush=True)
@@ -838,7 +838,7 @@ def visit_help(patient, *, installed=False):
 
 def invitation_controls(staff):
     print("STEP Flutter search and detail invitation readback", flush=True)
-    route = ORIGIN + "/api/method/open_practice._t026.invitation_v1"
+    route = ORIGIN + "/api/method/open_practice.patient_portal.staff.invitation_v1"
     listing = staff.context.new_page()
     record = staff.context.new_page()
     operations = []
@@ -2088,7 +2088,7 @@ def registry_api(desk, statuses):
         status, cache, body = desk.evaluate("""async ([method, request, key]) => {
             const csrf = document.querySelector('meta[name="registry-csrf"]').content;
             const path = method === 'portal_invitation'
-                ? '/api/method/open_practice._t026.invitation_v1'
+                ? '/api/method/open_practice.patient_portal.staff.invitation_v1'
                 : '/api/method/open_practice.registry.api.v1.' + method;
             const response = await fetch(path, {
                 method:'POST', headers:{'Content-Type':'application/json', 'X-Frappe-CSRF-Token':csrf,

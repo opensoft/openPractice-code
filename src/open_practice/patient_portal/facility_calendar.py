@@ -6,7 +6,7 @@ from threading import Lock
 from typing import Callable, Iterable
 from uuid import uuid4
 
-from .accounts import Grant, PortalSession, _instant, _references
+from .accounts import Grant, PortalAccounts, PortalSession, _instant, _references
 from .roster import FacilityRoster, ServicePeriod, _membership
 
 
@@ -55,13 +55,17 @@ def _authorize(session: PortalSession, selection: str) -> Grant:
 class FacilityCalendar:
     """Read a trusted appointment snapshot only after verifying both operations."""
 
-    def __init__(self, roster: FacilityRoster, read: Callable[[], Iterable[CalendarVisit]]):
+    def __init__(self, store: PortalAccounts, roster: FacilityRoster,
+                 read: Callable[[], Iterable[CalendarVisit]]):
+        self._store = store
         self._roster = roster
         self._read = read
         self._lock = Lock()
         self._previews: dict[str, _Preview] = {}
 
     def _snapshot(self, session: PortalSession, selection: str) -> _Preview:
+        if session._store is not self._store:
+            raise PermissionError(_UNAVAILABLE)
         grant = _authorize(session, selection)
         scope = grant.practice, grant.subject, grant.site
         candidates = []

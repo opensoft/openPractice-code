@@ -84,13 +84,16 @@ class RoundBook:
             return Receipt(need, admission, None, None, "requested", "Additional capacity needs approval.")
         return Receipt(need, admission, self._cursor, end, "booked", "Reserved within published hours.")
 
-    def reserve(self, actor: str, need: Need, key: str) -> Receipt:
+    def reserve(self, actor: str, need: Need, key: str, *,
+                expected_service_start: datetime | None = None) -> Receipt:
         """Book or request one visit. Recheck the admission even for a retry."""
         _references(actor, key)
         if type(need) is not Need:
             raise ValueError("Choose a validated resident request.")
         with self._lock:
             admitted = self._admission(actor, need.patient)
+            if expected_service_start is not None and admitted != expected_service_start:
+                raise PermissionError(_CHANGED)
             if need.day not in (None, self.segment.day) or need.provider not in (None, self.segment.provider):
                 raise ValueError("Choose a window matching the requested date and provider.")
             request = (actor, key)

@@ -16,6 +16,10 @@ on:
       - 'src/open_practice/scheduling_facts.py'
       - 'src/open_practice/family_coordination.py'
       - 'src/open_practice/rounds_eligibility.py'
+      - 'src/open_practice/published_rounds.py'
+      - 'src/open_practice/rounds_travel.py'
+      - 'src/open_practice/tests/test_published_rounds.py'
+      - 'src/open_practice/tests/test_rounds_travel.py'
       - 'src/open_practice/tests/test_family_coordination.py'
       - 'src/open_practice/tests/test_rounds_eligibility.py'
       - 'src/open_practice/tests/test_coverage_pricing.py'
@@ -68,7 +72,8 @@ jobs:
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility -v
-          "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel -v
+          "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p 'test*.py' -v
       - name: Test and build the Flutter browser fixture
         run: |
           lock=deploy/registry/runtime-lock.yml

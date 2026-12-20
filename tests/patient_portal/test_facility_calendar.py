@@ -23,7 +23,7 @@ class FacilityCalendarTests(TestCase):
         self.visit = CalendarVisit("north", "org", "east", "r1", self.period.start,
                                    "provider", self.now + self.hour, self.now + 2 * self.hour)
         self.rows = [self.visit]
-        self.calendar = FacilityCalendar(self.roster, lambda: iter(self.rows))
+        self.calendar = FacilityCalendar(self.store, self.roster, lambda: iter(self.rows))
 
     def membership(self, site, *, operations=("roster", "schedule"), **kwargs):
         return self.store.add_login("coordinator", "north", "facility", "org", site=site,
@@ -60,7 +60,7 @@ class FacilityCalendarTests(TestCase):
         def forbidden_read():
             self.fail("Unapproved selection reached the appointment reader.")
 
-        calendar = FacilityCalendar(self.roster, forbidden_read)
+        calendar = FacilityCalendar(self.store, self.roster, forbidden_read)
         staff = self.store.add_login("coordinator", "north", "staff", "employee",
                                      operations={"schedule"}, evidence="staff")
         for grant in (staff, self.membership("roster", operations={"roster"}),
@@ -83,9 +83,10 @@ class FacilityCalendarTests(TestCase):
         local = timezone(timedelta(hours=-7))
         normalized = replace(self.visit, start=self.visit.start.astimezone(local))
         self.assertEqual(normalized.start.tzinfo, timezone.utc)
+        naive = self.now.replace(tzinfo=None)
         for key in ("service_start", "start", "end"):
             with self.assertRaises(ValueError):
-                replace(self.visit, **{key: self.now.replace(tzinfo=None)})
+                replace(self.visit, **{key: naive})
         with self.assertRaises(ValueError):
             replace(self.visit, end=self.visit.start)
         self.roster.discharge("end", self.period, at=self.visit.end)
@@ -130,8 +131,9 @@ class FacilityCalendarTests(TestCase):
         with self.assertRaises(PermissionError):
             self.collect("unknown")
         again = self.store.sign_in("coordinator", verified=True)
+        context = again.switch(self.east.id)
         with self.assertRaises(PermissionError):
-            self.calendar.collect(again, again.switch(self.east.id), reference)
+            self.calendar.collect(again, context, reference)
         self.assertEqual(self.collect(reference), (self.visit,))
         self.session.switch(self.west.id)
         self.selection = self.session.switch(self.east.id)
@@ -153,12 +155,24 @@ class FacilityCalendarTests(TestCase):
             with self.assertRaises(PermissionError):
                 self.collect(reference)
 
+    def test_parallel_account_registries_never_share_rows(self):
+        other = PortalAccounts(clock=lambda: self.now)
+        session = other.sign_in("coordinator", verified=True)
+        grant = other.add_login("coordinator", "north", "facility", "org", site="east",
+                                operations={"roster", "schedule"}, evidence="other-proof")
+        context = session.switch(grant.id)
+        calendar = FacilityCalendar(self.store, self.roster, lambda: self.fail("Read outside practice"))
+        with self.assertRaises(PermissionError):
+            calendar.entries(session, context)
+        with self.assertRaises(PermissionError):
+            calendar.prepare(session, context)
+
     def test_lazy_source_revokes_membership_even_for_empty_result(self):
         def read():
             yield from ()
             self.store.revoke(self.east.id)
 
-        self.calendar = FacilityCalendar(self.roster, read)
+        self.calendar = FacilityCalendar(self.store, self.roster, read)
         with self.assertRaises(PermissionError):
             self.entries()
 
@@ -196,6 +210,6 @@ class FacilityCalendarTests(TestCase):
             self.now = expires
             return ()
 
-        self.calendar = FacilityCalendar(self.roster, read)
+        self.calendar = FacilityCalendar(self.store, self.roster, read)
         with self.assertRaises(PermissionError):
             self.prepare()

@@ -6,6 +6,8 @@ from lab import ACTOR, CADENCES, DATED, DAY, FAMILY, PRACTICE, SCENARIOS, SITES,
 from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 from pricing_example import MARGINS, pricing
+from published_example import OPERATOR, SITE
+from published_views import CALENDAR, calendar, publication
 from representatives import representatives
 from visit_prep import preparation
 
@@ -213,18 +215,27 @@ def roster(lab):
     unknown = sum(r.minutes is None for r in requests)
     people = ""
     submit = ""
+    published = site == SITE and lab.access("facility", "roster").subject == OPERATOR
+    booked = {}
+    if published:
+        entries = lab.wednesday.calendar.entries(lab.session, lab.selection)
+        booked = {row.resident: row for row in entries}
     for p in lab.roster.residents(lab.session, lab.selection):
+        if p in booked:
+            people += line("Resident " + p, f"Booked · {booked[p].start:%a %b %d, %H:%M}")
         default = lab.need(p)
         needs = [r for r in requests if r.patient == p]
         for i, need in enumerate(needs, 1):
             duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
             people += line("Resident " + p, f"Request {i} · {duration}")
-        if not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
+        if p not in booked and not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
             duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
             people += check("resident", p, "Resident " + p, duration)
             submit = button("Add to rounds", "submit")
     if people:
         submit += button("Recurring rounds", "series", "secondary")
+    if published:
+        submit += button(CALENDAR, "calendar", "secondary")
     if can_coordinate(lab.access("facility", "roster")):
         submit += button("Visit readiness", "readiness", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
@@ -308,6 +319,10 @@ def exercises(lab):
     panels += panel("Two clinicians, one facility",
                    "<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>"
                    + button("Compare clinicians", "team", "secondary"))
+    if "conduct_rounds" in lab.access("staff").operations:
+        panels += panel("Wednesday at Willow Court",
+                        "<p>Reserve travel time and offer the remaining minutes to the facility.</p>"
+                        + button("Wednesday round", "publication", "secondary"))
     if "review" in lab.access("staff").operations:
         if lab.transferred:
             message = "Resident A4 has moved to Oak Terrace."
@@ -506,6 +521,8 @@ def document(lab, token, error=False):
               "relationships": relationships, "territories": territories,
               "billing": billing_settings, "finance": finance, "pricing": pricing,
               "estimates": duration_review, "representatives": representatives,
+              "calendar": lambda current: calendar(current, time),
+              "publication": lambda current: publication(current, time),
               "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">

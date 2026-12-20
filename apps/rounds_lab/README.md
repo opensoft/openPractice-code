@@ -13,12 +13,20 @@ Open [the local exercise](http://127.0.0.1:8030/). Every fresh visit to the root
 ## Try the three journeys
 
 1. Choose **Login** then **Sign in** for Maya’s existing workplace roles. Alternatively, **Register** then **Simulate email verification** and **Sign in** to start fresh without any roles. Choose **Add Login** and **Register selected**. Maya and her three children start without invitations. Registration alone leaves each relationship pending. **Simulate practice approval** represents a separate reviewer. Choose **Schedule family**, select any subset, then **Find appointments**. All four fit in a 90-minute block with four independent appointment references. Use the returning user for the next two journeys.
-2. From **My Accounts** open **Willow Court**. Choose **Resident A4** and **Add to rounds**. The practice gets a request without a provider or date. Adding A5 leaves a separate request awaiting a duration estimate. This exercise never confirms a facility visit.
+2. From **My Accounts** open **Willow Court**. Choose **Resident A4** and **Add to rounds**. The practice gets a request without a provider or date. Adding A5 leaves a separate request awaiting a duration estimate. A published window allows the facility to book these requests in the exercise.
 3. Return to **My Accounts** and choose **Plan rounds**. The default 180 minutes include 45 minutes of driving, 15 minutes of setup and 15 minutes of buffer. Seven 15-minute visits fit. The previous order takes 65 minutes of driving and fits five. Change either endpoint, the window or the margin and recalculate. **Rebalance week** uses an independent four-site example. It keeps East 1 on Monday and saves 60 minutes of driving over two days.
 
 The returning fixture has separate scheduling and coverage management grants on its staff assignment. Scheduling alone lets staff compare routes. Only coverage managers can see labor costs, change margins and calculate coverage prices.
 
 Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visit estimate is separate. Both fee options use the full cost calculation to avoid rounding fractional provider hours too early. There is no contract, invoice or guarantee.
+
+## Offer Wednesday capacity and book from Willow Court
+
+1. In **Plan rounds**, open **Wednesday round**. Dr. Choi has 9 AM to 11 AM. An office departure uses 25 minutes outbound, 5 minutes for setup, up to 30 minutes to return and a 15-minute buffer. That leaves 45 minutes for residents. Try **Allow home departure**, select the provider’s home and **Update capacity** to see 60 minutes. Withdrawing permission resets the departure to the office. A missing return estimate blocks publication. The reviewed 35-minute fallback leaves 40 minutes from the office.
+2. Keep the default office departure, fixed hours and dated estimates. Choose **Publish sample round**, then **My Accounts** and **Willow Court**. Add A4 and A5 to rounds alongside the three existing requests. Open **Round calendar**, select everyone and choose **Book or request selected**. A1–A3 fill the window. A4 needs more capacity and A5 needs a duration estimate. Both stay in the shared queue. The calendar shows the booked visits without the provider’s private departure details.
+3. Choose **Prepare visit list** and **Verify prepared list**. A different selection, changed visible visits or ended access invalidates the old preview. This creates no file or export permission. Return to the provider view for remaining capacity, requests and holds. **Simulate transfer** moves A4 out of the Willow Court queue. Previously booked time stays reserved for practice review.
+
+The walkthrough uses one confirmed Wednesday window and UTC as the fictional practice clock. Both fixed and flexible rounds respect the approved limit. Changing a published window, resolving held requests and confirming a recurring series are outside this exercise. Reload to start over. The multi-site route and weekly comparisons remain separate previews.
 
 ## Try a different enrollment, visit pattern or weekly plan
 
@@ -75,7 +83,8 @@ python3 -m unittest open_practice.tests.test_weekly_capacity open_practice.tests
 python3 -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories
 python3 -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing
 python3 -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility
-python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
+python3 -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel
+python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py
 ```

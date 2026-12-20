@@ -28,6 +28,13 @@ class RoundBookTests(TestCase):
     def make(self, segment=WINDOW, practice="practice", site="A"):
         return RoundBook(practice, site, segment, authorize=lambda *scope: self.grants.get(scope))
 
+    def test_stale_admission_does_not_consume_capacity(self):
+        prior = ADMITTED - timedelta(days=10)
+        with self.assertRaises(PermissionError):
+            self.book.reserve("day", FIRST, "stale", expected_service_start=prior)
+        self.assertEqual(self.book.receipts, ())
+        self.assertEqual(self.book.remaining, WINDOW.minutes)
+
     def test_fixed_and_flexible_hours_never_extend_for_overflow_or_missing_duration(self):
         for mode in ("fixed", "flexible"):
             book = self.make(replace(WINDOW, mode=mode))

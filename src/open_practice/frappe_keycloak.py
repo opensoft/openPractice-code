@@ -114,11 +114,6 @@ def begin(email=None, invite=None, join_invite=None):
     nonce = token_hex(32)
     verifier = token_hex(32)
     challenge = urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    _store("flow", state, {
-        "browser": _digest(browser), "nonce": nonce, "verifier": verifier,
-        "invite": invite, "join_invite": join_invite,
-    })
-    _set_browser_token(browser)
     query = {
         "client_id": client, "redirect_uri": origin + CALLBACK, "response_type": "code",
         "scope": "openid email", "state": state, "nonce": nonce,
@@ -128,6 +123,15 @@ def begin(email=None, invite=None, join_invite=None):
         query["login_hint"] = hint
     if invitation:
         query["prompt"] = "login"
+    if frappe.conf.get("open_practice_portal_native_staff") == 1:
+        from open_practice.patient_portal.frappe_login import native_staff_request
+
+        query = native_staff_request(config, query)
+    _store("flow", state, {
+        "browser": _digest(browser), "nonce": nonce, "verifier": verifier,
+        "invite": invite, "join_invite": join_invite,
+    })
+    _set_browser_token(browser)
     return {"location": issuer + "/protocol/openid-connect/auth?" + urlencode(query)}
 
 
@@ -348,6 +352,11 @@ def callback(state=None, code=None, error=None):
     if destination:
         frappe.flags.open_practice_oidc_user = user
         frappe.local.login_manager.login_as(user)
+        if frappe.conf.get("open_practice_portal_native_staff") == 1:
+            # Only an already admitted staff session can carry identity to the registry.
+            from open_practice.patient_portal.frappe_login import remember_native_staff
+
+            remember_native_staff(user, config[:3], claims["sub"])
         # Frappe's GET transaction does not commit application changes by default.
         frappe.db.commit()
         return _redirect(destination)

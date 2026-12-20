@@ -1,5 +1,6 @@
 """Portal sign-in is a Frappe identity, separate from every practice decision."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 from importlib import import_module
@@ -19,6 +20,8 @@ with patch.dict(vars(open_practice), frappe_keycloak=Mock()), patch.dict("sys.mo
 
 class FrappePortalLogin(TestCase):
     def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
         self.provider = Keycloak("https://id.example.test/realms/practice", "portal")
         self.host = login.PortalLogin(self.provider, "https://practice.example.test", "/api/method/example.callback")
         self.person = self.provider._verified_subject("person")
@@ -30,7 +33,7 @@ class FrappePortalLogin(TestCase):
         api.db.get_value.side_effect = self.lookup
         self.enabled = True
         self.link = SimpleNamespace(local_user=self.user, issuer=self.provider.issuer, subject="person")
-        self.enterContext(patch.object(login, "frappe", api))
+        self.stack.enter_context(patch.object(login, "frappe", api))
         self.pending = {}
         self.oidc = Mock(IDENTITY="OpenPractice Identity", FLOW_SECONDS=600)
         self.oidc._valid_key.side_effect = lambda x: isinstance(x, str) and len(x) == 64
@@ -38,8 +41,8 @@ class FrappePortalLogin(TestCase):
         self.oidc._identity_name.side_effect = lambda issuer, sub: self.provider._verified_subject(sub).actor
         self.oidc._store.side_effect = lambda kind, key, row: self.pending.update({(kind, key): row})
         self.oidc._read.side_effect = self.read
-        self.enterContext(patch.object(login, "oidc", self.oidc))
-        self.exchange = self.enterContext(patch.object(Keycloak, "exchange", return_value=self.person))
+        self.stack.enter_context(patch.object(login, "oidc", self.oidc))
+        self.exchange = self.stack.enter_context(patch.object(Keycloak, "exchange", return_value=self.person))
         self.secret = Mock(return_value="fixture")
 
     def enter(self, user):
@@ -174,3 +177,109 @@ class FrappePortalLogin(TestCase):
         with self.assertRaises(Held):
             portal.current(self.user)
         self.assertEqual(self.host.current(self.user), self.person)
+
+    def native_login(self):
+        self.enter(self.user)
+        self.site.conf = {"open_practice_portal_native_staff": 1, "open_practice_portal_invitations": 1}
+        self.stack.enter_context(patch.dict("os.environ", {"OPEN_PRACTICE_PORTAL_INVITATIONS": "1"}))
+        self.oidc.CALLBACK = "/api/method/open_practice.frappe_keycloak.callback"
+        self.oidc.staff_sso_required.return_value = True
+        settings = (self.host.origin, self.provider.issuer, "staff")
+        self.oidc.configuration.return_value = (*settings, "local-test")
+        return settings
+
+    def test_existing_staff_sign_in_records_only_an_actor_and_scope(self):
+        settings = self.native_login()
+        login.remember_native_staff(self.user, settings, "person")
+        expected = Keycloak(settings[1], "staff")._verified_subject("person")
+        self.assertEqual(login.current_native_staff(self.user), expected)
+        self.assertEqual(list(self.site.session.data), [login.SESSION_KEY])
+        self.assertEqual(set(self.site.session.data[login.SESSION_KEY]), {"actor", "scope"})
+        self.site.local.login_manager.login_as.assert_not_called()
+        self.site.db.commit.assert_not_called()
+        with self.assertRaises(Held):
+            self.host.current(self.user)
+
+    def test_new_staff_binding_requires_the_same_session_user_and_current_link(self):
+        settings = self.native_login()
+        for user in ("Guest", "another@example.test"):
+            with self.assertRaises(Held):
+                login.remember_native_staff(user, settings, "person")
+        self.link.local_user = "another@example.test"
+        with self.assertRaises(Held):
+            login.remember_native_staff(self.user, settings, "person")
+        self.assertFalse(self.site.session.data)
+        self.site.local.session_obj.update.assert_not_called()
+
+    def test_native_staff_link_and_client_are_rechecked_after_login(self):
+        settings = self.native_login()
+        login.remember_native_staff(self.user, settings, "person")
+        self.oidc.configuration.return_value = (*settings[:2], "other", "local-test")
+        with self.assertRaises(Held):
+            login.current_native_staff(self.user)
+        self.oidc.configuration.return_value = (*settings, "local-test")
+        self.link = None
+        with self.assertRaises(Held):
+            login.current_native_staff(self.user)
+
+    def test_disabling_native_staff_does_not_change_login_or_restore_a_portal_identity(self):
+        settings = self.native_login()
+        for field in list(self.site.conf):
+            with patch.dict(self.site.conf, {field: 0}):
+                login.remember_native_staff(self.user, settings, "person")
+        with patch.dict("os.environ", {"OPEN_PRACTICE_PORTAL_INVITATIONS": "0"}):
+            login.remember_native_staff(self.user, settings, "person")
+        self.oidc.staff_sso_required.return_value = False
+        login.remember_native_staff(self.user, settings, "person")
+        self.site.local.session_obj.update.assert_not_called()
+        self.assertFalse(self.site.session.data)
+        self.oidc.staff_sso_required.return_value = True
+        login.remember_native_staff(self.user, settings, "person")
+        self.site.conf.clear()
+        with self.assertRaises(Held):
+            login.current_native_staff(self.user)
+
+    def test_portal_return_cannot_stand_in_for_native_staff_sign_in(self):
+        self.native_login()
+        self.enter("Guest")
+        self.finish(self.start())
+        with self.assertRaises(Held):
+            login.current_native_staff(self.user)
+
+    def test_native_hint_is_sent_only_to_the_configured_realm(self):
+        settings = self.native_login()
+        config = (*settings, "local-test")
+        fields = {"client_id": "staff", "login_hint": self.user, "code_challenge_method": "S256"}
+        post = self.oidc.requests.post
+        reply = post.return_value
+        reply.status_code = 201
+        uri = "urn:ietf:params:oauth:request_uri:synthetic"
+        reply.json.return_value = {"request_uri": uri, "expires_in": 60}
+        self.assertEqual(login.native_staff_request(config, fields), {"client_id": "staff", "request_uri": uri})
+        post.assert_called_once_with(settings[1] + "/protocol/openid-connect/ext/par/request",
+                                     auth=("staff", "local-test"), data=fields, allow_redirects=False, timeout=(5, 10))
+
+    def test_native_push_failure_does_not_redirect_using_the_email(self):
+        config = (*self.native_login(), "local-test")
+        self.site.ValidationError = ValueError
+        post = self.oidc.requests.post
+        self.oidc.requests.RequestException = OSError
+        fields = {"login_hint": self.user}
+        uri = "urn:ietf:params:oauth:request_uri:test"
+        for code, payload in ((302, None), (500, {}), (201, None), (201, []),
+                              (201, {"request_uri": uri, "expires_in": 0}),
+                              (201, {"request_uri": self.user, "expires_in": 60})):
+            post.return_value.status_code = code
+            post.return_value.json.return_value = payload
+            with self.assertRaisesRegex(ValueError, "temporarily unavailable"):
+                login.native_staff_request(config, fields)
+        post.side_effect = OSError("Interrupted")
+        with self.assertRaisesRegex(ValueError, "temporarily unavailable"):
+            login.native_staff_request(config, fields)
+
+    def test_ordinary_sign_in_keeps_its_existing_prefill(self):
+        config = (*self.native_login(), "local-test")
+        self.site.conf.clear()
+        fields = {"login_hint": self.user}
+        self.assertEqual(login.native_staff_request(config, fields), fields)
+        self.oidc.requests.post.assert_not_called()

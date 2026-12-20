@@ -47,6 +47,10 @@ def check():
 def principal(user):
     check()
     if split_clients() and not portal_user(user):
+        if frappe.conf.get("t026_native_staff") == 1:
+            from open_practice.patient_portal.frappe_login import current_native_staff
+
+            return current_native_staff(user)
         from open_practice import _t026_staff_oidc
 
         return _t026_staff_oidc.LOGIN.current(user)

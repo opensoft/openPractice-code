@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from hmac import compare_digest
 import json
+import os
+import re
 from secrets import token_hex
 from typing import Callable
 from urllib.parse import urlencode, urlsplit
@@ -107,6 +109,62 @@ class PortalLogin:
             require(self.current(user) == person)
         frappe.flags.open_practice_oidc_user = user
         frappe.local.login_manager.login_as(user)
-        frappe.session.data[SESSION_KEY] = {"actor": person.actor, "scope": flow["scope"]}
-        frappe.local.session_obj.update(force=True)
+        self._remember(person, flow["scope"])
         return person
+
+    def _remember(self, person, scope):
+        frappe.session.data[SESSION_KEY] = {"actor": person.actor, "scope": scope}
+        frappe.local.session_obj.update(force=True)
+
+
+def _native_staff_enabled():
+    return (os.environ.get("OPEN_PRACTICE_PORTAL_INVITATIONS") == "1"
+            and frappe.conf.get("open_practice_portal_invitations") == 1
+            and frappe.conf.get("open_practice_portal_native_staff") == 1
+            and oidc.staff_sso_required())
+
+
+def _staff_login(settings):
+    origin, issuer, client = settings
+    return PortalLogin(Keycloak(issuer, client), origin, oidc.CALLBACK)
+
+
+def remember_native_staff(user, settings, subject):
+    """After native staff login only, retain its verified identity without conferring any role."""
+    if not _native_staff_enabled():
+        return
+    login = _staff_login(settings)
+    person = login.provider._verified_subject(subject)
+    require(user == frappe.session.user and user not in frappe.STANDARD_USERS)
+    require(frappe.db.get_value(oidc.IDENTITY, person.actor, "local_user") == user)
+    login._remember(person, login._scope())
+
+
+def current_native_staff(user):
+    """Recheck the live native configuration, session scope and subject link on each request."""
+    require(_native_staff_enabled())
+    config = oidc.configuration()
+    require(config)
+    return _staff_login(config[:3]).current(user)
+
+
+def native_staff_request(config, query):
+    """Push the login hint to the configured Keycloak realm before redirecting the browser."""
+    if not _native_staff_enabled():
+        return query
+    _, issuer, client, secret = config
+    try:
+        reply = oidc.requests.post(
+            issuer + "/protocol/openid-connect/ext/par/request",
+            auth=(client, secret), data=query, allow_redirects=False, timeout=(5, 10),
+        )
+        result = reply.json() if reply.status_code == 201 else None
+    except (oidc.requests.RequestException, ValueError):
+        result = None
+    if isinstance(result, dict):
+        uri, seconds = result.get("request_uri"), result.get("expires_in")
+        if (isinstance(uri, str) and re.fullmatch(r"urn:ietf:params:oauth:request_uri:[A-Za-z0-9._~-]{1,512}", uri)
+                and type(seconds) is int and seconds > 0):
+            return {"client_id": client, "request_uri": uri}
+    # Do not fall back to an authorization URL containing staff contact information.
+    raise frappe.ValidationError("Sign-in is temporarily unavailable. Please try again.")

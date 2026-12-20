@@ -4,7 +4,9 @@ set -euo pipefail
 [[ $# -ge 2 ]] || exit 2
 issuer_host=localhost
 case "${*:3}" in
-  "--split-clients --native-staff") issuer_host=keycloak.test ;;
+  "--split-clients --native-staff"|"--split-clients --native-registrars"|\
+  "--split-clients --native-registrars --staff-only"|"--split-clients --native-registrars --household")
+    issuer_host=keycloak.test ;;
   ""|--staff-only|--household|--split-clients|"--split-clients --household"|"--split-clients --staff-only") ;;
   *) exit 2 ;;
 esac

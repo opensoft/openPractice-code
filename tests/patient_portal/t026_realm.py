@@ -45,7 +45,8 @@ def make_clients(*, split, native_staff=False):
 if __name__ == "__main__":
     bench, browser, realm, *options = sys.argv[1:]
     split = options[:1] == ["--split-clients"]
-    users = fixture_users(options[1:] if split else options)
+    registrars = options[:2] == ["--split-clients", "--native-registrars"]
+    users = fixture_users(options[2:] if registrars else options[1:] if split else options)
     assert bench.startswith("openpractice-registry-t026-") and bench.endswith("-bench")
     assert browser == bench.removesuffix("-bench") + "-browser" and realm == bench + "-keycloak"
     people, accounts, subjects = [], {}, {}
@@ -57,7 +58,7 @@ if __name__ == "__main__":
         people.append(dict(id=subjects[local], username=username, email=username + "@example.invalid",
                            enabled=True, emailVerified=True, firstName="Synthetic", lastName=username.title(),
                            credentials=[dict(type="password", value=password, temporary=False)]))
-    clients = make_clients(split=split, native_staff=options == ["--split-clients", "--native-staff"])
+    clients = make_clients(split=split, native_staff=registrars or options == ["--split-clients", "--native-staff"])
     config = dict(realm="portal-test", enabled=True, registrationAllowed=False, sslRequired="all",
                   users=people, clients=clients)
     write(bench, "/tmp/t026-client", clients[0]["secret"])

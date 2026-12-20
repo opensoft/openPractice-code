@@ -149,6 +149,25 @@ def seed(account_free, *, claim=False, household=False):
     f.bench.insert_fixture(frappe, "Registry Session Location", "t026-alf", office=f.OFF,
                            alf_key="synthetic-north", alf_label="North ALF", alf_address="1 Synthetic Way",
                            alf_contract_status="unknown", alf_revision=1)
+    if frappe.conf.get("open_practice_portal_native_staff") == 1:
+        from open_practice.frappe_account_signup import ACCESS, _digest
+        from open_practice.frappe_practice_onboarding import ROLE as ADMIN_ROLE
+
+        assert use_keycloak and portal_site.split_clients() and frappe.conf.get("t026_native_staff") == 1
+        assert frappe_keycloak.staff_sso_required()
+        # Existing named practice members have independent roster bindings and office grants.
+        # The second verifier still cannot issue an invitation by virtue of signing in.
+        members = [f.bench.REGISTRAR]
+        if household:
+            members.append(f.bench.RACE_REGISTRAR)
+        for member in members:
+            assert member in expected and ADMIN_ROLE not in frappe.get_roles(member)
+            practice = f.bench.FUTURE_SETUP
+            key = _digest(f"{practice}\n{member}")
+            frappe.get_doc({"doctype": ACCESS, "practice": practice, "email": member, "member": member}).insert(
+                ignore_permissions=True, set_name=key,
+            )
+            assert frappe.db.get_value(ACCESS, key, "member") == member
     f.pid = f.prepare(with_visit=False, claim=claim)
     billing_feed()
     f.db.lock()

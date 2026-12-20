@@ -200,6 +200,35 @@ representative sees one resident only while assigned. Repeat the admin
 page load in its original browser context. This checks sign-in coexistence
 only. Run the registrar invitation and recovery journeys separately.
 
+### Sign in an existing member before inviting a patient
+
+Use a fresh disposable site for each row. Follow the native practice administrator
+setup above, including the private staff client setting and fixed callback.
+Keep signup closed and omit the test registrar callback. Enable the installed
+staff invitations on the worker and site, then set
+`open_practice_portal_native_staff` to integer 1 on the site. Use
+`T026_NATIVE_REGISTRARS=1` in the browser alongside the Keycloak and split
+client options. Keep patient sign-in off for the account-free row.
+The test realm must support pushed authorization requests. Check the browser
+redirect has only the staff client ID and an opaque request reference.
+Verify the work email is prefilled at Keycloak. Record only the assertion
+result. If the push fails, require a retry without a redirect containing
+the email.
+
+| Realm arguments for t026_keycloak.sh | Bridge argument |
+| --- | --- |
+| `--split-clients --native-registrars --household` | `--household` |
+| `--split-clients --native-registrars` | `--delivery-timeout` |
+| `--split-clients --native-registrars --staff-only` | `--account-free` |
+
+The site creates an existing practice membership for each named registrar
+independently of their registry grants. Check Work email, Next, Keycloak
+and My Practices with the correct practice and no New Practice link.
+The staff callback retains only the identity digest and sign-in scope for
+the portal. The binding reads `current_native_staff` on every staff request.
+Patients use the portal return. The account-free journey signs in only
+the registrar. Keep this isolated configuration off shared sites.
+
 ### Shared mailbox and delivery recovery with Keycloak
 
 For the shared mailbox, create a four-person realm on a fresh site.

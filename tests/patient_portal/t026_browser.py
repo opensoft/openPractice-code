@@ -37,7 +37,8 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
 # Only the disposable realm runner sets this option and supplies private fixtures.
 KEYCLOAK = os.environ.get("T026_KEYCLOAK") == "1"
 NATIVE_STAFF = sys.argv[1:] == ["--native-staff"]
-KEYCLOAK_SITE = "https://keycloak.test:9444" if NATIVE_STAFF else "https://localhost:9444"
+NATIVE_REGISTRARS = os.environ.get("T026_NATIVE_REGISTRARS") == "1"
+KEYCLOAK_SITE = "https://keycloak.test:9444" if NATIVE_STAFF or NATIVE_REGISTRARS else "https://localhost:9444"
 LOGIN = ORIGIN + "/api/method/open_practice.patient_portal.sign_in."
 STAFF_LOGIN = ORIGIN + "/api/method/open_practice._t026_staff_oidc."
 SPLIT = os.environ.get("T026_SPLIT_CLIENTS") == "1"
@@ -59,6 +60,8 @@ def login_target(user, split):
         return ORIGIN + "/api/method/open_practice.frappe_keycloak.", "openpractice-t026-staff"
     if split and user in {"synthetic.registrar@registry.test", "synthetic.concurrent-registrar@registry.test",
                           "synthetic.other-registrar@registry.test"}:
+        if NATIVE_REGISTRARS:
+            return ORIGIN + "/api/method/open_practice.frappe_keycloak.", "openpractice-t026-staff"
         return STAFF_LOGIN, "openpractice-t026-staff"
     return LOGIN, "openpractice-t026"
 
@@ -229,6 +232,12 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
         assert not guest_link
         pending_login[page] = user
         prefix, _ = login_target(user, SPLIT)
+        if NATIVE_REGISTRARS and prefix == ORIGIN + "/api/method/open_practice.frappe_keycloak.":
+            native_staff_login(page, user, "/my-practices", "My Practices")
+            expect(page.get_by_role("heading", name="Synthetic Portal Practice", exact=True)).to_be_visible()
+            expect(page.get_by_role("link", name="New Practice", exact=True)).to_have_count(0)
+            home(page, status)
+            return page
         entry = page.goto(prefix + "entry")
         assert entry.status == 200 and entry.security_details()["protocol"] == "TLS 1.3"
         assert entry.headers.get("referrer-policy") == "no-referrer"
@@ -2347,33 +2356,49 @@ def exercise_claim(browser):
                 tls="1.3", external_messages=0, callbacks=0, portal_payments=final["paid"])
 
 
-def exercise_native_staff(browser):
-    """Keep practice signup and the portal separate on one disposable site."""
-    assert KEYCLOAK and SPLIT
-    admin = "synthetic.practice-admin@registry.test"
-    username, password = identities[admin]
-    staff = browser.new_page()
+def native_staff_login(staff, user, path, title):
+    """Use the published Work email flow and the one fixed staff callback."""
+    username, password = identities[user]
     start = staff.goto(ORIGIN + "/start")
     assert start.status == 200 and start.security_details()["protocol"] == "TLS 1.3"
     assert staff.locator("#existing-password-login").count() == 0
-    staff.get_by_label("Work email").fill(admin)
+    staff.get_by_label("Work email").fill(user)
     print("STEP native Work email and Next", flush=True)
     with staff.expect_response(KEYCLOAK_SITE + "/realms/portal-test/protocol/openid-connect/auth?**") as first:
         staff.get_by_role("button", name="Next", exact=True).click()
     assert first.value.security_details()["protocol"] == "TLS 1.3"
-    route, client = check_destination(first.value.url, admin, SPLIT)
+    if NATIVE_REGISTRARS:
+        route, client = login_target(user, SPLIT)
+        params = parse_qs(urlsplit(first.value.url).query, keep_blank_values=True)
+        assert set(params) == {"client_id", "request_uri"} and params["client_id"] == [client]
+        assert len(params["request_uri"]) == 1
+        assert params["request_uri"][0].startswith("urn:ietf:params:oauth:request_uri:")
+    else:
+        route, client = check_destination(first.value.url, user, SPLIT)
     assert route == ORIGIN + "/api/method/open_practice.frappe_keycloak."
     staff.wait_for_url(KEYCLOAK_SITE + "/realms/portal-test/**")
+    if NATIVE_REGISTRARS:
+        assert staff.locator("#username").input_value() == user
+        print("STEP native request reference and prefilled work email verified", flush=True)
     staff.locator("#username").fill(username)
     staff.locator("#password").fill(password)
     with staff.expect_response(lambda r: r.url.startswith(route + "callback?")) as callback:
         staff.locator("#kc-login").click()
     assert callback.value.status in (302, 303) and callback.value.security_details()["protocol"] == "TLS 1.3"
-    staff.wait_for_url(ORIGIN + "/new-practice")
-    heading = staff.get_by_role("heading", name="New Practice", exact=True)
+    staff.wait_for_url(ORIGIN + path)
+    heading = staff.get_by_role("heading", name=title, exact=True)
     expect(heading).to_be_visible()
     logins[username] += 1
     client_returns[client] += 1
+
+
+def exercise_native_staff(browser):
+    """Keep practice signup and the portal separate on one disposable site."""
+    assert KEYCLOAK and SPLIT
+    admin = "synthetic.practice-admin@registry.test"
+    staff = browser.new_page()
+    native_staff_login(staff, admin, "/new-practice", "New Practice")
+    heading = staff.get_by_role("heading", name="New Practice", exact=True)
     print("STEP native practice admin opened New Practice", flush=True)
 
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
@@ -2403,7 +2428,10 @@ if __name__ == "__main__":
     with sync_playwright() as driver:
         installed = sys.argv[1:2] == ["--installed-healthlinc"]
         args = ["--host-resolver-rules=MAP healthlinc.example.test 127.0.0.1:9443"] if installed else []
-        if NATIVE_STAFF:
+        if NATIVE_REGISTRARS:
+            assert KEYCLOAK and SPLIT
+            assert sys.argv[1:] in (["--household"], ["--delivery-timeout"], ["--account-free"])
+        if NATIVE_STAFF or NATIVE_REGISTRARS:
             args = ["--host-resolver-rules=MAP keycloak.test 127.0.0.1"]
         browser = driver.chromium.launch(executable_path="/usr/bin/chromium", args=args)
         try:
@@ -2430,6 +2458,9 @@ if __name__ == "__main__":
             else:
                 result = exercise(browser, patient_first="--patient-first" in sys.argv[1:], installed=installed)
             assert observations["portal"] == sum(traffic.values())
+            if any(counts.values()) or any(key.startswith("matching_") for key in observations):
+                print("STEP unexpected counts", dict(counts),
+                      {k: v for k, v in observations.items() if k.startswith("matching_")}, flush=True)
             assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
             result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers),
                                           guest_deliveries=len(delivery_markers))
@@ -2441,6 +2472,9 @@ if __name__ == "__main__":
                     expected[client] += count
                 assert expected == client_returns
                 result["sign_in_routes"] = dict(separate=SPLIT, completed=dict(client_returns))
+                if NATIVE_REGISTRARS:
+                    result["native_members"] = client_returns["openpractice-t026-staff"]
+                    assert result["native_members"] == (2 if sys.argv[1:] == ["--household"] else 1)
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

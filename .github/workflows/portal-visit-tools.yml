@@ -44,6 +44,13 @@ jobs:
         with:
           python-version: '3.10'
           update-environment: false
+      - name: Run the isolated portal contract suite
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/portal-tests"
+          python="$RUNNER_TEMP/portal-tests/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -v
+          "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
       - name: Test the portal, group scheduling and rounds on Python 3.10
         env:
           PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
@@ -57,13 +64,6 @@ jobs:
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
           "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
-      - name: Run the isolated portal contract suite
-        run: |
-          python3.12 -m venv "$RUNNER_TEMP/portal-tests"
-          python="$RUNNER_TEMP/portal-tests/bin/python"
-          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
-          "$python" -m unittest discover -s tests/patient_portal -v
-          "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
       - name: Test and build the Flutter browser fixture
         run: |
           lock=deploy/registry/runtime-lock.yml

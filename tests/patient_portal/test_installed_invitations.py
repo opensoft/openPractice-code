@@ -1,5 +1,6 @@
 """Installed fixture adapters against the isolated portal transaction and synthetic data."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
@@ -29,8 +30,10 @@ def acting(actor, practice="A", office="west"):
 
 class InstalledInvitations(TestCase):
     def setUp(self):
-        self.site = Site(self.enterContext(TemporaryDirectory()))
-        self.db = self.enterContext(self.site.connection())
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.site = Site(self.stack.enter_context(TemporaryDirectory()))
+        self.db = self.stack.enter_context(self.site.connection())
         self.db.execute("CREATE TABLE handoff(invitation TEXT PRIMARY KEY, sealed TEXT NOT NULL)")
         self.people = SimpleNamespace(PatientNotFound=patients.PatientNotFound, get_patient=Mock(
             side_effect=lambda practice, key: dict(active=True, practice_id=practice, office_id="west", patient_id=key),
@@ -58,7 +61,7 @@ class InstalledInvitations(TestCase):
             with patch.dict("sys.modules", {"t026_host": SimpleNamespace(_t026=self.app)}):
                 self.control = load("t026_control")
         # The shared web module may already be loaded by a different fixture.
-        self.enterContext(patch.object(self.app.web, "frappe", frappe))
+        self.stack.enter_context(patch.object(self.app.web, "frappe", frappe))
         self.app.RegistryInvitationConnection = lambda practice: self.db
         self.app.RegistryContacts = Mock(return_value=self.site.registry_email)
         self.app.prepared = Mock()
@@ -75,7 +78,7 @@ class InstalledInvitations(TestCase):
             self.assertEqual((practice_id, office_id), ("A", "west"))
             self.app.prepared(actor, action, subjects)
 
-        self.enterContext(patch.object(staff, "resolve_staff_actor", resolve))
+        self.stack.enter_context(patch.object(staff, "resolve_staff_actor", resolve))
         self.app.audit.record_portal_response.side_effect = prepared
         self.app.portal_time = lambda: self.site.now
         sealed = {}
@@ -104,7 +107,7 @@ class InstalledInvitations(TestCase):
 
     def keycloak(self, *identities):
         oidc = SimpleNamespace(principal=Mock(side_effect=identities))
-        self.enterContext(patch.dict("sys.modules", {"t026_host": SimpleNamespace(portal_site=oidc)}))
+        self.stack.enter_context(patch.dict("sys.modules", {"t026_host": SimpleNamespace(portal_site=oidc)}))
         self.app.frappe.conf.get.return_value = 1
         return oidc
 
@@ -460,7 +463,9 @@ class InstalledInvitations(TestCase):
 
 class VerificationAtThePractice(TestCase):
     def setUp(self):
-        self.site = Site(self.enterContext(TemporaryDirectory()))
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.site = Site(directory.name)
         self.staff = acting("verifier")
         self.resolve = Mock(return_value=self.staff)
         self.prepared = Mock()

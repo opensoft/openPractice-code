@@ -1,5 +1,6 @@
 """Behavior at the boundary between the portal and the installed schedule."""
 
+from contextlib import ExitStack
 from datetime import datetime
 from importlib import import_module
 from types import SimpleNamespace
@@ -25,23 +26,26 @@ class Record(dict):
 
 class DeskBooking(TestCase):
     def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.api = Mock()
         self.api.conf = {"open_practice_portal_schedule": "practice"}
-        self.enterContext(patch.object(owner.sessions, "frappe", self.api))
+        stack.enter_context(patch.object(owner.sessions, "frappe", self.api))
         self.api.db.get_value.side_effect = lambda table, *a, **k: (
             "America/Denver" if table == "Registry Practice" else "office"
         )
         self.api.db.get_values.return_value = []
-        self.enterContext(patch.object(owner, "frappe", self.api))
-        self.enterContext(patch.object(owner.desk, "enabled", return_value=True))
-        self.activity = self.enterContext(patch.object(owner.lifecycle, "allows_activity", return_value=True))
+        stack.enter_context(patch.object(owner, "frappe", self.api))
+        stack.enter_context(patch.object(owner.desk, "enabled", return_value=True))
+        self.activity = stack.enter_context(patch.object(owner.lifecycle, "allows_activity", return_value=True))
         self.clinicians = owner.sessions._clinicians
-        self.providers = self.enterContext(patch.object(owner.sessions, "_clinicians", return_value=[
+        self.providers = stack.enter_context(patch.object(owner.sessions, "_clinicians", return_value=[
             {"provider_id": "person", "label": "Example Clinician", "raw_label": "Example Clinician"},
         ]))
         self.location_rows = owner.sessions._location_rows
-        self.locations = self.enterContext(patch.object(owner.sessions, "_location_rows",
-                                                       return_value=[Record(location_id="clinic", label="West")]))
+        self.locations = stack.enter_context(patch.object(
+            owner.sessions, "_location_rows", return_value=[Record(location_id="clinic", label="West")],
+        ))
         self.db = Mock(practice="practice")
         self.db.appointment.return_value = "original"
         self.db.linked_appointments.return_value = set()
@@ -518,8 +522,9 @@ class DeskBooking(TestCase):
 
 class BookingChoices(TestCase):
     def setUp(self):
-        root = self.enterContext(TemporaryDirectory())
-        self.site = Site(root)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.site = Site(directory.name)
         self.epoch = self.site.enroll()
 
     def test_pending_stays_reviewable_at_start(self):

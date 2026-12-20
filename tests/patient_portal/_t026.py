@@ -201,6 +201,50 @@ def portal_time():
     return rows[0][0] if rows else int(time.time())
 
 
+def facility_screen(api, identity):
+    """Read only synthetic aliases through the installed site's current roster grant."""
+    from datetime import datetime, timezone
+    from html import escape
+
+    from open_practice.patient_portal.accounts import PortalAccounts
+    from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
+
+    actor = api.keycloak.actor(identity)
+    practice, office, site = fixture.A, fixture.OFF, "t026-alf"
+    require(api.sql("SELECT 1 FROM practices WHERE id=? AND enabled=1 FOR UPDATE", practice).fetchone())
+    membership = api.sql(
+        "SELECT actor FROM grants WHERE actor=? AND practice=? AND office=? AND capability=? FOR UPDATE",
+        actor, practice, office, "roster:" + site,
+    ).fetchone()
+    require(membership)
+    label = frappe.db.get_value("Registry Session Location", {"name": site, "office": office},
+                                "alf_label", for_update=True)
+    require(label)
+    accounts = PortalAccounts()
+    grant = accounts.add_login(membership["actor"], practice, "facility", "provider-a",
+                               site=site, evidence="fixture-review", operations={"roster"})
+    session = api.keycloak.accounts(accounts, identity)
+    require(session.my_accounts() == (grant,))
+    selection = session.switch(grant.id)
+
+    # The synthetic service periods are independent of the caller and of the registry patients.
+    roster = FacilityRoster()
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    for resident, scope, organization, location in (
+        ("north", fixture.A, "provider-a", "t026-alf"),
+        ("south", fixture.A, "provider-a", "south-alf"),
+        ("other", fixture.A, "provider-b", "t026-alf"),
+        ("external", fixture.B, "provider-a", "t026-alf"),
+    ):
+        roster.admit(resident, ServicePeriod(scope, organization, location, resident, start))
+    residents = roster.residents(session, selection)
+    viewer = Viewer(practice, office, digest("membership:" + actor), "portal_facility")
+    prepared(viewer, "facility_roster", list(residents))
+    rows = "".join(f"<li>Synthetic {escape(resident.title())}</li>" for resident in residents)
+    body = f"<h2>{escape(label)} roster</h2><ul>{rows}</ul>"
+    return Screen(None, Context("guest"), "", **practice_phones()).page(body)
+
+
 def scope(api, *, fields=None, payload=None):
     user = frappe.session.user
     principal = None
@@ -209,6 +253,9 @@ def scope(api, *, fields=None, payload=None):
 
         principal = _t026_oidc.principal(user)
         api.keycloak = _t026_oidc.IDP
+        if user == _t026_oidc.FACILITY:
+            require(frappe.request.method == "GET" and payload is None and not fields)
+            return Context("facility", identity=principal)
     if user == fixture.bench.REGISTRAR:
         try:
             staff = fixture.actor()
@@ -300,6 +347,8 @@ def screen(**kwargs):
                                  v1._practice_day, v1._handle_key())
         with WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db), keycloak=IDP).command() as api:
             context = scope(api, fields=fields)
+            if context.role == "facility":
+                return response(facility_screen(api, context.identity))
             token, guard = restore(context, request.cookies.get(COOKIE))
             # Retire a denied current task, never the newer task in another tab.
             # An existing grant survives a temporary practice disablement.

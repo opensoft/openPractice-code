@@ -275,6 +275,12 @@ def verified_disclosures(state, business):
                 assert state["household"] and action in ("portal_record", "portal_statement")
                 second[action] += 1
             assert action in ("portal_record", "portal_statement", "portal_receipt", "portal_calendar")
+        elif role == "portal_facility":
+            from open_practice import _t026_oidc
+
+            assert action == "portal_facility_roster"
+            assert actor == app.digest("membership:" + verified_actor(_t026_oidc.FACILITY))
+            expected = ["north"]
         elif role == "portal_guest":
             assert actor in links and action == "portal_guest_" + links[actor]
         else:
@@ -562,6 +568,19 @@ def control(action, state):
         return get_expiry_in_seconds()
     if state["claim"] and action in ("claim-hold", "claim-final", "claim-freeze", "claim-readback"):
         return claim_control(action, state)
+    if action in ("grant-facility", "withdraw-facility"):
+        from open_practice import _t026_oidc
+
+        assert frappe.conf.get("t026_keycloak") == 1 and not state["account_free"]
+        f.db.lock()
+        args = (verified_actor(_t026_oidc.FACILITY), f.A, f.OFF, "roster:t026-alf")
+        if action == "grant-facility":
+            f.db.execute("INSERT INTO grants VALUES(?,?,?,?)", args)
+        else:
+            change = f.db.execute("DELETE FROM grants WHERE actor=? AND practice=? AND office=? AND capability=?", args)
+            assert change.rowcount == 1
+        f.db.commit()
+        return True
     if action == "booking":
         return [f.A, f.OFF, f.pid, f.other, f.day, f.bench.RENDERER]
     if action in ("before", "after", "delivery-timeout"):

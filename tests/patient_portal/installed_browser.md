@@ -525,3 +525,22 @@ client with a fixed synthetic destination. The local inbox still accepts
 delivery in the issuing transaction. This test does not configure a
 production sender or cover background retries, provider acceptance,
 hosted mail delivery or deployment approval for Keycloak sign-in.
+
+### Facility assignment during a signed-in session
+
+Use the full installed Keycloak run with all five synthetic accounts. The
+facility user initially has no assignment. The private control process
+grants only the North ALF roster at practice A, then withdraws that grant
+without ending the Keycloak session. Verify the following in the same tab.
+
+- The initial landing returns HTTP 403.
+- Reload after the grant returns HTTP 200 and a single synthetic alias.
+  The other site, organization and practice stay out of the list.
+  The other practice registrar still receives HTTP 403.
+- Reload after withdrawal returns HTTP 403. No alias remains on that page.
+  The registry journal has one prepared roster response for this viewer.
+
+Only the test bench projects the fixture membership and four synthetic
+service periods through the existing account and roster policies. The
+aliases do not represent registry patients. This supplies no production
+endpoint, enrollment decision, scheduling access or financial grant.

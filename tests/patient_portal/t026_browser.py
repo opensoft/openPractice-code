@@ -1269,15 +1269,33 @@ def exercise_account_free(browser, *, contact_window=False):
                 changed_instructions=True, available=True, revoked_both=True, external_messages=0)
 
 
+def facility_assignment(browser, other):
+    """Use one Keycloak session across the practice's grant and withdrawal."""
+    facility = session(browser, "synthetic.facility@registry.test", mobile=True, status=403)
+    assert facility.get_by_role("button").count() == 0
+    print("STEP facility unassigned, adding one synthetic site membership", flush=True)
+    assert control("grant-facility")
+    home(other, 403)
+    check(facility, facility.reload())
+    expect(facility.get_by_role("heading", name="North ALF roster")).to_be_visible()
+    expect(facility.get_by_role("listitem")).to_have_text(["Synthetic North"])
+    assert facility.locator("form,button,input").count() == 0
+    content = facility.locator("body").inner_text()
+    assert not any(term in content for term in ("USD", "Check in", "Receipt", "Invite to portal", "Visit share"))
+    assert control("withdraw-facility")
+    check(facility, facility.reload(), 403)
+    expect(facility.get_by_text("Synthetic North")).to_have_count(0)
+    print("STEP facility roster limited to North ALF and denied on withdrawal", flush=True)
+    return dict(unassigned=403, assigned=200, residents=1, other_practice=403, withdrawn=403)
+
+
 def exercise(browser, *, patient_first=False, installed=False):
     print("STEP Frappe staff, patient and other-practice sessions", flush=True)
     staff = session(browser, "synthetic.registrar@registry.test")
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
     other = session(browser, "synthetic.other-registrar@registry.test", status=403)
     assert other.get_by_role("button").count() == 0
-    if KEYCLOAK:
-        facility = session(browser, "synthetic.facility@registry.test", status=403)
-        assert facility.get_by_role("button").count() == 0
+    facility = facility_assignment(browser, other) if KEYCLOAK else None
     reference = originate(staff)
     assert control("withdraw")["access"] == 0
     home(staff, 403)
@@ -1483,6 +1501,8 @@ def exercise(browser, *, patient_first=False, installed=False):
     invitations = exercise_invitations(browser, staff, final, patient)
     invitations.update(same_browser_recovery=True)
     journal = invitations["flutter"]["final"]
+    if KEYCLOAK:
+        assert journal["viewers"]["portal_facility"] == journal["disclosures"]["portal_facility_roster"] == 1
     assert journal["viewers"]["portal_patient"] == 2
     assert journal["viewers"]["portal_guest"] >= 2
     for kind in ("portal_staff_list", "portal_staff_detail", "portal_invitation"):
@@ -1495,7 +1515,7 @@ def exercise(browser, *, patient_first=False, installed=False):
     assert events["patient.appointment.confirmed"] == 3
     assert events["guest.visit.read"] >= 2 and events["guest.payment.read"] >= 2
     assert sum(events.values()) == invitations["flutter"]["final"]["rows"]
-    return dict(visit_help=help_checks, schedule=schedule, billing=billing, counts=final,
+    return dict(visit_help=help_checks, schedule=schedule, billing=billing, counts=final, facility=facility,
                 invitations=invitations, pages=dict(traffic), delivery_replays=11, callbacks=2,
                 tls="1.3", page_headers=["no-store", "same-origin", "nosniff", "DENY", "CSP"],
                 normal_login=True, synthetic_healthlinc=True, mobile_touch=True,

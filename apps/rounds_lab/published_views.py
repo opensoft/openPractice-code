@@ -4,6 +4,7 @@ from published_example import MODES, ORIGINS, SOURCES
 
 WEDNESDAY = "Willow Court · Wednesday, January 6"
 CALENDAR = "Round calendar"
+WILLOW = "Willow Court"
 
 
 def resident_name(ref):
@@ -63,7 +64,7 @@ def publication(lab, clock):
         visits = (metric("Patient time", f"{plan.minutes} min")
                   + line("Visit window", f"{clock(plan.start)} – {clock(plan.start + plan.minutes)}")
                   + _provider_status(example))
-        body = grid(panel("Two-hour block", timing) + panel("Willow Court", visits))
+        body = grid(panel("Two-hour block", timing) + panel(WILLOW, visits))
     example.provider_access()
     return lead + body + button("Back to route", "back", "secondary")
 
@@ -99,23 +100,34 @@ def _requests(choices, pending):
 def calendar(lab, clock):
     example = lab.wednesday
     grant = example.facility_access()
-    back = button("Back to roster", "back", "secondary")
-    if not example.book:
-        return title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.") + back
+    if example.book:
+        content = _published(lab, clock)
+    elif lab.standing.book:
+        rows = example.calendar.entries(lab.session, lab.selection)
+        content = title(WILLOW, CALENDAR, "Standing rounds start on January 11.")
+        if example.notice:
+            content += f'<p role="status">{example.notice}</p>'
+        content += _appointments(example, rows)
+    else:
+        content = title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.")
+    if example.facility_access() != grant:
+        raise PermissionError
+    return content + button("Back to roster", "back", "secondary")
+
+
+def _published(lab, clock):
+    example = lab.wednesday
     segment = example.book.segment
     proposals = lab.relief.portal.listings(lab.session, lab.selection)
     rows, choices, pending = example.calendar_data()
     details = (f"{MODES[segment.mode]} · {clock(segment.start)} – {clock(segment.start + segment.minutes)} "
                f"· {example.book.remaining} min available")
-    content = title("Willow Court", CALENDAR, "Wednesday, January 6 · " + details)
+    content = title(WILLOW, CALENDAR, "Wednesday, January 6 · " + details)
     if example.notice:
         content += f'<p role="status">{example.notice}</p>'
     if proposals:
         content += _decisions(proposals, pending)
-    content += grid(_appointments(example, rows) + _requests(choices, pending))
-    if example.facility_access() != grant:
-        raise PermissionError
-    return content + back
+    return content + grid(_appointments(example, rows) + _requests(choices, pending))
 
 
 def _decisions(proposals, pending):

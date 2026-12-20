@@ -10,6 +10,7 @@ from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
 from friday_example import FridayRound
 from published_example import WednesdayRound
+from standing_example import StandingRounds
 from visit_prep import Preparation
 
 from open_practice import group_scheduling as groups
@@ -175,6 +176,7 @@ class Lab:
         self.prep = Preparation(self, PRACTICE)
         self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
         self.relief = FridayRound(self, PRACTICE, DAY + timedelta(days=4))
+        self.standing = StandingRounds(self, PRACTICE, LEE, NEXT_DAY, CADENCES)
 
     @staticmethod
     def original_period(site, resident):
@@ -326,6 +328,8 @@ class Lab:
     def _planner_action(self, action, fields):
         if action == "publication":
             self.wednesday.enter_provider()
+        elif action == "standing":
+            self.standing.staff_action(action)
         elif action == "transfer":
             self.simulate_transfer()
         elif action in ("split", "timing", "team"):
@@ -339,24 +343,34 @@ class Lab:
     def _rounds_page(self, action, fields):
         if self.page == "planner":
             self._planner_action(action, fields)
+        elif self.page == "standing":
+            self.standing.staff_action(action)
+        elif self.page == "confirm-series":
+            self.standing.decide(action)
         elif self.page == "friday" or (self.page == "publication" and action == "friday"):
             self.relief.staff_action(action)
         elif self.page in ("publication", "calendar"):
             self.wednesday.act(action, fields)
-        elif self.page == "roster" and action == "calendar":
-            self.wednesday.enter_calendar()
+        elif self.page == "roster":
+            self._roster_action(action, fields)
         elif self.page in ("split", "timing"):
             self._planning(action, fields)
         elif self.page == "team":
             self._compare_team(action, fields)
         elif self.page == "week":
             self._week(action)
-        elif self.page == "series" or (self.page == "roster" and action == "series"):
+        elif self.page == "series":
             self._series(action, fields)
-        elif self.page == "roster":
-            self._rounds(action, fields)
         else:
             raise PermissionError
+
+    def _roster_action(self, action, fields):
+        if action == "calendar":
+            self.wednesday.enter_calendar()
+        elif action == "series":
+            self._series(action, fields)
+        else:
+            self._rounds(action, fields)
 
     def _login(self, action):
         if self.page == "welcome" and action == "login":
@@ -586,19 +600,25 @@ class Lab:
             self.resident, self.cadence = residents[0], next(iter(CADENCES))
             self.skipped = ()
             self.page = "series"
-        elif action == "preview":
+        elif action in ("preview", "review-series"):
             resident = choice(fields, "subject", residents)
             cadence = choice(fields, "cadence", CADENCES)
             skip = ()
             if (resident, cadence) == (self.resident, self.cadence) and fields.get("skip"):
-                dates = {day.isoformat(): day for day in CADENCES[cadence].dates()}
+                active = self.standing.active(self.access("facility"))
+                patterns = self.standing.patterns if active else CADENCES
+                dates = {day.isoformat(): day for day in patterns[cadence].dates()}
                 skip = tuple(dates[key] for key in selected(fields["skip"], dates))
             self.resident, self.cadence, self.skipped = resident, cadence, skip
+            if action == "review-series":
+                self.standing.prepare()
         else:
             raise PermissionError
 
     def occurrences(self):
         grant = self.access("facility")
+        if self.standing.active(grant):
+            return self.standing.occurrences()
         period = self.roster.require_resident(self.session, self.selection, self.resident)
         pattern = CADENCES[self.cadence]
         # The practice provided these remaining minutes after other visits and travel.

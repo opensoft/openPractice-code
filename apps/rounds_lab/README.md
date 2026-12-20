@@ -33,12 +33,22 @@ Coverage examples reserve the whole window and assume zero clinical receipts. Fo
 3. Switch through **My Accounts** to **Willow Court** and open **Round calendar**. Choose **Decline for Resident A4** to release the hold and leave the request open. The practice can offer it again. Choose **Accept for Resident A4** to book Friday from 13:15 to 13:30 and remove A4 from the request list.
 4. Try **Simulate transfer** from **Plan rounds** after proposing or accepting. The old facility loses the visit. Staff see the reserved minutes held for review and cannot offer them a second time.
 
-The exercise uses UTC as the fictional practice clock, one Wednesday window and one Friday clinician at one site. Both fixed and flexible rounds respect the approved limit. Changing a published window, resolving held requests and confirming a recurring series are outside this exercise. Reload to start over. The multi-site route and weekly comparisons remain separate previews.
+The exercise uses UTC as the fictional practice clock. Both fixed and flexible rounds respect the approved limit. Changing a published window and resolving held requests are outside this exercise. Reload to start over. The multi-site route and weekly comparisons remain separate previews.
+
+## Book recurring visits at Willow Court
+
+1. Choose **Login**, **Sign in**, **Plan rounds** and **Standing rounds**. Review Dr. Lee’s schedule starting January 11. A three-hour Monday, two-hour Wednesday and confirmed 90-minute Friday allow 120, 60 and 30 minutes of visits respectively after both drives, setup and buffer. January 15 awaits confirmation and January 20 is blocked by leave.
+2. Select **Publish standing rounds**, then **My Accounts**, **Willow Court** and **Recurring rounds**. The default six dates include four bookable visits. Select **Skip Wed, Jan 13** and **Update preview** to reduce that to three.
+3. Choose **Review available visits** to see the exact times, then **Book 3 visits**. The calendar lists the three visits. **Back to roster** shows the next one alongside any independent request. The current Wednesday and Friday examples stay separate.
+4. Try a second resident. The first visit now starts at 9:45 AM. Once two 15-minute visits fill Friday, other dates can still be booked. **Every fourth Monday** gives January 11, February 8 and March 8. Existing dates keep their appointments.
+5. Return to **Plan rounds** and **Standing rounds** to inspect the minutes left by date. After booking A4, **Simulate transfer** keeps those minutes reserved for staff review. The old facility loses access to A4.
+
+Only the available dates in a single reviewed selection are confirmed together. A changed selection, admission, estimate, grant or capacity requires a fresh review. Skipping a date during preview leaves existing reservations intact. The demonstration uses one clinician and one confirmed window per date in a single exercise. Independent browser exercises share no capacity. No live calendar or clinical record is changed.
 
 ## Try a different enrollment, visit pattern or weekly plan
 
 - On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.
-- At **Willow Court**, choose **Recurring rounds**. Select one resident and a pattern, then **Update preview**. Each occurrence has 30 remaining provider minutes after travel and existing work in this example. The first Friday awaits confirmation and the next is covered. Select a date to skip it and update again. Changing the resident or pattern clears skips. This preview leaves the roster requests unchanged.
+- Before publishing standing rounds, choose **Recurring rounds** at **Willow Court**. Select one resident and a pattern, then **Update preview**. This separate preview assumes 30 remaining provider minutes per date. The first Friday awaits confirmation and the next is covered. Select a date to skip it and update again. Changing the resident or pattern clears skips. This preview leaves the roster requests unchanged.
 - In **Rebalance week**, choose **Simulate new booking** then **Approve proposal**. The outdated proposal cannot be approved. **Refresh proposal** includes the new Wednesday visit at West 2. Approving or declining the updated proposal records a decision in memory. This models one weekly run. No background job runs and no schedule is published.
 
 ## Review one person at a time and compare provider capacity
@@ -61,7 +71,7 @@ Choose **Login** and **Sign in** for the fictional workplace roles. Switch throu
 
 - **Coverage pricing** shows Oak Terrace with no patient visits. At 25% and a reserved cost of $405, 52 Tuesdays in 2027 yield $540 per round or $2,340 a month. Either option projects $7,020 annual operating profit. Select 2030 and **Compare fees** to see 53 Tuesdays and a $2,385 retainer. Skip the first Tuesday or change the site margin to compare alternatives. The practice margin is shared with **Plan rounds**. Its route card uses a fixed 52-round illustration. The dated simulation assumes the same reserved cost each week and twelve full monthly periods. It cannot activate terms, establish fair market value or issue a bill.
 - **Billing visibility** shows a $300 sample service split into $75 for Oak Terrace, $45 for the patient and $180 for insurance. Choose **Patient billed**, **Save visibility**, then **Simulate service permission**. In **Oak Terrace · Finance**, check that only $75 and $45 appear. Choose **Prepare summary**, switch back to the practice, and withdraw service permission. Return to finance and choose **View prepared summary**. Only the facility share remains. No file or money changes hands. This example is independent of the current round and its billing holds.
-- **Visit estimates** lets a provider set a 30-minute override for Willow Court resident A1. Try **Stale openHealthHub estimate**, then check **Willow Court** for the resulting minutes. **Connectors off** keeps the override. **Clear override** with connectors off leaves the checkup pending review. The provider can restore the original estimate with **Reset example**. Only this checkup changes in roster, route and weekly split previews. The recurring series, Rebalance example and original request remain independent. Direct openChart and hub inputs are fictional.
+- **Visit estimates** lets a provider set a 30-minute override for Willow Court resident A1. Try **Stale openHealthHub estimate**, then check **Willow Court** for the resulting minutes. **Connectors off** keeps the override. **Clear override** with connectors off leaves the checkup pending review. The provider can restore the original estimate with **Reset example**. The current checkup estimate also applies to unbooked dates in a published series. Existing appointments keep their original durations. The Rebalance example and original request remain independent. Direct openChart and hub inputs are fictional.
 
 ## Prepare a family visit and review access
 
@@ -92,6 +102,7 @@ python3 -m unittest open_practice.tests.test_scheduling_facts open_practice.test
 python3 -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility
 python3 -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
+python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

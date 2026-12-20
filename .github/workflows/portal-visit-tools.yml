@@ -18,6 +18,10 @@ on:
       - 'src/open_practice/rounds_eligibility.py'
       - 'src/open_practice/published_rounds.py'
       - 'src/open_practice/rounds_offers.py'
+      - 'src/open_practice/standing_book.py'
+      - 'src/open_practice/standing_capacity.py'
+      - 'src/open_practice/tests/test_standing_book.py'
+      - 'src/open_practice/tests/test_standing_capacity.py'
       - 'src/open_practice/relief_coverage.py'
       - 'src/open_practice/tests/test_rounds_offers.py'
       - 'src/open_practice/tests/test_relief_coverage.py'
@@ -78,6 +82,7 @@ jobs:
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity -v
           "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p 'test*.py' -v
       - name: Test and build the Flutter browser fixture
         run: |

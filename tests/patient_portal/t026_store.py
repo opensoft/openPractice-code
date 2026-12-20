@@ -32,9 +32,9 @@ CREATE TABLE t026_cancellations(visit VARCHAR(150) PRIMARY KEY, actor VARCHAR(15
  reason VARCHAR(150), disposition VARCHAR(150));
 CREATE TABLE t026_slots(id VARCHAR(150) PRIMARY KEY, practice VARCHAR(150), office VARCHAR(150), clinician VARCHAR(150),
  location VARCHAR(150), starts BIGINT, ends BIGINT, zone VARCHAR(150), enabled BIGINT, review BIGINT,
- cutoff BIGINT, instructions TEXT, revision BIGINT);
+ cutoff BIGINT, instructions TEXT, revision BIGINT NOT NULL);
 CREATE TABLE t026_visits(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), slot VARCHAR(150), state VARCHAR(150),
- version BIGINT, uid VARCHAR(150) UNIQUE, eligible BIGINT,
+ version BIGINT NOT NULL, uid VARCHAR(150) UNIQUE, eligible BIGINT,
  appointment VARCHAR(140) UNIQUE INVISIBLE);
 CREATE TABLE t026_money(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), amount BIGINT, explanation TEXT,
  version BIGINT NOT NULL, readable BIGINT, eligible BIGINT, guest BIGINT);

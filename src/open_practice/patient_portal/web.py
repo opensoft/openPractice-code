@@ -138,8 +138,9 @@ class PortalScreen:
         except frappe.DoesNotExistError:
             finish = ""
         body = Screen(None, Context("guest"), "", **practice_phones()).page(
-            "<p>Keycloak may still be signed in. Sign out of Keycloak before sharing this browser.</p>" + finish,
-            "Signed out of openPractice",
+            finish,
+            "Signed out of openPractice. Keycloak may still be signed in. "
+            "Sign out of Keycloak before sharing this browser.",
         )
         answer = response(body)
         answer.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")

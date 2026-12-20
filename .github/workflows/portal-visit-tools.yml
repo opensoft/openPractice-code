@@ -22,6 +22,7 @@ on:
       - 'src/open_practice/frappe_keycloak.py'
       - 'src/open_practice/open_practice/doctype/openpractice_desk_appointment/**'
       - 'src/open_practice/frappe_session_desk.py'
+      - 'tests/registry/test_contact_holds.py'
       - 'tests/registry/test_portal_*.py'
       - 'tests/registry/test_audit.py'
       - 'tests/patient_portal/**'

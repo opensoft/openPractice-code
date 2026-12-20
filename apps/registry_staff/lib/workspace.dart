@@ -319,6 +319,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           api: widget.api,
           office: office,
           onPatientChanged: _invalidatePatient,
+          onRecordClosed: (patientId) => _refreshInvitation(office, patientId),
           onAccessLost: () => _recordAccessLost(source),
         ),
       ),
@@ -366,6 +367,10 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ),
       ),
     );
+    _refreshInvitation(office, patientId);
+  }
+
+  void _refreshInvitation(Record office, String patientId) {
     if (mounted &&
         widget.api.portalInvitations &&
         identical(scope, office) &&

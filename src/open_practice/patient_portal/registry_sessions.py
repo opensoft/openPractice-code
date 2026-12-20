@@ -112,7 +112,11 @@ class RegistrySchedule:
             "Registry Practice", practice, "time_zone", for_update=True,
         ))
         require(zone and zone == offer["zone"])
-        start = datetime.fromtimestamp(offer["starts"], ZoneInfo(zone))
+        require(type(offer["starts"]) is int and type(offer["ends"]) is int)
+        try:
+            start = datetime.fromtimestamp(offer["starts"], ZoneInfo(zone))
+        except (OverflowError, OSError, ValueError) as exc:
+            raise Held() from exc
         require(start.replace(fold=0).utcoffset() == start.replace(fold=1).utcoffset()
                 and start.second == 0 and start.minute % 15 == 0 and offer["ends"] - offer["starts"] == 900)
         return dict(registry_practice=practice, registry_office=office, registry_patient=patient["id"],

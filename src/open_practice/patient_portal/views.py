@@ -348,7 +348,9 @@ class Screen:
         elif op == "task":
             status = api.patient_ack(epoch, data["thread"], data["version"])
         elif op == "calendar":
-            return ("appointment.ics", "text/calendar", api.calendar(epoch, data["thread"]))
+            require(data.get("version"))
+            return ("appointment.ics", "text/calendar",
+                    api.calendar(epoch, data["thread"], displayed=data["version"]))
         elif op == "document":
             return ("document.txt", "text/plain", api.document(epoch, data["key"]))
         else:
@@ -364,6 +366,8 @@ class Screen:
         if not bills:
             return "Balance unavailable."
         notices = []
+        if any(b["amount"] is None for b in bills):
+            notices.append("Balance unavailable. Contact billing for help.")
         if any(b["held"] for b in bills):
             notices.append("Payment under review. Check My balance before paying again.")
         if any(b["pending"] and not b["held"] for b in bills):
@@ -395,19 +399,21 @@ class Screen:
             content += (f'<section><span id="{description}">{timing(row)}</span>'
                         f'<p>Status · {text(row["state"])}</p>')
             if row in active:
-                content += self.form("Download calendar entry", "calendar", thread=uid, described_by=description)
+                content += self.form("Download calendar entry", "calendar", thread=uid,
+                                     version=instruction_version(row), described_by=description)
                 if row["state"] == "confirmed":
                     if row["instructions"]:
                         anchor = f"visit-tasks-{len(tasks) + 1}"
                         content += (f'<a href="#{anchor}" aria-label="View visit tasks for {timing(row)}">'
                                     'View visit tasks</a>')
                         task = (f'<h3 id="{anchor}" tabindex="-1">{timing(row)}</h3>'
-                                f'<p>{text(row["instructions"])}</p>')
+                                f'<p id="{anchor}-instructions">{text(row["instructions"])}</p>')
                         if row["instructions_done"]:
                             task += "<p>Arrival instructions acknowledged</p>"
                         else:
                             task += self.form("Acknowledge arrival instructions", "task", thread=uid,
-                                              version=instruction_version(row), described_by=anchor)
+                                              version=instruction_version(row),
+                                              described_by=f"{anchor} {anchor}-instructions")
                         tasks.append(task)
                     if row["enabled"] and row["cutoff"] > api.now:
                         for offer in choices.get(uid, ()):
@@ -432,7 +438,10 @@ class Screen:
         for number, bill in enumerate(bills, 1):
             description = f"balance-{number}"
             label = f"Balance {number} · " if len(bills) > 1 else ""
-            content += f'<p id="{description}">{label}USD {money(bill["amount"])} · {text(bill["explanation"])}</p>'
+            if bill["amount"] is None:
+                content += f'<p id="{description}">{label}Balance unavailable. Contact billing for help.</p>'
+            else:
+                content += f'<p id="{description}">{label}USD {money(bill["amount"])} · {text(bill["explanation"])}</p>'
             if bill["held"]:
                 content += "<p>Payment under review. Contact billing before paying again.</p>"
                 continue

@@ -25,14 +25,15 @@ CREATE TABLE clinicians(practice TEXT, clinician TEXT, enabled INTEGER, human IN
  PRIMARY KEY(practice,clinician));
 CREATE TABLE slots(id TEXT PRIMARY KEY, practice TEXT, office TEXT, clinician TEXT,
  location TEXT, starts INTEGER, ends INTEGER, zone TEXT, enabled INTEGER, review INTEGER,
- cutoff INTEGER, instructions TEXT, revision INTEGER);
+ cutoff INTEGER, instructions TEXT, revision INTEGER NOT NULL);
 CREATE TABLE visits(id TEXT PRIMARY KEY, patient TEXT, slot TEXT, state TEXT,
- version INTEGER, uid TEXT UNIQUE, eligible INTEGER);
+ version INTEGER NOT NULL, uid TEXT UNIQUE, eligible INTEGER);
 CREATE TABLE commands(patient TEXT, nonce TEXT, action TEXT, outcome TEXT, visit TEXT,
  PRIMARY KEY(patient,nonce));
 CREATE TABLE history(visit TEXT, prior_slot TEXT, next_slot TEXT, at INTEGER);
 CREATE TABLE cancellations(visit TEXT PRIMARY KEY, actor TEXT, at INTEGER, reason TEXT, disposition TEXT);
-CREATE TABLE money(id TEXT PRIMARY KEY, patient TEXT, amount INTEGER, explanation TEXT,
+CREATE TABLE money(id TEXT PRIMARY KEY, patient TEXT,
+ amount INTEGER CHECK(amount IS NULL OR typeof(amount)='integer'), explanation TEXT,
  version INTEGER NOT NULL, readable INTEGER, eligible INTEGER, guest INTEGER);
 CREATE TABLE documents(id TEXT PRIMARY KEY, bill TEXT, version INTEGER,
  kind TEXT, body TEXT, issued INTEGER, current INTEGER, single_patient INTEGER);
@@ -56,7 +57,7 @@ WHEN NEW.version=OLD.version AND (
  OLD.patient IS NOT NEW.patient OR OLD.readable IS NOT NEW.readable
  OR OLD.eligible IS NOT NEW.eligible OR OLD.guest IS NOT NEW.guest
  OR OLD.explanation IS NOT NEW.explanation OR (OLD.amount IS NOT NEW.amount AND
- NOT (NEW.amount=0 AND EXISTS(SELECT 1 FROM checkout c JOIN paid p ON c.id=p.checkout
+ NOT (NEW.amount IS 0 AND EXISTS(SELECT 1 FROM checkout c JOIN paid p ON c.id=p.checkout
  WHERE c.bill=NEW.id AND c.version=NEW.version))))
 BEGIN UPDATE money SET version=version+1 WHERE id=NEW.id; END;
 CREATE TRIGGER revise_task AFTER UPDATE OF instructions,starts,ends,location,clinician,zone ON slots
@@ -476,10 +477,12 @@ class Portal:
             self.schedule.verify(p, visit, now=self.now)
         return visit
 
-    def calendar(self, epoch, key):
+    def calendar(self, epoch, key, *, displayed=None):
         p = self.bound(epoch)
         row = self._visit(p["id"], key)
         require(row["eligible"] and row["state"] in ("confirmed", "pending") and row["starts"] > self.now)
+        if displayed is not None:
+            require(displayed == instruction_version(row))
         self.audit("patient", p["id"], "calendar", "download")
         return render_appointment_calendar(
             calendar_uid=UUID(row["uid"]), starts_at=datetime.fromtimestamp(row["starts"], timezone.utc),
@@ -647,7 +650,13 @@ class Portal:
 
     def _billing_rows(self, person, *, key=None, guest=False):
         """Read current checkout availability without returning merchant details."""
-        where, args = "m.patient=? AND m.readable=1 AND m.amount>=0", [person["id"]]
+        where, args = "m.patient=? AND m.readable=1", [person["id"]]
+        # Only the signed-in summary may show an unavailable amount. A bill
+        # offered to staff, guests or checkout must still have a known value.
+        if key is None and not guest:
+            where += " AND (m.amount>=0 OR m.amount IS NULL)"
+        else:
+            where += " AND m.amount>=0"
         if key is not None:
             where += " AND m.id=?"
             args.append(key)
@@ -669,7 +678,7 @@ class Portal:
             bill = dict(row)
             prior = bill.pop("prior_id")
             amount, account = bill.pop("prior_amount"), bill.pop("prior_account")
-            ready = self._merchant_ready(person, bill, prior, amount, account)
+            ready = bill["amount"] is not None and self._merchant_ready(person, bill, prior, amount, account)
             bill["merchant_ready"] = ready
             other_pending = bill.pop("other_pending")
             bill["can_retry"] = ready and not other_pending and not bill["held"]

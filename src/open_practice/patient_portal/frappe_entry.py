@@ -53,9 +53,10 @@ class PortalEntry:
         return f'<a href="{escape(url)}">Finish signing out of Keycloak</a>'
 
     def _page(self, title, status):
+        help_text = "<p>Contact your practice for help signing in.</p>" if status == 403 else ""
         return Response(
             '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">'
-            f'<title>{title}</title><main><h1>{title}</h1>{self.button}</main></html>',
+            f'<title>{title}</title><main><h1>{title}</h1>{self.button}{help_text}</main></html>',
             status=status, mimetype="text/html", headers={
                 **_PRIVATE,
                 "Content-Security-Policy": "default-src 'none'; form-action 'self'; "

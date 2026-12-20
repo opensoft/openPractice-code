@@ -137,3 +137,40 @@ class FrappePortalLogin(TestCase):
         with self.assertRaises(Held):
             self.start()
         self.assertFalse(self.pending)
+
+    def test_site_can_decline_a_linked_user_before_creating_the_local_session(self):
+        admit = Mock(return_value=False)
+        self.host = replace(self.host, admit_user=admit)
+        for decision in (False, None, 1):
+            admit.return_value = decision
+            with self.assertRaises(Held):
+                self.finish(self.start())
+            admit.assert_called_with(self.user)
+            self.assertEqual(self.site.session.user, "Guest")
+        self.site.local.login_manager.login_as.assert_not_called()
+        self.site.local.session_obj.update.assert_not_called()
+
+    def test_current_membership_is_checked_after_the_original_sign_in(self):
+        admit = Mock(return_value=True)
+        self.host = replace(self.host, admit_user=admit)
+        self.assertEqual(self.finish(self.start()), self.person)
+        self.assertEqual(self.host.current(self.user), self.person)
+        admit.return_value = False
+        with self.assertRaises(Held):
+            self.host.current(self.user)
+        self.assertEqual(admit.call_count, 3)
+
+    def test_two_entry_points_on_the_same_realm_require_their_own_sign_in(self):
+        staff = replace(self.provider, client="practice-staff")
+        self.host = replace(self.host, provider=staff, callback="/api/method/office.staff.callback",
+                            admit_user=lambda user: user == self.user)
+        self.provider = staff
+        self.person = staff._verified_subject("person")
+        self.exchange.return_value = self.person
+        self.assertEqual(self.finish(self.start()), self.person)
+        self.assertEqual(self.host.current(self.user), self.person)
+        portal = replace(self.host, provider=replace(staff, client="portal"),
+                         callback="/api/method/office.portal.callback")
+        with self.assertRaises(Held):
+            portal.current(self.user)
+        self.assertEqual(self.host.current(self.user), self.person)

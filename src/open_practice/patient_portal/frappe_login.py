@@ -1,7 +1,7 @@
 """Frappe sign-in for the isolated portal. Hosts own entry points, configuration and grants."""
 
 from base64 import urlsafe_b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from hmac import compare_digest
 import json
@@ -28,6 +28,12 @@ class PortalLogin:
     provider: Keycloak
     origin: str
     callback: str
+    admit_user: Callable[[str], bool] | None = field(default=None, repr=False)
+
+    def _check_entry(self, user):
+        """A site can restrict this client to specific linked accounts. No practice rights are implied."""
+        if self.admit_user is not None:
+            require(self.admit_user(user) is True)
 
     def __post_init__(self):
         site = urlsplit(self.origin)
@@ -54,6 +60,7 @@ class PortalLogin:
         link = frappe.db.get_value(oidc.IDENTITY, actor, ["local_user", "issuer", "subject"], as_dict=True)
         require(link and link.local_user == user and link.issuer == self.provider.issuer
                 and oidc._identity_name(link.issuer, link.subject) == actor)
+        self._check_entry(user)
         return Principal(self.provider.issuer, self.provider.client, actor)
 
     def begin(self) -> str:
@@ -94,7 +101,9 @@ class PortalLogin:
         person = self.provider.exchange(config, flow, code, callback=self.callback)
         user = frappe.db.get_value(oidc.IDENTITY, person.actor, "local_user")
         require(user and user not in frappe.STANDARD_USERS and frappe.db.get_value("User", user, "enabled"))
-        if flow["prior"] != "Guest":
+        if flow["prior"] == "Guest":
+            self._check_entry(user)
+        else:
             require(self.current(user) == person)
         frappe.flags.open_practice_oidc_user = user
         frappe.local.login_manager.login_as(user)

@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sys
-from urllib.parse import unquote_plus
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -37,6 +37,9 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
 KEYCLOAK = os.environ.get("T026_KEYCLOAK") == "1"
 KEYCLOAK_SITE = "https://localhost:9444"
 LOGIN = ORIGIN + "/api/method/open_practice._t026_oidc."
+STAFF_LOGIN = ORIGIN + "/api/method/open_practice._t026_staff_oidc."
+SPLIT = os.environ.get("T026_SPLIT_CLIENTS") == "1"
+client_returns = Counter()
 identities = {}
 logins = Counter()
 pending_login = {}
@@ -47,6 +50,23 @@ if KEYCLOAK:
     identities = json.loads(path.read_bytes())
     path.unlink()
     assert not os.environ.get("REGISTRY_TEST_PASSWORD")
+
+
+def login_target(user, split):
+    if split and user in {"synthetic.registrar@registry.test", "synthetic.concurrent-registrar@registry.test",
+                          "synthetic.other-registrar@registry.test"}:
+        return STAFF_LOGIN, "openpractice-t026-staff"
+    return LOGIN, "openpractice-t026"
+
+
+def check_destination(location, user, split):
+    entry, client = login_target(user, split)
+    # Keep only the expected application and return route. Never report the authorization URL.
+    options = parse_qs(urlsplit(location).query)
+    if (options.get("client_id") != [client] or options.get("redirect_uri") != [entry + "callback"]
+            or options.get("code_challenge_method") != ["S256"]):
+        raise AssertionError("Unexpected sign-in destination")
+    return entry, client
 
 
 def keycloak_result(options, accounts, callbacks, result):
@@ -84,6 +104,7 @@ def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=Fals
                               and reply.request.is_navigation_request(), timeout=30000) as challenge:
         button.tap() if touch else button.press("Enter")
     assert challenge.value.security_details()["protocol"] == "TLS 1.3"
+    entry, client = check_destination(challenge.value.url, user, SPLIT)
     page.wait_for_url(KEYCLOAK_SITE + "/realms/portal-test/**", timeout=30000)
     assert page.url.startswith(KEYCLOAK_SITE + "/realms/portal-test/")
     expect(page.locator("#password")).to_be_visible(timeout=20000)
@@ -97,7 +118,7 @@ def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=Fals
     page.locator("#password").fill(password)
     destination = nullcontext() if hold_view else page.expect_response(ROUTE, timeout=30000)
     with destination as landing:
-        with page.expect_response(lambda reply: reply.url.startswith(LOGIN + "callback?"),
+        with page.expect_response(lambda reply: reply.url.startswith(entry + "callback?"),
                                   timeout=30000) as callback:
             page.locator("#kc-login").click(timeout=30000)
         response = callback.value
@@ -115,6 +136,7 @@ def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=Fals
     assert not landing.value.request.header_value("referer")
     check(page, landing.value, status)
     logins[username] += 1
+    client_returns[client] += 1
     print("STEP HTTPS Keycloak callback and Frappe landing", sum(logins.values()), status, flush=True)
 
 
@@ -190,7 +212,8 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
     if user and KEYCLOAK:
         assert not guest_link
         pending_login[page] = user
-        entry = page.goto(LOGIN + "entry")
+        prefix, _ = login_target(user, SPLIT)
+        entry = page.goto(prefix + "entry")
         assert entry.status == 200 and entry.security_details()["protocol"] == "TLS 1.3"
         assert entry.headers.get("referrer-policy") == "no-referrer"
         assert "no-store" in entry.headers["cache-control"]
@@ -198,7 +221,7 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
         expect(page).to_have_title("Sign in to openPractice")
         expect(page.get_by_role("heading", name="Sign in to openPractice", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Sign in with Keycloak")).to_have_attribute(
-            "href", LOGIN.removeprefix(ORIGIN) + "begin"
+            "href", prefix.removeprefix(ORIGIN) + "begin"
         )
         if user not in ("synthetic.portal@registry.test", "synthetic.household@registry.test"):
             keycloak_login(page, status=status)
@@ -2306,6 +2329,12 @@ if __name__ == "__main__":
                                           guest_deliveries=len(delivery_markers))
             if KEYCLOAK:
                 result["keycloak"] = keycloak_result(sys.argv[1:], identities, logins, result)
+                expected = Counter()
+                for role, count in logins.items():
+                    _, client = login_target(f"synthetic.{role}@registry.test", SPLIT)
+                    expected[client] += count
+                assert expected == client_returns
+                result["sign_in_routes"] = dict(separate=SPLIT, completed=dict(client_returns))
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

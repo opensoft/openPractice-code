@@ -135,6 +135,33 @@ receiver in the run. Preserve the existing storage and disclosure checks.
    the realm, temporary client material and browser profile. Keep integrated
    acceptance pending for the actual deployment and delivery configuration.
 
+### Separate registrar and patient sign-in on one realm
+
+The default isolated journeys use one client. To compare two clients,
+keep the same synthetic users, practice grants and journeys, and start
+with a new disposable site. Use the following changes together.
+
+1. Copy `_t026_staff_oidc.py` alongside `_t026_oidc.py` in the private
+   test container. Before launching the worker, run
+   `bench --site registry.localhost set-config t026_split_clients 1 --parse`.
+2. Add `-e T026_SPLIT_CLIENTS=1` alongside `-e T026_KEYCLOAK=1`
+   when creating the browser container.
+3. Use `bash t026_keycloak.sh "$bench" "$browser" --split-clients`.
+   Append `--household` or `--staff-only` for the corresponding
+   fixture. Keep the normal bridge arguments for the journey.
+4. Check the requested client, its one fixed return and the completed
+   browser callbacks. In the full run two registrars use the staff
+   client. Both adults and the facility user share the other client
+   for four returns. In the household run expect two returns on each.
+   Count a returned sign-in separately from permission to open a view.
+   The practice still grants staff authority, verifies patients and
+   assigns facilities. Record counts only.
+
+The registrar fixture exercises the packaged portal login adapter.
+The practice-admin signup callback is a distinct workflow. Both clients
+and their private return routes are disposable test inputs. This comparison
+leaves the hosted client choice open.
+
 ### Shared mailbox and delivery recovery with Keycloak
 
 For the shared mailbox, create a four-person realm on a fresh site.

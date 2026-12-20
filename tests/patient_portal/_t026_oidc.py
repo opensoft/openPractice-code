@@ -16,9 +16,25 @@ CLIENT = "openpractice-t026"
 ORIGIN = "https://127.0.0.1:8443"
 IDP = Keycloak(ISSUER, CLIENT)
 CALLBACK = "/api/method/open_practice._t026_oidc.callback"
-LOGIN = PortalLogin(IDP, ORIGIN, CALLBACK)
 SECRET = Path("/tmp/t026-client")
 FACILITY = "synthetic.facility@registry.test"
+
+
+def split_clients():
+    return frappe.conf.get("t026_split_clients") == 1
+
+
+def portal_user(user):
+    from open_practice import _t026
+
+    return user in (_t026.PATIENT, _t026.SHARED, FACILITY)
+
+
+def admits_portal(user):
+    return not split_clients() or portal_user(user)
+
+
+LOGIN = PortalLogin(IDP, ORIGIN, CALLBACK, admit_user=admits_portal)
 
 
 def check():
@@ -29,6 +45,10 @@ def check():
 
 def principal(user):
     check()
+    if split_clients() and not portal_user(user):
+        from open_practice import _t026_staff_oidc
+
+        return _t026_staff_oidc.LOGIN.current(user)
     return LOGIN.current(user)
 
 

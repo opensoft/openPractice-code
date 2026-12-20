@@ -23,9 +23,23 @@ def fixture_users(options):
     raise ValueError("Unexpected fixture mode")
 
 
+def make_clients(*, split):
+    def registration(identifier, module):
+        return dict(clientId=identifier, enabled=True, publicClient=False, secret=token_urlsafe(48),
+                    standardFlowEnabled=True, implicitFlowEnabled=False, serviceAccountsEnabled=False,
+                    directAccessGrantsEnabled=False, attributes={"pkce.code.challenge.method": "S256"},
+                    redirectUris=["https://127.0.0.1:8443/api/method/open_practice." + module + ".callback"])
+
+    clients = [registration("openpractice-t026", "_t026_oidc")]
+    if split:
+        clients.append(registration("openpractice-t026-staff", "_t026_staff_oidc"))
+    return clients
+
+
 if __name__ == "__main__":
     bench, browser, realm, *options = sys.argv[1:]
-    users = fixture_users(options)
+    split = options[:1] == ["--split-clients"]
+    users = fixture_users(options[1:] if split else options)
     assert bench.startswith("openpractice-registry-t026-") and bench.endswith("-bench")
     assert browser == bench.removesuffix("-bench") + "-browser" and realm == bench + "-keycloak"
     people, accounts, subjects = [], {}, {}
@@ -37,13 +51,12 @@ if __name__ == "__main__":
         people.append(dict(id=subjects[local], username=username, email=username + "@example.invalid",
                            enabled=True, emailVerified=True, firstName="Synthetic", lastName=username.title(),
                            credentials=[dict(type="password", value=password, temporary=False)]))
-    secret = token_urlsafe(48)
-    config = dict(realm="portal-test", enabled=True, registrationAllowed=False, sslRequired="all", users=people,
-                  clients=[dict(clientId="openpractice-t026", enabled=True, publicClient=False, secret=secret,
-                                standardFlowEnabled=True, implicitFlowEnabled=False, serviceAccountsEnabled=False,
-                                directAccessGrantsEnabled=False, attributes={"pkce.code.challenge.method": "S256"},
-                                redirectUris=["https://127.0.0.1:8443/api/method/open_practice._t026_oidc.callback"])])
-    write(bench, "/tmp/t026-client", secret)
+    clients = make_clients(split=split)
+    config = dict(realm="portal-test", enabled=True, registrationAllowed=False, sslRequired="all",
+                  users=people, clients=clients)
+    write(bench, "/tmp/t026-client", clients[0]["secret"])
+    if split:
+        write(bench, "/tmp/t026-staff-client", clients[1]["secret"])
     write(bench, "/tmp/t026-subjects", json.dumps(subjects))
     write(browser, "/tmp/t026-users", json.dumps(accounts))
     write(realm, "/opt/keycloak/data/import/portal-test-realm.json", json.dumps(config))

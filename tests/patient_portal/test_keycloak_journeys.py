@@ -83,3 +83,37 @@ class KeycloakJourneys(TestCase):
                 self.realm.fixture_users(options)
             with self.assertRaises(ValueError):
                 self.verify(options, [], Counter(registrar=1, portal=1))
+
+    def test_one_or_two_local_clients_each_have_one_fixed_return(self):
+        for split in (False, True):
+            clients = self.realm.make_clients(split=split)
+            self.assertEqual(len(clients), 2 if split else 1)
+            self.assertEqual(len({c["secret"] for c in clients}), len(clients))
+            self.assertEqual(len({c["clientId"] for c in clients}), len(clients))
+            for client in clients:
+                self.assertFalse(client["directAccessGrantsEnabled"] or client["publicClient"])
+                self.assertEqual(client["attributes"]["pkce.code.challenge.method"], "S256")
+                self.assertEqual(len(client["redirectUris"]), 1)
+            for name in ("registrar", "concurrent-registrar", "other-registrar", "portal", "household", "facility"):
+                target, application = self.browser.login_target(f"synthetic.{name}@registry.test", split)
+                expected = clients[int(split and name.endswith("registrar"))]
+                self.assertEqual(application, expected["clientId"])
+                self.assertEqual([target + "callback"], expected["redirectUris"])
+
+    def test_each_role_checks_the_application_and_exact_callback(self):
+        from urllib.parse import urlencode
+
+        staff = "synthetic.registrar@registry.test"
+        patient = "synthetic.portal@registry.test"
+        for who, other in ((staff, patient), (patient, staff)):
+            entry, client = self.browser.login_target(who, True)
+            different, second = self.browser.login_target(other, True)
+            for route, app in ((entry, client), (different, client), (entry, second)):
+                url = "https://example.test/?" + urlencode({
+                    "client_id": app, "redirect_uri": route + "callback", "code_challenge_method": "S256",
+                })
+                if (route, app) == (entry, client):
+                    self.assertEqual(self.browser.check_destination(url, who, True), (entry, client))
+                else:
+                    with self.assertRaises(AssertionError):
+                        self.browser.check_destination(url, who, True)

@@ -71,13 +71,29 @@ class Occurrence:
     segment: Segment | None = None
 
 
-def _coverage(need: Need, capacity: list[Segment], unconfirmed: tuple[Segment, ...]) -> Occurrence:
+def _by_day(segments: Iterable[Segment]) -> dict[date, list[Segment]]:
+    result = {}
+    for segment in segments:
+        result.setdefault(segment.day, []).append(segment)
+    return result
+
+
+def _existing(need: Need, existing: Iterable[Need]) -> dict[date, Need]:
+    requests = {}
+    for item in existing:
+        if item.day is None or (item.patient, item.reference) != (need.patient, need.reference):
+            continue
+        if requests.setdefault(item.day, item) != item:
+            raise ValueError("Conflicting existing requests for this date.")
+    return requests
+
+
+def _coverage(need: Need, capacity: list[Segment], unconfirmed: list[Segment]) -> Occurrence:
     if need.minutes is None:
         return Occurrence(need, "pending", "Visit duration needs review.")
 
     def fits(segment: Segment) -> bool:
-        return (segment.day == need.day and need.provider in (None, segment.provider)
-                and segment.minutes >= need.minutes)
+        return need.provider in (None, segment.provider) and segment.minutes >= need.minutes
 
     for segment in capacity:
         if fits(segment):
@@ -111,12 +127,11 @@ def preview_recurring(
     skipped = set(skip)
     if not skipped.issubset(dates):
         raise ValueError("Skip only dates in this series.")
-    prior = {n.day for n in existing if n.day is not None and n.patient == need.patient
-             and n.reference == need.reference}
+    prior = _existing(need, existing)
     ordered = sorted(prior)
     segments = tuple(segments)
-    capacity = _rounds_capacity(segments)
-    unconfirmed = tuple(s for s in segments if s.mode == "on-demand" and not s.confirmed)
+    capacity = _by_day(_rounds_capacity(segments))
+    unconfirmed = _by_day(s for s in segments if s.mode == "on-demand" and not s.confirmed)
     previous = None
     rows = []
     for day in dates:
@@ -126,13 +141,13 @@ def preview_recurring(
         elif in_service(dated) is not True:
             row = Occurrence(dated, "pending", "Resident service needs review.")
         elif day in prior:
-            row = Occurrence(dated, "existing", "Already requested.")
+            row = Occurrence(prior[day], "existing", "Already requested.")
         elif day in skipped:
             row = Occurrence(dated, "skipped", "Skipped for this date.")
         elif _too_close(day, previous, ordered, pattern.min_days):
             row = Occurrence(dated, "pending", "Minimum visit spacing would be violated.")
         else:
-            row = _coverage(dated, capacity, unconfirmed)
+            row = _coverage(dated, capacity.get(day, []), unconfirmed.get(day, []))
         if row.status == "available":
             previous = day
         rows.append(row)

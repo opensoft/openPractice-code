@@ -131,6 +131,9 @@ class Walkthrough(unittest.TestCase):
         self.act("register", person=["nia"])
         self.act("review")
         self.assertCountEqual(self.lab.patients(), ["maya", "nia"])
+        self.lab.store.revoke(next(g.id for g in self.lab.session.my_accounts() if g.subject == "maya"))
+        self.act("add")
+        self.assertNotIn("Accept invitation", document(self.lab, "sample"))
 
     def test_invitation_is_for_returning_maya_only_and_stays_off_the_form(self):
         self.act("add")
@@ -166,6 +169,18 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             document(self.lab, "sample")
 
+    def test_entire_visit_must_fit_before_discharge(self):
+        for minutes, expected in ((74, "pending"), (75, "available")):
+            with self.subTest(minutes=minutes):
+                self.act("site-A")
+                self.act("series")
+                self.lab.roster.discharge("departure", self.lab.original_period("A", "A1"),
+                                          at=NOW + timedelta(minutes=minutes))
+                self.assertEqual(self.lab.occurrences()[0].status, expected)
+                self.act("logout")
+                self.act("login")
+                self.act("signin")
+
     def test_series_clears_skips_on_change_and_holds_unknown_durations(self):
         self.act("site-A")
         self.act("series")
@@ -179,10 +194,14 @@ class Walkthrough(unittest.TestCase):
         self.act("planner")
         before = self.lab.routes().best
         self.act("week")
+        self.assertEqual(self.lab.proposal.result.proposal[1].patient_minutes, 60)
         self.act("change")
         self.act("approve")
         self.assertEqual(self.lab.proposal.status, "stale")
         self.act("refresh")
+        wednesday = self.lab.proposal.result.proposal[1]
+        self.assertIn("new-booking", wednesday.scheduled)
+        self.assertEqual(wednesday.patient_minutes, 75)
         self.act("approve")
         self.act("back")
         self.act("week")

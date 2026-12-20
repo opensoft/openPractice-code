@@ -96,7 +96,8 @@ class RebalanceReview:
         self._authorize = authorize
         self._read = read
         self._lock = Lock()
-        self._latest: dict[date, tuple[WeekInputs, str]] = {}
+        # A newer snapshot can be observed during review before it has a proposal.
+        self._latest: dict[date, tuple[WeekInputs, str | None]] = {}
         self._proposals: dict[str, Proposal] = {}
         self._events: list[ReviewEvent] = []
 
@@ -112,16 +113,16 @@ class RebalanceReview:
         return proposal
 
     def _previous(self, actor: str, week: date, current: WeekInputs) -> Proposal | None:
-        if week not in self._latest:
-            return None
-        previous, ref = self._latest[week]
-        proposal = self._proposals[ref]
-        if current == previous:
-            return proposal
-        if proposal.status == "pending":
-            self._record(replace(proposal, status="stale"), actor, "supersede", current.revision)
-        if current.revision <= previous.revision:
-            raise ValueError("Changed inputs require a newer revision.")
+        if week in self._latest:
+            previous, ref = self._latest[week]
+            if current == previous:
+                return self._proposals.get(ref) if ref else None
+            if ref and self._proposals[ref].status == "pending":
+                stale = replace(self._proposals[ref], status="stale")
+                self._record(stale, actor, "supersede", current.revision)
+            if current.revision <= previous.revision:
+                raise ValueError("Changed inputs require a newer revision.")
+        self._latest[week] = current, None
         return None
 
     def propose(self, actor: str, day: date, *, trigger: str = "manual") -> Proposal:
@@ -153,6 +154,8 @@ class RebalanceReview:
             snapshot, _ = self._latest[proposal.week]
             current = self._read(self._practice, proposal.week)
             self._check(actor)
+            if current.revision > snapshot.revision:
+                self._latest[proposal.week] = current, None
             status = "approved" if current == snapshot else "stale"
             reviewed = replace(proposal, status=status, reviewer=actor)
             return self._record(reviewed, actor, decision, current.revision)

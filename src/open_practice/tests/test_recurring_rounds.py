@@ -109,6 +109,14 @@ class RecurringRoundsTests(TestCase):
         rows = preview(spaced, existing=prior)
         self.assertEqual([row.status for row in rows], ["pending", "existing", "existing", "pending"])
 
+    def test_regeneration_preserves_recorded_terms_and_rejects_conflicting_inputs(self):
+        recorded = replace(RESIDENT, day=MON, provider="original")
+        changed = replace(RESIDENT, minutes=15, provider="replacement")
+        first = preview(need=changed, existing=(recorded, recorded))[0]
+        self.assertEqual((first.status, first.need), ("existing", recorded))
+        with self.assertRaises(ValueError):
+            preview(existing=(recorded, replace(changed, day=MON)))
+
     def test_regeneration_suppresses_only_the_same_resident_series_and_date_without_writes(self):
         schedule = GroupSchedule("practice", authorize=lambda *args: True, windows=lambda: ())
         prior = (replace(RESIDENT, day=MON), replace(RESIDENT, day=WED, reference="review"),

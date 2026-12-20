@@ -139,6 +139,10 @@ class PortalAccounts:
             now = _instant(self._clock())
             if end <= now:
                 raise ValueError("Invitation has expired.")
+            if any(a.actor == actor and a.grant.practice == practice and a.grant.kind == "patient"
+                   and a.grant.subject == patient_id and self._active(a.grant, now)
+                   for a in self._approvals.values()):
+                raise ValueError("Review the existing approval before inviting this account.")
             invite = _Invitation(uuid4().hex, actor, rights, now, end)
             self._invitations[practice, patient_id] = invite
             return invite.reference
@@ -167,10 +171,8 @@ class PortalAccounts:
                     or invite.actor != actor or invite.reference != reference
                     or not invite.issued_at <= now < invite.expires_at or evidence == reference):
                 raise PermissionError(_DENIED)
-            grant = self._issue(actor, practice, "patient", patient_id, None, "self",
-                                evidence, invite.operations, None, uuid4().hex, now=now)
-            del self._invitations[practice, patient_id]
-            return grant
+            return self._issue(actor, practice, "patient", patient_id, None, "self",
+                               evidence, invite.operations, None, uuid4().hex, now=now)
 
     def approve_patient(self, request_id: str, patient_id: str, *, evidence: str,
                         operations: Iterable[str], expires_at: datetime | None = None) -> Grant:
@@ -221,6 +223,10 @@ class PortalAccounts:
 
         grant = Grant(uuid4().hex, practice, kind, subject, site, relationship, rights, end)
         self._approvals[grant.id] = _Approval(actor, grant, evidence, now, request_id)
+        # A fresh review supersedes an earlier invitation even after access ends.
+        pending = self._invitations.get((practice, subject))
+        if kind == "patient" and pending and pending.actor == actor:
+            del self._invitations[practice, subject]
         return grant
 
     def revoke(self, grant_id: str) -> None:

@@ -304,6 +304,8 @@ class Lab:
             for subject, receipt in self.pending.items():
                 self.store.approve_patient(receipt, subject, evidence="fixture-" + receipt,
                                            operations={"view", "schedule"})
+            if "maya" in self.pending:
+                self.invite = None
             self.pending.clear()
             self.page = "accounts"
         else:
@@ -422,17 +424,20 @@ class Lab:
         pattern = CADENCES[self.cadence]
         # The practice provided these remaining minutes after other visits and travel.
         modes = {0: "fixed", 2: "flexible", 4: "on-demand"}
-        segments = [groups.Segment(day, "Dr. Lee", 30, modes[day.weekday()],
-                                   confirmed=day != DAY + timedelta(days=4), start=540)
-                    for day in pattern.dates()]
+        segments = {day: groups.Segment(day, "Dr. Lee", 30, modes[day.weekday()],
+                                        confirmed=day != DAY + timedelta(days=4), start=540)
+                    for day in pattern.dates()}
 
-        def visit_at(need):
-            return datetime.combine(need.day, NOW.time(), tzinfo=timezone.utc) + timedelta(hours=1)
+        def fits(need, end):
+            midnight = datetime.combine(need.day, datetime.min.time(), tzinfo=timezone.utc)
+            start = midnight + timedelta(minutes=segments[need.day].start)
+            finish = start + timedelta(minutes=need.minutes or 1)
+            return start >= self.now and (end is None or finish <= end)
 
         return preview_recurring(
-            self.need(self.resident), pattern, segments,
-            authorize=lambda need: grant.expires_at is None or visit_at(need) < grant.expires_at,
-            in_service=lambda need: period.contains(visit_at(need)), skip=self.skipped,
+            self.need(self.resident), pattern, segments.values(),
+            authorize=lambda need: fits(need, grant.expires_at),
+            in_service=lambda need: fits(need, period.end), skip=self.skipped,
             existing=self.requests(grant.site),
         )
 

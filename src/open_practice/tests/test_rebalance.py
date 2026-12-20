@@ -82,6 +82,21 @@ class RebalanceReviewTests(TestCase):
         self.assertEqual(self.board.history(REVIEWER), (stale, current))
         self.assertEqual(stale.result.saved_minutes, 60)
 
+    def test_refresh_cannot_return_to_older_or_conflicting_booking_data(self):
+        proposal = self.board.propose(STAFF, MONDAY)
+        newest = replace(self.inputs, revision=3)
+        self.inputs = newest
+        stale = self.board.review(STAFF, proposal.id, "approve")
+        self.assertEqual(stale.status, "stale")
+        for bad in (replace(newest, revision=2), replace(newest, protected=("W1",))):
+            self.inputs = bad
+            with self.assertRaises(ValueError):
+                self.board.propose(STAFF, MONDAY)
+        self.inputs = newest
+        fresh = self.board.propose(STAFF, MONDAY)
+        self.assertEqual(fresh.revision, 3)
+        self.assertEqual(self.board.history(STAFF), (stale, fresh))
+
     def test_supersede_before_review_and_keep_unresolved_demand(self):
         first = self.board.propose(STAFF, MONDAY)
         pending = Visit("needs-review", "W2", None)

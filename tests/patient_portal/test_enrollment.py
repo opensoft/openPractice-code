@@ -58,6 +58,25 @@ class EnrollmentTests(TestCase):
             self.accept(self.invite({"view", "schedule"}))
         self.assertEqual(self.session.my_accounts(), (grant,))
 
+    def test_review_retires_old_invitation_even_after_revocation_or_expiry(self):
+        other = self.invite(practice="south")
+        for end in ("revoke", "expire"):
+            token = self.invite()
+            receipt = self.session.request_link("north", end, "intake")
+            grant = self.store.approve_patient(
+                receipt, "patient-1", evidence="review-" + end, operations={"view"},
+                expires_at=self.now + timedelta(minutes=5))
+            with self.assertRaises(ValueError):
+                self.invite()
+            if end == "revoke":
+                self.store.revoke(grant.id)
+            else:
+                self.now += timedelta(minutes=5)
+            with self.assertRaises(PermissionError):
+                self.accept(token)
+        self.assertEqual(self.accept(other, practice="south").practice, "south")
+        self.assertEqual(self.accept(self.invite()).practice, "north")
+
     def test_wrong_scope_or_missing_proof_does_not_spend_invitation(self):
         token = self.invite()
         other = self.store.sign_in("other", verified=True)

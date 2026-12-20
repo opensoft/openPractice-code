@@ -5,6 +5,8 @@ from uuid import uuid4
 from open_practice import group_scheduling as groups
 from open_practice import parallel_rounds as parallel
 from open_practice import rounds_simulator as sim
+from open_practice.rebalance import RebalanceReview, WeekInputs
+from open_practice.recurring_rounds import Pattern, preview_recurring
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 
@@ -18,6 +20,12 @@ SCENARIOS = {"both": "Both clinicians", "solo": "Limit to one clinician",
 FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
 SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
 ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 6)) for site in SITES}
+
+CADENCES = {
+    "Monday, Wednesday and Friday": Pattern(DAY, (0, 2, 4), count=6, min_days=2),
+    "Monday and Wednesday": Pattern(DAY, (0, 2), count=4, min_days=2),
+    "Every fourth Monday": Pattern(DAY, (0,), every_weeks=4, count=3),
+}
 
 # Independently reviewed synthetic observations for a weekday morning.
 TRAVEL = {
@@ -45,16 +53,20 @@ def team_example(scenario):
                             resources={"assistant": ((570, 690),)})
 
 
-def weekly_example():
-    """Illustrate one protected stop and two half-days independent of the roster."""
+def weekly_inputs(revision):
+    """Two sample half-days independent of the roster."""
     sites = ("E1", "E2", "W1", "W2")
     block = sim.Block("doc", 180, "office", "office", frozenset(sites), buffer=15)
     visits = [sim.Visit("visit-" + s, s, 30) for s in sites]
     points = (*sites, "office")
     travel = {(a, b): 15 if "office" in (a, b) else 5 if a[0] == b[0] else 35
               for a in points for b in points if a != b}
-    return sim.rebalance_pair(block, block, visits, travel, dict.fromkeys(sites, 5),
-                              (("E1", "W1"), ("E2", "W2")), protected=("E1",))
+    protected = ("E1",)
+    if revision == 2:
+        visits.append(sim.Visit("new-booking", "W2", 15))
+        protected += ("W2",)
+    return WeekInputs(block, block, visits, travel, dict.fromkeys(sites, 5),
+                      (("E1", "W1"), ("E2", "W2")), protected=protected, revision=revision)
 
 
 def selected(values, allowed):
@@ -80,7 +92,12 @@ class Lab:
         self.selection = None
         self.now = NOW
         self.store = PortalAccounts(clock=lambda: self.now)
+        self.invite = self.store.invite_patient(
+            ACTOR, PRACTICE, "maya", operations={"view", "schedule"}, expires_at=NOW + timedelta(hours=1))
         self.roster = FacilityRoster(clock=lambda: self.now)
+        self.revision = 1
+        self.board = RebalanceReview(PRACTICE, authorize=self.can_review,
+                                     read=lambda practice, week: weekly_inputs(self.revision))
         self.transferred = False
         self.held = ()
         self.scenario = "both"
@@ -221,11 +238,19 @@ class Lab:
             self._intake(action, fields)
         elif self.page in ("family", "options", "confirmed"):
             self._family_booking(action, fields)
-        elif self.page == "planner" and action == "transfer":
+        else:
+            self._rounds_page(action, fields)
+
+    def _rounds_page(self, action, fields):
+        if self.page == "planner" and action == "transfer":
             self.simulate_transfer()
         elif self.page == "team" or (self.page == "planner" and action == "team"):
             self._compare_team(action, fields)
-        elif self.page in ("roster", "planner", "week"):
+        elif self.page == "week" or (self.page == "planner" and action == "week"):
+            self._week(action)
+        elif self.page == "series" or (self.page == "roster" and action == "series"):
+            self._series(action, fields)
+        elif self.page in ("roster", "planner"):
             self._rounds(action, fields)
         else:
             raise PermissionError
@@ -269,11 +294,22 @@ class Lab:
             receipts = self.session.register_family(PRACTICE, uuid4().hex, members)
             self.pending.update(zip(refs, receipts))
             self.page = "review"
+        elif self.page == "add" and action == "link" and "maya" in self.unregistered():
+            self.pending["maya"] = self.session.request_link(PRACTICE, uuid4().hex, "sample-match-form")
+            self.page = "review"
+        elif self.page == "add" and action == "invite" and "maya" in self.unregistered():
+            # Only the returning fixture has an independent match and an invitation.
+            self.store.accept_invitation(self.session, self.invite, actor=ACTOR, practice=PRACTICE,
+                                         patient_id="maya", evidence="fixture-invitation-match")
+            self.invite = None
+            self.page = "accounts"
         elif self.page == "review" and action == "review":
             # Fixture-only stand-in for a separate practice reviewer, never an end-user API.
             for subject, receipt in self.pending.items():
                 self.store.approve_patient(receipt, subject, evidence="fixture-" + receipt,
                                            operations={"view", "schedule"})
+            if "maya" in self.pending:
+                self.invite = None
             self.pending.clear()
             self.page = "accounts"
         else:
@@ -339,11 +375,75 @@ class Lab:
                 int(choice(fields, "minutes", ("120", "150", "180", "210", "240"))),
                 margin,
             )
-        elif self.page in ("planner", "week") and action in ("week", "back"):
-            self.access("staff")
-            self.page = "week" if action == "week" else "planner"
         else:
             raise PermissionError
+
+    def can_review(self, actor, practice):
+        if not self.session or actor != self.actor or practice != PRACTICE:
+            return False
+        return "review" in self.access("staff").operations
+
+    def _week(self, action):
+        self.access("staff")
+        if action == "back":
+            self.page = "planner"
+        elif action == "week":
+            self.proposal = self.board.propose(self.actor, DAY, trigger="weekly")
+            self.page = "week"
+        elif action in ("approve", "decline"):
+            self.proposal = self.board.review(self.actor, self.proposal.id, action)
+        elif action == "refresh":
+            self.proposal = self.board.propose(self.actor, DAY)
+        elif action == "change" and self.revision == 1 and self.proposal.status == "pending":
+            self.access("staff", "review")
+            self.revision = 2
+        else:
+            raise PermissionError
+
+    def _series(self, action, fields):
+        self.access("facility", "roster")
+        self.access("facility")
+        if action == "back":
+            self.page = "roster"
+            return
+        residents = self.roster.residents(self.session, self.selection)
+        if self.page == "roster" and residents:
+            self.resident, self.cadence = residents[0], next(iter(CADENCES))
+            self.skipped = ()
+            self.page = "series"
+        elif action == "preview":
+            resident = choice(fields, "subject", residents)
+            cadence = choice(fields, "cadence", CADENCES)
+            skip = ()
+            if (resident, cadence) == (self.resident, self.cadence) and fields.get("skip"):
+                dates = {day.isoformat(): day for day in CADENCES[cadence].dates()}
+                skip = tuple(dates[key] for key in selected(fields["skip"], dates))
+            self.resident, self.cadence, self.skipped = resident, cadence, skip
+        else:
+            raise PermissionError
+
+    def occurrences(self):
+        grant = self.access("facility")
+        period = self.roster.require_resident(self.session, self.selection, self.resident)
+        pattern = CADENCES[self.cadence]
+        # The practice provided these remaining minutes after other visits and travel.
+        modes = {0: "fixed", 2: "flexible", 4: "on-demand"}
+        segments = {day: groups.Segment(day, "Dr. Lee", 30, modes[day.weekday()],
+                                        confirmed=day != DAY + timedelta(days=4), start=540)
+                    for day in pattern.dates()}
+
+        def fits(need, end):
+            midnight = datetime.combine(need.day, datetime.min.time(), tzinfo=timezone.utc)
+            start = midnight + timedelta(minutes=segments[need.day].start)
+            finish = start + timedelta(minutes=need.minutes or 1)
+            return start >= self.now and (end is None or finish <= end)
+
+        return preview_recurring(
+            self.need(self.resident), pattern, segments.values(),
+            authorize=lambda need: fits(need, grant.expires_at),
+            in_service=lambda need: fits(need, period.end), skip=self.skipped,
+            existing=self.requests(grant.site),
+        )
 
     def unregistered(self):
         linked = set(self.patients(operation=None))

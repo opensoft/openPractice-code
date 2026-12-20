@@ -20,6 +20,12 @@ The returning fixture has separate scheduling and coverage management grants on 
 
 Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visit estimate is separate. Both fee options use the full cost calculation to avoid rounding fractional provider hours too early. There is no contract, invoice or guarantee.
 
+## Try a different enrollment, visit pattern or weekly plan
+
+- On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.
+- At **Willow Court**, choose **Recurring rounds**. Select one resident and a pattern, then **Update preview**. Each occurrence has 30 remaining provider minutes after travel and existing work in this example. The first Friday awaits confirmation and the next is covered. Select a date to skip it and update again. Changing the resident or pattern clears skips. This preview leaves the roster requests unchanged.
+- In **Rebalance week**, choose **Simulate new booking** then **Approve proposal**. The outdated proposal cannot be approved. **Refresh proposal** includes the new Wednesday visit at West 2. Approving or declining the updated proposal records a decision in memory. This models one weekly run. No background job runs and no schedule is published.
+
 ## Change the plan
 
 - On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
@@ -35,6 +41,7 @@ export PYTHONPATH=src
 python3 -m unittest discover -s tests/patient_portal
 python3 -m unittest discover -s tests -p test_group_scheduling.py
 python3 -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds
+python3 -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

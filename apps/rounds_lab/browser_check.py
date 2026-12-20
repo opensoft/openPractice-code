@@ -9,6 +9,12 @@ from server import serve
 MY_ACCOUNTS = "My Accounts"
 WILLOW = "Willow Court"
 RESIDENT_A4 = "Resident A4"
+ADD_LOGIN = "Add Login"
+SIGN_IN = "Sign in"
+SCHEDULE_FAMILY = "Schedule family"
+FIND_APPOINTMENTS = "Find appointments"
+UPDATE_PREVIEW = "Update preview"
+APPROVE_ACCESS = "Simulate practice approval"
 
 
 def exercise(page, url):
@@ -26,15 +32,15 @@ def exercise(page, url):
 
     fits()
     click("Login")
-    click("Sign in")
+    click(SIGN_IN)
     visible(MY_ACCOUNTS)
-    click("Add Login")
+    click(ADD_LOGIN)
     click("Register selected")
     visible("Awaiting review")
-    click("Simulate practice approval")
-    click("Schedule family")
+    click(APPROVE_ACCESS)
+    click(SCHEDULE_FAMILY)
     fits()
-    click("Find appointments")
+    click(FIND_APPOINTMENTS)
     visible("90 min together")
     click("9:00 AM – 10:30 AM")
     visible("4 appointments confirmed")
@@ -49,6 +55,24 @@ def exercise(page, url):
     click(MY_ACCOUNTS)
     click(WILLOW)
     fits()
+    click("Recurring rounds")
+    resident = page.get_by_role("combobox", name="Resident", exact=True)
+    resident.select_option("A5")
+    click(UPDATE_PREVIEW)
+    visible("0 available · 6 pending")
+    resident.select_option("A4")
+    click(UPDATE_PREVIEW)
+    expect(resident).to_have_value("A4")
+    visible("5 available · 1 pending")
+    visible("On-demand coverage needs confirmation.")
+    page.get_by_label("Skip Wed, Jan 06").check()
+    click(UPDATE_PREVIEW)
+    visible("4 available · 1 pending")
+    fits()
+    page.get_by_label("Visit pattern").select_option("Every fourth Monday")
+    click(UPDATE_PREVIEW)
+    visible("3 available · 0 pending")
+    click("Back to roster")
     page.get_by_label(RESIDENT_A4).check()
     click("Add to rounds")
     visible("4 requests")
@@ -64,6 +88,13 @@ def exercise(page, url):
     visible("$578.58")
     click("Rebalance week")
     visible("60 min saved")
+    click("Simulate new booking")
+    click("Approve proposal")
+    visible("The booking changed. Approval was blocked.")
+    click("Refresh proposal")
+    visible("Revision 2 · manual")
+    click("Approve proposal")
+    visible("Proposal approved. The calendar is unchanged.")
     fits()
     click("Back to route")
     click("Compare clinicians")
@@ -87,18 +118,31 @@ def exercise(page, url):
     click("Register")
     click("Simulate email verification")
     visible("Email verified")
-    click("Sign in")
+    click(SIGN_IN)
     visible(MY_ACCOUNTS)
     for label in ("Nia", WILLOW, "Plan rounds"):
         assert label not in page.locator("main").inner_text()
-    click("Add Login")
+    click(ADD_LOGIN)
     page.get_by_label("Maya Lane").uncheck()
     click("Register selected")
-    click("Simulate practice approval")
-    click("Schedule family")
-    click("Find appointments")
+    click(APPROVE_ACCESS)
+    click(SCHEDULE_FAMILY)
+    click(FIND_APPOINTMENTS)
     visible("60 min together")
     fits()
+    for path in ("Link existing patient", "Accept invitation"):
+        click("Sign out")
+        click("Login")
+        click(SIGN_IN)
+        click(ADD_LOGIN)
+        fits()
+        click(path)
+        if path == "Link existing patient":
+            visible("Awaiting review")
+            click(APPROVE_ACCESS)
+        click(SCHEDULE_FAMILY)
+        click(FIND_APPOINTMENTS)
+        visible("30 min together")
 
 
 if __name__ == "__main__":

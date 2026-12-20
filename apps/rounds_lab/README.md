@@ -26,6 +26,12 @@ Coverage examples reserve the whole window and assume zero clinical receipts. Fo
 - At **Willow Court**, choose **Recurring rounds**. Select one resident and a pattern, then **Update preview**. Each occurrence has 30 remaining provider minutes after travel and existing work in this example. The first Friday awaits confirmation and the next is covered. Select a date to skip it and update again. Changing the resident or pattern clears skips. This preview leaves the roster requests unchanged.
 - In **Rebalance week**, choose **Simulate new booking** then **Approve proposal**. The outdated proposal cannot be approved. **Refresh proposal** includes the new Wednesday visit at West 2. Approving or declining the updated proposal records a decision in memory. This models one weekly run. No background job runs and no schedule is published.
 
+## Review one person at a time and compare provider capacity
+
+- In **Add Login**, select **Reuse household details** and choose a separate contact for Eli. After **Register selected**, keep Eli pending and choose **Simulate partial approval**. The other three can schedule a 70-minute block. Return to **My Accounts** and **Review pending registrations** to complete Eli’s review. The sample contact and guarantor answers confer no payment or chart permissions.
+- Request a visit for A4 in **Willow Court**, then open **Plan rounds** and **Split weekly requests**. Three hours Monday and two hours Wednesday each include 40 minutes of driving, 10 minutes of setup and 10 minutes of buffer. Existing work consumes 90 and 45 minutes respectively. Two visits fit Monday and one Wednesday. **Simulate Friday coverage** makes 30 more minutes available for overflow. A5 still needs a duration. Each site is a separate what-if using current request durations. The preview does not pool or reserve capacity across facilities.
+- Under **Compare estimates**, three reviewed Monday mornings inform the duration for A1, one directed trip, Willow Court setup and a separate cross-city leg. An interrupted checkup is excluded. **Use reviewed times** changes the route preview and the next Rebalance comparison. The original requests and calendar stay intact. **Restore practice estimates** switches the scenario back. These examples use fixed synthetic observation groups and no live routing or chart connections.
+
 ## Change the plan
 
 - On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
@@ -42,6 +48,7 @@ python3 -m unittest discover -s tests/patient_portal
 python3 -m unittest discover -s tests -p test_group_scheduling.py
 python3 -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds
 python3 -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance
+python3 -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

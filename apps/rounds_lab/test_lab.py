@@ -220,6 +220,98 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             document(self.lab, "sample")
 
+    def test_partial_review_keeps_one_child_out_of_scheduling(self):
+        self.act("add")
+        self.act("register", person=["maya", "nia", "eli", "theo"], reuse=["confirmed"], contact=["eli"])
+        answers = self.lab.intake_answers
+        self.assertEqual((answers["eli"].contact, answers["nia"].contact), ("separate", "home"))
+        self.assertEqual({a.guarantor for a in answers.values()}, {"guardian"})
+        receipt = self.lab.pending["eli"]
+        self.act("partial", hold=["eli"])
+        self.assertEqual(self.lab.pending, {"eli": receipt})
+        self.act("family")
+        self.assertNotIn("Eli Lane", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("find", person=["eli"])
+        self.act("find", person=["maya", "nia", "theo"])
+        self.assertIn("70 min together", document(self.lab, "sample"))
+        self.act("accounts")
+        self.act("pending")
+        self.act("review")
+        self.assertFalse(self.lab.intake_answers)
+        self.assertEqual(len(self.lab.patients()), 4)
+        self.assertFalse(self.lab.patients("pay"))
+
+    def test_household_fields_must_refer_to_selected_people(self):
+        self.act("add")
+        for details in (dict(contact=["theo"]), dict(reuse=["unconfirmed"])):
+            with self.assertRaises(ValueError):
+                self.act("register", person=["nia", "eli"], **details)
+        self.assertFalse(self.lab.pending)
+        self.act("register", person=["nia", "eli"])
+        self.assertIsNone(self.lab.intake_answers["nia"].contact)
+        with self.assertRaises(ValueError):
+            self.act("partial", hold=["maya"])
+        self.assertFalse(self.lab.patients())
+
+    def test_split_uses_current_site_queue_and_holds_overflow_until_friday(self):
+        self.act("site-A")
+        self.act("submit", resident=["A4", "A5"])
+        initial = self.lab.requests("A")
+        with self.assertRaises(PermissionError):
+            self.act("split")
+        self.act("accounts")
+        self.act("planner")
+        self.act("split")
+        plan = self.lab.allocation()
+        self.assertEqual([r.used for r in plan.rows], [30, 15, 0])
+        self.assertEqual([p.need.patient for p in plan.pending], ["A4", "A5"])
+        with self.assertRaises(ValueError):
+            self.act("friday", facility=["B"])
+        self.act("friday", facility=["A"])
+        approved = self.lab.allocation()
+        self.assertEqual([r.used for r in approved.rows], [30, 15, 15])
+        self.assertEqual([p.need.patient for p in approved.pending], ["A5"])
+        self.assertEqual(self.lab.requests("A"), initial)
+        self.act("site", facility=["B"])
+        self.assertFalse(self.lab.friday)
+        self.assertNotIn("Resident A1", document(self.lab, "sample"))
+
+    def test_split_rechecks_for_upcoming_discharge_and_staff_revocation(self):
+        self.act("planner")
+        self.act("split")
+        self.lab.roster.discharge("discharge", self.lab.original_period("A", "A3"),
+                                  at=NOW + timedelta(days=2, hours=2))
+        self.assertEqual([p.need.patient for p in self.lab.allocation().pending], ["A3"])
+        self.lab.store.revoke(self.lab.access("staff").id)
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
+    def test_timing_comparison_changes_future_plans_without_writing_requests(self):
+        self.act("planner")
+        original = self.lab.requests("A")
+        self.act("week")
+        self.assertEqual(self.lab.proposal.result.saved_minutes, 60)
+        self.act("back")
+        self.act("timing")
+        self.assertIn("3 samples · 1 excluded", document(self.lab, "sample"))
+        self.act("forecast")
+        plan = self.lab.routes().best
+        self.assertEqual((len(plan.scheduled), plan.drive_minutes, plan.overhead_minutes), (6, 50, 19))
+        self.assertEqual(self.lab.requests("A"), original)
+        self.act("week")
+        self.assertEqual(self.lab.proposal.result.saved_minutes, 65)
+        self.assertEqual([p.status for p in self.lab.board.history(ACTOR)], ["stale", "pending"])
+        self.act("change")
+        self.act("approve")
+        self.assertEqual(self.lab.proposal.status, "stale")
+        self.act("refresh")
+        self.assertIn("new-booking", self.lab.proposal.result.proposal[1].scheduled)
+        self.act("back")
+        self.act("timing")
+        self.act("forecast")
+        self.assertEqual(len(self.lab.routes().best.scheduled), 7)
+
     def test_registration_then_a_group(self):
         self.act("add")
         self.act("register", person=["maya", "nia", "eli", "theo"])

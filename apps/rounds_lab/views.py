@@ -128,11 +128,21 @@ def accounts(lab):
             + f'<div class="cards">{entries}</div>')
 
 
+def dropdown(name, label, choices, current=None):
+    options = "".join(f'<option value="{key}" {"selected" if key == current else ""}>{text}</option>'
+                      for key, text in choices.items())
+    return f'<label>{label}<select name="{name}">{options}</select></label>'
+
+
 def add(lab):
     people = "".join(check("person", p, patient_name(p),
                            "Self" if p == "maya" else "Child", True)
                      for p in lab.unregistered())
-    registration = panel("Register your family", people + button("Register selected", "register"))
+    contacts = {"none": "No separate contact", **{p: patient_name(p) for p in lab.unregistered()}}
+    details = (check("reuse", "confirmed", "Reuse household details", "Shared contact and guarantor")
+               + dropdown("contact", "Separate contact for a selected person", contacts)
+               + '<p class="note">These sample answers grant no access or billing authority.</p>')
+    registration = panel("Register your family", people + details + button("Register selected", "register"))
     alternate = ""
     if "maya" in lab.unregistered():
         actions = ("<p>Ask the practice to match your own details privately. "
@@ -148,11 +158,25 @@ def add(lab):
 
 
 def review(lab):
-    entries = "".join(line(FAMILY[p][0], "Pending") for p in lab.pending)
+    entries = ""
+    for ref in lab.pending:
+        answers = lab.intake_answers.get(ref)
+        details = ["Pending"]
+        if answers and answers.contact:
+            details.append("Separate contact" if answers.contact == "separate" else "Household contact")
+        if answers and answers.guarantor:
+            details.append("Shared guarantor")
+        entries += line(FAMILY[ref][0], " · ".join(details))
+    actions = button("Simulate practice approval", "review")
+    if len(lab.pending) > 1:
+        choices = {ref: patient_name(ref) for ref in lab.pending}
+        actions += ('<h3>One relationship needs more review</h3>'
+                    + dropdown("hold", "Keep pending", choices)
+                    + button("Simulate partial approval", "partial", "secondary"))
     return (title("Patient access", "Awaiting review",
                   "A trusted reviewer must check each identity and the parent’s authority. "
                   "This simulation uses preverified examples.")
-            + f'<section>{entries}{button("Simulate practice approval", "review")}</section>')
+            + f'<section>{entries}{actions}</section>')
 
 
 def family(lab):
@@ -266,8 +290,10 @@ def planner(lab):
     lead = (title("Practice staff · Dr. Choi", "Plan rounds", "Three required sites. "
                   "Try different endpoints and time windows. Changes are previews only.")
             + f'<section class="controls">{controls}{button("Recalculate","recalculate")}</section>')
+    if lab.use_history:
+        lead += '<p>Using reviewed times for this route and the next Rebalance.</p>'
     if plan is None:
-        return lead + '<section>No feasible itinerary. Try a longer time window.</section>'
+        return lead + '<section>No feasible itinerary. Try a longer time window.</section>' + exercises(lab)
     old = result.baseline
     comparison = (f"Previous order · {old.drive_minutes} min driving · {len(old.scheduled)} visits"
                   if old else "Previous order exceeds the window.")
@@ -296,7 +322,13 @@ def panel(heading, content):
 
 
 def exercises(lab):
-    panels = panel("Two clinicians, one facility",
+    panels = panel("Split a roster across the week",
+                   "<p>See who fits on Monday and Wednesday, then try Friday coverage.</p>"
+                   + button("Split weekly requests", "split", "secondary"))
+    panels += panel("Learn from recent rounds",
+                    "<p>Compare the practice’s current estimates with reviewed observations.</p>"
+                    + button("Compare estimates", "timing", "secondary"))
+    panels += panel("Two clinicians, one facility",
                    "<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>"
                    + button("Compare clinicians", "team", "secondary"))
     if "review" in lab.access("staff").operations:
@@ -314,11 +346,75 @@ def exercises(lab):
     return grid(panels)
 
 
+def shift_card(row):
+    shift = row.shift
+    window = shift.window
+    heading = f"{window.day:%A} · {window.mode.capitalize()}"
+    timing = (f"{window.minutes} min reserved · {shift.committed} min already assigned"
+              f" · {shift.inbound + shift.outbound} min driving"
+              f" · {shift.setup} min setup · {shift.buffer} min buffer")
+    if window.mode == "on-demand" and not window.confirmed:
+        return panel(heading, f"<p>{timing}</p><b>Awaiting coverage · 0 min available</b>")
+    visits = ""
+    cursor = shift.patient_start
+    for need in row.assigned:
+        visits += line(f"Resident {need.patient}", f"{time(cursor)} – {time(cursor + need.minutes)}")
+        cursor += need.minutes
+    return panel(heading, f"<p>{timing}</p><b>{row.used} of {shift.usable} min allocated</b>{visits}")
+
+
+def split(lab):
+    result = lab.allocation()
+    visits = sum(len(row.assigned) for row in result.rows)
+    pending = "".join(line(f"Resident {p.need.patient}", p.reason) for p in result.pending)
+    controls = (dropdown("facility", "Facility", SITES, lab.site)
+                + button("Load roster", "site", "secondary"))
+    action = "Remove Friday coverage" if lab.friday else "Simulate Friday coverage"
+    return (title("Practice staff · Dr. Lee", f"{visits} fit · {len(result.pending)} pending",
+                  "Preview one facility at a time using current request durations. "
+                  "Each day starts at 9 AM. Changing sites resets the Friday example.")
+            + f'<section class="controls">{controls}</section>'
+            + grid("".join(shift_card(row) for row in result.rows)
+                   + panel(SITES[lab.site], (pending or "<p>All requests fit.</p>")
+                           + button(action, "friday")
+                           + '<p class="note">No shift is extended or booked.</p>'))
+            + button("Back to route", "back", "secondary"))
+
+
+def route_summary(lab, learned):
+    plan = lab.routes(learned=learned).best
+    if not plan:
+        return "No feasible route"
+    return f"{len(plan.scheduled)} visits · {plan.drive_minutes} min driving · {plan.remaining_minutes} min free"
+
+
+def timing(lab):
+    lab.access("staff")
+    labels = {"drive": "Morning drive to Willow Court", "setup": "Willow Court setup",
+              "contact": "Resident A1 checkup", "east_west": "Rebalance · East 1 to West 1"}
+    estimates = ""
+    for key, label in labels.items():
+        forecast = lab.estimates[key]
+        details = f"{forecast.samples} samples · {len(forecast.excluded)} excluded"
+        estimates += line(label, f"{forecast.default} → {forecast.minutes} min") + f"<p>{details}</p>"
+    compare = (line("Practice estimates", route_summary(lab, False))
+               + line("Reviewed times", route_summary(lab, True)))
+    change = "Restore practice estimates" if lab.use_history else "Use reviewed times"
+    return (title("Practice staff · Monday mornings", "Compare estimates",
+                  "Three prior Mondays inform each estimate. One interrupted checkup is excluded. "
+                  "Charting time is separate.")
+            + grid(panel("Current and learned minutes", estimates)
+                   + panel("Effect on this route", compare
+                           + "<p>Switch estimates for this route and the next Rebalance. "
+                           "Existing requests and bookings stay unchanged.</p>"
+                           + button(change, "forecast")))
+            + button("Back to route", "back", "secondary"))
+
+
 def team(lab):
     lab.access("staff")
     result = team_example(lab.scenario)
-    scenarios = "".join(f'<option value="{key}" {"selected" if lab.scenario == key else ""}>{label}</option>'
-                        for key, label in SCENARIOS.items())
+    scenarios = dropdown("constraint", "Coverage scenario", SCENARIOS, lab.scenario)
     overview = (f"{result.rostered} on roster · {result.eligible} eligible · {result.available} available"
                 f" · {result.headcount} assigned")
     cards = ""
@@ -330,8 +426,7 @@ def team(lab):
     return (title("Practice staff · Separate example", f"{len(result.assignments)} of 9 visits fit", overview)
             + '<p>Each clinician reserves 60 minutes for travel and setup. Six visits take 15 minutes '
             'each and three take 30 minutes each. This comparison leaves the calendar unchanged.</p>'
-            + f'<section class="controls"><label>Coverage scenario<select name="constraint">{scenarios}'
-            + '</select></label>' + button("Compare capacity", "compare") + '</section>'
+            + f'<section class="controls">{scenarios}' + button("Compare capacity", "compare") + '</section>'
             + grid(cards) + f'<h3>{len(result.pending)} pending</h3>{pending}'
             + button("Back to route", "back", "secondary"))
 
@@ -359,7 +454,7 @@ def review_actions(lab):
     if p.status != "pending":
         return f"<p>Proposal {p.status}. The calendar is unchanged.</p>"
     actions = button("Approve proposal", "approve") + button("Decline proposal", "decline", "secondary")
-    if lab.revision == 1:
+    if not lab.new_booking:
         actions += button("Simulate new booking", "change", "secondary")
     elif lab.revision != p.revision:
         actions = '<p role="alert">A new visit at West 2 changed Wednesday’s schedule.</p>' + actions
@@ -381,7 +476,9 @@ def week(lab):
     history = "".join(line(f"Revision {p.revision} · {p.trigger}", p.status.capitalize())
                       for p in lab.board.history(lab.actor))
     locks = "East 1 stays on Monday."
-    if lab.proposal.revision == 2:
+    if lab.use_history:
+        locks += " The drive from East 1 to West 1 uses reviewed times."
+    if lab.new_booking and lab.proposal.revision == lab.revision:
         locks += " West 2 has another 15-minute visit and stays on Wednesday."
     return (title("Rebalance · Separate weekly example", f"{result.saved_minutes} min saved",
                   f"Four facilities across two days. {locks} Both options cover every visit.")
@@ -401,7 +498,8 @@ def document(lab, token, error=False):
     render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
               "accounts": accounts, "add": add, "family": family,
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
-              "planner": planner, "week": week, "team": team, "series": series}[lab.page]
+              "planner": planner, "week": week, "team": team, "series": series,
+              "split": split, "timing": timing}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

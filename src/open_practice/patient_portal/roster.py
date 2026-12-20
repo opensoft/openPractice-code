@@ -102,11 +102,15 @@ class FacilityRoster:
         return next((p for p in self._periods.get((practice, resident), ())
                      if p.organization == organization and p.site == site and p.contains(now)), None)
 
-    def service_start(self, practice: str, organization: str, site: str, resident: str) -> datetime | None:
-        """Trusted scheduling input. A new admission starts a separate demand period."""
+    def active_period(self, practice: str, organization: str, site: str, resident: str) -> ServicePeriod | None:
+        """Trusted planning snapshot. A caller must separately authorize the site."""
         with self._lock:
-            period = self._current(practice, organization, site, resident, _instant(self._clock()))
-            return period.start if period else None
+            return self._current(practice, organization, site, resident, _instant(self._clock()))
+
+    def service_start(self, practice: str, organization: str, site: str, resident: str) -> datetime | None:
+        """A new admission starts a separate demand period."""
+        period = self.active_period(practice, organization, site, resident)
+        return period.start if period else None
 
     def serves(self, practice: str, organization: str, site: str, resident: str) -> bool:
         """Internal service check. Staff authorization is independently required."""

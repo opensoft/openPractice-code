@@ -2,12 +2,15 @@
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
+from planning import forecast_duration, forecast_examples, split_requests
+
 from open_practice import group_scheduling as groups
 from open_practice import parallel_rounds as parallel
 from open_practice import rounds_simulator as sim
 from open_practice.rebalance import RebalanceReview, WeekInputs
 from open_practice.recurring_rounds import Pattern, preview_recurring
 from open_practice.patient_portal.accounts import Member, PortalAccounts
+from open_practice.patient_portal.family_intake import Answers, family_forms, review_family
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 
 PRACTICE = "Cedar Grove"
@@ -53,7 +56,7 @@ def team_example(scenario):
                             resources={"assistant": ((570, 690),)})
 
 
-def weekly_inputs(revision):
+def weekly_inputs(revision, new_booking, estimates):
     """Two sample half-days independent of the roster."""
     sites = ("E1", "E2", "W1", "W2")
     block = sim.Block("doc", 180, "office", "office", frozenset(sites), buffer=15)
@@ -61,8 +64,10 @@ def weekly_inputs(revision):
     points = (*sites, "office")
     travel = {(a, b): 15 if "office" in (a, b) else 5 if a[0] == b[0] else 35
               for a in points for b in points if a != b}
+    if estimates:
+        travel["E1", "W1"] = estimates["east_west"].minutes
     protected = ("E1",)
-    if revision == 2:
+    if new_booking:
         visits.append(sim.Visit("new-booking", "W2", 15))
         protected += ("W2",)
     return WeekInputs(block, block, visits, travel, dict.fromkeys(sites, 5),
@@ -96,13 +101,20 @@ class Lab:
             ACTOR, PRACTICE, "maya", operations={"view", "schedule"}, expires_at=NOW + timedelta(hours=1))
         self.roster = FacilityRoster(clock=lambda: self.now)
         self.revision = 1
+        self.new_booking = False
+        self.estimates = forecast_examples(PRACTICE, NOW)
+        self.use_history = False
         self.board = RebalanceReview(PRACTICE, authorize=self.can_review,
-                                     read=lambda practice, week: weekly_inputs(self.revision))
+                                     read=lambda practice, week: weekly_inputs(
+                                         self.revision, self.new_booking, self.active_estimates()))
+        self.site = "A"
+        self.friday = False
         self.transferred = False
         self.held = ()
         self.scenario = "both"
         self.moving = False
         self.pending = {}
+        self.intake_answers = {}
         self.booked = []
         self.options = ()
         self.minutes, self.margin = 180, 25
@@ -183,8 +195,12 @@ class Lab:
             raise PermissionError
         return self.schedule.demand(self.actor, site)
 
-    def routes(self):
+    def active_estimates(self):
+        return self.estimates if self.use_history else {}
+
+    def routes(self, *, learned=None):
         self.access("staff")
+        forecasts = self.active_estimates() if learned is None else (self.estimates if learned else {})
         # Fixture resident references are site-specific. A resident can have
         # several distinct requests, each of which consumes time independently.
         counts = {}
@@ -193,10 +209,15 @@ class Lab:
             for need in self.requests(site):
                 number = counts[need.patient] = counts.get(need.patient, 0) + 1
                 label = need.patient if number == 1 else f"{need.patient} · request {number}"
-                visits.append(sim.Visit(label, site, need.minutes))
+                minutes = forecast_duration(need, forecasts)
+                visits.append(sim.Visit(label, site, minutes))
         block = sim.Block("Dr. Choi", self.minutes, self.start, self.end,
                           frozenset(SITES), buffer=15)
-        return sim.simulate(block, visits, TRAVEL, dict.fromkeys(SITES, 5),
+        travel, setup = TRAVEL.copy(), dict.fromkeys(SITES, 5)
+        if forecasts:
+            travel["home", "A"] = forecasts["drive"].minutes
+            setup["A"] = forecasts["setup"].minutes
+        return sim.simulate(block, visits, travel, setup,
                             required=tuple(SITES), baseline=("C", "B", "A"))
 
     def open_account(self, role, site=None):
@@ -244,6 +265,11 @@ class Lab:
     def _rounds_page(self, action, fields):
         if self.page == "planner" and action == "transfer":
             self.simulate_transfer()
+        elif self.page == "planner" and action in ("split", "timing"):
+            self.access("staff")
+            self.page = action
+        elif self.page in ("split", "timing"):
+            self._planning(action, fields)
         elif self.page == "team" or (self.page == "planner" and action == "team"):
             self._compare_team(action, fields)
         elif self.page == "week" or (self.page == "planner" and action == "week"):
@@ -291,8 +317,10 @@ class Lab:
         if self.page == "add" and action == "register":
             refs = selected(fields.get("person"), self.unregistered())
             members = [Member(p, "self" if p == "maya" else "dependent") for p in refs]
-            receipts = self.session.register_family(PRACTICE, uuid4().hex, members)
+            forms = self._household(members, fields)
+            receipts = self.session.register_family(PRACTICE, uuid4().hex, forms)
             self.pending.update(zip(refs, receipts))
+            self.intake_answers.update({form.ref: form.answers for form in forms})
             self.page = "review"
         elif self.page == "add" and action == "link" and "maya" in self.unregistered():
             self.pending["maya"] = self.session.request_link(PRACTICE, uuid4().hex, "sample-match-form")
@@ -303,17 +331,40 @@ class Lab:
                                          patient_id="maya", evidence="fixture-invitation-match")
             self.invite = None
             self.page = "accounts"
-        elif self.page == "review" and action == "review":
-            # Fixture-only stand-in for a separate practice reviewer, never an end-user API.
-            for subject, receipt in self.pending.items():
-                self.store.approve_patient(receipt, subject, evidence="fixture-" + receipt,
-                                           operations={"view", "schedule"})
-            if "maya" in self.pending:
-                self.invite = None
-            self.pending.clear()
-            self.page = "accounts"
+        elif self.page == "review" and action in ("review", "partial"):
+            self._practice_review(action, fields)
         else:
             raise PermissionError
+
+    @staticmethod
+    def _household(members, fields):
+        defaults = None
+        if "reuse" in fields:
+            choice(fields, "reuse", ("confirmed",))
+            defaults = Answers(contact="home", guarantor="guardian", confirmed=True)
+        overrides = {}
+        if "contact" in fields:
+            ref = choice(fields, "contact", ["none", *(m.ref for m in members)])
+            if ref != "none":
+                overrides[ref] = Answers(contact="separate", confirmed=True)
+        return family_forms(members, defaults=defaults, overrides=overrides)
+
+    def _practice_review(self, action, fields):
+        # Separate simulated reviewer. Only reviewed forms receive proof.
+        held = None
+        if action == "partial":
+            if len(self.pending) < 2:
+                raise ValueError
+            held = choice(fields, "hold", self.pending)
+        evidence = {receipt: "fixture-" + receipt for subject, receipt in self.pending.items()
+                    if subject != held}
+        remaining = review_family(self.store, self.pending, evidence=evidence,
+                                  operations={"view", "schedule"})
+        if "maya" in self.pending and "maya" not in remaining:
+            self.invite = None
+        self.pending = remaining
+        self.intake_answers = {p: a for p, a in self.intake_answers.items() if p in remaining}
+        self.page = "accounts"
 
     def _family_booking(self, action, fields):
         if self.page == "family" and action == "find":
@@ -378,6 +429,31 @@ class Lab:
         else:
             raise PermissionError
 
+    def _planning(self, action, fields):
+        self.access("staff")
+        if action == "back":
+            self.page = "planner"
+        elif self.page == "split" and action == "site":
+            self.site = choice(fields, "facility", SITES)
+            self.friday = False
+        elif self.page == "split" and action == "friday":
+            if choice(fields, "facility", SITES) != self.site:
+                raise ValueError
+            self.friday = not self.friday
+        elif self.page == "timing" and action == "forecast":
+            self.use_history = not self.use_history
+            self.revision += 1
+            self.page = "planner"
+        else:
+            raise PermissionError
+
+    def allocation(self):
+        self.access("staff")
+        return split_requests(self.requests(self.site), self.friday, DAY, self.now,
+                              lambda: self.access("staff"),
+                              lambda resident: self.roster.active_period(
+                                  PRACTICE, "operator-" + self.site, self.site, resident))
+
     def can_review(self, actor, practice):
         if not self.session or actor != self.actor or practice != PRACTICE:
             return False
@@ -394,9 +470,10 @@ class Lab:
             self.proposal = self.board.review(self.actor, self.proposal.id, action)
         elif action == "refresh":
             self.proposal = self.board.propose(self.actor, DAY)
-        elif action == "change" and self.revision == 1 and self.proposal.status == "pending":
+        elif action == "change" and not self.new_booking and self.proposal.status == "pending":
             self.access("staff", "review")
-            self.revision = 2
+            self.new_booking = True
+            self.revision += 1
         else:
             raise PermissionError
 

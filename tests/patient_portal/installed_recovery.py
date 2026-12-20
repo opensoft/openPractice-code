@@ -285,6 +285,38 @@ def recovery(new_payment):
                 portal_audit=len(snapshot), verified_sequence=sequence())
 
 
+def prelock_snapshot():
+    """Another connection retires the attempt after a caller has read its earlier state."""
+    original = frappe.db.sql("SELECT @@tx_isolation")[0][0]
+    assert original in {"READ-COMMITTED", "REPEATABLE-READ"}
+    # Only change this disposable test connection. A normal read must see
+    # the old revision across the other connection's two commits.
+    if original == "READ-COMMITTED":
+        frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    try:
+        for dispatch in (False, True):
+            key = confirm() if dispatch else call("preview", STAFF, pid)[0]
+            expected = "confirmed" if dispatch else "preview"
+            frappe.db.rollback()
+            statement = "SELECT state FROM t026_invites WHERE id=%s"
+            assert frappe.db.sql(statement, (key,))[0][0] == expected
+            subprocess.run([sys.executable, "-B", "-u", __file__, "restore-grant"], check=True, timeout=60)
+            assert frappe.db.sql(statement, (key,))[0][0] == expected
+            # The regular application read must be current after the practice
+            # lock even though this caller still has a repeatable read snapshot.
+            db.lock()
+            assert db.execute("SELECT state FROM invites WHERE id=?", (key,)).fetchone()[0] == "stopped"
+            refused("advance", STAFF, key, dispatch=dispatch)
+            assert not sent
+            assert frappe.db.sql(statement, (key,))[0][0] == "stopped"
+    finally:
+        if original == "READ-COMMITTED":
+            frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        frappe.db.rollback()
+    return dict(preview=True, confirmed=True, separate_connection=True,
+                stale_snapshot=True, initial_isolation=original, deliveries=0)
+
+
 def invitations():
     assert call("preview", STAFF, pid, user=bench.OTHER_REGISTRAR)[1] == "stopped"
     for dispatch in (False, True):
@@ -369,12 +401,19 @@ def run():
     global db, pid
     db = connect()
     try:
+        if sys.argv[1:] == ["restore-grant"]:
+            frappe.set_user(bench.REGISTRAR)
+            grant(False)
+            grant(True)
+            return
         if len(sys.argv) > 1:
             child(sys.argv[1])
         t026_store.install()
         pid = prepare()
         start = sequence()
         print("STEP registry grants, contacts, guest tasks and restrictions")
+        print("STEP independent invitation decision on a repeatable read snapshot")
+        contention = prelock_snapshot()
         invitations()
         guest_tasks()
         fresh = between_reads()
@@ -392,7 +431,7 @@ def run():
         assert not frappe.db.exists("Registry Contact Hold", {"practice": B})
         results = recovery(fresh)
         print("RESULT " + json.dumps(dict(
-            frappe=frappe.__version__, staff_grant_restored_old_attempt_stopped=True,
+            prelock_snapshot=contention, frappe=frappe.__version__, staff_grant_restored_old_attempt_stopped=True,
             other_practice_refused=True, initial_holds=channels, initial_audit_delta=before - start,
             fresh_post_lift_invite_and_payment=True, between_reads_payment_retired=True,
             between_reads_invitation="stopped", anchor_verified_after_reconnect=True,

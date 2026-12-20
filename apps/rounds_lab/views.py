@@ -1,5 +1,8 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
+from components import button, grid, line, metric, panel, title, toolbar
 from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
+from operations import STAFF_TOOLS
+from operations_views import provider, readiness, relationships, territories
 
 SIGN_IN = "Sign in"
 MY_ACCOUNTS = "My Accounts"
@@ -8,31 +11,6 @@ BACK_TO_ROUTE = "Back to route"
 
 def patient_name(ref):
     return FAMILY[ref][0] + " Lane"
-
-
-def button(label, action, kind="primary"):
-    icon = '<span aria-hidden="true">→</span>' if kind == "tile" else ""
-    return f'<button name="action" value="{action}" class="{kind}">{label}{icon}</button>'
-
-
-def toolbar(content):
-    return f'<section class="controls">{content}</section>'
-
-
-def grid(content):
-    return f'<div class="grid">{content}</div>'
-
-
-def title(eyebrow, heading, intro):
-    return f'<div class="eyebrow">{eyebrow}</div><h1>{heading}</h1><p>{intro}</p>'
-
-
-def metric(label, value):
-    return f'<div class="metric"><small>{label}</small><strong>{value}</strong></div>'
-
-
-def line(name, value):
-    return f'<div class="line"><span>{name}</span><b>{value}</b></div>'
 
 
 def time(minute):
@@ -125,9 +103,13 @@ def accounts(lab):
     cards = [f"<h2>Patients</h2>{family}"]
     if facilities:
         cards.append("<h2>Facilities</h2><p>Open a resident roster to request rounds.</p>" + facilities)
-    if any(g.kind == "staff" and "schedule" in g.operations for g in grants):
-        cards.append("<h2>Staff</h2><p>Compare routes and see which visits fit.</p>"
-                     + button("Plan rounds", "planner", "secondary"))
+    staff = next((g for g in grants if g.kind == "staff"), None)
+    if staff:
+        tools = button("Plan rounds", "planner", "secondary") if "schedule" in staff.operations else ""
+        tools += "".join(button(label, page, "tile") for page, (permission, label) in STAFF_TOOLS.items()
+                         if permission in staff.operations)
+        if tools:
+            cards.append("<h2>Staff</h2>" + tools)
     entries = "".join(f"<section><i>{i:02}</i>{card}</section>" for i, card in enumerate(cards, 1))
     return (title("Welcome, Maya", MY_ACCOUNTS, "Choose who you are acting for at Cedar Grove.")
             + f'<div class="cards">{entries}</div>')
@@ -251,6 +233,8 @@ def roster(lab):
             submit = button("Add to rounds", "submit")
     if people:
         submit += button("Recurring rounds", "series", "secondary")
+    if site == "B" and "coordinate" in lab.access("facility", "roster").operations:
+        submit += button("Visit readiness", "readiness", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
                   "Requests remain pending until the practice confirms capacity.")
             + f'<section><h2>{len(requests)} requests</h2>'
@@ -320,10 +304,6 @@ def planner(lab):
     if management:
         itinerary = grid(itinerary + coverage(lab, plan))
     return lead + itinerary + exercises(lab)
-
-
-def panel(heading, content):
-    return f"<section><h2>{heading}</h2>{content}</section>"
 
 
 def exercises(lab):
@@ -502,7 +482,8 @@ def document(lab, token, error=False):
               "accounts": accounts, "add": add, "family": family,
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
               "planner": planner, "week": week, "team": team, "series": series,
-              "split": split, "timing": timing}[lab.page]
+              "split": split, "timing": timing, "provider": provider, "readiness": readiness,
+              "relationships": relationships, "territories": territories}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

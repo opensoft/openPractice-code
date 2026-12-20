@@ -17,7 +17,7 @@ from uuid import uuid4
 _OPERATIONS = {
     "patient": {"view", "schedule", "intake", "documents", "balances", "pay"},
     "facility": {"roster", "schedule", "finance", "audit", "administer", "coordinate"},
-    "staff": {"view", "schedule", "review", "manage_coverage"},
+    "staff": {"view", "schedule", "review", "manage_coverage", "conduct_rounds", "manage_relationships"},
 }
 _DENIED = "This account cannot perform the requested operation."
 

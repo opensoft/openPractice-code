@@ -336,6 +336,101 @@ class Walkthrough(unittest.TestCase):
         self.act("forecast")
         self.assertEqual(len(self.lab.routes().best.scheduled), 7)
 
+    def test_staff_tools_require_their_own_grants_even_after_switching(self):
+        original = next(g for g in self.lab.session.my_accounts() if g.kind == "staff")
+        self.act("territories")
+        self.lab.store.revoke(original.id)
+        with self.assertRaises(PermissionError):
+            self.act("hire")
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+        self.act("accounts")
+        self.lab.store.add_login(ACTOR, PRACTICE, "staff", original.subject,
+                                 evidence="new-shift", operations={"schedule"})
+        page = document(self.lab, "sample")
+        for name in ("Territories", "Relationships", "Provider rounds"):
+            self.assertNotIn(name, page)
+        for action in ("territories", "relationships", "provider"):
+            with self.assertRaises(PermissionError):
+                self.act(action)
+
+    def test_facility_coordinator_and_clinician_share_only_progress(self):
+        self.act("site-A")
+        with self.assertRaises(PermissionError):
+            self.act("readiness")
+        self.act("accounts")
+        self.act("provider")
+        self.act("skip-v8")
+        self.act("accounts")
+        self.act("site-B")
+        self.act("readiness")
+        with self.assertRaises(PermissionError):
+            self.act("start-v7")
+        html = document(self.lab, "sample")
+        for detail in ("Wrapped", "Chart assigned", "Billing", "Operating profit", "Resident A"):
+            self.assertNotIn(detail, html)
+        self.act("ready-v8")
+        self.act("accounts")
+        self.act("provider")
+        self.act("start-v8")
+        self.act("end-v8")
+        visits = self.lab.operations.rounds.clinician_view(ACTOR)
+        self.assertEqual([(v.reference, v.status) for v in visits if v.resident == "B8"], [("v8", "seen")])
+
+    def test_round_closeout_accounts_for_each_visit_and_preserves_holds(self):
+        self.act("provider")
+        self.act("skip-v8")
+        self.act("start-v7")
+        with self.assertRaises(ValueError):
+            self.act("close", **{"reason-v8": ["Unavailable"]})
+        self.act("end-v7")
+        with self.assertRaises(ValueError):
+            self.act("close", **{"reason-v8": ["unexpected"]})
+        self.act("close", **{"reason-v8": ["Unavailable"]})
+        report = self.lab.operations.rounds.report(ACTOR)
+        self.assertEqual((report.seen, report.wrapped, report.holds), (7, 5, 8))
+        self.assertEqual([(v.resident, v.owner) for v in report.outstanding],
+                         [("B6", "Dr. Lee"), ("B7", "Dr. Lee")])
+        self.assertEqual([v.resident for v in report.returned], ["B8"])
+
+    def test_old_round_does_not_follow_a_readmission(self):
+        self.act("site-B")
+        self.act("readiness")
+        self.lab.roster.discharge("leave", self.lab.original_period("B", "B8"), at=NOW)
+        self.lab.roster.admit("return", ServicePeriod(PRACTICE, "operator-B", "B", "B8", NOW))
+        self.assertNotIn("Resident B8", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("ready-v8")
+
+    def test_withdrawn_follow_up_stays_closed_and_onboarding_removes_the_prospect(self):
+        original = self.lab.session.my_accounts()
+        self.act("relationships")
+        self.act("queue")
+        self.act("withdraw")
+        self.act("retry")
+        page = document(self.lab, "sample")
+        self.assertIn("Withdrawn", page)
+        self.assertNotIn("Operating profit", page)
+        self.act("onboard")
+        self.assertIn("Customer · Facility", document(self.lab, "sample"))
+        self.assertEqual(self.lab.session.my_accounts(), original)
+        self.act("accounts")
+        self.act("territories")
+        comparison = document(self.lab, "sample")
+        self.assertNotIn("Maple House", comparison)
+        self.assertIn("Park View", comparison)
+
+    def test_manager_can_compare_a_hire_and_prospects_without_booking(self):
+        self.act("territories")
+        page = document(self.lab, "sample")
+        for term in ("8 h", "38 min short", "$1,320.00", "$420.00", "31.8%"):
+            self.assertIn(term, page)
+        self.act("hire")
+        self.assertIn(">0 h<", document(self.lab, "sample"))
+        self.assertFalse(self.lab.booked)
+        with self.assertRaises(PermissionError):
+            self.act("onboard")
+
     def test_registration_then_a_group(self):
         self.act("add")
         self.act("register", person=["maya", "nia", "eli", "theo"])

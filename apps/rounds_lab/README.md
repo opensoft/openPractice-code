@@ -32,6 +32,14 @@ Coverage examples reserve the whole window and assume zero clinical receipts. Fo
 - Request a visit for A4 in **Willow Court**, then open **Plan rounds** and **Split weekly requests**. Three hours Monday and two hours Wednesday each include 40 minutes of driving, 10 minutes of setup and 10 minutes of buffer. Existing work consumes 90 and 45 minutes respectively. Two visits fit Monday and one Wednesday. **Simulate Friday coverage** makes 30 more minutes available for overflow. A5 still needs a duration. Each site is a separate what-if using current request durations. The preview does not pool or reserve capacity across facilities.
 - Under **Compare estimates**, three reviewed Monday mornings inform the duration for A1, one directed trip, Willow Court setup and a separate cross-city leg. An interrupted checkup is excluded. **Use reviewed times** changes the route preview and the next Rebalance comparison. The original requests and calendar stay intact. **Restore practice estimates** switches the scenario back. These examples use fixed synthetic observation groups and no live routing or chart connections.
 
+## Try the staff and facility roles
+
+Choose **Login** then **Sign in**. The returning example includes several independent staff duties. Use **My Accounts** to switch roles and **Sign out** to reset.
+
+- **Provider rounds** starts with eight scheduled Oak Terrace visits, separate from incoming requests. Choose **Skip B8**, **Start B7**, and **End B7**. Select **Requested another day** under **Reason for B8**, then **Close round**. Seven residents were seen. Five visits are wrapped, two charts go to Dr. Lee and one missed visit returns to the local queue. Billing holds stay intact. To try a return instead, before closing switch to **Oak Terrace** and **Visit readiness**, mark B8 ready, then return to **Provider rounds** to see B8 under the same appointment.
+- **Territories** shows a weekly shortage of eight hours in North. Try **Simulate North hire**. The Friday comparison in South uses one hour of spare capacity. Maple House and Park View fit separately. Together they require 98 minutes. Revenue, loaded time and other costs are synthetic estimates. The example uses one uncovered interval per area, day and qualification.
+- **Relationships** illustrates the openCRM boundary for one child, a nonpatient guarantor and a facility lead. Try **Simulate offline follow-up**, then **Withdraw** or **Retry locally**. Onboarding Maple House in openPractice removes the site from the prospect list. A current service relationship gives the organization a customer role without granting a portal login. This example models one service interval per site. No real connector, contact, permission, schedule, chart or financial record changes.
+
 ## Change the plan
 
 - On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
@@ -49,6 +57,7 @@ python3 -m unittest discover -s tests -p test_group_scheduling.py
 python3 -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds
 python3 -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance
 python3 -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history
+python3 -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
+from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 
 from open_practice import group_scheduling as groups
@@ -22,7 +23,7 @@ SCENARIOS = {"both": "Both clinicians", "solo": "Limit to one clinician",
              "callout": "One clinician calls out", "shared": "One shared assistant"}
 FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
 SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
-ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 6)) for site in SITES}
+ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 9 if site == "B" else 6)) for site in SITES}
 
 CADENCES = {
     "Monday, Wednesday and Friday": Pattern(DAY, (0, 2, 4), count=6, min_days=2),
@@ -130,14 +131,17 @@ class Lab:
         for site, count in zip(SITES, (3, 2, 2)):
             self.store.add_login(ACTOR, PRACTICE, "facility", "operator-" + site,
                                  site=site, evidence="fixture-membership-" + site,
-                                 operations={"roster", "schedule"})
+                                 operations={"roster", "schedule", "coordinate"} if site == "B"
+                                 else {"roster", "schedule"})
             for resident in ROSTERS[site]:
                 self.roster.admit("admit-" + resident, self.original_period(site, resident))
             self.schedule.add_to_rounds("prior-shift", site, [
                 self.need(resident) for resident in ROSTERS[site][:count]
             ])
         self.store.add_login(ACTOR, PRACTICE, "staff", "employee",
-                             evidence="fixture-assignment", operations={"schedule", "review", "manage_coverage"})
+                             evidence="fixture-assignment", operations={"schedule", "review",
+                                 "manage_coverage", "conduct_rounds", "manage_relationships"})
+        self.operations = Operations(self, PRACTICE, NOW)
 
     @staticmethod
     def original_period(site, resident):
@@ -222,15 +226,20 @@ class Lab:
         return sim.simulate(block, visits, travel, setup,
                             required=tuple(SITES), baseline=("C", "B", "A"))
 
-    def open_account(self, role, site=None):
-        required = {"roster", "schedule"} if role == "facility" else {"schedule"}
-        grant = next((g for g in self.session.my_accounts()
-                      if g.kind == role and g.practice == PRACTICE and g.site == site
-                      and required <= g.operations), None)
+    def open_account(self, role, site=None, tool=None):
+        candidates = (g for g in self.session.my_accounts()
+                      if g.kind == role and g.practice == PRACTICE and g.site == site)
+        if tool == "readiness":
+            grant = next((g for g in candidates if can_coordinate(g)), None)
+        else:
+            required = {"roster", "schedule"} if role == "facility" else {"schedule"}
+            if tool:
+                required = {STAFF_TOOLS[tool][0]}
+            grant = next((g for g in candidates if required <= g.operations), None)
         if not grant:
             raise PermissionError
         self.selection = self.session.switch(grant.id)
-        self.page = {"patient": "family", "facility": "roster", "staff": "planner"}[role]
+        self.page = tool or {"patient": "family", "facility": "roster", "staff": "planner"}[role]
 
     def check_preview(self, visits):
         current = self.session.require_patients(
@@ -257,6 +266,11 @@ class Lab:
             self.page, self.selection, self.options = "accounts", None, ()
         elif self.page == "accounts":
             self._choose_account(action)
+        elif self.page in STAFF_TOOLS or self.page == "readiness":
+            self.operations.act(action, fields)
+        elif self.page == "roster" and action == "readiness":
+            self.operations.check_readiness()
+            self.page = "readiness"
         elif self.page in ("add", "review"):
             self._intake(action, fields)
         elif self.page in ("family", "options", "confirmed"):
@@ -310,6 +324,10 @@ class Lab:
             self.open_account("patient")
         elif action == "planner":
             self.open_account("staff")
+        elif action in STAFF_TOOLS:
+            self.open_account("staff", tool=action)
+        elif action == "readiness":
+            self.open_account("facility", "B", tool="readiness")
         elif action.startswith("site-"):
             self.open_account("facility", action[5:])
         else:

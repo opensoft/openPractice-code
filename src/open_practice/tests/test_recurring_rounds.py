@@ -114,6 +114,11 @@ class RecurringRoundsTests(TestCase):
         changed = replace(RESIDENT, minutes=15, provider="replacement")
         first = preview(need=changed, existing=(recorded, recorded))[0]
         self.assertEqual((first.status, first.need), ("existing", recorded))
+        denied = preview(need=changed, existing=(recorded,), authorize=lambda n: n.provider != "original")
+        self.assertEqual(denied[0].status, "pending")
+        self.assertEqual(denied[0].need, replace(changed, day=MON))
+        outside = preview(need=changed, existing=(recorded,), in_service=lambda n: n.minutes <= 20)
+        self.assertEqual(outside[0].status, "pending")
         with self.assertRaises(ValueError):
             preview(existing=(recorded, replace(changed, day=MON)))
 

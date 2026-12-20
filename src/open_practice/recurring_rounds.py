@@ -136,12 +136,13 @@ def preview_recurring(
     rows = []
     for day in dates:
         dated = replace(need, day=day)
-        if authorize(dated) is not True:
+        effective = prior.get(day, dated)
+        if authorize(effective) is not True:
             row = Occurrence(dated, "pending", "Scheduling permission needs review.")
-        elif in_service(dated) is not True:
+        elif in_service(effective) is not True:
             row = Occurrence(dated, "pending", "Resident service needs review.")
         elif day in prior:
-            row = Occurrence(prior[day], "existing", "Already requested.")
+            row = Occurrence(effective, "existing", "Already requested.")
         elif day in skipped:
             row = Occurrence(dated, "skipped", "Skipped for this date.")
         elif _too_close(day, previous, ordered, pattern.min_days):

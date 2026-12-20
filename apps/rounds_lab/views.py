@@ -1,5 +1,5 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
-from lab import DAY, FAMILY, PRACTICE, ROSTERS, SITES, sim, weekly_example
+from lab import DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example, weekly_example
 
 SIGN_IN = "Sign in"
 
@@ -153,22 +153,36 @@ def options(lab):
     if not lab.options:
         return title("Patients", "No complete block", "No appointments were booked. Try a smaller group.")
     first = lab.options[0]
-    lab.check_preview(first.visits)
+    lab.check_preview(lab.booked if lab.moving else first.visits)
     choices = "".join(button(f"{time(b.start)} – {time(b.end)}", f"book-{i}", "secondary")
                       for i, b in enumerate(lab.options))
-    return (title("Family appointments", f"{first.end-first.start} min together",
-                  "Select a time to confirm this entire group on the sample calendar.")
-            + f'<section><h2>{first.provider} · {DAY:%A, %B %d}</h2><div class="slots">{choices}</div></section>')
+    instruction = ("Choose a new time for the selected visits. The others will stay in place."
+                   if lab.moving else "Select a time to confirm this entire group on the sample calendar.")
+    return (title("Family appointments", f"{first.end-first.start} min together", instruction)
+            + f'<section><h2>{first.provider} · {first.day:%A, %B %d}</h2>'
+            + f'<div class="slots">{choices}</div></section>')
 
 
 def confirmed(lab):
     lab.check_preview(lab.booked)
-    booked = "".join(line(FAMILY[a.patient][0], f"{time(a.start)} – {time(a.end)}")
-                     for a in lab.booked)
+    rows = ""
+    movable = False
+    for visit in sorted(lab.booked, key=lambda a: (a.day, a.start)):
+        slot = f"{visit.day:%a %b %d} · {time(visit.start)} – {time(visit.end)}"
+        name = patient_name(visit.patient)
+        if visit.day == DAY:
+            rows += check("person", visit.patient, name, slot)
+            movable = True
+        else:
+            rows += line(name, slot)
+    if movable:
+        rows += ('<p class="note">Select the visits you want to move to next Monday. '
+                 'The current times stay reserved until you confirm a replacement.</p>'
+                 + button("Move selected visits", "move"))
     count = len(lab.booked)
     return (title("Family appointments", f"{count} appointment{'s' if count != 1 else ''} confirmed",
                   "These visits are on the sample calendar only.")
-            + f'<section><h2>Dr. Rivera · {DAY:%A, %B %d}</h2>{booked}</section>')
+            + f'<section><h2>Dr. Rivera</h2>{rows}</section>')
 
 
 def roster(lab):
@@ -178,7 +192,7 @@ def roster(lab):
     unknown = sum(r.minutes is None for r in requests)
     people = ""
     submit = ""
-    for p in ROSTERS[site]:
+    for p in lab.roster.residents(lab.session, lab.selection):
         default = lab.need(p)
         needs = [r for r in requests if r.patient == p]
         for i, need in enumerate(needs, 1):
@@ -224,9 +238,50 @@ def planner(lab):
         {metric("Visits that fit", len(plan.scheduled))}{metric("Driving", str(plan.drive_minutes)+" min")}
         </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
         {pending}{button("Rebalance week", "week", "secondary")}</section>"""
-    if not management:
-        return lead + itinerary
-    return lead + '<div class="grid">' + itinerary + coverage(lab, plan) + '</div>'
+    if management:
+        itinerary = '<div class="grid">' + itinerary + coverage(lab, plan) + '</div>'
+    return lead + itinerary + exercises(lab)
+
+
+def exercises(lab):
+    panels = ('<section><h2>Two clinicians, one facility</h2>'
+              '<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>'
+              + button("Compare clinicians", "team", "secondary") + '</section>')
+    if "review" in lab.access("staff").operations:
+        if lab.transferred:
+            message = "Resident A4 has moved to Oak Terrace."
+            count = len(lab.held)
+            if count:
+                message += f'<h3>{count} request{"s" if count != 1 else ""} held for review</h3>'
+            action = ""
+        else:
+            message = ("Move Resident A4 from Willow Court to Oak Terrace. "
+                       "Existing requests stay with the practice for review.")
+            action = button("Simulate transfer", "transfer", "secondary")
+        panels += f'<section><h2>Practice review</h2><div>{message}</div>{action}</section>'
+    return '<div class="grid">' + panels + '</div>'
+
+
+def team(lab):
+    lab.access("staff")
+    result = team_example(lab.scenario)
+    scenarios = "".join(f'<option value="{key}" {"selected" if lab.scenario == key else ""}>{label}</option>'
+                        for key, label in SCENARIOS.items())
+    overview = (f"{result.rostered} on roster · {result.eligible} eligible · {result.available} available"
+                f" · {result.headcount} assigned")
+    cards = ""
+    for provider, capacity in result.capacity.items():
+        visits = sorted((a for a in result.assignments if a.provider == provider), key=lambda a: a.start)
+        rows = "".join(line(a.id, f"{time(a.start)} – {time(a.end)}") for a in visits)
+        cards += f'<section><h2>{provider}</h2><p>{capacity} usable minutes</p>{rows}</section>'
+    pending = "".join(line(ref, reason) for ref, reason in result.pending.items())
+    return (title("Practice staff · Separate example", f"{len(result.assignments)} of 9 visits fit", overview)
+            + '<p>Each clinician reserves 60 minutes for travel and setup. Six visits take 15 minutes '
+            'each and three take 30 minutes each. This comparison leaves the calendar unchanged.</p>'
+            + f'<section class="controls"><label>Coverage scenario<select name="constraint">{scenarios}'
+            + '</select></label>' + button("Compare capacity", "compare") + '</section>'
+            + f'<div class="grid">{cards}</div><h3>{len(result.pending)} pending</h3>{pending}'
+            + button("Back to route", "back", "secondary"))
 
 
 def coverage(lab, plan):
@@ -270,7 +325,7 @@ def document(lab, token, error=False):
     render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
               "accounts": accounts, "add": add, "family": family,
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
-              "planner": planner, "week": week}[lab.page]
+              "planner": planner, "week": week, "team": team}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

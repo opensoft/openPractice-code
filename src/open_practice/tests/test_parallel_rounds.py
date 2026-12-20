@@ -24,6 +24,16 @@ class ParallelRoundsTests(TestCase):
         self.assertEqual([(a.start, a.end) for a in result.assignments],
                          [(i, i + 15) for i in range(30, 120, 15)] + [(120, 150), (30, 60), (60, 90)])
 
+    def test_two_needs_for_one_resident_cannot_overlap_across_clinicians(self):
+        clinicians = (Clinician("A", 0, 30), Clinician("B", 0, 30))
+        visits = (Need("check", 30, resident="resident", providers=("A",)),
+                  Need("review", 30, resident="resident", providers=("B",)))
+        result = preview(clinicians, visits)
+        self.assertEqual([slot.id for slot in result.assignments], ["check"])
+        self.assertIn("review", result.pending)
+        result = preview((clinicians[0], Clinician("B", 0, 60)), visits)
+        self.assertEqual([(slot.start, slot.end) for slot in result.assignments], [(0, 30), (30, 60)])
+
     def test_cap_limits_distinct_providers_without_hiding_availability(self):
         one = preview(self.roster, self.needs, cap=1)
         self.assertEqual((one.available, one.headcount), (2, 1))

@@ -128,6 +128,62 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.act("book-0")
 
+    def test_move_two_children_without_disturbing_parent_or_sibling(self):
+        self.act("add")
+        self.act("register", person=["maya", "nia", "eli", "theo"])
+        self.act("review")
+        self.act("family")
+        self.act("find", person=self.lab.patients())
+        self.act("book-0")
+        before = tuple(self.lab.booked)
+        self.act("move", person=["nia", "eli"])
+        self.assertEqual(tuple(self.lab.booked), before)
+        self.assertIn("40 min together", document(self.lab, "sample"))
+        self.act("book-0")
+        self.assertEqual(len(self.lab.booked), 4)
+        for old, current in zip(before, self.lab.booked):
+            self.assertEqual(current.reference, old.reference)
+            if current.patient in ("nia", "eli"):
+                self.assertEqual((current.day - old.day).days, 7)
+            else:
+                self.assertEqual(old, current)
+
+    def test_transfer_closes_old_access_and_keeps_old_request_out_of_new_site(self):
+        self.act("site-A")
+        self.act("submit", resident=["A4"])
+        with self.assertRaises(PermissionError):
+            self.act("transfer")
+        self.act("accounts")
+        self.act("planner")
+        self.act("transfer")
+        self.assertIn("1 request held for review", document(self.lab, "sample"))
+        self.assertEqual(len(self.lab.routes().best.scheduled), 7)
+        self.act("accounts")
+        self.act("site-A")
+        self.assertNotIn("Resident A4", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("submit", resident=["A4"])
+        self.act("accounts")
+        self.act("site-B")
+        self.assertIn("Resident A4", document(self.lab, "sample"))
+        self.assertEqual(len(self.lab.requests("B")), 2)
+        self.act("submit", resident=["A4"])
+        self.assertEqual(len(self.lab.requests("B")), 3)
+
+    def test_provider_comparison_protects_eligibility_and_resource_capacity(self):
+        self.act("site-B")
+        with self.assertRaises(PermissionError):
+            self.act("team")
+        self.act("accounts")
+        self.act("planner")
+        self.act("team")
+        self.assertIn("9 of 9 visits fit", document(self.lab, "sample"))
+        for constraint in ("callout", "shared", "solo"):
+            self.act("compare", constraint=[constraint])
+            self.assertNotIn("9 of 9 visits fit", document(self.lab, "sample"))
+        self.act("back")
+        self.assertEqual(len(self.lab.routes().best.scheduled), 7)
+
     def test_selected_patient_is_rechecked(self):
         self.act("add")
         self.act("register", person=["nia", "eli"])

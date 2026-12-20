@@ -1,14 +1,20 @@
 """Local exercise only. All people, access decisions and costs are fictional."""
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
 from open_practice import group_scheduling as groups
+from open_practice import parallel_rounds as parallel
 from open_practice import rounds_simulator as sim
 from open_practice.patient_portal.accounts import Member, PortalAccounts
+from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 
 PRACTICE = "Cedar Grove"
 ACTOR = "maya-demo"
 DAY = date(2027, 1, 4)
+NEXT_DAY = DAY + timedelta(days=7)
+NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
+SCENARIOS = {"both": "Both clinicians", "solo": "Limit to one clinician",
+             "callout": "One clinician calls out", "shared": "One shared assistant"}
 FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
 SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
 ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 6)) for site in SITES}
@@ -22,6 +28,21 @@ TRAVEL = {
     ("A", "office"): 20, ("B", "office"): 20, ("C", "office"): 15,
     ("A", "home"): 10, ("B", "home"): 18, ("C", "home"): 25,
 }
+
+
+def team_example(scenario):
+    """One synthetic site with 30 minutes reserved at each end of each shift."""
+    clinicians = (
+        parallel.Clinician("Dr. Choi", 540, 720, 30, 30, confirmed=scenario != "callout"),
+        parallel.Clinician("Dr. Lee", 540, 660, 30, 30),
+        parallel.Clinician("Dr. Kim", 540, 720, 30, 30, confirmed=False),
+        parallel.Clinician("Dr. Patel", 540, 720, 30, 30, eligible=False),
+    )
+    required = ("assistant",) if scenario == "shared" else ()
+    visits = [parallel.Need(f"Resident {n}", 15 if n <= 6 else 30, resources=required)
+              for n in range(1, 10)]
+    return parallel.preview(clinicians, visits, cap=1 if scenario == "solo" else None,
+                            resources={"assistant": ((570, 690),)})
 
 
 def weekly_example():
@@ -57,7 +78,12 @@ class Lab:
         self.actor = ACTOR
         self.session = None
         self.selection = None
-        self.store = PortalAccounts()
+        self.store = PortalAccounts(clock=lambda: NOW)
+        self.roster = FacilityRoster(clock=lambda: NOW)
+        self.transferred = False
+        self.held = ()
+        self.scenario = "both"
+        self.moving = False
         self.pending = {}
         self.booked = []
         self.options = ()
@@ -65,18 +91,35 @@ class Lab:
         self.start, self.end = "home", "office"
         self.schedule = groups.GroupSchedule(
             PRACTICE, authorize=self.authorized,
-            windows=lambda: [groups.Window(DAY, "clinic", "Dr. Rivera", 540, 720)],
+            windows=lambda: [groups.Window(day, "clinic", "Dr. Rivera", 540, 720)
+                             for day in (DAY, NEXT_DAY)],
         )
         # A previous shift has already requested seven visits at three sites.
         for site, count in zip(SITES, (3, 2, 2)):
             self.store.add_login(ACTOR, PRACTICE, "facility", "operator-" + site,
                                  site=site, evidence="fixture-membership-" + site,
                                  operations={"roster", "schedule"})
+            for resident in ROSTERS[site]:
+                self.roster.admit("admit-" + resident, self.original_period(site, resident))
             self.schedule.add_to_rounds("prior-shift", site, [
                 self.need(resident) for resident in ROSTERS[site][:count]
             ])
         self.store.add_login(ACTOR, PRACTICE, "staff", "employee",
-                             evidence="fixture-assignment", operations={"schedule", "manage_coverage"})
+                             evidence="fixture-assignment", operations={"schedule", "review", "manage_coverage"})
+
+    @staticmethod
+    def original_period(site, resident):
+        return ServicePeriod(PRACTICE, "operator-" + site, site, resident, NOW - timedelta(days=30))
+
+    def simulate_transfer(self):
+        self.access("staff", "review")
+        if self.transferred:
+            raise ValueError
+        held = tuple(r for r in self.requests("A") if r.patient == "A4")
+        self.roster.transfer("transfer-A4", self.original_period("A", "A4"),
+                             "operator-B", "B", at=NOW)
+        self.held = held
+        self.transferred = True
 
     @staticmethod
     def need(resident):
@@ -96,7 +139,7 @@ class Lab:
 
     def authorized(self, actor, site, patient):
         if actor == "prior-shift":
-            return self.session is None and patient in ROSTERS.get(site, ())
+            return self.session is None and self.roster.serves(PRACTICE, "operator-" + site, site, patient)
         if actor != self.actor or not self.session:
             return False
         try:
@@ -105,8 +148,12 @@ class Lab:
                 return False
             if site == "clinic":
                 return grant.kind == "patient" and patient in self.patients()
-            return (patient in ROSTERS.get(site, ()) and
-                    (grant.kind == "staff" or (grant.kind == "facility" and grant.site == site)))
+            if grant.kind == "staff":
+                return self.roster.serves(PRACTICE, "operator-" + site, site, patient)
+            if grant.kind != "facility" or grant.site != site:
+                return False
+            self.roster.require_resident(self.session, self.selection, patient)
+            return True
         except PermissionError:
             return False
 
@@ -160,8 +207,12 @@ class Lab:
             self._choose_account(action)
         elif self.page in ("add", "review"):
             self._intake(action, fields)
-        elif self.page in ("family", "options"):
+        elif self.page in ("family", "options", "confirmed"):
             self._family_booking(action, fields)
+        elif self.page == "planner" and action == "transfer":
+            self.simulate_transfer()
+        elif self.page == "team" or (self.page == "planner" and action == "team"):
+            self._compare_team(action, fields)
         elif self.page in ("roster", "planner", "week"):
             self._rounds(action, fields)
         else:
@@ -222,23 +273,47 @@ class Lab:
             self.preview = self.session.require_patients(PRACTICE, refs, "schedule",
                                                          selection=self.selection)
             visits = [groups.Visit(p, FAMILY[p][1]) for p in refs]
-            self.options = self.schedule.family_options(self.actor, "clinic", visits)
+            self.moving = False
+            self.options = self.schedule.family_options(self.actor, "clinic", visits, day=DAY)
+            self.page = "options"
+        elif self.page == "confirmed" and action == "move":
+            self.check_preview(self.booked)
+            available = {a.patient: a.reference for a in self.booked if a.day == DAY}
+            patients = selected(fields.get("person"), available)
+            self.options = self.schedule.move_options(
+                self.actor, [available[p] for p in patients], day=NEXT_DAY)
+            self.moving = True
             self.page = "options"
         elif self.page == "options" and action.startswith("book-"):
             index = int(action[5:])
             if not 0 <= index < len(self.options):
                 raise ValueError
             block = self.options[index]
-            self.check_preview(block.visits)
-            self.booked = self.schedule.confirm(self.actor, block, uuid4().hex)
+            self.check_preview(self.booked if self.moving else block.visits)
+            result = self.schedule.confirm(self.actor, block, uuid4().hex)
+            if self.moving:
+                moved = {a.reference: a for a in result}
+                result = tuple(moved.get(a.reference, a) for a in self.booked)
+            self.booked = result
             self.page = "confirmed"
+        else:
+            raise PermissionError
+
+    def _compare_team(self, action, fields):
+        self.access("staff")
+        if self.page == "planner":
+            self.page = "team"
+        elif action == "compare":
+            self.scenario = choice(fields, "constraint", SCENARIOS)
+        elif action == "back":
+            self.page = "planner"
         else:
             raise PermissionError
 
     def _rounds(self, action, fields):
         if self.page == "roster" and action == "submit":
             site = self.access("facility", "roster").site
-            refs = selected(fields.get("resident"), ROSTERS[site])
+            refs = selected(fields.get("resident"), self.roster.residents(self.session, self.selection))
             self.schedule.add_to_rounds(self.actor, site, [self.need(p) for p in refs])
         elif self.page == "planner" and action == "recalculate":
             self.access("staff")

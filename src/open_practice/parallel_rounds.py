@@ -69,16 +69,25 @@ class Clinician:
 
 @dataclass(frozen=True)
 class Need:
-    """One visit in priority order. None allows all eligible providers, () allows none."""
+    """Use a shared resident reference for distinct needs concerning the same person.
+
+    An omitted resident defaults to the unique visit id. A provider list of
+    None allows all eligible providers and an empty tuple allows none.
+    """
 
     id: str
     minutes: int | None
     _: KW_ONLY
+    resident: str | None = None
     providers: tuple[str, ...] | None = None
     resources: tuple[str, ...] = ()
 
     def __post_init__(self):
         _reference(self.id)
+        if self.resident is None:
+            object.__setattr__(self, "resident", self.id)
+        else:
+            _reference(self.resident)
         if self.minutes is not None:
             _minutes(self.minutes, 1)
         if self.providers is not None:
@@ -93,6 +102,7 @@ class Assignment:
     start: int
     end: int
     resources: tuple[str, ...]
+    resident: str
 
 
 Plan = tuple[Assignment, ...]
@@ -141,7 +151,7 @@ def _conflicts(plan: Plan, clinician: Clinician, need: Need) -> list[Interval]:
     for slot in plan:
         if slot.provider == clinician.provider:
             busy.append((slot.start - clinician.transition, slot.end + clinician.transition))
-        elif not set(need.resources).isdisjoint(slot.resources):
+        elif slot.resident == need.resident or not set(need.resources).isdisjoint(slot.resources):
             busy.append((slot.start, slot.end))
     return sorted(busy)
 
@@ -156,7 +166,8 @@ def _earliest(plan: Plan, clinician: Clinician, need: Need, windows: Windows) ->
                 break
             cursor = max(cursor, right)
         if cursor + need.minutes <= limit:
-            return Assignment(need.id, clinician.provider, cursor, cursor + need.minutes, need.resources)
+            return Assignment(need.id, clinician.provider, cursor, cursor + need.minutes,
+                              need.resources, need.resident)
     return None
 
 

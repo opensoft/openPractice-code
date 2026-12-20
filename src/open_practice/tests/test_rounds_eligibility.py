@@ -44,6 +44,14 @@ class DatedRoundsTests(TestCase):
         self.assertEqual(after.prior.pending, {})
         self.assertEqual(self.check(day=DAY), before)
 
+    def test_pending_proposal_cannot_erase_the_original_substitution_rules(self):
+        expired = self.check()
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            self.check(prior=expired.preview)
+        again = self.check(prior=expired.prior)
+        self.assertEqual(again.preview.pending, expired.preview.pending)
+        self.assertEqual(again.affected, expired.affected)
+
     def test_substitute_restores_coverage_only_with_approval(self):
         result = self.check(substitutes=self.permitted)
         self.assertEqual(result.preview.pending, {})
@@ -64,6 +72,30 @@ class DatedRoundsTests(TestCase):
         self.assertEqual(result.affected, ())
         self.assertEqual(result.preview.assignments, self.prior.assignments)
         self.assertEqual(result.alternatives["V1"], ("Kim",))
+
+    def test_substitute_preserves_another_available_provider_with_equal_coverage(self):
+        prior_team = [Clinician(name, 540, 570) for name in ("Choi", "Lee")]
+        visits = [Need("first", 30), Need("second", 30)]
+        prior = preview(prior_team, visits)
+        team = [Clinician("Kim", 540, 600), *prior_team]
+        result = self.check(clinicians=team, needs=visits, prior=prior,
+                            substitutes={v.id: ("Kim",) for v in visits})
+        self.assertEqual(result.preview.assignments[1], prior.assignments[1])
+        self.assertEqual(result.affected, ("first",))
+        capped = self.check(clinicians=team, needs=visits, prior=prior, cap=1,
+                            substitutes={v.id: ("Kim",) for v in visits})
+        self.assertEqual([a.provider for a in capped.preview.assignments], ["Kim", "Kim"])
+
+    def test_changing_equipment_flags_the_visit_even_when_time_and_clinician_match(self):
+        equipment = [Equipment("P", "A", DAY, name, 570, 690) for name in ("room", "scanner")]
+        for before, after, changed in (((), ("room",), True), (("room",), (), True),
+                                       (("room",), ("scanner",), True),
+                                       (("room", "scanner"), ("scanner", "room"), False)):
+            prior = preview(self.clinicians[:1], [Need("V1", 15, resources=before)],
+                            resources={item.resource: ((570, 690),) for item in equipment})
+            result = self.check(day=DAY, prior=prior, needs=[Need("V1", 15, resources=after)],
+                                equipment=equipment)
+            self.assertEqual(result.affected, ("V1",) if changed else ())
 
     def test_resident_restrictions_and_roster_status_still_apply(self):
         restricted = replace(self.needs[0], providers=("Choi",))

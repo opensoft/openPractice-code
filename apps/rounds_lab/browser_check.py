@@ -20,6 +20,9 @@ WEEK = "Rebalance week"
 BILLING = "Billing visibility"
 FINANCE = "Oak Terrace · Finance"
 COMPARE_FEES = "Compare fees"
+REMIND = "Preview reminder"
+COMPARE_CAPACITY = "Compare capacity"
+NIA_NAME = "Nia Lane"
 
 
 def exercise(page, url):
@@ -60,7 +63,21 @@ def exercise(page, url):
     visible("90 min together")
     click("9:00 AM – 10:30 AM")
     visible("4 appointments confirmed")
-    page.get_by_label("Nia Lane").check()
+    click("Prepare for visits")
+    page.get_by_role("checkbox", name="Maya Lane").check()
+    page.get_by_role("checkbox", name=NIA_NAME).check()
+    click(REMIND)
+    visible("Combined reminder preview only.")
+    page.get_by_role("checkbox", name="Eli Lane").check()
+    click(REMIND)
+    visible("Everyone must approve the same destination.")
+    click("Check in ready visits (2)")
+    expect(page.get_by_text("Checked in", exact=True)).to_have_count(2)
+    click("Simulate completed intake for Nia Lane")
+    visible("Check in Nia Lane")
+    fits()
+    click("Back to appointments")
+    page.get_by_label(NIA_NAME).check()
     page.get_by_label("Eli Lane").check()
     click("Move selected visits")
     visible("40 min together")
@@ -134,10 +151,17 @@ def exercise(page, url):
     click("Compare clinicians")
     visible("9 of 9 visits fit")
     page.get_by_label("Coverage scenario").select_option("shared")
-    click("Compare capacity")
+    click(COMPARE_CAPACITY)
     visible("7 of 9 visits fit")
     visible("2 pending")
-    fits()
+    for key, count in (("expiry", 2), ("backup", 9), ("scanner", 7)):
+        page.get_by_label("Coverage scenario").select_option(key)
+        click(COMPARE_CAPACITY)
+        visible(f"{count} of 9 visits fit")
+        page.get_by_text("Review affected appointments", exact=True).click()
+        target = "Pending" if key == "expiry" else "Dr. Kim at 9:30 AM"
+        visible(f"Dr. Choi at 9:30 AM → {target}")
+        fits()
     click(BACK)
     click("Simulate transfer")
     visible("1 request held for review")
@@ -150,6 +174,14 @@ def exercise(page, url):
     click("Visit readiness")
     click("Mark B8 ready")
     click("Mark B8 unavailable")
+    fits()
+    click(MY_ACCOUNTS)
+    click("Caregiver access")
+    click("Prepare scheduling summary")
+    click("Revoke scheduling access")
+    click("Check prepared summary")
+    visible("Summary blocked. Scheduling access ended.")
+    expect(page.get_by_text("Allowed", exact=True)).to_have_count(1)
     fits()
     click(MY_ACCOUNTS)
     click("Provider rounds")

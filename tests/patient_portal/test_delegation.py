@@ -113,8 +113,9 @@ class DelegationTests(TestCase):
             d.collect(self.second, self.b, token)
         self.assertIsNone(d.decisions[-1].evidence)
         again = self.store.sign_in("adult-a", verified=True)
+        selection = again.switch(self.schedule.id)
         with self.assertRaises(PermissionError):
-            d.collect(again, again.switch(self.schedule.id), token)
+            d.collect(again, selection, token)
         south = Delegation(self.store, "south")
         with self.assertRaises(PermissionError):
             south.require(self.first, self.a, "child", "schedule")

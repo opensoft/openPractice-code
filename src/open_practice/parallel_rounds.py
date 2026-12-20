@@ -182,12 +182,13 @@ def _extend(plans: list[Plan], clinicians: list[Clinician], need: Need, windows:
                 yield plan + (slot,)
 
 
-def _rank(plan: Plan, order: dict[str, int]):
+def _rank(plan: Plan, order: dict[str, int], preferred: Mapping[str, str]):
+    changes = sum(a.id in preferred and a.provider != preferred[a.id] for a in plan) if preferred else 0
     sequence = tuple(order[a.provider] for a in plan)
-    return len(set(sequence)), sequence, tuple(a.start for a in plan)
+    return changes, len(set(sequence)), sequence, tuple(a.start for a in plan)
 
 
-def _advance(plans, eligible, need, calendar, limit, order):
+def _advance(plans, eligible, need, calendar, limit, rank):
     if need.minutes is None:
         return plans, "Duration needs review"
     qualified = [c for c in eligible if need.providers is None or c.provider in need.providers]
@@ -202,7 +203,7 @@ def _advance(plans, eligible, need, calendar, limit, order):
 
     candidates = list(_extend(plans, available, need, windows, limit))
     if candidates:
-        candidates.sort(key=lambda plan: _rank(plan, order))
+        candidates.sort(key=rank)
         return candidates[:_BEAM_WIDTH], None
     if limit < len(eligible) and any(_extend(plans, available, need, windows, len(eligible))):
         return plans, "Provider cap reached"
@@ -212,13 +213,16 @@ def _advance(plans, eligible, need, calendar, limit, order):
 
 
 def preview(clinicians: Iterable[Clinician], needs: Iterable[Need], *, cap: int | None = None,
-            resources: Mapping[str, Windows] | None = None) -> Preview:
+            resources: Mapping[str, Windows] | None = None,
+            preferred: Mapping[str, str] | None = None) -> Preview:
     """Compare up to 128 partial plans per visit, preserving request priority.
 
     Each branch tries the earliest feasible gap for each qualified clinician.
-    Prefer fewer providers, then roster order. This bounded search does not
-    prove optimality. Capacity is before the distinct-provider cap, transitions
-    and resource conflicts. A missing resource has no confirmed availability.
+    Prefer retaining the supplied visit-to-clinician assignments, then fewer
+    providers, then roster order. Preferences never grant eligibility.
+    This bounded search does not prove optimality. Capacity is before the
+    distinct-provider cap, transitions and resource conflicts. A missing
+    resource has no confirmed availability.
     """
     roster, requests = tuple(clinicians), tuple(needs)
     providers = _unique(c.provider for c in roster)
@@ -232,10 +236,15 @@ def preview(clinicians: Iterable[Clinician], needs: Iterable[Need], *, cap: int 
     capacity = {c.provider: c.usable for c in eligible if c.confirmed}
     limit = len(capacity) if cap is None else cap
     order = {provider: index for index, provider in enumerate(providers)}
+    preferences = dict(preferred or {})
+
+    def rank(plan):
+        return _rank(plan, order, preferences)
+
     plans = [()]
     pending = {}
     for need in requests:
-        plans, reason = _advance(plans, eligible, need, calendar, limit, order)
+        plans, reason = _advance(plans, eligible, need, calendar, limit, rank)
         if reason:
             pending[need.id] = reason
     return Preview(len(roster), len(eligible), len(capacity), capacity, plans[0], pending)

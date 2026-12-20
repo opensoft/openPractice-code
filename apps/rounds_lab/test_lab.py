@@ -102,6 +102,173 @@ class Walkthrough(unittest.TestCase):
         self.act("accounts")
         self.act(page)
 
+    def test_representatives_have_independent_permissions_after_withdrawal_and_expiry(self):
+        before = self.lab.session.my_accounts()
+        self.act("representatives")
+        sample = self.lab.operations.representatives
+        self.assertTrue(sample.permitted("schedule", "schedule"))
+        self.assertTrue(sample.permitted("balances", "balances"))
+        self.assertFalse(sample.permitted("balances", "schedule"))
+        self.assertFalse(sample.permitted("schedule", "balances"))
+        self.act("prepare")
+        self.act("revoke")
+        self.act("collect")
+        self.assertIn("Summary blocked", document(self.lab, "sample"))
+        self.assertTrue(sample.permitted("balances", "balances"))
+        self.act("advance")
+        self.act("advance")
+        self.assertFalse(sample.permitted("balances", "balances"))
+        self.assertEqual(self.lab.session.my_accounts(), before)
+
+    def test_scheduling_summary_rechecks_expiration_and_staff_authority(self):
+        self.act("representatives")
+        self.act("prepare")
+        self.act("advance")
+        self.act("collect")
+        self.assertIn("Summary blocked", document(self.lab, "sample"))
+        self.lab.store.revoke(self.lab.access("staff", "review").id)
+        with self.assertRaises(PermissionError):
+            self.act("advance")
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
+    def book_family(self, **fields):
+        family = ["maya", "nia", "eli", "theo"]
+        self.act("add")
+        self.act("register", person=family, **fields)
+        self.act("review")
+        self.act("family")
+        self.act("find", person=family)
+        self.act("book-0")
+        self.act("prepare")
+
+    def test_each_reminder_needs_its_own_permission_and_common_destination(self):
+        self.book_family(reuse=["confirmed"])
+        self.act("remind", reminder=["maya", "nia"])
+        self.assertIn("Combined reminder preview only.", document(self.lab, "sample"))
+        self.act("remind", reminder=["maya", "eli"])
+        self.assertIn("same destination", document(self.lab, "sample"))
+        self.act("remind", reminder=["maya", "theo"])
+        self.assertIn("must allow a shared reminder", document(self.lab, "sample"))
+        for invalid in (["mia"], ["maya", "maya"], []):
+            with self.assertRaises(ValueError):
+                self.act("remind", reminder=invalid)
+
+    def test_separate_contact_and_revocation_withhold_combined_preview(self):
+        self.book_family(reuse=["confirmed"], contact=["nia"])
+        self.act("remind", reminder=["maya", "nia"])
+        self.assertIn("same destination", document(self.lab, "sample"))
+        grant = next(g for g in self.lab.preview if g.subject == "nia")
+        self.lab.store.revoke(grant.id)
+        self.assertNotIn("Nia Lane", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("arrive-nia")
+
+    def test_group_check_in_leaves_intake_and_readiness_pending(self):
+        self.book_family()
+        original = self.lab.booked
+        for _ in range(2):
+            self.act("arrivals")
+        self.assertEqual([self.lab.prep.status(v) for v in original],
+                         ["checked_in", "intake_required", "not_ready", "checked_in"])
+        with self.assertRaises(PermissionError):
+            self.act("arrive-eli")
+        self.act("intake-nia")
+        self.act("arrive-nia")
+        self.assertEqual(self.lab.prep.status(original[1]), "checked_in")
+        self.act("return")
+        with self.assertRaises(PermissionError):
+            self.act("move", person=["nia"])
+        self.assertEqual(original, self.lab.booked)
+
+    def test_check_in_audits_each_grant_and_skips_schedule_only_family_members(self):
+        self.act("add")
+        self.act("invite")
+        self.act("add")
+        self.act("register", person=["theo"])
+        self.act("review")
+        self.act("family")
+        self.act("find", person=["maya", "theo"])
+        self.act("book-0")
+        self.act("prepare")
+        ids = {g.subject: g.id for g in self.lab.preview}
+        self.act("arrivals")
+        self.assertEqual([self.lab.prep.status(v) for v in self.lab.booked], ["restricted", "checked_in"])
+        decisions = [(d.grant_ids, d.allowed) for d in self.lab.store.decisions if d.operation == "check_in"]
+        self.assertEqual(decisions, [((ids["maya"],), False), ((ids["theo"],), True)])
+        with self.assertRaises(PermissionError):
+            self.act("arrive-maya")
+
+    def test_individual_check_in_records_only_the_chosen_patient(self):
+        self.book_family()
+        self.act("arrive-theo")
+        theo = next(g.id for g in self.lab.preview if g.subject == "theo")
+        decisions = [d.grant_ids for d in self.lab.store.decisions if d.operation == "check_in"]
+        self.assertEqual(decisions, [(theo,)])
+
+    def test_cancelled_or_replaced_appointment_cannot_be_checked_in(self):
+        self.book_family()
+        original = next(a for a in self.lab.booked if a.patient == "maya")
+        self.lab.schedule.cancel(ACTOR, original.reference)
+        with self.assertRaises(PermissionError):
+            self.act("arrive-maya")
+        with self.assertRaises(PermissionError):
+            self.lab.schedule.current_appointment("another", original.reference)
+
+    def test_arrival_after_move_preview_keeps_all_originals(self):
+        self.book_family()
+        self.act("return")
+        original = self.lab.booked
+        self.act("move", person=["maya", "nia"])
+        self.assertEqual(self.lab.prep.coord.check_in(ACTOR, original[0]), "checked_in")
+        with self.assertRaises(PermissionError):
+            self.act("book-0")
+        self.assertEqual(original, self.lab.booked)
+        self.assertEqual(self.lab.visible_bookings(), list(original))
+        self.assertEqual(self.lab.prep.status(original[0]), "checked_in")
+
+    def test_intake_is_hidden_when_only_check_in_and_scheduling_are_granted(self):
+        receipt, = self.lab.session.register_family(PRACTICE, "test-nia", [Member("nia", "dependent")])
+        self.lab.store.approve_patient(receipt, "nia", evidence="sample", operations={"schedule", "check_in"})
+        self.act("family")
+        self.act("find", person=["nia"])
+        self.act("book-0")
+        self.act("prepare")
+        page = document(self.lab, "sample")
+        self.assertIn("Intake required", page)
+        self.assertNotIn("Simulate completed intake", page)
+        with self.assertRaises(PermissionError):
+            self.act("intake-nia")
+        self.assertEqual(self.lab.prep.status(self.lab.booked[0]), "intake_required")
+
+    def test_cancelled_sibling_does_not_block_other_appointments(self):
+        self.book_family()
+        self.act("remind", reminder=["maya", "nia"])
+        self.lab.schedule.cancel(ACTOR, self.lab.booked[1].reference)
+        page = document(self.lab, "sample")
+        self.assertNotIn(NIA, page)
+        self.assertNotIn("Combined reminder preview only.", page)
+        with self.assertRaises(PermissionError):
+            self.act("arrive-nia")
+        self.act("arrivals")
+        self.assertEqual([self.lab.prep.status(v) for v in self.lab.visible_bookings()],
+                         ["checked_in", "not_ready", "checked_in"])
+        self.act("return")
+        self.assertIn("3 appointments confirmed", document(self.lab, "sample"))
+
+    def test_next_monday_flags_expiry_and_limits_shared_equipment(self):
+        self.act("planner")
+        self.act("team")
+        for key, count in (("expiry", 2), ("backup", 9), ("scanner", 7), ("leave", 2)):
+            self.act("compare", constraint=[key])
+            page = document(self.lab, "sample")
+            self.assertIn(f"{count} of 9 visits fit", page)
+            self.assertIn("January 11", page)
+            self.assertIn("credential expires", page)
+        self.act("compare", constraint=["both"])
+        self.assertIn("9 of 9 visits fit", document(self.lab, "sample"))
+        self.assertFalse(self.lab.booked)
+
     def test_confirmed_shares_are_filtered_for_every_combination(self):
         amounts = {"patient_billed": "$45.00", "patient_paid": "$10.00",
                    "insurance_billed": "$180.00", "insurance_paid": "$120.00"}

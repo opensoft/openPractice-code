@@ -125,24 +125,15 @@ def _permitted(need: Need, old: Assignment, substitutes: Iterable[str]) -> Need:
     return replace(need, providers=allowed)
 
 
-def _plan(roster, requests, calendar, cap, previous) -> Preview:
-    """Use substitutes only if they improve priority-ordered coverage."""
-    current = preview(roster, requests, resources=calendar, cap=cap)
-    if not any(a.id in previous and a.provider != previous[a.id].provider for a in current.assignments):
-        return current
-    pinned = [_permitted(n, previous[n.id], ()) if n.id in previous else n for n in requests]
-    original = preview(roster, pinned, resources=calendar, cap=cap)
-    priority = tuple(n.id in current.pending for n in requests)
-    if tuple(n.id in original.pending for n in requests) <= priority:
-        return original
-    return current
+def _slot(visit: Assignment):
+    return visit.provider, visit.start, visit.end, frozenset(visit.resources)
 
 
 def _compare(prior: Preview | None, current: Preview) -> tuple[str, ...]:
     if prior is None:
         return ()
-    now = {a.id: (a.provider, a.start, a.end) for a in current.assignments}
-    return tuple(a.id for a in prior.assignments if now.get(a.id) != (a.provider, a.start, a.end))
+    now = {a.id: _slot(a) for a in current.assignments}
+    return tuple(a.id for a in prior.assignments if now.get(a.id) != _slot(a))
 
 
 def assess(practice: str, site: str, day: date, service: str, clinicians: Iterable[Clinician],
@@ -154,10 +145,13 @@ def assess(practice: str, site: str, day: date, service: str, clinicians: Iterab
 
     Alternatives fit the visit in isolation. Only the joint preview accounts
     for competition across all visits. Missing credential or resource evidence
-    cannot be supplied by the prior preview.
+    cannot be supplied by the prior preview. Always use the original confirmed
+    assignments as the baseline. Supply additional pending demand in needs.
     """
     _references(practice, site, service)
     _day(day)
+    if prior and prior.pending:
+        raise ValueError("Use the confirmed assignment baseline and supply pending visits separately.")
     scoped = [c for c in credentials if (c.practice, c.site, c.service) == (practice, site, service)]
     roster, unavailable = _roster(clinicians, scoped, day, _absence(leave, day))
     calendar = _calendar(equipment, practice, site, day)
@@ -171,11 +165,13 @@ def assess(practice: str, site: str, day: date, service: str, clinicians: Iterab
             continue
         old = previous[need.id]
         allowed = _permitted(need, old, permissions.get(need.id, ()))
+        resources = {key: calendar[key] for key in need.resources if key in calendar}
         alternatives[need.id] = tuple(
             c.provider for c in roster
-            if c.provider != old.provider and c.provider in allowed.providers
-            and preview((c,), (allowed,), resources=calendar, cap=cap).assignments
+            if c.eligible and c.confirmed and c.provider != old.provider and c.provider in allowed.providers
+            and preview((c,), (allowed,), resources=resources, cap=cap).assignments
         )
         requests.append(allowed)
-    current = _plan(roster, requests, calendar, cap, previous)
+    preferred = {ref: old.provider for ref, old in previous.items()}
+    current = preview(roster, requests, resources=calendar, cap=cap, preferred=preferred)
     return Assessment(prior, current, _compare(prior, current), alternatives, unavailable)

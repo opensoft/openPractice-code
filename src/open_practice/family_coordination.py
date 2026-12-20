@@ -7,6 +7,7 @@ clinical record or calendar update is produced.
 """
 
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
 
@@ -70,12 +71,21 @@ class FamilyCoordination:
         _references(actor)
         self._validate(visits)
         grants = tuple(self._grant(actor, visit) for visit in visits)
-        # Another member's lookup can outlive an earlier grant or calendar revision.
-        self._validate(visits)
-        if grants != tuple(self._grant(actor, visit) for visit in visits):
-            raise PermissionError(_DENIED)
-        self._validate(visits)
+        # A later appointment or grant lookup can outlive an earlier one.
+        # Compare both sources and finish with the decision at point of use.
+        for _ in range(2):
+            self._validate(visits)
+            if grants != tuple(self._grant(actor, visit) for visit in visits):
+                raise PermissionError(_DENIED)
         return grants
+
+    @contextmanager
+    def guard_move(self, originals: tuple[Appointment, ...]):
+        """Keep check-in and the calendar's authorized move confirmation mutually exclusive."""
+        with self._lock:
+            if self._checked.intersection(originals):
+                raise PermissionError(_DENIED)
+            yield
 
     def reminder(self, actor: str, selected: Iterable[Appointment]) -> Reminder:
         """Preview only the explicit selection. Never silently drop a member."""

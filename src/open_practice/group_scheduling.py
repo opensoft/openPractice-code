@@ -419,6 +419,15 @@ class GroupSchedule:
             self._bookings[request] = (block, appointments)
             return appointments
 
+    def current_appointment(self, actor: str, reference: str) -> Appointment:
+        """Return the current revision to an authorized actor, including cancellation."""
+        _references(actor, reference)
+        with self._lock:
+            visit = self._appointments.get(reference)
+            if visit is None or self._authorize(actor, visit.site, visit.patient) is not True:
+                raise PermissionError("Cannot read this appointment.")
+            return visit
+
     def cancel(self, actor: str, reference: str) -> Appointment:
         """Release only this individual slot and preserve the original visit."""
         _references(actor, reference)

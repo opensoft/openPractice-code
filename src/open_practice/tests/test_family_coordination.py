@@ -133,6 +133,28 @@ class CoordinationTests(TestCase):
         with self.assertRaises(PermissionError):
             coord.check_in("parent", self.child)
 
+    def test_permission_change_during_final_calendar_check_stops_both_actions(self):
+        for visits in ((self.child,), (self.child, self.parent)):
+            reads = 0
+            rights = FULL
+
+            def current(reference):
+                nonlocal reads, rights
+                reads += 1
+                if reads == 3 * len(visits):
+                    rights = replace(FULL, check_in=False, disclose=False)
+                return self.current[reference]
+
+            coord = FamilyCoordination("practice", current=current, permissions=lambda *_: rights)
+            if len(visits) == 1:
+                with self.assertRaises(PermissionError):
+                    coord.check_in("parent", self.child)
+                rights = FULL
+                self.assertEqual(coord.status("parent", self.child), "ready")
+            else:
+                with self.assertRaises(PermissionError):
+                    coord.reminder("parent", visits)
+
     def test_default_deny_and_strict_flags(self):
         self.permissions["parent", "practice", "child"] = Permissions()
         self.assertEqual(self.coord.check_in("parent", self.child), "restricted")

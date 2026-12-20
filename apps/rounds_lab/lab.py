@@ -1,4 +1,5 @@
 """Local exercise only. All people, access decisions and costs are fictional."""
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -7,11 +8,13 @@ from components import choice
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
+from visit_prep import Preparation
 
 from open_practice import group_scheduling as groups
 from open_practice import parallel_rounds as parallel
 from open_practice import rounds_simulator as sim
 from open_practice.rebalance import RebalanceReview, WeekInputs
+from open_practice.rounds_eligibility import Credential, Equipment, assess
 from open_practice.recurring_rounds import Pattern, preview_recurring
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms, review_family
@@ -22,8 +25,12 @@ ACTOR = "maya-demo"
 DAY = date(2027, 1, 4)
 NEXT_DAY = DAY + timedelta(days=7)
 NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
+DATED = {"expiry": "Next Monday · credential expires", "backup": "Next Monday · approved substitute",
+         "scanner": "Next Monday · one shared scanner", "leave": "Next Monday · substitute on leave"}
 SCENARIOS = {"both": "Both clinicians", "solo": "Limit to one clinician",
-             "callout": "One clinician calls out", "shared": "One shared assistant"}
+             "callout": "One clinician calls out", "shared": "One shared assistant", **DATED}
+CHOI = "Dr. Choi"
+KIM = "Dr. Kim"
 FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
 SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
 ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 9 if site == "B" else 6)) for site in SITES}
@@ -45,17 +52,41 @@ TRAVEL = {
 }
 
 
-def team_example(scenario):
+def _team_inputs(scenario):
     """One synthetic site with 30 minutes reserved at each end of each shift."""
     clinicians = (
-        parallel.Clinician("Dr. Choi", 540, 720, 30, 30, confirmed=scenario != "callout"),
+        parallel.Clinician(CHOI, 540, 720, 30, 30, confirmed=scenario != "callout"),
         parallel.Clinician("Dr. Lee", 540, 660, 30, 30),
-        parallel.Clinician("Dr. Kim", 540, 720, 30, 30, confirmed=False),
+        parallel.Clinician(KIM, 540, 720, 30, 30, confirmed=False),
         parallel.Clinician("Dr. Patel", 540, 720, 30, 30, eligible=False),
     )
     required = ("assistant",) if scenario == "shared" else ()
     visits = [parallel.Need(f"Resident {n}", 15 if n <= 6 else 30, resources=required)
               for n in range(1, 10)]
+    return clinicians, visits
+
+
+def dated_team(scenario):
+    if scenario not in DATED:
+        raise ValueError
+    clinicians, visits = _team_inputs("both")
+    prior = parallel.preview(clinicians, visits)
+    roster = [replace(c, confirmed=True) if c.provider == KIM else c for c in clinicians]
+    terms = (PRACTICE, "A", "rounds")
+    credentials = [Credential(*terms, CHOI, DAY, expires=NEXT_DAY),
+                   Credential(*terms, "Dr. Lee", DAY), Credential(*terms, KIM, NEXT_DAY)]
+    permissions = {a.id: (KIM,) for a in prior.assignments if a.provider == CHOI}
+    equipment = ()
+    if scenario == "scanner":
+        visits = [replace(v, resources=("scanner",)) for v in visits]
+        equipment = (Equipment(PRACTICE, "A", NEXT_DAY, "scanner", 570, 690),)
+    return assess(PRACTICE, "A", NEXT_DAY, "rounds", roster, visits, credentials, prior=prior,
+                  substitutes=permissions if scenario != "expiry" else {},
+                  leave=((KIM, NEXT_DAY),) if scenario == "leave" else (), equipment=equipment)
+
+
+def team_example(scenario):
+    clinicians, visits = _team_inputs(scenario)
     return parallel.preview(clinicians, visits, cap=1 if scenario == "solo" else None,
                             resources={"assistant": ((570, 690),)})
 
@@ -138,6 +169,7 @@ class Lab:
                              evidence="fixture-assignment", operations={"schedule", "review",
                                  "manage_coverage", "conduct_rounds", "manage_relationships", "manage_billing"})
         self.operations = Operations(self, PRACTICE, NOW)
+        self.prep = Preparation(self, PRACTICE)
 
     @staticmethod
     def original_period(site, resident):
@@ -254,7 +286,8 @@ class Lab:
     def visible_bookings(self):
         active = set(self.session.my_accounts())
         visible = {grant.subject for grant in self.preview if grant in active}
-        visits = [a for a in self.booked if a.patient in visible]
+        visits = [a for a in self.booked if a.patient in visible and not a.cancelled
+                  and self.schedule.current_appointment(self.actor, a.reference) == a]
         if not visits:
             raise PermissionError
         self.check_preview(visits)
@@ -277,6 +310,8 @@ class Lab:
             self.page = "readiness"
         elif self.page in ("add", "review"):
             self._intake(action, fields)
+        elif self.page == "prepare":
+            self.prep.act(action, fields)
         elif self.page in ("family", "options", "confirmed"):
             self._family_booking(action, fields)
         else:
@@ -383,7 +418,11 @@ class Lab:
         evidence = {receipt: "fixture-" + receipt for subject, receipt in self.pending.items()
                     if subject != held}
         remaining = review_family(self.store, self.pending, evidence=evidence,
-                                  operations={"view", "schedule"})
+                                  operations={"view", "schedule", "intake", "check_in"})
+        cleared = self.pending.keys() - remaining.keys()
+        approved = (g for g in self.session.my_accounts()
+                    if g.kind == "patient" and g.practice == PRACTICE and g.subject in cleared)
+        self.prep.record_approvals(approved, self.intake_answers)
         if "maya" in self.pending and "maya" not in remaining:
             self.invite = None
         self.pending = remaining
@@ -399,28 +438,37 @@ class Lab:
             self.moving = False
             self.options = self.schedule.family_options(self.actor, "clinic", visits, day=DAY)
             self.page = "options"
+        elif self.page == "confirmed" and action == "prepare":
+            self.visible_bookings()
+            self.prep.selected = ()
+            self.page = "prepare"
         elif self.page == "confirmed" and action == "move":
-            available = {a.patient: a.reference for a in self.visible_bookings() if a.day == DAY}
+            available = {a.patient: a.reference for a in self.visible_bookings()
+                         if a.day == DAY and self.prep.status(a) != "checked_in"}
             patients = selected(fields.get("person"), available)
             self.options = self.schedule.move_options(
                 self.actor, [available[p] for p in patients], day=NEXT_DAY)
             self.moving = True
             self.page = "options" if self.options else "confirmed"
         elif self.page == "options" and action.startswith("book-"):
-            index = int(action[5:])
-            if not 0 <= index < len(self.options):
-                raise ValueError
-            block = self.options[index]
-            self.check_preview(block.visits)
-            result = self.schedule.confirm(self.actor, block, uuid4().hex)
-            if self.moving:
-                moved = {a.reference: a for a in result}
-                result = tuple(moved.get(a.reference, a) for a in self.booked)
-            self.booked = result
-            self.moving = False
-            self.page = "confirmed"
+            self._confirm_family(int(action[5:]))
         else:
             raise PermissionError
+
+    def _confirm_family(self, index):
+        if not 0 <= index < len(self.options):
+            raise ValueError
+        block = self.options[index]
+        self.check_preview(block.visits)
+        if isinstance(block, groups.MoveBlock):
+            with self.prep.coord.guard_move(block.originals):
+                result = self.schedule.confirm(self.actor, block, uuid4().hex)
+                moved = {a.reference: a for a in result}
+                self.booked = tuple(moved.get(a.reference, a) for a in self.booked)
+        else:
+            self.booked = self.schedule.confirm(self.actor, block, uuid4().hex)
+        self.moving = False
+        self.page = "confirmed"
 
     def _compare_team(self, action, fields):
         self.access("staff")

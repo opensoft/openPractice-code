@@ -1,5 +1,5 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
-from lab import DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example, weekly_example
+from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
 
 SIGN_IN = "Sign in"
 
@@ -131,14 +131,24 @@ def add(lab):
     people = "".join(check("person", p, patient_name(p),
                            "Self" if p == "maya" else "Child", True)
                      for p in lab.unregistered())
-    return (title("Add Login", "Register your family",
-                  "Choose new patient profiles. The practice verifies each relationship separately.")
-            + f'<section>{people}{button("Register selected", "register")}</section>')
+    registration = panel("Register your family", people + button("Register selected", "register"))
+    alternate = ""
+    if "maya" in lab.unregistered():
+        actions = ("<p>Ask the practice to match your own details privately. "
+                   "Family selections apply only to new registrations.</p>"
+                   + button("Link existing patient", "link", "secondary"))
+        if lab.actor == ACTOR and lab.invite:
+            actions += ("<p>Or use Maya’s sample invitation with a simulated identity check.</p>"
+                        + button("Accept invitation", "invite", "secondary"))
+        alternate = panel("Already a patient?", actions)
+    return (title("My Accounts", "Add Login",
+                  "The practice verifies each relationship separately.")
+            + grid(registration + alternate))
 
 
 def review(lab):
     entries = "".join(line(FAMILY[p][0], "Pending") for p in lab.pending)
-    return (title("New patients", "Awaiting review",
+    return (title("Patient access", "Awaiting review",
                   "A trusted reviewer must check each identity and the parent’s authority. "
                   "This simulation uses preverified examples.")
             + f'<section>{entries}{button("Simulate practice approval", "review")}</section>')
@@ -209,10 +219,38 @@ def roster(lab):
             duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
             people += check("resident", p, "Resident " + p, duration)
             submit = button("Add to rounds", "submit")
+    if people:
+        submit += button("Recurring rounds", "series", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
                   "Requests remain pending until the practice confirms capacity.")
             + f'<section><h2>{len(requests)} requests</h2>'
             + f'<p>{total} estimated minutes · {unknown} awaiting an estimate</p>{people}{submit}</section>')
+
+
+def series(lab):
+    site = lab.access("facility", "roster").site
+    rows = lab.occurrences()
+    residents = lab.roster.residents(lab.session, lab.selection)
+    controls = (select("subject", "Resident", residents, lab.resident)
+                + select("cadence", "Visit pattern", CADENCES, lab.cadence))
+    items = ""
+    for row in rows:
+        day = row.need.day
+        detail = row.reason
+        if row.segment:
+            detail = f"{row.segment.mode.capitalize()} · {row.need.minutes} min available"
+        items += check("skip", day.isoformat(), f"Skip {day:%a, %b %d}", detail,
+                       row.status == "skipped")
+    available = sum(row.status == "available" for row in rows)
+    pending = sum(row.status == "pending" for row in rows)
+    return (title(SITES[site], "Recurring rounds",
+                  "Preview a separate series for one resident. Monday is fixed, Wednesday is flexible "
+                  "and Friday needs confirmation. No visits are booked.")
+            + f'<section class="controls">{controls}{button("Update preview", "preview")}</section>'
+            + panel(f"{available} available · {pending} pending",
+                    "<p>Select any dates to skip, then update the preview. Changing the resident "
+                    "or pattern clears skipped dates.</p>" + items)
+            + button("Back to roster", "back", "secondary"))
 
 
 def planner(lab):
@@ -240,11 +278,13 @@ def planner(lab):
     pending = "".join(line(f"Resident {p}", result.reasons[p]) for p in plan.pending)
     timing = (f"{plan.patient_minutes} min with residents · {plan.overhead_minutes} min on site setup · "
               f"{plan.buffer_minutes} min buffer · {plan.remaining_minutes} min free")
+    review = (button("Rebalance week", "week", "secondary")
+              if "review" in lab.access("staff").operations else "")
     itinerary = f"""
         <section><h2>Suggested order</h2><div class="stats">
         {metric("Visits that fit", len(plan.scheduled))}{metric("Driving", str(plan.drive_minutes)+" min")}
         </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
-        {pending}{button("Rebalance week", "week", "secondary")}</section>"""
+        {pending}{review}</section>"""
     if management:
         itinerary = grid(itinerary + coverage(lab, plan))
     return lead + itinerary + exercises(lab)
@@ -310,9 +350,25 @@ def coverage(lab, plan):
         <p class="note">Assumes $110 net per completed visit, without a coverage fee.</p></section>"""
 
 
+def review_actions(lab):
+    p = lab.proposal
+    if p.status == "stale":
+        return ('<p role="alert">The booking changed. Approval was blocked.</p>'
+                + button("Refresh proposal", "refresh"))
+    if p.status != "pending":
+        return f"<p>Proposal {p.status}. The calendar is unchanged.</p>"
+    actions = button("Approve proposal", "approve") + button("Decline proposal", "decline", "secondary")
+    if lab.revision == 1:
+        actions += button("Simulate new booking", "change", "secondary")
+    elif lab.revision != p.revision:
+        actions = '<p role="alert">A new visit at West 2 changed Wednesday’s schedule.</p>' + actions
+    return actions
+
+
 def week(lab):
     lab.access("staff")
-    result = weekly_example()
+    lab.access("staff", "review")
+    result = lab.proposal.result
     rows = ""
     for label, plans in (("Current week", result.baseline), ("Proposed week", result.proposal)):
         rows += f'<section><h2>{label}</h2>'
@@ -321,9 +377,17 @@ def week(lab):
             rows += line(day, names) + f'<p>{plan.drive_minutes} min driving</p>'
         rows += metric("Total driving", str(sum(p.drive_minutes for p in plans)) + " min") + "</section>"
     gap = sim.territory_gap(32 * 60, 24 * 60)
+    history = "".join(line(f"Revision {p.revision} · {p.trigger}", p.status.capitalize())
+                      for p in lab.board.history(lab.actor))
+    locks = "East 1 stays on Monday."
+    if lab.proposal.revision == 2:
+        locks += " West 2 has another 15-minute visit and stays on Wednesday."
     return (title("Rebalance · Separate weekly example", f"{result.saved_minutes} min saved",
-                  "Four facilities across two days. East 1 must stay on Monday. Both options cover every visit.")
-            + grid(rows) + '<p>North territory example · 32 hours needed and 24 available. '
+                  f"Four facilities across two days. {locks} Both options cover every visit.")
+            + grid(rows) + panel("Review history", history
+                + "<p>Decisions stay in this exercise. No schedule will be published.</p>"
+                + review_actions(lab))
+            + '<p>North territory example · 32 hours needed and 24 available. '
             + f'Explore {gap // 60} more hours of qualified coverage.</p>' + button("Back to route", "back"))
 
 
@@ -336,7 +400,7 @@ def document(lab, token, error=False):
     render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
               "accounts": accounts, "add": add, "family": family,
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
-              "planner": planner, "week": week, "team": team}[lab.page]
+              "planner": planner, "week": week, "team": team, "series": series}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

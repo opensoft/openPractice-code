@@ -1,5 +1,6 @@
 """One synthetic Friday follow-up for requests that Wednesday could not cover."""
 from datetime import datetime, time, timedelta, timezone
+from functools import partial
 from uuid import uuid4
 
 from open_practice.patient_portal.facility_calendar import CalendarVisit
@@ -59,18 +60,20 @@ class FridayRound:
         return {r.need.patient: r for r in self.lab.wednesday.book.receipts
                 if r.status == "requested" and r.need in source and self._eligible(r.need, r.service_start)}
 
-    def _authorized(self, actor, action, need, admission):
+    def covers(self, grant, segment):
+        return grant.expires_at is None or grant.expires_at >= self._at(segment.start + segment.minutes)
+
+    def _authorized(self, segment, actor, action, need, admission):
         if actor != self.lab.actor:
             return False
         check = self.lab.wednesday.provider_access if action == "propose" else self.lab.wednesday.facility_access
         grant = check()
-        segment = self.book.segment
-        if grant.expires_at and grant.expires_at < self._at(segment.start + segment.minutes):
+        if not self.covers(grant, segment):
             return False
         source = self._overflow().get(need.patient)
         if not source or source.need != need or source.service_start != admission:
             return False
-        valid = any(o.segment == self.book.segment and need in o.fits for o in self._options([need]))
+        valid = any(o.segment == segment and need in o.fits for o in self._options([need]))
         return valid and check() == grant
 
     def _visit(self, offer):
@@ -86,7 +89,7 @@ class FridayRound:
 
     def _proposals(self):
         return {o.reference: self._visit(o) for o in self.offers if o.status == "proposed"
-                and self._authorized(self.lab.actor, "accept", o.need, o.service_start)}
+                and self._authorized(self.book.segment, self.lab.actor, "accept", o.need, o.service_start)}
 
     def history(self):
         """Leave stale commitments reserved for staff without naming former residents."""
@@ -143,9 +146,11 @@ class FridayRound:
         row = requests.get(resident)
         if not row or not chosen or row.need not in chosen.fits:
             raise PermissionError
-        if self.book is None:
-            self.book = OfferBook(chosen.segment, authorize=self._authorized)
-        self.book.propose(self.lab.actor, row.need, row.service_start, uuid4().hex)
+        if not self.covers(self.lab.wednesday.provider_access(), chosen.segment):
+            raise PermissionError
+        book = self.book or OfferBook(chosen.segment, authorize=partial(self._authorized, chosen.segment))
+        book.propose(self.lab.actor, row.need, row.service_start, uuid4().hex)
+        self.book = book
 
     def respond(self, action):
         self.lab.wednesday.facility_access()

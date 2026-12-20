@@ -163,12 +163,14 @@ def _decided(friday):
     return panel("Offer history", rows) if rows else ""
 
 
-def _offer_actions(friday, chosen, requests):
+def _offer_actions(friday, chosen, requests, grant):
     actions = ""
     available = []
     if not friday.confirmed:
         actions = button("Confirm Friday availability", "confirm")
     elif chosen:
+        if not friday.covers(grant, chosen.segment):
+            return "<p>Your scheduling access ends before this visit window closes.</p>"
         remaining = friday.book.remaining if friday.book else chosen.segment.minutes
         actions = line("Available", f"{remaining} min")
         available = [n for n in chosen.fits if n.minutes <= remaining]
@@ -189,7 +191,7 @@ def friday_coverage(lab):
     friday = lab.relief
     options, requests = friday.comparison()
     chosen = friday.selected(options)
-    actions = _offer_actions(friday, chosen, requests)
+    actions = _offer_actions(friday, chosen, requests, grant)
     recommendation = chosen.provider if chosen else "On demand"
     content = (title("Willow Court · Friday, January 8", "Friday coverage",
                      "Review overflow from Wednesday. An offer holds time until the facility responds. "

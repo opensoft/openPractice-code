@@ -8,6 +8,7 @@ from views import document
 
 OFFER_A4 = "offer-A4"
 ACCEPT = "accept-"
+OFFER_LABEL = "Offer Friday to A4"
 
 
 class FridayTests(TestCase):
@@ -63,7 +64,7 @@ class FridayTests(TestCase):
         page = self.page()
         self.assertIn("No requests match the date and provider.", page)
         self.assertNotIn("Confirm an eligible provider", page)
-        self.assertNotIn("Offer Friday to A4", page)
+        self.assertNotIn(OFFER_LABEL, page)
 
     def test_no_assignment_before_coverage_or_for_missing_duration(self):
         with self.assertRaises(PermissionError):
@@ -73,7 +74,7 @@ class FridayTests(TestCase):
         options, requests = self.friday.comparison()
         self.assertEqual([o.segment.minutes for o in options], [50, 30])
         self.assertEqual(tuple(requests), ("A4",))
-        self.assertIn("Offer Friday to A4", self.page())
+        self.assertIn(OFFER_LABEL, self.page())
         for person in ("A1", "A5", "B1"):
             with self.assertRaises(PermissionError):
                 self.act("offer-" + person)
@@ -213,6 +214,23 @@ class FridayTests(TestCase):
         with patch.object(self.friday, "history", revoke_after_read):
             with self.assertRaises(PermissionError):
                 self.page()
+
+    def test_no_offer_or_empty_book_if_staff_access_ends_before_the_segment(self):
+        self.act("confirm")
+        for end in (844, 845):
+            staff = self.lab.access("staff")
+            self.lab.store.revoke(staff.id)
+            self.lab.store.add_login(ACTOR, PRACTICE, "staff", staff.subject, operations=staff.operations,
+                                     evidence=f"staff-{end}", expires_at=self.friday._at(end))
+            self.staff()
+            if end == 844:
+                self.assertNotIn(OFFER_LABEL, self.page())
+                with self.assertRaises(PermissionError):
+                    self.act(OFFER_A4)
+                self.assertIsNone(self.friday.book)
+        self.assertIn(OFFER_LABEL, self.page())
+        self.act(OFFER_A4)
+        self.assertEqual(self.friday.book.remaining, 35)
 
     def test_facility_grant_must_cover_the_entire_patient_segment(self):
         self.offer()

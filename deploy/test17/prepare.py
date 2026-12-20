@@ -2,11 +2,26 @@
 
 import json
 from pathlib import Path
+from secrets import token_urlsafe
 
 import frappe
 from frappe.installer import _new_site, install_app
 
 cfg = json.loads(Path("/tmp/config.json").read_text())
+Path("/tmp/config.json").unlink()
+assert set(cfg) == {
+    "practice",
+    "north",
+    "south",
+    "broker",
+    "binding",
+    "admin",
+    "db",
+    "hospital",
+    "home_ids",
+    "partner_ids",
+}
+channels = {site: token_urlsafe(32) for site in ("north", "south")}
 sites = ["practice", "north", "south"]
 app = "https://practice.test:8000"
 common = Path("common_site_config.json")
@@ -107,9 +122,14 @@ for k in sites:
         pilot.update(
             broker=cfg["broker"],
             binding=cfg["binding"],
+            members=sorted(cfg["home_ids"].values()),
             recovery=True,
             charts={
-                s: dict(client=s, subjects={cfg["home_ids"]["doctor"]: cfg["home_ids"]["doctor"]})
+                s: dict(
+                    client=s,
+                    channel=channels[s],
+                    subjects={cfg["home_ids"]["doctor"]: cfg["home_ids"]["doctor"]},
+                )
                 for s in sites[1:]
             },
         )
@@ -122,7 +142,11 @@ for k in sites:
             open_practice_staff_sso_only=1,
         )
     else:
-        pilot.update(practice=k, accounts={cfg["home_ids"]["doctor"]: "clinician@" + k + ".example.org"})
+        pilot.update(
+            practice=k,
+            channel=channels[k],
+            accounts={cfg["home_ids"]["doctor"]: "clinician@" + k + ".example.org"},
+        )
     path.write_text(json.dumps(options))
     site(k)
     install_app("open_practice" if k == "practice" else "open_chart")
@@ -137,3 +161,8 @@ for k in sites:
     assert config("practice" if k == "practice" else "chart")["client"] == k
     frappe.destroy()
     print("ready", host, flush=True)
+
+# The browser, the setup process and the server each receive different inputs.
+Path("/tmp/fixture-ids.json").write_text(json.dumps({k: cfg[k] for k in ("home_ids", "partner_ids")}))
+Path("/tmp/hospital-client").write_text(cfg["hospital"])
+Path("/tmp/hospital-client").chmod(0o600)

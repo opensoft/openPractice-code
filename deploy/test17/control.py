@@ -11,7 +11,7 @@ from open_practice.frappe_account_signup import ACCESS
 from open_practice.staff_oidc import HOME, config, key
 from open_practice.staff_sso import Binding
 
-cfg = json.loads(Path("/tmp/config.json").read_text())
+cfg = json.loads(Path("/tmp/fixture-ids.json").read_text())
 fixture = Path("/tmp/test17-before.json")
 practice = "practice.test"
 doctor = "doctor@home.example.org"
@@ -98,7 +98,33 @@ if command in ("baseline", "compare"):
     sys.exit(0)
 
 init(practice)
-if command == "disable":
+if command == "permissions":
+    assert set(cfg) == {"home_ids", "partner_ids"} and not Path("/tmp/config.json").exists()
+    pilot = config()
+    assert set(pilot["members"]) == set(cfg["home_ids"].values())
+    channels = set()
+    for site in ("north", "south"):
+        chart = json.loads(Path(site + ".test/site_config.json").read_text())["staff_sso_pilot"]
+        assert chart["client"] == chart["practice"] == site
+        assert "binding" not in chart and "broker" not in chart
+        assert chart["channel"] == pilot["charts"][site]["channel"] and chart["channel"]
+        channels.add(chart["channel"])
+    assert len(channels) == 2
+    for sub in cfg["home_ids"].values():
+        client = Binding(config(), sub)
+        access = client.call("")["access"]
+        assert access["manage"] and access["view"]
+        assert not any(access.get(k) for k in ("mapRoles", "impersonate", "manageGroupMembership"))
+        assert isinstance(client.call("/sessions"), list)
+        assert any(item["type"] == "password" for item in client.call("/credentials"))
+        assert client.linked() is None
+    print("Verified effective rights, recovery paths and empty bindings after setup removal")
+elif command == "permissions-revoked":
+    from open_practice.staff_sso import provider
+
+    assert not provider(doctor, "north") and provider(doctor, "south")
+    print("Only the South grant remains")
+elif command == "disable":
     for site in ("practice", "north", "south"):
         f = Path(site + ".test") / "site_config.json"
         data = json.loads(f.read_text())

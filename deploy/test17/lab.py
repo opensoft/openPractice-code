@@ -42,6 +42,7 @@ def client(key, redirect):
         redirectUris=[redirect]
         + ([APP + "/api/method/open_practice.staff_sso.callback"] if key == "broker" else []),
         protocol="openid-connect",
+        fullScopeAllowed=False,
         publicClient=False,
         standardFlowEnabled=True,
         directAccessGrantsEnabled=False,
@@ -111,10 +112,33 @@ def realms():
                 )
                 for site in SITES
             ]
-            # A dedicated service account confined to this disposable home realm.
+            # Only this temporary policy writer can configure the realm. It is
+            # removed before Frappe starts and is never copied to site config.
+            obj["adminPermissionsEnabled"] = True
+            obj["clients"].append(
+                dict(
+                    clientId="pilot-setup",
+                    secret=token_hex(32),
+                    defaultClientScopes=["roles", "basic", "kc-admin-api"],
+                    serviceAccountsEnabled=True,
+                    standardFlowEnabled=False,
+                    directAccessGrantsEnabled=False,
+                )
+            )
+            obj["users"].append(
+                dict(
+                    username="service-account-pilot-setup",
+                    enabled=True,
+                    serviceAccountClientId="pilot-setup",
+                    clientRoles={"realm-management": ["realm-admin"]},
+                )
+            )
+            obj["users"].append(dict(username="out-of-scope", id=str(uuid.uuid4()), enabled=False))
+            # Do not assign any realm-management role to the binding client.
             obj["clients"].append(
                 dict(
                     clientId="binding",
+                    fullScopeAllowed=False,
                     secret=cfg["binding"],
                     defaultClientScopes=["roles", "basic", "kc-admin-api"],
                     serviceAccountsEnabled=True,
@@ -125,9 +149,9 @@ def realms():
             obj["users"].append(
                 dict(
                     username="service-account-binding",
+                    id=str(uuid.uuid4()),
                     enabled=True,
                     serviceAccountClientId="binding",
-                    clientRoles={"realm-management": ["manage-users"]},
                 )
             )
             obj["authenticationFlows"] = [
@@ -177,7 +201,12 @@ def realms():
                 )
             ]
         (RUN / (realm + "-realm.json")).write_text(json.dumps(obj))
-    (RUN / "config.json").write_text(json.dumps(cfg))
+    # Never send the browser's sign-in credentials to the bench.
+    bench = {
+        k: cfg[k]
+        for k in [*SITES, "broker", "binding", "db", "admin", "home_ids", "partner_ids", "hospital"]
+    }
+    (RUN / "config.json").write_text(json.dumps(bench))
 
 
 def container(k, image, *args, flags=(), aliases=()):
@@ -305,6 +334,15 @@ exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-enabled=false \
     )
     for f in ("cert.pem", "key.pem", "config.json"):
         cp("web", RUN / f, "/tmp/")
+    docker(
+        "exec",
+        "-u",
+        "0",
+        name("web"),
+        "bash",
+        "-ec",
+        "chown frappe /tmp/config.json && chmod 600 /tmp/config.json",
+    )
     container("browser", PW, "sleep", "infinity", flags=["--shm-size", "1g"])
     exe("browser", "mkdir", "-p", "/tmp/node_modules")
     cp("browser", ROOT / ".venv/node_modules/playwright-core", "/tmp/node_modules/")
@@ -319,6 +357,14 @@ exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-enabled=false \
     for issuer in (H, P):
         wait_for_issuer(issuer)
     verify_network()
+    configure_permissions()
+    # Keycloak has imported the home definitions into its ephemeral database.
+    # Keep neither a reusable provisioning file nor a writer in the running lab.
+    exe("home", "/bin/bash", "-ec", "rm -f -- /opt/keycloak/data/import/home-realm.json")
+    (RUN / "home-realm.json").unlink()
+    (RUN / "config.json").unlink()
+    (RUN / "users.json").unlink()
+    (RUN / "db.env").unlink()
 
 
 def wait_for_issuer(issuer):
@@ -433,6 +479,10 @@ def sync(boot=False):
         sp.run(["docker", "exec", "-i", name("web"), "bash", "-c", cmd], stdin=data, check=True)
 
 
+def verify_permissions():
+    exe("web", "bash", "-c", "cd sites && " + BASE + "/env/bin/python ../test17/control.py permissions")
+
+
 def serve():
     sync()
     for port, app, workers in [(8000, "serve", 4), (8100, "hospital", 1)]:
@@ -458,6 +508,9 @@ def fixture(action):
             "-c",
             """
 from pathlib import Path
+hospital=Path("/tmp/hospital-decisions.log").read_text().splitlines()
+assert "hospital signed in" in hospital and set(hospital)<={"hospital signed in","hospital denied"}
+print("hospital safe audit decisions",len(hospital))
 for k in ("practice","north","south"):
     lines=(Path("sites")/(k+".test")/"logs/staff_sign_in.log").read_text().splitlines()
     events=[line.split("staff_sign_in ")[-1] for line in lines]
@@ -477,6 +530,7 @@ for k in ("practice","north","south"):
             "expire-session",
             "restore",
             "revoke",
+            "permissions-revoked",
             "fallback",
             "no-fallback",
             "linked",
@@ -497,7 +551,16 @@ for k in ("practice","north","south"):
 def exercise():
     cp("browser", HERE / "browser.cjs", "/tmp/")
     with sp.Popen(
-        ["docker", "exec", "-i", name("browser"), "node", "/tmp/browser.cjs"],
+        [
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            "NODE_EXTRA_CA_CERTS=/tmp/cert.pem",
+            name("browser"),
+            "node",
+            "/tmp/browser.cjs",
+        ],
         text=True,
         stdin=sp.PIPE,
         stdout=sp.PIPE,
@@ -534,6 +597,8 @@ def run():
     try:
         create()
         sync(boot=True)
+        verify_permissions()
+        print("Site checks passed and setup access removed", flush=True)
         fixture("baseline")
         fixture("unlinked")
         serve()
@@ -541,6 +606,40 @@ def run():
     finally:
         if (RUN / "prefix").exists():
             cleanup()
+
+
+def configure_permissions():
+    realm = json.loads((RUN / "home-realm.json").read_text())
+    ids = {u["username"]: u["id"] for u in realm["users"] if "id" in u}
+    clients = {c["clientId"]: c for c in realm["clients"]}
+    data = {
+        "ca": (RUN / "cert.pem").read_text(),
+        "actor": ids["service-account-binding"],
+        "members": [ids[who] for who in PEOPLE],
+        "excluded": ids["out-of-scope"],
+        "temporary": clients["pilot-setup"]["secret"],
+        "binding": clients["binding"]["secret"],
+    }
+    # No site, application process, browser or command line gets the setup secret.
+    docker(
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        name("net"),
+        "--log-driver",
+        "none",
+        "--label",
+        "openpractice.test17=" + name("net"),
+        "-i",
+        "--entrypoint",
+        BASE + "/env/bin/python",
+        BENCH,
+        "-u",
+        "-c",
+        (HERE / "permissions.py").read_text(),
+        input=json.dumps(data),
+    )
 
 
 if __name__ == "__main__":

@@ -122,6 +122,54 @@ async function disconnect(who) {
   await credentials(p, "home", who);
   await see(p, "Hospital login disconnected.");
 }
+async function pendingLaunch(chart, reason, change) {
+  const waiting = await chart.context().newPage();
+  await waiting.goto(app + "/home?practice=north");
+  let release, reached;
+  const ready = new Promise((resolve) => {
+    reached = resolve;
+  });
+  const resume = new Promise((resolve) => {
+    release = resolve;
+  });
+  await waiting.route(
+    app + "/api/method/open_practice.staff_sso.launch",
+    async (route) => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const target = new URL(response.headers().location, app);
+      assert([302, 303].includes(response.status()));
+      assert(
+        target.origin === "https://north.test:8000" &&
+          target.pathname === "/api/method/open_chart.staff_sso.enter" &&
+          target.searchParams.get("ticket")?.length === 43,
+      );
+      reached();
+      await resume;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  const started = performance.now();
+  await button(waiting, "Open openChart").click({ noWaitAfter: true });
+  await Promise.race([
+    ready,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("Chart launch did not start")), 12000);
+      timer.unref();
+    }),
+  ]);
+  try {
+    await change();
+  } finally {
+    release();
+  }
+  await waiting.waitForURL(settings + "?result=retry");
+  await see(waiting, "Unable to verify");
+  const elapsed = Math.ceil(performance.now() - started);
+  assert(elapsed < 45000, "Inconclusive pending launch test, ticket lifetime exceeded");
+  stage("Pending North launch refused after " + reason + " in " + elapsed + " ms (45 s lifetime)");
+  await waiting.close();
+}
 async function run() {
   stage("ID-01 baseline and home sign-in");
   const [staff, doc] = await Promise.all([home("staff"), home("doctor")]);
@@ -131,6 +179,7 @@ async function run() {
   await staff.getByLabel("Account", { exact: true }).first().click();
   await link(staff, "Connected Logins");
   await see(staff, "staff@home.example.org");
+  await control("compare");
   await pass("01");
 
   stage("ID-02 cancelled and expired requests");
@@ -147,9 +196,26 @@ async function run() {
   const again = await doc.context().newPage();
   await again.goto(doc.url());
   await button(again, "Confirm connection").waitFor();
+  // The server commits the link, but this tab never receives its confirmation page.
+  await doc.route(
+    app + "/api/method/open_practice.staff_sso.confirm",
+    async (route) => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const target = new URL(response.headers().location, app);
+      assert(
+        [302, 303].includes(response.status()) && target.href === settings + "?result=connected",
+      );
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain",
+        body: "Confirmation interrupted",
+      });
+    },
+    { times: 1 },
+  );
   await Promise.all([click(staff, "Confirm connection"), click(doc, "Confirm connection")]);
   await see(staff, "Hospital login connected.");
-  await see(doc, "Hospital login connected.");
+  await see(doc, "Confirmation interrupted");
   await pass("02");
 
   stage("ID-03 repeat the same confirmation after an unobserved result");
@@ -230,9 +296,17 @@ async function run() {
   const second = await active.context().newPage();
   await opened(active, "north");
   await opened(second, "south");
-  await control("revoke");
-  await denied(active, "https://north.test:8000/clinician");
+  const north = await active.context().newPage();
+  await north.goto(app + "/home?practice=north");
+  await button(north, "Open openChart").waitFor();
+  await pendingLaunch(active, "membership withdrawal", async () => {
+    await control("revoke");
+    await denied(active, "https://north.test:8000/clinician");
+  });
+  await click(north, "Open openChart");
+  await see(north, "Unable to verify");
   await denied(active, app + "/home?practice=north");
+  await control("permissions-revoked");
   await second.reload();
   await see(second, "clinician@south.example.org");
   await control("restore");
@@ -267,7 +341,8 @@ async function run() {
   stage("ID-10 grants, records, revoked launches and return to home login");
   const chart = await enterHospital("doctor");
   await opened(chart, "south");
-  await disconnect("doctor");
+  stage("ID-07 and ID-10 disconnect with an issued North launch still pending");
+  await pendingLaunch(chart, "disconnect", () => disconnect("doctor"));
   await denied(chart, "https://south.test:8000/clinician");
   await refusedHospital("doctor");
   await Promise.all([home("staff"), home("doctor")]);

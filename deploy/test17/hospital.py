@@ -1,6 +1,6 @@
 """Synthetic partner with its own code flow. No token or session crosses into practice."""
 
-import json
+import logging
 import time
 from pathlib import Path
 from secrets import token_urlsafe
@@ -10,7 +10,10 @@ from werkzeug.wrappers import Request, Response
 
 from open_practice.staff_oidc import APP, ERRORS, PARTNER, exchange, oauth, require
 
-cfg = json.loads(Path("/tmp/config.json").read_text())
+client = Path("/tmp/hospital-client").read_text()
+log = logging.getLogger("hospital-sign-in")
+log.setLevel(logging.INFO)
+log.addHandler(logging.FileHandler("/tmp/hospital-decisions.log"))
 pending = {}
 sessions = {}
 origin = "https://hospital.test:8100"
@@ -27,11 +30,13 @@ def application(request):
         try:
             expires, flow = pending.pop(handle)
             require(expires > time.time() and flow["state"] == request.args.get("state"))
-            claims = exchange(flow, request.args.get("code"), cfg["hospital"])
+            claims = exchange(flow, request.args.get("code"), client)
             handle = token_urlsafe(32)
             sessions[handle] = claims["exp"]
+            log.info("hospital signed in")
             response = redirect("/")
         except ERRORS:
+            log.info("hospital denied")
             return Response("Please sign in again.", status=403)
     elif sessions.get(handle, 0) > time.time():
         response = Response(

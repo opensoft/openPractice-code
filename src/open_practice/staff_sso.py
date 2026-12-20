@@ -1,6 +1,7 @@
 """Connected Logins. The fixed pilot issuer is never inferred from a request."""
 
 import time
+from hmac import compare_digest
 from secrets import token_urlsafe
 from urllib.parse import urlencode
 
@@ -42,7 +43,13 @@ class Binding:
     """Disposable realm adapter. The application never stores a management token."""
 
     def __init__(self, cfg, subject):
-        require(subject and subject.isascii() and subject.replace("-", "").isalnum())
+        members = cfg.get("members")
+        require(isinstance(members, list) and members and len(set(members)) == len(members))
+        require(
+            all(isinstance(m, str) and m.isascii() and m.replace("-", "").isalnum() for m in members)
+        )
+        require(subject in members)
+        self.members = members
         self.subject = subject
         self.url = ADMIN + subject
         response = requests.post(
@@ -55,10 +62,11 @@ class Binding:
         require(response.status_code == 200)
         self.headers = {"Authorization": "Bearer " + response.json()["access_token"]}
 
-    def call(self, path, method="GET", payload=None):
+    def call(self, path, method="GET", payload=None, *, member=None):
+        require(member is None or (member in self.members and method == "GET" and path == FED))
         response = requests.request(
             method,
-            self.url + path,
+            (ADMIN + member if member else self.url) + path,
             headers=self.headers,
             json=payload,
             timeout=TIMEOUT,
@@ -70,20 +78,16 @@ class Binding:
         return response.status_code
 
     def owners(self, remote):
-        response = requests.get(
-            ADMIN.rstrip("/"),
-            headers=self.headers,
-            params={
-                "idpAlias": "hospital",
-                "idpUserId": remote,
-                "max": 2,
-                "briefRepresentation": "true",
-            },
-            timeout=TIMEOUT,
-            allow_redirects=False,
-        )
-        require(response.status_code == 200)
-        return [entry["id"] for entry in response.json()]
+        # The fixed roster is the complete pilot population. No directory-wide
+        # query permission is needed. An unreadable member stops the decision.
+        return [
+            member
+            for member in self.members
+            if any(
+                item["identityProvider"] == "hospital" and item["userId"] == remote
+                for item in self.call(FED, member=member)
+            )
+        ]
 
     def linked(self):
         matches = [r["userId"] for r in self.call(FED) if r["identityProvider"] == "hospital"]
@@ -174,6 +178,13 @@ def before_request():
     except ERRORS:
         audit("practice access ended")
         logout()
+        if (
+            frappe.request.method == "GET"
+            and frappe.request.path == PAGE
+            and frappe.session.user == "Guest"
+        ):
+            frappe.form_dict["result"] = "retry"
+            return
         raise frappe.PermissionError from None
 
 
@@ -237,6 +248,7 @@ def sign_in(cfg, flow, claims):
     data = flow["data"]
     remote = data.get("partner")
     practice = data.get("practice")
+    require(claims.get("source") in (None, "hospital"))
     require(allowed(user, practice))
     require(frappe.session.user in ("Guest", user))
     if remote or claims.get("source"):
@@ -290,6 +302,11 @@ def callback(state=None, code=None):
             Binding(cfg, identity["sub"]).disconnect(data["remote"], cfg.get("recovery") is True)
         audit("disconnected")
         local_logout()
+        receipt = token_urlsafe(32)
+        put("disconnect", receipt, True, ttl=45)
+        frappe.local.cookie_manager.set_cookie(
+            "__Host-staff-disconnected", receipt, httponly=True, secure=True, samesite="Lax", max_age=45
+        )
         redirect(PAGE + "?result=disconnected")
     except ERRORS:
         stop()
@@ -314,6 +331,7 @@ def confirm(attempt, decision):
         with frappe.cache.lock(key("owner", user), timeout=120, blocking_timeout=10):
             item = pending(attempt)
             if decision == "cancel":
+                require(not item.get("done"))
                 read("pending", attempt, once=True)
                 audit("cancelled")
                 return redirect(PAGE)
@@ -337,7 +355,7 @@ def launch(practice):
         require(launchable(practice))
         chart = cfg["charts"][practice]
         client = chart["client"]
-        require(client in CHARTS)
+        require(client == practice and client in CHARTS)
         ticket = token_urlsafe(32)
         put(
             "launch",
@@ -364,8 +382,16 @@ def verify_chart(client, subject, ticket=None, lease=None):
     cfg = config()
     try:
         require(frappe.session.user == "Guest" and bool(ticket) != bool(lease))
+        require(client in CHARTS)
+        peer = cfg["charts"][client]
+        channel = peer["channel"]
+        require(
+            peer["client"] == client
+            and channel
+            and compare_digest(channel, frappe.get_request_header("X-Chart-Channel") or "")
+        )
         scope = read("launch", ticket, once=True) if ticket else read("lease", lease)
-        require(scope and scope["client"] == client and scope["subject"] == subject)
+        require(scope and scope["practice"] == client == scope["client"] and scope["subject"] == subject)
         identity = read("session", scope["session"])
         require(identity and provider(live(cfg, identity), scope["practice"]))
         chart = cfg["charts"][scope["practice"]]

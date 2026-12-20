@@ -184,43 +184,83 @@ class RegistrySchedule:
         require(row and row.name == reference and all(str(row[key]) == value for key, value in booking.items()))
         require(row.stage == json.loads(row.events)[-1]["stage"])
 
+    def _historical(self, visit):
+        return visit["state"] == "cancelled" or (
+            self._reconciled_at is not None and visit["ends"] <= self._reconciled_at
+        )
+
     def verify_many(self, patient, visits):
         """A list shares locked lookups. Actions still lock and verify their single occurrence."""
         self._listed = {}
-        if not visits:
-            return
         if len(visits) == 1:
-            self.verify(patient, visits[0])
+            visit = visits[0]
+            try:
+                booking, row = self._locked_occurrence(patient, visit)
+                self._check_stage(visit, row)
+            except Held:
+                if not self._historical(visit):
+                    raise
+                visits.clear()
+                return
+            # Errors from writes during projection must abort the command.
+            self._project(patient, visit, booking, row, self._reconciled_at)
             return
         batch = _OfferRead()
-        bookings = {v["thread"]: self._booking(patient, v, batch=batch) for v in visits}
-        refs = self.db.appointments(patient["id"], list(bookings))
-        require(set(refs) == set(bookings) and all(refs.values()) and len(set(refs.values())) == len(refs))
+        bookings = {}
+        for visit in visits:
+            try:
+                bookings[visit["thread"]] = self._booking(patient, visit, batch=batch)
+            except Held:
+                # A retired publication no longer authorizes a history row.
+                if not self._historical(visit):
+                    raise
+        refs = self.db.appointments(patient["id"], list(bookings)) if bookings else {}
+        refs = {k: v for k, v in refs.items() if v}
+        require(len(set(refs.values())) == len(refs))
+        if not refs:
+            require(all(self._historical(v) for v in visits))
+            visits.clear()
+            return
         rows = frappe.db.get_values(
             desk.APPOINTMENT, {"registry_practice": patient["practice"], "name": ["in", list(refs.values())]},
             ("name", *next(iter(bookings.values())), "stage", "events"), as_dict=True, for_update=True,
         )
         by_name = {row.name: row for row in rows}
+        verified = []
         for visit in visits:
             thread = visit["thread"]
-            ref, booking = refs[thread], bookings[thread]
-            row = by_name.get(ref)
-            self._check_row(ref, booking, row)
+            try:
+                require(thread in refs and thread in bookings)
+                ref, booking = refs[thread], bookings[thread]
+                row = by_name.get(ref)
+                self._check_row(ref, booking, row)
+                self._check_stage(visit, row)
+            except Held:
+                if self._historical(visit):
+                    continue
+                raise
             self._project(patient, visit, booking, row, self._reconciled_at)
-        self._listed = refs
+            verified.append(visit)
+        visits[:] = verified
+        self._listed = {v["thread"]: refs[v["thread"]] for v in verified}
 
     def verify(self, patient, visit, *, now=None):
         booking, row = self._locked_occurrence(patient, visit)
+        self._check_stage(visit, row)
         self._project(patient, visit, booking, row, now)
+
+    @staticmethod
+    def _check_stage(visit, row):
+        if visit["state"] == "cancelled":
+            require(row.stage == "cancelled")
+        else:
+            require(row.stage == "scheduled" or row.stage in STAGES[1:])
 
     def _project(self, patient, visit, booking, row, now):
         visit["clinician"] = self._display(booking, visit)
-        if visit["state"] == "cancelled":
-            require(row.stage == "cancelled")
-        elif row.stage != "scheduled":
+        if visit["state"] != "cancelled" and row.stage != "scheduled":
             # Staff may have checked the patient in since the last page load.
             # Keep the rest of the record usable, but retire pre-visit actions.
-            require(row.stage in STAGES[1:])
             if visit["state"] == "pending":
                 self._supersede(patient, visit, row.stage, self._reconciled_at if now is None else now)
             visit.update(eligible=0, state=row.stage)

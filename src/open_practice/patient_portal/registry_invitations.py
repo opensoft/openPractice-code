@@ -111,7 +111,10 @@ class InvitationRequest:
         confirmed = self.action == "confirm" and state == "confirmed"
         prepared(staff, "invitation", [self.patient])
         return dict(available=True, state=state, revision=revision, masked=masked,
-                    confirmed=confirmed, held=held, assist=held and "assist" in permissions,
+                    confirmed=confirmed, held=held,
+                    # A refresh can offer a new attempt without claiming that
+                    # a previously sent and later revoked invitation never went out.
+                    assist=(held or (state == "stopped" and self.action == "status")) and "assist" in permissions,
                     revoke=active and "revoke" in permissions,
                     replace=active and not masked and not confirmed)
 

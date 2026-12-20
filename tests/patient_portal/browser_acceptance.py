@@ -295,6 +295,9 @@ def check(browser, site, touch):
         status(patient, "Payment pending processor confirmation")
         click(patient, "Refresh my record")
         expect(patient.get_by_text("Awaiting confirmation")).to_be_visible()
+        skip = patient.get_by_role("link", name="Skip to practice help")
+        expect(skip).to_be_focused()
+        expect(skip).to_have_accessible_description("Payment pending processor confirmation.")
         assert site.count("paid") == 0 and site.count("checkout") == 1
         click(staff, "Patient details", alice())
         click(staff, "Send arrival link")
@@ -320,6 +323,17 @@ def check(browser, site, touch):
         click(staff, "Record assisted acknowledgment")
         status(staff, "Acknowledged")
         assert site.count("acknowledgments") == 1
+        site.change("UPDATE practices SET account=NULL WHERE id='A'")
+        enter(pay, "Payment link", payment_code)
+        click(pay, "View permitted amount")
+        skip = pay.get_by_role("link", name="Skip to practice help")
+        expect(skip).to_be_focused()
+        expect(skip).to_have_accessible_description(
+            "Awaiting confirmation. Online payment unavailable. Contact billing for help."
+        )
+        expect(pay.get_by_role("button", name="Pay now")).to_have_count(0)
+        site.change("UPDATE practices SET account='merchant-A' WHERE id='A'")
+        click(pay, "Use another link")
         enter(pay, "Payment link", payment_code)
         click(pay, "View permitted amount")
         expect(pay.get_by_text("USD 12.75", exact=False)).to_be_visible()
@@ -343,6 +357,10 @@ def check(browser, site, touch):
         click(visit, "Refresh", expected=403)
         site.change("UPDATE practices SET enabled=1 WHERE id='A'")
         assert patient.goto(patient.url).ok
+        click(patient, "Refresh my record")
+        skip = patient.get_by_role("link", name="Skip to practice help")
+        expect(skip).to_be_focused()
+        expect(skip).to_have_accessible_description("No payment due.")
         download("Download Receipt", b"Paid USD 12.75")
         click(staff, "Patient details", alice())
         click(staff, "Revoke access")

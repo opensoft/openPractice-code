@@ -37,7 +37,7 @@ CREATE TABLE t026_visits(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), slot
  version BIGINT, uid VARCHAR(150) UNIQUE, eligible BIGINT,
  appointment VARCHAR(140) UNIQUE INVISIBLE);
 CREATE TABLE t026_money(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), amount BIGINT, explanation TEXT,
- version BIGINT, readable BIGINT, eligible BIGINT, guest BIGINT);
+ version BIGINT NOT NULL, readable BIGINT, eligible BIGINT, guest BIGINT);
 CREATE TABLE t026_documents(id VARCHAR(150) PRIMARY KEY, bill VARCHAR(150), version BIGINT,
  kind VARCHAR(150), body TEXT, issued BIGINT, current BIGINT, single_patient BIGINT);
 CREATE TABLE t026_checkout(id VARCHAR(150) PRIMARY KEY, bill VARCHAR(150), version BIGINT, amount BIGINT,
@@ -238,7 +238,11 @@ class Connection:
             raise ValueError("Unexpected fixture SQL")
         # Use the current state under the practice lock, including requests
         # that already made a registry read before waiting on that lock.
-        if sql.startswith("SELECT ") and "t026_invites" in sql:
+        if sql.startswith("SELECT ") and not sql.endswith(" FOR UPDATE"):
+            # MariaDB locks one query block at a time. The fixture uses
+            # correlated EXISTS checks for grants, capacity and payments.
+            sql = re.sub(r"(EXISTS\(SELECT 1 FROM t026_[^()]+)\)", r"\1 FOR UPDATE)", sql)
+            sql = sql.replace("checkout=c.id FOR UPDATE))", "checkout=c.id FOR UPDATE) FOR UPDATE)")
             sql += " FOR UPDATE"
         rows = frappe.db.sql(sql.replace("?", "%s"), tuple(args), as_dict=True)
         return Result([Row(row) for row in (rows or ())], frappe.db._cursor.rowcount)

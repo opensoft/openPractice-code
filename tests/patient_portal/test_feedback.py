@@ -156,6 +156,20 @@ class AppointmentFeedback(TestCase):
         self.assertNotIn("West clinic", following)
         self.assertEqual(self.site.count("cancellations"), 1)
 
+    def test_withdrawn_move_target_keeps_the_visit_and_offers_alternatives(self):
+        self.assertRegex(self.view().markup, r">Move to [^<]+Remote consultation<")
+        for enabled, cutoff in ((0, self.site.now + 3600), (1, self.site.now)):
+            with self.subTest(enabled=enabled, cutoff=cutoff):
+                self.site.change("UPDATE slots SET enabled=?,cutoff=? WHERE id='second'", enabled, cutoff)
+                page = self.view("book", nonce="move", slot="second", target_revision="2",
+                                 thread=self.thread, version="1")
+                self.assertIn("still booked", " ".join(page.result))
+                self.assertIn("West clinic", " ".join(page.next))
+                self.assertNotRegex(page.markup, r">Move to [^<]+Remote consultation<")
+                self.assertRegex(page.markup, r">Move to [^<]+North clinic<")
+                self.assertEqual(self.site.count("history"), 1)
+                self.assertEqual(self.site.count("commands"), 1)
+
     def test_competing_move_preserves_original_then_allows_another_time(self):
         self.site.call("staff_book", STAFF, "b", "competing", "second")
         request = dict(nonce="move", slot="second", target_revision="2", thread=self.thread, version="1")

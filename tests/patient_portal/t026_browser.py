@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+from time import monotonic
 from urllib.parse import parse_qs, unquote_plus, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -26,6 +27,7 @@ PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),
 # Compare only synthetic deliveries received by this test. Keep values in
 # memory, including earlier messages after replacement. Persist counts only.
 delivery_markers = set()
+invitation_markers = set()
 observations = Counter()
 counts = Counter()
 markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal guest",
@@ -183,7 +185,7 @@ def report(kind, value):
     observations[kind] += 1
     raw = value.lower()
     decoded = unquote_plus(value).lower()
-    if any(marker in raw or marker in decoded for marker in (*markers, *delivery_markers)):
+    if any(marker in raw or marker in decoded for marker in (*markers, *delivery_markers, *invitation_markers)):
         observations["matching_" + kind] += 1
 
 
@@ -319,12 +321,22 @@ def notice(page, expected):
     assert page.locator("#notice[role=status]").inner_text() == expected, expected
 
 
+def assisted_invitation():
+    code = control("hand")
+    assert isinstance(code, str) and code
+    invitation_markers.add(code.lower())
+    return code
+
+
 def receive(kind, *, with_link=False):
     first = control(kind)
     assert first == control(kind)
     assert control("received")["unread"] == 0
-    if kind in ("visit", "payment"):
-        assert isinstance(first[1], str) and first[1]
+    assert isinstance(first[1], str) and first[1]
+    if kind == "email":
+        invitation_markers.add(first[1].lower())
+    else:
+        assert kind in ("visit", "payment")
         delivery_markers.add(first[1].lower())
     if with_link:
         return first[1], first[2] if len(first) == 3 else None
@@ -352,6 +364,28 @@ def field(page, label, value):
     expect(target).to_have_value(value)
 
 
+def open_registry_desk(page):
+    # The Flutter practice picker is the readiness signal. An unrelated asset
+    # can keep the browser's full load event pending after the desk is usable.
+    started = monotonic()
+    stage = "reload" if page.url.endswith("/registry-staff") else "open"
+    try:
+        navigation = dict(wait_until="domcontentloaded", timeout=30000)
+        if stage == "reload":
+            reply = page.reload(**navigation)
+        else:
+            reply = page.goto(ORIGIN + "/registry-staff", **navigation)
+        assert reply.ok and "no-store" in reply.headers.get("cache-control", "")
+        assert reply.security_details()["protocol"] == "TLS 1.3"
+        stage = "practice picker"
+        picker = page.get_by_role("button", name=re.compile("^Practice and office"))
+        picker.wait_for(state="visible", timeout=30000)
+        picker.click()
+    except Exception as error:
+        print("STEP registry", stage, type(error).__name__, int((monotonic() - started) * 1000), "ms", flush=True)
+        raise
+
+
 def desk_read(page, snapshot, *, open_patient=False, search_only=False, can_invite=True):
     def click(label, method):
         url = ORIGIN + "/api/method/open_practice.registry.api.v1." + method
@@ -376,10 +410,7 @@ def desk_read(page, snapshot, *, open_patient=False, search_only=False, can_invi
         return result
 
     if open_patient:
-        reply = page.reload() if page.url.endswith("/registry-staff") else page.goto(ORIGIN + "/registry-staff")
-        assert reply.ok and "no-store" in reply.headers.get("cache-control", "")
-        assert reply.security_details()["protocol"] == "TLS 1.3"
-        page.get_by_role("button", name=re.compile("^Practice and office")).click()
+        open_registry_desk(page)
         page.get_by_role("menuitem", name=re.compile("^Synthetic Portal Practice.*Portal test office$")).click()
         page.get_by_role("checkbox", name="Patient uses one legal name").click()
         field(page, "Legal name", "Synthetic Portal Guest")
@@ -1161,7 +1192,7 @@ def exercise_invitations(browser, staff, original, patient):
     assisted = control("status")
     assert assisted["inbox"] == checkpoint["inbox"] and assisted["unread"] == 0
     assert assisted["in_person"] == assisted["waiting"] == 1
-    handoff = control("hand")
+    handoff = assisted_invitation()
     proof = present(patient, handoff)
     press(patient, "Open my record", 403, touch=True)
     assert control("status")["access"] == 0
@@ -1200,6 +1231,17 @@ def exercise_invitations(browser, staff, original, patient):
                 revoked_proof=403, before_expiry=86399, expired_at=86400, stopped_before_dispatch=True,
                 restricted_delivery_count=0, assisted_verified=True, consumed=403,
                 verified_access_preserved=True, fully_revoked=403, final=result)
+
+
+def check_guest_requests(counts):
+    # Mailpit delivers a static entry link as well as a code. Only these
+    # deliveries open an extra read-only preview in a separate context.
+    delivered = counts["inbox"]
+    contexts = delivered * (2 if "mailpit" in counts else 1)
+    assert delivered > 0 and guest_requests["contexts"] == contexts
+    assert guest_requests["screen"] >= contexts + delivered
+    assert guest_requests["other"] == 0
+    return dict(guest_requests, other=0)
 
 
 def open_guest_message(browser, kind, delivery, *, mobile=False):
@@ -1879,7 +1921,7 @@ def exercise_delivery_timeout(browser):
         print("STEP patient view rolled back and fresh sign-in still needs verification", flush=True)
     else:
         press(patient, "Sign in with Keycloak", touch=True)
-    patient.get_by_label("Invitation", exact=True).fill(control("hand"))
+    patient.get_by_label("Invitation", exact=True).fill(assisted_invitation())
     press(patient, "Present invitation", touch=True)
     proof = patient.locator("output").inner_text()
     assert proof and control("status")["pending"] == 1
@@ -1906,7 +1948,7 @@ def exercise_delivery_timeout(browser):
 
 def exercise_idle(browser, *, default_interval=False):
     """Check inactivity on a disposable site with real elapsed time."""
-    from time import monotonic, sleep, time
+    from time import sleep, time
 
     def open_record():
         page = session(browser, "synthetic.portal@registry.test", mobile=True)
@@ -2605,13 +2647,7 @@ if __name__ == "__main__":
                 result = exercise_claim(browser)
             elif sys.argv[1:] in (["--account-free"], ["--contact-window"]):
                 result = exercise_account_free(browser, contact_window=sys.argv[1] == "--contact-window")
-                # Each delivered link opens a read-only preview and a fresh
-                # submission context. Both load the form, only one submits.
-                delivered = result["counts"]["inbox"]
-                assert delivered > 0 and guest_requests["contexts"] == 2 * delivered
-                assert guest_requests["screen"] >= guest_requests["contexts"] + delivered
-                assert guest_requests["other"] == 0
-                result["guest_requests"] = dict(guest_requests, other=0)
+                result["guest_requests"] = check_guest_requests(result["counts"])
             else:
                 result = exercise(browser, patient_first="--patient-first" in sys.argv[1:], installed=installed)
             assert observations["portal"] == sum(traffic.values())

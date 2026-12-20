@@ -33,7 +33,7 @@ CREATE TABLE commands(patient TEXT, nonce TEXT, action TEXT, outcome TEXT, visit
 CREATE TABLE history(visit TEXT, prior_slot TEXT, next_slot TEXT, at INTEGER);
 CREATE TABLE cancellations(visit TEXT PRIMARY KEY, actor TEXT, at INTEGER, reason TEXT, disposition TEXT);
 CREATE TABLE money(id TEXT PRIMARY KEY, patient TEXT, amount INTEGER, explanation TEXT,
- version INTEGER, readable INTEGER, eligible INTEGER, guest INTEGER);
+ version INTEGER NOT NULL, readable INTEGER, eligible INTEGER, guest INTEGER);
 CREATE TABLE documents(id TEXT PRIMARY KEY, bill TEXT, version INTEGER,
  kind TEXT, body TEXT, issued INTEGER, current INTEGER, single_patient INTEGER);
 CREATE TABLE checkout(id TEXT PRIMARY KEY, bill TEXT, version INTEGER, amount INTEGER,
@@ -502,6 +502,10 @@ class Portal:
     def _offering(self, p, slot, exclude, *, override=False):
         require(slot)
         rows = self._published(p, slot)
+        if not rows:
+            # The source visit was checked first. A withdrawn offer or a
+            # passed cutoff has the same outcome as losing a capacity race.
+            raise SlotTaken()
         require(len(rows) == 1)
         s, = rows
         if self.schedule:
@@ -641,15 +645,48 @@ class Portal:
         self.sql("INSERT INTO cancellations VALUES(?,?,?,?,'no_fee')", thread, actor, self.now, reason)
         self.audit(actor, patient, "cancel", "cancelled")
 
+    def _billing_rows(self, person, *, key=None, guest=False):
+        """Read current checkout availability without returning merchant details."""
+        where, args = "m.patient=? AND m.readable=1 AND m.amount>=0", [person["id"]]
+        if key is not None:
+            where += " AND m.id=?"
+            args.append(key)
+        if guest:
+            where += " AND m.guest=1 AND m.eligible=1"
+        rows = self.sql(
+            "SELECT m.id,m.amount,m.explanation,m.version,m.eligible,"
+            "ck.id AS prior_id,ck.amount AS prior_amount,ck.account AS prior_account,"
+            "EXISTS(SELECT 1 FROM checkout WHERE bill=m.id AND held_event IS NOT NULL) AS held,"
+            "EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id "
+            "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS pending,"
+            "EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id AND c.version<>m.version "
+            "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS other_pending "
+            "FROM money m LEFT JOIN checkout ck ON ck.bill=m.id AND ck.version=m.version "
+            "WHERE " + where + " ORDER BY m.id", *args
+        )
+        result = []
+        for row in rows:
+            bill = dict(row)
+            prior = bill.pop("prior_id")
+            amount, account = bill.pop("prior_amount"), bill.pop("prior_account")
+            ready = self._merchant_ready(person, bill, prior, amount, account)
+            bill["merchant_ready"] = ready
+            other_pending = bill.pop("other_pending")
+            bill["can_retry"] = ready and not other_pending and not bill["held"]
+            result.append(bill)
+        return result
+
+    @staticmethod
+    def _merchant_ready(person, bill, prior, amount, account):
+        return bool(person["account"] and (prior is None or
+                    (account == person["account"] and amount == bill["amount"])))
+
     def balances(self, epoch):
-        patient = self.bound(epoch)["id"]
-        return self.sql("SELECT m.id,m.amount,m.explanation,m.version,m.eligible,"
-                        "EXISTS(SELECT 1 FROM checkout WHERE bill=m.id AND held_event IS NOT NULL) AS held,"
-                        "EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id "
-                        "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS pending,"
-                        "NOT EXISTS(SELECT 1 FROM checkout c WHERE c.bill=m.id AND c.version<>m.version "
-                        "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)) AS can_retry FROM money m "
-                        "WHERE patient=? AND readable=1 AND amount>=0 ORDER BY id", patient).fetchall()
+        return self._billing_rows(self.bound(epoch))
+
+    def staff_bills(self, actor, patient):
+        person = self.staff(actor, patient, "issue_payment")
+        return [bill for bill in self._billing_rows(person, guest=True) if not bill["held"]]
 
     def documents(self, epoch):
         patient = self.bound(epoch)["id"]
@@ -665,13 +702,15 @@ class Portal:
         self.audit("patient", patient, "document", doc["kind"])
         return doc["body"].encode("utf-8")
 
-    def _bill(self, patient, key):
-        return self.one("SELECT * FROM money WHERE id=? AND patient=? AND readable=1 AND amount>=0",
-                        key, patient)
+    def _bill(self, person, key, *, guest=False):
+        require(key is not None)
+        rows = self._billing_rows(person, key=key, guest=guest)
+        require(len(rows) == 1)
+        return rows[0]
 
     def checkout(self, epoch, key, version):
         p = self.bound(epoch)
-        row = self._bill(p["id"], key)
+        row = self._bill(p, key)
         require(row["version"] == version)
         return self._checkout(p, row, "patient")
 
@@ -688,13 +727,13 @@ class Portal:
                         key, version).fetchone()
 
     def _checkout(self, p, row, actor):
-        require(row["amount"] > 0 and row["eligible"] and p["account"])
+        require(row["amount"] > 0 and row["eligible"] and row["can_retry"])
         key = row["id"]
         self._require_payable(key)
         require(not self._other_unsettled(key, row["version"]))
         prior = self.sql("SELECT * FROM checkout WHERE bill=? AND version=?", key, row["version"]).fetchone()
         if prior:
-            require(prior["amount"] == row["amount"] and prior["account"] == p["account"])
+            require(self._merchant_ready(p, row, prior["id"], prior["amount"], prior["account"]))
             return prior["id"]
         code = opaque()
         self.sql("INSERT INTO checkout(id,bill,version,amount,account) VALUES(?,?,?,?,?)", code, key, row["version"],
@@ -737,9 +776,8 @@ class Portal:
                     and v["instructions"])
             return v, instruction_version(v)
         require(purpose == "payment")
-        row = self._bill(p["id"], target)
+        row = self._bill(p, target, guest=True)
         self._require_payable(target)
-        require(row["guest"] and row["eligible"])
         return row, str(row["version"])
 
     def issue_displayed(self, actor, patient, purpose, target, version, nonce):
@@ -768,7 +806,7 @@ class Portal:
         if purpose == "visit":
             expires = min(obj["starts"], expires)
         else:
-            require(obj["amount"] > 0)
+            require(obj["amount"] > 0 and obj["merchant_ready"])
         ref = opaque()
         try:
             contact = self.contacts.issue_guest(actor, p, purpose, ref)
@@ -820,11 +858,8 @@ class Portal:
             done = self.sql("SELECT 1 FROM acknowledgments WHERE visit=? AND version=?",
                             link["target"], link["version"]).fetchone()
             return dict(instructions=obj["instructions"], done=bool(done))
-        pending = self.sql("SELECT c.version FROM checkout c WHERE c.bill=? AND "
-                           "NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id) ORDER BY c.version",
-                           obj["id"]).fetchone()
-        return dict(amount=obj["amount"], explanation=obj["explanation"], pending=bool(pending),
-                    can_retry=not pending or pending["version"] == obj["version"])
+        return dict(amount=obj["amount"], explanation=obj["explanation"], pending=bool(obj["pending"]),
+                    can_retry=obj["can_retry"])
 
     def guest_checkout(self, secret):
         p, _, obj = self._grant(secret, "payment")

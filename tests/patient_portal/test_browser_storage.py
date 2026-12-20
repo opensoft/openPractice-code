@@ -92,6 +92,57 @@ class BrowserEvidence(TestCase):
             self.runner.report("urls", value)
         self.assertEqual(self.runner.observations, {"urls": 5, "matching_urls": 4})
 
+    def test_email_and_assisted_invitations_are_observed_separately_from_guest_codes(self):
+        reply = ("fixture", "example-email")
+        self.runner.control = Mock(side_effect=[reply, reply, {"unread": 0}, "example-assisted"])
+        self.assertEqual(self.runner.receive("email"), reply[1])
+        self.assertEqual(self.runner.assisted_invitation(), "example-assisted")
+        self.runner.report("requests", "example%2Demail")
+        self.runner.report("console", "EXAMPLE-ASSISTED")
+        self.assertEqual(self.runner.observations["matching_requests"], 1)
+        self.assertEqual(self.runner.observations["matching_console"], 1)
+        self.assertFalse(self.runner.delivery_markers)
+
+    def test_guest_contexts_include_previews_only_for_linked_messages(self):
+        for delivered in (5, 6):
+            for linked in (False, True):
+                with self.subTest(delivered=delivered, linked=linked):
+                    counts = {"inbox": delivered}
+                    if linked:
+                        counts["mailpit"] = {"messages": 3}
+                    contexts = 2 * delivered if linked else delivered
+                    requests = self.runner.guest_requests
+                    requests.clear()
+                    requests.update(contexts=contexts, screen=contexts + delivered)
+                    self.assertEqual(self.runner.check_guest_requests(counts)["contexts"], contexts)
+                    for key, value in (("contexts", delivered if linked else 2 * delivered),
+                                       ("screen", contexts + delivered - 1), ("other", 1)):
+                        invalid = requests.copy()
+                        invalid[key] = value
+                        with patch.object(self.runner, "guest_requests", invalid), self.assertRaises(AssertionError):
+                            self.runner.check_guest_requests(counts)
+
+    def test_registry_navigation_waits_for_flutter_before_clicking(self):
+        page = Mock()
+        desk = self.runner.ORIGIN + "/registry-staff"
+        picker = page.get_by_role.return_value
+        for url, navigate, args in (("about:blank", page.goto, (desk,)), (desk, page.reload, ())):
+            page.url = url
+            reply = navigate.return_value
+            reply.headers = {"cache-control": "no-store"}
+            reply.security_details.return_value = {"protocol": "TLS 1.3"}
+            picker.reset_mock()
+            self.runner.open_registry_desk(page)
+            navigate.assert_called_once_with(*args, wait_until="domcontentloaded", timeout=30000)
+            picker.wait_for.assert_called_once_with(state="visible", timeout=30000)
+            picker.click.assert_called_once_with()
+        picker.reset_mock()
+        picker.wait_for.side_effect = TimeoutError("private fixture detail")
+        with patch("builtins.print") as log, self.assertRaises(TimeoutError):
+            self.runner.open_registry_desk(page)
+        picker.click.assert_not_called()
+        self.assertNotIn("private fixture detail", str(log.call_args))
+
     def test_desk_retry_cannot_substitute_another_occurrence(self):
         page = Mock()
         desk = page.context.new_page.return_value

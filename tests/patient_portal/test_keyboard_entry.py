@@ -158,6 +158,31 @@ class KeyboardEntry(TestCase):
         self.refresh("Already acknowledged")
         self.assertEqual(self.site.count("acknowledgments"), 1)
 
+    def test_checkout_outage_describes_the_focused_link_without_repeating_bill_details(self):
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=self.site.enroll())
+        self.site.call("issue", STAFF, "a", "payment", "a1")
+        secret = self.site.sent[-1][2]
+        self.site.change("UPDATE practices SET account=NULL WHERE id='A'")
+        unavailable = "Online payment unavailable. Contact billing for help."
+        for page in (self.page("payment", secret=secret), self.page(context=patient)):
+            self.assertEqual(page.focus, [("a", "#practice-help")])
+            self.assertEqual(page.status, [unavailable])
+            self.assertNotIn("Pay now", page.words)
+        self.assertEqual(self.page("refresh", generation=self.guest.generation).status, [unavailable])
+        self.assertFalse(self.page("switch", generation=self.guest.generation).status)
+        self.assertFalse(self.page(context=Context("patient")).status)
+        self.site.change("UPDATE practices SET account='merchant-A' WHERE id='A'")
+        checkout = self.site.call("checkout", patient.epoch, "a1", 1)
+        self.site.change("UPDATE practices SET account=NULL WHERE id='A'")
+        self.assertEqual(self.page("payment", secret=secret).status, ["Awaiting confirmation. " + unavailable])
+        self.assertEqual(self.page(context=patient).status, ["Payment pending processor confirmation. " + unavailable])
+        self.site.change("UPDATE practices SET account='merchant-A' WHERE id='A'")
+        self.site.call("confirm_processor", checkout=checkout, account="merchant-A",
+                       amount=1275, currency="USD", event="synthetic")
+        self.assertEqual(self.page(context=patient).status, ["No payment due."])
+        self.site.change("UPDATE money SET readable=0 WHERE id='a1'")
+        self.assertEqual(self.page(context=patient).status, ["Balance unavailable."])
+
     def test_checkout_refresh_distinguishes_pending_and_settled(self):
         self.open_link("payment")
         self.refresh("Payment due")

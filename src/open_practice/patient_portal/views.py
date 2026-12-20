@@ -11,6 +11,9 @@ from .identity import Principal
 from .workflows import CancellationChanged, Held, SlotTaken, instruction_version, opaque, require
 
 
+PAYMENT_HELP = "Online payment unavailable. Contact billing for help."
+
+
 @dataclass
 class Context:
     """The host owns this state and supplies trusted actor and identity adapters."""
@@ -286,16 +289,13 @@ class Screen:
                                          thread=thread, version=instruction_version(item))
             content += revoke("visit", thread) + "</fieldset>"
         if "issue_payment" in grants:
-            bills = api.sql("SELECT m.id,m.amount,m.explanation,m.version FROM money m WHERE m.patient=? AND m.guest=1 "
-                            "AND m.eligible=1 AND m.readable=1 AND NOT EXISTS(SELECT 1 FROM checkout c "
-                            "WHERE c.bill=m.id AND c.held_event IS NOT NULL) ORDER BY m.id", key)
-            for number, bill in enumerate(bills, 1):
+            for number, bill in enumerate(api.staff_bills(self.ctx.actor, key), 1):
                 stop = revoke("payment", bill["id"])
                 if bill["amount"] <= 0 and not stop:
                     continue
                 content += (f'<fieldset><legend>Balance {number} \u00b7 {text(bill["explanation"])} '
                             f'\u00b7 USD {money(bill["amount"])}</legend>')
-                if bill["amount"] > 0:
+                if bill["amount"] > 0 and bill["merchant_ready"]:
                     content += self.form("Send payment link", "issue", purpose="payment",
                                          target=bill["id"], patient=key, version=bill["version"], nonce=opaque())
                 content += stop + "</fieldset>"
@@ -353,7 +353,26 @@ class Screen:
             return ("document.txt", "text/plain", api.document(epoch, data["key"]))
         else:
             require(op in ("home", "enter"))
-        return self.page(self.patient_home(epoch), status)
+        content, bills = self.patient_home(epoch)
+        if data.get("op") == "home":
+            status = self.billing_status(bills)
+        return self.page(content, status)
+
+    @staticmethod
+    def billing_status(bills):
+        """Summarize only the authorized projection on an explicit refresh."""
+        if not bills:
+            return "Balance unavailable."
+        notices = []
+        if any(b["held"] for b in bills):
+            notices.append("Payment under review. Check My balance before paying again.")
+        if any(b["pending"] and not b["held"] for b in bills):
+            notices.append("Payment pending processor confirmation.")
+        if any(b["eligible"] and b["amount"] and not b["merchant_ready"] and not b["held"] for b in bills):
+            notices.append(PAYMENT_HELP if len(bills) == 1 else "Some online payments are unavailable. Contact billing.")
+        if notices:
+            return " ".join(notices)
+        return "See My balance for amounts due." if any(b["amount"] for b in bills) else "No payment due."
 
     def patient_home(self, epoch):
         api = self.owner
@@ -421,6 +440,8 @@ class Screen:
                 pending = f"pending-{number}"
                 content += f'<p id="{pending}">Awaiting confirmation</p>'
                 description += " " + pending
+            if bill["eligible"] and bill["amount"] and not bill["merchant_ready"]:
+                content += f"<p>{PAYMENT_HELP}</p>"
             if bill["eligible"] and bill["amount"] and bill["can_retry"]:
                 pay = "Pay now" if len(bills) == 1 else f"Pay now · Balance {number} · USD {money(bill['amount'])}"
                 content += self.form(pay, "pay", bill=bill["id"], version=bill["version"],
@@ -433,7 +454,7 @@ class Screen:
                 issued = datetime.fromtimestamp(doc["issued"], ZoneInfo("UTC"))
                 label += f" · Document {index} · {issued:%Y-%m-%d} UTC"
             content += self.form(label, "document", key=doc["id"])
-        return content+"</section>"+self.form("Refresh my record", "home")
+        return content+"</section>"+self.form("Refresh my record", "home"), bills
 
     def guest(self, op, data):
         api, ctx = self.owner, self.ctx
@@ -484,8 +505,10 @@ class Screen:
                     result = "Awaiting confirmation"
                 else:
                     result = "Payment due" if obj["amount"] else "No payment due"
-            elif obj["pending"]:
+            elif obj["pending"] and obj["can_retry"]:
                 content += '<p id="awaiting">Awaiting confirmation</p>'
+            if obj["amount"] and not obj["can_retry"]:
+                result = ("Awaiting confirmation. " if obj["pending"] else "") + PAYMENT_HELP
             if obj["amount"] and obj["can_retry"]:
                 content += self.form("Pay now", "checkout", generation=ctx.generation, described_by=description)
         content += self.form("Refresh", "refresh", generation=ctx.generation)

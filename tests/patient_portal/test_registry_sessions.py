@@ -348,6 +348,40 @@ class DeskBooking(TestCase):
             self.schedule.reconcile(self.patient, 102)
             self.assertEqual(self.api.db.sql.call_count, 2)
 
+    def test_retired_history_does_not_block_current_appointments(self):
+        retired = dict(self.visit, id="past", state="cancelled", thread="old")
+        edited = dict(self.visit, state="cancelled", thread="edited")
+        visits = [retired, edited, self.visit]
+        self.db.appointments.return_value = {"thread": "original", "edited": "prior"}
+        self.api.db.get_values.return_value = [
+            self.row, Record(self.row, name="prior", slot="10:15"),
+        ]
+        self.schedule.verify_many(self.patient, visits)
+        self.assertEqual(visits, [self.visit])
+        self.assertEqual(self.schedule._listed, {"thread": "original"})
+        with self.assertRaises(Held):
+            self.schedule.verify(self.patient, retired)
+        with self.assertRaises(Held):
+            self.schedule.verify_many(self.patient, [dict(retired, state="confirmed")])
+        only_history = [retired]
+        self.schedule.verify_many(self.patient, only_history)
+        self.assertEqual(only_history, [])
+
+    def test_past_row_with_invalid_timing_or_stage_is_omitted_without_swallowing_writes(self):
+        self.schedule._reconciled_at = self.offer["ends"]
+        prior = dict(self.visit, thread="prior", state="cancelled")
+        obsolete = dict(self.visit, thread="obsolete", ends=self.offer["ends"] - 60)
+        visits = [prior, obsolete, self.visit]
+        self.db.appointments.return_value = {"thread": "original", "prior": "desk-old"}
+        self.api.db.get_values.return_value = [self.row, Record(self.row, name="desk-old")]
+        self.schedule.verify_many(self.patient, visits)
+        self.assertEqual(visits, [self.visit])
+        progressed = Record(self.row, stage="available", events='[{"stage":"available"}]')
+        with patch.object(owner.desk, "_one", return_value=progressed), patch.object(
+            self.schedule, "_supersede", side_effect=Held,
+        ), self.assertRaises(Held):
+            self.schedule.verify_many(self.patient, [dict(self.visit, state="pending")])
+
     def test_history_batches_occurrence_locks_and_rechecks_each_row(self):
         visits = [dict(self.visit, thread=str(i)) for i in range(20)]
         refs = {v["thread"]: "desk-"+v["thread"] for v in visits}

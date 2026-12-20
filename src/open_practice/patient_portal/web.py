@@ -2,8 +2,11 @@
 
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from ipaddress import IPv6Address
 import os
+from socket import inet_aton, inet_ntoa
 from typing import Callable
+from urllib.parse import urlsplit
 
 from cryptography.fernet import InvalidToken
 import frappe
@@ -49,6 +52,30 @@ class FormScreen(Screen):
 def practice_phones():
     return dict(scheduling_phone=frappe.conf.get("open_practice_scheduling_phone"),
                 billing_phone=frappe.conf.get("open_practice_billing_phone"))
+
+
+def _cookie_host(url):
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    if ":" in host:
+        return IPv6Address(host).compressed
+    name = host.encode("idna").decode("ascii").lower()
+    try:
+        # Browsers also normalize abbreviated and numeric IPv4 addresses.
+        return inet_ntoa(inet_aton(name))
+    except OSError:
+        return name
+
+
+def _companion_url(origin):
+    # Host-only portal cookies accompany requests to every port on that host.
+    destination = frappe.conf.get("open_practice_healthlinc_url")
+    if not isinstance(destination, str):
+        return None
+    try:
+        host = _cookie_host(destination)
+        return destination if host and host != _cookie_host(origin) else None
+    except ValueError:
+        return None
 
 
 def response(body, status=200):
@@ -155,7 +182,7 @@ class PortalScreen:
                     context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
                 )
                 view = self.form_type(api, context, guard, verification=api.verification,
-                                      healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"),
+                                      healthlinc_url=_companion_url(self.origin),
                                       **practice_phones())
                 view.csrf = csrf
                 result = view.handle(fields)

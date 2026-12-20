@@ -354,6 +354,57 @@ class Journeys(TestCase):
         self.deny("resolve_cancel", STAFF, "a", thread, version=1, approve=True)
         self.call("staff_book", "east-staff", "d", "another", "east")
 
+    def test_missing_financial_revision_is_rejected_even_during_withdrawal(self):
+        from sqlite3 import IntegrityError
+
+        epoch = self.s.enroll()
+        checkout = self.call("checkout", epoch, "a1", 1)
+        with self.assertRaises(IntegrityError):
+            self.s.change("INSERT INTO money VALUES('bad','a',100,'Share',NULL,1,1,1)")
+        with self.assertRaises(IntegrityError):
+            self.s.change("UPDATE money SET eligible=0,version=NULL WHERE id='a1'")
+        for value in (0, 1):
+            self.s.change("UPDATE money SET eligible=? WHERE id='a1'", value)
+        self.assertEqual(self.call("balances", epoch)[0]["version"], 3)
+        self.deny("confirm_processor", checkout=checkout, account="merchant-A",
+                  currency="USD", amount=1275, event="late")
+        self.assertEqual(self.s.count("paid"), 0)
+
+    def test_missing_or_changed_merchant_suppresses_payment_offers(self):
+        from open_practice.patient_portal.views import Context
+
+        epoch = self.s.enroll()
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=epoch)
+        guest = Context("guest")
+        staff = Context("staff", actor=STAFF)
+        _, secret = self.issue("payment", "a1")
+        self.assertIn("Pay now", self.screen(guest, "payment", secret=secret))
+        for account, pending in ((None, False), ("new-merchant", True)):
+            with self.subTest(pending=pending):
+                if pending:
+                    self.s.change("UPDATE practices SET account='merchant-A' WHERE id='A'")
+                    self.call("guest_checkout", secret)
+                self.s.change("UPDATE practices SET account=? WHERE id='A'", account)
+                for page in (self.screen(patient, "home"),
+                             self.screen(guest, "refresh", generation=guest.generation)):
+                    self.assertIn("USD 12.75", page)
+                    self.assertIn("Online payment unavailable", page)
+                    self.assertEqual("Awaiting confirmation" in page, pending)
+                    self.assertNotIn("Pay now", page)
+                panel = self.screen(staff, "detail", patient="a")
+                self.assertNotIn("Send payment link", panel)
+                self.assertIn("Revoke payment link", panel)
+                self.deny("issue", STAFF, "a", "payment", "a1")
+                self.deny("checkout", epoch, "a1", 1)
+                self.deny("guest_checkout", secret)
+                self.assertEqual(self.s.count("checkout"), int(pending))
+                self.assertEqual(self.s.count("links"), 1)
+        self.s.change("UPDATE practices SET account='merchant-A' WHERE id='A'")
+        self.assertIn("Pay now", self.screen(patient, "home"))
+        self.assertIn("Pay now", self.screen(guest, "refresh", generation=guest.generation))
+        self.assertEqual(self.call("checkout", epoch, "a1", 1), self.call("guest_checkout", secret))
+        self.assertEqual(self.s.count("checkout"), 1)
+
     def test_responsibility_and_document_changes(self):
         a = self.s.enroll()
         b = self.s.enroll("b", BOB)

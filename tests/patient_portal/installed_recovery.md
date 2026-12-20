@@ -33,7 +33,12 @@ Two more exits check a simulated payment before commit and after commit with
 the response lost. Retrying must return the stored receipt without another
 posting, document or audit entry.
 
-Only fixed test projections for invitations and guest tasks are installed.
+An independent writer also replaces a pending synthetic cancellation while
+the staff reader holds an older repeatable-read snapshot. Both stale approval
+and stale decline must leave the new request pending. The fixture seeds the
+requests directly and exercises the staff decisions through the portal owner.
+Native Desk scheduling is covered separately by the installed browser tests.
+
 Delivery is held in memory until the command succeeds. The fixture has no
 external delivery, processor connection or portal login. It does not cover
-concurrent projection edits, a durable delivery queue or a hosted upgrade.
+a durable delivery queue or a hosted upgrade.

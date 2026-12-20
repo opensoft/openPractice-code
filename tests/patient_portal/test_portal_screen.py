@@ -203,6 +203,33 @@ class PortalScreenTests(TestCase):
         self.assertIn("Keycloak may still be signed in", result.body)
         self.assertNotIn("Finish signing out", result.body)
 
+    def test_companion_requires_a_separate_cookie_host(self):
+        web = self.load()
+        self.site.session.user = "patient"
+        self.site.conf.update(open_practice_scheduling_phone="720.555.0130",
+                              open_practice_billing_phone="720.555.0131")
+        for portal, companion, visible in (
+            ("practice.test", "practice.test", False),
+            ("practice.test:8443", "PRACTICE.test:9443", False),
+            ("practice.test", "practice.test.", False),
+            ("127.0.0.1:8443", "127.1:9443", False),
+            ("[::1]", "[0:0:0:0:0:0:0:1]:9443", False),
+            ("practice.test", "[", False),
+            ("practice.test", "healthlinc.example.test:9443", True),
+        ):
+            with self.subTest(portal=portal, companion=companion):
+                self.origin = "https://" + portal
+                self.request.host = portal
+                self.site.conf["open_practice_healthlinc_url"] = f"https://{companion}/app"
+                self.binding(web, "patient")
+                self.context.signed_in = True
+                response = web.screen()
+                self.assertEqual(response.status, 200)
+                self.assertEqual("Open HealthLinc" in response.body, visible)
+                self.assertIn("Call scheduling", response.body)
+                self.assertIn("Call billing", response.body)
+                self.assertIn("Open my record", response.body)
+
     def test_practice_help_after_sign_out_and_on_guest_reopen(self):
         destination = "https://healthlinc.example.test/app"
         self.site.conf.update(open_practice_healthlinc_url=destination,

@@ -13,7 +13,7 @@ import registry_bench_acceptance as bench
 import t026_store
 
 from open_practice.patient_portal.registry_email import RegistryContacts
-from open_practice.patient_portal.workflows import Held, Portal
+from open_practice.patient_portal.workflows import CancellationChanged, Held, Portal
 from open_practice.registry import audit, contacts, patients, privacy
 from open_practice.registry.api import v1
 from open_practice.registry.context import RegistryGrant
@@ -289,6 +289,46 @@ def recovery(new_payment):
                 portal_audit=len(snapshot), verified_sequence=sequence())
 
 
+def seed_pending_cancellation():
+    """Fixture for the staff decision only. No patient login or access grant."""
+    db.lock()
+    visit = db.execute("SELECT patient,version,state FROM visits WHERE id='v'").fetchone()
+    assert visit["state"] == "confirmed"
+    version = visit["version"]
+    db.execute("INSERT INTO commands VALUES(?,?,?,'pending','v')",
+               (visit["patient"], f"cancel-{version}", repr(("cancel", "v", version))))
+    db.execute("UPDATE visits SET state='pending' WHERE id='v'")
+    db.commit()
+
+
+def prelock_cancellation():
+    """A second connection declines the displayed request and a new one arrives."""
+    db.lock()
+    db.execute("INSERT INTO grants VALUES(?,?,?,'schedule')", (STAFF, A, OFF))
+    db.execute("UPDATE slots SET review=1 WHERE id='s'")
+    seed_pending_cancellation()
+    for version, approve in ((1, True), (2, False)):
+        frappe.db.rollback()
+        statement = "SELECT version FROM t026_visits WHERE id='v' AND state='pending'"
+        assert frappe.db.sql(statement)[0][0] == version
+        subprocess.run([sys.executable, "-B", "-u", __file__, "renew-cancellation"], check=True, timeout=60)
+        assert frappe.db.sql(statement)[0][0] == version  # Still the old snapshot.
+        db.lock()
+        assert db.execute("SELECT outcome FROM commands WHERE nonce=?",
+                          (f"cancel-{version}",)).fetchone()["outcome"] == "declined"
+        try:
+            call("resolve_cancel", STAFF, pid, "v", version=version, approve=approve)
+        except CancellationChanged:
+            pass
+        else:
+            raise AssertionError("An old staff decision resolved a replacement request")
+        assert frappe.db.sql(statement)[0][0] == version + 1
+        assert scalar("SELECT count(*) FROM commands WHERE outcome='pending'") == 1
+        assert count("cancellations") == 0
+    call("resolve_cancel", STAFF, pid, "v", version=3, approve=False)
+    assert count("access") == 0
+
+
 def prelock_snapshot():
     """Another connection retires the attempt after a caller has read its earlier state."""
     original = frappe.db.sql("SELECT @@tx_isolation")[0][0]
@@ -313,12 +353,25 @@ def prelock_snapshot():
             refused("advance", STAFF, key, dispatch=dispatch)
             assert not sent
             assert frappe.db.sql(statement, (key,))[0][0] == "stopped"
+        print("STEP independent cancellation decisions on a repeatable read snapshot")
+        prelock_cancellation()
+        frappe.db.rollback()
+        current = "SELECT eligible FROM t026_money WHERE id='n'"
+        assert frappe.db.sql(current)[0][0] == 1
+        subprocess.run([sys.executable, "-B", "-u", __file__, "withdraw-balance"], check=True, timeout=60)
+        assert frappe.db.sql(current)[0][0] == 1
+        db.lock()
+        assert db.execute("SELECT eligible FROM money WHERE id='n'").fetchone()[0] == 0
+        assert count("checkout") == 0
+        db.execute("UPDATE money SET eligible=1 WHERE id='n'")
+        db.commit()
     finally:
         if original == "READ-COMMITTED":
             frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
         frappe.db.rollback()
     return dict(preview=True, confirmed=True, separate_connection=True,
-                stale_snapshot=True, initial_isolation=original, deliveries=0)
+                stale_snapshot=True, initial_isolation=original, deliveries=0,
+                stale_balance_refused=True, stale_cancellation_approval_refused=True, stale_cancellation_decline_refused=True)
 
 
 def invitations():
@@ -405,6 +458,16 @@ def run():
     global db, pid
     db = connect()
     try:
+        if sys.argv[1:] == ["withdraw-balance"]:
+            db.lock()
+            db.execute("UPDATE money SET eligible=0 WHERE id='n'")
+            db.commit()
+            return
+        if sys.argv[1:] == ["renew-cancellation"]:
+            visit = db.execute("SELECT patient,version FROM visits WHERE id='v'").fetchone()
+            call("resolve_cancel", STAFF, visit["patient"], "v", version=visit["version"], approve=False)
+            seed_pending_cancellation()
+            return
         if sys.argv[1:] == ["restore-grant"]:
             frappe.set_user(bench.REGISTRAR)
             grant(False)

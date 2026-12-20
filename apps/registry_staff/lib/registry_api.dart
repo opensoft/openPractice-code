@@ -213,18 +213,29 @@ class RegistryApi {
       request['patient_id'] as String,
     );
     while (_invitationWrites.containsKey(scope)) {
-      await _invitationWrites[scope]!.future;
+      if (_ended) throw _accessEnded;
+      await _invitationWrites[scope]!.future.timeout(
+        timeout,
+        onTimeout: () => throw const RegistryFailure(
+          'The invitation is still pending. Refresh its status again.',
+        ),
+      );
     }
     if (request['action'] == 'status') {
       return call('portal_invitation', request);
     }
     final done = Completer<void>();
     _invitationWrites[scope] = done;
+    unawaited(
+      done.future.then<void>((_) {
+        _invitationWrites.remove(scope);
+      }),
+    );
     try {
-      return await call('portal_invitation', request);
+      return await _call('portal_invitation', request, invitationWrite: done);
     } finally {
-      _invitationWrites.remove(scope);
-      done.complete();
+      // Validation or a synchronous client failure can precede the POST.
+      if (!done.isCompleted) done.complete();
     }
   }
 
@@ -232,6 +243,13 @@ class RegistryApi {
     String operation,
     Map<String, dynamic> request, {
     String? idempotencyKey,
+  }) => _call(operation, request, idempotencyKey: idempotencyKey);
+
+  Future<Record> _call(
+    String operation,
+    Record request, {
+    String? idempotencyKey,
+    Completer<void>? invitationWrite,
   }) async {
     if (!RegExp(r'^[a-z_]+$').hasMatch(operation)) {
       throw ArgumentError('Invalid registry operation.');
@@ -252,7 +270,7 @@ class RegistryApi {
     final http.Response response;
     var timedOut = false;
     try {
-      response = await _client
+      final pending = _client
           .post(
             route,
             headers: {
@@ -273,8 +291,14 @@ class RegistryApi {
               }
             }
             return reply;
-          })
-          .timeout(timeout);
+          });
+      // A UI timeout does not cancel the POST. Keep this patient's next
+      // read behind the transport, including a late denial or client error.
+      // The caller handles the error. Waiters need only the settlement.
+      invitationWrite?.complete(
+        pending.then<void>((_) {}, onError: (Object _) {}),
+      );
+      response = await pending.timeout(timeout);
     } on TimeoutException {
       timedOut = true;
       if (_ended) throw _accessEnded;

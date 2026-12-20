@@ -268,6 +268,80 @@ void main() {
     expect(find.text('Invitation · sent'), findsNothing);
   });
 
+  testWidgets('Back waits past the UI timeout for a late successful revoke', (
+    tester,
+  ) async {
+    final revoke = Completer<http.Response>();
+    final lookups = <String>[];
+    await search(tester, lookups, revoke: revoke);
+    await openRecord(tester, 'first');
+    await tester.tap(find.text('Revoke invitation'));
+    await tester.pump();
+    // Return halfway through the 20-second request deadline. The write
+    // times out before the search row's own bounded wait expires.
+    await tester.pump(const Duration(seconds: 10));
+    lookups.clear();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpAndSettle();
+    expect(lookups, isEmpty);
+    expect(find.text('Invitation · sent'), findsNothing);
+    revoke.complete(
+      reply({'available': true, 'revision': 'new', 'state': 'stopped'}),
+    );
+    await tester.pumpAndSettle();
+    expect(lookups, ['first']);
+    expect(find.text('Invitation · stopped'), findsOneWidget);
+    expect(find.text('Revoke invitation'), findsNothing);
+  });
+
+  testWidgets('a pending invitation bounds refresh and frees on client error', (
+    tester,
+  ) async {
+    final revoke = Completer<http.Response>();
+    final lookups = <String>[];
+    await search(tester, lookups, revoke: revoke);
+    await tester.tap(find.text('Revoke invitation'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pumpAndSettle();
+    lookups.clear();
+    await tester.tap(find.text('Refresh invitation status'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pumpAndSettle();
+    expect(lookups, isEmpty);
+    expect(find.text('Refresh invitation status'), findsOneWidget);
+    await openRecord(tester, 'second');
+    expect(lookups, ['second']);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    lookups.clear();
+    revoke.completeError(http.ClientException('connection interrupted'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Refresh invitation status'));
+    await tester.pumpAndSettle();
+    expect(lookups, ['first']);
+    expect(find.text('Invitation · stopped'), findsOneWidget);
+  });
+
+  testWidgets('a timed-out invitation denial still clears the workspace', (
+    tester,
+  ) async {
+    final revoke = Completer<http.Response>();
+    await search(tester, [], revoke: revoke);
+    await tester.tap(find.text('Revoke invitation'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 21));
+    await tester.pumpAndSettle();
+    expect(find.text('Refresh invitation status'), findsOneWidget);
+    revoke.complete(http.Response('', 403));
+    await tester.pumpAndSettle();
+    expect(find.text('Return home to sign in'), findsOneWidget);
+    expect(find.byType(PortalInvitation), findsNothing);
+  });
+
   for (final assisted in [false, true]) {
     final channel = assisted ? 'assisted' : 'email';
     testWidgets('scrolling preserves the $channel invitation until sent', (

@@ -197,6 +197,33 @@ class InstalledInvitations(TestCase):
                 owner.staff(STAFF, "a", "schedule")
             self.assertEqual(owner.staff(STAFF, "a", "assist")["id"], "a")
 
+    def test_stopped_delivery_refresh_offers_fresh_assistance_only_with_current_grant(self):
+        self.app.retain = Mock(side_effect=TimeoutError)
+        confirmed = self.attempt("dispatch", "email")
+        self.request("dispatch", confirmed)  # The original reply did not reach the view.
+        refreshed = self.request("status")
+        self.assertEqual(refreshed["state"], "stopped")
+        self.assertTrue(refreshed["assist"])
+        self.assertFalse(refreshed["held"])
+        self.assertIsNone(refreshed["masked"])
+        self.site.change("DELETE FROM grants WHERE actor=? AND capability='assist'", STAFF)
+        self.assertFalse(self.request("status")["assist"])
+        with self.assertRaises(ApiFault) as denied:
+            self.request("assist", refreshed)
+        self.assertEqual(denied.exception.status, 404)
+        self.site.change("INSERT INTO grants VALUES(?,'A','west','assist')", STAFF)
+        assisted = self.request("assist", self.request("status"))
+        self.assertEqual((assisted["state"], assisted["masked"]), ("preview", "In person"))
+        self.assertNotEqual(assisted["revision"], refreshed["revision"])
+        self.app.retain.assert_called_once()
+
+    def test_revoked_invitation_refresh_does_not_claim_delivery_failed(self):
+        self.request("revoke", self.dispatch())
+        refreshed = self.request("status")
+        self.assertEqual(refreshed["state"], "stopped")
+        self.assertFalse(refreshed["held"])
+        self.assertFalse(refreshed["revoke"])
+
     def test_disabled_dispatch_retires_only_the_displayed_attempt(self):
         earlier = self.request("confirm", self.preview())
         current = self.request("confirm", self.preview())

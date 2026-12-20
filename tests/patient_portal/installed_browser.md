@@ -123,6 +123,12 @@ receiver in the run. Preserve the existing storage and disclosure checks.
    its own controller for every request.
    Open the entry page and check the title, heading and exact sign-in link.
    Check HTTPS, no storage and no referrer on both entry and return.
+   The fixture sets the public registration in the site's
+   `open_practice_portal_keycloak` mapping. Its only fields are `origin`, `issuer` and `client`.
+   Each request resolves `PortalLogin.for_site(admit_user=...)` in the installed host.
+   The host supplies the private reader to `PortalEntry` and checks grants separately.
+   Register the exact callback above and the post-logout return to
+   `/api/method/open_practice.patient_portal.sign_in.entry` under this origin.
    The login adapter handles code exchange and session identity. Changing the configured client or callback requires a
    fresh sign-in. No default portal route or practice grant is installed.
    Set `bench --site registry.localhost set-config t026_keycloak 1 --parse`.
@@ -213,7 +219,9 @@ Keep signup closed and omit the test registrar callback. Enable the installed
 staff invitations on the worker and site, then set
 `open_practice_portal_native_staff` to integer 1 on the site. Use
 `T026_NATIVE_REGISTRARS=1` in the browser alongside the Keycloak and split
-client options. Keep patient sign-in off for both staff-only rows.
+client options. Keep patient sign-in off for both staff-only rows. These native registrar
+runs omit the patient client, its private file and the portal registration.
+The registrar signs in at the existing staff entry point.
 The test realm must support pushed authorization requests. Check the browser
 redirect has only the staff client ID and an opaque request reference.
 Verify the work email is prefilled at Keycloak. Record only the assertion

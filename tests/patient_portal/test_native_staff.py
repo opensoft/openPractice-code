@@ -45,6 +45,14 @@ class NativeStaffSite(TestCase):
                 self.site.conf["host_name"] = host
                 self.assertIsNone(self.origin())
 
+    def test_guest_only_site_registers_only_the_native_registrar(self):
+        clients = self.realm.make_clients(split=True, native_staff=True, staff_only=True)
+        self.assertEqual([c["clientId"] for c in clients], ["openpractice-t026-staff"])
+        self.assertEqual(clients[0]["redirectUris"],
+                         ["https://127.0.0.1:8443/api/method/open_practice.frappe_keycloak.callback"])
+        with self.assertRaises(ValueError):
+            self.realm.make_clients(split=True, staff_only=True)
+
     def test_native_staff_and_portal_use_distinct_clients_and_fixed_returns(self):
         portal, staff = self.realm.make_clients(split=True, native_staff=True)
         prefix = "https://127.0.0.1:8443/api/method/open_practice."

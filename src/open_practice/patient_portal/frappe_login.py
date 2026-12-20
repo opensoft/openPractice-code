@@ -15,6 +15,7 @@ import frappe
 
 from open_practice import frappe_keycloak as oidc
 
+from .frappe_site import PORTAL_CALLBACK
 from .identity import Keycloak, Principal
 from .workflows import require
 
@@ -31,6 +32,21 @@ class PortalLogin:
     origin: str
     callback: str
     admit_user: Callable[[str], bool] | None = field(default=None, repr=False)
+
+    @classmethod
+    def for_site(cls, *, admit_user: Callable[[str], bool]):
+        """Read the current site's public registration each time. The host supplies proof and grants."""
+        settings = frappe.conf.get("open_practice_portal_keycloak")
+        if (frappe.conf.get("open_practice_portal_sign_in") != 1 or not callable(admit_user)
+                or not isinstance(settings, dict) or set(settings) != {"origin", "issuer", "client"}
+                or not all(isinstance(v, str) and v and not any(c.isspace() for c in v)
+                           for v in settings.values())):
+            raise frappe.DoesNotExistError
+        try:
+            provider = Keycloak(settings["issuer"], settings["client"])
+            return cls(provider, settings["origin"], PORTAL_CALLBACK, admit_user=admit_user)
+        except ValueError:
+            raise frappe.DoesNotExistError from None
 
     def _check_entry(self, user):
         """A site can restrict this client to specific linked accounts. No practice rights are implied."""

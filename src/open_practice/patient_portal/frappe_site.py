@@ -5,6 +5,9 @@ from importlib import import_module
 import frappe
 
 
+PORTAL_CALLBACK = "/api/method/open_practice.patient_portal.sign_in.callback"
+
+
 def site_binding(setting):
     if frappe.conf.get(setting) != 1 or not frappe.request.is_secure:
         raise frappe.DoesNotExistError

@@ -73,6 +73,59 @@ class FrappePortalLogin(TestCase):
     def finish(self, state, *, host=None, error=None):
         return (host or self.host).complete(state, "synthetic", error, read_secret=self.secret)
 
+    def site_login(self, **settings):
+        self.site.DoesNotExistError = LookupError
+        self.site.conf = {"open_practice_portal_sign_in": 1, "open_practice_portal_keycloak": dict(
+            origin=self.host.origin, issuer=self.provider.issuer, client=self.provider.client)}
+        self.site.conf["open_practice_portal_keycloak"].update(settings)
+        return login.PortalLogin.for_site(admit_user=lambda user: user == self.user)
+
+    def test_one_worker_uses_each_sites_origin_issuer_client_and_fixed_return(self):
+        first = self.site_login()
+        other = self.site_login(origin="https://second.test", issuer="https://id.test/realms/second",
+                                client="second-portal")
+        self.assertEqual(first.provider, self.provider)
+        self.assertEqual(first.origin, self.host.origin)
+        self.assertEqual(other.provider, Keycloak("https://id.test/realms/second", "second-portal"))
+        self.site.request.host = "second.test"
+        redirect = urlsplit(other.begin())
+        self.assertEqual(redirect.netloc, "id.test")
+        self.assertEqual(parse_qs(redirect.query)["redirect_uri"],
+                         ["https://second.test/api/method/open_practice.patient_portal.sign_in.callback"])
+        with self.assertRaises(Held):
+            first.begin()
+
+    def test_site_change_requires_a_new_flow_and_a_new_session(self):
+        self.host = self.site_login()
+        state = self.start()
+        with self.assertRaises(Held):
+            self.finish(state, host=self.site_login(client="other"))
+        self.secret.assert_not_called()
+        self.finish(state, host=self.site_login())
+        for other in (self.site_login(client="other"), self.site_login(issuer="https://id.test/realms/new")):
+            with self.assertRaises(Held):
+                other.current(self.user)
+        self.assertEqual(self.site_login().current(self.user), self.person)
+
+    def test_unconfigured_portal_never_inherits_staff_or_previous_registration(self):
+        self.site_login()
+        for config in (None, {}, True, {"origin": self.host.origin}):
+            self.site.conf["open_practice_portal_keycloak"] = config
+            self.site.conf["open_practice_keycloak_client"] = "staff"
+            with self.assertRaises(LookupError):
+                login.PortalLogin.for_site(admit_user=lambda _: True)
+        for fields in (dict(origin="http://site.test"), dict(issuer=""), dict(client=17),
+                       dict(client="  "), dict(secret="fixture"), dict(callback="/another")):
+            with self.subTest(fields=fields), self.assertRaises(LookupError):
+                self.site_login(**fields)
+        self.site_login()
+        with self.assertRaises(LookupError):
+            login.PortalLogin.for_site(admit_user=None)
+        self.site.conf["open_practice_portal_sign_in"] = 0
+        with self.assertRaises(LookupError):
+            login.PortalLogin.for_site(admit_user=lambda _: True)
+        self.secret.assert_not_called()
+
     def test_only_identity_is_established_and_repeat_sign_in_keeps_it(self):
         self.assertEqual(self.finish(self.start()), self.person)
         self.assertEqual(self.host.current(self.user), self.person)

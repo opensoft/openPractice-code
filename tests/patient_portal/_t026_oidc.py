@@ -7,16 +7,9 @@ import frappe
 import t026_store
 from open_practice.patient_portal.frappe_entry import PortalEntry
 from open_practice.patient_portal.frappe_login import PortalLogin
-from open_practice.patient_portal.identity import Keycloak
-from open_practice.patient_portal.sign_in import CALLBACK
 from open_practice.patient_portal.workflows import require
 
 
-ISSUER = ("https://keycloak.test:9444/realms/portal-test" if frappe.conf.get("t026_native_staff") == 1
-          else "https://localhost:9444/realms/portal-test")
-CLIENT = "openpractice-t026"
-ORIGIN = "https://127.0.0.1:8443"
-IDP = Keycloak(ISSUER, CLIENT)
 SECRET = Path("/tmp/t026-client")
 FACILITY = "synthetic.facility@registry.test"
 
@@ -35,7 +28,8 @@ def admits_portal(user):
     return not split_clients() or portal_user(user)
 
 
-LOGIN = PortalLogin(IDP, ORIGIN, CALLBACK, admit_user=admits_portal)
+def login():
+    return PortalLogin.for_site(admit_user=admits_portal)
 
 
 def check():
@@ -53,8 +47,8 @@ def principal(user):
             return current_native_staff(user)
         from t026_host import _t026_staff_oidc
 
-        return _t026_staff_oidc.LOGIN.current(user)
-    return LOGIN.current(user)
+        return _t026_staff_oidc.login().current(user)
+    return login().current(user)
 
 
 def prepare_view(person):
@@ -76,7 +70,7 @@ def controller():
     from t026_host import _t026 as portal
 
     check()
-    return PortalEntry(LOGIN, portal.PATH, SECRET.read_text, prepare_view)
+    return PortalEntry(login(), portal.PATH, SECRET.read_text, prepare_view)
 
 
 def screen_controller():

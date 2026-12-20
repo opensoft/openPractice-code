@@ -9,10 +9,7 @@ import os
 
 import frappe
 
-from open_practice.patient_portal.frappe_site import site_binding
-
-
-CALLBACK = "/api/method/open_practice.patient_portal.sign_in.callback"
+from open_practice.patient_portal.frappe_site import PORTAL_CALLBACK as CALLBACK, site_binding
 
 
 def _controller():

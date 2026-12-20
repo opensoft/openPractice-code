@@ -232,7 +232,8 @@ def scope(api, *, fields=None):
         from t026_host import portal_site
 
         principal = portal_site.principal(user)
-        api.keycloak = portal_site.IDP
+        if portal_site.portal_user(user):
+            api.keycloak = portal_site.login().provider
         if user == portal_site.FACILITY:
             require(frappe.request.method == "GET" and not fields)
             return Context("facility", identity=principal)

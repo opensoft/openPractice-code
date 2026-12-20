@@ -1,5 +1,5 @@
 name: T028 isolated patient and guest review
-run-name: T028 isolated review of code f395e37 and spec f33ae15
+run-name: T028 isolated review of code f395e37 and spec 7ad9e84
 
 on:
   push:
@@ -30,13 +30,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: opensoft/openPractice-spec
-          ref: f33ae15ba3d04de8ccf57e3e6549bf7c2cb625a7
+          ref: 7ad9e84dfd97d7c41ea0e91046fa13bac2ffdc54
           path: .t028-spec
           persist-credentials: false
       - name: Verify immutable code and specification checkouts
         run: |
           test "$(git rev-parse HEAD)" = 'f395e37c37b36f04a361a4382d242acbfbf358e4'
-          test "$(git -C .t028-spec rev-parse HEAD)" = 'f33ae15ba3d04de8ccf57e3e6549bf7c2cb625a7'
+          test "$(git -C .t028-spec rev-parse HEAD)" = '7ad9e84dfd97d7c41ea0e91046fa13bac2ffdc54'
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: 24

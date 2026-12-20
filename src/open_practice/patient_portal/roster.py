@@ -5,7 +5,7 @@ planning. Facility callers use residents and require_resident on every request.
 Neither a service period nor a roster grant permits scheduling or payment.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Callable
@@ -37,6 +37,12 @@ class ServicePeriod:
             if self.end <= self.start:
                 raise ValueError("A service period must have positive duration.")
 
+    def ending_at(self, at: datetime) -> "ServicePeriod":
+        end = _instant(at)
+        if self.end is not None and end > self.end:
+            raise ValueError("The new end falls after the approved service period.")
+        return ServicePeriod(self.practice, self.organization, self.site, self.resident, self.start, end)
+
     def contains(self, at: datetime) -> bool:
         return self.start <= at and (self.end is None or at < self.end)
 
@@ -62,15 +68,13 @@ class FacilityRoster:
         """Move the remaining interval without extending a scheduled discharge."""
         if (organization, site) == (period.organization, period.site):
             raise ValueError("A transfer requires a different destination.")
-        previous = replace(period, end=at)
-        destination = replace(period, organization=organization, site=site, start=at)
+        previous = period.ending_at(at)
+        destination = ServicePeriod(period.practice, organization, site, period.resident, at, period.end)
         self._record(event_id, period, (previous, destination))
         return destination
 
     def discharge(self, event_id: str, period: ServicePeriod, *, at: datetime) -> ServicePeriod:
-        closed = replace(period, end=_instant(at))
-        if period.end is not None and closed.end > period.end:
-            raise ValueError("A discharge cannot extend service.")
+        closed = period.ending_at(at)
         self._record(event_id, period, (closed,))
         return closed
 

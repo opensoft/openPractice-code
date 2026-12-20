@@ -250,10 +250,14 @@ def planner(lab):
     return lead + itinerary + exercises(lab)
 
 
+def panel(heading, content):
+    return f"<section><h2>{heading}</h2>{content}</section>"
+
+
 def exercises(lab):
-    panels = ('<section><h2>Two clinicians, one facility</h2>'
-              '<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>'
-              + button("Compare clinicians", "team", "secondary") + '</section>')
+    panels = panel("Two clinicians, one facility",
+                   "<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>"
+                   + button("Compare clinicians", "team", "secondary"))
     if "review" in lab.access("staff").operations:
         if lab.transferred:
             message = "Resident A4 has moved to Oak Terrace."
@@ -265,7 +269,7 @@ def exercises(lab):
             message = ("Move Resident A4 from Willow Court to Oak Terrace. "
                        "Existing requests stay with the practice for review.")
             action = button("Simulate transfer", "transfer", "secondary")
-        panels += f'<section><h2>Practice review</h2><div>{message}</div>{action}</section>'
+        panels += panel("Practice review", f"<div>{message}</div>{action}")
     return grid(panels)
 
 
@@ -280,7 +284,7 @@ def team(lab):
     for provider, capacity in result.capacity.items():
         visits = sorted((a for a in result.assignments if a.provider == provider), key=lambda a: a.start)
         rows = "".join(line(a.id, f"{time(a.start)} – {time(a.end)}") for a in visits)
-        cards += f'<section><h2>{provider}</h2><p>{capacity} usable minutes</p>{rows}</section>'
+        cards += panel(provider, f"<p>{capacity} usable minutes</p>{rows}")
     pending = "".join(line(ref, reason) for ref, reason in result.pending.items())
     return (title("Practice staff · Separate example", f"{len(result.assignments)} of 9 visits fit", overview)
             + '<p>Each clinician reserves 60 minutes for travel and setup. Six visits take 15 minutes '

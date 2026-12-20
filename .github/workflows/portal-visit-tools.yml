@@ -80,11 +80,13 @@ jobs:
           "$sdk/bin/flutter" analyze --no-pub
           "$sdk/bin/flutter" test --no-pub
           "$sdk/bin/flutter" build web --release --no-pub --no-web-resources-cdn --target tool/browser_fixture.dart
-      - name: Verify visit tools and synthetic portal journeys in Chromium
+      - name: Verify Flutter visit tools and rounds in Chromium
         run: |
           python3 -m venv "$RUNNER_TEMP/portal-browser"
           python="$RUNNER_TEMP/portal-browser/bin/python"
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
-          "$python" -m playwright install --with-deps chromium
+          "$python" -m playwright install --with-deps chromium firefox
           "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web
           "$python" apps/rounds_lab/browser_check.py
+      - name: Test patient and guest journeys with keyboard and touch in Chromium and Firefox
+        run: '"$RUNNER_TEMP/portal-browser/bin/python" tests/patient_portal/browser_acceptance.py'

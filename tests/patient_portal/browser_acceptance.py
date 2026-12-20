@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -140,18 +141,40 @@ def check_focus_ring(page):
 
 def check(browser, site, touch):
     metrics = dict(approved=0, refused=0, closed=0)
-    def click(page, label, scope=None):
+
+    def activate(page, control, *, key="Enter"):
+        if touch:
+            control.tap()
+            return
+        # Follow the real tab order, including when returning from a download.
+        stops = page.locator("a[href], button, input:not([type=hidden])")
+        limit = stops.count() + 2  # Allow a trip through the browser chrome.
+        for _ in range(limit):
+            if control.evaluate("el => el === document.activeElement"):
+                break
+            page.keyboard.press("Tab")
+        expect(control).to_be_focused()
+        check_focus_ring(page)
+        if key:
+            page.keyboard.press(key)
+
+    def enter(page, label, value):
+        field = page.get_by_label(label)
+        activate(page, field, key=None)
+        expect(field).to_be_focused()
+        if touch:
+            page.keyboard.insert_text(value)
+        else:
+            page.keyboard.type(value)
+        assert field.input_value() == value
+
+    def click(page, label, scope=None, *, expected=200):
         btn = (scope or page).get_by_role("button", name=label, exact=True)
         with page.expect_navigation(wait_until="domcontentloaded") as nav:
-            if touch:
-                btn.tap()
-            else:
-                btn.focus()
-                page.keyboard.press("Enter")
-        assert nav.value.status in (200, 403), (label, nav.value.status)
+            activate(page, btn)
+        assert nav.value.status == expected, (label, nav.value.status)
         assert nav.value.headers.get("cache-control") == "private, no-store"
         assert nav.value.headers.get("referrer-policy") == "same-origin"
-        return nav.value.status
 
     def alice():
         return staff.locator("section").filter(has_text="Alice Test")
@@ -161,7 +184,7 @@ def check(browser, site, touch):
 
     def download(label, expected):
         with patient.expect_download() as result:
-            patient.get_by_role("button", name=label).click()
+            activate(patient, patient.get_by_role("button", name=label, exact=True))
         attachment = result.value
         assert attachment.suggested_filename in ("document.txt", "appointment.ics")
         content = Path(attachment.path()).read_bytes()
@@ -188,17 +211,19 @@ def check(browser, site, touch):
         secret = site.sent[-1][2]
         assert old != secret
         click(patient, "Sign in with Keycloak")
-        patient.get_by_label("Invitation").fill(old)
-        assert click(patient, "Present invitation") == 403
+        enter(patient, "Invitation", old)
+        click(patient, "Present invitation", expected=403)
         patient.goto(patient.url)
-        patient.get_by_label("Invitation").fill(secret)
+        enter(patient, "Invitation", secret)
         click(patient, "Present invitation")
         status(patient, "Awaiting identity verification")
         expect(patient.get_by_text("My balance")).to_have_count(0)
         ticket = patient.locator("output").inner_text()
         click(staff, "Patient details", alice())
-        staff.get_by_label("Verification reference").fill(ticket)
-        staff.get_by_label("Identity verified in person").check()
+        enter(staff, "Verification reference", ticket)
+        verified = staff.get_by_label("Identity verified in person")
+        activate(staff, verified, key="Space")
+        expect(verified).to_be_checked()
         click(staff, "Activate access")
         status(staff, "Access activated")
         click(patient, "Open my record")
@@ -239,15 +264,15 @@ def check(browser, site, touch):
         click(staff, "Send payment link")
         payment_code = site.sent[-1][2]
         site.change("UPDATE practices SET enabled=0 WHERE id='A'")
-        assert click(patient, "Refresh my record") == 403
+        click(patient, "Refresh my record", expected=403)
         expect(patient.get_by_text("USD 12.75", exact=False)).to_have_count(0)
         visit_ctx, pay_ctx = Context("guest"), Context("guest")
         visit = open_as(visit_ctx)
         pay = open_as(pay_ctx)
-        visit.get_by_label("Visit link").fill(payment_code)
-        assert click(visit, "See arrival instructions") == 403
+        enter(visit, "Visit link", payment_code)
+        click(visit, "See arrival instructions", expected=403)
         visit.goto(visit.url)
-        visit.get_by_label("Visit link").fill(visit_code)
+        enter(visit, "Visit link", visit_code)
         click(visit, "See arrival instructions")
         expect(visit.get_by_text("USD", exact=False)).to_have_count(0)
         click(visit, "Acknowledge")
@@ -256,7 +281,7 @@ def check(browser, site, touch):
         click(staff, "Record assisted acknowledgment")
         status(staff, "Acknowledged")
         assert site.count("acknowledgments") == 1
-        pay.get_by_label("Payment link").fill(payment_code)
+        enter(pay, "Payment link", payment_code)
         click(pay, "View permitted amount")
         expect(pay.get_by_text("USD 12.75", exact=False)).to_be_visible()
         expect(pay.get_by_text("Bring your ID", exact=False)).to_have_count(0)
@@ -276,13 +301,13 @@ def check(browser, site, touch):
         assert not pay_ctx.epoch and not visit_ctx.epoch and site.count("access") == 1
         click(staff, "Patient details", alice())
         click(staff, "Revoke visit link")
-        assert click(visit, "Refresh") == 403
+        click(visit, "Refresh", expected=403)
         site.change("UPDATE practices SET enabled=1 WHERE id='A'")
         assert patient.goto(patient.url).ok
         download("Download Receipt", b"Paid USD 12.75")
         click(staff, "Patient details", alice())
         click(staff, "Revoke access")
-        assert click(patient, "Refresh my record") == 403
+        click(patient, "Refresh my record", expected=403)
         assert site.count("access") == 0
         metrics.update(posted=site.count("paid"), receipts=site.count("documents")-3,
                        completed=site.count("acknowledgments"), audits=site.count("audit"))
@@ -326,7 +351,7 @@ def guest_only(browser, site, touch):
         if not touch:
             check_focus_ring(page)
         if touch:
-            field.fill(code)
+            page.keyboard.insert_text(code)
         else:
             page.keyboard.type(code)
         assert field.input_value() == code
@@ -415,7 +440,15 @@ def guest_only(browser, site, touch):
     metrics.update(accounts=0, invitations=0, disabled=True, posted=1, acknowledgment=1)
     return metrics
 
+
 if __name__ == "__main__":
+    # Missing zone data would otherwise look like a refused appointment read.
+    try:
+        for zone in ("America/Denver", "UTC"):
+            ZoneInfo(zone)
+    except ZoneInfoNotFoundError as exc:
+        raise SystemExit("The portal browser tests require IANA time zones. Install tzdata.") from exc
+
     results = {}
     with sync_playwright() as engine:
         for name in ("chromium", "firefox"):

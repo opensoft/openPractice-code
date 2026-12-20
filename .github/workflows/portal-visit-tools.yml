@@ -7,6 +7,8 @@ on:
       - 'apps/rounds_lab/**'
       - 'src/open_practice/group_scheduling.py'
       - 'src/open_practice/rounds_simulator.py'
+      - 'src/open_practice/parallel_rounds.py'
+      - 'src/open_practice/tests/test_parallel_rounds.py'
       - 'src/open_practice/tests/test_rounds_simulator.py'
       - 'tests/test_group_scheduling.py'
       - 'src/open_practice/patient_portal/**'
@@ -40,7 +42,7 @@ jobs:
           "$PORTAL_PYTHON" --version
           "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
-          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
       - name: Test and build the Flutter browser fixture
         run: |

@@ -19,6 +19,7 @@ class PortalScreenTests(TestCase):
         )
         self.site = Mock(request=self.request, conf={"open_practice_portal_screen": 1}, session=Mock(user="Guest"))
         self.site.DoesNotExistError = LookupError
+        self.site.get_installed_apps.return_value = ["frappe", "open_practice"]
         self.site.whitelist.side_effect = lambda **kwargs: lambda fn: fn
         self.host = Mock()
         self.owner = Mock()

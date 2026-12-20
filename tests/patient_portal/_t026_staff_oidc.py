@@ -4,7 +4,7 @@ from pathlib import Path
 
 import frappe
 
-from open_practice import portal_site as portal
+from t026_host import portal_site as portal
 from open_practice.patient_portal.frappe_entry import PortalEntry
 from open_practice.patient_portal.frappe_login import PortalLogin
 from open_practice.patient_portal.identity import Keycloak
@@ -12,7 +12,7 @@ from open_practice.patient_portal.workflows import require
 
 
 def admits_registrar(user):
-    from open_practice._t026 import fixture
+    from t026_host._t026 import fixture
 
     return portal.split_clients() and user in (
         fixture.bench.REGISTRAR, fixture.bench.RACE_REGISTRAR, "synthetic.other-registrar@registry.test",
@@ -20,11 +20,11 @@ def admits_registrar(user):
 
 
 LOGIN = PortalLogin(Keycloak(portal.ISSUER, "openpractice-t026-staff"), portal.ORIGIN,
-                    "/api/method/open_practice._t026_staff_oidc.callback", admit_user=admits_registrar)
+                    "/api/method/t026_host._t026_staff_oidc.callback", admit_user=admits_registrar)
 
 
 def controller():
-    from open_practice import _t026
+    from t026_host import _t026
 
     portal.check()
     require(portal.split_clients())

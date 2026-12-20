@@ -25,13 +25,17 @@ SMS = "+13035550164"
 sent = []
 
 
-def connect():
+def connect(*, portal_host=False):
     if not __debug__ or bench.SITE != "registry.localhost":
         raise RuntimeError("Use the disposable registry bench with assertions enabled")
     frappe.init(site=bench.SITE, sites_path=str(Path.cwd()))
     frappe.connect()
     bench.require_disposable_site(frappe)
-    assert set(frappe.get_installed_apps()) == {"frappe", "open_practice"}
+    expected = {"frappe", "open_practice"}
+    if portal_host:
+        assert frappe.conf.get("open_practice_portal_host_app") == "t026_host"
+        expected.add("t026_host")
+    assert set(frappe.get_installed_apps()) == expected
     return t026_store.Connection(A)
 
 

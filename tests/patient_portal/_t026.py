@@ -229,7 +229,7 @@ def scope(api, *, fields=None):
     user = frappe.session.user
     principal = None
     if user != "Guest" and frappe.conf.get("t026_keycloak") == 1:
-        from open_practice import portal_site
+        from t026_host import portal_site
 
         principal = portal_site.principal(user)
         api.keycloak = portal_site.IDP
@@ -334,7 +334,7 @@ def stop_withdrawn_attempt(api, action, *, fields):
 def invitation_controller():
     def principal():
         if frappe.conf.get("t026_keycloak") == 1:
-            from open_practice import portal_site
+            from t026_host import portal_site
 
             return portal_site.principal(frappe.session.user)
         # Only the disposable bench can substitute its local test identity.

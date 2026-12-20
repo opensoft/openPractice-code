@@ -26,7 +26,7 @@ def split_clients():
 
 
 def portal_user(user):
-    from open_practice import _t026
+    from t026_host import _t026
 
     return user in (_t026.PATIENT, _t026.SHARED, FACILITY)
 
@@ -51,14 +51,14 @@ def principal(user):
             from open_practice.patient_portal.frappe_login import current_native_staff
 
             return current_native_staff(user)
-        from open_practice import _t026_staff_oidc
+        from t026_host import _t026_staff_oidc
 
         return _t026_staff_oidc.LOGIN.current(user)
     return LOGIN.current(user)
 
 
 def prepare_view(person):
-    from open_practice import _t026 as portal
+    from t026_host import _t026 as portal
 
     if frappe.session.user in (portal.PATIENT, portal.SHARED):
         view = portal.opaque()
@@ -73,20 +73,20 @@ def prepare_view(person):
 
 
 def controller():
-    from open_practice import _t026 as portal
+    from t026_host import _t026 as portal
 
     check()
     return PortalEntry(LOGIN, portal.PATH, SECRET.read_text, prepare_view)
 
 
 def screen_controller():
-    from open_practice import _t026
+    from t026_host import _t026
 
     return _t026.screen_controller()
 
 
 def invitation_controller():
-    from open_practice import _t026
+    from t026_host import _t026
 
     check()
     return _t026.invitation_controller()

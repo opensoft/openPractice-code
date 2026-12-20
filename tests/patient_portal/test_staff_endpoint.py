@@ -15,6 +15,7 @@ class StaffInvitationEndpoint(TestCase):
         self.frappe = Mock(conf={"open_practice_portal_invitations": 1}, request=request)
         self.frappe.whitelist.side_effect = lambda **options: lambda f: f
         self.frappe.DoesNotExistError = LookupError
+        self.frappe.get_installed_apps.return_value = ["frappe", "open_practice"]
         self.frappe.PermissionError = PermissionError
         self.v1 = Mock()
         self.host = Mock()

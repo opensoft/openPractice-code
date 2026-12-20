@@ -40,7 +40,7 @@ NATIVE_STAFF = sys.argv[1:] == ["--native-staff"]
 NATIVE_REGISTRARS = os.environ.get("T026_NATIVE_REGISTRARS") == "1"
 KEYCLOAK_SITE = "https://keycloak.test:9444" if NATIVE_STAFF or NATIVE_REGISTRARS else "https://localhost:9444"
 LOGIN = ORIGIN + "/api/method/open_practice.patient_portal.sign_in."
-STAFF_LOGIN = ORIGIN + "/api/method/open_practice._t026_staff_oidc."
+STAFF_LOGIN = ORIGIN + "/api/method/t026_host._t026_staff_oidc."
 SPLIT = os.environ.get("T026_SPLIT_CLIENTS") == "1"
 client_returns = Counter()
 identities = {}

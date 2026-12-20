@@ -21,6 +21,7 @@ class PortalRoutes(TestCase):
             return decorate
 
         self.site = SimpleNamespace(
+            get_installed_apps=Mock(return_value=["frappe", "open_practice"]),
             conf={"open_practice_portal_sign_in": 1}, whitelist=register,
             request=SimpleNamespace(is_secure=True, host="practice.test:8443"),
             DoesNotExistError=LookupError,
@@ -84,3 +85,39 @@ class PortalRoutes(TestCase):
         with self.assertRaises(LookupError):
             module["callback"]()
         self.controller.callback.assert_not_called()
+
+    def test_worker_selects_only_the_current_sites_installed_host(self):
+        routes = self.load()
+        other = Mock()
+        other.controller.return_value.login = self.controller.login
+        self.site.get_installed_apps.return_value.append("practice_host")
+        with patch.dict("sys.modules", {"practice_host.portal_site": other}):
+            self.site.conf["open_practice_portal_host_app"] = "practice_host"
+            self.assertIs(routes["entry"](), other.controller.return_value.entry.return_value)
+            self.site.get_installed_apps.assert_called_once_with(_ensure_on_bench=True)
+            self.site.get_installed_apps.return_value.remove("practice_host")
+            with self.assertRaises(LookupError):
+                routes["entry"]()
+            self.host.controller.assert_not_called()
+            del self.site.conf["open_practice_portal_host_app"]
+            self.assertIs(routes["entry"](), self.controller.entry.return_value)
+        other.controller.assert_called_once_with()
+        self.host.controller.assert_called_once_with()
+
+    def test_unavailable_or_malformed_host_never_uses_the_bundled_controller(self):
+        routes = self.load()
+        self.site.get_installed_apps.return_value.append("practice_host")
+        with patch.dict("sys.modules", {"practice_host.portal_site": None}):
+            for name in ("practice_host", "absent", "a.b", " ", None, 1, ["practice_host"]):
+                with self.subTest(name=name), self.assertRaises(LookupError):
+                    self.site.conf["open_practice_portal_host_app"] = name
+                    routes["entry"]()
+        self.host.controller.assert_not_called()
+
+    def test_a_broken_dependency_is_reported_to_frappe(self):
+        routes = self.load()
+        error = ModuleNotFoundError(name="site_dependency")
+        with patch("open_practice.patient_portal.frappe_site.import_module", side_effect=error):
+            with self.assertRaises(ModuleNotFoundError) as caught:
+                routes["begin"]()
+        self.assertIs(caught.exception, error)

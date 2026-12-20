@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-import open_practice
 from open_practice.patient_portal.workflows import Held, digest, opaque
 from open_practice.registry import patients, privacy, transport
 from open_practice.registry.context import RegistryAccessDenied, RegistryActor
@@ -56,7 +55,7 @@ class InstalledInvitations(TestCase):
         }):
             self.app = load("_t026")
             from open_practice.patient_portal import staff
-            with patch.object(open_practice, "_t026", self.app, create=True):
+            with patch.dict("sys.modules", {"t026_host": SimpleNamespace(_t026=self.app)}):
                 self.control = load("t026_control")
         # The shared web module may already be loaded by a different fixture.
         self.enterContext(patch.object(self.app.web, "frappe", frappe))
@@ -105,7 +104,7 @@ class InstalledInvitations(TestCase):
 
     def keycloak(self, *identities):
         oidc = SimpleNamespace(principal=Mock(side_effect=identities))
-        self.enterContext(patch.object(open_practice, "portal_site", oidc, create=True))
+        self.enterContext(patch.dict("sys.modules", {"t026_host": SimpleNamespace(portal_site=oidc)}))
         self.app.frappe.conf.get.return_value = 1
         return oidc
 

@@ -50,6 +50,7 @@ jobs:
           "$PORTAL_PYTHON" --version
           "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_calendar.py -v
           "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_accounts.py -v
+          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_enrollment.py -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v

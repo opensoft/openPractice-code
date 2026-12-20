@@ -11,7 +11,7 @@ from cryptography.fernet import Fernet, InvalidToken
 import frappe
 import installed_recovery as f
 import t026_store
-from open_practice import _t026 as app
+from t026_host import _t026 as app
 from open_practice.registry import guarantors
 
 
@@ -53,7 +53,7 @@ def revise_bill():
 
 def verified_actor(account):
     if frappe.conf.get("t026_keycloak") == 1:
-        from open_practice import portal_site
+        from t026_host import portal_site
 
         return portal_site.IDP._verified_subject(test_subjects[account]).actor
     subject = "test-person" if account == app.PATIENT else "second-person"
@@ -72,7 +72,8 @@ def seed(account_free, *, claim=False, household=False):
             f.bench.seed_user(frappe, account, password)
     if use_keycloak:
         from pathlib import Path
-        from open_practice import portal_site, frappe_keycloak
+        from open_practice import frappe_keycloak
+        from t026_host import portal_site
 
         # Even on a site with no patient accounts the link issuer is a signed-in registrar.
         expected = {f.bench.REGISTRAR}
@@ -334,7 +335,7 @@ def verified_disclosures(state, business):
                 second[action] += 1
             assert action in ("portal_record", "portal_statement", "portal_receipt", "portal_calendar")
         elif role == "portal_facility":
-            from open_practice import portal_site
+            from t026_host import portal_site
 
             assert action == "portal_facility_roster"
             assert actor == app.digest("membership:" + verified_actor(portal_site.FACILITY))
@@ -670,7 +671,7 @@ def control(action, state):
         f.db.commit()
         return True
     if action in ("grant-facility", "withdraw-facility"):
-        from open_practice import portal_site
+        from t026_host import portal_site
 
         assert frappe.conf.get("t026_keycloak") == 1 and not state["account_free"]
         f.db.lock()
@@ -821,7 +822,7 @@ def control(action, state):
 
 
 def serve():
-    f.db = f.connect()
+    f.db = f.connect(portal_host=True)
     state = {"account_free": sys.argv[1:] in (["--account-free"], ["--contact-window"]),
              "household": sys.argv[1:] == ["--household"],
              "claim": sys.argv[1:] == ["--claim-rehearsal"],

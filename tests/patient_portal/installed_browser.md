@@ -39,10 +39,14 @@ tablespace check in the disposable registry harness.
    `registry_bench_acceptance` enabled only on `registry.localhost`. Use the
    bench helper already copied as `/tmp/registry_bench_acceptance.py`.
 2. In the bench container copy `installed_recovery.py`, `t026_store.py` and
-   `t026_control.py` from this folder to `/tmp/`. Copy `_t026.py` beside the
-   installed app's `open_practice/__init__.py` in the temporary container.
-   Copy `_t026_oidc.py` as `open_practice/portal_site.py` for the site
-   binding in all modes. The app supplies the portal and guest screen at
+   `t026_control.py` from this folder to `/tmp/`. After any companion site
+   setup and before starting workers, run `bash t026_host.sh "$bench"`
+   from this folder. This installs a separate test app for this site and
+   sets `open_practice_portal_host_app` to `t026_host`. The script confirms
+   the site manifest and checks that the openPractice package contains no
+   test binding. Use the option below only for the separate registrar
+   comparison. Keep this synthetic app off shared and live sites.
+   The app supplies the portal and guest screen at
    `/api/method/open_practice.patient_portal.web.screen`. To mount it on
    this disposable bench, set `OPEN_PRACTICE_PORTAL_SCREEN=1` on the
    web worker and run
@@ -154,8 +158,8 @@ The default isolated journeys use one client. To compare two clients,
 keep the same synthetic users, practice grants and journeys, and start
 with a new disposable site. Use the following changes together.
 
-1. Copy `_t026_staff_oidc.py` alongside `portal_site.py` in the private
-   test container. Before launching the worker, run
+1. Use `bash t026_host.sh "$bench" --staff-comparison` in place of the
+   regular test app install to include the extra registrar callback. Before launching the worker, run
    `bench --site registry.localhost set-config t026_split_clients 1 --parse`.
 2. Add `-e T026_SPLIT_CLIENTS=1` alongside `-e T026_KEYCLOAK=1`
    when creating the browser container.

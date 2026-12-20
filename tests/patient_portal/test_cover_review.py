@@ -39,6 +39,86 @@ class CoverReviewTests(TestCase):
     def resolve(self, token):
         return self.review.resolve(self.session, self.selection, token, "proposal", self.visits)
 
+    def split_day(self):
+        visits = [self.first, self.second]
+        for resident in ("A1", "A2"):
+            start = visits[-1].end
+            visits.append(replace(self.first, resident=resident, provider="relief",
+                                  start=start, end=start + self.duration))
+        return tuple(visits)
+
+    def prepare_split(self, visits):
+        return self.review.prepare(self.session, self.selection, "proposal", visits, allow_split=True)
+
+    def resolve_split(self, token, visits):
+        return self.review.resolve(self.session, self.selection, token, "proposal", visits,
+                                   allow_split=True)
+
+    def test_split_requires_explicit_review_on_both_calls(self):
+        self.visits = self.split_day()
+        with self.assertRaises(ValueError):
+            self.prepare()
+        token = self.prepare_split(self.visits)
+        self.assertEqual(self.resolve_split(token, self.visits), self.visits)
+        with self.assertRaises(ValueError):
+            self.resolve(token)
+        with self.assertRaises(PermissionError):
+            self.resolve_split(token, self.visits)
+        with self.assertRaises(ValueError):
+            self.review.prepare(self.session, self.selection, "proposal", self.visits, allow_split=1)
+
+    def test_split_requires_two_ordered_provider_runs_on_one_day(self):
+        a, b, c, d = self.split_day()
+        with self.assertRaises(ValueError):
+            self.prepare_split((a, b))
+        for invalid in (replace(d, provider=a.provider), replace(d, provider="third"),
+                        replace(d, start=c.start), replace(d, end=d.end + timedelta(days=1))):
+            with self.subTest(visit=invalid), self.assertRaises(ValueError):
+                self.prepare_split((a, b, c, invalid))
+        with self.assertRaises(ValueError):
+            self.prepare_split((c, d, a, b))
+
+    def test_split_rejects_swapped_providers_shifted_handoff_and_partial_proposals(self):
+        visits = self.split_day()
+        a, b, c, d = visits
+        swapped = tuple(replace(v, provider=c.provider if v.provider == a.provider else a.provider)
+                        for v in visits)
+        for changed in (swapped, (a, replace(b, provider=c.provider), c, d), (a, b, c)):
+            token = self.prepare_split(visits)
+            with self.assertRaises(PermissionError):
+                self.resolve_split(token, changed)
+            with self.assertRaises(PermissionError):
+                self.resolve_split(token, visits)
+
+    def test_split_replacement_reference_or_transfer_invalidates_every_visit(self):
+        visits = self.split_day()
+        prior = self.prepare_split(visits)
+        with self.assertRaises(PermissionError):
+            self.review.resolve(self.session, self.selection, prior, "replacement", visits,
+                                allow_split=True)
+        token = self.prepare_split(visits)
+        self.roster.transfer("move", self.other, "org", "B", at=self.now)
+        with self.assertRaises(PermissionError):
+            self.resolve_split(token, visits)
+        with self.assertRaises(PermissionError):
+            self.prepare_split(visits)
+
+    def test_split_checks_access_through_last_visit_and_original_selection(self):
+        visits = self.split_day()
+        user = self.store.sign_in("limited", verified=True)
+        grant = self.membership(actor="limited", expires_at=visits[-1].start)
+        selection = user.switch(grant.id)
+        with self.assertRaises(PermissionError):
+            self.review.prepare(user, selection, "proposal", visits, allow_split=True)
+        token = self.prepare_split(visits)
+        self.selection = self.session.switch(self.member.id)
+        with self.assertRaises(PermissionError):
+            self.resolve_split(token, visits)
+        fresh = self.prepare_split(visits)
+        self.store.revoke(self.member.id)
+        with self.assertRaises(PermissionError):
+            self.resolve_split(fresh, visits)
+
     def test_one_or_more_adjacent_visits_and_only_one_current_preview(self):
         older = self.prepare()
         self.assertEqual(self.resolve(older), self.visits)

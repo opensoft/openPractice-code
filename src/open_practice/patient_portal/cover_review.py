@@ -1,4 +1,4 @@
-"""Review one replacement provider's complete UTC day without accepting a booking.
+"""Review a complete UTC day of replacement coverage without accepting a booking.
 
 The scheduling adapter supplies the current proposal ID and exact replacement
 visits on both calls. The portal receives only an opaque review token.
@@ -6,6 +6,7 @@ visits on both calls. The portal receives only an opaque review token.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import pairwise
 from threading import Lock
 from typing import Callable
 from uuid import uuid4
@@ -25,13 +26,16 @@ class _Cover:
     preview: _Preview
 
 
-def _validate_day(visits: tuple[CalendarVisit, ...]) -> None:
-    first = visits[0]
-    if any(v.provider != first.provider or v.start.date() != first.start.date()
-           or (v.end - datetime.resolution).date() != first.start.date() for v in visits):
-        raise ValueError("Review one provider on a single UTC date.")
-    if any(a.end > b.start for a, b in zip(visits, visits[1:])):
+def _validate_day(visits: tuple[CalendarVisit, ...], allow_split: bool) -> None:
+    day = visits[0].start.date()
+    if any(v.start.date() != day or (v.end - datetime.resolution).date() != day for v in visits):
+        raise ValueError("Review visits on a single UTC date.")
+    if any(a.end > b.start for a, b in pairwise(visits)):
         raise ValueError("Provide ordered visits without overlap.")
+    # One transition gives exactly two providers, each with one uninterrupted run.
+    handoffs = sum(a.provider != b.provider for a, b in pairwise(visits))
+    if not isinstance(allow_split, bool) or handoffs != int(allow_split):
+        raise ValueError("Use one provider or select split coverage for exactly one handoff.")
 
 
 class CoverReview:
@@ -43,7 +47,7 @@ class CoverReview:
         self._lock = Lock()
         self._latest: WeakKeyDictionary[PortalSession, tuple[str, _Cover | None]] = WeakKeyDictionary()
 
-    def _checked(self, session, selection, reference, visits) -> _Cover:
+    def _checked(self, session, selection, reference, visits, allow_split) -> _Cover:
         _references(reference)
         if type(visits) is not tuple or not visits:
             raise ValueError("Provide the full tuple of proposed visits.")
@@ -52,7 +56,7 @@ class CoverReview:
         # Never let calendar filtering turn a whole-day proposal into a partial one.
         if len(preview.rows) != len(visits):
             raise PermissionError(_STALE)
-        _validate_day(visits)
+        _validate_day(visits, allow_split)
         # Consult the current clock after the calendar read, then verify the
         # selected grant again before releasing the full proposal.
         now = _instant(self._clock())
@@ -62,13 +66,13 @@ class CoverReview:
         return _Cover(reference, preview)
 
     def prepare(self, session: PortalSession, selection: str, reference: str,
-                visits: tuple[CalendarVisit, ...]) -> str:
+                visits: tuple[CalendarVisit, ...], *, allow_split: bool = False) -> str:
         if not isinstance(session, PortalSession) or session._store is not self._store:
             raise PermissionError(_STALE)
         token = uuid4().hex
         with self._lock:
             self._latest[session] = (token, None)
-        cover = self._checked(session, selection, reference, visits)
+        cover = self._checked(session, selection, reference, visits, allow_split)
         with self._lock:
             if self._latest[session][0] != token:
                 raise PermissionError(_STALE)
@@ -76,7 +80,7 @@ class CoverReview:
         return token
 
     def resolve(self, session: PortalSession, selection: str, token: str, reference: str,
-                visits: tuple[CalendarVisit, ...]) -> tuple[CalendarVisit, ...]:
+                visits: tuple[CalendarVisit, ...], *, allow_split: bool = False) -> tuple[CalendarVisit, ...]:
         """A failed or superseded check cannot restore an earlier review."""
         if not isinstance(session, PortalSession) or type(token) is not str:
             raise PermissionError(_STALE)
@@ -86,7 +90,7 @@ class CoverReview:
                 raise PermissionError(_STALE)
             # Invalidate before checking. A concurrent refresh takes priority.
             self._latest[session] = (token, None)
-        current = self._checked(session, selection, reference, visits)
+        current = self._checked(session, selection, reference, visits, allow_split)
         with self._lock:
             if current != saved[1] or self._latest[session][0] != token:
                 raise PermissionError(_STALE)

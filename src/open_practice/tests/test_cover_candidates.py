@@ -12,6 +12,7 @@ from open_practice.standing_book import Reservation
 
 
 MON = date(2027, 1, 4)
+ON_DEMAND = "on-demand"
 TUE = MON + timedelta(days=1)
 ADMITTED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 FIRST = Reservation(Need("R1", "exam", 15, MON), ADMITTED, "Lee", 500, 515)
@@ -42,7 +43,7 @@ class CoverCandidateTests(TestCase):
         self.assertIsInstance(options, tuple)
         kim, ari = options
         self.assertEqual((kim.provider, ari.provider), ("Kim", "Ari"))
-        self.assertEqual(kim.segment, Segment(MON, "Kim", 45, "on-demand", True, 500))
+        self.assertEqual(kim.segment, Segment(MON, "Kim", 45, ON_DEMAND, True, 500))
         self.assertEqual(kim.travel, Capacity(500, 45, 15, 20, 565, False))
         self.assertEqual((kim.reason, ari.reason), ("", ""))
         self.assertEqual(compare(candidates=(original,)), ())
@@ -126,8 +127,8 @@ def split(**changes):
 class SplitCoverTests(TestCase):
     def test_chronological_segments_and_one_drive_per_provider_with_earliest_handoff(self):
         result = split(candidates=iter((LATE, EARLY)), credentials=iter(CREDENTIALS), estimates=iter(DRIVES))
-        kim = Segment(MON, "Kim", 30, "on-demand", True, 500)
-        ari = Segment(MON, "Ari", 67, "on-demand", True, 508)
+        kim = Segment(MON, "Kim", 30, ON_DEMAND, True, 500)
+        ari = Segment(MON, "Ari", 67, ON_DEMAND, True, 508)
         self.assertEqual(result, SplitOption((kim, ari, ari), 35 + 48))
         self.assertEqual(result, split(originals=(FIRST, MIDDLE, LAST), cap=3))
         with self.assertRaises(FrozenInstanceError):

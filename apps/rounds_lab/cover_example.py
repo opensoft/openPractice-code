@@ -1,8 +1,9 @@
 """A callout on the first Monday of Willow Court's synthetic standing rounds."""
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from uuid import uuid4
 
-from open_practice.cover_candidates import compare_cover
+from open_practice.cover_candidates import Option, SplitOption, best_split_cover, compare_cover
 from open_practice.group_scheduling import Segment
 from open_practice.patient_portal.cover_review import CoverReview
 from open_practice.relief_coverage import Candidate
@@ -14,8 +15,25 @@ from published_example import OPERATOR, SITE
 
 DEPARTURE = 540
 MINUTES = 180
-OPTIONS = (("Dr. Kim", "north", 15, 15), ("Dr. Choi", "west", 25, 20),
-           ("Dr. Patel", "east", 10, 10))
+KIM = "Dr. Kim"
+CHOI = "Dr. Choi"
+OPTIONS = ((KIM, "north", 15, 15), (CHOI, "west", 25, 20), ("Dr. Patel", "east", 10, 10))
+# Kim must return by 10:10 including buffer. Choi can depart at 9:15.
+SHORT_WINDOWS = {KIM: (540, 70), CHOI: (555, 165)}
+TEAM = "substitute-team"
+WINDOWS = "substitute-windows"
+
+
+@dataclass(frozen=True)
+class Comparison:
+    individuals: tuple[Option, ...] = ()
+    team: SplitOption | None = None
+
+    def choices(self):
+        choices = {"substitute-" + o.provider: o.segment for o in self.individuals if o.segment}
+        if self.team:
+            choices[TEAM] = self.team.segments
+        return choices
 
 
 class DayCover:
@@ -25,6 +43,7 @@ class DayCover:
         self.day = standing.start
         self.book = CoverBook(authorize=self._authorized)
         self.reassigned = False
+        self.short_windows = False
         self.review = CoverReview(self.lab.store, self.lab.roster, clock=lambda: self.lab.now)
         # Another appointment overlaps Patel's outbound drive.
         self.busy = (Segment(self.day, "Dr. Patel", 15, confirmed=True, start=535),)
@@ -48,21 +67,45 @@ class DayCover:
             return ()
         return tuple(r for r in self.rounds.book.bookings if r.need.day == self.day)
 
-    def _options(self, originals):
+    def _options(self, originals, only=None):
         if not originals or not self.absent:
-            return ()
+            return Comparison()
         providers, drives, credentials = [], [], []
+        windows = SHORT_WINDOWS if self.short_windows else {}
         for provider, office, out, back in OPTIONS:
-            block = Block(provider, MINUTES, office, office, frozenset({SITE}), buffer=10)
-            providers.append(Candidate(block, DEPARTURE, True))
+            if only and provider != only:
+                continue
+            start, minutes = windows.get(provider, (DEPARTURE, MINUTES))
+            block = Block(provider, minutes, office, office, frozenset({SITE}), buffer=10)
+            providers.append(Candidate(block, start, True))
             drives.extend((Drive(office, SITE, self.day, DEPARTURE, DEPARTURE + MINUTES, out),
                            Drive(SITE, office, self.day, DEPARTURE, DEPARTURE + MINUTES, back)))
             credentials.append(Credential(self.rounds.practice, SITE, "rounds", provider, self.day))
-        return compare_cover(self.rounds.practice, SITE, "rounds", originals, providers, credentials,
-                             drives, leave=self.rounds.leave, busy=self.busy)
+        inputs = (self.rounds.practice, SITE, "rounds", originals, providers, credentials, drives)
+        leave, busy = frozenset(self.rounds.leave), self.busy
+        singles = compare_cover(*inputs, leave=leave, busy=busy)
+        if only or any(o.segment for o in singles):
+            return Comparison(singles)
+        return Comparison(singles, best_split_cover(*inputs, leave=leave, busy=busy, cap=2))
 
-    def _visits(self, originals, provider):
-        return tuple(self.rounds._visit(r.need, r.service_start, provider, r.start) for r in originals)
+    def _calendar_state(self):
+        return self.busy, frozenset(self.rounds.leave), self.short_windows
+
+    def available(self, originals, assignment):
+        # A newly available alternative cannot invalidate an existing offer.
+        # Check each reserved trip against its own appointments.
+        state = self._calendar_state()
+        slots = assignment if isinstance(assignment, tuple) else (assignment,) * len(originals)
+        for segment in dict.fromkeys(slots):
+            visits = tuple(r for r, slot in zip(originals, slots, strict=True) if slot == segment)
+            if segment not in self._options(visits, segment.provider).choices().values():
+                return False
+        return self._calendar_state() == state
+
+    def assigned_visits(self, originals, assignment=None):
+        slots = assignment if isinstance(assignment, tuple) else (assignment,) * len(originals)
+        return tuple(self.rounds._visit(r.need, r.service_start, slot.provider if slot else r.provider, r.start)
+                     for r, slot in zip(originals, slots, strict=True))
 
     def current_visits(self, visits):
         periods = self.lab.roster.active_periods(
@@ -70,7 +113,7 @@ class DayCover:
         return tuple(v for v in visits if v.within(periods[v.resident]))
 
     def _current(self, originals):
-        visits = self._visits(originals, self.rounds.provider)
+        visits = self.assigned_visits(originals)
         return self.current_visits(visits) == visits
 
     def _permitted(self, grant, originals):
@@ -82,16 +125,17 @@ class DayCover:
         check = self.lab.wednesday.provider_access if action == "propose" else self.lab.wednesday.facility_access
         grant = check()
         selection = self.lab.selection
-        busy, leave = self.busy, frozenset(self.rounds.leave)
-        return (actor == grant.id and any(o.segment == segment for o in self._options(originals))
+        state = self._calendar_state()
+        return (actor == grant.id and self.available(originals, segment)
                 and self.originals() == originals and self._current(originals)
-                and self._permitted(grant, originals) and busy == self.busy and leave == self.rounds.leave
+                and self._permitted(grant, originals) and self._calendar_state() == state
                 and self.lab.selection == selection and check() == grant)
 
     def staff_options(self):
         grant = self.lab.wednesday.provider_access()
         originals = self.originals()
-        options = self._options(originals)
+        offer = self.book.current
+        options = self._options(originals) if not offer or offer.status == "declined" else Comparison()
         allowed = self._permitted(grant, originals) and (not self.absent or self._current(originals))
         if self.lab.wednesday.provider_access() != grant:
             raise PermissionError
@@ -105,10 +149,16 @@ class DayCover:
         if action == "callout" and not self.absent:
             self.rounds.leave.add((self.rounds.provider, self.day))
             return
-        selected = next((o for o in options if o.segment and action == "substitute-" + o.provider), None)
+        offer = self.book.current
+        if offer and offer.status != "declined":
+            raise PermissionError
+        if action == WINDOWS and self.absent and len(originals) > 1:
+            self.short_windows = not self.short_windows
+            return
+        selected = options.choices().get(action)
         if not selected:
             raise PermissionError
-        self.book.propose(grant.id, originals, selected.segment, uuid4().hex)
+        self.book.propose(grant.id, originals, selected, uuid4().hex)
 
     def _proposed(self, grant):
         proposal = self.book.current
@@ -116,15 +166,16 @@ class DayCover:
             return None
         if not self._authorized(grant.id, "accept", proposal.originals, proposal.segment):
             return None
-        return proposal.reference, self._visits(proposal.originals, proposal.segment.provider)
+        return proposal, self.assigned_visits(proposal.originals, proposal.segment)
 
     def listing(self):
         grant = self.lab.wednesday.facility_access()
         result = self._proposed(grant)
         if not result:
             return None
-        reference, visits = result
-        token = self.review.prepare(self.lab.session, self.lab.selection, reference, visits)
+        proposal, visits = result
+        token = self.review.prepare(self.lab.session, self.lab.selection, proposal.reference, visits,
+                                    allow_split=isinstance(proposal.segment, tuple))
         return token, visits
 
     def respond(self, action):
@@ -134,9 +185,11 @@ class DayCover:
         result = self._proposed(grant)
         if not result or verb not in ("accept", "decline"):
             raise PermissionError
-        reference, visits = result
-        self.review.resolve(self.lab.session, selection, token, reference, visits)
-        decision = self.book.respond(grant.id, reference, verb, current=lambda: self.lab.selection == selection)
+        proposal, visits = result
+        self.review.resolve(self.lab.session, selection, token, proposal.reference, visits,
+                            allow_split=isinstance(proposal.segment, tuple))
+        decision = self.book.respond(grant.id, proposal.reference, verb,
+                                     current=lambda: self.lab.selection == selection)
         if decision.status == "accepted":
             self.reassigned = True
             return "Replacement confirmed. Visit times are unchanged."
@@ -146,6 +199,8 @@ class DayCover:
         offer = self.book.current
         if not offer or offer.status != "accepted" or self.originals() != offer.originals:
             return ()
-        if not any(o.segment == offer.segment for o in self._options(offer.originals)):
+        state = self._calendar_state()
+        if not self.available(offer.originals, offer.segment):
             return ()
-        return self.current_visits(self._visits(offer.originals, offer.segment.provider))
+        visits = self.current_visits(self.assigned_visits(offer.originals, offer.segment))
+        return visits if self._calendar_state() == state else ()

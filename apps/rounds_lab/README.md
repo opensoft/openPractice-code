@@ -52,7 +52,13 @@ Only the available dates in a single reviewed selection are confirmed together. 
 3. Compare the clinicians who can keep every appointment at its original time. Dr. Kim needs 30 minutes of driving and Dr. Choi needs 45. Another commitment overlaps Dr. Patel’s drive. Choose **Offer Dr. Kim**.
 4. In **My Accounts**, choose **Willow Court** and **Round calendar**. Check the provider and all start and end times. **Accept replacement** confirms the day together. **Decline replacement** keeps the visits on hold so staff can make a new offer.
 
-This example covers one site and the first Monday only. A transfer, expired access or unavailable substitute can prevent approval. The practice must review unresolved holds. The example does not dispatch a provider, record attendance or change payroll.
+### When a single substitute cannot cover the day
+
+With A1 and A4 booked, choose **Simulate shorter windows** after the callout and before sending an offer. Dr. Kim must finish by 9:45 AM to drive back and keep the buffer. Dr. Choi can leave at 9:15 AM and arrive in time to start at 9:45 AM after setup. The two trips require 75 minutes of driving altogether.
+
+Choose **Offer both clinicians**. Willow Court can review each provider alongside the original time and accept or decline both visits together. After declining, staff can **Restore full windows** and offer a single clinician. An old approval cannot confirm a later offer.
+
+This example covers one site on the first Monday, with up to two substitutes and one handoff between visits. It prefers one clinician when possible. Otherwise it selects the complete pair with the least driving. A transfer, expired access or unavailable substitute can prevent approval. The practice must review unresolved holds. The example does not dispatch a provider, record attendance or change payroll.
 
 ## Try a different enrollment, visit pattern or weekly plan
 

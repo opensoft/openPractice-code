@@ -410,31 +410,30 @@ def stop_withdrawn_attempt(api, action, *, fields=None, request=None, reader=Non
 
 
 def registry_invitation(payload, practice, request_id):
-    request = registry_invitations.InvitationRequest.parse(payload, practice)
-    reader = v1.authorize_request(practice_id=practice, office_id=request.office,
-                                  capability="patient.read", for_update=True)
-    if (practice, request.office) != (fixture.A, fixture.OFF):
-        raise v1.ApiFault(404, "not_found")
-    if frappe.conf.get("t026_keycloak") == 1:
-        from open_practice import _t026_oidc
+    def principal():
+        if frappe.conf.get("t026_keycloak") == 1:
+            from open_practice import _t026_oidc
 
-        try:
-            _t026_oidc.principal(frappe.session.user)
-        except Held:
-            raise v1.ApiFault(404, "not_found") from None
-    owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
-                             v1._practice_day, v1._handle_key())
-    portal = WebPortal(RegistryInvitationConnection(practice), portal_time, retain, registry_email=owner)
+            return _t026_oidc.principal(frappe.session.user)
+        # Only the disposable bench can substitute its local test identity.
+        return IDP._verified_subject(frappe.session.user)
 
-    def current_issuer():
-        try:
-            return fixture.actor()
-        except (RegistryAccessDenied, TimeoutError, ConnectionError):
-            if request.action in ("confirm", "dispatch"):
-                stop_withdrawn_attempt(portal, request.action, request=request, reader=reader)
-            raise RegistryAccessDenied() from None
+    def reader():
+        return v1.authorize_request(practice_id=fixture.A, office_id=fixture.OFF,
+                                    capability="patient.read", for_update=True)
 
-    return request.execute(portal, reader, current_issuer, prepared)
+    def open_portal():
+        owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
+                                 v1._practice_day, v1._handle_key())
+        return WebPortal(RegistryInvitationConnection(fixture.A), portal_time, retain, registry_email=owner)
+
+    def stop(portal, request, staff):
+        stop_withdrawn_attempt(portal, request.action, request=request, reader=staff)
+
+    return registry_invitations.RegistryInvitationHandler(
+        practice=fixture.A, office=fixture.OFF, principal=principal, read=reader,
+        issuer=fixture.actor, open_portal=open_portal, prepared=prepared, stop_withdrawn=stop,
+    ).handle(payload, practice)
 
 
 @frappe.whitelist(methods=["POST"])

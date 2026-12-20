@@ -6,6 +6,7 @@ from typing import Callable
 
 from ..registry.context import RegistryAccessDenied, RegistryActor
 from ..registry.transport import ApiFault, closed_fields, opaque_id
+from .identity import Principal
 from .workflows import Held, InvitationUnavailable, Portal, digest, require
 
 
@@ -113,6 +114,52 @@ class InvitationRequest:
                     confirmed=confirmed, held=held, assist=held and "assist" in permissions,
                     revoke=active and "revoke" in permissions,
                     replace=active and not masked and not confirmed)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryInvitationHandler:
+    """Handle a registry request under the site's practice lock, without installing a route.
+
+    All callbacks belong to the host. The portal shares the registry transaction.
+    Check the sign-in and the human reader again before recording a response or
+    allowing the portal to hand off a queued invitation.
+    """
+
+    practice: str
+    office: str
+    principal: Callable[[], Principal]
+    read: Callable[[], RegistryActor]
+    issuer: Callable[[], RegistryActor]
+    open_portal: Callable[[], Portal]
+    prepared: Callable[[RegistryActor, str, list[str]], None]
+    stop_withdrawn: Callable[[Portal, InvitationRequest, RegistryActor], None]
+
+    def handle(self, payload: dict, practice: str):
+        request = InvitationRequest.parse(payload, practice)
+        try:
+            require((request.practice, request.office) == (self.practice, self.office))
+            person = self.principal()
+            require(isinstance(person, Principal))
+            reader = self.read()
+            require((reader.practice_id, reader.office_id) == (self.practice, self.office))
+            portal = self.open_portal()
+
+            def current_issuer():
+                try:
+                    return self.issuer()
+                except (RegistryAccessDenied, TimeoutError, ConnectionError):
+                    if request.action in ("confirm", "dispatch"):
+                        require(self.principal() == person)
+                        self.stop_withdrawn(portal, request, reader)
+                    raise RegistryAccessDenied() from None
+
+            def prepare(actor, action, subjects):
+                require(self.principal() == person and self.read() == reader)
+                self.prepared(actor, action, subjects)
+
+            return request.execute(portal, reader, current_issuer, prepare)
+        except (Held, RegistryAccessDenied):
+            raise ApiFault(404, "not_found") from None
 
 
 @dataclass(frozen=True, slots=True)

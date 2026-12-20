@@ -85,6 +85,86 @@ class InstalledInvitations(TestCase):
         confirmed = self.request("confirm", self.preview(patient), patient)
         return self.request("dispatch", confirmed, patient)
 
+    def keycloak(self, *identities):
+        oidc = SimpleNamespace(principal=Mock(side_effect=identities))
+        self.enterContext(patch.object(open_practice, "_t026_oidc", oidc, create=True))
+        self.app.frappe.conf.get.return_value = 1
+        return oidc
+
+    def test_binding_client_switch_keeps_existing_invitation(self):
+        sent = self.dispatch()
+        person = self.app.IDP._verified_subject("first")
+        self.keycloak(person, replace(person, client="other-client"))
+        self.app.prepared.reset_mock()
+        with self.assertRaises(ApiFault) as error:
+            self.request("revoke", sent)
+        self.assertEqual(error.exception.status, 404)
+        self.app.prepared.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state FROM invites").fetchone()[0], "sent")
+        self.assertTrue(self.control.take_handoff("a"))
+
+    def test_binding_changed_person_cannot_retire_prior_readers_confirmation(self):
+        confirmed = self.attempt("dispatch", "assisted")
+        self.withdraw_communication()
+        self.keycloak(self.app.IDP._verified_subject("first"), self.app.IDP._verified_subject("second"))
+        with self.assertRaises(ApiFault) as error:
+            self.request("dispatch", confirmed)
+        self.assertEqual(error.exception.status, 404)
+        self.app.audit.commit_and_anchor.assert_not_called()
+        self.app.prepared.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state FROM invites").fetchone()[0], "confirmed")
+        self.assertEqual(self.site.count("handoff"), 0)
+
+    def test_binding_missing_person_or_wrong_office_never_opens_the_portal(self):
+        sign_in = self.keycloak(None)
+        with patch.object(self.app, "RegistryInvitationConnection") as connect:
+            for office in ("east", "west"):
+                with self.subTest(office=office), self.assertRaises(ApiFault) as error:
+                    self.app.registry_invitation(dict(action="status", practice_id="A", office_id=office,
+                                                      patient_id="a"), "A", "request")
+                self.assertEqual(error.exception.status, 404)
+            connect.assert_not_called()
+        sign_in.principal.assert_called_once_with("registrar")
+        self.app.prepared.assert_not_called()
+
+    def test_binding_changed_person_stops_dispatch_before_delivery(self):
+        confirmed = self.attempt("dispatch", "email")
+        self.app.retain = Mock()
+        self.app.prepared.reset_mock()
+        self.keycloak(self.app.IDP._verified_subject("first"), self.app.IDP._verified_subject("second"))
+        with self.assertRaises(ApiFault) as error:
+            self.request("dispatch", confirmed)
+        self.assertEqual(error.exception.status, 404)
+        self.app.retain.assert_not_called()
+        self.app.prepared.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT state FROM invites").fetchone()[0], "confirmed")
+        self.assertEqual(self.site.count("handoff"), 0)
+
+    def test_binding_changed_reader_rolls_back_preview(self):
+        status = self.request("status")
+        self.app.prepared.reset_mock()
+        self.app.v1.authorize_request.side_effect = [acting(STAFF), acting("other-west")]
+        with self.assertRaises(ApiFault) as error:
+            self.request("assist", status)
+        self.assertEqual(error.exception.status, 404)
+        self.app.prepared.assert_not_called()
+        self.assertEqual(self.site.count("invites"), 0)
+
+    def test_binding_expired_sign_in_withholds_status(self):
+        self.keycloak(self.app.IDP._verified_subject("first"), Held())
+        with self.assertRaises(ApiFault) as error:
+            self.request("status")
+        self.assertEqual(error.exception.status, 404)
+        self.app.prepared.assert_not_called()
+
+    def test_binding_unchanged_sign_in_and_reader_allow_one_status(self):
+        person = self.app.IDP._verified_subject("first")
+        sign_in = self.keycloak(person, person)
+        self.assertEqual(self.request("status")["state"], "none")
+        self.assertEqual(sign_in.principal.call_count, 2)
+        self.assertEqual(self.app.v1.authorize_request.call_count, 2)
+        self.app.prepared.assert_called_once_with(acting(STAFF), "invitation", ["a"])
+
     def test_status_uses_one_read_and_scheduling_denial_preserves_assistance(self):
         operation = self.app.registry_invitations
         with patch.object(operation, "invitation_state", wraps=operation.invitation_state) as read:

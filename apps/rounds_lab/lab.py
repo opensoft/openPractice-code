@@ -1,0 +1,263 @@
+"""Local exercise only. All people, access decisions and costs are fictional."""
+from datetime import date
+from uuid import uuid4
+
+from open_practice import group_scheduling as groups
+from open_practice import rounds_simulator as sim
+from open_practice.patient_portal.accounts import Member, PortalAccounts
+
+PRACTICE = "Cedar Grove"
+ACTOR = "maya-demo"
+DAY = date(2027, 1, 4)
+FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
+SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
+ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 6)) for site in SITES}
+
+# Independently reviewed synthetic observations for a weekday morning.
+TRAVEL = {
+    ("home", "A"): 10, ("home", "B"): 20, ("home", "C"): 15,
+    ("office", "A"): 25, ("office", "B"): 15, ("office", "C"): 10,
+    ("A", "B"): 10, ("B", "C"): 10, ("A", "C"): 20,
+    ("C", "B"): 15, ("B", "A"): 15, ("C", "A"): 20,
+    ("A", "office"): 20, ("B", "office"): 20, ("C", "office"): 15,
+    ("A", "home"): 10, ("B", "home"): 18, ("C", "home"): 25,
+}
+
+
+def weekly_example():
+    """Illustrate one protected stop and two half-days independent of the roster."""
+    sites = ("E1", "E2", "W1", "W2")
+    block = sim.Block("doc", 180, "office", "office", frozenset(sites), buffer=15)
+    visits = [sim.Visit("visit-" + s, s, 30) for s in sites]
+    points = (*sites, "office")
+    travel = {(a, b): 15 if "office" in (a, b) else 5 if a[0] == b[0] else 35
+              for a in points for b in points if a != b}
+    return sim.rebalance_pair(block, block, visits, travel, dict.fromkeys(sites, 5),
+                              (("E1", "W1"), ("E2", "W2")), protected=("E1",))
+
+
+def selected(values, allowed):
+    if not values or len(set(values)) != len(values) or not set(values) <= set(allowed):
+        raise PermissionError("Choose an available entry.")
+    return tuple(ref for ref in allowed if ref in values)
+
+
+def choice(fields, name, allowed):
+    values = fields.get(name, [])
+    if len(values) != 1 or values[0] not in allowed:
+        raise ValueError("Invalid selection.")
+    return values[0]
+
+
+class Lab:
+    """One anonymous sandbox. No adapter to a live identity, calendar or chart."""
+
+    def __init__(self):
+        self.page = "welcome"
+        self.actor = ACTOR
+        self.session = None
+        self.selection = None
+        self.store = PortalAccounts()
+        self.pending = {}
+        self.booked = []
+        self.options = ()
+        self.minutes, self.margin = 180, 25
+        self.start, self.end = "home", "office"
+        self.schedule = groups.GroupSchedule(
+            PRACTICE, authorize=self.authorized,
+            windows=lambda: [groups.Window(DAY, "clinic", "Dr. Rivera", 540, 720)],
+        )
+        # A previous shift has already requested seven visits at three sites.
+        for site, count in zip(SITES, (3, 2, 2)):
+            self.store.add_login(ACTOR, PRACTICE, "facility", "operator-" + site,
+                                 site=site, evidence="fixture-membership-" + site,
+                                 operations={"roster", "schedule"})
+            self.schedule.add_to_rounds("prior-shift", site, [
+                self.need(resident) for resident in ROSTERS[site][:count]
+            ])
+        self.store.add_login(ACTOR, PRACTICE, "staff", "employee",
+                             evidence="fixture-assignment", operations={"schedule", "manage_coverage"})
+
+    @staticmethod
+    def need(resident):
+        minutes = sim.learned_minutes([14, 15, 16], default=20) if resident[-1] != "5" else None
+        return groups.Need(resident, "checkup", minutes)
+
+    def patients(self, operation="schedule"):
+        return [g.subject for g in self.session.my_accounts()
+                if g.kind == "patient" and g.practice == PRACTICE
+                and (operation is None or operation in g.operations)]
+
+    def access(self, kind, operation="schedule"):
+        grant = self.session.require(self.selection, operation)
+        if grant.kind != kind or grant.practice != PRACTICE:
+            raise PermissionError
+        return grant
+
+    def authorized(self, actor, site, patient):
+        if actor == "prior-shift":
+            return self.session is None and patient in ROSTERS.get(site, ())
+        if actor != self.actor or not self.session:
+            return False
+        try:
+            grant = self.session.require(self.selection, "schedule")
+            if grant.practice != PRACTICE:
+                return False
+            if site == "clinic":
+                return grant.kind == "patient" and patient in self.patients()
+            return (patient in ROSTERS.get(site, ()) and
+                    (grant.kind == "staff" or (grant.kind == "facility" and grant.site == site)))
+        except PermissionError:
+            return False
+
+    def requests(self, site):
+        grant = self.session.require(self.selection, "schedule")
+        if grant.kind != "staff" and self.access("facility", "roster").site != site:
+            raise PermissionError
+        return self.schedule.demand(self.actor, site)
+
+    def routes(self):
+        self.access("staff")
+        # Fixture resident references are site-specific. A resident can have
+        # several distinct requests, each of which consumes time independently.
+        counts = {}
+        visits = []
+        for site in SITES:
+            for need in self.requests(site):
+                number = counts[need.patient] = counts.get(need.patient, 0) + 1
+                label = need.patient if number == 1 else f"{need.patient} · request {number}"
+                visits.append(sim.Visit(label, site, need.minutes))
+        block = sim.Block("Dr. Choi", self.minutes, self.start, self.end,
+                          frozenset(SITES), buffer=15)
+        return sim.simulate(block, visits, TRAVEL, dict.fromkeys(SITES, 5),
+                            required=tuple(SITES), baseline=("C", "B", "A"))
+
+    def open_account(self, role, site=None):
+        required = {"roster", "schedule"} if role == "facility" else {"schedule"}
+        grant = next((g for g in self.session.my_accounts()
+                      if g.kind == role and g.practice == PRACTICE and g.site == site
+                      and required <= g.operations), None)
+        if not grant:
+            raise PermissionError
+        self.selection = self.session.switch(grant.id)
+        self.page = {"patient": "family", "facility": "roster", "staff": "planner"}[role]
+
+    def check_preview(self, visits):
+        current = self.session.require_patients(
+            PRACTICE, [v.patient for v in visits], "schedule", selection=self.selection)
+        if current != self.preview:
+            raise PermissionError
+
+    def act(self, action, fields):
+        if not self.session:
+            self._login(action)
+        elif action == "logout":
+            self.session.logout()
+            self.__init__()
+        elif action == "accounts":
+            self.page, self.selection, self.options = "accounts", None, ()
+        elif self.page == "accounts":
+            self._choose_account(action)
+        elif self.page in ("add", "review"):
+            self._intake(action, fields)
+        elif self.page in ("family", "options"):
+            self._family_booking(action, fields)
+        elif self.page in ("roster", "planner", "week"):
+            self._rounds(action, fields)
+        else:
+            raise PermissionError
+
+    def _login(self, action):
+        if self.page == "welcome" and action == "login":
+            self.page = "login"
+            return
+        if self.page == "login" and action == "signup":
+            self.page = "verify"
+            return
+        if self.page == "verify" and action == "verify":
+            # New principals have no staff, facility or patient grants.
+            self.actor = "new-parent"
+            self.page = "verified"
+            return
+        if self.page in ("login", "verified") and action == "signin":
+            self.session = self.store.sign_in(self.actor, verified=True)
+            self.page = "accounts"
+            return
+        raise PermissionError
+
+    def _choose_account(self, action):
+        if action == "pending" and self.pending:
+            self.page = "review"
+        elif action == "add" and "patient" in self.session.add_choices() and self.unregistered():
+            self.page = "add"
+        elif action == "family":
+            self.open_account("patient")
+        elif action == "planner":
+            self.open_account("staff")
+        elif action.startswith("site-"):
+            self.open_account("facility", action[5:])
+        else:
+            raise PermissionError
+
+    def _intake(self, action, fields):
+        if self.page == "add" and action == "register":
+            refs = selected(fields.get("person"), self.unregistered())
+            members = [Member(p, "self" if p == "maya" else "dependent") for p in refs]
+            receipts = self.session.register_family(PRACTICE, uuid4().hex, members)
+            self.pending.update(zip(refs, receipts))
+            self.page = "review"
+        elif self.page == "review" and action == "review":
+            # Fixture-only stand-in for a separate practice reviewer, never an end-user API.
+            for subject, receipt in self.pending.items():
+                self.store.approve_patient(receipt, subject, evidence="fixture-" + receipt,
+                                           operations={"view", "schedule"})
+            self.pending.clear()
+            self.page = "accounts"
+        else:
+            raise PermissionError
+
+    def _family_booking(self, action, fields):
+        if self.page == "family" and action == "find":
+            refs = selected(fields.get("person"), self.patients())
+            self.preview = self.session.require_patients(PRACTICE, refs, "schedule",
+                                                         selection=self.selection)
+            visits = [groups.Visit(p, FAMILY[p][1]) for p in refs]
+            self.options = self.schedule.family_options(self.actor, "clinic", visits)
+            self.page = "options"
+        elif self.page == "options" and action.startswith("book-"):
+            index = int(action[5:])
+            if not 0 <= index < len(self.options):
+                raise ValueError
+            block = self.options[index]
+            self.check_preview(block.visits)
+            self.booked = self.schedule.confirm(self.actor, block, uuid4().hex)
+            self.page = "confirmed"
+        else:
+            raise PermissionError
+
+    def _rounds(self, action, fields):
+        if self.page == "roster" and action == "submit":
+            site = self.access("facility", "roster").site
+            refs = selected(fields.get("resident"), ROSTERS[site])
+            self.schedule.add_to_rounds(self.actor, site, [self.need(p) for p in refs])
+        elif self.page == "planner" and action == "recalculate":
+            self.access("staff")
+            margin = self.margin
+            if "margin" in fields:
+                self.access("staff", "manage_coverage")
+                margin = int(choice(fields, "margin", ("0", "15", "20", "25", "30", "35")))
+            self.start, self.end, self.minutes, self.margin = (
+                choice(fields, "start", ("home", "office")),
+                choice(fields, "end", ("home", "office")),
+                int(choice(fields, "minutes", ("120", "150", "180", "210", "240"))),
+                margin,
+            )
+        elif self.page in ("planner", "week") and action in ("week", "back"):
+            self.access("staff")
+            self.page = "week" if action == "week" else "planner"
+        else:
+            raise PermissionError
+
+    def unregistered(self):
+        linked = set(self.patients(operation=None))
+        return [ref for ref in FAMILY if ref not in linked and ref not in self.pending]

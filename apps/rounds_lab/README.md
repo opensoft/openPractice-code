@@ -1,0 +1,39 @@
+# openPractice · family visits and facility rounds
+
+A local exercise for Feature 006. All names, grants, travel times, visits and prices are fictional. Keep it on loopback. Never enter real information or expose this server to a network.
+
+From the openPractice-code root with Python 3.10 or later, run
+
+```sh
+PYTHONPATH=src python3 apps/rounds_lab/server.py
+```
+
+Open [the local exercise](http://127.0.0.1:8030/). Every fresh visit to the root opens a separate exercise. Forms are single use. Use My Accounts to switch roles and Sign out to reset. The server keeps up to 32 exercises in memory. Stopping it discards everything.
+
+## Try the three journeys
+
+1. Choose **Login** then **Sign in** for Maya’s existing workplace roles. Alternatively, **Register** then **Simulate email verification** and **Sign in** to start fresh without any roles. Choose **Add Login** and **Register selected**. Maya and her three children start without invitations. Registration alone leaves each relationship pending. **Simulate practice approval** represents a separate reviewer. Choose **Schedule family**, select any subset, then **Find appointments**. All four fit in a 90-minute block with four independent appointment references. Use the returning user for the next two journeys.
+2. From **My Accounts** open **Willow Court**. Choose **Resident A4** and **Add to rounds**. The practice gets a request without a provider or date. Adding A5 leaves a separate request awaiting a duration estimate. This exercise never confirms a facility visit.
+3. Return to **My Accounts** and choose **Plan rounds**. The default 180 minutes include 45 minutes of driving, 15 minutes of setup and 15 minutes of buffer. Seven 15-minute visits fit. The previous order takes 65 minutes of driving and fits five. Change either endpoint, the window or the margin and recalculate. **Rebalance week** uses an independent four-site example. It keeps East 1 on Monday and saves 60 minutes of driving over two days.
+
+The returning fixture has separate scheduling and coverage management grants on its staff assignment. Scheduling alone lets staff compare routes. Only coverage managers can see labor costs, change margins and calculate coverage prices.
+
+Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visit estimate is separate. Both fee options use the full cost calculation to avoid rounding fractional provider hours too early. There is no contract, invoice or guarantee.
+
+## Repeat the checks
+
+```sh
+export PYTHONPATH=src
+python3 -m unittest discover -s tests/patient_portal
+python3 -m unittest discover -s tests -p test_group_scheduling.py
+python3 -m unittest open_practice.tests.test_rounds_simulator
+python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
+# Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
+python3 apps/rounds_lab/browser_check.py
+```
+
+The browser check starts a separate server on an ephemeral loopback port. It checks desktop and mobile widths. The portal visit tools workflow runs these checks alongside the existing calendar and Flutter fixtures.
+
+## Boundaries
+
+The in-memory models expect a trusted identity, reviewed evidence, a practice-local day and authorized timing estimates. The fixture provides these inputs. It has no password store, durable patient registry, EHR, openCRM, live calendar, geocoder, payment or messaging connection. Route comparison considers up to three sites in a block and prioritizes requested visits in input order. The two-window example moves whole sites. It cannot assign an entire practice or run a weekly job. Neither feature publishes a schedule.

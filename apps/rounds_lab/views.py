@@ -1,0 +1,281 @@
+"""Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
+from lab import DAY, FAMILY, PRACTICE, ROSTERS, SITES, sim, weekly_example
+
+SIGN_IN = "Sign in"
+
+
+def patient_name(ref):
+    return FAMILY[ref][0] + " Lane"
+
+
+def button(label, action, kind="primary"):
+    icon = '<span aria-hidden="true">→</span>' if kind == "tile" else ""
+    return f'<button name="action" value="{action}" class="{kind}">{label}{icon}</button>'
+
+
+def title(eyebrow, heading, intro):
+    return f'<div class="eyebrow">{eyebrow}</div><h1>{heading}</h1><p>{intro}</p>'
+
+
+def metric(label, value):
+    return f'<div class="metric"><small>{label}</small><strong>{value}</strong></div>'
+
+
+def line(name, value):
+    return f'<div class="line"><span>{name}</span><b>{value}</b></div>'
+
+
+def time(minute):
+    hour, minutes = divmod(minute, 60)
+    return f"{hour % 12 or 12}:{minutes:02} {'AM' if hour < 12 else 'PM'}"
+
+
+def check(name, ref, text, detail, checked=False):
+    attr = "checked" if checked else ""
+    return (f'<label class="check"><input type="checkbox" name="{name}" value="{ref}" '
+            f'aria-label="{text}" {attr}><b>{text}</b><span>{detail}</span></label>')
+
+
+def select(name, label, options, current, suffix=""):
+    items = "".join(f'<option value="{k}" {"selected" if current == k else ""}>'
+                    f'{str(k).capitalize()}{suffix}</option>' for k in options)
+    return f'<label>{label}<select name="{name}">{items}</select></label>'
+
+
+# An illustration of the three synthetic stops. This never displays a private endpoint.
+LANDSCAPE = """
+<svg viewBox="0 0 360 255" aria-hidden="true" focusable="false">
+ <circle cx="251" cy="83" r="48" fill="#ffcf78"/>
+ <path d="M0 150 Q90 0 220 138 T395 118V260H0Z" fill="#90ccbb"/>
+ <path d="M0 193 Q110 165 220 130 T380 133V260H0Z" fill="#4b9f8d"/>
+ <path d="M0 168 Q210 128 370 230V260H0Z" fill="#247965"/>
+ <path d="M87 255 C116 210 280 263 242 186 S51 150 96 109 S235 140 300 67"
+       fill="none" stroke="#f8f3e4" stroke-width="17"/>
+ <path d="M87 255 C116 210 280 263 242 186 S51 150 96 109 S235 140 300 67"
+       fill="none" stroke="#438775" stroke-width="2" stroke-dasharray="6 6"/>
+ <g fill="#125748"><path d="M30 135l15-48 16 48zM55 141l11-34 13 34zM288 181l18-68 19 68z"/>
+ <rect x="43" y="131" width="4" height="16"/><rect x="304" y="173" width="5" height="23"/></g>
+ <g id="house"><path fill="#fff8e7" d="M127 183v-42l33-31 33 31v42z"/>
+ <path fill="#dc775b" d="M118 144l42-42 43 42h-12l-31-30-31 30z"/>
+ <path fill="#155546" d="M152 183v-25h16v25zm-15-36h9v12h-9zm37 0h9v12h-9z"/></g>
+ <g fill="#fffcf3" stroke="#103f37" stroke-width="4"><circle cx="98" cy="108" r="8"/>
+ <circle cx="246" cy="193" r="8"/><circle cx="300" cy="67" r="8"/></g>
+</svg>"""
+
+
+def welcome(_):
+    return f"""<section class="hero"><div>
+        {title("Cedar Grove Family Care", "One login for every role.",
+               "Schedule your family, request visits for residents or plan rounds for the practice.")}
+        {button("Login", "login")}
+        <p class="note">New here? Register through Login. This demo uses fictional accounts.</p>
+        </div>{LANDSCAPE}</section>"""
+
+
+def login(_):
+    return (title("Cedar Grove Family Care", SIGN_IN, "Explore one of two sample accounts. "
+                  "No passwords, personal information or real email required.")
+            + '<div class="grid"><section><h2>Returning user</h2>'
+            + '<p>Explore Maya’s existing facility and staff roles and add her family.</p>'
+            + button(SIGN_IN, "signin") + '</section><section><h2>New here?</h2>'
+            + '<p>Start fresh as a parent without invitations or workplace access.</p>'
+            + button("Register", "signup", "secondary") + '</section></div>')
+
+
+def verify(_):
+    return (title("Registration", "Verify your email", "Maya Lane · maya@example.invalid")
+            + '<section><p>This step simulates the verification link. No email will be sent.</p>'
+            + button("Simulate email verification", "verify") + '</section>')
+
+
+def verified(_):
+    return (title("Registration", "Email verified", "Sign in to add your first patient. "
+                  "Verification alone gives no access to patient records.")
+            + button(SIGN_IN, "signin"))
+
+
+def accounts(lab):
+    patients = lab.patients(operation=None)
+    schedulable = set(lab.patients())
+    family = "".join(line(patient_name(p),
+                          ("Self" if p == "maya" else "Child")
+                          + ("" if p in schedulable else " · Scheduling unavailable"))
+                     for p in patients)
+    if not patients:
+        family = "<p>No patient profiles yet. Register yourself, your children or both.</p>"
+    if lab.pending:
+        family += button("Review pending registrations", "pending", "link")
+    if lab.unregistered():
+        family += button("Add Login", "add")
+    if schedulable:
+        family += button("Schedule family", "family")
+    grants = [g for g in lab.session.my_accounts() if g.practice == PRACTICE]
+    facilities = "".join(button(SITES[g.site], "site-" + g.site, "tile")
+                         for g in grants if g.kind == "facility" and {"schedule", "roster"} <= g.operations)
+    cards = [f"<h2>Patients</h2>{family}"]
+    if facilities:
+        cards.append("<h2>Facilities</h2><p>Open a resident roster to request rounds.</p>" + facilities)
+    if any(g.kind == "staff" and "schedule" in g.operations for g in grants):
+        cards.append("<h2>Staff</h2><p>Compare routes and see which visits fit.</p>"
+                     + button("Plan rounds", "planner", "secondary"))
+    entries = "".join(f"<section><i>{i:02}</i>{card}</section>" for i, card in enumerate(cards, 1))
+    return (title("Welcome, Maya", "My Accounts", "Choose who you are acting for at Cedar Grove.")
+            + f'<div class="cards">{entries}</div>')
+
+
+def add(lab):
+    people = "".join(check("person", p, patient_name(p),
+                           "Self" if p == "maya" else "Child", True)
+                     for p in lab.unregistered())
+    return (title("Add Login", "Register your family",
+                  "Choose new patient profiles. The practice verifies each relationship separately.")
+            + f'<section>{people}{button("Register selected", "register")}</section>')
+
+
+def review(lab):
+    entries = "".join(line(FAMILY[p][0], "Pending") for p in lab.pending)
+    return (title("New patients", "Awaiting review",
+                  "A trusted reviewer must check each identity and the parent’s authority. "
+                  "This simulation uses preverified examples.")
+            + f'<section>{entries}{button("Simulate practice approval", "review")}</section>')
+
+
+def family(lab):
+    lab.access("patient")
+    people = "".join(check("person", p, patient_name(p), f"{FAMILY[p][1]} min", True)
+                     for p in lab.patients())
+    return (title("Patients", "Schedule family",
+                  "Choose who needs a visit. We’ll look for consecutive times with the same provider.")
+            + f'<section>{people}{button("Find appointments", "find")}</section>')
+
+
+def options(lab):
+    if not lab.options:
+        return title("Patients", "No complete block", "No appointments were booked. Try a smaller group.")
+    first = lab.options[0]
+    lab.check_preview(first.visits)
+    choices = "".join(button(f"{time(b.start)} – {time(b.end)}", f"book-{i}", "secondary")
+                      for i, b in enumerate(lab.options))
+    return (title("Family appointments", f"{first.end-first.start} min together",
+                  "Select a time to confirm this entire group on the sample calendar.")
+            + f'<section><h2>{first.provider} · {DAY:%A, %B %d}</h2><div class="slots">{choices}</div></section>')
+
+
+def confirmed(lab):
+    lab.check_preview(lab.booked)
+    booked = "".join(line(FAMILY[a.patient][0], f"{time(a.start)} – {time(a.end)}")
+                     for a in lab.booked)
+    count = len(lab.booked)
+    return (title("Family appointments", f"{count} appointment{'s' if count != 1 else ''} confirmed",
+                  "These visits are on the sample calendar only.")
+            + f'<section><h2>Dr. Rivera · {DAY:%A, %B %d}</h2>{booked}</section>')
+
+
+def roster(lab):
+    site = lab.access("facility", "roster").site
+    requests = lab.requests(site)
+    total = sum(r.minutes or 0 for r in requests)
+    unknown = sum(r.minutes is None for r in requests)
+    people = ""
+    submit = ""
+    for p in ROSTERS[site]:
+        default = lab.need(p)
+        needs = [r for r in requests if r.patient == p]
+        for i, need in enumerate(needs, 1):
+            duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
+            people += line("Resident " + p, f"Request {i} · {duration}")
+        if not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
+            duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
+            people += check("resident", p, "Resident " + p, duration)
+            submit = button("Add to rounds", "submit")
+    return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
+                  "Requests remain pending until the practice confirms capacity.")
+            + f'<section><h2>{len(requests)} requests</h2>'
+            + f'<p>{total} estimated minutes · {unknown} awaiting an estimate</p>{people}{submit}</section>')
+
+
+def planner(lab):
+    result = lab.routes()
+    plan = result.best
+    management = "manage_coverage" in lab.access("staff").operations
+    controls = (select("start", "Start from", ("home", "office"), lab.start)
+                + select("end", "Return to", ("office", "home"), lab.end)
+                + select("minutes", "Time window", (120, 150, 180, 210, 240), lab.minutes, " min"))
+    if management:
+        controls += select("margin", "Target margin", (0, 15, 20, 25, 30, 35), lab.margin, "%")
+    lead = (title("Practice staff · Dr. Choi", "Plan rounds", "Three required sites. "
+                  "Try different endpoints and time windows. Changes are previews only.")
+            + f'<section class="controls">{controls}{button("Recalculate","recalculate")}</section>')
+    if plan is None:
+        return lead + '<section>No feasible itinerary. Try a longer time window.</section>'
+    old = result.baseline
+    comparison = (f"Previous order · {old.drive_minutes} min driving · {len(old.scheduled)} visits"
+                  if old else "Previous order exceeds the window.")
+    stops = ""
+    for index, stop in enumerate(plan.stops, 1):
+        total = len(lab.requests(stop.site))
+        stops += line(f"{index} · {SITES[stop.site]}",
+                      f"{len(stop.scheduled)} of {total} · {stop.patient_minutes} min")
+    pending = "".join(line(f"Resident {p}", result.reasons[p]) for p in plan.pending)
+    timing = (f"{plan.patient_minutes} min with residents · {plan.overhead_minutes} min on site setup · "
+              f"{plan.buffer_minutes} min buffer · {plan.remaining_minutes} min free")
+    itinerary = f"""
+        <section><h2>Suggested order</h2><div class="stats">
+        {metric("Visits that fit", len(plan.scheduled))}{metric("Driving", str(plan.drive_minutes)+" min")}
+        </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
+        {pending}{button("Rebalance week", "week", "secondary")}</section>"""
+    if not management:
+        return lead + itinerary
+    return lead + '<div class="grid">' + itinerary + coverage(lab, plan) + '</div>'
+
+
+def coverage(lab, plan):
+    lab.access("staff", "manage_coverage")
+    economics = sim.profitability(len(plan.scheduled), 110, lab.minutes, 120, 15, 30)
+    quote = sim.coverage_quote(economics, lab.margin, 52)
+    return f"""
+        <section><h2>Coverage at zero visits</h2>
+        <p>52 rounds per year · {lab.margin}% target margin</p>
+        {metric("Per round", f"${quote.per_round:,.2f}")}
+        {metric("Monthly retainer", f"${quote.monthly:,.2f}")}
+        {line("Reserved cost", f"${economics.cost:,.2f}")}
+        <p class="note">$120 per provider hour, plus $15 direct cost and $30 overhead. Fees exclude clinical receipts.</p>
+        <h3>Visits alone</h3>{line("Projected profit", f"${economics.profit:,.2f}")}
+        <p class="note">Assumes $110 net per completed visit, without a coverage fee.</p></section>"""
+
+
+def week(lab):
+    lab.access("staff")
+    result = weekly_example()
+    rows = ""
+    for label, plans in (("Current week", result.baseline), ("Proposed week", result.proposal)):
+        rows += f'<section><h2>{label}</h2>'
+        for day, plan in zip(("Monday", "Wednesday"), plans):
+            names = " → ".join(s.replace("E", "East ").replace("W", "West ") for s in plan.order)
+            rows += line(day, names) + f'<p>{plan.drive_minutes} min driving</p>'
+        rows += metric("Total driving", str(sum(p.drive_minutes for p in plans)) + " min") + "</section>"
+    gap = sim.territory_gap(32 * 60, 24 * 60)
+    return (title("Rebalance · Separate weekly example", f"{result.saved_minutes} min saved",
+                  "Four facilities across two days. East 1 must stay on Monday. Both options cover every visit.")
+            + f'<div class="grid">{rows}</div><p>North territory example · 32 hours needed and 24 available. '
+            + f'Explore {gap // 60} more hours of qualified coverage.</p>' + button("Back to route", "back"))
+
+
+def document(lab, token, error=False):
+    navigation = ""
+    if lab.session:
+        if lab.page != "accounts":
+            navigation += button("My Accounts", "accounts", "link")
+        navigation += button("Sign out", "logout", "link")
+    render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
+              "accounts": accounts, "add": add, "family": family,
+              "review": review, "options": options, "confirmed": confirmed, "roster": roster,
+              "planner": planner, "week": week}[lab.page]
+    notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>Cedar Grove · openPractice</title><link rel="stylesheet" href="/style.css"></head>
+        <body><form method="post" action="/"><input type="hidden" name="token" value="{token}">
+        <header><div class="brand"><span>✚</span>openPractice</div><nav>{navigation}</nav></header>
+        <main>{notice}{render(lab)}</main><footer>v0.3.0 preview · Synthetic records only · Sign out to reset</footer>
+        </form></body></html>"""

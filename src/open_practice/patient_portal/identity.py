@@ -24,14 +24,14 @@ class Keycloak:
         if not self.issuer or not self.client:
             raise ValueError("Configure the Keycloak issuer and client.")
 
-    def exchange(self, config, flow, code) -> Principal:
+    def exchange(self, config, flow, code, *, callback=None) -> Principal:
         """After the host consumes browser-bound state, reuse the staff OIDC verifier."""
-        from open_practice.frappe_keycloak import _claims
+        from open_practice.frappe_keycloak import CALLBACK, _claims
 
         _, issuer, client, _ = config
         if (issuer, client) != (self.issuer, self.client):
             raise PermissionError("Unexpected Keycloak configuration.")
-        claims = _claims(config, flow, code)
+        claims = _claims(config, flow, code, callback=callback or CALLBACK)
         return self._verified_subject(claims["sub"])
 
     def _verified_subject(self, subject: str) -> Principal:

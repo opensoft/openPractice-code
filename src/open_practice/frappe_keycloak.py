@@ -136,13 +136,13 @@ def _jwks(issuer):
     return jwt.PyJWKClient(issuer + "/protocol/openid-connect/certs", timeout=5)
 
 
-def _claims(config, flow, code):
+def _claims(config, flow, code, *, callback=CALLBACK):
     origin, issuer, client, secret = config
     response = requests.post(
         issuer + "/protocol/openid-connect/token",
         auth=(client, secret),
         data={
-            "grant_type": "authorization_code", "code": code, "redirect_uri": origin + CALLBACK,
+            "grant_type": "authorization_code", "code": code, "redirect_uri": origin + callback,
             "code_verifier": flow["verifier"],
         },
         timeout=(5, 10), allow_redirects=False,

@@ -92,6 +92,41 @@ tablespace check in the disposable registry harness.
    timeout 260 python3 -u t026_bridge.py "$bench" "$browser"
    ```
 
+### Installed Keycloak sign-in
+
+For the full patient-first journey, use the isolated realm instead of the
+fixture password in step 5. Keep the HealthLinc companion and private SMTP
+receiver in the run. Preserve the existing storage and disclosure checks.
+
+1. Add `"$bench-keycloak"` to the runner's cleanup trap before starting it.
+   Copy `_t026_oidc.py` beside `_t026.py` in the disposable container only.
+   Set `bench --site registry.localhost set-config t026_keycloak 1 --parse`.
+2. Include `t026_keycloak.conf` in the TLS proxy's HTTP block. Keep the
+   disposable certificate's localhost DNS name and 127.0.0.1 IP address.
+   Set both `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` to the test CA at
+   `/tmp/registry-ca.crt` for the application worker. Keep certificate
+   verification enabled.
+3. Start the isolated Chromium container with `-e T026_KEYCLOAK=1` and
+   omit `REGISTRY_TEST_PASSWORD`. From this directory, run the following
+   after the proxy is ready. Preload the pinned Keycloak 26.8.2 image.
+   The realm has five temporary subjects and no direct password grant.
+   The fixture generates and transfers its credentials over private pipes.
+
+   ```sh
+   bash t026_keycloak.sh "$bench" "$browser"
+   python3 -u t026_bridge.py "$bench" "$browser" --installed-healthlinc --patient-first
+   ```
+
+4. Require six verified HTTPS callbacks. The registrar signs in once,
+   the first patient twice, and the second patient, other registrar and
+   facility member once each. The last two have no grant at this practice.
+   The patients have different Keycloak subjects even when invitations
+   reach the same contact. Check the record is withheld before independent
+   verification, then verify revocation and assisted recovery.
+5. Retain only aggregate results. Remove the entire isolated run including
+   the realm, temporary client material and browser profile. Keep integrated
+   acceptance pending for the actual deployment and delivery configuration.
+
 ### Installed companion on two disposable sites
 
 For PP-07, run the full workflow with `--installed-healthlinc`. In this
@@ -471,4 +506,4 @@ This exercises Frappe's message builder, post-commit callback and SMTP
 client with a fixed synthetic destination. The local inbox still accepts
 delivery in the issuing transaction. This test does not configure a
 production sender or cover background retries, provider acceptance,
-hosted mail delivery or patient identity verification by HealthLinc.
+hosted mail delivery or deployment approval for Keycloak sign-in.

@@ -173,6 +173,14 @@ class WebPortal(Portal):
 
 
 class FormScreen(Screen):
+    def patient(self, op, data):
+        if frappe.conf.get("t026_keycloak") == 1 and not self.ctx.signed_in:
+            from open_practice import _t026_oidc
+
+            require(op == "home")
+            return self.page(_t026_oidc.BUTTON)
+        return super().patient(op, data)
+
     def staff_tasks(self, key):
         # The detail screen renders one authorized row from the same roster.
         actor, action, rows = self.owner.disclosure
@@ -195,6 +203,12 @@ def portal_time():
 
 def scope(api, *, fields=None, payload=None):
     user = frappe.session.user
+    principal = None
+    if user != "Guest" and frappe.conf.get("t026_keycloak") == 1:
+        from open_practice import _t026_oidc
+
+        principal = _t026_oidc.principal(user)
+        api.keycloak = _t026_oidc.IDP
     if user == fixture.bench.REGISTRAR:
         try:
             staff = fixture.actor()
@@ -206,6 +220,8 @@ def scope(api, *, fields=None, payload=None):
         require(staff.roster_id == fixture.STAFF)
         return Context("staff", actor=staff.roster_id)
     if user in (PATIENT, SHARED):
+        if principal is not None:
+            return Context("patient", identity=principal)
         # Distinct authenticated subjects, even when both receive the same email.
         subject = "test-person" if user == PATIENT else "second-person"
         return Context("patient", identity=IDP._verified_subject(subject))

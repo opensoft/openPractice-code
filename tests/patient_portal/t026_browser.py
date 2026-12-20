@@ -32,6 +32,55 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
            "statement usd", "paid usd", "check in at", "test-person", "second-person")
 
 
+# Only the disposable realm runner sets this option and supplies private fixtures.
+KEYCLOAK = os.environ.get("T026_KEYCLOAK") == "1"
+KEYCLOAK_SITE = "https://localhost:9444"
+LOGIN = ORIGIN + "/api/method/open_practice._t026_oidc."
+identities = {}
+logins = Counter()
+pending_login = {}
+if KEYCLOAK:
+    from pathlib import Path
+
+    path = Path("/tmp/t026-users")
+    identities = json.loads(path.read_bytes())
+    path.unlink()
+    assert not os.environ.get("REGISTRY_TEST_PASSWORD")
+
+
+def keycloak_login(page, *, touch=False, status=200):
+    user = pending_login[page]
+    username, password = identities[user]
+    button = page.get_by_role("button", name="Sign in with Keycloak", exact=True)
+    with page.expect_response(lambda reply: reply.url.startswith(KEYCLOAK_SITE + "/realms/portal-test/")
+                              and reply.request.is_navigation_request(), timeout=30000) as challenge:
+        button.tap() if touch else button.press("Enter")
+    assert challenge.value.security_details()["protocol"] == "TLS 1.3"
+    page.wait_for_url(KEYCLOAK_SITE + "/realms/portal-test/**", timeout=30000)
+    assert page.url.startswith(KEYCLOAK_SITE + "/realms/portal-test/")
+    expect(page.locator("#password")).to_be_visible(timeout=20000)
+    assert page.url.startswith(KEYCLOAK_SITE + "/realms/portal-test/")
+    if page.locator("#username").is_visible():
+        page.locator("#username").fill(username)
+    else:
+        # prompt=login can present a password-only challenge for the current user.
+        assert username == "portal" and logins[username] == 1
+        print("STEP returning Keycloak patient prompted again", flush=True)
+    page.locator("#password").fill(password)
+    with page.expect_response(lambda reply: reply.url.startswith(LOGIN + "callback?"),
+                              timeout=30000) as callback, page.expect_response(ROUTE, timeout=30000) as landing:
+        page.locator("#kc-login").click(timeout=30000)
+    response = callback.value
+    assert response.status == 303 and response.security_details()["protocol"] == "TLS 1.3"
+    assert response.headers.get("referrer-policy") == "no-referrer"
+    assert "no-store" in response.headers.get("cache-control", "")
+    page.wait_for_url(ROUTE, timeout=30000)
+    assert not landing.value.request.header_value("referer")
+    check(page, landing.value, status)
+    logins[username] += 1
+    print("STEP HTTPS Keycloak callback and Frappe landing", sum(logins.values()), status, flush=True)
+
+
 def report(kind, value):
     observations[kind] += 1
     raw = value.lower()
@@ -101,6 +150,13 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
     context.on("request", lambda request: report("requests", request.url))
     page = context.new_page()
     page.set_default_timeout(8500)
+    if user and KEYCLOAK:
+        assert not guest_link
+        pending_login[page] = user
+        assert page.goto(LOGIN + "entry").ok
+        if user not in ("synthetic.portal@registry.test", "synthetic.household@registry.test"):
+            keycloak_login(page, status=status)
+        return page
     if user:
         assert page.goto(ORIGIN + "/api/method/ping").ok
         login = page.evaluate("""async ([usr,pwd]) => {
@@ -119,6 +175,8 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
 
 
 def press(page, label, status=200, *, touch=False, within=None):
+    if KEYCLOAK and label == "Sign in with Keycloak":
+        return keycloak_login(page, touch=touch, status=status)
     scope = page if within is None else within
     button = scope.get_by_role("button", name=label, exact=True)
     with page.expect_navigation(wait_until="domcontentloaded") as pending:
@@ -1215,6 +1273,9 @@ def exercise(browser, *, patient_first=False, installed=False):
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
     other = session(browser, "synthetic.other-registrar@registry.test", status=403)
     assert other.get_by_role("button").count() == 0
+    if KEYCLOAK:
+        facility = session(browser, "synthetic.facility@registry.test", status=403)
+        assert facility.get_by_role("button").count() == 0
     reference = originate(staff)
     assert control("withdraw")["access"] == 0
     home(staff, 403)
@@ -2080,6 +2141,11 @@ if __name__ == "__main__":
             assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
             result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers),
                                           guest_deliveries=len(delivery_markers))
+            if KEYCLOAK:
+                assert logins == Counter(registrar=1, portal=2, household=1, facility=1,
+                                        **{"other-registrar": 1})
+                result["keycloak"] = dict(logins=dict(logins), tls="1.3", native_callback=True,
+                                          facility_without_assignment_denied=True, password_path=False)
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

@@ -51,12 +51,37 @@ def revise_bill():
     f.db.commit()
 
 
+def verified_actor(account):
+    if frappe.conf.get("t026_keycloak") == 1:
+        from open_practice import _t026_oidc
+
+        return _t026_oidc.IDP._verified_subject(test_subjects[account]).actor
+    subject = "test-person" if account == app.PATIENT else "second-person"
+    return app.IDP._verified_subject(subject).actor
+
+
+test_subjects = {}
+
+
 def seed(account_free, *, claim=False, household=False):
     t026_store.install()
     if not account_free:
         password = f.bench.read_password()
         for account in (app.PATIENT, app.SHARED):
             f.bench.seed_user(frappe, account, password)
+        if frappe.conf.get("t026_keycloak") == 1:
+            from pathlib import Path
+            from open_practice import _t026_oidc, frappe_keycloak
+
+            f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
+            path = Path("/tmp/t026-subjects")
+            test_subjects.update(json.loads(path.read_text()))
+            path.unlink()
+            assert set(test_subjects) == {app.PATIENT, app.SHARED, f.bench.REGISTRAR, _t026_oidc.FACILITY,
+                                          "synthetic.other-registrar@registry.test"}
+            assert len(set(test_subjects.values())) == len(test_subjects)
+            for local_user, subject in test_subjects.items():
+                frappe_keycloak._bind(local_user, _t026_oidc.ISSUER, subject)
         frappe.db.commit()
     for sql in (
         "t026_inbox(id BIGINT AUTO_INCREMENT PRIMARY KEY, channel VARCHAR(20), payload TEXT)",
@@ -215,9 +240,9 @@ def verified_disclosures(state, business):
     # Keep only pseudonyms in memory to recognize older, now revoked activations.
     activations = state.setdefault("activations", {})
     for epoch, person, subject in frappe.db.sql("SELECT epoch, patient, subject FROM t026_access"):
-        expected = {app.IDP._verified_subject("test-person").actor: f.pid}
+        expected = {verified_actor(app.PATIENT): f.pid}
         if state["household"]:
-            expected[app.IDP._verified_subject("second-person").actor] = f.other
+            expected[verified_actor(app.SHARED)] = f.other
         assert expected[subject] == person
         assert activations.setdefault(app.digest("activation:" + epoch), person) == person
     second = Counter()

@@ -70,12 +70,28 @@ class KeycloakJourneys(TestCase):
 
     def test_full_journey_retains_six_callbacks_and_facility_check(self):
         counts = Counter(registrar=1, portal=2, household=1, facility=1, **{"other-registrar": 1})
-        for args in ([], ["--patient-first"], ["--installed-healthlinc"],
-                     ["--installed-healthlinc", "--patient-first"]):
+        for args in ([], ["--patient-first"]):
             with self.subTest(args=args):
                 self.assertTrue(self.verify(args, [], counts)["facility_without_assignment_denied"])
                 with self.assertRaises(AssertionError):
                     self.verify(args, [], counts - Counter(facility=1))
+
+    def test_installed_companion_requires_fresh_login_and_same_booking(self):
+        counts = Counter(registrar=1, portal=3, household=1, facility=1, **{"other-registrar": 1})
+        for extra, method in (([], "keyboard"), (["--patient-first"], "touch")):
+            args = ["--installed-healthlinc", *extra]
+            report = dict(local_exit=True, guest_reopened=True, keycloak_exit=True,
+                          same_appointment=True, input=method)
+            with self.subTest(method=method):
+                check = self.verify(args, [], counts, visit_help={"return_after_exit": report})
+                self.assertTrue(check["facility_without_assignment_denied"])
+                for role in counts:
+                    with self.assertRaises(AssertionError):
+                        self.verify(args, [], counts - Counter({role: 1}), visit_help={"return_after_exit": report})
+                for name in report:
+                    with self.assertRaises(AssertionError):
+                        incomplete = {**report, name: False}
+                        self.verify(args, [], counts, visit_help={"return_after_exit": incomplete})
 
     def test_idle_requires_initial_and_fresh_sign_ins(self):
         for option in ("--idle", "--idle-default"):

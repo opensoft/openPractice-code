@@ -148,9 +148,19 @@ receiver in the run. Preserve the existing storage and disclosure checks.
    python3 -u t026_bridge.py "$bench" "$browser" --installed-healthlinc --patient-first
    ```
 
-4. Require six verified HTTPS callbacks. The registrar signs in once,
-   the first patient twice, and the second patient, other registrar and
-   facility member once each. The last two have no grant at this practice.
+   After closing the companion tab and refreshing the appointment, sign
+   out locally. Both the immediate response and the guest page in a fresh
+   tab must show the two phone links without a HealthLinc link, appointment,
+   visit history or balance. Complete Keycloak sign-out. Sign in again and
+   open the record. Check the same booking and visit identifiers, the
+   confirmed appointment and the restored companion link. The guest-first
+   run uses keyboard input here and the patient-first run uses touch.
+4. Require seven verified HTTPS callbacks with `--installed-healthlinc`.
+   The first patient signs in three times, including once after the
+   HealthLinc return and confirmed Keycloak sign-out. The ordinary full
+   journey without that option has two first-patient sign-ins and six
+   callbacks in total. The registrar, second patient, other registrar
+   and facility member sign in once each. The last two have no grant at this practice.
    The patients have different Keycloak subjects even when invitations
    reach the same contact. Check the record is withheld before independent
    verification, then verify revocation and assisted recovery.
@@ -175,7 +185,8 @@ with a new disposable site. Use the following changes together.
 4. Check the requested client, its one fixed return and the completed
    browser callbacks. In the full run two registrars use the staff
    client. Both adults and the facility user share the other client
-   for four returns. In the household run expect two staff returns and
+   for four returns, or five with `--installed-healthlinc`. In the
+   household run expect two staff returns and
    four patient returns, including two after changing users.
    Count a returned sign-in separately from permission to open a view.
    The practice still grants staff authority, verifies patients and

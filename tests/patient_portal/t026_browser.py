@@ -46,6 +46,7 @@ client_returns = Counter()
 identities = {}
 logins = Counter()
 pending_login = {}
+active_login = {}
 if KEYCLOAK:
     from pathlib import Path
 
@@ -120,6 +121,11 @@ def keycloak_result(options, accounts, callbacks, result):
     elif options in ([], ["--patient-first"], ["--installed-healthlinc"],
                      ["--installed-healthlinc", "--patient-first"]):
         expected = Counter(realm) + Counter(portal=1)
+        if "--installed-healthlinc" in options:
+            expected["portal"] += 1
+            assert result["visit_help"]["return_after_exit"] == dict(
+                local_exit=True, guest_reopened=True, keycloak_exit=True, same_appointment=True,
+                input="touch" if "--patient-first" in options else "keyboard")
         evidence["facility_without_assignment_denied"] = True
     else:
         raise ValueError("Unexpected browser journey")
@@ -145,7 +151,7 @@ def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=Fals
         page.locator("#username").fill(username)
     else:
         # prompt=login can present a password-only challenge for the current user.
-        assert username == "portal" and (logins[username] == 1 or retry)
+        assert username == "portal" and (active_login.get(page) == username or retry)
         print("STEP returning Keycloak patient prompted again", flush=True)
     page.locator("#password").fill(password)
     destination = nullcontext() if hold_view else page.expect_response(ROUTE, timeout=30000)
@@ -167,6 +173,7 @@ def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=Fals
     page.wait_for_url(ROUTE, timeout=30000)
     assert not landing.value.request.header_value("referer")
     check(page, landing.value, status)
+    active_login[page] = username
     logins[username] += 1
     client_returns[client] += 1
     print("STEP HTTPS Keycloak callback and Frappe landing", sum(logins.values()), status, flush=True)
@@ -1543,6 +1550,8 @@ def exercise(browser, *, patient_first=False, installed=False):
     assert control("status")["access"] == 1
 
     help_checks = visit_help(patient, installed=installed)
+    if installed and KEYCLOAK:
+        help_checks["return_after_exit"] = revisit_after_exit(patient, touch=patient_first)
     schedule = exercise_desk(staff, patient, reference)
     with patient.expect_download() as calendar:
         patient.get_by_role("button", name="Download calendar entry").tap()
@@ -2204,19 +2213,46 @@ def check_visit_task(page, *, done, touch=False):
     expect(page.get_by_role("button", name="Acknowledge arrival instructions")).to_have_count(int(not done))
 
 
+def check_signed_out_view(page):
+    # check() has already verified the two configured telephone destinations.
+    expect(page.locator("#practice-help a")).to_have_text(["Call scheduling", "Call billing"])
+    expect(page.get_by_role("link", name="Open HealthLinc")).to_have_count(0)
+    expect(page.get_by_role("button", name="Sign out", exact=True)).to_have_count(0)
+    body = page.locator("body").inner_text()
+    assert not any(term in body for term in ("Next appointment", "Visits and history",
+                                              "Demo clinic", "Visit share", "Balance", "USD"))
+
+
+def revisit_after_exit(patient, *, touch):
+    """After the companion tab closes, finish sign-out and reopen the same booking."""
+    appointment = confirmed_visit(patient)
+    expect(patient.get_by_role("link", name="Open HealthLinc")).to_be_visible()
+    sign_out_patient(patient, touch=touch)
+    keycloak_login(patient, touch=touch)
+    expect(patient.get_by_role("button", name="Open my record", exact=True)).to_be_visible()
+    assert "Demo clinic" not in patient.locator("main").inner_text()
+    press(patient, "Open my record", touch=touch)
+    assert confirmed_visit(patient) == appointment
+    expect(patient.get_by_role("link", name="Open HealthLinc")).to_be_visible()
+    print("STEP same visit restored after local exit, guest reopen and Keycloak exit", flush=True)
+    return dict(local_exit=True, guest_reopened=True, keycloak_exit=True,
+                same_appointment=True, input="touch" if touch else "keyboard")
+
+
 def sign_out_patient(page, *, touch):
     """End local access first, then confirm the identity provider exit."""
     exit_button = page.get_by_role("banner").get_by_role("button", name="Sign out", exact=True)
     expect(exit_button).to_be_visible()
     press(page, "Sign out", touch=touch)
     notice(page, "Signed out of openPractice")
-    expect(page.get_by_role("button", name="Sign out", exact=True)).to_have_count(0)
-    assert "USD" not in page.locator("body").inner_text()
+    check_signed_out_view(page)
     fresh = page.context.new_page()
-    home(fresh)
-    expect(fresh.get_by_role("heading", name="Enter a visit or payment code")).to_be_visible()
-    assert "USD" not in fresh.locator("body").inner_text()
-    fresh.close()
+    try:
+        home(fresh)
+        expect(fresh.get_by_role("heading", name="Enter a visit or payment code")).to_be_visible()
+        check_signed_out_view(fresh)
+    finally:
+        fresh.close()
     finish = page.get_by_role("link", name="Finish signing out of Keycloak", exact=True)
     expect(finish).to_be_visible()
     if touch:
@@ -2234,6 +2270,7 @@ def sign_out_patient(page, *, touch):
     page.wait_for_url(LOGIN + "entry")
     assert result.value.status == 200 and result.value.security_details()["protocol"] == "TLS 1.3"
     expect(page.get_by_role("heading", name="Sign in to openPractice", exact=True)).to_be_visible()
+    active_login.pop(page)
 
 
 def exercise_household(browser):

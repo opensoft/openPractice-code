@@ -184,7 +184,7 @@ class KeyboardEntry(TestCase):
             link, received = read_guest_message(kind, body)
             self.assertEqual(received, code)
             self.assertEqual(read_guest_message(kind, body.replace("\n", "\r\n")), (link, code))
-            self.assertEqual(link, "https://127.0.0.1:8443/api/method/open_practice._t026.screen#"+kind+"-code")
+            self.assertEqual(link, "https://127.0.0.1:8443/api/method/open_practice.patient_portal.web.screen#"+kind+"-code")
             self.assertNotIn(code, link)
             self.assertEqual(body.count(code), 1)
             if kind == "payment":

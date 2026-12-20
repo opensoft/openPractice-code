@@ -15,7 +15,7 @@ INTRO = "Enter this code in the test portal. The practice must verify your ident
 
 # The destination is identical for every recipient of a given type.
 # Only the separate code entered in the form identifies the grant.
-GUEST_PAGE = "https://127.0.0.1:8443/api/method/open_practice._t026.screen"
+GUEST_PAGE = "https://127.0.0.1:8443/api/method/open_practice.patient_portal.web.screen"
 VISIT_SUBJECT = "Synthetic openPractice visit"
 
 

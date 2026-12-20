@@ -5,24 +5,18 @@ supply a trusted portal_site.controller() that binds this request to its
 PortalEntry. No fixture, secret or role assignment is part of these routes.
 """
 
-from importlib import import_module
 import os
 
 import frappe
+
+from open_practice.patient_portal.frappe_site import site_binding
 
 
 CALLBACK = "/api/method/open_practice.patient_portal.sign_in.callback"
 
 
 def _controller():
-    if frappe.conf.get("open_practice_portal_sign_in") != 1 or not frappe.request.is_secure:
-        raise frappe.DoesNotExistError
-    try:
-        binding = import_module("open_practice.portal_site")
-    except ModuleNotFoundError as exc:
-        if exc.name != "open_practice.portal_site":
-            raise
-        raise frappe.DoesNotExistError from None
+    binding = site_binding("open_practice_portal_sign_in")
     controller = binding.controller()
     if (controller.login.origin != "https://" + frappe.request.host
             or controller.login.callback != CALLBACK):

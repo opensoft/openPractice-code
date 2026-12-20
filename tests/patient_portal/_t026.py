@@ -5,13 +5,13 @@ import json
 from pathlib import Path
 import time
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 import frappe
-from werkzeug.wrappers import Response
 
 import installed_recovery as fixture
 import t026_store
-from open_practice.patient_portal import registry_invitations
+from open_practice.patient_portal import registry_invitations, web
+from open_practice.patient_portal.web import COOKIE, PATH, TTL, practice_phones
 from open_practice.patient_portal.registry_email import RegistryContacts
 from open_practice.patient_portal.registry_sessions import Publication, RegistrySchedule
 from open_practice.registry.frappe_context import resolve_staff_actor
@@ -22,14 +22,11 @@ from open_practice.registry import audit, patients
 from open_practice.registry.api import v1
 from open_practice.registry.context import RegistryAccessDenied
 
-PATH = "/api/method/open_practice._t026.screen"
 ORIGIN = "https://127.0.0.1:8443"
 PATIENT = "synthetic.portal@registry.test"
 SHARED = "synthetic.household@registry.test"
-COOKIE = "__Host-t026"
 KEY = Path("/tmp/t026-fixture.key")
 FAULT = Path("/tmp/t026-interruption")
-TTL = 900
 # The private bench maps fixture sessions. No external login runs here.
 IDP = Keycloak("https://identity.test/realms/test", "synthetic-portal")
 
@@ -162,14 +159,12 @@ class WebPortal(Portal):
         return person
 
 
-class FormScreen(Screen):
+class FormScreen(web.FormScreen):
     def patient(self, op, data):
-        if frappe.conf.get("t026_keycloak") == 1 and not self.ctx.signed_in:
-            from open_practice import portal_site
-
-            require(op == "home")
-            return self.page(portal_site.controller().button)
-        return super().patient(op, data)
+        if frappe.conf.get("t026_keycloak") == 1:
+            return super().patient(op, data)
+        # The older local password rehearsal is available only to this fixture.
+        return Screen.patient(self, op, data)
 
     def staff_tasks(self, key):
         # The detail screen renders one authorized row from the same roster.
@@ -177,12 +172,6 @@ class FormScreen(Screen):
         require(action == "staff_list" and key in rows)
         self.owner.disclosure = (actor, "staff_detail", [key])
         return super().staff_tasks(key)
-
-    def form(self, label, op, **fields):
-        if self.ctx.role != "guest":
-            fields["csrf_token"] = self.csrf
-        form = super().form(label, op, **fields)
-        return form.replace('action="/"', f'action="{PATH}"', 1)
 
 
 def portal_time():
@@ -301,80 +290,16 @@ def save(context, token, guard):
     )
 
 
-def response(body, status=200):
-    kind = "text/html"
-    headers = {"Cache-Control": "private, no-store", "Referrer-Policy": "same-origin",
-               "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
-               "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
-                                          "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}
-    if isinstance(body, tuple):
-        filename, kind, body = body
-        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-    return Response(body, status=status, headers=headers, mimetype=kind)
+def portal_command():
+    db = WebConnection(fixture.A)
+    owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
+                             v1._practice_day, v1._handle_key())
+    return WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db), keycloak=IDP).command()
 
 
-def practice_phones():
-    # This isolated site serves the single published practice, even on error pages.
-    return dict(scheduling_phone=frappe.conf.get("open_practice_scheduling_phone"),
-                billing_phone=frappe.conf.get("open_practice_billing_phone"))
-
-
-def unavailable(code):
-    message = "Request unavailable. Return to the portal or contact the practice."
-    restart = f'<a href="{PATH}">Return to portal</a>'
-    return response(Screen(None, Context("guest"), "", **practice_phones()).page(restart, message), code)
-
-
-@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
-def screen(**kwargs):
+def screen_controller():
     t026_store.check_site()
-    reset_on_denial = False
-    try:
-        request = frappe.request
-        require(request.host == "127.0.0.1:8443" and not request.query_string)
-        fields = {}
-        if request.method == "POST":
-            require(request.headers.get("Origin") == ORIGIN
-                    and request.mimetype == "application/x-www-form-urlencoded"
-                    and 0 < request.content_length <= 4096)
-            require(all(len(values) == 1 for _, values in request.form.lists()))
-            fields = request.form.to_dict()
-            require("op" in fields and "guard" in fields)
-        csrf = frappe.sessions.get_csrf_token() if frappe.session.user != "Guest" else ""
-        db = WebConnection(fixture.A)
-        owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
-                                 v1._practice_day, v1._handle_key())
-        with WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db), keycloak=IDP).command() as api:
-            context = scope(api, fields=fields)
-            if context.role == "facility":
-                return response(facility_screen(api, context.identity))
-            token, guard = restore(context, request.cookies.get(COOKIE))
-            # Retire a denied current task, never the newer task in another tab.
-            # An existing grant survives a temporary practice disablement.
-            current_task = (fields.get("guard") == guard and fields.get("op") in ("ack", "checkout", "refresh")
-                            and fields.get("generation") == context.generation)
-            reset_on_denial = bool(context.guest and (request.method == "GET" or current_task)) or bool(
-                context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
-            )
-            view = FormScreen(api, context, guard, verification=api.verification,
-                              healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"),
-                              **practice_phones())
-            view.csrf = csrf
-            result = view.handle(fields)
-            api.record_response(result)
-            save(context, token, guard)
-        answer = response(result)
-        answer.set_cookie(COOKIE, token, max_age=TTL, secure=True, httponly=True, samesite="Strict", path="/")
-        return answer
-    except (Held, InvalidToken, RegistryAccessDenied, patients.PatientNotFound, KeyError, ValueError) as error:
-        reset_on_denial |= isinstance(error, InvalidToken) and request.method == "GET"
-        denied = unavailable(403)
-        # A normal GET can now start over without replaying a denied form.
-        if reset_on_denial and request.cookies.get(COOKIE):
-            denied.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
-        return denied
-    except InterruptedError:
-        return unavailable(503)
+    return web.PortalScreen(ORIGIN, portal_command, scope, restore, save, facility_screen, FormScreen)
 
 
 class RegistryInvitationConnection(t026_store.Connection):

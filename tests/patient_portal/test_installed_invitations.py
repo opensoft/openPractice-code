@@ -57,6 +57,8 @@ class InstalledInvitations(TestCase):
             self.app = load("_t026")
             with patch.object(open_practice, "_t026", self.app, create=True):
                 self.control = load("t026_control")
+        # The shared web module may already be loaded by a different fixture.
+        self.enterContext(patch.object(self.app.web, "frappe", frappe))
         self.app.RegistryInvitationConnection = lambda practice: self.db
         self.app.RegistryContacts = Mock(return_value=self.site.registry_email)
         self.app.prepared = Mock()
@@ -275,6 +277,7 @@ class InstalledInvitations(TestCase):
         self.withdraw_communication(error)
         request = self.app.frappe.request
         request.method, request.host, request.query_string = "POST", "127.0.0.1:8443", b""
+        request.is_secure = True
         request.headers = {"Origin": self.app.ORIGIN}
         request.mimetype, request.content_length = "application/x-www-form-urlencoded", 150
         request.cookies = {self.app.COOKIE: "view"}
@@ -284,13 +287,13 @@ class InstalledInvitations(TestCase):
         with patch.object(self.app.t026_store, "check_site", create=True), \
                 patch.object(self.app, "WebConnection", return_value=self.db), \
                 patch.object(self.app, "restore", return_value=("view", "current")), \
-                patch.object(self.app, "unavailable", side_effect=lambda code: code):
-            self.assertEqual(self.app.screen(), 403)
+                patch.object(self.app.web, "unavailable", side_effect=lambda code: code):
+            self.assertEqual(self.app.screen_controller().dispatch(), 403)
             fields.update(key="unrelated", guard="current")
-            self.assertEqual(self.app.screen(), 403)
+            self.assertEqual(self.app.screen_controller().dispatch(), 403)
             self.app.audit.commit_and_anchor.assert_not_called()
             fields.update(key=key)
-            self.assertEqual(self.app.screen(), 403)
+            self.assertEqual(self.app.screen_controller().dispatch(), 403)
         self.app.audit.commit_and_anchor.assert_called_once_with("A")
         self.app.prepared.assert_not_called()
         self.app.fixture.actor.side_effect = None

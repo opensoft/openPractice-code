@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from playwright.sync_api import expect, sync_playwright
 
 ORIGIN = "https://127.0.0.1:8443"
-ROUTE = ORIGIN + "/api/method/open_practice._t026.screen"
+ROUTE = ORIGIN + "/api/method/open_practice.patient_portal.web.screen"
 traffic = Counter()
 guest_requests = Counter()
 PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),

@@ -73,3 +73,9 @@ def controller():
 
     check()
     return PortalEntry(LOGIN, portal.PATH, SECRET.read_text, prepare_view)
+
+
+def screen_controller():
+    from open_practice import _t026
+
+    return _t026.screen_controller()

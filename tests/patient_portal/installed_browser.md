@@ -41,8 +41,15 @@ tablespace check in the disposable registry harness.
 2. In the bench container copy `installed_recovery.py`, `t026_store.py` and
    `t026_control.py` from this folder to `/tmp/`. Copy `_t026.py` beside the
    installed app's `open_practice/__init__.py` in the temporary container.
-   This is the only step that makes the test method reachable. No production
-   hooks, route changes or site patches are required.
+   Copy `_t026_oidc.py` as `open_practice/portal_site.py` for the site
+   binding in all modes. The app supplies the portal and guest screen at
+   `/api/method/open_practice.patient_portal.web.screen`. To mount it on
+   this disposable bench, set `OPEN_PRACTICE_PORTAL_SCREEN=1` on the
+   web worker and run
+   `bench --site registry.localhost set-config open_practice_portal_screen 1 --parse`.
+   Keep the worker flag off by default. The guest entry needs neither the
+   patient sign-in flag nor a patient account. The test binding supplies
+   the isolated storage, practice grants, owner services and disclosure audit.
    Before starting any browser mode, configure the two fictional phone
    numbers for this disposable site. The public help shown by this
    fixture belongs to practice A. Use only the supplied test numbers.
@@ -99,8 +106,7 @@ fixture password in step 5. Keep the HealthLinc companion and private SMTP
 receiver in the run. Preserve the existing storage and disclosure checks.
 
 1. Add `"$bench-keycloak"` to the runner's cleanup trap before starting it.
-   Copy `_t026_oidc.py` as `open_practice/portal_site.py` beside `_t026.py`
-   in the disposable container only. It supplies the site check, synthetic
+   The site binding from browser setup supplies the site check, synthetic
    identity configuration and view selection. The app now owns the three GET
    methods in `open_practice.patient_portal.sign_in`. The portal client returns
    to `/api/method/open_practice.patient_portal.sign_in.callback`.

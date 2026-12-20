@@ -76,6 +76,8 @@ def phone_action(service, number):
 
 
 class Screen:
+    action = "/"
+
     def __init__(self, owner, context, guard, *, verification=None, healthlinc_url=None, scheduling_phone=None, billing_phone=None):
         self.scheduling = phone_action("scheduling", scheduling_phone)
         self.billing = phone_action("billing", billing_phone)
@@ -87,7 +89,7 @@ class Screen:
         hidden = dict(op=op, guard=self.guard, **values)
         data = "".join(f'<input type=hidden name="{text(k)}" value="{text(v)}">' for k, v in hidden.items())
         context = f' aria-describedby="{text(described_by)}"' if described_by else ""
-        return f'<form method="post" action="/">{data}{fields}<button{context}>{text(label)}</button></form>'
+        return f'<form method="post" action="{text(self.action)}">{data}{fields}<button{context}>{text(label)}</button></form>'
 
     @staticmethod
     def prompt(label, name, *, target=""):

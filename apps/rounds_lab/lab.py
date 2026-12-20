@@ -449,10 +449,13 @@ class Lab:
 
     def allocation(self):
         self.access("staff")
-        return split_requests(self.requests(self.site), self.friday, DAY, self.now,
-                              lambda: self.access("staff"),
+        needs = self.requests(self.site)
+        plan = split_requests(needs, self.friday, DAY, self.now, lambda: self.access("staff"),
                               lambda resident: self.roster.active_period(
                                   PRACTICE, "operator-" + self.site, self.site, resident))
+        if self.requests(self.site) != needs:
+            raise PermissionError("Refresh the roster after a change to resident requests.")
+        return plan
 
     def can_review(self, actor, practice):
         if not self.session or actor != self.actor or practice != PRACTICE:

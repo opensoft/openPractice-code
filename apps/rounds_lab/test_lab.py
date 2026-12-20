@@ -293,6 +293,24 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             document(self.lab, "sample")
 
+    def test_readmission_during_planning_invalidates_requests_from_the_old_period(self):
+        self.act("planner")
+        self.act("split")
+        roster = self.lab.roster
+        current = roster.active_period
+
+        def readmit(practice, organization, site, resident):
+            if resident == "A2" and current(practice, organization, site, "A1").start < NOW:
+                roster.discharge("leave", self.lab.original_period("A", "A1"), at=NOW)
+                roster.admit("return", ServicePeriod(PRACTICE, "operator-A", "A", "A1", NOW))
+            return current(practice, organization, site, resident)
+
+        roster.active_period = readmit
+        with self.assertRaises(PermissionError):
+            self.lab.allocation()
+        self.assertEqual([r.patient for r in self.lab.requests("A")], ["A2", "A3"])
+        self.assertNotIn("Resident A1", document(self.lab, "sample"))
+
     def test_timing_comparison_changes_future_plans_without_writing_requests(self):
         self.act("planner")
         original = self.lab.requests("A")

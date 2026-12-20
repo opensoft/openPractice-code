@@ -117,7 +117,13 @@ class WeeklyCapacityTests(TestCase):
     def test_only_net_minutes_pass_to_recurring_rounds(self):
         usable = FIXED.patient_segment()
         self.assertEqual((usable.start, usable.minutes), (655, 30))
-        self.assertEqual(CALL.patient_segment().minutes, 0)
+        friday = CALL.patient_segment()
+        self.assertEqual((CALL.usable, friday.minutes, friday.confirmed), (0, 30, False))
+        for minutes, reason in ((15, "confirmation"), (45, "enough time")):
+            row, = preview_recurring(Need("a", "review", minutes), Pattern(FRI, (4,), count=1),
+                                     [friday], authorize=lambda n: True, in_service=lambda n: True)
+            self.assertEqual(row.status, "pending")
+            self.assertIn(reason, row.reason)
         result = preview_recurring(Need("a", "therapy", 45), Pattern(MON, (0,), count=1),
                                    [usable], authorize=lambda n: True, in_service=lambda n: True)
         self.assertEqual(result[0].status, "pending")

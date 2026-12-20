@@ -3,6 +3,7 @@ from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, t
 
 SIGN_IN = "Sign in"
 MY_ACCOUNTS = "My Accounts"
+BACK_TO_ROUTE = "Back to route"
 
 
 def patient_name(ref):
@@ -12,6 +13,10 @@ def patient_name(ref):
 def button(label, action, kind="primary"):
     icon = '<span aria-hidden="true">→</span>' if kind == "tile" else ""
     return f'<button name="action" value="{action}" class="{kind}">{label}{icon}</button>'
+
+
+def toolbar(content):
+    return f'<section class="controls">{content}</section>'
 
 
 def grid(content):
@@ -271,7 +276,7 @@ def series(lab):
     return (title(SITES[site], "Recurring rounds",
                   "Preview a separate series for one resident. Monday is fixed, Wednesday is flexible "
                   "and Friday needs confirmation. No visits are booked.")
-            + f'<section class="controls">{controls}{button("Update preview", "preview")}</section>'
+            + toolbar(controls + button("Update preview", "preview"))
             + panel(f"{available} available · {pending} pending",
                     "<p>Select any dates to skip, then update the preview. Changing the resident "
                     "or pattern clears skipped dates.</p>" + items)
@@ -289,7 +294,7 @@ def planner(lab):
         controls += select("margin", "Target margin", (0, 15, 20, 25, 30, 35), lab.margin, "%")
     lead = (title("Practice staff · Dr. Choi", "Plan rounds", "Three required sites. "
                   "Try different endpoints and time windows. Changes are previews only.")
-            + f'<section class="controls">{controls}{button("Recalculate","recalculate")}</section>')
+            + toolbar(controls + button("Recalculate", "recalculate")))
     if lab.use_history:
         lead += '<p>Using reviewed times for this route and the next Rebalance.</p>'
     if plan is None:
@@ -371,19 +376,19 @@ def split(lab):
     return (title("Practice staff · Dr. Lee", f"{visits} fit · {len(result.pending)} pending",
                   "Preview one facility at a time using current request durations. "
                   "Each day starts at 9 AM. Changing sites resets the Friday example.")
-            + f'<section class="controls">{controls}</section>'
+            + toolbar(controls)
             + grid("".join(shift_card(row) for row in result.rows)
                    + panel(SITES[lab.site], (pending or "<p>All requests fit.</p>")
                            + button(action, "friday")
                            + '<p class="note">No shift is extended or booked.</p>'))
-            + button("Back to route", "back", "secondary"))
+            + button(BACK_TO_ROUTE, "back", "secondary"))
 
 
 def route_summary(lab, learned):
     plan = lab.routes(learned=learned).best
     if not plan:
         return "No feasible route"
-    return f"{len(plan.scheduled)} visits · {plan.drive_minutes} min driving · {plan.remaining_minutes} min free"
+    return f"{len(plan.scheduled)} visits · {plan.drive_minutes} min on the road · {plan.remaining_minutes} min free"
 
 
 def timing(lab):
@@ -406,7 +411,7 @@ def timing(lab):
                            + "<p>Switch estimates for this route and the next Rebalance. "
                            "Existing requests and bookings stay unchanged.</p>"
                            + button(change, "forecast")))
-            + button("Back to route", "back", "secondary"))
+            + button(BACK_TO_ROUTE, "back", "secondary"))
 
 
 def team(lab):
@@ -424,9 +429,9 @@ def team(lab):
     return (title("Practice staff · Separate example", f"{len(result.assignments)} of 9 visits fit", overview)
             + '<p>Each clinician reserves 60 minutes for travel and setup. Six visits take 15 minutes '
             'each and three take 30 minutes each. This comparison leaves the calendar unchanged.</p>'
-            + f'<section class="controls">{scenarios}' + button("Compare capacity", "compare") + '</section>'
+            + toolbar(scenarios + button("Compare capacity", "compare"))
             + grid(cards) + f'<h3>{len(result.pending)} pending</h3>{pending}'
-            + button("Back to route", "back", "secondary"))
+            + button(BACK_TO_ROUTE, "back", "secondary"))
 
 
 def coverage(lab, plan):
@@ -484,7 +489,7 @@ def week(lab):
                 + "<p>Decisions stay in this exercise. No schedule will be published.</p>"
                 + review_actions(lab))
             + '<p>North territory example · 32 hours needed and 24 available. '
-            + f'Explore {gap // 60} more hours of qualified coverage.</p>' + button("Back to route", "back"))
+            + f'Explore {gap // 60} more hours of qualified coverage.</p>' + button(BACK_TO_ROUTE, "back"))
 
 
 def document(lab, token, error=False):

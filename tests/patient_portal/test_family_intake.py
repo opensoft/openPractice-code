@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from unittest import TestCase
 
 from open_practice.patient_portal.accounts import Member, PortalAccounts
@@ -54,10 +55,11 @@ class FamilyIntakeTests(TestCase):
         receipts = self.submit(self.forms)
         same = family_forms(self.members, defaults=self.shared, overrides={"form-1": self.other})
         self.assertEqual(self.submit(same), receipts)
-        with self.assertRaises(ValueError):
-            self.submit(family_forms(self.members, defaults=self.shared))
-        with self.assertRaises(ValueError):
-            self.submit(family_forms(self.members, defaults=self.other, overrides={"form-1": self.other}))
+        no_override = family_forms(self.members, defaults=self.shared)
+        changed_defaults = family_forms(self.members, defaults=self.other, overrides={"form-1": self.other})
+        for changed in (no_override, changed_defaults):
+            with self.assertRaises(ValueError):
+                self.submit(changed)
         self.assertEqual(self.submit(self.forms), receipts)
         self.session.logout()
         with self.assertRaises(PermissionError):
@@ -75,8 +77,9 @@ class FamilyIntakeTests(TestCase):
 
         self.submit(forms(self.other))
         self.assertEqual(forms(None)[0].answers, forms(self.other)[0].answers)
+        cleared = forms(None)
         with self.assertRaises(ValueError):
-            self.submit(forms(None))
+            self.submit(cleared)
 
     def test_partial_review_holds_only_one_child_and_retries_safely(self):
         pending = dict(zip(self.subjects, self.submit(self.forms)))
@@ -97,6 +100,19 @@ class FamilyIntakeTests(TestCase):
         group = self.session.require_patients("practice", self.subjects, "schedule")
         self.assertEqual([g.relationship for g in group], ["self"] + ["dependent"] * 3)
         self.assertEqual(tuple(pending.values()), self.submit(self.forms))
+
+    def test_neither_a_retired_nor_a_current_invitation_is_evidence(self):
+        receipt, = self.submit(self.forms[:1])
+        pending = {"parent": receipt}
+        deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+        old, current = [self.store.invite_patient("parent", "practice", "parent",
+                                                 expires_at=deadline, operations={"view"}) for _ in range(2)]
+        for ref in (old, current):
+            self.assertEqual(self.review(pending, {receipt: ref}), pending)
+            self.assertFalse(self.session.my_accounts())
+        grant = self.store.accept_invitation(self.session, current, actor="parent", practice="practice",
+                                             patient_id="parent", evidence="independent")
+        self.assertEqual(grant.operations, {"view"})
 
     def test_siblings_cannot_reuse_a_prior_receipt_or_proof_across_reviews(self):
         first, second = self.submit(self.forms[1:3])

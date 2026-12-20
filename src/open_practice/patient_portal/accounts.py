@@ -119,6 +119,7 @@ class PortalAccounts:
         self._submissions: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
         self._requests: dict[str, tuple[str, str, Member]] = {}
         self._invitations: dict[tuple[str, str], _Invitation] = {}
+        self._invitation_refs: set[str] = set()
         self._approvals: dict[str, _Approval] = {}
         self._revoked: dict[str, datetime] = {}
         self._decisions: list[AccessDecision] = []
@@ -145,6 +146,7 @@ class PortalAccounts:
                 raise ValueError("Review the existing approval before inviting this account.")
             invite = _Invitation(uuid4().hex, actor, rights, now, end)
             self._invitations[practice, patient_id] = invite
+            self._invitation_refs.add(invite.reference)
             return invite.reference
 
     def revoke_invitation(self, reference: str) -> None:
@@ -198,10 +200,12 @@ class PortalAccounts:
             return self._issue(actor, practice, kind, subject, site, kind,
                                evidence, rights, expires_at, None, now=_instant(self._clock()))
 
-    def _check_patient_evidence(self, practice, request_id, evidence):
+    def _check_evidence(self, kind, practice, request_id, evidence):
         """A proof can reproduce one decision, including across separate reviews."""
-        if evidence in self._requests:
-            raise ValueError("An intake receipt cannot verify authority.")
+        if kind != "patient":
+            return
+        if evidence in self._requests or evidence in self._invitation_refs:
+            raise ValueError("An intake receipt or invitation cannot verify authority.")
         if any(a.grant.kind == "patient" and a.grant.practice == practice
                and a.evidence == evidence and a.request_id != request_id for a in self._approvals.values()):
             raise ValueError("Supply separate proof for each patient decision.")
@@ -209,8 +213,7 @@ class PortalAccounts:
     def _issue(self, actor, practice, kind, subject, site, relationship,
                evidence, rights, expires_at, request_id, *, now):
         _references(actor, practice, subject, evidence)
-        if kind == "patient":
-            self._check_patient_evidence(practice, request_id, evidence)
+        self._check_evidence(kind, practice, request_id, evidence)
         if not rights or not rights.issubset(_OPERATIONS[kind]):
             raise ValueError("Choose explicit operations permitted for this account.")
         end = None if expires_at is None else _instant(expires_at)

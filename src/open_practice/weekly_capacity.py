@@ -46,7 +46,7 @@ class Shift:
     def patient_segment(self) -> Segment:
         """Pass this net capacity to other schedulers, excluding protected time."""
         window = self.window
-        return Segment(window.day, window.provider, self.usable, window.mode,
+        return Segment(window.day, window.provider, self.net_minutes, window.mode,
                        window.confirmed, self.patient_start)
 
 

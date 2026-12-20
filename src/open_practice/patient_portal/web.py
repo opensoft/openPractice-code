@@ -118,11 +118,23 @@ class PortalScreen:
         answer.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
         return answer
 
+    def _retire_guest(self, token, generation):
+        # The failed command has rolled back. Lock the current view again
+        # and retire only the failed generation. A delayed response must
+        # never clear a newer task in the same browser.
+        with self.command():
+            current = Context("guest")
+            restored, guard = self.restore(current, token)
+            if restored == token and current.generation == generation:
+                current.kind = current.guest = current.generation = ""
+                self.save(current, token, guard)
+
     def dispatch(self):
         request = frappe.request
         if not request.is_secure or self.origin != "https://" + request.host:
             raise frappe.DoesNotExistError
         reset_on_denial = False
+        failed_guest = None
         try:
             fields = form_fields(request, self.origin)
             csrf = frappe.sessions.get_csrf_token() if frappe.session.user != "Guest" else ""
@@ -137,7 +149,9 @@ class PortalScreen:
                 # A stale tab must not retire another tab's current task.
                 current_task = (fields.get("guard") == guard and fields.get("op") in ("ack", "checkout", "refresh")
                                 and fields.get("generation") == context.generation)
-                reset_on_denial = bool(context.guest and (request.method == "GET" or current_task)) or bool(
+                if context.guest and current_task:
+                    failed_guest = (token, context.generation)
+                reset_on_denial = bool(
                     context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
                 )
                 view = self.form_type(api, context, guard, verification=api.verification,
@@ -153,7 +167,14 @@ class PortalScreen:
         except (Held, InvalidToken, RegistryAccessDenied, patients.PatientNotFound, KeyError, ValueError) as error:
             reset_on_denial |= isinstance(error, InvalidToken) and request.method == "GET"
             denied = unavailable(403)
-            if reset_on_denial and request.cookies.get(COOKIE):
+            if failed_guest:
+                try:
+                    self._retire_guest(*failed_guest)
+                except (Held, InvalidToken, RegistryAccessDenied, patients.PatientNotFound, KeyError, ValueError):
+                    pass  # View expired or was replaced before cleanup.
+                except InterruptedError:
+                    return unavailable(503)
+            elif reset_on_denial and request.cookies.get(COOKIE):
                 denied.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
             return denied
         except InterruptedError:

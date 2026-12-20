@@ -82,6 +82,21 @@ class RebalanceReviewTests(TestCase):
         self.assertEqual(self.board.history(REVIEWER), (stale, current))
         self.assertEqual(stale.result.saved_minutes, 60)
 
+    def test_older_read_does_not_consume_the_current_review(self):
+        old = self.inputs
+        self.inputs = replace(old, revision=2)
+        proposal = self.board.propose(STAFF, MONDAY)
+        before = self.board.audit(STAFF)
+        self.inputs = old
+        with self.assertRaises(ValueError):
+            self.board.propose(STAFF, MONDAY)
+        with self.assertRaises(ValueError):
+            self.board.review(REVIEWER, proposal.id, "approve")
+        self.assertEqual(self.board.audit(STAFF), before)
+        self.inputs = replace(old, revision=2)
+        self.assertEqual(self.board.propose(STAFF, MONDAY), proposal)
+        self.assertEqual(self.board.review(REVIEWER, proposal.id, "approve").status, "approved")
+
     def test_refresh_cannot_return_to_older_or_conflicting_booking_data(self):
         proposal = self.board.propose(STAFF, MONDAY)
         newest = replace(self.inputs, revision=3)

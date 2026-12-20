@@ -115,12 +115,14 @@ class RebalanceReview:
     def _previous(self, actor: str, week: date, current: WeekInputs) -> Proposal | None:
         if week in self._latest:
             previous, ref = self._latest[week]
+            if current.revision < previous.revision:
+                raise ValueError("The practice returned an older revision.")
             if current == previous:
                 return self._proposals.get(ref) if ref else None
             if ref and self._proposals[ref].status == "pending":
                 stale = replace(self._proposals[ref], status="stale")
                 self._record(stale, actor, "supersede", current.revision)
-            if current.revision <= previous.revision:
+            if current.revision == previous.revision:
                 raise ValueError("Changed inputs require a newer revision.")
         self._latest[week] = current, None
         return None
@@ -154,6 +156,8 @@ class RebalanceReview:
             snapshot, _ = self._latest[proposal.week]
             current = self._read(self._practice, proposal.week)
             self._check(actor)
+            if current.revision < snapshot.revision:
+                raise ValueError("The practice returned an older revision.")
             if current.revision > snapshot.revision:
                 self._latest[proposal.week] = current, None
             status = "approved" if current == snapshot else "stale"

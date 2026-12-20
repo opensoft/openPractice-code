@@ -93,7 +93,7 @@ class MarginOverride:
 
 
 @dataclass(frozen=True)
-class Month:
+class MonthlyProjection:
     month: int
     rounds: int
     cost: Decimal
@@ -117,7 +117,7 @@ class Projection:
     dates: tuple[date, ...]
     economics: Economics
     quote: CoverageQuote
-    months: tuple[Month, ...]
+    months: tuple[MonthlyProjection, ...]
     rounding: str = field(default="Round each final fee up to cents independently", init=False)
 
     @property
@@ -173,8 +173,8 @@ def simulate_coverage(reservation: Reservation, calendar: Calendar, default_marg
 
     counts = Counter(day.month for day in dates)
     months = tuple(
-        Month(m, counts[m], _display(economics.exact_cost * counts[m]),
-              quote.per_round * counts[m], quote.monthly)
+        MonthlyProjection(m, counts[m], _display(economics.exact_cost * counts[m]),
+                          quote.per_round * counts[m], quote.monthly)
         for m in range(1, 13)
     )
     return Projection(facility, version, source, reservation, calendar, default_margin, override,

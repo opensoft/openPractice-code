@@ -79,6 +79,8 @@ class KeycloakJourneys(TestCase):
 
     def test_idle_requires_initial_and_fresh_sign_ins(self):
         for option in ("--idle", "--idle-default"):
+            with self.subTest(option=option):
+                self.assertEqual(self.browser.native_member_count([option]), 2)
             self.verify([option], [], Counter(registrar=2, portal=4))
             with self.assertRaises(AssertionError):
                 self.verify([option], [], Counter(registrar=1, portal=3))
@@ -128,12 +130,14 @@ class KeycloakJourneys(TestCase):
         for args in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
             with self.subTest(args=args):
                 self.assertEqual(self.browser.native_member_count(args), 2)
-        for arg in ("--delivery-timeout", "--account-free", "--contact-window", "--claim-rehearsal", "--cancellation"):
+        for arg in ("--delivery-timeout", "--no-healthlinc", "--account-free", "--contact-window",
+                    "--claim-rehearsal", "--cancellation"):
             with self.subTest(arg=arg):
                 self.assertEqual(self.browser.native_member_count([arg]), 1)
 
     def test_unrecognized_native_journey_cannot_use_default_counts(self):
-        for args in ([], ["--patient-first"], ["--installed-healthlinc", "--household"], ["--unknown"]):
+        for args in ([], ["--patient-first"], ["--installed-healthlinc", "--household"],
+                     ["--no-healthlinc", "--patient-first"], ["--idle", "--idle-default"], ["--unknown"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.browser.native_member_count(args)
 

@@ -8,6 +8,8 @@ from server import serve
 
 MY_ACCOUNTS = "My Accounts"
 WILLOW = "Willow Court"
+PLANNER = "Plan rounds"
+ROUND_CALENDAR = "Round calendar"
 RESIDENT_A4 = "Resident A4"
 ADD_LOGIN = "Add Login"
 SIGN_IN = "Sign in"
@@ -112,7 +114,7 @@ def exercise(page, url):
     visible("4 requests")
     assert "Resident B1" not in page.locator("main").inner_text()
     click(MY_ACCOUNTS)
-    click("Plan rounds")
+    click(PLANNER)
     visible("1 pending")
     fits()
     click("Split weekly requests")
@@ -273,7 +275,7 @@ def exercise(page, url):
     visible("Email verified")
     click(SIGN_IN)
     visible(MY_ACCOUNTS)
-    for label in ("Nia", WILLOW, "Plan rounds"):
+    for label in ("Nia", WILLOW, PLANNER):
         assert label not in page.locator("main").inner_text()
     click(ADD_LOGIN)
     page.get_by_role("checkbox", name="Maya Lane").uncheck()
@@ -296,6 +298,43 @@ def exercise(page, url):
         click(SCHEDULE_FAMILY)
         click(FIND_APPOINTMENTS)
         visible("30 min together")
+
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click("Wednesday round")
+    visible("45 min")
+    click("Allow home departure")
+    page.get_by_label("Start from").select_option("home")
+    click("Update capacity")
+    visible("60 min")
+    click("Withdraw home permission")
+    visible("45 min")
+    fits()
+    click("Publish sample round")
+    visible("Round published")
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    page.get_by_label(RESIDENT_A4).check()
+    page.get_by_label("Resident A5").check()
+    click("Add to rounds")
+    click(ROUND_CALENDAR)
+    for n in range(1, 6):
+        page.get_by_label(f"Resident A{n}").check()
+    click("Book or request selected")
+    visible("3 booked · 2 requested")
+    visible("Additional capacity needs approval.")
+    visible("Visit duration needs review.")
+    assert "home" not in page.locator("main").inner_text().lower()
+    fits()
+    click("Prepare visit list")
+    click("Verify prepared list")
+    visible("Visit list verified · 3 current")
+    click("Back to roster")
+    visible("2 requests")
+    click(MY_ACCOUNTS)
+    click("Oak Terrace")
+    expect(page.get_by_role("button", name=ROUND_CALENDAR)).to_have_count(0)
+    fits()
 
 
 if __name__ == "__main__":

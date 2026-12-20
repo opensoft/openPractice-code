@@ -6,6 +6,8 @@ from lab import ACTOR, CADENCES, DATED, DAY, FAMILY, PRACTICE, SCENARIOS, SITES,
 from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 from pricing_example import MARGINS, pricing
+from published_example import OPERATOR, SITE
+from published_views import CALENDAR, calendar, publication, resident_name
 from representatives import representatives
 from visit_prep import preparation
 
@@ -206,25 +208,42 @@ def confirmed(lab):
             + button("Prepare for visits", "prepare"))
 
 
+def _resident_row(default, needs, booked):
+    name = resident_name(default.patient)
+    row = line(name, f"Booked · {booked.start:%a %b %d, %H:%M}") if booked else ""
+    for index, need in enumerate(needs, 1):
+        duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
+        row += line(name, f"Request {index} · {duration}")
+    if booked or any((n.reference, n.day) == (default.reference, default.day) for n in needs):
+        return row, False
+    duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
+    return row + check("resident", default.patient, name, duration), True
+
+
 def roster(lab):
-    site = lab.access("facility", "roster").site
-    requests = lab.requests(site)
+    grant = lab.access("facility", "roster")
+    site = grant.site
+    published = (site, grant.subject) == (SITE, OPERATOR)
+    booked = {}
+    if published:
+        entries, current = lab.wednesday.roster_data()
+        booked = {row.resident: row for row in entries}
+        requests = [need for need, _ in current]
+    else:
+        requests = lab.requests(site)
     total = sum(r.minutes or 0 for r in requests)
     unknown = sum(r.minutes is None for r in requests)
     people = ""
     submit = ""
     for p in lab.roster.residents(lab.session, lab.selection):
-        default = lab.need(p)
-        needs = [r for r in requests if r.patient == p]
-        for i, need in enumerate(needs, 1):
-            duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
-            people += line("Resident " + p, f"Request {i} · {duration}")
-        if not any((r.reference, r.day) == (default.reference, default.day) for r in needs):
-            duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
-            people += check("resident", p, "Resident " + p, duration)
+        row, available = _resident_row(lab.need(p), [r for r in requests if r.patient == p], booked.get(p))
+        people += row
+        if available:
             submit = button("Add to rounds", "submit")
     if people:
         submit += button("Recurring rounds", "series", "secondary")
+    if published:
+        submit += button(CALENDAR, "calendar", "secondary")
     if can_coordinate(lab.access("facility", "roster")):
         submit += button("Visit readiness", "readiness", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
@@ -308,6 +327,10 @@ def exercises(lab):
     panels += panel("Two clinicians, one facility",
                    "<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>"
                    + button("Compare clinicians", "team", "secondary"))
+    if "conduct_rounds" in lab.access("staff").operations:
+        panels += panel("Wednesday at Willow Court",
+                        "<p>Reserve travel time and offer the remaining minutes to the facility.</p>"
+                        + button("Wednesday round", "publication", "secondary"))
     if "review" in lab.access("staff").operations:
         if lab.transferred:
             message = "Resident A4 has moved to Oak Terrace."
@@ -506,6 +529,8 @@ def document(lab, token, error=False):
               "relationships": relationships, "territories": territories,
               "billing": billing_settings, "finance": finance, "pricing": pricing,
               "estimates": duration_review, "representatives": representatives,
+              "calendar": lambda current: calendar(current, time),
+              "publication": lambda current: publication(current, time),
               "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">

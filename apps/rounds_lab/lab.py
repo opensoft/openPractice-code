@@ -8,6 +8,7 @@ from components import choice
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
+from published_example import WednesdayRound
 from visit_prep import Preparation
 
 from open_practice import group_scheduling as groups
@@ -171,6 +172,7 @@ class Lab:
                                  "manage_coverage", "conduct_rounds", "manage_relationships", "manage_billing"})
         self.operations = Operations(self, PRACTICE, NOW)
         self.prep = Preparation(self, PRACTICE)
+        self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
 
     @staticmethod
     def original_period(site, resident):
@@ -229,6 +231,7 @@ class Lab:
         needs = self.schedule.demand(self.actor, site)
         if site == "A":
             needs = self.operations.duration.apply(needs)
+            needs = self.wednesday.outstanding(needs)
         if self.session.require(self.selection, "schedule") != grant:
             raise PermissionError
         return needs
@@ -318,21 +321,35 @@ class Lab:
         else:
             self._rounds_page(action, fields)
 
-    def _rounds_page(self, action, fields):
-        if self.page == "planner" and action == "transfer":
+    def _planner_action(self, action, fields):
+        if action == "publication":
+            self.wednesday.enter_provider()
+        elif action == "transfer":
             self.simulate_transfer()
-        elif self.page == "planner" and action in ("split", "timing", "team"):
+        elif action in ("split", "timing", "team"):
             self.access("staff")
             self.page = action
+        elif action == "week":
+            self._week(action)
+        else:
+            self._rounds(action, fields)
+
+    def _rounds_page(self, action, fields):
+        if self.page == "planner":
+            self._planner_action(action, fields)
+        elif self.page in ("publication", "calendar"):
+            self.wednesday.act(action, fields)
+        elif self.page == "roster" and action == "calendar":
+            self.wednesday.enter_calendar()
         elif self.page in ("split", "timing"):
             self._planning(action, fields)
         elif self.page == "team":
             self._compare_team(action, fields)
-        elif self.page == "week" or (self.page == "planner" and action == "week"):
+        elif self.page == "week":
             self._week(action)
         elif self.page == "series" or (self.page == "roster" and action == "series"):
             self._series(action, fields)
-        elif self.page in ("roster", "planner"):
+        elif self.page == "roster":
             self._rounds(action, fields)
         else:
             raise PermissionError
@@ -592,11 +609,14 @@ class Lab:
             finish = start + timedelta(minutes=need.minutes or 1)
             return start >= self.now and (end is None or finish <= end)
 
+        existing = self.requests(grant.site)
+        if (grant.subject, grant.site) == ("operator-A", "A"):
+            existing += self.wednesday.existing()
         return preview_recurring(
             self.need(self.resident), pattern, segments.values(),
             authorize=lambda need: fits(need, grant.expires_at),
             in_service=lambda need: fits(need, period.end), skip=self.skipped,
-            existing=self.requests(grant.site),
+            existing=existing,
         )
 
     def unregistered(self):

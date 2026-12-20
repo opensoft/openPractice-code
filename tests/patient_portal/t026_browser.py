@@ -109,7 +109,8 @@ def keycloak_result(options, accounts, callbacks, result):
         expected = Counter(realm)
     elif options == ["--household"]:
         realm = {"registrar", "concurrent-registrar", "portal", "household"}
-        expected = Counter(realm)
+        expected = Counter(realm) + Counter(portal=1, household=1)
+        assert result["shared_browser"] == dict(local_exits=2, keycloak_exits=2, fresh_records=2)
     elif options in (["--delivery-timeout"], ["--cancellation"], ["--claim-rehearsal"], ["--no-healthlinc"]):
         expected = Counter(registrar=1, portal=1)
     elif options in (["--idle"], ["--idle-default"]):
@@ -2157,6 +2158,38 @@ def check_visit_task(page, *, done, touch=False):
     expect(page.get_by_role("button", name="Acknowledge arrival instructions")).to_have_count(int(not done))
 
 
+def sign_out_patient(page, *, touch):
+    """End local access first, then confirm the identity provider exit."""
+    exit_button = page.get_by_role("banner").get_by_role("button", name="Sign out", exact=True)
+    expect(exit_button).to_be_visible()
+    press(page, "Sign out", touch=touch)
+    notice(page, "Signed out of openPractice")
+    expect(page.get_by_role("button", name="Sign out", exact=True)).to_have_count(0)
+    assert "USD" not in page.locator("body").inner_text()
+    fresh = page.context.new_page()
+    home(fresh)
+    expect(fresh.get_by_role("heading", name="Enter a visit or payment code")).to_be_visible()
+    assert "USD" not in fresh.locator("body").inner_text()
+    fresh.close()
+    finish = page.get_by_role("link", name="Finish signing out of Keycloak", exact=True)
+    expect(finish).to_be_visible()
+    if touch:
+        finish.tap()
+    else:
+        finish.press("Enter")
+    page.wait_for_url(KEYCLOAK_SITE + "/realms/portal-test/protocol/openid-connect/logout**")
+    confirm = page.locator("#kc-logout")
+    expect(confirm).to_be_visible()
+    with page.expect_response(LOGIN + "entry") as result:
+        if touch:
+            confirm.tap()
+        else:
+            confirm.press("Enter")
+    page.wait_for_url(LOGIN + "entry")
+    assert result.value.status == 200 and result.value.security_details()["protocol"] == "TLS 1.3"
+    expect(page.get_by_role("heading", name="Sign in to openPractice", exact=True)).to_be_visible()
+
+
 def exercise_household(browser):
     """Two adult patients with a shared mailbox and one verified non-self guarantor."""
     verifier = session(browser, "synthetic.concurrent-registrar@registry.test", status=403)
@@ -2300,6 +2333,23 @@ def exercise_household(browser):
     assert receipt.value.path().read_bytes() == b"Paid USD 12.75"
     receipt.value.delete()
 
+    shared_browser = None
+    if KEYCLOAK:
+        print("STEP sign out both adults and return on the other browser", flush=True)
+        sign_out_patient(patient, touch=True)
+        sign_out_patient(second, touch=False)
+        assert control("status")["access"] == 2
+        patient, second = second, patient
+        for page, role in ((patient, "portal"), (second, "household")):
+            pending_login[page] = f"synthetic.{role}@registry.test"
+            keycloak_login(page, touch=page is second)
+            assert "USD" not in page.locator("main").inner_text()
+            press(page, "Open my record", touch=page is second)
+        expect(patient.get_by_role("button", name="Download Receipt", exact=True)).to_be_visible()
+        assert "Personal account" not in patient.locator("main").inner_text()
+        check_second()
+        shared_browser = dict(local_exits=2, keycloak_exits=2, fresh_records=2)
+
     print("STEP revoke the guarantor's portal access and retain the registry relationship", flush=True)
     press(staff, "Patient details", within=second_row())
     press(staff, "Revoke access")
@@ -2312,10 +2362,11 @@ def exercise_household(browser):
     assert final["acknowledgments"] == final["audit_counts"]["patient.instructions.completed"] == 1
     assert final["checkout"] == final["paid"] == final["posted"] == final["receipts"] == 1
     assert final["viewers"]["portal_patient"] == final["second_views"]["portal_staff_detail"] == 2
-    assert final["second_views"]["portal_statement"] == 3 and final["second_views"]["portal_record"] == 3
-    assert final["reads"] == 5 and final["unread"] == final["pending"] == 0
+    assert final["second_views"]["portal_statement"] == final["second_views"]["portal_record"] == (4 if KEYCLOAK else 3)
+    assert final["reads"] == (6 if KEYCLOAK else 5) and final["unread"] == final["pending"] == 0
     return dict(counts=final, pages=dict(traffic), registry=dict(statuses), relationship_retained=True,
                 visit_tasks=dict(keyboard=True, touch=True, retry=True, persisted=True),
+                shared_browser=shared_browser,
                 independent_activation=True, unavailable_and_zero=True, assignment_replayed=True,
                 second_issuer=True, withdrawn_issuer_denied=True, withdrawn_verifier_denied=True,
                 tls="1.3", external_messages=0, callbacks=2)

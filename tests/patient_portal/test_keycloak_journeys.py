@@ -34,13 +34,19 @@ class KeycloakJourneys(TestCase):
         mode = ["--household"]
         roles = {"registrar", "portal", "household", "concurrent-registrar"}
         self.assertCountEqual(self.realm.fixture_users(mode), roles)
-        evidence = self.verify(mode, mode, Counter(roles))
+        actual = Counter(roles) + Counter(portal=1, household=1)
+        exits = dict(local_exits=2, keycloak_exits=2, fresh_records=2)
+        evidence = self.verify(mode, mode, actual, shared_browser=exits)
+        with self.assertRaises(AssertionError):
+            self.verify(mode, mode, Counter(roles), shared_browser=exits)
+        with self.assertRaises(AssertionError):
+            self.verify(mode, mode, actual, shared_browser=dict(exits, keycloak_exits=1))
         self.assertNotIn("facility_without_assignment_denied", evidence)
         for role in roles:
             with self.subTest(role=role), self.assertRaises(AssertionError):
-                self.verify(mode, mode, Counter(roles - {role}))
+                self.verify(mode, mode, actual - Counter({role: 1}), shared_browser=exits)
         with self.assertRaises(AssertionError):
-            self.verify(mode, [], Counter(roles))
+            self.verify(mode, [], actual, shared_browser=exits)
 
     def test_single_patient_requires_both_sign_ins_and_no_extra_callbacks(self):
         for option in ("--delivery-timeout", "--no-healthlinc", "--claim-rehearsal", "--cancellation"):

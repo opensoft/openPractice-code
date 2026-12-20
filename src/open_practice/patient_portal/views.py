@@ -107,6 +107,9 @@ class Screen:
                   + f'<span id="{target}-next" hidden>Next button, {text(action)}</span>')
         return self.form(action, kind, fields=fields)
 
+    def account_controls(self):
+        return ""
+
     def page(self, content, status="", *, guest_entry=False):
         # A screen reader may announce the document title before the fragment
         # link. Both paths use one public title, even with a resumable task.
@@ -122,12 +125,13 @@ class Screen:
         background:#f3f8f8;overflow-wrap:anywhere}}section{{background:#fff;border:1px solid #ccdcdc;
         border-radius:12px;margin:1rem 0;padding:1rem}}button,input{{padding:.75rem;
         max-width:100%;box-sizing:border-box;font:inherit;margin:.25rem 0;border-radius:8px}}
+        header{{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}}
         button{{border:0;background:#075d5e;color:white;cursor:pointer}}a{{color:#074c76}}
         .code-start{{display:none}}.code-start:target{{display:inline-block;padding:.75rem 0}}
         main>a{{display:inline-block;padding:.625rem 0}}
         label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
         fieldset{{min-width:0}}legend{{max-width:100%}}small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
-        </style><body><small>OPENPRACTICE · SYNTHETIC ONLY</small>
+        </style><body><header><small>OPENPRACTICE · SYNTHETIC ONLY</small>{self.account_controls()}</header>
         <main><h1>{topic}</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
         <a href="#practice-help" autofocus aria-describedby="notice">Skip to practice help</a>
         {content}</main><footer id="practice-help" tabindex="-1"><h2>Practice help</h2>

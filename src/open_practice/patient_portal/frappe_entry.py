@@ -1,8 +1,10 @@
 """Keycloak portal entry for a Frappe host. No route is registered by this module."""
 
 from dataclasses import dataclass, field
+from html import escape
 import re
 from typing import Callable
+from urllib.parse import urlencode
 
 import frappe
 import jwt
@@ -40,6 +42,15 @@ class PortalEntry:
     def button(self):
         begin = self.login.callback.removesuffix(".callback") + ".begin"
         return f'<a role="button" href="{begin}">Sign in with Keycloak</a>'
+
+    @property
+    def logout_link(self):
+        """Keycloak confirms sign-out and returns to this portal's public entry."""
+        entry = self.login.callback.removesuffix(".callback") + ".entry"
+        query = urlencode({"client_id": self.login.provider.client,
+                           "post_logout_redirect_uri": self.login.origin + entry})
+        url = self.login.provider.issuer + "/protocol/openid-connect/logout?" + query
+        return f'<a href="{escape(url)}">Finish signing out of Keycloak</a>'
 
     def _page(self, title, status):
         return Response(

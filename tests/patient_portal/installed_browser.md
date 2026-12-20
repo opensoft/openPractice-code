@@ -165,7 +165,8 @@ with a new disposable site. Use the following changes together.
 4. Check the requested client, its one fixed return and the completed
    browser callbacks. In the full run two registrars use the staff
    client. Both adults and the facility user share the other client
-   for four returns. In the household run expect two returns on each.
+   for four returns. In the household run expect two staff returns and
+   four patient returns, including two after changing users.
    Count a returned sign-in separately from permission to open a view.
    The practice still grants staff authority, verifies patients and
    assigns facilities. Record counts only.
@@ -242,7 +243,10 @@ the registrar. Keep this isolated configuration off shared sites.
 ### Shared mailbox and delivery recovery with Keycloak
 
 For the shared mailbox, create a four-person realm on a fresh site.
-Each adult, the registrar and the independent verifier must sign in once.
+Each registrar signs in once. Each adult signs in twice.
+Only the portal client needs the fixed post-logout return to
+`https://127.0.0.1:8443/api/method/open_practice.patient_portal.sign_in.entry`.
+The disposable realm registers this separately from the sign-in callback.
 Before the first booking, give the second registrar a separate in-person
 verification grant. Confirm the view shows only the pending patient and
 the activation form. Withdraw the grant before submission and check the
@@ -255,8 +259,16 @@ registrar contact resolution and invitation authority for this office.
 The original registrar may see status but cannot confirm the second
 registrar’s preview. Verify one delivery, both staff identities in the
 audit and separate staff verification before access. Withdraw the second
-issuer’s authority and confirm registry read still works. Revoking the
-second adult’s portal access must preserve the guarantor relationship.
+issuer’s authority and confirm registry read still works.
+
+After the simulated payment, sign out both adults on their respective devices
+using the header button. Confirm a new tab on each browser shows the guest code
+page before leaving openPractice to finish sign-out at Keycloak. Confirm both
+returns to the portal sign-in page. Sign each adult in on the browser the
+other just used. Open each record independently. The first patient must still
+see the receipt, and the second only their own statement and no appointment.
+Revoke the second adult's portal access. The guarantor relationship and
+the first adult's appointment and receipt must remain intact.
 
 ```sh
 bash t026_keycloak.sh "$bench" "$browser" --household

@@ -95,3 +95,12 @@ class PortalEntryTests(TestCase):
                 replace(self.entry, landing=path)
         with self.assertRaises(ValueError):
             replace(self.entry, login=Mock(callback="/api/method/practice.other"))
+
+    def test_keycloak_exit_returns_to_the_configured_patient_entry(self):
+        self.login.provider = Keycloak("https://id.example.test/realms/example", "patient-portal")
+        self.login.origin = "https://practice.test"
+        link = self.entry.logout_link
+        self.assertEqual(link, '<a href="https://id.example.test/realms/example/protocol/openid-connect/logout?'
+                         'client_id=patient-portal&amp;post_logout_redirect_uri=https%3A%2F%2Fpractice.test'
+                         '%2Fapi%2Fmethod%2Fpractice.portal.entry">Finish signing out of Keycloak</a>')
+        self.read_secret.assert_not_called()

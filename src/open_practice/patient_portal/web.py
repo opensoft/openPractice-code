@@ -31,6 +31,11 @@ class FormScreen(Screen):
             fields["csrf_token"] = self.csrf
         return super().form(label, op, **fields)
 
+    def account_controls(self):
+        if self.ctx.role == "patient":
+            return self.form("Sign out", "sign_out")
+        return ""
+
     def patient(self, op, data):
         if not self.ctx.signed_in:
             from .sign_in import _controller
@@ -89,6 +94,30 @@ class PortalScreen:
     facility: Callable[[Portal, Principal], str]
     form_type: type[FormScreen] = FormScreen
 
+    def _sign_out(self, fields, csrf):
+        from frappe.handler import logout
+        from .sign_in import _controller
+
+        # This ends a local login, never the patient's enrollment or other devices.
+        require(csrf and fields.get("csrf_token") == csrf and set(fields) == {"op", "guard", "csrf_token"})
+        with self.command() as api:
+            context = self.scope(api, fields=fields)
+            require(context.role == "patient")
+            _, guard = self.restore(context, frappe.request.cookies.get(COOKIE))
+            require(fields["guard"] == guard)
+        logout()
+        try:
+            finish = _controller().logout_link
+        except frappe.DoesNotExistError:
+            finish = ""
+        body = Screen(None, Context("guest"), "", **practice_phones()).page(
+            "<p>Keycloak may still be signed in. Sign out of Keycloak before sharing this browser.</p>" + finish,
+            "Signed out of openPractice",
+        )
+        answer = response(body)
+        answer.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
+        return answer
+
     def dispatch(self):
         request = frappe.request
         if not request.is_secure or self.origin != "https://" + request.host:
@@ -97,6 +126,8 @@ class PortalScreen:
         try:
             fields = form_fields(request, self.origin)
             csrf = frappe.sessions.get_csrf_token() if frappe.session.user != "Guest" else ""
+            if fields.get("op") == "sign_out":
+                return self._sign_out(fields, csrf)
             with self.command() as api:
                 context = self.scope(api, fields=fields)
                 if context.role == "facility":

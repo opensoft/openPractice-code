@@ -110,3 +110,62 @@ class PortalScreenTests(TestCase):
         body = form.form("Confirm", "confirm")
         self.assertIn('name="csrf_token" value="form-proof"', body)
         self.assertIn('action="' + web.PATH + '"', body)
+
+    def test_patient_sign_out_is_available_before_and_after_opening_record(self):
+        web = self.load()
+        for role, signed, show in (("guest", False, False), ("staff", False, False),
+                                   ("verifier", False, False), ("patient", False, True),
+                                   ("patient", True, True)):
+            with self.subTest(role=role, signed=signed):
+                view = web.FormScreen(None, Context(role, signed_in=signed), "guard")
+                view.csrf = "form-proof"
+                body = view.page("<p>Welcome</p>")
+                self.assertEqual(body.count(">Sign out</button>"), int(show))
+                if show:
+                    self.assertLess(body.index(">Sign out</button>"), body.index("</header>"))
+                    self.assertIn('name="csrf_token" value="form-proof"', body)
+                    self.assertIn('name="op" value="sign_out"', body)
+                    self.assertIn('name="guard" value="guard"', body)
+
+    def post_sign_out(self):
+        self.request.method = "POST"
+        self.request.headers = {"Origin": self.origin}
+        self.request.mimetype = "application/x-www-form-urlencoded"
+        self.request.content_length = 64
+        self.request.form = Mock()
+        self.request.form.lists.return_value = [("op", ["sign_out"]), ("guard", ["guard"])]
+        self.request.form.to_dict.return_value = {"op": "sign_out", "guard": "guard", "csrf_token": "form-proof"}
+        self.site.sessions.get_csrf_token.return_value = "form-proof"
+        self.site.session.user = "patient"
+        self.modules["frappe.handler"] = Mock()
+        self.modules["open_practice.patient_portal.sign_in"] = Mock()
+        return self.modules["frappe.handler"].logout, self.modules["open_practice.patient_portal.sign_in"]._controller
+
+    def test_sign_out_ends_local_access_and_offers_the_configured_keycloak_exit(self):
+        logout, controller = self.post_sign_out()
+        web = self.load()
+        self.binding(web, "patient")
+        controller.return_value.logout_link = '<a href="https://id.example.test/logout">Finish signing out of Keycloak</a>'
+        result = web.screen()
+        logout.assert_called_once_with()
+        self.assertEqual(result.status, 200)
+        self.assertIn("Signed out of openPractice", result.body)
+        self.assertIn(controller.return_value.logout_link, result.body)
+        self.assertNotIn("Open my record", result.body)
+        self.assertNotIn("form-proof", result.body)
+        result.delete_cookie.assert_called_once_with(web.COOKIE, path="/", secure=True, httponly=True,
+                                                    samesite="Strict")
+        self.save.assert_not_called()
+        self.owner.record_response.assert_not_called()
+
+    def test_local_exit_still_works_when_portal_sign_in_is_disabled(self):
+        logout, controller = self.post_sign_out()
+        web = self.load()
+        self.binding(web, "patient")
+        controller.side_effect = self.site.DoesNotExistError
+        result = web.screen()
+        self.assertEqual(result.status, 200)
+        logout.assert_called_once_with()
+        self.assertIn("Signed out of openPractice", result.body)
+        self.assertIn("Keycloak may still be signed in", result.body)
+        self.assertNotIn("Finish signing out", result.body)

@@ -205,7 +205,9 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
-    sessions.complete(reply({'locations': [], 'providers': [], 'sessions': []}));
+    sessions.complete(
+      reply({'locations': [], 'providers': [], 'sessions': []}),
+    );
     await tester.pumpAndSettle();
     expect(lookups, isEmpty);
     expect(find.text('Dispatch invitation'), findsOneWidget);
@@ -234,6 +236,96 @@ void main() {
     expect(find.text('Invitation · sent'), findsNothing);
   });
 
+  for (final assisted in [false, true]) {
+    final channel = assisted ? 'assisted' : 'email';
+    testWidgets('scrolling preserves the $channel invitation until sent', (
+      tester,
+    ) async {
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      final requests = <String>[];
+      final preview = Completer<void>();
+      var state = 'none';
+      final api = RegistryApi(
+        MockClient((request) async {
+          final body = jsonDecode(request.body)['request'];
+          final action = body['action'] as String;
+          requests.add(action);
+          if (action == 'preview') await preview.future;
+          if (action != 'status') expect(body['revision'], state);
+          state = switch (action) {
+            'status' => state,
+            'preview' => assisted ? 'stopped' : 'preview',
+            'assist' => 'preview',
+            'confirm' => 'confirmed',
+            'dispatch' => 'sent',
+            _ => throw StateError(action),
+          };
+          // The installed registry returns action controls only on writes.
+          return reply({
+            'available': true,
+            'revision': state,
+            'state': state,
+            if (action != 'status' && state == 'preview')
+              'masked': assisted ? 'In person' : 'a***@example.invalid',
+            if (action == 'confirm') 'confirmed': true,
+            if (action == 'preview' && assisted) ...{
+              'assist': true,
+              'held': true,
+            },
+          });
+        }),
+        'csrf',
+        portalInvitations: true,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              controller: scroll,
+              children: [
+                PortalInvitation(
+                  api: api,
+                  practice: 'practice',
+                  office: 'office',
+                  patient: 'first',
+                  name: 'Test first',
+                  enabled: true,
+                  onAccessLost: (_) => fail('Unexpected loss of access'),
+                ),
+                const SizedBox(height: 3000),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final label in [
+        'Invite to portal',
+        if (assisted) 'Assist in person',
+        'Confirm invitation',
+        'Dispatch invitation',
+      ]) {
+        await tester.tap(find.text(label));
+        await tester.pump();
+        scroll.jumpTo(1600);
+        await tester.pump();
+        if (!preview.isCompleted) preview.complete();
+        await tester.pumpAndSettle();
+        scroll.jumpTo(0);
+        await tester.pumpAndSettle();
+      }
+      expect(requests, [
+        'status',
+        'preview',
+        if (assisted) 'assist',
+        'confirm',
+        'dispatch',
+        'status',
+      ]);
+    });
+  }
+
   testWidgets('a stopped assisted handoff gives channel-neutral guidance', (
     tester,
   ) async {
@@ -258,7 +350,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm invitation'));
     await tester.pumpAndSettle();
-    expect(find.text('Invitation stopped. No invitation sent.'), findsOneWidget);
+    expect(
+      find.text('Invitation stopped. No invitation sent.'),
+      findsOneWidget,
+    );
     expect(find.textContaining('Email unavailable'), findsNothing);
   });
 

@@ -161,8 +161,8 @@ class WebPortal(Portal):
         person = super().patient(key, portal=portal)
         try:
             live = patients.get_patient(fixture.A, key)
-        except patients.PatientNotFound:
-            # Portal.advance must commit the stop even if this role later returns.
+        except (patients.PatientNotFound, TimeoutError, ConnectionError):
+            # Let both staff paths retire the attempt before the registry recovers.
             raise Held() from None
         require(live["active"] and live["patient_id"] == key and live["practice_id"] == person["practice"] == fixture.A
                 and live["office_id"] == person["office"] == fixture.OFF)
@@ -195,11 +195,11 @@ def scope(api, *, fields=None, payload=None):
     if user == fixture.bench.REGISTRAR:
         try:
             staff = fixture.actor()
-        except RegistryAccessDenied:
+        except (RegistryAccessDenied, TimeoutError, ConnectionError):
             action = payload["action"] if payload else (fields or {}).get("op")
             if action in ("confirm", "dispatch"):
                 stop_withdrawn_attempt(api, action, fields=fields, payload=payload)
-            raise
+            raise RegistryAccessDenied() from None
         require(staff.roster_id == fixture.STAFF)
         return Context("staff", actor=staff.roster_id)
     if user in (PATIENT, SHARED):

@@ -97,12 +97,39 @@ def install():
     frappe.db.sql_ddl("""
         CREATE TRIGGER t026_revise_offer BEFORE UPDATE ON t026_slots FOR EACH ROW
         BEGIN
-          IF NOT (NEW.instructions <=> OLD.instructions AND NEW.starts <=> OLD.starts
-                  AND NEW.ends <=> OLD.ends AND NEW.location <=> OLD.location
-                  AND NEW.clinician <=> OLD.clinician AND NEW.zone <=> OLD.zone) THEN
+          DECLARE booking_changed BOOLEAN;
+          SET booking_changed = NOT (NEW.starts <=> OLD.starts AND NEW.ends <=> OLD.ends
+                  AND NEW.location <=> OLD.location AND NEW.clinician <=> OLD.clinician
+                  AND NEW.zone <=> OLD.zone);
+          IF booking_changed OR NOT (NEW.instructions <=> OLD.instructions) THEN
             SET NEW.revision = GREATEST(NEW.revision, OLD.revision + 1);
           ELSEIF NEW.revision < OLD.revision THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Stale instruction version';
+          END IF;
+          IF booking_changed THEN
+            UPDATE t026_visits SET version=version+1
+              WHERE slot=NEW.id AND state IN ('confirmed','pending');
+          END IF;
+        END""")
+    # Desk progression changes state itself. Only supersede a request that
+    # would otherwise stay pending after its booking or eligibility changed.
+    frappe.db.sql_ddl("""
+        CREATE TRIGGER t026_obsolete_request BEFORE UPDATE ON t026_visits FOR EACH ROW
+        BEGIN
+          IF NEW.version < OLD.version THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Stale visit version';
+          END IF;
+          IF NOT (NEW.eligible <=> OLD.eligible AND NEW.version <=> OLD.version
+                  AND NEW.patient <=> OLD.patient AND NEW.slot <=> OLD.slot AND NEW.state <=> OLD.state) THEN
+            UPDATE t026_links SET revoked=1 WHERE purpose='visit' AND target=NEW.id;
+          END IF;
+          IF OLD.state='pending' AND NEW.state='pending'
+             AND (NEW.eligible=0 OR NEW.version!=OLD.version) THEN
+            SET NEW.state='confirmed';
+            SET NEW.version=GREATEST(NEW.version, OLD.version + 1);
+            UPDATE t026_commands SET outcome='superseded'
+              WHERE patient=NEW.patient AND visit=NEW.id AND outcome='pending';
+            INSERT INTO t026_audit VALUES (UNIX_TIMESTAMP(),'schedule',NEW.patient,'cancel','superseded');
           END IF;
         END""")
     # Match the local portal owner. Re-granting a capability must not make
@@ -207,9 +234,16 @@ class Connection:
         check_site()
         return frappe.db.sql("SELECT appointment FROM t026_visits WHERE id=%s FOR UPDATE", (thread,))[0][0]
 
-    def linked(self, reference):
+    def linked_appointments(self, references):
         check_site()
-        return bool(frappe.db.sql("SELECT 1 FROM t026_visits WHERE appointment=%s FOR UPDATE", (reference,)))
+        if not references:
+            return set()
+        placeholders = ",".join(["%s"] * len(references))
+        rows = frappe.db.sql(
+            f"SELECT appointment FROM t026_visits WHERE appointment IN ({placeholders}) FOR UPDATE",
+            tuple(references),
+        )
+        return {row[0] for row in rows}
 
     def bind(self, thread, reference):
         check_site()

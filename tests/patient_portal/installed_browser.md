@@ -127,6 +127,24 @@ receiver in the run. Preserve the existing storage and disclosure checks.
    the realm, temporary client material and browser profile. Keep integrated
    acceptance pending for the actual deployment and delivery configuration.
 
+### Keycloak registrar for guest-only journeys
+
+Use the same private TLS and browser setup on a fresh site for each run.
+For the account-free case, create only the registrar in the disposable
+realm. Keep patient enrollment off. If a screen-reader container replaces
+the browser, set `T026_KEYCLOAK=1` on that final container too and run the
+realm setup after the replacement.
+
+```sh
+bash t026_keycloak.sh "$bench" "$browser" --staff-only
+python3 -u t026_bridge.py "$bench" "$browser" --account-free
+```
+
+Repeat on another fresh site with `--contact-window` on the bridge.
+Expect one verified registrar callback per run. Verify that no patient
+user, invitation or active portal grant exists, and that the guest never
+needs to sign in. The full patient journey above keeps all five users.
+
 ### Installed companion on two disposable sites
 
 For PP-07, run the full workflow with `--installed-healthlinc`. In this

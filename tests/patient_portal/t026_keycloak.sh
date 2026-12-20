@@ -1,6 +1,7 @@
 #!/bin/bash
 # Run after the private TLS proxy and browser start. The parent trap owns teardown.
 set -euo pipefail
+[[ $# == 2 || ( $# == 3 && $3 == --staff-only ) ]] || exit 2
 bench=$1
 browser=$2
 [[ $bench =~ ^openpractice-registry-t026-[a-f0-9]{16}-bench$ ]]
@@ -23,7 +24,7 @@ docker run -d --pull=never --name "$bench-keycloak" \
 ' >/dev/null
 test "$(docker inspect --format '{{.HostConfig.LogConfig.Type}}' "$bench-keycloak")" = none
 test "$(docker inspect --format '{{.Image}}' "$bench-keycloak")" = "$image"
-python3 -I -B t026_realm.py "$bench" "$browser" "$bench-keycloak"
+python3 -I -B t026_realm.py "$bench" "$browser" "$bench-keycloak" "${@:3}"
 docker exec "$bench" bash -ec '
   for i in $(seq 1 130); do
     if curl -fs --max-time 4 --cacert /tmp/registry-ca.crt https://localhost:9444/realms/portal-test/.well-known/openid-configuration | grep -q https://localhost:9444/realms/portal-test; then exit 0; fi

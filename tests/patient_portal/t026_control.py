@@ -65,23 +65,29 @@ test_subjects = {}
 
 def seed(account_free, *, claim=False, household=False):
     t026_store.install()
+    use_keycloak = frappe.conf.get("t026_keycloak") == 1
     if not account_free:
         password = f.bench.read_password()
         for account in (app.PATIENT, app.SHARED):
             f.bench.seed_user(frappe, account, password)
-        if frappe.conf.get("t026_keycloak") == 1:
-            from pathlib import Path
-            from open_practice import _t026_oidc, frappe_keycloak
+    if use_keycloak:
+        from pathlib import Path
+        from open_practice import _t026_oidc, frappe_keycloak
 
+        # Even on a site with no patient accounts the link issuer is a signed-in registrar.
+        expected = {f.bench.REGISTRAR}
+        if not account_free:
             f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
-            path = Path("/tmp/t026-subjects")
-            test_subjects.update(json.loads(path.read_text()))
-            path.unlink()
-            assert set(test_subjects) == {app.PATIENT, app.SHARED, f.bench.REGISTRAR, _t026_oidc.FACILITY,
-                                          "synthetic.other-registrar@registry.test"}
-            assert len(set(test_subjects.values())) == len(test_subjects)
-            for local_user, subject in test_subjects.items():
-                frappe_keycloak._bind(local_user, _t026_oidc.ISSUER, subject)
+            expected.update((app.PATIENT, app.SHARED, _t026_oidc.FACILITY, "synthetic.other-registrar@registry.test"))
+        path = Path("/tmp/t026-subjects")
+        subjects = json.loads(path.read_text())
+        path.unlink()
+        assert set(subjects) == expected and len(set(subjects.values())) == len(expected)
+        test_subjects.clear()
+        test_subjects.update(subjects)
+        for local_user, subject in subjects.items():
+            frappe_keycloak._bind(local_user, _t026_oidc.ISSUER, subject)
+    if use_keycloak or not account_free:
         frappe.db.commit()
     for sql in (
         "t026_inbox(id BIGINT AUTO_INCREMENT PRIMARY KEY, channel VARCHAR(20), payload TEXT)",

@@ -67,13 +67,15 @@ def keycloak_login(page, *, touch=False, status=200):
         assert username == "portal" and logins[username] == 1
         print("STEP returning Keycloak patient prompted again", flush=True)
     page.locator("#password").fill(password)
-    with page.expect_response(lambda reply: reply.url.startswith(LOGIN + "callback?"),
-                              timeout=30000) as callback, page.expect_response(ROUTE, timeout=30000) as landing:
-        page.locator("#kc-login").click(timeout=30000)
-    response = callback.value
-    assert response.status == 303 and response.security_details()["protocol"] == "TLS 1.3"
-    assert response.headers.get("referrer-policy") == "no-referrer"
-    assert "no-store" in response.headers.get("cache-control", "")
+    with page.expect_response(ROUTE, timeout=30000) as landing:
+        with page.expect_response(lambda reply: reply.url.startswith(LOGIN + "callback?"),
+                                  timeout=30000) as callback:
+            page.locator("#kc-login").click(timeout=30000)
+        response = callback.value
+        assert response.status == 303, f"Keycloak callback returned {response.status}"
+        assert response.security_details()["protocol"] == "TLS 1.3"
+        assert response.headers.get("referrer-policy") == "no-referrer"
+        assert "no-store" in response.headers.get("cache-control", "")
     page.wait_for_url(ROUTE, timeout=30000)
     assert not landing.value.request.header_value("referer")
     check(page, landing.value, status)
@@ -2141,7 +2143,12 @@ if __name__ == "__main__":
             assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
             result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers),
                                           guest_deliveries=len(delivery_markers))
-            if KEYCLOAK:
+            if KEYCLOAK and sys.argv[1:] in (["--account-free"], ["--contact-window"]):
+                assert set(identities) == {"synthetic.registrar@registry.test"}
+                assert result["counts"]["account_free"] and logins == Counter(registrar=1)
+                result["keycloak"] = dict(logins=dict(logins), tls="1.3", native_callback=True,
+                                          staff_only=True, password_path=False)
+            elif KEYCLOAK:
                 assert logins == Counter(registrar=1, portal=2, household=1, facility=1,
                                         **{"other-registrar": 1})
                 result["keycloak"] = dict(logins=dict(logins), tls="1.3", native_callback=True,

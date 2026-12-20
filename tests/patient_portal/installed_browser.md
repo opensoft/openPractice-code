@@ -512,7 +512,17 @@ Revoke and replace each guest link. Complete the first instruction as a
 guest and the revised instruction with staff assistance. Retries from the
 other screen must preserve the first actor for each version. Confirm that
 acknowledgment alone leaves the booking scheduled and creates no checkout.
-Verify one guest payment and one receipt after two synthetic confirmations.
+Before acknowledging, open the same task in a second tab with Resume
+previous task. Submit both open forms. Require a single guest completion
+and a single audit event. Repeat with Pay now before confirmation. Check
+for one pending checkout and no receipt. After two synthetic confirmations,
+refresh both tabs. Each must show no payment due and no Pay now button.
+Require one posting and one receipt.
+
+In both account-free runs count requests from each guest browser context
+including new tabs. Every request must use the guest screen. No guest
+request may open sign-in, Keycloak or HealthLinc. Run the registrar through
+Keycloak separately. Keep only aggregate counts.
 Use the staff desk to record arrival and verify that pre-visit actions end.
 
 ### Contact restrictions and deadlines

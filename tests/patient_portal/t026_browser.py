@@ -17,6 +17,7 @@ from playwright.sync_api import expect, sync_playwright
 ORIGIN = "https://127.0.0.1:8443"
 ROUTE = ORIGIN + "/api/method/open_practice._t026.screen"
 traffic = Counter()
+guest_requests = Counter()
 PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),
                  ("Call billing", "720.555.0131", "7205550131"))
 
@@ -207,6 +208,15 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
     context.on("console", lambda message: report("console", message.text))
     context.on("weberror", lambda error: report("page_errors", str(error.error)))
     context.on("request", lambda request: report("requests", request.url))
+    if not user:
+        # Include the first navigation, redirects, and any other tabs in this
+        # guest context. Count destinations without retaining URLs or codes.
+        guest_requests["contexts"] += 1
+
+        def count_destination(request):
+            guest_requests["screen" if request.url == ROUTE else "other"] += 1
+
+        context.on("request", count_destination)
     page = context.new_page()
     page.set_default_timeout(8500)
     if user and KEYCLOAK:
@@ -1234,6 +1244,17 @@ def exercise_contact_window(browser, staff, original, detail, issue, arrival):
                 independent_guest=True, callbacks=0, external_messages=0)
 
 
+def resume_before_submit(page, action, expected, *, touch=False):
+    """Keep a second view of the same task open before the first submission."""
+    other = page.context.new_page()
+    other.set_default_timeout(8500)
+    home(other)
+    press(other, "Resume previous task", touch=touch)
+    notice(other, expected)
+    expect(other.get_by_role("button", name=action, exact=True)).to_be_visible()
+    return other
+
+
 def exercise_account_free(browser, *, contact_window=False):
     """No patient account, invitation or prior visit projection exists on this site."""
     print("STEP guest-only booking on the staff registry", flush=True)
@@ -1276,13 +1297,20 @@ def exercise_account_free(browser, *, contact_window=False):
     notice(staff, "Link revoked")
     press(first, "Refresh", 403, touch=True)
     visit = arrival()
+    retry = resume_before_submit(visit, "Acknowledge", "Acknowledgment needed", touch=True)
     press(visit, "Acknowledge", touch=True)
     notice(visit, "Acknowledged")
+    assert control("status")["by_guest"] == 1
+    press(retry, "Acknowledge", touch=True)
+    notice(retry, "Acknowledged")
+    expect(retry.get_by_role("button", name="Acknowledge", exact=True)).to_have_count(0)
+    retry.close()
     detail()
     press(staff, "Record assisted acknowledgment")
     notice(staff, "Acknowledged")
     once = control("status")
     assert once["acknowledgments"] == once["by_guest"] == 1 and once["assisted"] == 0
+    assert once["audit_counts"]["guest.instructions.completed"] == 1
 
     print("STEP revised instructions, staff assistance and unchanged visit", flush=True)
     control("instructions")
@@ -1315,13 +1343,21 @@ def exercise_account_free(browser, *, contact_window=False):
             notice(staff, "Link revoked")
             press(money, "Refresh", 403)
             assert control("status")["checkout"] == 0
+    retry = resume_before_submit(money, "Pay now", "Payment due")
     press(money, "Pay now")
     notice(money, "Payment pending processor confirmation")
+    assert control("status")["checkout"] == 1
+    press(retry, "Pay now")
+    notice(retry, "Payment pending processor confirmation")
     pending = control("status")
     assert pending["checkout"] == 1 and pending["paid"] == pending["receipts"] == 0
+    assert pending["audit_counts"]["guest.checkout.pending"] == 1
     assert control("settle") == control("settle")
-    press(money, "Refresh")
-    notice(money, "No payment due")
+    for tab in (money, retry):
+        press(tab, "Refresh")
+        notice(tab, "No payment due")
+        expect(tab.get_by_role("button", name="Pay now", exact=True)).to_have_count(0)
+    retry.close()
 
     print("STEP staff arrival retires pre-visit controls", flush=True)
     desk = staff.context.new_page()
@@ -1347,10 +1383,14 @@ def exercise_account_free(browser, *, contact_window=False):
         assert final["guest_delivery"] == dict(visit_emails=3, payment_texts=2, text_reads=4)
     assert final["account_free"] and final["anchor"] > final["initial_anchor"]
     assert "portal_patient" not in final["viewers"] and final["viewers"]["portal_guest"] == 5
-    assert final["disclosures"]["portal_guest_visit"] == 6
-    assert final["disclosures"]["portal_guest_payment"] == 4
+    # Resuming and submitting the second form add two reads per task.
+    # Each payment tab also reads the confirmed outcome.
+    assert final["disclosures"]["portal_guest_visit"] == 8
+    assert final["disclosures"]["portal_guest_payment"] == 7
+    assert final["audit_counts"]["processor.payment.posted"] == 1
     return dict(counts=final, pages=dict(traffic), tls="1.3", independent_guest=True, callbacks=2,
-                changed_instructions=True, available=True, revoked_both=True, external_messages=0)
+                changed_instructions=True, available=True, revoked_both=True, external_messages=0,
+                second_tab_retries=dict(acknowledgment=1, checkout=1, paid_views=2))
 
 
 def facility_assignment(browser, other):
@@ -2321,6 +2361,10 @@ if __name__ == "__main__":
                 result = exercise_claim(browser)
             elif sys.argv[1:] in (["--account-free"], ["--contact-window"]):
                 result = exercise_account_free(browser, contact_window=sys.argv[1] == "--contact-window")
+                assert guest_requests["contexts"] == result["counts"]["inbox"] > 0
+                assert guest_requests["screen"] >= 2 * guest_requests["contexts"]
+                assert guest_requests["other"] == 0
+                result["guest_requests"] = dict(guest_requests, other=0)
             else:
                 result = exercise(browser, patient_first="--patient-first" in sys.argv[1:], installed=installed)
             assert observations["portal"] == sum(traffic.values())

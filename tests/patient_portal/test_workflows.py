@@ -377,6 +377,22 @@ class Journeys(TestCase):
         self.deny("checkout", a, "a1", 1)
         self.deny("document", a, "statement")
 
+    def test_withdrawal_between_reads_retires_payment_and_holds_delayed_confirmation(self):
+        _, link = self.issue("payment", "a1")
+        checkout = self.call("guest_checkout", link)
+        for value in (0, 1):
+            self.s.change("UPDATE money SET eligible=? WHERE id='a1'", value)
+        self.deny("guest", link, "payment")
+        self.deny("guest_checkout", link)
+        for _ in range(2):
+            self.deny("confirm_processor", checkout=checkout, account="merchant-A",
+                      amount=1275, currency="USD", event="delayed")
+        with self.s.connection() as db:
+            row = db.execute("SELECT version,amount FROM money WHERE id='a1'").fetchone()
+            self.assertEqual(tuple(row), (3, 1275))
+            self.assertEqual(db.execute("SELECT held_event FROM checkout").fetchone()[0], "delayed")
+        self.assertEqual(self.s.count("paid"), 0)
+
     def test_processor_retry_requires_same_checkout_and_event(self):
         epoch = self.s.enroll()
         self.s.change("INSERT INTO money VALUES('other','a',1275,'Other balance',1,1,1,1)")

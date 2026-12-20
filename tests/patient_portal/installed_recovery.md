@@ -12,9 +12,14 @@ From the code root, in the local registry bench runner after **seed** and
 docker cp tests/patient_portal/t026_store.py "$bench:/tmp/t026_store.py"
 docker cp tests/patient_portal/installed_recovery.py "$bench:/tmp/t026.py"
 docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" -B -u /tmp/t026.py
+docker cp tests/patient_portal/installed_billing.py "$bench:/tmp/installed_billing.py"
+docker exec --workdir "$bench_path/sites" "$bench" "$bench_path/env/bin/python" -B -u /tmp/installed_billing.py
 ```
 
 The parent must exit successfully and print a single `RESULT` record.
+The follow-up must print PASS for six changes reversed between reads.
+Each earlier payment link stays retired. A delayed confirmation and its
+retry leave one held event, the outstanding amount and no new receipt.
 The runner owns removal of its disposable site. The fixture creates its
 own InnoDB tables and deliberately has no reset or shared-site mode.
 

@@ -111,6 +111,28 @@ def install():
               WHERE slot=NEW.id AND state IN ('confirmed','pending');
           END IF;
         END""")
+    # Match the local billing owner even when a change and its reversal
+    # happen between requests. Posting the matching payment clears the
+    # amount within the same revision so its receipt remains accessible.
+    frappe.db.sql_ddl("""
+        CREATE TRIGGER t026_revise_money BEFORE UPDATE ON t026_money FOR EACH ROW
+        BEGIN
+          IF NEW.version IS NULL OR NEW.version < OLD.version THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Stale financial version';
+          END IF;
+          IF NEW.version=OLD.version AND (
+              NOT (NEW.patient <=> OLD.patient AND NEW.readable <=> OLD.readable
+                   AND NEW.eligible <=> OLD.eligible AND NEW.guest <=> OLD.guest
+                   AND NEW.explanation <=> OLD.explanation)
+              OR (NOT (NEW.amount <=> OLD.amount) AND NOT (NEW.amount <=> 0 AND EXISTS (
+                  SELECT 1 FROM t026_checkout c JOIN t026_paid p ON c.id=p.checkout
+                    WHERE c.bill=NEW.id AND c.version=NEW.version)))) THEN
+            SET NEW.version=OLD.version+1;
+          END IF;
+          IF NEW.version<>OLD.version THEN
+            UPDATE t026_links SET revoked=1 WHERE purpose='payment' AND target=OLD.id;
+          END IF;
+        END""")
     # Desk progression changes state itself. Only supersede a request that
     # would otherwise stay pending after its booking or eligibility changed.
     frappe.db.sql_ddl("""

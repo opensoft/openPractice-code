@@ -27,12 +27,14 @@ def billing_feed():
     f.db.execute("UPDATE money SET amount=8844, explanation='Restricted family share', "
                  "eligible=0, guest=0, readable=0 WHERE id='m'")
     f.db.execute("UPDATE money SET amount=1540 WHERE id='n'")
-    f.db.execute("INSERT INTO documents VALUES('first','n',1,'Statement','Issued USD 15.40',?,1,1)",
-                 (issued(),))
-    f.db.execute("INSERT INTO documents VALUES('family','n',1,'Family statement','Not for one patient',?,1,0)",
-                 (issued(),))
-    f.db.execute("INSERT INTO documents VALUES('restricted','m',1,'Restricted statement','Family only',?,1,1)",
-                 (issued(),))
+    current = f.scalar("SELECT version FROM money WHERE id='n'")
+    restricted = f.scalar("SELECT version FROM money WHERE id='m'")
+    f.db.execute("INSERT INTO documents VALUES('first','n',?,'Statement','Issued USD 15.40',?,1,1)",
+                 (current, issued()))
+    f.db.execute("INSERT INTO documents VALUES('family','n',?,'Family statement','Not for one patient',?,1,0)",
+                 (current, issued()))
+    f.db.execute("INSERT INTO documents VALUES('restricted','m',?,'Restricted statement','Family only',?,1,1)",
+                 (restricted, issued()))
     f.db.commit()
 
 
@@ -40,14 +42,17 @@ def issued():
     return int(frappe.db.sql("SELECT UNIX_TIMESTAMP()")[0][0])
 
 
-def revise_bill():
+def revise_bill(*, restore_share=False):
     f.db.lock()
     assert f.count("checkout") == 0
-    f.db.execute("UPDATE money SET amount=1275,version=2 WHERE id='n' AND version=1")
-    assert f.scalar("SELECT version FROM money WHERE id='n'") == 2
+    before = f.scalar("SELECT version FROM money WHERE id='n'")
+    assert f.scalar("SELECT readable FROM money WHERE id='n'") == int(not restore_share)
+    f.db.execute("UPDATE money SET amount=1275,readable=1,version=version+1 WHERE id='n' AND amount=1540")
+    current = f.scalar("SELECT version FROM money WHERE id='n'")
+    assert current == before + 1
     f.db.execute("UPDATE documents SET current=0 WHERE bill='n'")
-    f.db.execute("INSERT INTO documents VALUES('corrected','n',2,'Statement','Corrected USD 12.75',?,1,1)",
-                 (issued(),))
+    f.db.execute("INSERT INTO documents VALUES('corrected','n',?,'Statement','Corrected USD 12.75',?,1,1)",
+                 (current, issued()))
     f.db.commit()
 
 
@@ -734,10 +739,7 @@ def control(action, state):
         state["assigned"] = True
     elif state["household"] and action == "patient-share":
         assert state["assigned"]
-        revise_bill()
-        f.db.lock()
-        f.db.execute("UPDATE money SET readable=1 WHERE id='n'")
-        f.db.commit()
+        revise_bill(restore_share=True)
     elif action == "hand":
         return take_handoff(f.pid)
     elif action == "freeze":

@@ -2535,8 +2535,11 @@ if __name__ == "__main__":
                 result = exercise_claim(browser)
             elif sys.argv[1:] in (["--account-free"], ["--contact-window"]):
                 result = exercise_account_free(browser, contact_window=sys.argv[1] == "--contact-window")
-                assert guest_requests["contexts"] == result["counts"]["inbox"] > 0
-                assert guest_requests["screen"] >= 2 * guest_requests["contexts"]
+                # Each delivered link opens a read-only preview and a fresh
+                # submission context. Both load the form, only one submits.
+                delivered = result["counts"]["inbox"]
+                assert delivered > 0 and guest_requests["contexts"] == 2 * delivered
+                assert guest_requests["screen"] >= guest_requests["contexts"] + delivered
                 assert guest_requests["other"] == 0
                 result["guest_requests"] = dict(guest_requests, other=0)
             else:

@@ -48,6 +48,13 @@ Choose **Login** and **Sign in** for the fictional workplace roles. Switch throu
 - **Billing visibility** shows a $300 sample service split into $75 for Oak Terrace, $45 for the patient and $180 for insurance. Choose **Patient billed**, **Save visibility**, then **Simulate service permission**. In **Oak Terrace · Finance**, check that only $75 and $45 appear. Choose **Prepare summary**, switch back to the practice, and withdraw service permission. Return to finance and choose **View prepared summary**. Only the facility share remains. No file or money changes hands. This example is independent of the current round and its billing holds.
 - **Visit estimates** lets a provider set a 30-minute override for Willow Court resident A1. Try **Stale openHealthHub estimate**, then check **Willow Court** for the resulting minutes. **Connectors off** keeps the override. **Clear override** with connectors off leaves the checkup pending review. The provider can restore the original estimate with **Reset example**. Only this checkup changes in roster, route and weekly split previews. The recurring series, Rebalance example and original request remain independent. Direct openChart and hub inputs are fictional.
 
+## Prepare a family visit and review access
+
+- In **My Accounts**, open **Caregiver access**. The sample reviewer can compare two independently verified representatives for one child. The first has scheduling permission for one day and the second can view balances for two days. Prepare the first caregiver’s summary, revoke scheduling access or advance one day, then check the summary. The other caregiver keeps their separate permission. The example clock is isolated.
+- Register all four family members, simulate practice approval, book the 90-minute block and select **Prepare for visits**. Maya and Nia have separate sample approvals to share a reminder destination unless either uses a separate contact. Eli has a different destination. Theo has no reminder approval. Try Maya and Nia first, then add Eli. The preview never sends a message.
+- **Check in ready visits** checks the current appointment and permission for each person. In the four-person sample Maya and Theo are ready, Nia needs intake and Eli is not ready. Complete Nia’s sample intake to allow check-in. Checked-in visits stay in place. Moving a visit requires fresh readiness and intake checks. This exercise records local check-in state only.
+- In **Plan rounds → Compare clinicians**, compare next Monday’s options. Dr. Choi’s credential expires, leaving seven of nine visits uncovered. Approving Dr. Kim as a substitute restores all nine. One shared scanner available between 9:30 and 11:30 limits the team to seven. When Dr. Kim is on leave, only Dr. Lee’s two visits remain. Each comparison uses supplied availability and credentials for one practice, site, service and day. The baseline stays unchanged.
+
 ## Change the plan
 
 - On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
@@ -67,6 +74,7 @@ python3 -m unittest open_practice.tests.test_recurring_rounds open_practice.test
 python3 -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history
 python3 -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories
 python3 -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing
+python3 -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

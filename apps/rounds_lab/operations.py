@@ -4,6 +4,7 @@ from datetime import timedelta
 from billing_example import BillingExample
 from estimate_example import DurationExample
 from pricing_example import PricingExample
+from representatives import Representatives
 
 from open_practice.patient_portal.relationships import Relationships
 from open_practice.rounds_session import RoundsSession, Visit
@@ -11,6 +12,7 @@ from open_practice.territories import Prospect, Shift, Window, compare_prospects
 
 STAFF_TOOLS = {
     "provider": ("conduct_rounds", "Provider rounds"),
+    "representatives": ("review", "Caregiver access"),
     "relationships": ("manage_relationships", "Relationships"),
     "territories": ("manage_coverage", "Territories"),
     "estimates": ("conduct_rounds", "Visit estimates"),
@@ -52,6 +54,7 @@ class Operations:
         self.billing = BillingExample(lab, practice, now)
         self.duration = DurationExample(lab, practice, now)
         self.pricing = PricingExample()
+        self.representatives = Representatives(practice, now)
         # Eight existing appointments, separate from the incoming request list.
         visits = [Visit(f"v{i}", f"B{i}", status="wrapped") for i in range(1, 6)]
         visits.extend((Visit("v6", "B6", status="seen"), Visit("v7", "B7"),
@@ -101,7 +104,9 @@ class Operations:
             self.billing.facility_action(action)
             return
         grant = self.lab.access("staff", STAFF_TOOLS[page][0])
-        if page == "billing":
+        if page == "representatives":
+            self.representatives.act(action)
+        elif page == "billing":
             self.billing.configure(action, fields)
         elif page == "pricing":
             self.pricing.update(self.lab, action, fields)

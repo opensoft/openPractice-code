@@ -2,10 +2,12 @@
 from billing_example import billing_settings, can_view_finance, finance
 from components import button, check, dropdown, grid, line, metric, panel, select, title, toolbar
 from estimate_example import duration_review
-from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
+from lab import ACTOR, CADENCES, DATED, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, dated_team, sim, team_example
 from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 from pricing_example import MARGINS, pricing
+from representatives import representatives
+from visit_prep import preparation
 
 SIGN_IN = "Sign in"
 MY_ACCOUNTS = "My Accounts"
@@ -188,7 +190,7 @@ def confirmed(lab):
     for visit in sorted(bookings, key=lambda a: (a.day, a.start)):
         slot = f"{visit.day:%a %b %d} · {time(visit.start)} – {time(visit.end)}"
         name = patient_name(visit.patient)
-        if visit.day == DAY:
+        if visit.day == DAY and lab.prep.status(visit) != "checked_in":
             rows += check("person", visit.patient, name, slot)
             movable = True
         else:
@@ -200,7 +202,8 @@ def confirmed(lab):
     count = len(bookings)
     return (title("Family appointments", f"{count} appointment{'s' if count != 1 else ''} confirmed",
                   "These visits are on the sample calendar only.")
-            + f'<section><h2>Dr. Rivera</h2>{rows}</section>')
+            + f'<section><h2>Dr. Rivera</h2>{rows}</section>'
+            + button("Prepare for visits", "prepare"))
 
 
 def roster(lab):
@@ -383,12 +386,40 @@ def timing(lab):
             + button(BACK_TO_ROUTE, "back", "secondary"))
 
 
+def _changed_visits(comparison):
+    proposed = {a.id: a for a in comparison.preview.assignments}
+    rows = ""
+    for visit in comparison.prior.assignments:
+        if visit.id not in comparison.affected:
+            continue
+        updated = proposed.get(visit.id)
+        outcome = f"{updated.provider} at {time(updated.start)}" if updated else "Pending"
+        others = [p for p in comparison.alternatives.get(visit.id, ())
+                  if not updated or p != updated.provider]
+        if others:
+            outcome += f" · Eligible individually: {', '.join(others)}"
+        rows += line(visit.id, f"{visit.provider} at {time(visit.start)} → {outcome}")
+    return f"<details><summary>Review affected appointments</summary>{rows}</details>"
+
+
 def team(lab):
     lab.access("staff")
-    result = team_example(lab.scenario)
+    comparison = dated_team(lab.scenario) if lab.scenario in DATED else None
+    result = comparison.preview if comparison else team_example(lab.scenario)
     scenarios = dropdown("constraint", "Coverage scenario", SCENARIOS, lab.scenario)
     overview = (f"{result.rostered} on roster · {result.eligible} eligible · {result.available} available"
                 f" · {result.headcount} assigned")
+    changes = ""
+    if comparison:
+        reason = {
+            "expiry": "No replacement is approved for the affected visits.",
+            "backup": "Dr. Kim is an approved substitute for Dr. Choi’s visits.",
+            "scanner": "The team can share one scanner between 9:30 AM and 11:30 AM.",
+            "leave": "Dr. Kim is approved to substitute but is on leave.",
+        }[lab.scenario]
+        changes = (f"<h3>Willow Court · January 11 · {len(comparison.affected)} visits affected</h3>"
+                   f"<p>Dr. Choi’s credential expires before this round. {reason} "
+                   "The January 4 assignments remain unchanged.</p>" + _changed_visits(comparison))
     cards = ""
     for provider, capacity in result.capacity.items():
         visits = sorted((a for a in result.assignments if a.provider == provider), key=lambda a: a.start)
@@ -399,7 +430,7 @@ def team(lab):
             + '<p>Each clinician reserves 60 minutes for travel and setup. Six visits take 15 minutes '
             'each and three take 30 minutes each. This comparison leaves the calendar unchanged.</p>'
             + toolbar(scenarios + button("Compare capacity", "compare"))
-            + grid(cards) + f'<h3>{len(result.pending)} pending</h3>{pending}'
+            + changes + grid(cards) + f'<h3>{len(result.pending)} pending</h3>{pending}'
             + button(BACK_TO_ROUTE, "back", "secondary"))
 
 
@@ -474,7 +505,8 @@ def document(lab, token, error=False):
               "split": split, "timing": timing, "provider": provider, "readiness": readiness,
               "relationships": relationships, "territories": territories,
               "billing": billing_settings, "finance": finance, "pricing": pricing,
-              "estimates": duration_review}[lab.page]
+              "estimates": duration_review, "representatives": representatives,
+              "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

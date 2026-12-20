@@ -75,7 +75,7 @@ def review_family(store: PortalAccounts, pending: Mapping[str, str], *,
     if receipts.intersection(proofs.values()) or len(set(proofs.values())) != len(proofs):
         raise ValueError("Supply independent evidence for each approval.")
     rights = frozenset(operations)
-    if not rights or not rights.issubset({"view", "schedule", "documents", "intake"}):
+    if not rights or not rights.issubset({"view", "schedule", "documents", "intake", "check_in"}):
         raise ValueError("Choose explicit nonfinancial patient operations.")
 
     held = {}

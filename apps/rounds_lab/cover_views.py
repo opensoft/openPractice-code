@@ -43,12 +43,15 @@ def staff_cover(example):
     return panel(heading, content + _comparison(options, state != "proposed"))
 
 
-def facility_cover(cover, listing):
+def facility_cover(cover, listing, bookings):
     if not listing:
         return ""
     token, visits = listing
-    if cover.current_visits(visits) != visits:
-        return ""
+    # Both panels must use the same final admission check. Discard the
+    # entire page if even one of the earlier calendar reads went stale.
+    displayed = visits + bookings
+    if cover.current_visits(displayed) != displayed:
+        raise PermissionError
     first = visits[0]
     rows = "".join(line(f"Resident {v.resident}", f"{v.start:%H:%M} – {v.end:%H:%M}") for v in visits)
     return panel("Replacement provider",

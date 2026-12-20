@@ -80,10 +80,19 @@ class StandingRounds:
         return CalendarVisit(self.practice, OPERATOR, SITE, need.patient, admission, provider,
                              _at(need.day, start), _at(need.day, start + need.minutes))
 
-    def visits(self):
+    def visits(self, reference=None):
         if self.book:
             for row in self.book.bookings:
-                yield self._visit(row.need, row.service_start, row.provider, row.start)
+                if reference is None or row.need.reference == reference:
+                    yield self._visit(row.need, row.service_start, row.provider, row.start)
+
+    def visit_references(self):
+        # A replacement keeps the admission and start time. Match privately
+        # so the facility calendar never needs to expose a visit reason.
+        if not self.book:
+            return {}
+        return {(r.need.patient, r.service_start, _at(r.need.day, r.start)): r.need.reference
+                for r in self.book.bookings}
 
     def confirmed_visits(self, schedule=None):
         """Keep unavailable dates reserved internally, outside the confirmed calendar."""
@@ -143,7 +152,7 @@ class StandingRounds:
         existing, conflicts = self._existing(resident)
         windows = self._windows()
         remaining = {s.day: s for s in self.book.remaining if self._current(s, windows)}
-        booked = {v.start.date(): v for v in self.visits()
+        booked = {v.start.date(): v for v in self.visits("checkup")
                   if v.resident == resident and v.within(period)}
 
         def allowed(need, end):

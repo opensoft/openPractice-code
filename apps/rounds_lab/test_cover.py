@@ -19,6 +19,7 @@ DECLINE = "cover-decline-"
 REPLACEMENT = "Replacement provider"
 UNAVAILABLE = "Saved list unavailable"
 WILLOW = "site-A"
+DESTINATION = "operator-B"
 FIRST = "Mon Jan 11, 09:30"
 FIRST_KIM = FIRST + " – 09:45 · Dr. Kim"
 RESIDENT = "Resident A4"
@@ -147,7 +148,7 @@ class CoverTests(TestCase):
 
     def test_transfer_blocks_partial_replacement(self):
         token = self.offer()
-        self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), "operator-B", "B", at=NOW)
+        self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), DESTINATION, "B", at=NOW)
         with self.assertRaises(PermissionError):
             self.act(ACCEPT + token)
         self.assertNotIn(REPLACEMENT, self.page())
@@ -194,7 +195,7 @@ class CoverTests(TestCase):
 
         def transfer(originals):
             options = compare(originals)
-            self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), "operator-B", "B", at=NOW)
+            self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), DESTINATION, "B", at=NOW)
             return options
 
         with patch.object(self.cover, "_options", transfer):
@@ -234,6 +235,44 @@ class CoverTests(TestCase):
         self.act(ACCEPT + self.token())
         self.assertIn(FIRST_KIM, self.page())
         self.assertEqual(len(self.cover.replacements()), 3)
+
+    def test_transfer_at_final_roster_check_discards_entire_response(self):
+        self.offer()
+        roster = self.lab.roster
+        snapshot = roster.active_periods
+        calls = 0
+
+        def transfer(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                roster.transfer("move", self.lab.original_period("A", "A4"), DESTINATION, "B", at=NOW)
+            return snapshot(*args)
+
+        with patch.object(roster, "active_periods", transfer):
+            with self.assertRaises(PermissionError):
+                self.page()
+        self.assertEqual(calls, 2)
+        page = self.page()
+        self.assertNotIn(RESIDENT, page)
+        self.assertNotIn(REPLACEMENT, page)
+        self.assertIn("Resident A1", page)
+        self.assert_reserved()
+
+    def test_covered_followup_does_not_discharge_a_checkup(self):
+        need = Need("A2", "followup", 15, NEXT_DAY)
+        row = Occurrence(need, "available", "", self.book.remaining[0])
+        self.book.confirm(self.lab.actor, (row,), self.lab.original_period("A", "A2").start, "another")
+        token = self.offer()
+        self.act(ACCEPT + token)
+        existing = [v for v in self.lab.wednesday.existing() if v.patient == "A2"]
+        self.assertEqual(len(existing), 1)
+        self.assertEqual(existing[0].reference, "followup")
+        self.assertEqual(existing[0].provider, KIM)
+        self.act("back")
+        self.act("series")
+        self.act("preview", subject=["A2"], cadence=[self.lab.cadence])
+        self.assertEqual(self.lab.occurrences()[0].status, "pending")
 
     def test_reselecting_same_grant_after_review_cannot_approve(self):
         token = self.offer()

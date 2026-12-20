@@ -106,8 +106,9 @@ def calendar(lab, clock):
     # also filters the calendar. Recheck the proposal after the calendar read.
     cover = lab.standing.cover
     proposal = cover.listing()
+    rows = ()
     if example.book:
-        content = _published(lab, clock)
+        content, rows = _published(lab, clock)
     elif lab.standing.book:
         rows = example.calendar.entries(lab.session, lab.selection)
         content = title(WILLOW, CALENDAR, "Standing rounds start on January 11.")
@@ -116,7 +117,7 @@ def calendar(lab, clock):
         content += _appointments(example, rows)
     else:
         content = title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.")
-    content += facility_cover(cover, proposal)
+    content += facility_cover(cover, proposal, rows)
     if lab.selection != selection or example.facility_access() != grant:
         raise PermissionError
     return content + button("Back to roster", "back", "secondary")
@@ -134,7 +135,7 @@ def _published(lab, clock):
         content += f'<p role="status">{example.notice}</p>'
     if proposals:
         content += _decisions(proposals, pending)
-    return content + grid(_appointments(example, rows) + _requests(choices, pending))
+    return content + grid(_appointments(example, rows) + _requests(choices, pending)), rows
 
 
 def _decisions(proposals, pending):

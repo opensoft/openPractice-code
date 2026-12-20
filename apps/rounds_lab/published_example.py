@@ -159,8 +159,9 @@ class WednesdayRound:
         """Avoid offering a second appointment for a booked checkup on this date."""
         self.facility_access()
         rows = self.calendar.entries(self.lab.session, self.lab.selection)
-        return tuple(Need(v.resident, "checkup", (v.end - v.start) // timedelta(minutes=1),
-                          v.start.date(), v.provider) for v in rows)
+        references = self.lab.standing.visit_references()
+        return tuple(Need(v.resident, references.get((v.resident, v.service_start, v.start), "checkup"),
+                          (v.end - v.start) // timedelta(minutes=1), v.start.date(), v.provider) for v in rows)
 
     def roster_data(self):
         """Join calendar and queue by admission after both sources finish reading."""

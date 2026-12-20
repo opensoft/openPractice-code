@@ -1,0 +1,112 @@
+from dataclasses import FrozenInstanceError, asdict, replace
+from datetime import date, datetime, timedelta, timezone
+from unittest import TestCase
+
+from open_practice.cover_candidates import compare_cover
+from open_practice.group_scheduling import Need, Segment
+from open_practice.relief_coverage import Candidate
+from open_practice.rounds_eligibility import Credential
+from open_practice.rounds_simulator import Block
+from open_practice.rounds_travel import Capacity, Drive
+from open_practice.standing_book import Reservation
+
+
+MON = date(2027, 1, 4)
+TUE = MON + timedelta(days=1)
+ADMITTED = datetime(2026, 12, 1, tzinfo=timezone.utc)
+FIRST = Reservation(Need("R1", "exam", 15, MON), ADMITTED, "Lee", 500, 515)
+LAST = Reservation(Need("R2", "exam", 15, MON), ADMITTED, "Lee", 530, 545)
+SITES = frozenset({"A"})
+KIM = Candidate(Block("Kim", 95, "home", "north", SITES, buffer=10), 480, True, True)
+ARI = Candidate(Block("Ari", 130, "office", "office", SITES, buffer=10), 480, True)
+DRIVES = (
+    Drive("home", "A", MON, 480, 500, 15),
+    Drive("A", "north", MON, 500, 600, 20),
+    Drive("office", "A", MON, 480, 500, 8),
+    Drive("A", "office", MON, 490, 630, 40),
+)
+CREDENTIALS = tuple(Credential("P", "A", "rounds", name, MON) for name in ("Lee", "Ari", "Kim"))
+
+
+def compare(**changes):
+    args = dict(practice="P", site="A", service="rounds", originals=(LAST, FIRST),
+                candidates=(ARI, KIM), credentials=CREDENTIALS, estimates=DRIVES)
+    return compare_cover(**{**args, **changes})
+
+
+class CoverCandidateTests(TestCase):
+    def test_shortest_total_drive_first_and_original_provider_omitted(self):
+        original = replace(KIM, block=replace(KIM.block, provider="Lee"))
+        options = compare(candidates=iter((ARI, original, KIM)),
+                          credentials=iter(CREDENTIALS), estimates=iter(DRIVES))
+        self.assertIsInstance(options, tuple)
+        kim, ari = options
+        self.assertEqual((kim.provider, ari.provider), ("Kim", "Ari"))
+        self.assertEqual(kim.segment, Segment(MON, "Kim", 45, "on-demand", True, 500))
+        self.assertEqual(kim.travel, Capacity(500, 45, 15, 20, 565, False))
+        self.assertEqual((kim.reason, ari.reason), ("", ""))
+        self.assertEqual(compare(candidates=(original,)), ())
+        with self.assertRaises(FrozenInstanceError):
+            kim.reason = "changed"
+        for ref in ("home", "north", "office", "R1", "R2"):
+            self.assertNotIn(ref, repr([asdict(o) for o in options]))
+
+    def test_shorter_trip_with_enough_total_minutes_cannot_shift_either_visit(self):
+        late = replace(KIM, start=481)
+        short = replace(KIM, block=replace(KIM.block, minutes=94))
+        for candidate in (late, short):
+            ari, rejected = compare(candidates=(candidate, ARI))
+            self.assertEqual(ari.provider, "Ari")
+            self.assertIsNone(rejected.segment)
+            self.assertIsNone(rejected.travel)
+            self.assertIn("time", rejected.reason)
+
+    def test_required_provider_on_one_visit_blocks_whole_substitution(self):
+        for provider in ("Lee", "Kim"):
+            locked = replace(LAST, need=replace(LAST.need, provider=provider))
+            for option in compare(originals=(FIRST, locked)):
+                self.assertIn("provider", option.reason)
+                self.assertIsNone(option.segment)
+                self.assertIsNone(option.travel)
+
+    def test_other_work_conflicts_during_drives_setup_gap_visits_and_buffer(self):
+        for minute in (480, 495, 500, 520, 544, 545, 565, 574):
+            with self.subTest(minute=minute):
+                busy = Segment(MON, "Kim", 1, start=minute, confirmed=True)
+                ari, kim = compare(busy=iter((busy,)))
+                self.assertEqual(ari.provider, "Ari")
+                self.assertIn("commitment", kim.reason)
+                self.assertIsNone(kim.segment)
+                self.assertIsNone(kim.travel)
+
+    def test_half_open_boundaries_and_unrelated_commitments_are_safe(self):
+        busy = (Segment(MON, "Kim", 30, start=450), Segment(MON, "Kim", 30, start=575),
+                Segment(MON, "Kim", 0, start=520), Segment(TUE, "Kim", 60, start=500),
+                Segment(MON, "Lee", 60, start=500))
+        self.assertEqual(compare(busy=busy), compare())
+
+    def test_recheck_eligibility_confirmation_leave_and_return_route(self):
+        cases = (
+            ({"practice": "other"}, "credential"),
+            ({"candidates": (replace(KIM, confirmed=False),)}, "unconfirmed"),
+            ({"candidates": (replace(KIM, home_allowed=False),)}, "permission"),
+            ({"leave": (("Kim", MON),)}, "leave"),
+            ({"estimates": DRIVES[:1]}, "travel"),
+            ({"setup": 6}, "time"),
+        )
+        for change, reason in cases:
+            with self.subTest(reason=reason):
+                option, = compare(**{"candidates": (KIM,), **change})
+                self.assertIn(reason, option.reason)
+                self.assertIsNone(option.segment)
+                self.assertIsNone(option.travel)
+
+    def test_reject_ambiguous_candidates_and_invalid_originals(self):
+        second = replace(KIM, start=490)
+        with self.assertRaisesRegex(ValueError, "one candidate"):
+            compare(candidates=(KIM, second))
+        for originals in ((), (FIRST, FIRST), (FIRST, replace(LAST, provider="other")),
+                          (FIRST, replace(LAST, need=replace(LAST.need, day=TUE))),
+                          (replace(FIRST, end=516),), (replace(FIRST, need=replace(FIRST.need, day=None)),)):
+            with self.subTest(originals=originals), self.assertRaises(ValueError):
+                compare(originals=originals)

@@ -11,6 +11,7 @@ from open_practice.rounds_simulator import Block
 from open_practice.rounds_travel import Drive
 from open_practice.standing_book import StandingBook
 from open_practice.standing_capacity import Window, plan
+from cover_example import DayCover
 from published_example import OPERATOR, SITE
 
 DAYS = {0: ("fixed", 180), 2: ("flexible", 120), 4: ("on-demand", 90)}
@@ -27,6 +28,7 @@ class StandingRounds:
         self.patterns = {k: replace(v, start=start) for k, v in patterns.items()}
         self.leave = {(provider, start + timedelta(days=9))}
         self.book = None
+        self.cover = DayCover(self)
         self.review = SeriesReview(lab.store, lab.roster, clock=lambda: lab.now)
         self.saved = None
 
@@ -41,7 +43,7 @@ class StandingRounds:
             drives.extend((Drive("office", SITE, day, 540, 720, 25),
                            Drive(SITE, "office", day, 540, 720, 20)))
         credentials = (Credential(self.practice, SITE, "rounds", self.provider, self.start),)
-        return plan(self.practice, SITE, "rounds", windows, credentials, drives, leave=self.leave)
+        return plan(self.practice, SITE, "rounds", windows, credentials, drives, leave=self.cover.unavailable)
 
     def publishable(self, schedule, grant):
         upcoming = tuple(r.segment for r in schedule if r.segment and self._future(r.day))
@@ -58,6 +60,8 @@ class StandingRounds:
             self.lab.page = "standing"
         elif action == "back":
             self.lab.page = "planner"
+        elif action == "callout" or action.startswith("substitute-"):
+            self.cover.staff_action(action)
         elif action == "publish-series" and self.book is None:
             segments = self.publishable(self.schedule(), grant)
             if not segments or self.lab.wednesday.provider_access() != grant:
@@ -76,10 +80,19 @@ class StandingRounds:
         return CalendarVisit(self.practice, OPERATOR, SITE, need.patient, admission, provider,
                              _at(need.day, start), _at(need.day, start + need.minutes))
 
-    def visits(self):
+    def visits(self, reference=None):
         if self.book:
             for row in self.book.bookings:
-                yield self._visit(row.need, row.service_start, row.provider, row.start)
+                if reference is None or row.need.reference == reference:
+                    yield self._visit(row.need, row.service_start, row.provider, row.start)
+
+    def visit_references(self):
+        # A replacement keeps the admission and start time. Match privately
+        # so the facility calendar never needs to expose a visit reason.
+        if not self.book:
+            return {}
+        return {(r.need.patient, r.service_start, _at(r.need.day, r.start)): r.need.reference
+                for r in self.book.bookings}
 
     def confirmed_visits(self, schedule=None):
         """Keep unavailable dates reserved internally, outside the confirmed calendar."""
@@ -87,6 +100,7 @@ class StandingRounds:
             rows = self.schedule() if schedule is None else schedule
             covered = {row.day for row in rows if row.segment}
             yield from (visit for visit in self.visits() if visit.start.date() in covered)
+            yield from self.cover.replacements()
 
     def _authorized(self, actor, need, admission, segment):
         # Called under the book lock. Do not re-enter the calendar or the book.
@@ -138,7 +152,7 @@ class StandingRounds:
         existing, conflicts = self._existing(resident)
         windows = self._windows()
         remaining = {s.day: s for s in self.book.remaining if self._current(s, windows)}
-        booked = {v.start.date(): v for v in self.visits()
+        booked = {v.start.date(): v for v in self.visits("checkup")
                   if v.resident == resident and v.within(period)}
 
         def allowed(need, end):

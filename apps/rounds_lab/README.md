@@ -45,6 +45,15 @@ The exercise uses UTC as the fictional practice clock. Both fixed and flexible r
 
 Only the available dates in a single reviewed selection are confirmed together. A changed selection, admission, estimate, grant or capacity requires a fresh review. Skipping a date during preview leaves existing reservations intact. The demonstration uses one clinician and one confirmed window per date in a single exercise. Independent browser exercises share no capacity. No live calendar or clinical record is changed.
 
+## Cover a standing round after a callout
+
+1. Book visits that include January 11 at Willow Court. For a two-resident example, book A1 and A4 before simulating a transfer.
+2. In **My Accounts**, choose **Plan rounds**, **Standing rounds** and **Simulate Dr. Lee calling out**. Monday’s visits go on hold. Their minutes stay reserved and the other dates keep their original provider.
+3. Compare the clinicians who can keep every appointment at its original time. Dr. Kim needs 30 minutes of driving and Dr. Choi needs 45. Another commitment overlaps Dr. Patel’s drive. Choose **Offer Dr. Kim**.
+4. In **My Accounts**, choose **Willow Court** and **Round calendar**. Check the provider and all start and end times. **Accept replacement** confirms the day together. **Decline replacement** keeps the visits on hold so staff can make a new offer.
+
+This example covers one site and the first Monday only. A transfer, expired access or unavailable substitute can prevent approval. The practice must review unresolved holds. The example does not dispatch a provider, record attendance or change payroll.
+
 ## Try a different enrollment, visit pattern or weekly plan
 
 - On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.
@@ -103,6 +112,7 @@ python3 -m unittest open_practice.tests.test_family_coordination open_practice.t
 python3 -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
+python3 -m unittest open_practice.tests.test_cover_candidates open_practice.tests.test_standing_cover
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

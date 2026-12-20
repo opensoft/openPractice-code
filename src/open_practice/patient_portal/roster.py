@@ -107,6 +107,14 @@ class FacilityRoster:
         with self._lock:
             return self._current(practice, organization, site, resident, _instant(self._clock()))
 
+    def active_periods(self, practice: str, organization: str, site: str,
+                       residents: tuple[str, ...]) -> dict[str, ServicePeriod | None]:
+        """Trusted planning snapshot across one site at a single instant."""
+        with self._lock:
+            now = _instant(self._clock())
+            return {resident: self._current(practice, organization, site, resident, now)
+                    for resident in residents}
+
     def is_current(self, period: ServicePeriod) -> bool:
         """Reject an obsolete snapshot after a transfer or a discharge during lookup."""
         with self._lock:

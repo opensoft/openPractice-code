@@ -402,6 +402,25 @@ def exercise(page, url):
     visible("Next in series · Mon Jan 11, 09:30")
     fits()
 
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click("Standing rounds")
+    click("Simulate Dr. Lee calling out")
+    visible("All times fit · 30 min driving")
+    expect(page.get_by_role("button", name="Offer Dr. Patel")).to_have_count(0)
+    click("Offer Dr. Kim")
+    visible("Awaiting Willow Court")
+    fits()
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    click(ROUND_CALENDAR)
+    visible("Replacement provider")
+    fits()
+    click("Accept replacement")
+    visible("Replacement confirmed. Visit times are unchanged.")
+    visible("Mon Jan 11, 09:30 – 09:45 · Dr. Kim")
+    fits()
+
 
 if __name__ == "__main__":
     with serve("127.0.0.1", 0) as server, sync_playwright() as pw:

@@ -1,0 +1,118 @@
+"""Synthetic availability for a trusted list of confirmed facility visits.
+
+The adapter supplies the confirmed day and independently authorizes staff.
+No readiness change alters a booking, starts a visit or grants chart access.
+"""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from threading import Lock
+from typing import Callable, Iterable
+from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+from .accounts import PortalAccounts, PortalSession, _instant
+from .facility_calendar import CalendarVisit, FacilityCalendar
+from .roster import FacilityRoster
+
+
+_STALE = "Refresh the confirmed visit list."
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    visit: CalendarVisit
+    ready: bool | None
+    token: str
+
+
+@dataclass(slots=True)
+class _State:
+    """Each new answer replaces this object, retiring every prior editor's token."""
+
+    ready: bool | None = None
+    editors: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
+
+    def entry(self, visit, session, selection):
+        editor = self.editors.get(session)
+        if editor is None or editor[0] != selection:
+            editor = self.editors[session] = (selection, uuid4().hex)
+        return Entry(visit, self.ready, editor[1])
+
+
+class VisitReadiness:
+    def __init__(self, store: PortalAccounts, roster: FacilityRoster,
+                 read: Callable[[], Iterable[CalendarVisit]]):
+        self._store, self._roster, self._read = store, roster, read
+        self._lock = Lock()
+        self._states: dict[CalendarVisit, _State] = defaultdict(_State)
+        self._refreshes: WeakKeyDictionary[PortalSession, object] = WeakKeyDictionary()
+
+    def _visible(self, session, selection):
+        if not isinstance(session, PortalSession) or session._store is not self._store:
+            raise PermissionError(_STALE)
+        session.require(selection, "coordinate")
+        refresh = object()
+        with self._lock:
+            self._refreshes[session] = refresh
+            prior = dict(self._states)
+        rows = FacilityCalendar(self._store, self._roster, self._read).entries(session, selection)
+        if len(set(rows)) != len(rows):
+            raise ValueError("A confirmed appointment must be identifiable uniquely.")
+        return refresh, prior, rows
+
+    def _recheck(self, session, selection, refresh, prior, rows):
+        if self._refreshes.get(session) is not refresh:
+            raise PermissionError(_STALE)
+        grant = session.require(selection, "coordinate")
+        scope = grant.practice, grant.subject, grant.site
+        # An older read must not erase another coordinator's more recent answer.
+        for visit in prior.keys() - set(rows):
+            if ((visit.practice, visit.organization, visit.site) == scope
+                    and self._states.get(visit) is prior[visit]):
+                del self._states[visit]
+
+    def entries(self, session: PortalSession, selection: str) -> tuple[Entry, ...]:
+        refresh, prior, rows = self._visible(session, selection)
+        with self._lock:
+            self._recheck(session, selection, refresh, prior, rows)
+            return tuple(self._states[v].entry(v, session, selection) for v in rows)
+
+    def set_ready(self, session: PortalSession, selection: str, token: str, ready: bool) -> None:
+        if type(ready) is not bool or type(token) is not str:
+            raise ValueError("Supply an edit token and an explicit availability flag.")
+        refresh, prior, rows = self._visible(session, selection)
+        with self._lock:
+            self._recheck(session, selection, refresh, prior, rows)
+            for visit in rows:
+                state = self._states.get(visit)
+                if state and state.editors.get(session) == (selection, token):
+                    self._states[visit] = _State(ready)
+                    return
+            raise PermissionError(_STALE)
+
+    def status(self, visit: CalendarVisit) -> bool | None:
+        return self.statuses((visit,))[visit]
+
+    def statuses(self, visits: Iterable[CalendarVisit]) -> dict[CalendarVisit, bool | None]:
+        """Trusted staff adapter only. Check the requested board against one confirmed list."""
+        requested = tuple(visits)
+        if any(type(v) is not CalendarVisit for v in requested):
+            raise ValueError("Expected calendar visits.")
+        with self._lock:
+            prior = {v: self._states.get(v) for v in requested}
+        confirmed = Counter(self._read())
+        answers = {}
+        with self._lock, self._roster._lock:
+            now = _instant(self._roster._clock())
+            for visit in requested:
+                period = self._roster._current(visit.practice, visit.organization, visit.site,
+                                               visit.resident, now)
+                if confirmed[visit] != 1 or not visit.within(period):
+                    if self._states.get(visit) is prior[visit]:
+                        self._states.pop(visit, None)
+                    answers[visit] = None
+                    continue
+                state = self._states.get(visit)
+                answers[visit] = state.ready if state else None
+        return answers

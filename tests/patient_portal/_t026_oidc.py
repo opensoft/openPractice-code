@@ -39,6 +39,10 @@ def prepare_view(person):
         view = portal.opaque()
         context = portal.Context("patient", identity=person, signed_in=True)
         portal.save(context, view, portal.opaque())
+        # Only the private bench can stop the view between its write and commit.
+        if portal.FAULT.exists() and portal.FAULT.read_text() == "hold-view":
+            portal.FAULT.unlink()
+            raise portal.Held()
         frappe.local.cookie_manager.set_cookie(portal.COOKIE, view, secure=True, httponly=True,
                                                max_age=portal.TTL, samesite="Lax")
 

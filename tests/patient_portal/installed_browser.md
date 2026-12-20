@@ -149,8 +149,11 @@ python3 -u t026_bridge.py "$bench" "$browser" --household
 
 On another fresh site use the default realm for the two simulated
 delivery failures. Only the registrar and first patient sign in. Check
-that neither invitation was sent and that assisted activation succeeds
-after independent verification.
+that neither invitation was sent. On the first patient return, stop the
+view after its database write. Expect a 403 with a fresh sign-in action,
+no new saved view and no patient access. Retry in the same browser.
+One view should persist. Assisted activation still requires independent
+verification. Count the held return separately from successful sign-ins.
 
 ```sh
 bash t026_keycloak.sh "$bench" "$browser"

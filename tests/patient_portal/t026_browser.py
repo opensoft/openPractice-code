@@ -1,6 +1,7 @@
 """Chromium acceptance through the disposable Frappe HTTPS site."""
 
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -75,7 +76,7 @@ def keycloak_result(options, accounts, callbacks, result):
     return evidence
 
 
-def keycloak_login(page, *, touch=False, status=200):
+def keycloak_login(page, *, touch=False, status=200, hold_view=False, retry=False):
     user = pending_login[page]
     username, password = identities[user]
     button = page.get_by_role("button", name="Sign in with Keycloak", exact=True)
@@ -91,18 +92,25 @@ def keycloak_login(page, *, touch=False, status=200):
         page.locator("#username").fill(username)
     else:
         # prompt=login can present a password-only challenge for the current user.
-        assert username == "portal" and logins[username] == 1
+        assert username == "portal" and (logins[username] == 1 or retry)
         print("STEP returning Keycloak patient prompted again", flush=True)
     page.locator("#password").fill(password)
-    with page.expect_response(ROUTE, timeout=30000) as landing:
+    destination = nullcontext() if hold_view else page.expect_response(ROUTE, timeout=30000)
+    with destination as landing:
         with page.expect_response(lambda reply: reply.url.startswith(LOGIN + "callback?"),
                                   timeout=30000) as callback:
             page.locator("#kc-login").click(timeout=30000)
         response = callback.value
-        assert response.status == 303, f"Keycloak callback returned {response.status}"
+        assert response.status == (403 if hold_view else 303), f"Keycloak callback returned {response.status}"
         assert response.security_details()["protocol"] == "TLS 1.3"
         assert response.headers.get("referrer-policy") == "no-referrer"
         assert "no-store" in response.headers.get("cache-control", "")
+    if hold_view:
+        assert "location" not in response.headers
+        expect(page.get_by_role("heading", name="Sign-in unavailable", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Sign in with Keycloak")).to_be_visible()
+        expect(page.locator("main")).to_have_text("Sign-in unavailableSign in with Keycloak")
+        return
     page.wait_for_url(ROUTE, timeout=30000)
     assert not landing.value.request.header_value("referer")
     check(page, landing.value, status)
@@ -1669,7 +1677,18 @@ def exercise_delivery_timeout(browser):
     press(staff, "Confirm invitation")
     press(staff, "Dispatch invitation")
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
-    press(patient, "Sign in with Keycloak", touch=True)
+    if KEYCLOAK:
+        before = control("hold-view")
+        keycloak_login(patient, touch=True, hold_view=True)
+        assert control("view-count") == before
+        waiting = control("status")
+        assert waiting["access"] == waiting["pending"] == 0
+        keycloak_login(patient, touch=True, retry=True)
+        assert control("view-count") == before + 1
+        assert control("status")["access"] == 0
+        print("STEP patient view rolled back and fresh sign-in still needs verification", flush=True)
+    else:
+        press(patient, "Sign in with Keycloak", touch=True)
     patient.get_by_label("Invitation", exact=True).fill(control("hand"))
     press(patient, "Present invitation", touch=True)
     proof = patient.locator("output").inner_text()
@@ -1691,6 +1710,7 @@ def exercise_delivery_timeout(browser):
     assert final["invite_audit"]["email"] == dict(preview=2, confirmed=2, stopped=2, sent=0)
     assert final["invite_audit"]["assisted"] == dict(preview=1, confirmed=1, stopped=0, sent=1)
     return dict(counts=final, pages=dict(traffic), failed_handoffs=2, recovered=True,
+                view_retry=KEYCLOAK,
                 tls="1.3", external_messages=0, callbacks=0)
 
 

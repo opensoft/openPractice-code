@@ -585,6 +585,14 @@ def control(action, state):
         return True
     if action == "booking":
         return [f.A, f.OFF, f.pid, f.other, f.day, f.bench.RENDERER]
+    if action in ("hold-view", "view-count"):
+        assert sys.argv[1:] == ["--delivery-timeout"] and frappe.conf.get("t026_keycloak") == 1
+        if action == "hold-view":
+            with app.FAULT.open("x") as file:
+                file.write(action)
+        else:
+            assert not app.FAULT.exists()
+        return frappe.db.sql("SELECT COUNT(*) FROM t026_views")[0][0]
     if action in ("before", "after", "delivery-timeout"):
         with app.FAULT.open("x") as file:
             file.write(action)

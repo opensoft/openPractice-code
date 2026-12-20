@@ -23,6 +23,7 @@ on:
       - 'deploy/registry/runtime-lock.yml'
       - 'deploy/practicelab/requirements.txt'
       - 'deploy/practicelab/regression-requirements.txt'
+      - 'deploy/practicelab/portal-py310-requirements.txt'
       - '.github/workflows/portal-visit-tools.yml'
 
 permissions:
@@ -43,14 +44,15 @@ jobs:
         with:
           python-version: '3.10'
           update-environment: false
-      - name: Test calendar, portal accounts, group scheduling and rounds on Python 3.10
+      - name: Test the portal, group scheduling and rounds on Python 3.10
         env:
           PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
         run: |
           "$PORTAL_PYTHON" --version
-          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_calendar.py -v
-          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_accounts.py -v
-          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_enrollment.py -v
+          "$PORTAL_PYTHON" -m venv "$RUNNER_TEMP/portal-tests-310"
+          python="$RUNNER_TEMP/portal-tests-310/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/portal-py310-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v

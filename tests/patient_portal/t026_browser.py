@@ -59,7 +59,7 @@ def native_member_count(options):
     if options in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
         return 2
     if options in (["--delivery-timeout"], ["--account-free"], ["--contact-window"],
-                   ["--claim-rehearsal"], ["--cancellation"]):
+                   ["--claim-rehearsal"], ["--cancellation"], ["--no-healthlinc"]):
         return 1
     raise ValueError("Unexpected portal journey for existing practice members")
 

@@ -128,12 +128,14 @@ class KeycloakJourneys(TestCase):
         for args in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
             with self.subTest(args=args):
                 self.assertEqual(self.browser.native_member_count(args), 2)
-        for arg in ("--delivery-timeout", "--account-free", "--contact-window", "--claim-rehearsal", "--cancellation"):
+        for arg in ("--delivery-timeout", "--no-healthlinc", "--account-free", "--contact-window",
+                    "--claim-rehearsal", "--cancellation"):
             with self.subTest(arg=arg):
                 self.assertEqual(self.browser.native_member_count([arg]), 1)
 
     def test_unrecognized_native_journey_cannot_use_default_counts(self):
-        for args in ([], ["--patient-first"], ["--installed-healthlinc", "--household"], ["--unknown"]):
+        for args in ([], ["--patient-first"], ["--installed-healthlinc", "--household"],
+                     ["--no-healthlinc", "--patient-first"], ["--unknown"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.browser.native_member_count(args)
 

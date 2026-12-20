@@ -224,12 +224,18 @@ the email.
 | --- | --- |
 | `--split-clients --native-registrars --household` | `--household` |
 | `--split-clients --native-registrars` | `--delivery-timeout` |
+| `--split-clients --native-registrars` | `--no-healthlinc` |
 | `--split-clients --native-registrars --staff-only` | `--account-free` |
 | `--split-clients --native-registrars --staff-only` | `--contact-window` |
 | `--split-clients --native-registrars` | `--installed-healthlinc` |
 | `--split-clients --native-registrars` | `--installed-healthlinc --patient-first` |
 | `--split-clients --native-registrars` | `--cancellation` |
 | `--split-clients --native-registrars` | `--claim-rehearsal` |
+
+Repeat `--no-healthlinc` on two fresh sites with the same staff and patient
+sign-in settings. Follow [the destination checks](#checking-visit-help-and-the-healthlinc-destination)
+for the missing and relative addresses. Expect one registrar and one
+patient sign-in on each site.
 
 Run both payment orders with the installed synthetic HealthLinc site and
 the local payment simulator. Each registrar must see only their own practice.

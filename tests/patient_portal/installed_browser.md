@@ -208,7 +208,7 @@ Keep signup closed and omit the test registrar callback. Enable the installed
 staff invitations on the worker and site, then set
 `open_practice_portal_native_staff` to integer 1 on the site. Use
 `T026_NATIVE_REGISTRARS=1` in the browser alongside the Keycloak and split
-client options. Keep patient sign-in off for the account-free row.
+client options. Keep patient sign-in off for both staff-only rows.
 The test realm must support pushed authorization requests. Check the browser
 redirect has only the staff client ID and an opaque request reference.
 Verify the work email is prefilled at Keycloak. Record only the assertion
@@ -220,6 +220,16 @@ the email.
 | `--split-clients --native-registrars --household` | `--household` |
 | `--split-clients --native-registrars` | `--delivery-timeout` |
 | `--split-clients --native-registrars --staff-only` | `--account-free` |
+| `--split-clients --native-registrars --staff-only` | `--contact-window` |
+| `--split-clients --native-registrars` | `--installed-healthlinc` |
+| `--split-clients --native-registrars` | `--installed-healthlinc --patient-first` |
+| `--split-clients --native-registrars` | `--cancellation` |
+| `--split-clients --native-registrars` | `--claim-rehearsal` |
+
+Run both payment orders with the installed synthetic HealthLinc site and
+the local payment simulator. Each registrar must see only their own practice.
+The registrar from the other practice must receive 403 on the first
+practice's portal. Keep the claim rehearsal local with synthetic acknowledgments.
 
 The site creates an existing practice membership for each named registrar
 independently of their registry grants. Check Work email, Next, Keycloak

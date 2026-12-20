@@ -117,3 +117,36 @@ class KeycloakJourneys(TestCase):
                 else:
                     with self.assertRaises(AssertionError):
                         self.browser.check_destination(url, who, True)
+
+    def test_existing_members_required_per_native_journey(self):
+        for args in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.browser.native_member_count(args), 2)
+        for arg in ("--delivery-timeout", "--account-free", "--contact-window", "--claim-rehearsal", "--cancellation"):
+            with self.subTest(arg=arg):
+                self.assertEqual(self.browser.native_member_count([arg]), 1)
+
+    def test_unrecognized_native_journey_cannot_use_default_counts(self):
+        for args in ([], ["--patient-first"], ["--installed-healthlinc", "--household"], ["--unknown"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.browser.native_member_count(args)
+
+    def test_installed_fallback_and_staff_login_share_one_browser_resolver_rule(self):
+        prefix = "--host-resolver-rules="
+        health = "MAP healthlinc.example.test 127.0.0.1:9443"
+        staff = "MAP keycloak.test 127.0.0.1"
+        for installed, native, rules in ((True, True, [health, staff]), (True, False, [health]),
+                                         (False, True, [staff]), (False, False, [])):
+            with self.subTest(installed=installed, native=native):
+                self.assertEqual(self.browser.resolver_rules(installed, native),
+                                 [prefix + ",".join(rules)] if rules else [])
+
+    def test_native_registrars_share_staff_return_and_patients_use_portal_return(self):
+        with patch.object(self.browser, "NATIVE_REGISTRARS", True):
+            for name in ("registrar", "concurrent-registrar", "other-registrar", "practice-admin"):
+                self.assertEqual(self.browser.login_target(f"synthetic.{name}@registry.test", True),
+                                 (self.browser.ORIGIN + "/api/method/open_practice.frappe_keycloak.",
+                                  "openpractice-t026-staff"))
+            for name in ("portal", "household", "facility"):
+                self.assertEqual(self.browser.login_target(f"synthetic.{name}@registry.test", True),
+                                 (self.browser.LOGIN, "openpractice-t026"))

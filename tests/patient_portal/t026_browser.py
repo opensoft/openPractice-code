@@ -55,6 +55,25 @@ if KEYCLOAK:
     assert not os.environ.get("REGISTRY_TEST_PASSWORD")
 
 
+def native_member_count(options):
+    if options in (["--household"], ["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"]):
+        return 2
+    if options in (["--delivery-timeout"], ["--account-free"], ["--contact-window"],
+                   ["--claim-rehearsal"], ["--cancellation"]):
+        return 1
+    raise ValueError("Unexpected portal journey for existing practice members")
+
+
+def resolver_rules(installed, native):
+    # Chromium honors only the last occurrence of this flag.
+    hosts = []
+    if installed:
+        hosts.append("MAP healthlinc.example.test 127.0.0.1:9443")
+    if native:
+        hosts.append("MAP keycloak.test 127.0.0.1")
+    return ["--host-resolver-rules=" + ",".join(hosts)] if hosts else []
+
+
 def login_target(user, split):
     if split and user == "synthetic.practice-admin@registry.test":
         return ORIGIN + "/api/method/open_practice.frappe_keycloak.", "openpractice-t026-staff"
@@ -234,7 +253,9 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
         prefix, _ = login_target(user, SPLIT)
         if NATIVE_REGISTRARS and prefix == ORIGIN + "/api/method/open_practice.frappe_keycloak.":
             native_staff_login(page, user, "/my-practices", "My Practices")
-            expect(page.get_by_role("heading", name="Synthetic Portal Practice", exact=True)).to_be_visible()
+            label = ("Synthetic Other Practice" if user == "synthetic.other-registrar@registry.test"
+                     else "Synthetic Portal Practice")
+            expect(page.locator("section[data-practice] h2")).to_have_text([label])
             expect(page.get_by_role("link", name="New Practice", exact=True)).to_have_count(0)
             home(page, status)
             return page
@@ -2427,12 +2448,10 @@ def exercise_native_staff(browser):
 if __name__ == "__main__":
     with sync_playwright() as driver:
         installed = sys.argv[1:2] == ["--installed-healthlinc"]
-        args = ["--host-resolver-rules=MAP healthlinc.example.test 127.0.0.1:9443"] if installed else []
         if NATIVE_REGISTRARS:
             assert KEYCLOAK and SPLIT
-            assert sys.argv[1:] in (["--household"], ["--delivery-timeout"], ["--account-free"])
-        if NATIVE_STAFF or NATIVE_REGISTRARS:
-            args = ["--host-resolver-rules=MAP keycloak.test 127.0.0.1"]
+            members = native_member_count(sys.argv[1:])
+        args = resolver_rules(installed, NATIVE_STAFF or NATIVE_REGISTRARS)
         browser = driver.chromium.launch(executable_path="/usr/bin/chromium", args=args)
         try:
             if NATIVE_STAFF:
@@ -2474,7 +2493,7 @@ if __name__ == "__main__":
                 result["sign_in_routes"] = dict(separate=SPLIT, completed=dict(client_returns))
                 if NATIVE_REGISTRARS:
                     result["native_members"] = client_returns["openpractice-t026-staff"]
-                    assert result["native_members"] == (2 if sys.argv[1:] == ["--household"] else 1)
+                    assert result["native_members"] == members
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

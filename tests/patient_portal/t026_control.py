@@ -158,11 +158,35 @@ def seed(account_free, *, claim=False, household=False):
         # Existing named practice members have independent roster bindings and office grants.
         # The second verifier still cannot issue an invitation by virtue of signing in.
         members = [f.bench.REGISTRAR]
+        other_setup = "t026-other-practice-setup"
         if household:
             members.append(f.bench.RACE_REGISTRAR)
+        elif sys.argv[1:] in ([], ["--patient-first"]):
+            # The installed companion flag is consumed by the bridge. The other
+            # registrar can sign in and open B, while A must still deny access.
+            assert not frappe.db.get_value("Registry Practice", f.B, "setup_source")
+            other_admin = "synthetic.other-setup@registry.test"
+            f.bench.seed_user(frappe, other_admin, password, role=f.bench.SETUP_ROLE)
+            f.bench.insert_fixture(
+                frappe, "OpenPractice Practice Setup", other_setup,
+                practice_admin=other_admin, office_name="Other test office",
+                office_address=f.bench.SCOPE_ADDRESS, legal_entity_name="Synthetic Other Practice",
+                practice_type="Group", request_id=other_setup + "-request",
+            )
+            # Match practice A's pre-existing registry fixture. Inserting an
+            # already connected setup would provision a third practice.
+            frappe.db.set_value("OpenPractice Practice Setup", other_setup, {
+                "connection_status": "Company connected", "openhr_site": f.bench.SCOPE_SITE,
+                "openhr_company": "Synthetic other portal company",
+            })
+            frappe.db.set_value("Registry Practice", f.B, {
+                "setup_source": other_setup, "primary_office": f.bench.OFFICE_B, "time_zone": "America/Denver",
+            })
+            assert frappe.db.get_value("Registry Practice", {"setup_source": other_setup}, "name") == f.B
+            members.append(f.bench.OTHER_REGISTRAR)
         for member in members:
             assert member in expected and ADMIN_ROLE not in frappe.get_roles(member)
-            practice = f.bench.FUTURE_SETUP
+            practice = other_setup if member == f.bench.OTHER_REGISTRAR else f.bench.FUTURE_SETUP
             key = _digest(f"{practice}\n{member}")
             frappe.get_doc({"doctype": ACCESS, "practice": practice, "email": member, "member": member}).insert(
                 ignore_permissions=True, set_name=key,

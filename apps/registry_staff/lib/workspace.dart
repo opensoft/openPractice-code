@@ -1208,7 +1208,11 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         scope?['office_id'] is! String)
       return tile;
     return Column(
-      key: ValueKey((scope!['practice_id'], scope!['office_id'], patient['patient_id'])),
+      key: ValueKey((
+        scope!['practice_id'],
+        scope!['office_id'],
+        patient['patient_id'],
+      )),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Semantics(container: true, child: tile),

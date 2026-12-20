@@ -220,6 +220,22 @@ class Walkthrough(unittest.TestCase):
         with self.assertRaises(PermissionError):
             document(self.lab, "sample")
 
+    def test_reissued_manager_grant_retires_override_and_versions_default_once(self):
+        self.act("pricing")
+        self.act("calculate", year=["2027"], closure=["none"], rate=["10"], margin=["25"])
+        pricing = self.lab.operations.pricing
+        prior = pricing.projection(self.lab)
+        self.assertEqual(prior.quote.per_round, 450)
+        original = self.lab.access("staff", "manage_coverage")
+        self.lab.store.revoke(original.id)
+        self.lab.store.add_login(ACTOR, PRACTICE, "staff", original.subject,
+                                 evidence="replacement-manager", operations={"manage_coverage"})
+        self.switch_to("pricing")
+        current = pricing.projection(self.lab)
+        self.assertIsNone(current.override)
+        self.assertEqual((current.version, current.quote.per_round), (prior.version + 1, 540))
+        self.assertEqual(pricing.projection(self.lab), current)
+
     def test_changed_practice_margin_versions_the_dated_comparison(self):
         self.act("pricing")
         model = self.lab.operations.pricing

@@ -36,10 +36,12 @@ class PricingExample:
         calendar = Calendar(int(self.year))
         if self.closure == "first":
             calendar = Calendar(calendar.year, excluded=(calendar.dates[0],))
-        override = self.override if self.override and self.override.actor == grant.id else None
+        if self.override and self.override.actor != grant.id:
+            self.override = None
+            self.version += 1
         return simulate_coverage(
             RESERVED, calendar, lab.margin, facility="B", version=self.version,
-            source="Sample provider costs", override=override,
+            source="Sample provider costs", override=self.override,
             authorize=lambda actor, site: site == "B" and lab.access("staff", "manage_coverage").id == actor,
         )
 

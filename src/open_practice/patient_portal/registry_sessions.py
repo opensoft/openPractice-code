@@ -150,11 +150,15 @@ class RegistrySchedule:
                                "registry_patient": key, "stage": "scheduled"},
             ("name", *fields, "stage"), as_dict=True, for_update=True,
         )
+        matched = {}
         for row in rows:
             candidates = matches.get(tuple(str(row[k]) for k in fields), [])
-            if len(candidates) != 1 or row.stage != "scheduled" or self.db.linked(row.name):
+            if len(candidates) == 1 and row.stage == "scheduled":
+                matched[row.name] = candidates[0]
+        linked = self.db.linked_appointments(list(matched))
+        for reference, offer in matched.items():
+            if reference in linked:
                 continue
-            offer, = candidates
             try:
                 self._eligible(patient, offer, batch=batch)
             except Held:
@@ -162,7 +166,7 @@ class RegistrySchedule:
             thread = opaque()
             self.db.execute("INSERT INTO visits VALUES(?,?,?,'confirmed',1,?,1)",
                             (thread, key, offer["id"], str(uuid4())))
-            self.db.bind(thread, row.name)
+            self.db.bind(thread, reference)
             self.db.execute("INSERT INTO history VALUES(?,?,?,?)", (thread, None, offer["id"], now))
             self.db.execute("INSERT INTO audit VALUES(?,?,?,?,?)",
                             (now, "schedule", key, "appointment", "linked"))
@@ -254,7 +258,8 @@ class RegistrySchedule:
         if raw != offer["clinician"]:
             names = self._names(practice, provider)
             require(names and names[:2] == (raw, offer["clinician"]))
-        sites = _lookup(batch, ("sites", office), lambda: sessions._location_rows(office))
+        selected = booking["location"] if batch is None else None
+        sites = _lookup(batch, ("sites", office), lambda: sessions._location_rows(office, selected=selected))
         require(any(site.location_id == booking["location"] and site.label == offer["location"] for site in sites))
         return booking
 
@@ -269,9 +274,9 @@ class RegistrySchedule:
             except Held:
                 continue
             displayed = dict(offer, clinician=self._display(booking, offer))
+            allowed = sessions.available_sources(batch, booking, prior.values(), zone=offer["zone"])
             for thread, previous in targets.items():
-                if previous != offer["id"] and sessions.capacity_available(
-                        batch, booking, previous=prior[thread], zone=offer["zone"]):
+                if previous != offer["id"] and prior[thread] in allowed:
                     choices[thread].append(displayed)
         return choices
 

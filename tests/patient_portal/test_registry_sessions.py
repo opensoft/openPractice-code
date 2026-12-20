@@ -16,6 +16,7 @@ from synthetic_site import STAFF, Site
 
 with patch.dict(vars(open_practice)), patch.dict(vars(registry)), patch.dict("sys.modules", {"frappe": Mock()}):
     owner = import_module("open_practice.patient_portal.registry_sessions")
+    store = import_module("t026_store")
 
 
 class Record(dict):
@@ -38,10 +39,12 @@ class DeskBooking(TestCase):
         self.providers = self.enterContext(patch.object(owner.sessions, "_clinicians", return_value=[
             {"provider_id": "person", "label": "Example Clinician", "raw_label": "Example Clinician"},
         ]))
+        self.location_rows = owner.sessions._location_rows
         self.locations = self.enterContext(patch.object(owner.sessions, "_location_rows",
                                                        return_value=[Record(location_id="clinic", label="West")]))
         self.db = Mock(practice="practice")
         self.db.appointment.return_value = "original"
+        self.db.linked_appointments.return_value = set()
         self.schedule = owner.RegistrySchedule(self.db, {
             "s": owner.Publication("person", "clinic", "in-person"),
         })
@@ -59,7 +62,7 @@ class DeskBooking(TestCase):
     def test_current_practice_clinician_location_patient_and_wall_time(self):
         self.check()
         self.providers.assert_called_once_with("practice", selected="person")
-        self.locations.assert_called_once_with("office")
+        self.locations.assert_called_once_with("office", selected="clinic")
         self.activity.assert_called_once_with("practice", "alice", "2030-01-02", office="office")
         for change in (dict(id="other"), dict(practice="other"), dict(office="other"), dict(zone="UTC"),
                        dict(starts=self.offer["starts"] + 1), dict(ends=self.offer["ends"] + 1),
@@ -72,6 +75,92 @@ class DeskBooking(TestCase):
             with self.assertRaises(Held):
                 self.check()
             call.return_value = old
+
+    def test_move_rechecks_desk_site_after_stale_location_list(self):
+        db = self.api.db
+        db.sql.return_value = [Record(location_id="clinic", label="West", kind="clinic")]
+        self.locations.side_effect = self.location_rows
+        original = db.get_value.side_effect
+        current = Record(archived=0, kind="clinic", label="West")
+
+        def read(table, filters, fields, **options):
+            if table == owner.sessions.SESSION_LOCATION:
+                self.assertEqual(filters, {"office": "office", "facility": "clinic"})
+                self.assertTrue(options["for_update"])
+                return "clinic-link"
+            if table == owner.desk.FACILITY:
+                self.assertEqual(filters, "clinic")
+                self.assertTrue(options["for_update"])
+                return current
+            return original(table, filters, fields, **options)
+
+        db.get_value.side_effect = read
+        self.schedule.available(self.patient, self.offer, "thread", override=False)
+        for change in (dict(archived=1), dict(label="East"), dict(kind="alf")):
+            current = Record(archived=0, kind="clinic", label="West")
+            current.update(change)
+            with self.subTest(change=change), self.assertRaises(Held):
+                self.schedule.available(self.patient, self.offer, "thread", override=False)
+        db.get_values.assert_called_once()  # Only the original, current site reached capacity.
+        db.set_value.assert_not_called()
+        self.db.bind.assert_not_called()
+
+    def test_setup_and_registered_alf_use_current_location_before_staff_or_patient_write(self):
+        db = self.api.db
+        self.locations.side_effect = self.location_rows
+        self.api.QueryTimeoutError = TimeoutError
+        original = db.get_value.side_effect
+        site = Record(location_id="clinic", label="West", kind="clinic")
+        link = Record(setup_source="setup", alf_key="", alf_label="")
+        current = [("West",)]
+
+        def read(table, filters, fields, **options):
+            if table != owner.sessions.SESSION_LOCATION:
+                return original(table, filters, fields, **options)
+            self.assertTrue(options["for_update"])
+            if "facility" in filters:
+                return None
+            self.assertEqual(filters, {"office": "office", "name": "clinic"})
+            return link
+
+        def locations(sql, params, **options):
+            if "UNION ALL" in sql:
+                return [site]
+            self.assertEqual(params, ("office", "setup", owner.sessions.CONNECTED))
+            self.assertIn("practice.primary_office = office.name", sql)
+            self.assertIn("setup.connection_status = %s", sql)
+            self.assertTrue(sql.endswith("FOR UPDATE NOWAIT"))
+            if current is None:
+                raise TimeoutError
+            return current
+
+        def held():
+            with self.assertRaises(Held):
+                self.schedule.available(self.patient, self.offer, "thread", override=False)
+            payload = dict(practice_id="practice", office_id="office", patient_id="alice", provider_id="person",
+                           location_id="clinic", mode="in-person", day="2030-01-02", time="09:00")
+            with patch.object(owner.sessions, "_scope", return_value=("office", "staff")), \
+                    self.assertRaises(owner.sessions.ApiFault) as fault:
+                owner.sessions.book_session(payload, "practice", "request")
+            self.assertEqual(fault.exception.status, 404)
+
+        db.get_value.side_effect = read
+        db.sql.side_effect = locations
+        self.check()
+        for current in ([], [("East",)], None):
+            with self.subTest(setup=current):
+                held()  # Disconnected or unbound, renamed, or busy.
+        link.update(setup_source="", alf_key="key", alf_label="West")
+        held()  # Changed kind.
+        site.update(kind="alf")
+        self.check()
+        link.update(alf_label="East")
+        held()
+        link.update(alf_label="West", alf_key="")
+        held()
+        self.assertEqual(db.get_values.call_count, 2)
+        db.set_value.assert_not_called()
+        self.db.bind.assert_not_called()
 
     def test_refuse_ambiguous_wall_minutes(self):
         for fold in (0, 1):
@@ -160,7 +249,6 @@ class DeskBooking(TestCase):
 
     def test_archived_location_or_provider_skips_unlinked_appointment(self):
         self.db.execute.return_value = [self.offer]
-        self.db.linked.return_value = False
         self.api.db.get_values.return_value = [self.row]
         for source in (self.providers, self.locations):
             original = source.return_value
@@ -176,7 +264,6 @@ class DeskBooking(TestCase):
         self.schedule.publications["ambiguous"] = self.schedule.publications["s"]
         other = dict(self.offer, id="ambiguous", starts=stamp, ends=stamp+900)
         self.db.execute.return_value = [other, self.offer]
-        self.db.linked.return_value = False
         self.api.db.get_values.return_value = [self.row]
         self.schedule.reconcile(self.patient, 100)
         self.db.bind.assert_called_once()
@@ -211,7 +298,6 @@ class DeskBooking(TestCase):
 
     def test_attach_only_an_exact_unambiguous_publication_once(self):
         self.db.execute.return_value = [self.offer]
-        self.db.linked.return_value = False
         self.api.db.get_values.return_value = [self.row]
         self.schedule.reconcile(self.patient, 100)
         self.db.bind.assert_called_once()
@@ -220,9 +306,9 @@ class DeskBooking(TestCase):
         self.assertTrue(thread and thread != name)
         self.assertEqual(self.db.execute.call_args_list[-2].args[1], (thread, None, "s", 100))
         self.assertEqual(self.db.execute.call_args.args[1], (100, "schedule", "alice", "appointment", "linked"))
-        self.db.linked.return_value = True
+        self.db.linked_appointments.return_value = {"original"}
         self.schedule.reconcile(self.patient, 101)
-        self.db.linked.return_value = False
+        self.db.linked_appointments.return_value = set()
         self.schedule.publications["other"] = self.schedule.publications["s"]
         self.db.execute.return_value = [self.offer, dict(self.offer, id="other")]
         self.schedule.reconcile(self.patient, 102)
@@ -232,6 +318,31 @@ class DeskBooking(TestCase):
             self.api.db.get_values.return_value = [Record(self.row, **{field: "different"})]
             self.schedule.reconcile(self.patient, 103)
         self.db.bind.assert_called_once()
+
+    def test_reconcile_locks_all_matches_once_and_binds_only_missing_appointments(self):
+        self.db.execute.return_value = [self.offer]
+        refs = [f"desk-{i}" for i in range(20)]
+        self.api.db.get_values.return_value = [Record(self.row, name=ref) for ref in refs]
+        self.api.local.site = "registry.localhost"
+        self.api.conf["registry_bench_acceptance"] = 1
+        self.api.db.sql.return_value = [(ref,) for ref in refs[:-1]]
+        with patch.object(store, "frappe", self.api):
+            self.db.linked_appointments.side_effect = store.Connection("practice").linked_appointments
+            self.schedule.reconcile(self.patient, 100)
+            self.api.db.sql.assert_called_once()
+            query, args = self.api.db.sql.call_args.args
+            self.assertIn("appointment IN (", query)
+            self.assertTrue(query.endswith("FOR UPDATE"))
+            self.assertEqual(args, tuple(refs))
+            self.db.bind.assert_called_once()
+            self.assertEqual(self.db.bind.call_args.args[1], refs[-1])
+            self.api.db.sql.return_value = [(ref,) for ref in refs]
+            self.schedule.reconcile(self.patient, 101)
+            self.assertEqual(self.api.db.sql.call_count, 2)
+            self.db.bind.assert_called_once()
+            self.api.db.get_values.return_value = []
+            self.schedule.reconcile(self.patient, 102)
+            self.assertEqual(self.api.db.sql.call_count, 2)
 
     def test_history_batches_occurrence_locks_and_rechecks_each_row(self):
         visits = [dict(self.visit, thread=str(i)) for i in range(20)]
@@ -276,6 +387,24 @@ class DeskBooking(TestCase):
         self.assertEqual(self.api.db.get_values.call_count, 3)
         self.assertEqual(self.providers.call_count, 3)
         self.providers.assert_called_with("practice", selected="person")
+
+    def test_choices_scan_each_offer_once_and_only_exclude_the_moving_source(self):
+        targets = {"": None, "move": "old", "other": "another", "same": "s"}
+        self.schedule._listed = {"move": "original", "other": "second", "same": "third"}
+        second = Record(self.row, name="second", registry_provider="other", slot="09:15")
+        self.api.db.get_values.return_value = [self.row, second]
+        with patch.object(owner.sessions, "local_booking_minute", wraps=owner.sessions.local_booking_minute) as parse:
+            choices = self.schedule.choices(self.patient, [self.offer], targets)
+            self.assertEqual(choices, {"": [], "move": [self.offer], "other": [], "same": []})
+            self.assertEqual(parse.call_count, 2)
+        second.update(slot="09:14")
+        self.assertFalse(any(self.schedule.choices(self.patient, [self.offer], targets).values()))
+        second.update(stage="cancelled")
+        self.row.update(slot="unknown")
+        self.assertEqual(self.schedule.choices(self.patient, [self.offer], targets), choices)
+        self.row.update(stage="cancelled")
+        free = self.schedule.choices(self.patient, [self.offer], targets)
+        self.assertEqual(free, {"": [self.offer], "move": [self.offer], "other": [self.offer], "same": []})
 
     def test_publication_uses_provider_id_even_for_matching_labels(self):
         self.providers.return_value = [{"provider_id": "different", "label": "Example Clinician"}]

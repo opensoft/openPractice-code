@@ -1,6 +1,7 @@
 """Installed fixture adapters against the isolated portal transaction and synthetic data."""
 
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -107,9 +108,15 @@ class InstalledInvitations(TestCase):
         self.assertEqual(self.request("status", patient="b")["state"], "confirmed")
         self.assertEqual(self.site.count("handoff"), 0)
 
-    def withdraw_communication(self):
+    def attempt(self, action, channel, patient="a"):
+        start = "assist" if channel == "assisted" else "preview"
+        current = self.request(start, self.request("status", patient=patient), patient)
+        return self.request("confirm", current, patient) if action == "dispatch" else current
+
+    def withdraw_communication(self, error=RegistryAccessDenied):
         self.app.prepared.reset_mock()
-        self.app.fixture.actor.side_effect = RegistryAccessDenied
+        self.app.audit.commit_and_anchor.reset_mock()
+        self.app.fixture.actor.side_effect = error
         self.app.resolve_staff_actor.return_value = SimpleNamespace(
             roster_id=STAFF, role=self.app.fixture.bench.ROLE, practice_id="A", office_id="west",
         )
@@ -134,13 +141,17 @@ class InstalledInvitations(TestCase):
         self.assertEqual(self.site.count("handoff"), 0)
 
     def test_withdrawn_communication_commits_only_matching_registry_dispatch_stop(self):
-        current = self.request("confirm", self.request("preview", self.request("status")))
-        other = self.request("confirm", self.preview("b"), "b")
-        self.withdraw_communication()
+        self.assert_withdrawn_registry_stop("dispatch", "email", RegistryAccessDenied)
+
+    def assert_withdrawn_registry_stop(self, action, channel, error):
+        current = self.attempt(action, channel)
+        other = self.attempt(action, channel, "b")
+        baseline, = self.db.execute("SELECT MAX(rowid) FROM audit").fetchone()
+        self.withdraw_communication(error)
 
         def denied(previous):
             with self.assertRaises(transport.ApiFault) as failure:
-                self.request("dispatch", previous)
+                self.request(action, previous)
             self.assertEqual(failure.exception.status, 404)
 
         denied(other)
@@ -158,11 +169,11 @@ class InstalledInvitations(TestCase):
         self.app.prepared.assert_not_called()
         self.app.fixture.actor.side_effect = None
         self.assertEqual(self.request("status")["state"], "stopped")
-        self.assertEqual(self.request("status", patient="b")["state"], "confirmed")
+        self.assertEqual(self.request("status", patient="b")["state"], other["state"])
         with self.assertRaises(transport.ApiFault) as stale:
-            self.request("dispatch", current)
+            self.request(action, current)
         self.assertEqual(stale.exception.status, 409)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit WHERE outcome='stopped'").fetchone()[0], 1)
+        self.assert_stops(baseline, channel, ["a"])
 
     def test_withdrawn_communication_screen_dispatch_requires_current_guard_and_key(self):
         self.assert_withdrawn_screen_stop("dispatch")
@@ -170,12 +181,11 @@ class InstalledInvitations(TestCase):
     def test_withdrawn_communication_screen_confirm_requires_current_guard_and_key(self):
         self.assert_withdrawn_screen_stop("confirm")
 
-    def assert_withdrawn_screen_stop(self, action):
-        current = self.preview()
-        if action == "dispatch":
-            current = self.request("confirm", current)
-        key, = self.db.execute("SELECT id FROM invites WHERE patient='a'").fetchone()
-        self.withdraw_communication()
+    def assert_withdrawn_screen_stop(self, action, channel="assisted", error=RegistryAccessDenied):
+        current = self.attempt(action, channel)
+        key, = self.db.execute("SELECT id FROM invites WHERE patient='a' ORDER BY rowid DESC LIMIT 1").fetchone()
+        baseline, = self.db.execute("SELECT MAX(rowid) FROM audit").fetchone()
+        self.withdraw_communication(error)
         request = self.app.frappe.request
         request.method, request.host, request.query_string = "POST", "127.0.0.1:8443", b""
         request.headers = {"Origin": self.app.ORIGIN}
@@ -201,22 +211,42 @@ class InstalledInvitations(TestCase):
         with self.assertRaises(transport.ApiFault) as stale:
             self.request(action, current)
         self.assertEqual(stale.exception.status, 409)
+        self.assert_stops(baseline, channel, ["a"])
+
+    def assert_stops(self, baseline, channel, patients):
+        stops = self.db.execute("SELECT patient FROM audit WHERE rowid>? AND action=? AND outcome='stopped'",
+                                (baseline, channel))
+        self.assertCountEqual([row["patient"] for row in stops], patients)
         self.assertEqual(self.site.count("handoff"), 0)
 
     def test_missing_patient_role_stays_stopped_on_both_staff_paths(self):
-        current = self.preview()
-        other = self.preview("b")
-        key, = self.db.execute("SELECT id FROM invites WHERE patient='b'").fetchone()
-        with patch.object(self.people, "get_patient", side_effect=patients.PatientNotFound):
-            self.assertEqual(self.request("confirm", current), {"available": False})
+        self.assert_patient_read_stop("confirm", "assisted", patients.PatientNotFound)
+
+    def test_registry_read_interruption_stays_stopped_on_both_staff_paths(self):
+        checks = (self.assert_patient_read_stop, self.assert_withdrawn_registry_stop, self.assert_withdrawn_screen_stop)
+        for check, action, channel, error in product(checks, ("confirm", "dispatch"), ("email", "assisted"),
+                                                     (TimeoutError, ConnectionError)):
+            with self.subTest(check=check.__name__, action=action, channel=channel, error=error):
+                with patch.object(self.app, "retain") as deliver:
+                    check(action, channel, error)
+                    deliver.assert_not_called()
+
+    def assert_patient_read_stop(self, action, channel, error):
+        current = self.attempt(action, channel)
+        other = self.attempt(action, channel, "b")
+        key, = self.db.execute("SELECT id FROM invites WHERE patient='b' ORDER BY rowid DESC LIMIT 1").fetchone()
+        baseline, = self.db.execute("SELECT MAX(rowid) FROM audit").fetchone()
+        with patch.object(self.people, "get_patient", side_effect=error):
+            self.assertEqual(self.request(action, current), {"available": False})
             with self.app.WebPortal(self.db, self.app.portal_time, self.app.retain,
                                     registry_email=self.site.registry_email).command() as owner:
-                self.assertEqual(owner.advance(STAFF, key), "stopped")
+                self.assertEqual(owner.advance(STAFF, key, dispatch=action == "dispatch"), "stopped")
         for patient, previous in (("a", current), ("b", other)):
             self.assertEqual(self.request("status", patient=patient)["state"], "stopped")
             with self.assertRaises(transport.ApiFault) as stale:
-                self.request("confirm", previous, patient)
+                self.request(action, previous, patient)
             self.assertEqual(stale.exception.status, 409)
+        self.assert_stops(baseline, channel, ["a", "b"])
 
     def test_only_current_handoff_is_consumed_once_per_patient(self):
         self.dispatch()

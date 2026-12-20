@@ -77,7 +77,7 @@ END;
 CREATE TRIGGER obsolete_request AFTER UPDATE OF eligible,version ON visits
 WHEN OLD.state='pending' AND NEW.state='pending' AND (NEW.eligible=0 OR NEW.version!=OLD.version)
 BEGIN
- UPDATE visits SET state='confirmed' WHERE id=NEW.id;
+ UPDATE visits SET state='confirmed',version=MAX(OLD.version+1,NEW.version) WHERE id=NEW.id;
  UPDATE commands SET outcome='superseded' WHERE visit=NEW.id AND outcome='pending';
  INSERT INTO audit VALUES(portal_now(),'schedule',NEW.patient,'cancel','superseded');
 END;
@@ -318,13 +318,20 @@ class Portal:
                  contact[1] if contact else None, p["email_revision"],
                  self.now+86400, state, int(assisted))
         self.audit(actor, patient, "assisted" if assisted else "email", state)
-        masked = "Contact held"
-        if contact:
-            local, _, domain = contact[0].partition("@")
-            masked = local[:1]+"***@"+domain
-        return key, state, ("In person" if assisted else masked)
+        label = "In person" if assisted else self._masked(contact[0]) if contact else "Contact held"
+        return key, state, label
+
+    @staticmethod
+    def _masked(destination):
+        local, _, domain = destination.partition("@")
+        return local[:1]+"***@"+domain
 
     def advance(self, actor, key, *, dispatch=False):
+        state, _ = self.advance_with_summary(actor, key, dispatch=dispatch)
+        return state
+
+    def advance_with_summary(self, actor, key, *, dispatch):
+        """Build the staff summary from the destination just checked in this command."""
         item = self.one("SELECT * FROM invites WHERE id=? AND actor=?", key, actor)
         patient = item["patient"]
         require(item["state"] == ("confirmed" if dispatch else "preview"))
@@ -342,7 +349,7 @@ class Portal:
         except Held:
             self._stop(patient)
             self.audit(actor, patient, "invitation", "stopped")
-            return "stopped"
+            return "stopped", None
         state = "sent" if dispatch else "confirmed"
         secret = opaque() if dispatch else None
         transition = self.sql("UPDATE invites SET state=?,secret=? WHERE id=? AND state=?",
@@ -352,7 +359,9 @@ class Portal:
             medium = "assisted" if item["assisted"] else "email"
             self.queue.append((key, (medium, destination, secret)))
         self.audit(actor, patient, "assisted" if item["assisted"] else "email", state)
-        return state
+        if dispatch:
+            return state, None
+        return state, (p["display"], "In person" if item["assisted"] else self._masked(destination))
 
     def _check_invitation(self, person, invite):
         if not invite["assisted"]:
@@ -658,17 +667,21 @@ class Portal:
     def _held(self, key):
         return self.sql("SELECT 1 FROM checkout WHERE bill=? AND held_event IS NOT NULL", key).fetchone()
 
+    def _other_unsettled(self, key, version):
+        # Older data may have several unresolved revisions of one bill.
+        return self.sql("SELECT 1 FROM checkout c WHERE c.bill=? AND c.version<>? "
+                        "AND NOT EXISTS(SELECT 1 FROM paid WHERE checkout=c.id)",
+                        key, version).fetchone()
+
     def _checkout(self, p, row, actor):
         require(row["amount"] > 0 and row["eligible"] and p["account"])
         key = row["id"]
         self._require_payable(key)
+        require(not self._other_unsettled(key, row["version"]))
         prior = self.sql("SELECT * FROM checkout WHERE bill=? AND version=?", key, row["version"]).fetchone()
         if prior:
             require(prior["amount"] == row["amount"] and prior["account"] == p["account"])
             return prior["id"]
-        # Keep an earlier unresolved payment visible across billing revisions.
-        require(not self.sql("SELECT 1 FROM checkout c WHERE c.bill=? AND NOT EXISTS "
-                             "(SELECT 1 FROM paid WHERE checkout=c.id)", key).fetchone())
         code = opaque()
         self.sql("INSERT INTO checkout(id,bill,version,amount,account) VALUES(?,?,?,?,?)", code, key, row["version"],
                  row["amount"], p["account"])
@@ -693,7 +706,7 @@ class Portal:
                         "AND m.version=? AND m.readable=1 AND m.eligible=1 AND p.active=1 AND s.account=?",
                         row["bill"], amount, row["version"], account).fetchone()
         # A matching current confirmation is also held while an older charge needs review.
-        if not bill or self._held(row["bill"]):
+        if not bill or self._held(row["bill"]) or self._other_unsettled(row["bill"], row["version"]):
             raise _StaleConfirmation(checkout, event)
         receipt = opaque()
         self.sql("INSERT INTO paid VALUES(?,?,?,?)", checkout, event, receipt, self.now)

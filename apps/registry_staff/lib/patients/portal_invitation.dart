@@ -27,11 +27,21 @@ class PortalInvitation extends StatefulWidget {
   State<PortalInvitation> createState() => _PortalInvitationState();
 }
 
-class _PortalInvitationState extends State<PortalInvitation> {
+class _PortalInvitationState extends State<PortalInvitation>
+    with AutomaticKeepAliveClientMixin<PortalInvitation> {
   Record? result;
   bool waiting = false;
   bool retry = false;
   int sequence = 0;
+
+  // Status cannot restore an issuer's masked preview or next action. Keep
+  // those controls through list eviction, never across a new patient or key.
+  @override
+  bool get wantKeepAlive =>
+      (waiting && result != null) ||
+      result?['masked'] is String ||
+      result?['confirmed'] == true ||
+      result?['assist'] == true;
 
   @override
   void initState() {
@@ -62,6 +72,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
       waiting = true;
       retry = false;
     });
+    updateKeepAlive();
     try {
       final response = await api.invitation({
         'practice_id': widget.practice,
@@ -77,6 +88,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
             ? response
             : null;
       });
+      updateKeepAlive();
     } on RegistryFailure catch (failure) {
       if (failure.accessLost) {
         if (!mounted || widget.api == api) notifyAccessLost(failure);
@@ -88,6 +100,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
         waiting = false;
         retry = failure.code != 'not_found';
       });
+      updateKeepAlive();
     }
   }
 
@@ -98,6 +111,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final data = result;
     if (retry) return action('Refresh invitation status', 'status');
     if (data == null) return const SizedBox.shrink();

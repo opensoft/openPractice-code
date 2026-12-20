@@ -252,6 +252,28 @@ class Journeys(TestCase):
             self.screen(ctx, "revoke", patient="a", revision=old)
         self.assertEqual(self.call("login", ALICE), epoch)
 
+    def test_restoring_eligibility_cannot_revive_an_earlier_decision(self):
+        epoch = self.s.enroll()
+        _, thread = self.call("book", epoch, "book", "first")
+        self.assertEqual(self.call("cancel", epoch, "old", thread, 1)[0], "pending")
+        for eligible in (0, 1):
+            self.s.change("UPDATE visits SET eligible=? WHERE id=?", eligible, thread)
+        self.assertEqual(self.call("cancel", epoch, "old", thread, 1)[0], "superseded")
+        self.assertEqual(self.call("cancel", epoch, "new", thread, 2)[0], "pending")
+        for approve in (True, False):
+            self.deny("resolve_cancel", STAFF, "a", thread, version=1, approve=approve)
+        self.assertEqual(self.s.count("cancellations"), 0)
+        self.call("resolve_cancel", STAFF, "a", thread, version=2, approve=False)
+
+    def test_credit_is_not_a_staff_payment_link_offer(self):
+        from open_practice.patient_portal.views import Context, money
+
+        ctx = Context("staff", actor=STAFF)
+        self.assertIn("Your visit share", self.screen(ctx, "detail", patient="a"))
+        self.s.change("UPDATE money SET amount=-25 WHERE id='a1'")
+        self.assertNotIn("Your visit share", self.screen(ctx, "detail", patient="a"))
+        self.assertEqual(money(-25), "-0.25")
+
     def test_schedule_edit_retires_forms_and_pending_cancellation(self):
         epoch = self.s.enroll()
         thread = self.call("book", epoch, "book", "first")[1]
@@ -404,6 +426,48 @@ class Journeys(TestCase):
         self.deny("book", epoch, "late-move", "second", thread=thread, version=1)
         self.assertEqual(self.s.count("history"), 1)
 
+    def test_current_confirmation_before_older_unsettled_revision_is_held(self):
+        epoch = self.s.enroll()
+        original = self.call("checkout", epoch, "a1", 1)
+        self.s.change("UPDATE money SET explanation='Revised' WHERE id='a1'")
+        self.s.change("INSERT INTO checkout VALUES('current','a1',2,1275,'merchant-A',NULL,NULL)")
+        for key, event in (("current", "new"), (original, "old")) * 2:
+            self.deny("confirm_processor", checkout=key, account="merchant-A",
+                      currency="USD", amount=1275, event=event)
+        with self.s.connection() as db:
+            self.assertEqual(dict(db.execute("SELECT id,held_event FROM checkout")),
+                             {original: "old", "current": "new"})
+        self.assertEqual(self.s.count("paid"), 0)
+        self.assertFalse(any(doc["kind"] == "Receipt" for doc in self.call("documents", epoch)))
+
+    def test_action_descriptions_survive_guest_refresh_and_staff_confirmation(self):
+        from open_practice.patient_portal.views import Context
+
+        staff = Context("staff", actor=STAFF)
+        page = self.screen(staff, "home")
+        for number in (1, 2):
+            self.assertIn(f'id="person-{number}"', page)
+            self.assertIn(f'aria-describedby="person-{number}">Patient details', page)
+        panel = self.screen(staff, "invite", patient="a")
+        self.assertIn('aria-describedby="recipient">Confirm invitation', panel)
+        with self.s.connection() as db:
+            key = db.execute("SELECT id FROM invites WHERE patient='a'").fetchone()[0]
+        dispatch = self.screen(staff, "confirm", key=key)
+        self.assertIn('aria-describedby="recipient">Dispatch invitation', dispatch)
+        self.assertIn('***@', dispatch)
+        guest = Context("guest")
+        entry = self.screen(guest, "home")
+        for field in ("visit-code", "payment-code"):
+            self.assertIn(f'aria-describedby="{field}-next"', entry)
+            self.assertIn(f'id="{field}-next"', entry)
+        _, token = self.issue("payment", "a1")
+        offer = self.screen(guest, "payment", secret=token)
+        self.assertIn('aria-describedby="share">Pay now', offer)
+        sent = self.screen(guest, "checkout", generation=guest.generation)
+        self.assertIn('aria-describedby="share awaiting">Pay now', sent)
+        fresh = self.screen(guest, "refresh", generation=guest.generation)
+        self.assertIn('aria-describedby="share notice">Pay now', fresh)
+
     def test_hold_also_retains_the_current_inflight_confirmation(self):
         epoch = self.s.enroll()
         first = self.call("checkout", epoch, "a1", 1)
@@ -419,6 +483,8 @@ class Journeys(TestCase):
         # A second outstanding checkout from an older build must still reconcile.
         second = "earlier-v2"
         self.s.change("INSERT INTO checkout VALUES(?,'a1',2,1275,'merchant-A',NULL,NULL)", second)
+        self.deny("guest_checkout", grant)
+        self.deny("checkout", epoch, "a1", 2)
         for checkout, event in ((first, "old"), (second, "new"), (second, "new")):
             self.deny("confirm_processor", checkout=checkout, account="merchant-A",
                       amount=1275, currency="USD", event=event)

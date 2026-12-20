@@ -29,7 +29,9 @@ def text(value):
 
 
 def money(cents):
-    return f"{cents//100}.{cents%100:02}"
+    whole, fraction = divmod(abs(cents), 100)
+    sign = "-" if cents < 0 else ""
+    return f"{sign}{whole}.{fraction:02}"
 
 
 def timing_label(row):
@@ -89,7 +91,8 @@ class Screen:
     @staticmethod
     def prompt(label, name, *, target=""):
         anchor = f' id="{text(target)}"' if target else ""
-        return (f'<label>{text(label)}<input{anchor} name="{text(name)}" required '
+        hint = f' aria-describedby="{text(target)}-next"' if target else ""
+        return (f'<label>{text(label)}<input{anchor}{hint} name="{text(name)}" required '
                 'maxlength="180" autocomplete="off"></label>')
 
     def page(self, content, status=""):
@@ -115,6 +118,11 @@ class Screen:
         <p>{self.billing or "The billing phone number is unavailable."}</p>
         {app_link}</footer></body></html>"""
 
+    def invitation_step(self, action, op, key, name, contact):
+        details = f'<p id="recipient">{action} {text(name)} · {text(contact)}</p>'
+        button = self.form(action+" invitation", op, key=key, described_by="recipient")
+        return f"<section>{details}{button}</section>"
+
     def staff(self, op, data):
         api, actor = self.owner, self.ctx.actor
         status = ""
@@ -124,14 +132,13 @@ class Screen:
             key, state, contact = api.preview(actor, patient, assisted=op == "assist_invite")
             if state == "preview":
                 name = api.staff(actor, patient, "invite")["display"]
-                panel = f'<section>Confirm {text(name)} · {text(contact)}'
-                panel += self.form("Confirm invitation", "confirm", key=key)+"</section>"
+                panel = self.invitation_step("Confirm", "confirm", key, name, contact)
             else:
                 status = "Delivery held. Offer in-person help."
         elif op in ("confirm", "dispatch"):
-            status = api.advance(actor, data["key"], dispatch=op == "dispatch")
+            status, summary = api.advance_with_summary(actor, data["key"], dispatch=op == "dispatch")
             if status == "confirmed":
-                panel = self.form("Dispatch invitation", "dispatch", key=data["key"])
+                panel = self.invitation_step("Dispatch", "dispatch", data["key"], *summary)
             elif status == "stopped":
                 status = "Invitation stopped. Check delivery permission or offer in-person help."
         elif op == "verify":
@@ -167,14 +174,15 @@ class Screen:
         rows = api.roster(actor, patient=patient if op == "detail" else None)
         if op == "detail":
             require(rows)
-        for row in rows:
+        for number, row in enumerate(rows, 1):
             key = row["id"]
-            content += f'<section><h2>{text(row["display"])}</h2>'
+            heading = f"person-{number}"
+            content += f'<section><h2 id="{heading}">{text(row["display"])}</h2>'
             if row["state"] is not None:
                 content += f'<p>Invitation · {text(row["state"])}</p>'
-                content += self.form("Invite to portal", "invite", patient=key)
+                content += self.form("Invite to portal", "invite", patient=key, described_by=heading)
             if op != "detail":
-                content += self.form("Patient details", "detail", patient=key)
+                content += self.form("Patient details", "detail", patient=key, described_by=heading)
             else:
                 if self.allowed(key, "revoke"):
                     attempt = api.outstanding(actor, key)
@@ -238,7 +246,7 @@ class Screen:
                             "WHERE c.bill=m.id AND c.held_event IS NOT NULL) ORDER BY m.id", key)
             for number, bill in enumerate(bills, 1):
                 stop = revoke("payment", bill["id"])
-                if not bill["amount"] and not stop:
+                if bill["amount"] <= 0 and not stop:
                     continue
                 content += (f'<fieldset><legend>Balance {number} \u00b7 {text(bill["explanation"])} '
                             f'\u00b7 USD {money(bill["amount"])}</legend>')
@@ -365,7 +373,9 @@ class Screen:
                 content += "<p>Payment under review. Contact billing before paying again.</p>"
                 continue
             if bill["pending"]:
-                content += "<p>Awaiting confirmation</p>"
+                pending = f"pending-{number}"
+                content += f'<p id="{pending}">Awaiting confirmation</p>'
+                description += " " + pending
             if bill["eligible"] and bill["amount"] and bill["can_retry"]:
                 pay = "Pay now" if len(bills) == 1 else f"Pay now · Balance {number} · USD {money(bill['amount'])}"
                 content += self.form(pay, "pay", bill=bill["id"], version=bill["version"],
@@ -394,8 +404,10 @@ class Screen:
             # Link fragments never reach the server. Always provide both entry
             # fields, even when another tab has an active task.
             resume = self.form("Resume previous task", "refresh", generation=ctx.generation) if ctx.guest else ""
-            visit = self.prompt("Visit link code", "secret", target="visit-code")
-            payment = self.prompt("Payment link code", "secret", target="payment-code")
+            visit = (self.prompt("Visit link code", "secret", target="visit-code")
+                     + '<span id="visit-code-next" hidden>Next button, See arrival instructions</span>')
+            payment = (self.prompt("Payment link code", "secret", target="payment-code")
+                       + '<span id="payment-code-next" hidden>Next button, View permitted amount</span>')
             return self.page("<p>Enter the code from your message. No account is needed.</p>"
                              + self.form("See arrival instructions", "visit", fields=visit)
                              + self.form("View permitted amount", "payment", fields=payment) + resume)
@@ -413,24 +425,27 @@ class Screen:
         if obj is None:
             obj = api.guest(ctx.guest, ctx.kind)
         if ctx.kind == "visit":
-            content = f'<h2>Arrival instructions</h2><p>{text(obj["instructions"])}</p>'
+            content = f'<h2>Arrival instructions</h2><p id="arrival">{text(obj["instructions"])}</p>'
             if op == "refresh":
                 result = "Already acknowledged" if obj["done"] else "Acknowledgment needed"
             elif obj["done"]:
                 content += "<p>Already acknowledged</p>"
             if not obj["done"]:
-                content += self.form("Acknowledge", "ack", generation=ctx.generation)
+                content += self.form("Acknowledge", "ack", generation=ctx.generation, described_by="arrival")
         else:
-            content = f'<h2>Patient Money View</h2><p>USD {money(obj["amount"])} · {text(obj["explanation"])}</p>'
+            content = f'<h2>Patient Money View</h2><p id="share">USD {money(obj["amount"])} · {text(obj["explanation"])}</p>'
+            description = "share"
+            if obj["pending"]:
+                description += " notice" if op == "refresh" else " awaiting"
             if op == "refresh":
                 if obj["pending"]:
                     result = "Awaiting confirmation"
                 else:
                     result = "Payment due" if obj["amount"] else "No payment due"
             elif obj["pending"]:
-                content += "<p>Awaiting confirmation</p>"
+                content += '<p id="awaiting">Awaiting confirmation</p>'
             if obj["amount"] and obj["can_retry"]:
-                content += self.form("Pay now", "checkout", generation=ctx.generation)
+                content += self.form("Pay now", "checkout", generation=ctx.generation, described_by=description)
         content += self.form("Refresh", "refresh", generation=ctx.generation)
         return self.page(content+self.form("Use another link", "switch", generation=ctx.generation), result)
 

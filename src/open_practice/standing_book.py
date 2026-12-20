@@ -112,8 +112,11 @@ class StandingBook:
             # Later date lookups may have outlived a grant for an earlier date.
             self._require(actor, rows, admitted)
             # Check the entire series against one schedule after all per-visit reads.
-            if self._covered is not None and self._covered(tuple(r.segment for r in rows)) is not True:
-                raise PermissionError("Coverage changed. Review the current schedule.")
+            if self._covered is not None:
+                if self._covered(tuple(r.segment for r in rows)) is not True:
+                    raise PermissionError("Coverage changed. Review the current schedule.")
+                # Coverage reads may outlive the facility grant or admission.
+                self._require(actor, rows, admitted)
             if prior is None:
                 self._commit(request, _Receipt(rows, reservations))
             return reservations

@@ -81,6 +81,13 @@ class StandingRounds:
             for row in self.book.bookings:
                 yield self._visit(row.need, row.service_start, row.provider, row.start)
 
+    def confirmed_visits(self, schedule=None):
+        """Keep unavailable dates reserved internally, outside the confirmed calendar."""
+        if self.book:
+            rows = self.schedule() if schedule is None else schedule
+            covered = {row.day for row in rows if row.segment}
+            yield from (visit for visit in self.visits() if visit.start.date() in covered)
+
     def _authorized(self, actor, need, admission, segment):
         # Called under the book lock. Do not re-enter the calendar or the book.
         grant = self.lab.wednesday.facility_access()
@@ -93,8 +100,11 @@ class StandingRounds:
                 and self.lab.wednesday.facility_access() == grant)
 
     def _covered(self, segments):
+        selection = self.lab.selection
+        grant = self.lab.wednesday.facility_access()
         windows = self._windows()
-        return all(self._current(s, windows) for s in segments)
+        return (selection == self.lab.selection and self.lab.wednesday.facility_access() == grant
+                and all(self._current(s, windows) for s in segments))
 
     def _windows(self):
         return {r.day: r.segment for r in self.schedule() if r.segment and self._future(r.day)}

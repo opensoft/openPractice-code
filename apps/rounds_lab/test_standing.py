@@ -238,6 +238,41 @@ class StandingTests(TestCase):
         self.assertNotIn("Next in series", page)
         self.assertIn("2 requests", page)
 
+    def check_late_change(self, change):
+        self.select()
+        remaining = self.book.remaining
+        schedule = self.example.schedule
+        reads = []
+
+        def refresh():
+            rows = schedule()
+            reads.append(True)
+            if len(reads) == 2:
+                change()
+            return rows
+
+        with patch.object(self.example, "schedule", refresh):
+            with self.assertRaises(PermissionError):
+                self.act(CONFIRM)
+        self.assertEqual(self.book.remaining, remaining)
+        self.assertFalse(self.book.bookings)
+
+    def test_transfer_during_final_coverage_lookup_does_not_commit(self):
+        period = self.lab.original_period("A", "A4")
+        self.check_late_change(lambda: self.lab.roster.transfer("move", period, "operator-B", "B", at=NOW))
+
+    def test_revoke_during_final_coverage_lookup_does_not_commit(self):
+        grant = self.lab.access("facility")
+        self.check_late_change(lambda: self.lab.store.revoke(grant.id))
+
+    def test_reselect_during_final_coverage_lookup_requires_new_review(self):
+        grant = self.lab.access("facility")
+
+        def reselect():
+            self.lab.selection = self.lab.session.switch(grant.id)
+
+        self.check_late_change(reselect)
+
     def test_late_leave_for_first_day_prevents_the_entire_selection(self):
         self.select()
         original = self.book.remaining
@@ -260,7 +295,17 @@ class StandingTests(TestCase):
         self.select()
         self.act(CONFIRM)
         remaining = self.book.remaining
+        self.act("prepare")
         self.example.leave.add((self.example.provider, NEXT_DAY))
+        self.act("collect")
+        self.assertIn("Saved list unavailable", self.page())
+        self.assertNotIn("Mon Jan 11, 09:30", self.page())
+        self.assertEqual(len(self.lab.wednesday.existing()), 3)
+        self.act("back")
+        self.assertIn("Next in series · Wed Jan 13", self.page())
+        self.act("series")
+        self.select(action="preview")
+        self.assertEqual(self.lab.occurrences()[0].status, "pending")
         self.switch("planner")
         self.act("standing")
         self.assertIn("Held for review</span><b>1", self.page())

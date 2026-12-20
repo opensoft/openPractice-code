@@ -23,11 +23,10 @@ def standing(lab):
     details = "".join(line(f"{row.day:%a %b %d} · {row.mode}", _summary(row, remaining))
                       for row in schedule if example._future(row.day))
     if book:
-        covered = {row.day for row in schedule if row.segment}
-        held = sum(v.start.date() not in covered or
-                   not v.within(lab.roster.active_period(v.practice, OPERATOR, SITE, v.resident))
-                   for v in example.visits())
-        actions = (line("Confirmed visits", len(book.bookings) - held)
+        confirmed = sum(v.within(lab.roster.active_period(v.practice, OPERATOR, SITE, v.resident))
+                        for v in example.confirmed_visits(schedule))
+        held = len(book.bookings) - confirmed
+        actions = (line("Confirmed visits", confirmed)
                    + line("Held for review", held)
                    + "<p>Choose Willow Court in My Accounts, then Recurring rounds.</p>")
     elif example.publishable(schedule, grant):

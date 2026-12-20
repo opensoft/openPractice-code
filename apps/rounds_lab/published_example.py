@@ -121,7 +121,7 @@ class WednesdayRound:
     def _calendar_visits(self):
         # Standing appointments do not discharge one-off requests for this week.
         yield from self._all_visits()
-        yield from self.lab.standing.visits()
+        yield from self.lab.standing.confirmed_visits()
 
     def current(self):
         """Trusted practice projection. Never expose old admissions to the facility."""

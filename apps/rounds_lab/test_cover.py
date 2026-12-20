@@ -7,10 +7,12 @@ from unittest.mock import patch
 from open_practice.group_scheduling import Need, Segment
 from open_practice.recurring_rounds import Occurrence
 
+from cover_example import CHOI, TEAM, WINDOWS
 from lab import Lab, NEXT_DAY, NOW, PRACTICE
 from views import document
 
 KIM = "Dr. Kim"
+OFFER_KIM = "Offer Dr. Kim"
 LEE = "Dr. Lee"
 CHOOSE_KIM = "substitute-" + KIM
 CHOOSE_CHOI = "substitute-Dr. Choi"
@@ -74,6 +76,124 @@ class CoverTests(TestCase):
         self.assertEqual(self.book.bookings, self.initial)
         self.assertEqual(self.book.remaining, self.remaining)
 
+    def split_offer(self):
+        self.staff()
+        self.act("callout")
+        self.act(WINDOWS)
+        self.act(TEAM)
+        self.calendar()
+        return self.token()
+
+    def test_one_handoff_only_when_no_single_substitute_fits(self):
+        self.staff()
+        self.act("callout")
+        with self.assertRaises(PermissionError):
+            self.act(TEAM)
+        self.act(WINDOWS)
+        page = self.page()
+        self.assertIn("75 min driving in total", page)
+        self.assertNotIn(OFFER_KIM, page)
+        with self.assertRaises(PermissionError):
+            self.act(CHOOSE_KIM)
+        self.act(TEAM)
+        self.assertIn("Dr. Kim and Dr. Choi", self.page())
+        with self.assertRaises(PermissionError):
+            self.act(WINDOWS)
+        self.calendar()
+        self.assertEqual(len(self.lab.wednesday.existing()), 6)
+        page = self.page()
+        self.assertIn("09:30 – 09:45 · Dr. Kim", page)
+        self.assertIn("09:45 – 10:00 · Dr. Choi", page)
+        for private in ("driving", "Patel", "north", "west", "window"):
+            self.assertNotIn(private, page)
+        self.act(ACCEPT + self.token())
+        visits = self.lab.wednesday.existing()
+        self.assertEqual([v.provider for v in visits], [KIM, CHOI] + [LEE] * 6)
+        self.assertEqual(len(self.cover.book.history), 1)
+        self.assert_reserved()
+        self.staff()
+        with self.assertRaises(PermissionError):
+            self.act(WINDOWS)
+        self.assertIn("Confirmed visits</span><b>8", self.page())
+
+    def test_declining_both_allows_new_single_offer_but_invalidates_team_token(self):
+        token = self.split_offer()
+        self.act(DECLINE + token)
+        self.assertNotIn(FIRST, self.page())
+        self.staff()
+        self.act(WINDOWS)
+        self.act(CHOOSE_CHOI)
+        self.calendar()
+        current = self.token()
+        with self.assertRaises(PermissionError):
+            self.act(ACCEPT + token)
+        self.act(ACCEPT + current)
+        self.assertEqual([v.provider for v in self.cover.replacements()], [CHOI, CHOI])
+        self.assert_reserved()
+
+    def test_new_booking_before_second_callout_invalidates_old_handoff(self):
+        token = self.split_offer()
+        self.lab.standing.leave.remove((LEE, NEXT_DAY))
+        self.act("back")
+        self.act("series")
+        self.act("review-series", subject=["A2"], cadence=[self.lab.cadence])
+        self.act("book-series")
+        self.assertEqual(len(self.cover.originals()), 3)
+        self.staff()
+        self.act("callout")
+        self.assertIn("Visits held for practice review.", self.page())
+        self.calendar()
+        self.assertNotIn(REPLACEMENT, self.page())
+        with self.assertRaises(PermissionError):
+            self.act(ACCEPT + token)
+        self.assertFalse(self.cover.replacements())
+
+    def test_unrelated_new_availability_does_not_displace_a_reviewed_team(self):
+        token = self.split_offer()
+        self.cover.busy = ()
+        self.act(ACCEPT + token)
+        self.assertEqual([v.provider for v in self.cover.replacements()], [KIM, CHOI])
+        self.assertIn(FIRST_KIM, self.page())
+        self.lab.standing.leave.add((CHOI, NEXT_DAY))
+        self.assertNotIn(FIRST, self.page())
+        self.assert_reserved()
+
+    def test_first_clinician_leave_during_second_trip_check_invalidates_prepared_list(self):
+        token = self.split_offer()
+        self.act(ACCEPT + token)
+        self.act("prepare")
+        compare = self.cover._options
+
+        def change(reservations, provider):
+            if reservations[0].need.patient == "A4":
+                self.lab.standing.leave.add((KIM, NEXT_DAY))
+            return compare(reservations, provider)
+
+        with patch.object(self.cover, "_options", change):
+            self.act("collect")
+        self.assertIn(UNAVAILABLE, self.page())
+        self.assertEqual(len(self.lab.wednesday.existing()), 6)
+        self.assert_reserved()
+
+    def test_second_clinician_cannot_drive_after_a_new_commitment(self):
+        token = self.split_offer()
+        self.cover.busy += (Segment(NEXT_DAY, CHOI, 15, confirmed=True, start=555),)
+        with self.assertRaises(PermissionError):
+            self.act(ACCEPT + token)
+        self.assertNotIn(REPLACEMENT, self.page())
+        self.assertNotIn(FIRST, self.page())
+        self.assertEqual(self.cover.book.current.status, "proposed")
+        self.assert_reserved()
+
+    def test_transfer_of_second_resident_prevents_approval_of_first_visit(self):
+        token = self.split_offer()
+        self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), DESTINATION, "B", at=NOW)
+        with self.assertRaises(PermissionError):
+            self.act(ACCEPT + token)
+        self.assertNotIn(RESIDENT, self.page())
+        self.assertNotIn(FIRST, self.page())
+        self.assert_reserved()
+
     def test_rank_full_trips_and_reconfirm_only_the_affected_date(self):
         self.act("prepare")
         self.staff()
@@ -81,7 +201,7 @@ class CoverTests(TestCase):
             self.act(CHOOSE_KIM)
         self.act("callout")
         page = self.page()
-        self.assertLess(page.index("Offer Dr. Kim"), page.index("Offer Dr. Choi"))
+        self.assertLess(page.index(OFFER_KIM), page.index("Offer Dr. Choi"))
         self.assertIn("30 min driving", page)
         self.assertNotIn("Offer Dr. Patel", page)
         self.assertIn("Held for review</span><b>2", page)
@@ -193,8 +313,8 @@ class CoverTests(TestCase):
         self.offer()
         compare = self.cover._options
 
-        def transfer(originals):
-            options = compare(originals)
+        def transfer(originals, provider):
+            options = compare(originals, provider)
             self.lab.roster.transfer("move", self.lab.original_period("A", "A4"), DESTINATION, "B", at=NOW)
             return options
 
@@ -211,7 +331,7 @@ class CoverTests(TestCase):
         self.act("standing")
         self.assertIn("Simulate Dr. Lee calling out", self.page())
         self.act("callout")
-        self.assertNotIn("Offer Dr. Kim", self.page())
+        self.assertNotIn(OFFER_KIM, self.page())
         self.calendar()
         self.assertNotIn(FIRST, self.page())
         self.assertEqual(len(self.lab.wednesday.existing()), 3)
@@ -278,8 +398,8 @@ class CoverTests(TestCase):
         token = self.offer()
         resolve = self.cover.review.resolve
 
-        def reselect(*args):
-            visits = resolve(*args)
+        def reselect(*args, **kwargs):
+            visits = resolve(*args, **kwargs)
             self.lab.selection = self.lab.session.switch(self.lab.access("facility").id)
             return visits
 
@@ -295,9 +415,9 @@ class CoverTests(TestCase):
         respond = self.cover.book.respond
         calls = 0
 
-        def invalidate(originals):
+        def invalidate(*args):
             nonlocal calls
-            result = original(originals)
+            result = original(*args)
             calls += 1
             if calls == 2:
                 change()

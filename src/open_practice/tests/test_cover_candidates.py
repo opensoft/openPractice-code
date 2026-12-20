@@ -2,7 +2,7 @@ from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from unittest import TestCase
 
-from open_practice.cover_candidates import compare_cover
+from open_practice.cover_candidates import SplitOption, best_split_cover, compare_cover
 from open_practice.group_scheduling import Need, Segment
 from open_practice.relief_coverage import Candidate
 from open_practice.rounds_eligibility import Credential
@@ -12,6 +12,7 @@ from open_practice.standing_book import Reservation
 
 
 MON = date(2027, 1, 4)
+ON_DEMAND = "on-demand"
 TUE = MON + timedelta(days=1)
 ADMITTED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 FIRST = Reservation(Need("R1", "exam", 15, MON), ADMITTED, "Lee", 500, 515)
@@ -42,7 +43,7 @@ class CoverCandidateTests(TestCase):
         self.assertIsInstance(options, tuple)
         kim, ari = options
         self.assertEqual((kim.provider, ari.provider), ("Kim", "Ari"))
-        self.assertEqual(kim.segment, Segment(MON, "Kim", 45, "on-demand", True, 500))
+        self.assertEqual(kim.segment, Segment(MON, "Kim", 45, ON_DEMAND, True, 500))
         self.assertEqual(kim.travel, Capacity(500, 45, 15, 20, 565, False))
         self.assertEqual((kim.reason, ari.reason), ("", ""))
         self.assertEqual(compare(candidates=(original,)), ())
@@ -110,3 +111,93 @@ class CoverCandidateTests(TestCase):
                           (replace(FIRST, end=516),), (replace(FIRST, need=replace(FIRST.need, day=None)),)):
             with self.subTest(originals=originals), self.assertRaises(ValueError):
                 compare(originals=originals)
+
+
+MIDDLE = Reservation(Need("R3", "exam", 15, MON), ADMITTED, "Lee", 515, 530)
+EARLY = replace(KIM, block=replace(KIM.block, minutes=80))  # 500 to 530
+LATE = replace(ARI, start=495)  # 508 to 575
+
+
+def split(**changes):
+    args = dict(practice="P", site="A", service="rounds", originals=(LAST, FIRST, MIDDLE),
+                candidates=(LATE, EARLY), credentials=CREDENTIALS, estimates=DRIVES)
+    return best_split_cover(**{**args, **changes})
+
+
+class SplitCoverTests(TestCase):
+    def test_chronological_segments_and_one_drive_per_provider_with_earliest_handoff(self):
+        result = split(candidates=iter((LATE, EARLY)), credentials=iter(CREDENTIALS), estimates=iter(DRIVES))
+        kim = Segment(MON, "Kim", 30, ON_DEMAND, True, 500)
+        ari = Segment(MON, "Ari", 67, ON_DEMAND, True, 508)
+        self.assertEqual(result, SplitOption((kim, ari, ari), 35 + 48))
+        self.assertEqual(result, split(originals=(FIRST, MIDDLE, LAST), cap=3))
+        with self.assertRaises(FrozenInstanceError):
+            result.driving = 0
+
+    def test_cheapest_individual_trips_cannot_leave_the_middle_visit_uncovered(self):
+        short = replace(EARLY, block=replace(EARLY.block, minutes=65))  # Ends at 515.
+        longer = replace(ARI, block=replace(ARI.block, provider="Bo", minutes=100))
+        fast = replace(KIM, block=replace(KIM.block, provider="Eli", end="east"), start=496)
+        drives = (*DRIVES, Drive("A", "east", MON, 500, 610, 5))
+        staff = CREDENTIALS + tuple(Credential("P", "A", "rounds", name, MON) for name in ("Bo", "Eli"))
+        self.assertIsNone(split(candidates=(fast, short), credentials=staff, estimates=drives))
+        result = split(candidates=(fast, short, LATE, longer), credentials=staff, estimates=drives)
+        self.assertEqual([s.provider for s in result.segments], ["Bo", "Bo", "Eli"])
+        self.assertEqual(result.driving, 48 + 20)
+
+    def test_equal_drives_preserve_roster_order(self):
+        other = replace(EARLY, block=replace(EARLY.block, provider="Jo"))
+        staff = (*CREDENTIALS, Credential("P", "A", "rounds", "Jo", MON))
+        for first, second in ((EARLY, other), (other, EARLY)):
+            result = split(candidates=(first, LATE, second), credentials=staff)
+            self.assertEqual(result.segments[0].provider, first.block.provider)
+
+    def test_single_substitute_takes_priority_and_original_clinician_is_omitted(self):
+        self.assertIsNone(split(candidates=(ARI, EARLY)))
+        whole = replace(ARI, block=replace(ARI.block, provider="Pat"))
+        staff = (*CREDENTIALS, Credential("P", "A", "rounds", "Pat", MON))
+        candidates = (EARLY, LATE, whole)
+        self.assertIsNone(split(candidates=candidates, credentials=staff))
+        self.assertEqual(split(candidates=candidates, credentials=staff, leave=(("Pat", MON),)), split())
+        original = replace(whole, block=replace(whole.block, provider="Lee"))
+        self.assertEqual(split(candidates=(original, EARLY, LATE)), split())
+
+    def test_cap_and_restricted_visits_never_allow_partial_coverage(self):
+        for cap in (-1, 0, 1):
+            self.assertIsNone(split(cap=cap))
+        with self.assertRaises(ValueError):
+            split(cap=2.5)
+        for provider in ("Lee", "Ari", "Kim"):
+            locked = replace(MIDDLE, need=replace(MIDDLE.need, provider=provider))
+            self.assertIsNone(split(originals=(FIRST, locked, LAST)))
+        self.assertIsNone(split(originals=(FIRST,)))
+        self.assertIsNone(split(candidates=(EARLY,)))
+        self.assertIsNone(split(candidates=()))
+
+    def test_each_trip_needs_current_eligibility_and_both_drives(self):
+        cases = (
+            {"candidates": (EARLY, replace(LATE, confirmed=False))},
+            {"candidates": (replace(EARLY, home_allowed=False), LATE)},
+            {"credentials": CREDENTIALS[:-1]}, {"practice": "other"}, {"site": "B"},
+            {"leave": iter((("Ari", MON),))}, {"setup": 6},
+            {"estimates": DRIVES[1:]}, {"estimates": DRIVES[:-1]},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                self.assertIsNone(split(**changes))
+
+    def test_commitments_block_whole_trips_including_travel_setup_and_buffer(self):
+        for provider, start in (("Kim", 480), ("Kim", 497), ("Kim", 551),
+                                ("Ari", 495), ("Ari", 550), ("Ari", 624)):
+            with self.subTest(provider=provider, start=start):
+                busy = Segment(MON, provider, 1, confirmed=True, start=start)
+                self.assertIsNone(split(busy=iter((busy,))))
+        clear = (Segment(MON, "Kim", 5, start=475), Segment(MON, "Ari", 10, start=625),
+                 Segment(TUE, "Kim", 30, start=500), Segment(MON, "Ari", 0, start=500))
+        self.assertEqual(split(busy=clear), split())
+
+    def test_reject_invalid_day_and_duplicate_substitute(self):
+        with self.assertRaises(ValueError):
+            split(originals=(FIRST, FIRST))
+        with self.assertRaises(ValueError):
+            split(candidates=(EARLY, KIM, LATE))

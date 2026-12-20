@@ -28,6 +28,8 @@ COMPARE_CAPACITY = "Compare capacity"
 NIA_NAME = "Nia Lane"
 ELI_NAME = "Eli Lane"
 WEDNESDAY_ROUND = "Wednesday round"
+STANDING = "Standing rounds"
+RECURRING = "Recurring rounds"
 
 
 def exercise(page, url):
@@ -93,7 +95,7 @@ def exercise(page, url):
     click(MY_ACCOUNTS)
     click(WILLOW)
     fits()
-    click("Recurring rounds")
+    click(RECURRING)
     resident = page.get_by_role("combobox", name="Resident", exact=True)
     resident.select_option("A5")
     click(UPDATE_PREVIEW)
@@ -378,14 +380,14 @@ def exercise(page, url):
 
     click(MY_ACCOUNTS)
     click(PLANNER)
-    click("Standing rounds")
+    click(STANDING)
     visible("Provider is on leave.")
     click("Publish standing rounds")
     visible("Published dates")
     fits()
     click(MY_ACCOUNTS)
     click(WILLOW)
-    click("Recurring rounds")
+    click(RECURRING)
     visible("4 available · 2 pending")
     page.get_by_label("Skip Wed, Jan 13").check()
     click(UPDATE_PREVIEW)
@@ -404,7 +406,7 @@ def exercise(page, url):
 
     click(MY_ACCOUNTS)
     click(PLANNER)
-    click("Standing rounds")
+    click(STANDING)
     click("Simulate Dr. Lee calling out")
     visible("All times fit · 30 min driving")
     expect(page.get_by_role("button", name="Offer Dr. Patel")).to_have_count(0)
@@ -419,6 +421,43 @@ def exercise(page, url):
     click("Accept replacement")
     visible("Replacement confirmed. Visit times are unchanged.")
     visible("Mon Jan 11, 09:30 – 09:45 · Dr. Kim")
+    fits()
+
+    # Start independently so both residents are still admitted to Willow Court.
+    page.goto(url)
+    click("Login")
+    click(SIGN_IN)
+    click(PLANNER)
+    click(STANDING)
+    click("Publish standing rounds")
+    for resident_id in ("A1", "A4"):
+        click(MY_ACCOUNTS)
+        click(WILLOW)
+        click(RECURRING)
+        page.get_by_role("combobox", name="Resident", exact=True).select_option(resident_id)
+        click(UPDATE_PREVIEW)
+        visible("4 available · 2 pending")
+        click("Review available visits")
+        click("Book 4 visits")
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click(STANDING)
+    click("Simulate Dr. Lee calling out")
+    click("Simulate shorter windows")
+    visible("75 min driving in total")
+    fits()
+    click("Offer both clinicians")
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    click(ROUND_CALENDAR)
+    visible("Replacement providers")
+    visible("09:30 – 09:45 · Dr. Kim")
+    visible("09:45 – 10:00 · Dr. Choi")
+    fits()
+    click("Accept replacement")
+    visible("Mon Jan 11, 09:30 – 09:45 · Dr. Kim")
+    visible("Mon Jan 11, 09:45 – 10:00 · Dr. Choi")
+    visible("Wed Jan 13, 09:30 – 09:45 · Dr. Lee")
     fits()
 
 

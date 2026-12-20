@@ -200,7 +200,9 @@ class Lab:
 
     def routes(self, *, learned=None):
         self.access("staff")
-        forecasts = self.active_estimates() if learned is None else (self.estimates if learned else {})
+        if learned is None:
+            learned = self.use_history
+        forecasts = self.estimates if learned else {}
         # Fixture resident references are site-specific. A resident can have
         # several distinct requests, each of which consumes time independently.
         counts = {}
@@ -265,12 +267,12 @@ class Lab:
     def _rounds_page(self, action, fields):
         if self.page == "planner" and action == "transfer":
             self.simulate_transfer()
-        elif self.page == "planner" and action in ("split", "timing"):
+        elif self.page == "planner" and action in ("split", "timing", "team"):
             self.access("staff")
             self.page = action
         elif self.page in ("split", "timing"):
             self._planning(action, fields)
-        elif self.page == "team" or (self.page == "planner" and action == "team"):
+        elif self.page == "team":
             self._compare_team(action, fields)
         elif self.page == "week" or (self.page == "planner" and action == "week"):
             self._week(action)
@@ -400,9 +402,7 @@ class Lab:
 
     def _compare_team(self, action, fields):
         self.access("staff")
-        if self.page == "planner":
-            self.page = "team"
-        elif action == "compare":
+        if action == "compare":
             self.scenario = choice(fields, "constraint", SCENARIOS)
         elif action == "back":
             self.page = "planner"

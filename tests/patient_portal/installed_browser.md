@@ -162,6 +162,31 @@ The practice-admin signup callback is a distinct workflow. Both clients
 and their private return routes are disposable test inputs. This comparison
 leaves the hosted client choice open.
 
+### Practice administrator and portal users on one site
+
+On a new disposable site, add `--add-host keycloak.test:127.0.0.1` when starting the
+bench and include `DNS:keycloak.test` on the test certificate. Serve the installed
+app's `public/onboarding` directory at `/assets/open_practice/onboarding/`.
+Use the separate-client setup with `--split-clients --native-staff` on
+`t026_keycloak.sh`. Do not mount the test registrar callback for this mode.
+
+Configure the private site before running the bridge. Set `host_name` to
+`https://127.0.0.1:8443`, `open_practice_keycloak_issuer` to
+`https://keycloak.test:9444/realms/portal-test` and
+`open_practice_keycloak_client` to `openpractice-t026-staff`. Set
+`open_practice_practicelab`, `open_practice_keycloak`,
+`open_practice_staff_sso_only`, `t026_keycloak`, `t026_split_clients` and
+`t026_native_staff` to integer 1. Use the temporary staff client file as the
+source for the site's private client setting inside the disposable bench.
+Keep the public signup flag off.
+
+Run `python3 -u t026_bridge.py "$bench" "$browser" --native-staff`.
+The existing administrator uses the real Work email and Next flow to reach
+New Practice. The patient still needs practice verification. A facility
+representative sees one resident only while assigned. Repeat the admin
+page load in its original browser context. This checks sign-in coexistence
+only. Run the registrar invitation and recovery journeys separately.
+
 ### Shared mailbox and delivery recovery with Keycloak
 
 For the shared mailbox, create a four-person realm on a fresh site.

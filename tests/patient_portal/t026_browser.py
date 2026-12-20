@@ -36,7 +36,8 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
 
 # Only the disposable realm runner sets this option and supplies private fixtures.
 KEYCLOAK = os.environ.get("T026_KEYCLOAK") == "1"
-KEYCLOAK_SITE = "https://localhost:9444"
+NATIVE_STAFF = sys.argv[1:] == ["--native-staff"]
+KEYCLOAK_SITE = "https://keycloak.test:9444" if NATIVE_STAFF else "https://localhost:9444"
 LOGIN = ORIGIN + "/api/method/open_practice._t026_oidc."
 STAFF_LOGIN = ORIGIN + "/api/method/open_practice._t026_staff_oidc."
 SPLIT = os.environ.get("T026_SPLIT_CLIENTS") == "1"
@@ -54,6 +55,8 @@ if KEYCLOAK:
 
 
 def login_target(user, split):
+    if split and user == "synthetic.practice-admin@registry.test":
+        return ORIGIN + "/api/method/open_practice.frappe_keycloak.", "openpractice-t026-staff"
     if split and user in {"synthetic.registrar@registry.test", "synthetic.concurrent-registrar@registry.test",
                           "synthetic.other-registrar@registry.test"}:
         return STAFF_LOGIN, "openpractice-t026-staff"
@@ -79,6 +82,9 @@ def keycloak_result(options, accounts, callbacks, result):
         realm = {"registrar"}
         expected = Counter(registrar=1)
         evidence["staff_only"] = True
+    elif options == ["--native-staff"]:
+        realm = {"practice-admin", "portal", "facility"}
+        expected = Counter(realm)
     elif options == ["--household"]:
         realm = {"registrar", "concurrent-registrar", "portal", "household"}
         expected = Counter(realm)
@@ -2341,13 +2347,69 @@ def exercise_claim(browser):
                 tls="1.3", external_messages=0, callbacks=0, portal_payments=final["paid"])
 
 
+def exercise_native_staff(browser):
+    """Keep practice signup and the portal separate on one disposable site."""
+    assert KEYCLOAK and SPLIT
+    admin = "synthetic.practice-admin@registry.test"
+    username, password = identities[admin]
+    staff = browser.new_page()
+    start = staff.goto(ORIGIN + "/start")
+    assert start.status == 200 and start.security_details()["protocol"] == "TLS 1.3"
+    assert staff.locator("#existing-password-login").count() == 0
+    staff.get_by_label("Work email").fill(admin)
+    print("STEP native Work email and Next", flush=True)
+    with staff.expect_response(KEYCLOAK_SITE + "/realms/portal-test/protocol/openid-connect/auth?**") as first:
+        staff.get_by_role("button", name="Next", exact=True).click()
+    assert first.value.security_details()["protocol"] == "TLS 1.3"
+    route, client = check_destination(first.value.url, admin, SPLIT)
+    assert route == ORIGIN + "/api/method/open_practice.frappe_keycloak."
+    staff.wait_for_url(KEYCLOAK_SITE + "/realms/portal-test/**")
+    staff.locator("#username").fill(username)
+    staff.locator("#password").fill(password)
+    with staff.expect_response(lambda r: r.url.startswith(route + "callback?")) as callback:
+        staff.locator("#kc-login").click()
+    assert callback.value.status in (302, 303) and callback.value.security_details()["protocol"] == "TLS 1.3"
+    staff.wait_for_url(ORIGIN + "/new-practice")
+    heading = staff.get_by_role("heading", name="New Practice", exact=True)
+    expect(heading).to_be_visible()
+    logins[username] += 1
+    client_returns[client] += 1
+    print("STEP native practice admin opened New Practice", flush=True)
+
+    patient = session(browser, "synthetic.portal@registry.test", mobile=True)
+    keycloak_login(patient, touch=True)
+    expect(patient.get_by_label("Invitation", exact=True)).to_be_visible()
+    press(patient, "Open my record", 403, touch=True)
+    assert control("status")["access"] == 0
+    print("STEP patient still needs practice verification", flush=True)
+
+    facility = session(browser, "synthetic.facility@registry.test", status=403)
+    assert control("grant-facility")
+    check(facility, facility.reload())
+    expect(facility.get_by_role("heading", name="North ALF roster")).to_be_visible()
+    expect(facility.get_by_role("listitem")).to_have_text(["Synthetic North"])
+    assert control("withdraw-facility")
+    check(facility, facility.reload(), 403)
+    expect(facility.get_by_text("Synthetic North")).to_have_count(0)
+    assert staff.reload().status == 200 and staff.url == ORIGIN + "/new-practice"
+    expect(heading).to_be_visible()
+    final = control("status")
+    assert final["access"] == final["pending"] == final["inbox"] == 0
+    return dict(pages=dict(traffic), tls="1.3", admin_setup_reloaded=True, patient_unverified=403,
+                facility=[403, 200, 403], external_messages=0, callbacks=0, counts=final)
+
+
 if __name__ == "__main__":
     with sync_playwright() as driver:
         installed = sys.argv[1:2] == ["--installed-healthlinc"]
         args = ["--host-resolver-rules=MAP healthlinc.example.test 127.0.0.1:9443"] if installed else []
+        if NATIVE_STAFF:
+            args = ["--host-resolver-rules=MAP keycloak.test 127.0.0.1"]
         browser = driver.chromium.launch(executable_path="/usr/bin/chromium", args=args)
         try:
-            if sys.argv[1:] == ["--delivery-timeout"]:
+            if NATIVE_STAFF:
+                result = exercise_native_staff(browser)
+            elif sys.argv[1:] == ["--delivery-timeout"]:
                 result = exercise_delivery_timeout(browser)
             elif sys.argv[1:] in (["--idle"], ["--idle-default"]):
                 result = exercise_idle(browser, default_interval=sys.argv[1:] == ["--idle-default"])

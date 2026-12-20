@@ -9,7 +9,7 @@ import sys
 bench, browser, *options = sys.argv[1:]
 installed = options[:1] == ["--installed-healthlinc"]
 assert options in (["--installed-healthlinc"], ["--installed-healthlinc", "--patient-first"], [], ["--patient-first"], ["--account-free"], ["--contact-window"], ["--claim-rehearsal"], ["--cancellation"], ["--household"],
-                   ["--no-healthlinc"], ["--idle"], ["--idle-default"], ["--delivery-timeout"])
+                   ["--native-staff"], ["--no-healthlinc"], ["--idle"], ["--idle-default"], ["--delivery-timeout"])
 assert bench.startswith("openpractice-registry-t026-") and browser == bench.removesuffix("-bench") + "-browser"
 base = "/home/frappe/frappe-bench"
 # Use the same Docker endpoint as the isolated host runner. A default

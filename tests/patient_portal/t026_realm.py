@@ -14,6 +14,8 @@ def write(container, destination, value):
 
 
 def fixture_users(options):
+    if options == ["--native-staff"]:
+        return ("practice-admin", "portal", "facility")
     if options == ["--staff-only"]:
         return ("registrar",)
     if options == ["--household"]:
@@ -23,7 +25,10 @@ def fixture_users(options):
     raise ValueError("Unexpected fixture mode")
 
 
-def make_clients(*, split):
+def make_clients(*, split, native_staff=False):
+    if native_staff and not split:
+        raise ValueError("Practice signup needs its own client.")
+
     def registration(identifier, module):
         return dict(clientId=identifier, enabled=True, publicClient=False, secret=token_urlsafe(48),
                     standardFlowEnabled=True, implicitFlowEnabled=False, serviceAccountsEnabled=False,
@@ -32,7 +37,8 @@ def make_clients(*, split):
 
     clients = [registration("openpractice-t026", "_t026_oidc")]
     if split:
-        clients.append(registration("openpractice-t026-staff", "_t026_staff_oidc"))
+        module = "frappe_keycloak" if native_staff else "_t026_staff_oidc"
+        clients.append(registration("openpractice-t026-staff", module))
     return clients
 
 
@@ -51,7 +57,7 @@ if __name__ == "__main__":
         people.append(dict(id=subjects[local], username=username, email=username + "@example.invalid",
                            enabled=True, emailVerified=True, firstName="Synthetic", lastName=username.title(),
                            credentials=[dict(type="password", value=password, temporary=False)]))
-    clients = make_clients(split=split)
+    clients = make_clients(split=split, native_staff=options == ["--split-clients", "--native-staff"])
     config = dict(realm="portal-test", enabled=True, registrationAllowed=False, sslRequired="all",
                   users=people, clients=clients)
     write(bench, "/tmp/t026-client", clients[0]["secret"])

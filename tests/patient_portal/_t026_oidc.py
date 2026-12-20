@@ -11,7 +11,8 @@ from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.workflows import require
 
 
-ISSUER = "https://localhost:9444/realms/portal-test"
+ISSUER = ("https://keycloak.test:9444/realms/portal-test" if frappe.conf.get("t026_native_staff") == 1
+          else "https://localhost:9444/realms/portal-test")
 CLIENT = "openpractice-t026"
 ORIGIN = "https://127.0.0.1:8443"
 IDP = Keycloak(ISSUER, CLIENT)

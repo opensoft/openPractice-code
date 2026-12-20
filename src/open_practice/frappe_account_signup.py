@@ -40,7 +40,7 @@ def qa_site_origin():
     except ValueError:
         return None
     # Only the disposable site may use plain HTTP, on the literal loopback address.
-    if (local.scheme == "http" and re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", local.netloc)
+    if (local.scheme in ("http", "https") and re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", local.netloc)
             and origin == local.geturl() and not (local.path or local.query or local.fragment)):
         return origin
     return None

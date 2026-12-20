@@ -76,7 +76,17 @@ def seed(account_free, *, claim=False, household=False):
 
         # Even on a site with no patient accounts the link issuer is a signed-in registrar.
         expected = {f.bench.REGISTRAR}
-        if household:
+        if sys.argv[1:] == ["--native-staff"]:
+            from open_practice.frappe_account_signup import _new_website_user
+
+            assert frappe.conf.get("t026_native_staff") == 1 and _t026_oidc.split_clients()
+            assert frappe_keycloak.configuration()[:3] == (
+                _t026_oidc.ORIGIN, _t026_oidc.ISSUER, "openpractice-t026-staff")
+            admin = "synthetic.practice-admin@registry.test"
+            _new_website_user(admin, "/new-practice", creator=True)
+            f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
+            expected = {admin, app.PATIENT, _t026_oidc.FACILITY}
+        elif household:
             expected.update((app.PATIENT, app.SHARED, f.bench.RACE_REGISTRAR))
         elif not account_free:
             f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)

@@ -79,7 +79,7 @@ class Relationships:
         self._leads: dict[str, _Lead] = {}
         self._sites: dict[tuple[str, str], _Service] = {}
         self._tasks: dict[str, _FollowUp] = {}
-        self._status: dict[str, str] = {}
+        self._latest: dict[str, Decision] = {}
         self._decisions: list[Decision] = []
 
     def register_patient(self, patient: str, *, guarantor: str, authority: str) -> None:
@@ -152,47 +152,57 @@ class Relationships:
             if prior or any((t.party == party) != (t.verified_link == verified_link)
                             for t in self._tasks.values()):
                 raise ValueError("Review the conflicting follow-up or contact link.")
-            if task.expires_at <= now or not self._allowed(task, now):
+            task_count = len(self._tasks)
+            checked_at, allowed = self._check(task, now)
+            if not allowed or len(self._tasks) != task_count:
                 raise PermissionError("Follow-up requires current authorization.")
             self._tasks[reference] = task
-            self._record(reference, now, "pending")
+            self._record(reference, checked_at, "pending")
 
-    def _allowed(self, task: _FollowUp, now: datetime) -> bool:
-        if "customer" not in self._roles_at(task.party, now):
-            return False
-        return (self._permitted is None or
-                self._permitted(self._practice, task.party, task.authority) is True)
+    def _eligible(self, task: _FollowUp, now: datetime) -> bool:
+        return (task.issued_at <= now < task.expires_at
+                and "customer" in self._roles_at(task.party, now))
+
+    def _check(self, task: _FollowUp, now: datetime) -> tuple[datetime, bool]:
+        if self._permitted is None or not self._eligible(task, now):
+            return now, False
+        permitted = self._permitted(self._practice, task.party, task.authority)
+        # Permission refresh can outlast the service or authorization window.
+        checked_at = _instant(self._clock())
+        return checked_at, permitted is True and self._eligible(task, checked_at)
 
     def _record(self, reference: str, now: datetime, status: str) -> str:
-        self._status[reference] = status
-        self._decisions.append(Decision(self._practice, reference, now, status))
+        decision = Decision(self._practice, reference, now, status)
+        self._latest[reference] = decision
+        self._decisions.append(decision)
         return status
 
     def attempt(self, reference: str, *, online: bool) -> str:
         """Recheck eligibility even on retry. Simulated is terminal and performs no I/O."""
         with self._lock:
             task = self._tasks[reference]
-            status = self._status[reference]
-            if status not in ("pending", "restricted"):
-                return status
-            now = _instant(self._clock())
+            previous = self._latest[reference]
+            if previous.status not in ("pending", "restricted"):
+                return previous.status
+            now, allowed = self._check(task, _instant(self._clock()))
+            # A nested retry or withdrawal during policy refresh takes precedence.
+            if self._latest[reference] is not previous:
+                return self._latest[reference].status
             if now >= task.expires_at:
                 return self._record(reference, now, "expired")
-            allowed = now >= task.issued_at and self._allowed(task, now)
-            if self._status[reference] == "withdrawn":
-                return "withdrawn"
             if not allowed:
                 return self._record(reference, now, "restricted")
             return self._record(reference, now, "simulated" if online is True else "pending")
 
     def withdraw(self, reference: str) -> None:
         with self._lock:
-            if self._status[reference] in ("pending", "restricted"):
+            if self._latest[reference].status in ("pending", "restricted"):
                 self._record(reference, _instant(self._clock()), "withdrawn")
 
     def status(self, reference: str) -> str | None:
         with self._lock:
-            return self._status.get(reference)
+            decision = self._latest.get(reference)
+            return decision.status if decision else None
 
     @property
     def decisions(self) -> tuple[Decision, ...]:

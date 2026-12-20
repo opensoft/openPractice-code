@@ -21,7 +21,7 @@ def readiness(lab):
                   "The provider records contact separately.") + panel("Resident progress", rows))
 
 
-def _work(visit, busy):
+def _work(visit, worklist):
     ref, name = visit.reference, visit.resident
     status = visit.status
     if status == "wrapped":
@@ -29,17 +29,16 @@ def _work(visit, busy):
     if status == "seen":
         return line(f"Resident {name} · Seen", button(f"Wrap {name}", "wrap-" + ref, "secondary"))
     if status == "in_contact":
-        return line(f"Resident {name} · In contact", button(f"End {name}", "end-" + ref))
+        end = button(f"End {name}", "end-" + ref) if worklist.can_end else "Attending clinician only"
+        return line(f"Resident {name} · In contact", end)
     state = "Ready" if visit.ready else "Unavailable"
     actions = ""
-    if visit.ready and not busy:
+    if visit.ready and not worklist.busy:
         actions += button(f"Start {name}", "start-" + ref)
     if status == "waiting":
         actions += button(f"Skip {name}", "skip-" + ref, "secondary")
     else:
         state += " · Skipped"
-        actions += (f'<label>Reason for {name}<select name="reason-{ref}">'
-                    '<option>Unavailable</option><option>Requested another day</option></select></label>')
     return line(f"Resident {name} · {state}", actions)
 
 
@@ -56,17 +55,24 @@ def _report(report):
 def provider(lab):
     lab.access("staff", "conduct_rounds")
     rounds = lab.operations.rounds
-    report = rounds.report(lab.actor)
-    if report:
-        return _report(report)
-    visits = rounds.clinician_view(lab.actor)
-    busy = any(v.status == "in_contact" for v in visits)
-    active = "".join(_work(v, busy) for v in visits if v.status != "wrapped")
-    wrapped = "".join(_work(v, busy) for v in visits if v.status == "wrapped")
+    worklist = rounds.clinician_worklist(lab.actor)
+    if worklist.report:
+        return _report(worklist.report)
+    visits = worklist.visits
+    active = "".join(_work(v, worklist) for v in visits if v.status != "wrapped")
+    wrapped = "".join(_work(v, worklist) for v in visits if v.status == "wrapped")
+    if worklist.busy and not worklist.can_end:
+        active += "<p>New contact is paused. Ask the attending clinician to review the round.</p>"
     close = ""
-    if not busy and all(v.status != "waiting" for v in visits):
+    if worklist.can_close:
+        reasons = "".join(
+            f'<label>Reason for {v.resident}<select name="reason-{v.reference}">'
+            '<option value="">Choose a reason</option><option>Unavailable</option>'
+            '<option>Requested another day</option></select></label>'
+            for v in visits if v.status == "skipped"
+        )
         close = ('<p>Assign unfinished charts to Dr. Lee and return skipped visits to the sample queue.</p>'
-                 + button("Close round", "close"))
+                 + reasons + button("Close round", "close"))
     return (title(OAK, "Provider rounds",
                   "These appointments are separate from new requests. Skip unavailable residents and return "
                   "when ready. Try Oak Terrace’s Visit readiness in My Accounts.")

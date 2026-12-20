@@ -5,6 +5,7 @@ verified physical site references. A route comparison uses one spare interval
 after committed work. No calendar, directory, billing or outreach connection.
 """
 
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import KW_ONLY, dataclass, replace
 from decimal import Decimal
@@ -93,16 +94,12 @@ class Coverage:
         return self.gap - self.added
 
 
-def _match(window: Window, shifts: tuple[Shift, ...]) -> CoverageRow:
+def _match(window: Window, intervals: Iterable[tuple[int, int]]) -> CoverageRow:
     """Subtract a union of qualified intervals, counting overlapping time once."""
     gap = territory_gap(window.demand, window.capacity)
     cursor, stop = window.gap_start, window.gap_start + gap
-    intervals = sorted(
-        (s.start + s.before, s.end - s.after) for s in shifts
-        if s.qualified and (s.area, s.day, s.skill) == (window.area, window.day, window.skill)
-    )
     uncovered = []
-    for start, end in intervals:
+    for start, end in sorted(intervals):
         if start >= end or end <= cursor or start >= stop:
             continue
         if start > cursor:
@@ -122,7 +119,13 @@ def coverage(windows: Iterable[Window], shifts: Iterable[Shift] = ()) -> Coverag
     for a, b in pairwise(ordered):
         if (a.provider, a.day) == (b.provider, b.day) and a.end > b.start:
             raise ValueError("A simulated provider cannot work overlapping shifts.")
-    rows = tuple(_match(w, candidates) for w in pools)
+    intervals = defaultdict(list)
+    for shift in candidates:
+        if shift.qualified:
+            intervals[shift.area, shift.day, shift.skill].append(
+                (shift.start + shift.before, shift.end - shift.after)
+            )
+    rows = tuple(_match(w, intervals[w.area, w.day, w.skill]) for w in pools)
     return Coverage(rows, sum(w.capacity - w.demand for w in pools),
                     sum(r.gap for r in rows), sum(r.added for r in rows))
 

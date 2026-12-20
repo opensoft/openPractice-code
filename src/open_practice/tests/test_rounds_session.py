@@ -121,6 +121,38 @@ class RoundsSessionTests(TestCase):
         with self.assertRaises(PermissionError):
             self.session.wrap("doc", "v7")
 
+    def test_access_change_during_closeout_does_not_assign_or_return_stale_visits(self):
+        previous = ("doc", "practice", "site", "clinician", "A6")
+
+        def refresh(*scope):
+            if scope[-1] == "A7":
+                self.grants.discard(previous)
+            return scope in self.grants
+
+        visits = (self.visits[5], replace(self.visits[6], status="seen"))
+        session = RoundsSession("practice", "site", visits, authorize=refresh)
+        with self.assertRaises(PermissionError):
+            session.close("doc", owner="doc", missed={})
+        self.grants.add(previous)
+        worklist = session.clinician_worklist("doc")
+        self.assertEqual(worklist.visits, (visits[1],))
+        self.assertFalse(worklist.can_close)
+
+    def test_contact_is_paused_until_attending_access_returns(self):
+        grant = ("doc", "practice", "site", "clinician", "A7")
+        self.grants.add(("other", *grant[1:]))
+        self.session.start("doc", "v7")
+        self.grants.remove(grant)
+        for actor in ("doc", "other"):
+            state = self.session.clinician_worklist(actor)
+            self.assertTrue(state.busy)
+            self.assertFalse(state.can_end)
+            self.assertFalse(state.can_close)
+        self.grants.add(grant)
+        self.assertTrue(self.session.clinician_worklist("doc").can_end)
+        self.session.end("doc", "v7")
+        self.assertFalse(self.session.clinician_worklist("doc").busy)
+
     def test_contact_requires_current_attending_clinician_and_freezes_availability(self):
         self.session.start("doc", "v7")
         self.grants.add(("other", "practice", "site", "clinician", "A7"))

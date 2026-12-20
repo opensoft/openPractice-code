@@ -86,6 +86,70 @@ class RelationshipTests(TestCase):
         self.assertEqual({d.mapping for d in r.decisions}, {"openCRM.follow-up.v1"})
         self.assertEqual(r.decisions[-1].fields, ("verified_link", "task_reference"))
 
+    def test_no_policy_grants_no_follow_up(self):
+        self.practice = Relationships("north", clock=lambda: self.now)
+        self.practice.register_patient("child", guarantor="parent", authority="registration")
+        with self.assertRaises(PermissionError):
+            self.authorize(authority="registration")
+        self.assertFalse(self.practice.decisions)
+
+    def test_policy_refresh_must_finish_before_expiry_and_service_end(self):
+        def refresh(*_):
+            self.now = finish
+            return True
+
+        self.practice = Relationships("north", clock=lambda: self.now, permitted=refresh)
+        r = self.practice
+        r.register_patient("child", guarantor="parent", authority="registration")
+        r.prospect("alf", stage="contact", authority="crm")
+        stop = self.now + timedelta(hours=1)
+        r.onboard("alf", "east", confirmed=True, starts_at=self.now, ends_at=stop, authority="review")
+        finish = self.now
+        self.authorize(party="alf")
+        self.authorize(task="two", link="other")
+        finish = stop
+        self.assertEqual(r.attempt("one", online=True), "restricted")
+        finish = self.end
+        with self.assertRaises(PermissionError):
+            self.authorize(task="three", link="other")
+        self.now = stop
+        self.assertEqual(r.attempt("two", online=True), "expired")
+        self.assertEqual(r.decisions[-1].at, self.end)
+
+    def test_nested_completion_cannot_be_reopened_by_an_offline_attempt(self):
+        def refresh(*_):
+            nonlocal retry
+            if retry:
+                retry = False
+                self.practice.attempt("one", online=True)
+            return True
+
+        retry = False
+        self.practice = Relationships("north", clock=lambda: self.now, permitted=refresh)
+        self.practice.register_patient("child", guarantor="parent", authority="registration")
+        self.authorize()
+        retry = True
+        self.assertEqual(self.practice.attempt("one", online=False), "simulated")
+        self.assertEqual([d.status for d in self.practice.decisions], ["pending", "simulated"])
+
+    def test_nested_denial_supersedes_an_older_approval_even_on_repeat_denial(self):
+        def refresh(*_):
+            nonlocal retry
+            if retry:
+                retry = False
+                self.practice.attempt("one", online=True)
+                return True
+            return self.practice.status("one") is None
+
+        retry = False
+        self.practice = Relationships("north", clock=lambda: self.now, permitted=refresh)
+        self.practice.register_patient("child", guarantor="parent", authority="registration")
+        self.authorize()
+        for _ in range(2):
+            retry = True
+            self.assertEqual(self.practice.attempt("one", online=True), "restricted")
+        self.assertEqual([d.status for d in self.practice.decisions], ["pending", "restricted", "restricted"])
+
     def test_withdrawal_during_policy_refresh_wins_over_stale_answer(self):
         def refresh(*_):
             if r.status("one"):

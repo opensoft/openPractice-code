@@ -377,13 +377,70 @@ class Walkthrough(unittest.TestCase):
         visits = self.lab.operations.rounds.clinician_view(ACTOR)
         self.assertEqual([(v.reference, v.status) for v in visits if v.resident == "B8"], [("v8", "seen")])
 
+    def test_coordinate_only_does_not_need_or_gain_scheduling_access(self):
+        for grant in self.lab.session.my_accounts():
+            self.lab.store.revoke(grant.id)
+        self.lab.store.add_login(ACTOR, PRACTICE, "facility", "other-operator", site="B",
+                                 evidence="other-site", operations={"coordinate", "roster"})
+        self.assertNotIn("Visit readiness", document(self.lab, "sample"))
+        self.lab.store.add_login(ACTOR, PRACTICE, "facility", "operator-B", site="B",
+                                 evidence="coordinator", operations={"coordinate", "roster"})
+        page = document(self.lab, "sample")
+        self.assertIn("Visit readiness", page)
+        self.assertNotIn("site-B", page)
+        for action in ("provider", "site-B"):
+            with self.assertRaises(PermissionError):
+                self.act(action)
+        self.act("readiness")
+        self.act("ready-v8")
+        self.assertIn("Resident B8 · Ready", document(self.lab, "sample"))
+        for action in ("submit", "start-v8"):
+            with self.assertRaises(PermissionError):
+                self.act(action)
+
+    def test_revocation_during_roster_lookup_does_not_start_contact(self):
+        self.act("provider")
+        staff = self.lab.access("staff", "conduct_rounds")
+        lookup = self.lab.roster.service_start
+
+        def revoke_during_lookup(*args):
+            self.lab.store.revoke(staff.id)
+            return lookup(*args)
+
+        self.lab.roster.service_start = revoke_during_lookup
+        try:
+            with self.assertRaises(PermissionError):
+                self.act("start-v7")
+        finally:
+            self.lab.roster.service_start = lookup
+        self.act("accounts")
+        self.act("readiness")
+        rows = self.lab.operations.rounds.facility_view(ACTOR)
+        self.assertEqual(next(v.status for v in rows if v.resident == "B7"), "waiting")
+
+    def test_discharge_leaves_other_visits_usable_without_full_closeout(self):
+        self.act("provider")
+        self.lab.roster.discharge("leave", self.lab.original_period("B", "B8"), at=NOW)
+        self.act("start-v7")
+        self.act("end-v7")
+        page = document(self.lab, "sample")
+        self.assertIn("Resident B7 · Seen", page)
+        self.assertNotIn("Resident B8", page)
+        self.assertNotIn("Close round", page)
+        with self.assertRaises(PermissionError):
+            self.act("close")
+
     def test_round_closeout_accounts_for_each_visit_and_preserves_holds(self):
         self.act("provider")
         self.act("skip-v8")
+        self.assertNotIn("Reason for B8", document(self.lab, "sample"))
         self.act("start-v7")
         with self.assertRaises(ValueError):
             self.act("close", **{"reason-v8": ["Unavailable"]})
         self.act("end-v7")
+        self.assertIn("Reason for B8", document(self.lab, "sample"))
+        with self.assertRaises(ValueError):
+            self.act("close")
         with self.assertRaises(ValueError):
             self.act("close", **{"reason-v8": ["unexpected"]})
         self.act("close", **{"reason-v8": ["Unavailable"]})

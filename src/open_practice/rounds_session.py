@@ -37,6 +37,15 @@ class Closeout:
     returned: tuple[Visit, ...]
 
 
+@dataclass(frozen=True)
+class Worklist:
+    visits: tuple[Visit, ...]
+    busy: bool
+    can_end: bool
+    can_close: bool
+    report: Closeout | None
+
+
 _ALLOWED_FROM = {
     "skipped": ("waiting",),
     "in_contact": ("waiting", "skipped"),
@@ -101,7 +110,9 @@ class RoundsSession:
 
     def _visible(self, actor: str, role: str) -> tuple[Visit, ...]:
         _references(actor)
-        visible = tuple(v for v in self._visits.values() if self._allowed(actor, role, v))
+        candidates = [v for v in self._visits.values() if self._allowed(actor, role, v)]
+        # Refreshing a later resident can invalidate an earlier grant.
+        visible = tuple(v for v in candidates if self._allowed(actor, role, v))
         if not visible:
             raise PermissionError("No authorized round visits.")
         return visible
@@ -120,6 +131,18 @@ class RoundsSession:
     def clinician_view(self, actor: str) -> tuple[Visit, ...]:
         with self._lock:
             return self._visible(actor, "clinician")
+
+    def clinician_worklist(self, actor: str) -> Worklist:
+        """Offer actions for the current clinician without disclosing hidden visits."""
+        with self._lock:
+            visible = self._visible(actor, "clinician")
+            full = len(visible) == len(self._visits)
+            if self._report and not full:
+                raise PermissionError("Closeout requires access to the full round.")
+            busy = self._contact_actor is not None
+            can_end = self._contact_actor == actor and any(v.status == "in_contact" for v in visible)
+            ready = full and not busy and not self._report and all(v.status != "waiting" for v in visible)
+            return Worklist(visible, busy, can_end, ready, self._report)
 
     def _require(self, actor: str, ref: str, role: str, allowed: tuple[str, ...]) -> Visit:
         _references(actor, ref)

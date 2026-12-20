@@ -1,7 +1,7 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
 from components import button, grid, line, metric, panel, title, toolbar
 from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
-from operations import STAFF_TOOLS
+from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 
 SIGN_IN = "Sign in"
@@ -100,9 +100,11 @@ def accounts(lab):
     grants = [g for g in lab.session.my_accounts() if g.practice == PRACTICE]
     facilities = "".join(button(SITES[g.site], "site-" + g.site, "tile")
                          for g in grants if g.kind == "facility" and {"schedule", "roster"} <= g.operations)
+    if any(can_coordinate(g) for g in grants):
+        facilities += button("Oak Terrace · Visit readiness", "readiness", "tile")
     cards = [f"<h2>Patients</h2>{family}"]
     if facilities:
-        cards.append("<h2>Facilities</h2><p>Open a resident roster to request rounds.</p>" + facilities)
+        cards.append("<h2>Facilities</h2>" + facilities)
     staff = next((g for g in grants if g.kind == "staff"), None)
     if staff:
         tools = button("Plan rounds", "planner", "secondary") if "schedule" in staff.operations else ""
@@ -233,7 +235,7 @@ def roster(lab):
             submit = button("Add to rounds", "submit")
     if people:
         submit += button("Recurring rounds", "series", "secondary")
-    if site == "B" and "coordinate" in lab.access("facility", "roster").operations:
+    if can_coordinate(lab.access("facility", "roster")):
         submit += button("Visit readiness", "readiness", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
                   "Requests remain pending until the practice confirms capacity.")

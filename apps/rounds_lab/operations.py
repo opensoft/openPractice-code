@@ -14,6 +14,11 @@ MAPLE = "Maple House"
 FOLLOW_UP = "sample-follow-up"
 
 
+def can_coordinate(grant):
+    return (grant.kind == "facility" and grant.site == "B" and grant.subject == "operator-B"
+            and {"roster", "coordinate"} <= grant.operations)
+
+
 def territory_example(hire):
     days = ("Mon", "Wed")
     windows = [Window("North", day, "rounds", 960, 720, gap_start=540) for day in days]
@@ -48,23 +53,26 @@ class Operations:
 
     def check_readiness(self):
         grant = self.lab.access("facility", "coordinate")
-        if grant.site != "B" or grant.subject != "operator-B":
+        if not can_coordinate(grant):
             raise PermissionError
-        self.lab.access("facility", "roster")
+        return grant
+
+    def _visit_grant(self, role):
+        if role == "facility":
+            return self.check_readiness()
+        if role == "clinician":
+            return self.lab.access("staff", "conduct_rounds")
+        raise PermissionError
 
     def _can_visit(self, actor, practice, site, role, resident):
         if (actor, practice, site) != (self.lab.actor, self.practice, "B"):
             return False
         try:
-            if role == "facility":
-                self.check_readiness()
-            elif role == "clinician":
-                self.lab.access("staff", "conduct_rounds")
-            else:
-                return False
+            grant = self._visit_grant(role)
+            admitted = self.lab.roster.service_start(practice, "operator-B", site, resident)
+            return admitted == self.admission and grant == self._visit_grant(role)
         except PermissionError:
             return False
-        return self.lab.roster.service_start(practice, "operator-B", site, resident) == self.admission
 
     def _permitted(self, practice, party, authority):
         grant = self.lab.access("staff", "manage_relationships")

@@ -2,7 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
-from operations import STAFF_TOOLS, Operations
+from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 
 from open_practice import group_scheduling as groups
@@ -227,12 +227,15 @@ class Lab:
                             required=tuple(SITES), baseline=("C", "B", "A"))
 
     def open_account(self, role, site=None, tool=None):
-        required = {"roster", "schedule"} if role == "facility" else {"schedule"}
-        if tool:
-            required = {STAFF_TOOLS[tool][0]}
-        grant = next((g for g in self.session.my_accounts()
-                      if g.kind == role and g.practice == PRACTICE and g.site == site
-                      and required <= g.operations), None)
+        candidates = (g for g in self.session.my_accounts()
+                      if g.kind == role and g.practice == PRACTICE and g.site == site)
+        if tool == "readiness":
+            grant = next((g for g in candidates if can_coordinate(g)), None)
+        else:
+            required = {"roster", "schedule"} if role == "facility" else {"schedule"}
+            if tool:
+                required = {STAFF_TOOLS[tool][0]}
+            grant = next((g for g in candidates if required <= g.operations), None)
         if not grant:
             raise PermissionError
         self.selection = self.session.switch(grant.id)
@@ -323,6 +326,8 @@ class Lab:
             self.open_account("staff")
         elif action in STAFF_TOOLS:
             self.open_account("staff", tool=action)
+        elif action == "readiness":
+            self.open_account("facility", "B", tool="readiness")
         elif action.startswith("site-"):
             self.open_account("facility", action[5:])
         else:

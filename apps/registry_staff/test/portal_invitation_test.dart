@@ -36,6 +36,8 @@ Widget view(
   ),
 );
 
+const _testMethod = 'open_practice._t026.invitation_v1';
+
 void main() {
   Future<void> search(
     WidgetTester tester,
@@ -97,6 +99,7 @@ void main() {
           case 'list_sessions':
             return sessions!.future;
           case 'invitation_v1':
+            expect(request.url.path, '/api/method/$_testMethod');
             if (sessions != null && body['patient_id'] == 'first') {
               if (body['action'] == 'preview') {
                 return reply({
@@ -134,7 +137,7 @@ void main() {
         }
       }),
       'csrf',
-      portalInvitations: true,
+      portalInvitationMethod: _testMethod,
     );
     tester.view.physicalSize = const Size(1200, 1500);
     tester.view.devicePixelRatio = 1;
@@ -276,7 +279,7 @@ void main() {
           });
         }),
         'csrf',
-        portalInvitations: true,
+        portalInvitationMethod: _testMethod,
       );
       await tester.pumpWidget(
         MaterialApp(
@@ -342,7 +345,7 @@ void main() {
         });
       }),
       'csrf',
-      portalInvitations: true,
+      portalInvitationMethod: _testMethod,
     );
     await tester.pumpWidget(view(api));
     await tester.pumpAndSettle();
@@ -374,6 +377,88 @@ void main() {
     expect(find.text('Test first'), findsNothing);
     expect(find.text('Test second'), findsNothing);
     expect(find.text('Contact and coverage'), findsNothing);
+  });
+
+  test('no invitation method means no requests on either API path', () async {
+    var calls = 0;
+    final api = RegistryApi(
+      MockClient((request) async {
+        calls++;
+        return reply({'available': true});
+      }),
+      'csrf',
+    );
+    final request = {
+      'practice_id': 'practice',
+      'office_id': 'office',
+      'patient_id': 'first',
+      'action': 'status',
+    };
+    expect(api.portalInvitations, isFalse);
+    await expectLater(api.invitation(request), throwsA(isA<RegistryFailure>()));
+    await expectLater(
+      api.call('portal_invitation', request),
+      throwsA(isA<RegistryFailure>()),
+    );
+    expect(calls, 0);
+  });
+
+  test('a site method applies only to portal invitations', () async {
+    final calls = <Uri>[];
+    final api = RegistryApi(
+      MockClient((request) async {
+        expect(request.method, 'POST');
+        expect(request.headers['x-frappe-csrf-token'], 'csrf');
+        calls.add(request.url);
+        return reply({'available': true});
+      }),
+      'csrf',
+      portalInvitationMethod: 'open_practice.test_site.portal.invitation_v1',
+    );
+    expect(api.portalInvitations, isTrue);
+    await api.invitation({
+      'practice_id': 'practice',
+      'office_id': 'office',
+      'patient_id': 'first',
+      'action': 'status',
+    });
+    await api.call('read_patient', {'practice_id': 'practice'});
+    expect(calls.map((uri) => uri.toString()), [
+      '/api/method/open_practice.test_site.portal.invitation_v1',
+      '/api/method/open_practice.registry.api.v1.read_patient',
+    ]);
+  });
+
+  test('an invalid invitation method keeps the registry usable', () async {
+    for (final method in [
+      'https://example.test/invitation_v1',
+      '/api/method/open_practice.portal.invitation_v1',
+      'open_practice..invitation_v1',
+      'another_app.portal.invitation_v1',
+      'open_practice.site.invitation_v1?mode=test',
+      'open_practice.site.invitation_v1#other',
+      'open_practice.site.other',
+      'open_practice.site.invitation_v1\n',
+    ]) {
+      final calls = <String>[];
+      final api = RegistryApi(
+        MockClient((request) async {
+          calls.add(request.url.path);
+          return reply({'available': true});
+        }),
+        'csrf',
+        portalInvitationMethod: method,
+      );
+      expect(api.portalInvitations, isFalse);
+      await expectLater(
+        api.call('portal_invitation', {}),
+        throwsA(isA<RegistryFailure>()),
+      );
+      await api.call('staff_contexts', {});
+      expect(calls, [
+        '/api/method/open_practice.registry.api.v1.staff_contexts',
+      ]);
+    }
   });
 
   testWidgets('standard registry build does not call the synthetic owner', (
@@ -420,7 +505,7 @@ void main() {
           });
         }),
         'csrf',
-        portalInvitations: true,
+        portalInvitationMethod: _testMethod,
       );
       await tester.pumpWidget(view(api));
       await tester.pumpAndSettle();
@@ -458,7 +543,7 @@ void main() {
           return reply({'available': true, 'revision': 'r', 'state': 'none'});
         }),
         'csrf',
-        portalInvitations: true,
+        portalInvitationMethod: _testMethod,
       );
       await tester.pumpWidget(view(api));
       await tester.pumpAndSettle();
@@ -497,7 +582,7 @@ void main() {
           });
         }),
         'csrf',
-        portalInvitations: true,
+        portalInvitationMethod: _testMethod,
       );
       await tester.pumpWidget(
         view(api, lost: (failure) => ended = failure.accessLost),

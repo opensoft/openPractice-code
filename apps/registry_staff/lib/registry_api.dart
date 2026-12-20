@@ -36,7 +36,8 @@ class RegistryApi {
   final http.Client _client;
   final String _csrf;
   final Duration timeout;
-  final bool portalInvitations;
+  final Uri? _invitationRoute;
+  bool get portalInvitations => _invitationRoute != null;
 
   // A fresh sign-in creates a new client. Once access is lost, even an
   // earlier request that succeeds must not restore this session's data.
@@ -56,10 +57,20 @@ class RegistryApi {
     this._client,
     this._csrf, {
     this.timeout = const Duration(seconds: 20),
-    this.portalInvitations = const bool.fromEnvironment(
-      'OPENPRACTICE_SYNTHETIC_PORTAL',
+    String portalInvitationMethod = const String.fromEnvironment(
+      'OPENPRACTICE_PORTAL_INVITATION_METHOD',
     ),
-  });
+  }) : _invitationRoute = _portalRoute(portalInvitationMethod);
+
+  // Only a build-selected Frappe method on the current site can receive
+  // invitation requests. The site still authorizes each action separately.
+  static Uri? _portalRoute(String method) {
+    final valid = RegExp(
+      r'^open_practice\.(?:[a-z_][a-z0-9_]*\.)+invitation_v1$',
+    );
+    if (!valid.hasMatch(method)) return null;
+    return Uri(path: '/api/method/$method');
+  }
 
   // A response may arrive after the patient route has closed. Only this
   // signed-in client may resume the original request for that patient.
@@ -232,16 +243,18 @@ class RegistryApi {
         accessLost: true,
       );
     }
+    final route = operation == 'portal_invitation'
+        ? _invitationRoute
+        : Uri(path: '/api/method/open_practice.registry.api.v1.$operation');
+    if (route == null) {
+      throw const RegistryFailure('Portal invitations are unavailable.');
+    }
     final http.Response response;
     var timedOut = false;
     try {
       response = await _client
           .post(
-            Uri(
-              path: portalInvitations && operation == 'portal_invitation'
-                  ? '/api/method/open_practice._t026.invitation_v1'
-                  : '/api/method/open_practice.registry.api.v1.$operation',
-            ),
+            route,
             headers: {
               'content-type': 'application/json',
               'x-frappe-csrf-token': _csrf,

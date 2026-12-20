@@ -449,11 +449,22 @@ a live identity provider.
 
 ### Registry staff controls in the isolated build
 
-Use the pinned offline staff build with the additional Flutter argument
-`--dart-define=OPENPRACTICE_SYNTHETIC_PORTAL=true`. Serve that bundle in
-the disposable site's registry asset mount. Keep the flag off for normal
-builds. The matching POST handler lives only in the test site module.
-Do not install it in a shared environment.
+Use the pinned offline staff build. For the disposable site only, add
+`--dart-define=OPENPRACTICE_PORTAL_INVITATION_METHOD=open_practice._t026.invitation_v1`
+to the Flutter web build and serve it in the registry asset mount.
+The earlier boolean `OPENPRACTICE_SYNTHETIC_PORTAL` no longer selects a
+method. Leave the method unset for ordinary builds.
+
+The build accepts a dotted Python method under `open_practice` ending in
+`.invitation_v1`. It constructs the request under the current site's
+`/api/method/` path. The setting takes neither a URL nor credentials.
+An unset or invalid method hides the controls and blocks both invitation
+call paths before sending a request. Check that search and record reads
+still use the registry API.
+
+The test POST handler exists only in the isolated site. Do not install
+it in a shared environment. Selecting a method supplies no permissions.
+A hosted build still needs an accepted site handler and delivery service.
 
 The staff search row and current patient record use the same signed-in
 registry request, practice lock, portal invitation owner and local inbox.

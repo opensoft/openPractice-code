@@ -1,0 +1,168 @@
+"""Review two flexible rounds blocks in one synthetic practice.
+
+A weekly trigger is an explicit call. There is no job, publication, calendar
+mutation or persistent store. The trusted reader supplies a coherent snapshot
+for the requested Monday, including all current constraints and availability.
+"""
+
+from collections.abc import Callable
+from dataclasses import KW_ONLY, dataclass, field, replace
+from datetime import date, timedelta
+from threading import Lock
+from types import MappingProxyType
+from uuid import uuid4
+
+from .rounds_simulator import Block, Overhead, Rebalance, Travel, Visit, rebalance_pair
+
+
+def _reference(ref: str) -> None:
+    if not isinstance(ref, str) or not ref or ref != ref.strip():
+        raise ValueError("Expected a nonempty reference without surrounding whitespace.")
+
+
+def _sites(values) -> tuple[str, ...]:
+    if isinstance(values, str):
+        raise ValueError("Supply a collection of site references.")
+    return tuple(values)
+
+
+@dataclass(frozen=True)
+class WeekInputs:
+    """Advance revision after bookings, callouts, policy or timing changes.
+
+    Protected sites stay in their assigned block. Account for time-locked
+    appointments separately before supplying flexible capacity and visits.
+    """
+
+    first: Block
+    second: Block
+    visits: tuple[Visit, ...]
+    travel: Travel = field(repr=False)
+    overhead: Overhead
+    baseline: tuple[tuple[str, ...], tuple[str, ...]]
+    _: KW_ONLY
+    revision: int
+    protected: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if type(self.revision) is not int or self.revision < 1:
+            raise ValueError("Expected a positive revision.")
+        object.__setattr__(self, "visits", tuple(self.visits))
+        object.__setattr__(self, "baseline", tuple(_sites(order) for order in self.baseline))
+        object.__setattr__(self, "protected", _sites(self.protected))
+        object.__setattr__(self, "travel", MappingProxyType(dict(self.travel)))
+        object.__setattr__(self, "overhead", MappingProxyType(dict(self.overhead)))
+
+    def compare(self) -> Rebalance:
+        return rebalance_pair(self.first, self.second, self.visits, self.travel,
+                              self.overhead, self.baseline, protected=self.protected)
+
+
+@dataclass(frozen=True)
+class Proposal:
+    id: str
+    week: date
+    revision: int
+    trigger: str
+    actor: str
+    result: Rebalance
+    status: str = "pending"
+    reviewer: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewEvent:
+    practice: str
+    proposal_id: str
+    week: date
+    revision: int
+    actor: str
+    action: str
+    status: str
+    observed_revision: int | None
+
+
+class RebalanceReview:
+    """One instance per practice. Callbacks run under the local review lock.
+
+    Approving records a staff preference only. Repeated triggers for the
+    same week and snapshot return the original proposal, including its decision.
+    """
+
+    def __init__(self, practice: str, *, authorize: Callable[[str, str], bool],
+                 read: Callable[[str, date], WeekInputs]):
+        _reference(practice)
+        self._practice = practice
+        self._authorize = authorize
+        self._read = read
+        self._lock = Lock()
+        self._latest: dict[date, tuple[WeekInputs, str]] = {}
+        self._proposals: dict[str, Proposal] = {}
+        self._events: list[ReviewEvent] = []
+
+    def _check(self, actor: str) -> None:
+        _reference(actor)
+        if self._authorize(actor, self._practice) is not True:
+            raise PermissionError("Current practice staff access is required.")
+
+    def _record(self, proposal: Proposal, actor: str, action: str, revision: int | None) -> Proposal:
+        self._proposals[proposal.id] = proposal
+        self._events.append(ReviewEvent(self._practice, proposal.id, proposal.week,
+                                        proposal.revision, actor, action, proposal.status, revision))
+        return proposal
+
+    def _previous(self, actor: str, week: date, current: WeekInputs) -> Proposal | None:
+        if week not in self._latest:
+            return None
+        previous, ref = self._latest[week]
+        proposal = self._proposals[ref]
+        if current == previous:
+            return proposal
+        if proposal.status == "pending":
+            self._record(replace(proposal, status="stale"), actor, "supersede", current.revision)
+        if current.revision <= previous.revision:
+            raise ValueError("Changed inputs require a newer revision.")
+        return None
+
+    def propose(self, actor: str, day: date, *, trigger: str = "manual") -> Proposal:
+        with self._lock:
+            self._check(actor)
+            if type(day) is not date or trigger not in ("manual", "weekly"):
+                raise ValueError("Provide a local date and a manual or weekly trigger.")
+            week = day - timedelta(days=day.weekday())
+            current = self._read(self._practice, week)
+            self._check(actor)
+            previous = self._previous(actor, week, current)
+            if previous is not None:
+                return previous
+            proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare())
+            self._latest[week] = current, proposal.id
+            return self._record(proposal, actor, trigger, current.revision)
+
+    def review(self, actor: str, proposal_id: str, decision: str) -> Proposal:
+        with self._lock:
+            self._check(actor)
+            proposal = self._proposals.get(proposal_id)
+            if proposal is None or proposal.status != "pending":
+                raise ValueError("Select a pending proposal for this practice.")
+            if decision == "decline":
+                declined = replace(proposal, status="declined", reviewer=actor)
+                return self._record(declined, actor, decision, None)
+            if decision != "approve":
+                raise ValueError("Choose approve or decline.")
+            snapshot, _ = self._latest[proposal.week]
+            current = self._read(self._practice, proposal.week)
+            self._check(actor)
+            status = "approved" if current == snapshot else "stale"
+            reviewed = replace(proposal, status=status, reviewer=actor)
+            return self._record(reviewed, actor, decision, current.revision)
+
+    def history(self, actor: str) -> tuple[Proposal, ...]:
+        with self._lock:
+            self._check(actor)
+            return tuple(self._proposals.values())
+
+    def audit(self, actor: str) -> tuple[ReviewEvent, ...]:
+        with self._lock:
+            self._check(actor)
+            return tuple(self._events)

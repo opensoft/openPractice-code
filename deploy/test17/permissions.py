@@ -2,6 +2,8 @@
 
 import json
 import sys
+from tempfile import NamedTemporaryFile
+from uuid import UUID
 
 import requests
 
@@ -31,22 +33,28 @@ def session(client, secret, ca):
     return auth
 
 
-def install(config):
-    ca = "/tmp/test-ca.pem"
-    with open(ca, "w") as output:
-        output.write(config["ca"])
+def identifier(value):
+    # The pilot provisions only canonical UUIDs. Never build admin paths from raw input.
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise ValueError("Expected a canonical realm identifier")
+    return str(UUID(value))
+
+
+def install(config, ca):
     writer = session("pilot-setup", config["temporary"], ca)
 
     def client_id(name):
         data = expect(writer.get(ADMIN + "/clients", params={"clientId": name}, timeout=10), 200).json()
         if len(data) != 1 or data[0]["clientId"] != name:
             raise RuntimeError("Expected one " + name + " client")
-        return data[0]["id"]
+        return identifier(data[0]["id"])
 
     setup_id = client_id("pilot-setup")
     base = ADMIN + "/clients/" + client_id("admin-permissions") + "/authz/resource-server"
-    resources = config["members"]
-    if len(set(resources)) != 3 or config["excluded"] in resources:
+    resources = [identifier(member) for member in config["members"]]
+    excluded = identifier(config["excluded"])
+    actor = identifier(config["actor"])
+    if len(resources) != 3 or len(set(resources) | {actor, excluded}) != 5:
         raise ValueError("Expected exactly three existing staff identities")
     policy = "pilot-binding-only"
     permission = "pilot-members-only"
@@ -54,7 +62,7 @@ def install(config):
     expect(
         writer.post(
             base + "/policy/user",
-            json={"name": policy, "logic": "POSITIVE", "users": [config["actor"]]},
+            json={"name": policy, "logic": "POSITIVE", "users": [actor]},
             timeout=10,
         ),
         201,
@@ -83,7 +91,7 @@ def install(config):
             access.get(k) for k in ("mapRoles", "impersonate", "manageGroupMembership")
         ):
             raise RuntimeError("Unexpected binding service permissions")
-    expect(binding.get(ADMIN + "/users/" + config["excluded"], timeout=10), 403, 404)
+    expect(binding.get(ADMIN + "/users/" + excluded, timeout=10), 403, 404)
     print("Verified three authorized accounts and one excluded control")
     expect(writer.delete(ADMIN + "/clients/" + setup_id, timeout=10), 204)
     writer.close()
@@ -92,4 +100,8 @@ def install(config):
 
 
 if __name__ == "__main__":
-    install(json.load(sys.stdin))
+    settings = json.load(sys.stdin)
+    with NamedTemporaryFile("w", suffix=".pem") as certificate:
+        certificate.write(settings.pop("ca"))
+        certificate.flush()
+        install(settings, certificate.name)

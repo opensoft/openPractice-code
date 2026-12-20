@@ -21,6 +21,17 @@ P = "https://partner.test:8443/realms/partner"
 APP = "https://practice.test:8000"
 BASE = "/home/frappe/frappe-bench"
 PEOPLE = ["staff", "doctor", "other"]
+WEB_DIR = "/home/frappe/.test17"
+BROWSER_DIR = "/root/.test17"
+ISSUER_DIR = "/opt/keycloak/data/test17"
+DB_INPUT = RUN / "database-secret"
+DB_MOUNT = "/run/secrets/test17-db"
+CERT = "cert.pem"
+SITE_INPUT = "config.json"
+BROWSER_INPUT = "users.json"
+LABEL = "openpractice.test17="
+RUN_LABEL = "label=" + LABEL
+LOCAL_ENGINE = "unix:///var/run/docker.sock"
 
 
 def docker(*args, capture=False, **kwargs):
@@ -206,7 +217,7 @@ def realms():
         k: cfg[k]
         for k in [*SITES, "broker", "binding", "db", "admin", "home_ids", "partner_ids", "hospital"]
     }
-    (RUN / "config.json").write_text(json.dumps(bench))
+    (RUN / SITE_INPUT).write_text(json.dumps(bench))
 
 
 def container(k, image, *args, flags=(), aliases=()):
@@ -220,7 +231,7 @@ def container(k, image, *args, flags=(), aliases=()):
         "--network",
         net,
         "--label",
-        "openpractice.test17=" + net,
+        LABEL + net,
         "--log-driver",
         "none",
         *(v for a in aliases for v in ("--network-alias", a)),
@@ -270,7 +281,7 @@ def create():
             "-keyout",
             str(RUN / "key.pem"),
             "-out",
-            str(RUN / "cert.pem"),
+            str(RUN / CERT),
         ],
         check=True,
         stderr=sp.DEVNULL,
@@ -282,17 +293,25 @@ def create():
         "create",
         "--internal",
         "--label",
-        "openpractice.test17=" + name("net"),
+        LABEL + name("net"),
         name("net"),
         capture=True,
     )
-    (RUN / "db.env").write_text("MARIADB_ROOT_PASSWORD=" + cfg["db"] + "\n")
+    # MariaDB reads this single generated file from a read-only mount.
+    # Its parent directory on the host is owner-only.
+    DB_INPUT.write_text(cfg["db"])
+    DB_INPUT.chmod(0o444)
     container(
         "db",
         "sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0",
         "--character-set-server=utf8mb4",
         "--collation-server=utf8mb4_unicode_ci",
-        flags=["--env-file", str(RUN / "db.env")],
+        flags=[
+            "--mount",
+            f"type=bind,source={DB_INPUT},target={DB_MOUNT},readonly",
+            "--env",
+            "MARIADB_ROOT_PASSWORD_FILE=" + DB_MOUNT,
+        ],
         aliases=["db"],
     )
     container(
@@ -309,31 +328,38 @@ def services():
             r,
             KC,
             "-c",
-            """set -eu
-while [ ! -f /tmp/ready ]; do sleep 1; done
+            f"""set -eu
+while [ ! -f {ISSUER_DIR}/ready ]; do sleep 1; done
 exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-enabled=false \
  --hostname=https://"""
             + r
-            + """.test:8443 --https-certificate-file=/tmp/cert.pem \
- --https-certificate-key-file=/tmp/key.pem --truststore-paths=/tmp/cert.pem > /tmp/start.log 2>&1""",
+            + f""".test:8443 --https-certificate-file={ISSUER_DIR}/cert.pem \
+ --https-certificate-key-file={ISSUER_DIR}/key.pem --truststore-paths={ISSUER_DIR}/cert.pem > {ISSUER_DIR}/start.log 2>&1""",
             flags=["--entrypoint", "/bin/bash", "--env", "JAVA_OPTS_KC_HEAP=-Xms128m -Xmx640m"],
             aliases=[r + ".test"],
         )
-        for f in ("cert.pem", "key.pem"):
-            cp(r, RUN / f, "/tmp/")
+        exe(r, "/bin/bash", "-ec", 'umask 077; mkdir "$1"', "setup", ISSUER_DIR)
+        for f in (CERT, "key.pem"):
+            cp(r, RUN / f, ISSUER_DIR + "/")
         exe(r, "mkdir", "-p", "/opt/keycloak/data/import")
         cp(r, RUN / (r + "-realm.json"), "/opt/keycloak/data/import/" + r + "-realm.json")
-        exe(r, "touch", "/tmp/ready")
+        exe(r, "touch", ISSUER_DIR + "/ready")
     container(
         "web",
         BENCH,
         "sleep",
         "infinity",
         aliases=[k + ".test" for k in SITES + ["hospital"]],
-        flags=["-e", "REQUESTS_CA_BUNDLE=/tmp/cert.pem", "-e", "SSL_CERT_FILE=/tmp/cert.pem"],
+        flags=[
+            "-e",
+            "REQUESTS_CA_BUNDLE=/home/frappe/.test17/cert.pem",
+            "-e",
+            "SSL_CERT_FILE=/home/frappe/.test17/cert.pem",
+        ],
     )
-    for f in ("cert.pem", "key.pem", "config.json"):
-        cp("web", RUN / f, "/tmp/")
+    exe("web", "mkdir", "-m", "700", WEB_DIR)
+    for f in (CERT, "key.pem", SITE_INPUT):
+        cp("web", RUN / f, WEB_DIR + "/")
     docker(
         "exec",
         "-u",
@@ -341,19 +367,20 @@ exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-enabled=false \
         name("web"),
         "bash",
         "-ec",
-        "chown frappe /tmp/config.json && chmod 600 /tmp/config.json",
+        "chown frappe /home/frappe/.test17/config.json && chmod 600 /home/frappe/.test17/config.json",
     )
     container("browser", PW, "sleep", "infinity", flags=["--shm-size", "1g"])
-    exe("browser", "mkdir", "-p", "/tmp/node_modules")
-    cp("browser", ROOT / ".venv/node_modules/playwright-core", "/tmp/node_modules/")
-    cp("browser", RUN / "cert.pem", "/tmp/")
+    exe("browser", "mkdir", "-m", "700", BROWSER_DIR)
+    exe("browser", "mkdir", BROWSER_DIR + "/node_modules")
+    cp("browser", ROOT / ".venv/node_modules/playwright-core", BROWSER_DIR + "/node_modules/")
+    cp("browser", RUN / CERT, BROWSER_DIR + "/")
     # Only browser fixtures, never service credentials.
-    (RUN / "users.json").write_text(
+    (RUN / BROWSER_INPUT).write_text(
         json.dumps(
             {k: cfg[k] for k in cfg if k.startswith(("home_", "partner_")) and not k.endswith("_ids")}
         )
     )
-    cp("browser", RUN / "users.json", "/tmp/")
+    cp("browser", RUN / BROWSER_INPUT, BROWSER_DIR + "/")
     for issuer in (H, P):
         wait_for_issuer(issuer)
     verify_network()
@@ -362,9 +389,9 @@ exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-enabled=false \
     # Keep neither a reusable provisioning file nor a writer in the running lab.
     exe("home", "/bin/bash", "-ec", "rm -f -- /opt/keycloak/data/import/home-realm.json")
     (RUN / "home-realm.json").unlink()
-    (RUN / "config.json").unlink()
-    (RUN / "users.json").unlink()
-    (RUN / "db.env").unlink()
+    (RUN / SITE_INPUT).unlink()
+    (RUN / BROWSER_INPUT).unlink()
+    DB_INPUT.unlink()
 
 
 def wait_for_issuer(issuer):
@@ -408,7 +435,7 @@ def verify_network():
 
 def cleanup():
     net = name("net")
-    ids = docker("ps", "-aq", "--filter", "label=openpractice.test17=" + net, capture=True).split()
+    ids = docker("ps", "-aq", "--filter", RUN_LABEL + net, capture=True).split()
     if ids:
         volumes = docker(
             "inspect",
@@ -427,14 +454,14 @@ def cleanup():
             "network",
             "ls",
             "--filter",
-            "label=openpractice.test17=" + net,
+            RUN_LABEL + net,
             "--format",
             "{{.Name}}",
             capture=True,
         ).split()
     ):
         docker("network", "rm", net, capture=True)
-    assert not docker("ps", "-aq", "--filter", "label=openpractice.test17=" + net, capture=True).strip()
+    assert not docker("ps", "-aq", "--filter", RUN_LABEL + net, capture=True).strip()
     assert net not in docker("network", "ls", "--format", "{{.Name}}", capture=True).split()
     assert not RUN.is_symlink() and RUN.resolve() == RUN and RUN.parent.parent == ROOT
     shutil.rmtree(RUN)
@@ -470,12 +497,16 @@ def sync(boot=False):
                 "bash",
                 "-ec",
                 "for a in apps/open_practice/src/open_practice apps/open_chart/open_chart; do "
-                'if [ ! -e /tmp/base-${a##*/} ]; then mv "$a" /tmp/base-${a##*/}; mkdir "$a"; chown frappe "$a"; fi; done',
+                'if [ ! -e /home/frappe/.test17/base-${a##*/} ]; then mv "$a" /home/frappe/.test17/base-${a##*/}; mkdir "$a"; chown frappe "$a"; fi; done',
             )
         cmd = "set -eu; tar -xf - --no-same-owner; "
 
         if boot:
-            cmd += "cd sites; " + BASE + "/env/bin/python -u ../test17/prepare.py > /tmp/setup.log 2>&1"
+            cmd += (
+                "cd sites; "
+                + BASE
+                + "/env/bin/python -u ../test17/prepare.py > /home/frappe/.test17/setup.log 2>&1"
+            )
         sp.run(["docker", "exec", "-i", name("web"), "bash", "-c", cmd], stdin=data, check=True)
 
 
@@ -488,10 +519,10 @@ def serve():
     for port, app, workers in [(8000, "serve", 4), (8100, "hospital", 1)]:
         cmd = f"""set -eu
 cd sites
-test ! -f /tmp/{app}.pid || {{ kill -TERM "$(cat /tmp/{app}.pid)" && sleep 2; }}
-exec ../env/bin/gunicorn --workers {workers} --timeout 90 --pid /tmp/{app}.pid \
-  --pythonpath ../test17 --bind 0.0.0.0:{port} --keyfile=/tmp/key.pem --certfile=/tmp/cert.pem \
-  --error-logfile /tmp/{app}.log {app}:application"""
+test ! -f /home/frappe/.test17/{app}.pid || {{ kill -TERM "$(cat /home/frappe/.test17/{app}.pid)" && sleep 2; }}
+exec ../env/bin/gunicorn --workers {workers} --timeout 90 --pid /home/frappe/.test17/{app}.pid \
+  --pythonpath ../test17 --bind 0.0.0.0:{port} --keyfile=/home/frappe/.test17/key.pem --certfile=/home/frappe/.test17/cert.pem \
+  --error-logfile /home/frappe/.test17/{app}.log {app}:application"""
         docker("exec", "-d", name("web"), "bash", "-c", cmd)
 
 
@@ -508,7 +539,7 @@ def fixture(action):
             "-c",
             """
 from pathlib import Path
-hospital=Path("/tmp/hospital-decisions.log").read_text().splitlines()
+hospital=Path("/home/frappe/.test17/hospital-decisions.log").read_text().splitlines()
 assert "hospital signed in" in hospital and set(hospital)<={"hospital signed in","hospital denied"}
 print("hospital safe audit decisions",len(hospital))
 for k in ("practice","north","south"):
@@ -544,22 +575,22 @@ for k in ("practice","north","south"):
             time.sleep(2)
         if action in ("fallback", "no-fallback", "disable"):
             # Frappe caches each worker's site configuration for up to a minute.
-            exe("web", "bash", "-ec", 'kill -HUP "$(cat /tmp/serve.pid)"')
+            exe("web", "bash", "-ec", 'kill -HUP "$(cat /home/frappe/.test17/serve.pid)"')
             time.sleep(3)
 
 
 def exercise():
-    cp("browser", HERE / "browser.cjs", "/tmp/")
+    cp("browser", HERE / "browser.cjs", BROWSER_DIR + "/")
     with sp.Popen(
         [
             "docker",
             "exec",
             "-i",
             "-e",
-            "NODE_EXTRA_CA_CERTS=/tmp/cert.pem",
+            f"NODE_EXTRA_CA_CERTS={BROWSER_DIR}/{CERT}",
             name("browser"),
             "node",
-            "/tmp/browser.cjs",
+            BROWSER_DIR + "/browser.cjs",
         ],
         text=True,
         stdin=sp.PIPE,
@@ -583,12 +614,12 @@ def exercise():
 def run():
     if RUN.exists() or RUN.is_symlink():
         raise RuntimeError("Test 17 already has a local run directory")
-    if os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock") != "unix:///var/run/docker.sock":
+    if os.environ.get("DOCKER_HOST", LOCAL_ENGINE) != LOCAL_ENGINE:
         raise RuntimeError("Use the local Docker engine only")
     endpoint = docker(
         "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", capture=True
     ).strip()
-    if endpoint != "unix:///var/run/docker.sock":
+    if endpoint != LOCAL_ENGINE:
         raise RuntimeError("Use the local Docker socket only")
     if not (Path(os.environ["CHART_ROOT"]) / "open_chart/staff_sso.py").is_file():
         raise ValueError("CHART_ROOT must point to the openChart pilot worktree")
@@ -613,7 +644,7 @@ def configure_permissions():
     ids = {u["username"]: u["id"] for u in realm["users"] if "id" in u}
     clients = {c["clientId"]: c for c in realm["clients"]}
     data = {
-        "ca": (RUN / "cert.pem").read_text(),
+        "ca": (RUN / CERT).read_text(),
         "actor": ids["service-account-binding"],
         "members": [ids[who] for who in PEOPLE],
         "excluded": ids["out-of-scope"],
@@ -630,7 +661,7 @@ def configure_permissions():
         "--log-driver",
         "none",
         "--label",
-        "openpractice.test17=" + name("net"),
+        LABEL + name("net"),
         "-i",
         "--entrypoint",
         BASE + "/env/bin/python",

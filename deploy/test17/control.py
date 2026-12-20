@@ -11,8 +11,8 @@ from open_practice.frappe_account_signup import ACCESS
 from open_practice.staff_oidc import HOME, config, key
 from open_practice.staff_sso import Binding
 
-cfg = json.loads(Path("/tmp/fixture-ids.json").read_text())
-fixture = Path("/tmp/test17-before.json")
+cfg = json.loads(Path("/home/frappe/.test17/fixture-ids.json").read_text())
+fixture = Path("/home/frappe/.test17/test17-before.json")
 practice = "practice.test"
 doctor = "doctor@home.example.org"
 appointment = "OpenPractice Desk Appointment"
@@ -99,7 +99,9 @@ if command in ("baseline", "compare"):
 
 init(practice)
 if command == "permissions":
-    assert set(cfg) == {"home_ids", "partner_ids"} and not Path("/tmp/config.json").exists()
+    assert (
+        set(cfg) == {"home_ids", "partner_ids"} and not Path("/home/frappe/.test17/config.json").exists()
+    )
     pilot = config()
     assert set(pilot["members"]) == set(cfg["home_ids"].values())
     channels = set()

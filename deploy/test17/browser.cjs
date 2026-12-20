@@ -1,10 +1,11 @@
 // Disposable browser only. Never serialize cookies, codes, passwords or redirect URLs.
 const { chromium } = require("playwright-core");
 const fs = require("node:fs");
+const path = require("node:path");
 const { X509Certificate, createHash } = require("node:crypto");
 const assert = require("node:assert/strict");
-const users = JSON.parse(fs.readFileSync("/tmp/users.json"));
-const cert = new X509Certificate(fs.readFileSync("/tmp/cert.pem"));
+const users = JSON.parse(fs.readFileSync(path.join(__dirname, "users.json")));
+const cert = new X509Certificate(fs.readFileSync(path.join(__dirname, "cert.pem")));
 const pin = createHash("sha256")
   .update(cert.publicKey.export({ type: "spki", format: "der" }))
   .digest("base64");
@@ -284,7 +285,10 @@ async function run() {
   ]);
   await Promise.all(contenders.map((p) => click(p, "Confirm connection")));
   const decisions = contenders.map((p) => new URL(p.url()).searchParams.get("result"));
-  assert.deepEqual([...decisions].sort(), ["connected", "retry"]);
+  assert.deepEqual(
+    [...decisions].sort((a, b) => a.localeCompare(b)),
+    ["connected", "retry"],
+  );
   const winner = decisions.indexOf("connected");
   await see(contenders[winner], "Hospital login connected.");
   await see(contenders[1 - winner], "Unable to verify");
@@ -365,7 +369,7 @@ async function run() {
   }
   stage("Original sign-in restored and pilot routes disabled");
 }
-(async () => {
+async function main() {
   try {
     browser = await chromium.launch({
       executablePath:
@@ -407,4 +411,9 @@ async function run() {
     input.close();
     if (browser) await browser.close();
   }
-})();
+}
+
+main().catch(() => {
+  console.error("Browser runner failed to finish", step);
+  process.exitCode = 1;
+});

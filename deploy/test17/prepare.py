@@ -7,8 +7,8 @@ from secrets import token_urlsafe
 import frappe
 from frappe.installer import _new_site, install_app
 
-cfg = json.loads(Path("/tmp/config.json").read_text())
-Path("/tmp/config.json").unlink()
+cfg = json.loads(Path("/home/frappe/.test17/config.json").read_text())
+Path("/home/frappe/.test17/config.json").unlink()
 assert set(cfg) == {
     "practice",
     "north",
@@ -163,6 +163,8 @@ for k in sites:
     print("ready", host, flush=True)
 
 # The browser, the setup process and the server each receive different inputs.
-Path("/tmp/fixture-ids.json").write_text(json.dumps({k: cfg[k] for k in ("home_ids", "partner_ids")}))
-Path("/tmp/hospital-client").write_text(cfg["hospital"])
-Path("/tmp/hospital-client").chmod(0o600)
+Path("/home/frappe/.test17/fixture-ids.json").write_text(
+    json.dumps({k: cfg[k] for k in ("home_ids", "partner_ids")})
+)
+Path("/home/frappe/.test17/hospital-client").write_text(cfg["hospital"])
+Path("/home/frappe/.test17/hospital-client").chmod(0o600)

@@ -10,10 +10,10 @@ from werkzeug.wrappers import Request, Response
 
 from open_practice.staff_oidc import APP, ERRORS, PARTNER, exchange, oauth, require
 
-client = Path("/tmp/hospital-client").read_text()
+client = Path("/home/frappe/.test17/hospital-client").read_text()
 log = logging.getLogger("hospital-sign-in")
 log.setLevel(logging.INFO)
-log.addHandler(logging.FileHandler("/tmp/hospital-decisions.log"))
+log.addHandler(logging.FileHandler("/home/frappe/.test17/hospital-decisions.log"))
 pending = {}
 sessions = {}
 origin = "https://hospital.test:8100"

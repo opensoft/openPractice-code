@@ -763,11 +763,26 @@ def practice_help(page, *, link):
         expect(target).to_have_count(0)
 
 
+def confirmed_visit(patient):
+    """Match the displayed visit to the single scheduled Session Desk appointment."""
+    state = control("status")
+    assert state["visits"] == state["history"] == state["linked"] == 1
+    appointment, = state["desk"]
+    assert appointment[:3] == ["09:00", "scheduled", "confirmed"]
+    assert appointment[3] and appointment[4]
+    expected = f'{state["day"]} 09:00 America/Denver · Synthetic Visit Clinician · Demo clinic'
+    card = patient.locator("main section").filter(has=patient.get_by_role("heading", name="Next appointment", exact=True))
+    expect(card).to_be_visible()
+    assert " ".join(card.inner_text().split()) == f"Next appointment {expected} Confirmed"
+    return appointment
+
+
 def installed_fallback(patient):
     origin = "https://healthlinc.example.test"
     start, end = origin + "/app", origin + "/intake"
     context = patient.context
     reports = []
+    before = confirmed_visit(patient)
     for action in ("keyboard", "touch"):
         print("STEP installed HealthLinc web fallback", action, flush=True)
         practice_help(patient, link=True)
@@ -809,16 +824,29 @@ def installed_fallback(patient):
         page.close()
         patient.bring_to_front()
         assert patient.url == practice_url
+        # Check that the link can be scrolled clear of a temporary bottom bar.
+        # This measures the available space, not the browser's return position.
+        clearance = link.evaluate("""async link => {
+            window.scrollTo(0, document.scrollingElement.scrollHeight);
+            await new Promise(requestAnimationFrame);
+            const box = link.getBoundingClientRect();
+            return box.top >= 6 ? Math.floor(innerHeight - box.bottom) : -1;
+        }""")
+        assert clearance >= 96 + 6
         assert patient.locator("main").inner_text() == prior_visit
+        assert confirmed_visit(patient) == before
         print("STEP original URL including practice help fragment and visit retained", flush=True)
         press(patient, "Refresh my record", touch=action == "touch")
         assert "Demo clinic" in patient.locator("main").inner_text()
         assert "Check in" in patient.locator("main").inner_text()
+        assert confirmed_visit(patient) == before
         reports.append(dict(action=action, viewport=patient.viewport_size, alias=first.status,
                             landing=last.status, signed_in=False, sign_in_offered=True,
                             form=False, no_store=True, tls="1.3", opener=False, referrer=False,
                             no_authorization=True, initial_cookie_absence_checked=action == "keyboard",
-                            static_get=True, returned=True, fragment_preserved=True, same_visit=True))
+                            static_get=True, returned=True, fragment_preserved=True,
+                            same_visit=True, confirmed_after_refresh=True, same_desk_and_visit=True,
+                            bottom_clearance=clearance))
     return reports
 
 
@@ -830,6 +858,7 @@ def visit_help(patient, *, installed=False):
     # In two-site mode only the outage is simulated. Successful launches
     # use the companion after the synthetic route has been removed.
     responses = [503] if installed else [200, 503]
+    before = confirmed_visit(patient)
 
     def fallback(route):
         request = route.request
@@ -857,12 +886,14 @@ def visit_help(patient, *, installed=False):
             patient.bring_to_front()
             assert "09:00" in patient.locator("main").inner_text()
             expect(patient.get_by_role("link", name="Call scheduling")).to_be_visible()
+            assert confirmed_visit(patient) == before
         assert seen == responses
     finally:
         patient.context.unroute(route, fallback)
     press(patient, "Refresh my record", touch=True)
     assert "Demo clinic" in patient.locator("main").inner_text()
     assert "Check in" in patient.locator("main").inner_text()
+    assert confirmed_visit(patient) == before
     result = dict(keyboard_help=True, touch=True, synthetic_destination=seen, opener=False,
                   referrer=False, current_visit_preserved=True)
     if installed:

@@ -50,7 +50,8 @@ def page_for(browser, site, identity, metrics, touch, *, fragment=""):
                         raise Held()
                     data = {k: v[0] for k, v in fields.items()}
                 with site.command() as api:
-                    screen = Screen(api, identity, guard, **PHONES)
+                    companion = "https://healthlinc.example.test/app" if identity.role == "patient" else None
+                    screen = Screen(api, identity, guard, healthlinc_url=companion, **PHONES)
                     response = screen.handle(data)
                 status = 200
             except (Held, KeyError, ValueError, TypeError):
@@ -104,6 +105,41 @@ def page_for(browser, site, identity, metrics, touch, *, fragment=""):
             thread.join()
     assert not thread.is_alive() and server.fileno() == -1
     metrics["closed"] += 1
+
+
+def check_practice_help(page, touch):
+    """A browser notification must leave room to reveal the entire last link."""
+    skip = page.get_by_role("link", name="Skip to practice help")
+    if touch:
+        skip.tap()
+    else:
+        expect(skip).to_be_focused()
+        page.keyboard.press("Enter")
+    expect(page.locator("#practice-help")).to_be_focused()
+    for label in ("Call scheduling", "Call billing", "Open HealthLinc"):
+        page.keyboard.press("Tab")
+        link = page.get_by_role("link", name=label)
+        expect(link).to_be_focused()
+        check_focus_ring(page)
+    # Model a 96px bottom bar plus the outline and a small safety margin.
+    page.wait_for_function("""() => {
+        const box = document.activeElement.getBoundingClientRect();
+        return box.height >= 44 && box.bottom + 6 <= innerHeight - 96;
+    }""")
+    page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+    page.wait_for_function("""() => {
+        const box = document.activeElement.getBoundingClientRect();
+        return box.top >= 6 && box.bottom + 6 <= innerHeight - 96;
+    }""")
+    if not touch:
+        # Return from the footer without cycling through browser chrome. Firefox
+        # may start at the active fragment again after the last page control.
+        for label in ("Call billing", "Call scheduling"):
+            page.keyboard.press("Shift+Tab")
+            expect(page.get_by_role("link", name=label)).to_be_focused()
+        page.keyboard.press("Shift+Tab")
+        expect(page.get_by_role("button", name="Refresh my record")).to_be_focused()
+        check_focus_ring(page)
 
 
 def check_visit_focus(page, *, has_task):
@@ -238,6 +274,9 @@ def check(browser, site, touch):
         click(patient, next(x for x in labels if x.startswith("Book ") and "West clinic" in x))
         status(patient, "Appointment confirmed")
         expect(patient.get_by_text("Bring your ID", exact=False)).to_be_visible()
+        check_practice_help(patient, touch)
+        click(patient, "Refresh my record")
+        expect(patient.get_by_text("Status · confirmed")).to_be_visible()
         if not touch:
             check_visit_focus(patient, has_task=True)
         download("Download calendar entry", b"SUMMARY:Appointment")

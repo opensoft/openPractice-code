@@ -129,6 +129,11 @@ class Screen:
         button{{border:0;background:#075d5e;color:white;cursor:pointer}}a{{color:#074c76}}
         .code-start{{display:none}}.code-start:target{{display:inline-block;padding:.75rem 0}}
         main>a{{display:inline-block;padding:.625rem 0}}
+        /* Keep the last action scrollable above transient browser UI, including
+           the Undo bar when a companion tab closes. Scroll padding alone adds no space. */
+        footer{{--bottom-room:calc(112px + env(safe-area-inset-bottom, 0px));padding-block-end:var(--bottom-room)}}
+        footer a{{display:inline-block;padding-block:.625rem;
+        scroll-margin-block-end:max(0px, var(--bottom-room) - min(8rem,25vh))}}
         label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
         fieldset{{min-width:0}}legend{{max-width:100%}}small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
         </style><body><header><small>OPENPRACTICE · SYNTHETIC ONLY</small>{self.account_controls()}</header>

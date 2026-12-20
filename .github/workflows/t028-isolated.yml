@@ -1,0 +1,105 @@
+name: T028 isolated patient and guest review
+run-name: T028 isolated review of code f395e37 and spec f33ae15
+
+on:
+  push:
+    branches: ['review/t028-isolated-portal']
+
+permissions:
+  contents: read
+
+jobs:
+  paired-checks:
+    name: Patient and guest checks on the two reviewed commits
+    if: github.repository == 'opensoft/openPractice-code' && github.ref == 'refs/heads/review/t028-isolated-portal'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    environment:
+      name: openpractice-t028-isolated
+      deployment: false
+    env:
+      OPENSPEC_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
+      PYTHONPATH: src
+      PYTHONOPTIMIZE: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: f395e37c37b36f04a361a4382d242acbfbf358e4
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openPractice-spec
+          ref: f33ae15ba3d04de8ccf57e3e6549bf7c2cb625a7
+          path: .t028-spec
+          persist-credentials: false
+      - name: Verify immutable code and specification checkouts
+        run: |
+          test "$(git rev-parse HEAD)" = 'f395e37c37b36f04a361a4382d242acbfbf358e4'
+          test "$(git -C .t028-spec rev-parse HEAD)" = 'f33ae15ba3d04de8ccf57e3e6549bf7c2cb625a7'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Run strict specification and governance checks
+        working-directory: .t028-spec
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        id: portal-python
+        with:
+          python-version: '3.10'
+          update-environment: false
+      - name: Run the isolated portal contract suite
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/portal-tests"
+          python="$RUNNER_TEMP/portal-tests/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -v
+          "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
+          "$python" -m unittest discover -s tests/registry -p 'test_audit.py' -v
+      - name: Test the portal, group scheduling and rounds on Python 3.10
+        env:
+          PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
+        run: |
+          "$PORTAL_PYTHON" --version
+          "$PORTAL_PYTHON" -m venv "$RUNNER_TEMP/portal-tests-310"
+          python="$RUNNER_TEMP/portal-tests-310/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/portal-py310-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
+          "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
+          "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
+      - name: Test and build the Flutter browser fixture
+        run: |
+          lock=deploy/registry/runtime-lock.yml
+          version=$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' "$lock")
+          expected=$(awk '$1 == "commit:" {print $2}' "$lock")
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" remote add origin https://github.com/flutter/flutter.git
+          git -C "$sdk" fetch --depth=1 origin "refs/tags/$version:refs/tags/$version"
+          git -C "$sdk" checkout --detach "refs/tags/$version"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$expected"
+          cd apps/patient_portal
+          "$sdk/bin/flutter" pub get --enforce-lockfile
+          "$sdk/bin/flutter" analyze --no-pub
+          "$sdk/bin/flutter" test --no-pub
+          "$sdk/bin/flutter" build web --release --no-pub --no-web-resources-cdn --target tool/browser_fixture.dart
+      - name: Test staff invitation access, delivery and revocation
+        working-directory: apps/registry_staff
+        run: |
+          "$RUNNER_TEMP/flutter/bin/flutter" pub get --enforce-lockfile
+          "$RUNNER_TEMP/flutter/bin/flutter" test --no-pub test/portal_invitation_test.dart
+      - name: Verify Flutter visit tools and rounds in Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/portal-browser"
+          python="$RUNNER_TEMP/portal-browser/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
+          "$python" -m playwright install --with-deps chromium firefox
+          "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web
+          "$python" apps/rounds_lab/browser_check.py
+      - name: Test patient and guest journeys with keyboard and touch in Chromium and Firefox
+        run: '"$RUNNER_TEMP/portal-browser/bin/python" tests/patient_portal/browser_acceptance.py'

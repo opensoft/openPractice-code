@@ -298,6 +298,8 @@ def guest_only(browser, site, touch):
     site.call("issue", STAFF, "a", "payment", "a1")
 
     def enter_code(page, kind, code):
+        expect(page).to_have_title("Enter a visit or payment code · Skip to practice help with the first link · Synthetic only")
+        expect(page.get_by_role("heading", name="Enter a visit or payment code", exact=True)).to_be_visible()
         field = page.get_by_role("textbox", name=kind.title() + " link code", exact=True)
         start = page.locator("a.code-start:target")
         expect(start).to_have_attribute("id", kind + "-code")

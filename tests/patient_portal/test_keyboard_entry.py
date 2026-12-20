@@ -111,11 +111,23 @@ class KeyboardEntry(TestCase):
     def test_title_announces_help_when_focus_is_silent(self):
         for context in (self.guest, Context("patient", identity=ALICE), Context("staff", actor=STAFF)):
             page = self.page(context=context)
-            self.assertEqual(page.title, [
-                "Practice visits · Skip to practice help with the first link · Synthetic only"
-            ])
+            topic = "Enter a visit or payment code" if context is self.guest else "Practice visits"
+            self.assertEqual(page.title, [topic + " · Skip to practice help with the first link · Synthetic only"])
             self.assertEqual(page.links[0], "#practice-help")
             self.assertEqual(page.focus, [("a", "#practice-help")])
+
+    def test_guest_entry_title_and_heading_do_not_reveal_the_current_task(self):
+        title = "Enter a visit or payment code"
+        expected = [title + " · Skip to practice help with the first link · Synthetic only"]
+        for kind in ("", "visit", "payment"):
+            with self.subTest(kind=kind):
+                ctx = Context("guest", kind=kind, guest="code-to-keep-private" if kind else "")
+                markup = Screen(None, ctx, "test", **PHONES).handle({})
+                self.assertEqual(Page(markup).title, expected)
+                self.assertIn(f"<h1>{title}</h1>", markup)
+                self.assertNotIn("code-to-keep-private", markup)
+        status = Page(Screen(None, self.guest, "test", **PHONES).page("", "Request unavailable"))
+        self.assertEqual(status.title, ["Practice visits · Skip to practice help with the first link · Synthetic only"])
 
     def test_entry_link_goes_to_practice_help(self):
         for context in (self.guest, Context("patient", identity=ALICE, signed_in=True)):

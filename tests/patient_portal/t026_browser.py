@@ -1079,6 +1079,8 @@ def open_guest_message(browser, kind, delivery, *, mobile=False):
     if link:
         assert link == ROUTE + "#" + kind + "-code" and code not in link
     page = session(browser, mobile=mobile, guest_link=link)
+    expect(page).to_have_title("Enter a visit or payment code · Skip to practice help with the first link · Synthetic only")
+    expect(page.get_by_role("heading", name="Enter a visit or payment code", exact=True)).to_be_visible()
     field = page.get_by_label(kind.title() + " link code", exact=True)
     if link:
         start = page.locator("a.code-start:target")

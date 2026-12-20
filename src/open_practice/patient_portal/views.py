@@ -104,11 +104,14 @@ class Screen:
                   + f'<span id="{target}-next" hidden>Next button, {text(action)}</span>')
         return self.form(action, kind, fields=fields)
 
-    def page(self, content, status=""):
+    def page(self, content, status="", *, guest_entry=False):
+        # A screen reader may announce the document title before the fragment
+        # link. Both paths use one public title, even with a resumable task.
+        topic = "Enter a visit or payment code" if guest_entry else "Practice visits"
         app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
         return f"""<!doctype html><html lang="en"><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>Practice visits · Skip to practice help with the first link · Synthetic only</title>
+        <title>{topic} · Skip to practice help with the first link · Synthetic only</title>
         <style>
         html{{scroll-padding-block:min(8rem,25vh)}}
         body{{margin:0 auto;max-width:44rem;padding:1rem;font:1rem/1.5 system-ui;color:#152c3d;
@@ -121,7 +124,7 @@ class Screen:
         label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
         fieldset{{min-width:0}}legend{{max-width:100%}}small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
         </style><body><small>OPENPRACTICE · SYNTHETIC ONLY</small>
-        <main><h1>Practice visits</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
+        <main><h1>{topic}</h1><div id="notice" role="status" aria-live="polite">{text(status)}</div>
         <a href="#practice-help" autofocus aria-describedby="notice">Skip to practice help</a>
         {content}</main><footer id="practice-help" tabindex="-1"><h2>Practice help</h2>
         <p>{self.scheduling or "The scheduling phone number is unavailable."}</p>
@@ -416,7 +419,8 @@ class Screen:
             resume = self.form("Resume previous task", "refresh", generation=ctx.generation) if ctx.guest else ""
             return self.page("<p>Enter the code from your message. No account is needed.</p>"
                              + self.guest_form("visit", "See arrival instructions")
-                             + self.guest_form("payment", "View permitted amount") + resume)
+                             + self.guest_form("payment", "View permitted amount") + resume,
+                             guest_entry=True)
         require(ctx.guest)
         result = ""
         if op in ("ack", "checkout", "refresh"):

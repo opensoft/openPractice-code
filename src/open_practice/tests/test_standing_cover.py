@@ -16,6 +16,9 @@ DAY = date(2027, 1, 4)
 ADMITTED = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
 PUBLISHED = Segment(DAY, "original", 30, confirmed=True, start=540)
 COVER = replace(PUBLISHED, provider="substitute")
+EARLY = replace(COVER, minutes=15)
+LATE = replace(COVER, provider="backup", start=555, minutes=15)
+SPLIT = (EARLY, LATE)
 
 
 class StandingCoverTests(TestCase):
@@ -33,7 +36,9 @@ class StandingCoverTests(TestCase):
         self.book = CoverBook(authorize=self.authorize)
 
     def authorize(self, actor, action, originals, segment):
-        return (actor, action) in self.grants and originals == self.originals and segment.day == DAY
+        windows = segment if isinstance(segment, tuple) else (segment,)
+        return ((actor, action) in self.grants and originals == self.originals
+                and all(window.day == DAY for window in windows))
 
     def propose(self, segment=COVER, key="callout"):
         return self.book.propose("practice", self.originals, segment, key)
@@ -183,3 +188,102 @@ class StandingCoverTests(TestCase):
         self.assertEqual(self.book.history, (final,))
         self.assertEqual(final.decided_by, "facility")
         self.assertIn(final.status, ("accepted", "declined"))
+
+    def test_one_handoff_preserves_all_original_times_and_checks_the_entire_plan(self):
+        calls = []
+
+        def authorize(actor, action, originals, segment):
+            calls.append((action, originals, segment))
+            return self.authorize(actor, action, originals, segment)
+
+        first, second = self.originals
+        self.originals = (
+            first, second,
+            replace(first, need=replace(first.need, patient="A3"), start=570, end=585),
+            replace(second, need=replace(second.need, patient="A4"), start=585, end=600),
+        )
+        late = replace(COVER, provider="backup", start=570)
+        plan = (COVER, COVER, late, late)
+        book = CoverBook(authorize=authorize)
+        offer = book.propose("practice", self.originals, plan, "share")
+        self.assertEqual(book.propose("practice", self.originals, plan, "share"), offer)
+        accepted = book.respond("facility", offer.reference, "accept")
+        self.assertEqual(accepted.originals, self.originals)
+        self.assertEqual(accepted.segment, plan)
+        self.assertEqual((accepted.status, accepted.decided_by), ("accepted", "facility"))
+        self.assertEqual(book.respond("facility", offer.reference, "accept"), accepted)
+        self.assertEqual(book.history, (accepted,))
+        self.assertEqual({a for a, _, _ in calls}, {"propose", "accept"})
+        self.assertTrue(all((visits, segments) == (self.originals, plan) for _, visits, segments in calls))
+
+    def test_split_must_cover_each_visit_in_full_without_overlap_or_reordering(self):
+        alternate = replace(COVER, provider="backup")
+        for invalid in (
+            (), (EARLY,), (EARLY, LATE, LATE), [EARLY, LATE], (EARLY, None),
+            (EARLY, replace(LATE, confirmed=False)), (replace(EARLY, confirmed=False), LATE),
+            (replace(EARLY, minutes=14), LATE), (EARLY, replace(LATE, start=556)),
+            (replace(EARLY, provider="original"), LATE), (LATE, EARLY), (COVER, COVER),
+            (EARLY, replace(LATE, provider=EARLY.provider)),
+        ):
+            with self.assertRaises(ValueError):
+                self.propose(invalid)
+        first, second = self.originals
+        mixed_day = DAY + timedelta(days=1)
+        other_day = replace(second, need=replace(second.need, day=mixed_day))
+        for visits, plan in (
+            ((second, first), (alternate, COVER)),
+            ((first, replace(second, start=554, end=569)), (COVER, alternate)),
+            ((first, other_day), (EARLY, replace(LATE, day=mixed_day))),
+            ((first, replace(second, need=replace(second.need, provider="original"))), SPLIT),
+        ):
+            with self.assertRaises(ValueError):
+                self.book.propose("practice", visits, plan, "invalid")
+        self.assertEqual(self.book.history, ())
+
+    def test_reject_multiple_handoffs_three_providers_or_changed_terms_within_a_run(self):
+        first = self.originals[0]
+        last = replace(first, need=replace(first.need, patient="A3"), start=570, end=585)
+        visits = (*self.originals, last)
+        wide = replace(COVER, minutes=45)
+        other = replace(wide, provider="backup")
+        for plan in ((wide, other, wide), (wide, other, replace(wide, provider="third")),
+                     (EARLY, wide, other), (wide, LATE, other)):
+            with self.assertRaises(ValueError):
+                self.book.propose("practice", visits, plan, "invalid")
+        self.assertIsNone(self.book.current)
+
+    def test_decline_allows_switching_between_split_and_single_without_stale_decisions(self):
+        first = self.propose(SPLIT)
+        with self.assertRaises(ValueError):
+            self.propose(COVER)
+        rejected = self.book.respond("facility", first.reference, "decline")
+        single = self.propose(COVER, "single")
+        with self.assertRaises(PermissionError):
+            self.book.respond("facility", first.reference, "accept")
+        declined = self.book.respond("facility", single.reference, "decline")
+        fresh = self.propose(SPLIT, "again")
+        self.assertEqual(self.book.history, (rejected, declined, fresh))
+        self.assertEqual(self.propose(SPLIT), rejected)
+
+    def test_stale_decision_or_revoked_grant_cannot_accept_part_of_a_split(self):
+        proposal = self.propose(SPLIT)
+        with self.assertRaises(PermissionError):
+            self.book.respond("facility", proposal.reference, "accept", current=lambda: False)
+        self.grants.remove(("facility", "accept"))
+        with self.assertRaises(PermissionError):
+            self.book.respond("facility", proposal.reference, "accept")
+        self.assertEqual(self.book.history, (proposal,))
+        self.grants.add(("facility", "accept"))
+        accepted = self.book.respond("facility", proposal.reference, "accept")
+        with self.assertRaises(PermissionError):
+            self.book.respond("facility", proposal.reference, "accept", current=lambda: False)
+        self.assertEqual(self.book.history, (accepted,))
+
+    def test_concurrent_split_retries_and_opposite_decisions_apply_to_the_whole_offer(self):
+        first, replay = self.race(lambda key: self.propose(SPLIT, key), ("share", "share"))
+        self.assertEqual(first, replay)
+        final, = self.race(lambda action: self.book.respond("facility", first.reference, action),
+                           ("accept", "decline"))
+        self.assertEqual(self.book.history, (final,))
+        self.assertEqual(final.segment, SPLIT)
+        self.assertEqual(final.originals, self.standing.bookings)

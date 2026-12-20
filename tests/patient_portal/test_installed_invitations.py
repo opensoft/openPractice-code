@@ -1,5 +1,6 @@
 """Installed fixture adapters against the isolated portal transaction and synthetic data."""
 
+from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 from itertools import product
 from pathlib import Path
@@ -11,7 +12,8 @@ from unittest.mock import Mock, patch
 import open_practice
 from open_practice.patient_portal.workflows import Held, digest, opaque
 from open_practice.registry import patients, transport
-from open_practice.registry.context import RegistryAccessDenied
+from open_practice.registry.context import RegistryAccessDenied, RegistryActor
+from open_practice.registry.transport import ApiFault
 from synthetic_site import STAFF, Site
 
 
@@ -20,6 +22,10 @@ def load(name):
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def acting(actor, practice="A", office="west"):
+    return RegistryActor(actor, actor + "-party", "staff", practice, office)
 
 
 class InstalledInvitations(TestCase):
@@ -31,13 +37,15 @@ class InstalledInvitations(TestCase):
             side_effect=lambda practice, key: dict(active=True, practice_id=practice, office_id="west", patient_id=key),
         ))
         fixture = Mock(A="A", OFF="west", STAFF=STAFF, patients=self.people, pid="a")
-        fixture.actor.return_value = SimpleNamespace(roster_id=STAFF)
+        fixture.actor.return_value = acting(STAFF)
+        fixture.bench.ROLE = "staff"
         fixture.db.commit.side_effect = self.db.commit
         frappe = Mock()
         frappe.session.user = fixture.bench.REGISTRAR = "registrar"
         frappe.whitelist.side_effect = lambda **kw: lambda fn: fn
         frappe.db.sql.side_effect = self.sql
         api = Mock(ApiFault=transport.ApiFault, opaque_id=transport.opaque_id, closed_fields=transport.closed_fields)
+        api.authorize_request.return_value = fixture.actor.return_value
         with patch.dict("sys.modules", {
             "frappe": frappe, "installed_recovery": fixture, "t026_store": SimpleNamespace(Connection=object),
             "cryptography.fernet": SimpleNamespace(Fernet=Mock(), InvalidToken=ValueError),
@@ -78,7 +86,8 @@ class InstalledInvitations(TestCase):
         return self.request("dispatch", confirmed, patient)
 
     def test_status_uses_one_read_and_scheduling_denial_preserves_assistance(self):
-        with patch.object(self.app, "invitation_state", wraps=self.app.invitation_state) as read:
+        operation = self.app.registry_invitations
+        with patch.object(operation, "invitation_state", wraps=operation.invitation_state) as read:
             self.assertEqual(self.request("status")["state"], "none")
             read.assert_called_once()
         self.app.resolve_staff_actor.side_effect = RegistryAccessDenied
@@ -117,9 +126,7 @@ class InstalledInvitations(TestCase):
         self.app.prepared.reset_mock()
         self.app.audit.commit_and_anchor.reset_mock()
         self.app.fixture.actor.side_effect = error
-        self.app.resolve_staff_actor.return_value = SimpleNamespace(
-            roster_id=STAFF, role=self.app.fixture.bench.ROLE, practice_id="A", office_id="west",
-        )
+        self.app.resolve_staff_actor.return_value = acting(STAFF)
         self.app.audit.commit_and_anchor.side_effect = lambda practice: self.db.commit()
 
     def test_withdrawn_communication_stops_only_the_current_confirmation(self):
@@ -155,10 +162,10 @@ class InstalledInvitations(TestCase):
             self.assertEqual(failure.exception.status, 404)
 
         denied(other)
-        with patch.object(self.app.resolve_staff_actor.return_value, "role", "other"):
-            denied(current)
-        with patch.object(self.app.resolve_staff_actor.return_value, "roster_id", "other"):
-            denied(current)
+        for field in ("role", "roster_id", "party_id"):
+            different = replace(acting(STAFF), **{field: "other"})
+            with patch.object(self.app, "resolve_staff_actor", return_value=different):
+                denied(current)
         self.app.audit.commit_and_anchor.assert_not_called()
         denied(current)
         denied(current)
@@ -266,3 +273,88 @@ class InstalledInvitations(TestCase):
         self.dispatch()
         self.site.now += 86400
         self.assertIsNone(self.control.take_handoff("a"))
+
+    def test_second_registrar_uses_live_grants_and_their_own_audit_identity(self):
+        user, roster = "second-registrar", "other-west"
+        self.app.frappe.session.user = user
+        self.app.v1.authorize_request.return_value = self.app.fixture.actor.return_value = acting(roster)
+        with self.assertRaises(ApiFault) as denied:
+            self.request("status")
+        self.assertEqual(denied.exception.status, 404)
+        self.site.change("INSERT INTO grants VALUES('other-west','A','west','invite')")
+        preview = self.request("preview", self.request("status"))
+        self.assertEqual(preview["masked"], "s***@example.invalid")
+        self.assertFalse(preview["revoke"])
+        self.app.prepared.assert_called_with(acting(roster), "invitation", ["a"])
+        self.app.retain = Mock()
+        self.request("dispatch", self.request("confirm", preview))
+        self.app.retain.assert_called_once()
+        self.assertEqual(self.app.retain.call_args.args[:2], ("email", "shared@example.invalid"))
+        events = self.db.execute("SELECT actor,outcome FROM audit WHERE action='email' ORDER BY rowid")
+        self.assertEqual([tuple(r) for r in events], [(roster, s) for s in ("preview", "confirmed", "sent")])
+        self.site.change("DELETE FROM grants WHERE actor='other-west' AND capability='invite'")
+        with self.assertRaises(ApiFault) as withdrawn:
+            self.request("status")
+        self.assertEqual(withdrawn.exception.status, 404)
+        self.app.retain.assert_called_once()
+
+    def test_one_issuer_cannot_continue_another_issuers_confirmation(self):
+        self.site.change("INSERT INTO grants VALUES('other-west','A','west','invite')")
+        self.app.retain = Mock()
+        preview = self.request("preview", self.request("status"))
+        self.app.frappe.session.user = "other"
+        self.app.v1.authorize_request.return_value = self.app.fixture.actor.return_value = acting("other-west")
+        status = self.request("status")
+        self.assertEqual(status["state"], "preview")
+        self.assertNotEqual(status["revision"], preview["revision"])
+        for current, code in [(preview, 409), (status, 404)]:
+            with self.assertRaises(ApiFault) as failure:
+                self.request("confirm", current)
+            self.assertEqual(failure.exception.status, code)
+        self.app.retain.assert_not_called()
+        self.app.frappe.session.user = "registrar"
+        self.app.v1.authorize_request.return_value = self.app.fixture.actor.return_value = acting(STAFF)
+        self.assertEqual(self.request("confirm", preview)["state"], "confirmed")
+
+    def test_reader_and_communication_grants_must_resolve_to_same_human(self):
+        self.app.v1.authorize_request.return_value = acting("other-west")
+        with self.assertRaises(ApiFault) as mismatch:
+            self.request("status")
+        self.assertEqual(mismatch.exception.status, 404)
+        self.app.prepared.assert_not_called()
+
+    def test_request_is_bound_to_selected_office_even_for_multi_office_issuer(self):
+        from open_practice.patient_portal.registry_invitations import InvitationRequest
+
+        self.site.change("INSERT INTO grants VALUES(?,'A','east','invite')", STAFF)
+        self.site.change("INSERT INTO grants VALUES(?,'B','west','invite')", STAFF)
+        for practice, office, patient, allowed in [
+            ("A", "west", "a", True), ("A", "east", "d", True), ("B", "west", "c", True),
+            ("A", "east", "a", False), ("A", "west", "c", False), ("B", "west", "a", False),
+        ]:
+            with self.subTest(practice=practice, office=office, patient=patient):
+                actor = acting(STAFF, practice, office)
+                request = InvitationRequest.parse(dict(
+                    practice_id=practice, office_id=office, patient_id=patient, action="status",
+                ), practice)
+                report = Mock()
+                portal = self.app.Portal(self.db, self.app.portal_time, Mock(), registry_email=self.site.registry_email)
+                if allowed:
+                    answer = request.execute(portal, actor, lambda: actor, report)
+                    self.assertEqual(answer["state"], "none")
+                    report.assert_called_once_with(actor, "invitation", [patient])
+                else:
+                    with self.assertRaises(ApiFault) as held:
+                        request.execute(portal, actor, lambda: actor, report)
+                    self.assertEqual(held.exception.status, 404)
+                    report.assert_not_called()
+
+    def test_registry_operation_rejects_conflicting_practice_and_extra_fields(self):
+        from open_practice.patient_portal.registry_invitations import InvitationRequest
+
+        request = dict(practice_id="A", office_id="west", patient_id="a", action="status")
+        for change in (dict(practice_id="B"), dict(action="unknown"), dict(actor="reader"),
+                       dict(action="dispatch"), dict(revision="unexpected")):
+            with self.subTest(change=change), self.assertRaises(ApiFault) as error:
+                InvitationRequest.parse(request | change, "A")
+            self.assertEqual(error.exception.status, 400)

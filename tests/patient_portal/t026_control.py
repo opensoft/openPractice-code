@@ -225,7 +225,10 @@ def audit_counts(rows, state):
             assert row["action"] in ("email", "identity", "access", "document")
         assert type(row["at"]) is int and state["started"] <= row["at"] <= now
         actor = row["actor"]
-        if actor == f.STAFF:
+        if state["household"] and actor == f.bench.RACE_BINDING:
+            assert row["patient"] == f.other and row["action"] == "email"
+            actor = "staff"
+        elif actor == f.STAFF:
             actor = "staff"
         else:
             assert actor in ("patient", "guest", "schedule", "processor")
@@ -285,6 +288,10 @@ def verified_disclosures(state, business):
             expected = ["north"]
         elif role == "portal_guest":
             assert actor in links and action == "portal_guest_" + links[actor]
+        elif state["household"] and action == "portal_invitation" and event["subjects"] == [f.other]:
+            assert role == f.bench.ROLE and actor in (f.STAFF, f.bench.RACE_BINDING)
+            expected = [f.other]
+            second["issuer" if actor == f.bench.RACE_BINDING else "observer"] += 1
         else:
             assert (actor, role) == (f.STAFF, f.bench.ROLE)
             assert action in ("portal_staff_list", "portal_staff_detail", "portal_invitation")
@@ -316,7 +323,9 @@ def snapshot(state):
     assert not any(marker in repr(audit) for marker in
                    (f.EMAIL, f.SMS, app.PATIENT, app.SHARED, "test-person", "second-person"))
     attempts = [row for row in audit if row["action"] in ("email", "assisted")]
-    assert all(row["actor"] == f.STAFF and row["at"] > 0 for row in attempts)
+    for row in attempts:
+        expected = f.bench.RACE_BINDING if state["household"] and row["patient"] == f.other else f.STAFF
+        assert row["actor"] == expected and row["at"] > 0
     result = {table: f.count(table) for table in
               ("visits", "cancellations", "checkout", "paid", "documents", "acknowledgments", "access", "pending")}
     rows = frappe.db.sql("""
@@ -369,6 +378,9 @@ def snapshot(state):
             for outcome in ("preview", "confirmed", "sent", "stopped")} for channel in ("email", "assisted")},
         rows=len(audit), audit_counts=audit_counts(audit, state),
     )
+    if state["household"]:
+        result["second_issuer"] = dict(Counter(row["outcome"] for row in attempts
+                                                if row["actor"] == f.bench.RACE_BINDING))
     if state["household"] and result["access"] == 2:
         assert {row["patient"] for row in audit if row["actor"] == f.STAFF and row["action"] == "identity"
                 and row["outcome"] == "verified"} == {f.pid, f.other}
@@ -570,6 +582,22 @@ def control(action, state):
         return get_expiry_in_seconds()
     if state["claim"] and action in ("claim-hold", "claim-final", "claim-freeze", "claim-readback"):
         return claim_control(action, state)
+    if state["household"] and action in ("grant-issuer", "withdraw-issuer"):
+        # Patient read and guarantor verification alone give no invitation authority.
+        f.db.lock()
+        binding = f.bench.RACE_BINDING
+        if action == "grant-issuer":
+            f.bench.insert_fixture(frappe, "Registry Staff Grant", "t026-second-communication",
+                                   roster_binding=binding, role=f.bench.ROLE,
+                                   capability=f.privacy.RESOLVE_CAPABILITY, office=f.OFF, active=1)
+            f.db.execute("INSERT INTO grants VALUES(?,?,?,'invite')", (binding, f.A, f.OFF))
+        else:
+            changed = f.db.execute("DELETE FROM grants WHERE actor=? AND practice=? AND office=? "
+                                   "AND capability='invite'", (binding, f.A, f.OFF))
+            assert changed.rowcount == 1
+            frappe.db.set_value("Registry Staff Grant", "t026-second-communication", "active", 0)
+        f.db.commit()
+        return True
     if action in ("grant-facility", "withdraw-facility"):
         from open_practice import _t026_oidc
 

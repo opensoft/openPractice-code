@@ -1,0 +1,115 @@
+"""Registry invitation actions shared by staff search and detail. No HTTP routes."""
+
+from dataclasses import dataclass
+import json
+from typing import Callable
+
+from ..registry.context import RegistryAccessDenied, RegistryActor
+from ..registry.transport import ApiFault, closed_fields, opaque_id
+from .workflows import Held, InvitationUnavailable, Portal, digest, require
+
+
+def invitation_state(api, actor, patient):
+    latest = api.sql("SELECT id,state,expires FROM invites WHERE patient=? ORDER BY rowid DESC LIMIT 1",
+                     patient).fetchone()
+    state = latest["state"] if latest else "none"
+    if state in ("sent", "preview", "confirmed") and latest["expires"] <= api.now:
+        state = "expired"
+    key = latest["id"] if latest else None
+    revision = digest(json.dumps([actor, patient, key, state]))
+    return key, state, revision
+
+
+def stop_unavailable_invitation(api, staff, patient, action, revision):
+    """Retire only the issuer's displayed attempt. Withhold patient and status data."""
+    expected = {"confirm": "preview", "dispatch": "confirmed"}.get(action)
+    require(expected)
+    api.one("SELECT 1 FROM people p JOIN grants g ON g.practice=p.practice AND g.office=p.office "
+            "WHERE p.id=? AND p.practice=? AND p.office=? AND g.actor=? AND g.capability='invite'",
+            patient, staff.practice_id, staff.office_id, staff.roster_id)
+    key, state, current = invitation_state(api, staff.roster_id, patient)
+    require(key and state == expected and revision == current)
+    changed = api.sql("UPDATE invites SET state='stopped',secret=NULL "
+                      "WHERE id=? AND actor=? AND patient=? AND state=?", key, staff.roster_id, patient, expected)
+    require(changed.rowcount == 1)
+    # The installed trigger records the stop. Raising here would roll it back.
+    return {"available": False}
+
+
+@dataclass(frozen=True, slots=True)
+class InvitationRequest:
+    practice: str
+    office: str
+    patient: str
+    action: str
+    revision: str | None
+
+    @classmethod
+    def parse(cls, payload: dict, practice: str):
+        fields = {"practice_id", "patient_id", "office_id", "action"}
+        action = payload.get("action")
+        if action != "status":
+            fields.add("revision")
+        closed_fields(payload, fields)
+        if (opaque_id(payload["practice_id"]) != practice
+                or action not in ("status", "preview", "assist", "confirm", "dispatch", "revoke")):
+            raise ApiFault(400, "invalid_request")
+        return cls(practice, opaque_id(payload["office_id"]), opaque_id(payload["patient_id"]),
+                   action, payload.get("revision"))
+
+    def execute(self, portal: Portal, reader: RegistryActor, authorize: Callable[[], RegistryActor],
+                prepared: Callable[[RegistryActor, str, list[str]], None]):
+        """Run under the host's practice lock. The registry owns commit and audit anchoring."""
+        try:
+            require(reader.practice_id == self.practice and reader.office_id == self.office)
+            try:
+                with portal.command() as api:
+                    require(authorize() == reader)
+                    try:
+                        patient = api.staff(reader.roster_id, self.patient, "invite")
+                        require(patient["enabled"])
+                    except Held:
+                        return stop_unavailable_invitation(api, reader, self.patient, self.action, self.revision)
+                    require((patient["practice"], patient["office"]) == (self.practice, self.office))
+                    current = invitation_state(api, reader.roster_id, self.patient)
+                    masked = None
+                    if self.action != "status":
+                        masked = self._apply(api, reader.roster_id, current)
+                        current = invitation_state(api, reader.roster_id, self.patient)
+                    require(authorize() == reader)
+                    return self._result(api, reader, prepared, current, masked)
+            except InvitationUnavailable:
+                # Delivery failure rolled back the prepared response. Report the terminal stop.
+                require(authorize() == reader)
+                current = invitation_state(api, reader.roster_id, self.patient)
+                return self._result(api, reader, prepared, current, None)
+        except (Held, RegistryAccessDenied):
+            raise ApiFault(404, "not_found") from None
+
+    def _apply(self, api, actor, current):
+        key, state, revision = current
+        if self.revision != revision:
+            raise ApiFault(409, "stale_revision")
+        if self.action in ("preview", "assist"):
+            _, outcome, label = api.preview(actor, self.patient, assisted=self.action == "assist")
+            return label if outcome == "preview" else None
+        if self.action in ("confirm", "dispatch"):
+            require(key and state == ("preview" if self.action == "confirm" else "confirmed"))
+            api.advance(actor, key, dispatch=self.action == "dispatch")
+        elif self.action == "revoke":
+            api.revoke_invitation(actor, self.patient, key)
+        return None
+
+    def _result(self, api, staff, prepared, current, masked):
+        _, state, revision = current
+        active = state in ("sent", "preview", "confirmed")
+        held = state == "stopped" and self.action in ("preview", "confirm", "dispatch")
+        permissions = {row["capability"] for row in api.sql(
+            "SELECT capability FROM grants WHERE actor=? AND practice=? AND office=?",
+            staff.roster_id, self.practice, self.office)}
+        confirmed = self.action == "confirm" and state == "confirmed"
+        prepared(staff, "invitation", [self.patient])
+        return dict(available=True, state=state, revision=revision, masked=masked,
+                    confirmed=confirmed, held=held, assist=held and "assist" in permissions,
+                    revoke=active and "revoke" in permissions,
+                    replace=active and not masked and not confirmed)

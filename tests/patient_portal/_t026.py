@@ -13,12 +13,13 @@ from werkzeug.wrappers import Response
 
 import installed_recovery as fixture
 import t026_store
+from open_practice.patient_portal import registry_invitations
 from open_practice.patient_portal.registry_email import RegistryContacts
 from open_practice.patient_portal.registry_sessions import Publication, RegistrySchedule
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.patient_portal.views import Context, Screen
 from open_practice.patient_portal.identity import Keycloak
-from open_practice.patient_portal.workflows import Held, InvitationUnavailable, Portal, digest, opaque, require
+from open_practice.patient_portal.workflows import Held, Portal, digest, opaque, require
 from open_practice.registry import audit, patients
 from open_practice.registry.api import v1
 from open_practice.registry.context import RegistryAccessDenied
@@ -245,7 +246,7 @@ def facility_screen(api, identity):
     return Screen(None, Context("guest"), "", **practice_phones()).page(body)
 
 
-def scope(api, *, fields=None, payload=None):
+def scope(api, *, fields=None):
     user = frappe.session.user
     principal = None
     if user != "Guest" and frappe.conf.get("t026_keycloak") == 1:
@@ -254,15 +255,15 @@ def scope(api, *, fields=None, payload=None):
         principal = _t026_oidc.principal(user)
         api.keycloak = _t026_oidc.IDP
         if user == _t026_oidc.FACILITY:
-            require(frappe.request.method == "GET" and payload is None and not fields)
+            require(frappe.request.method == "GET" and not fields)
             return Context("facility", identity=principal)
     if user == fixture.bench.REGISTRAR:
         try:
             staff = fixture.actor()
         except (RegistryAccessDenied, TimeoutError, ConnectionError):
-            action = payload["action"] if payload else (fields or {}).get("op")
+            action = (fields or {}).get("op")
             if action in ("confirm", "dispatch"):
-                stop_withdrawn_attempt(api, action, fields=fields, payload=payload)
+                stop_withdrawn_attempt(api, action, fields=fields)
             raise RegistryAccessDenied() from None
         require(staff.roster_id == fixture.STAFF)
         return Context("staff", actor=staff.roster_id)
@@ -384,121 +385,58 @@ class RegistryInvitationConnection(t026_store.Connection):
         pass
 
 
-def invitation_state(api, actor, patient):
-    latest = api.sql("SELECT id,state,expires FROM invites WHERE patient=? ORDER BY rowid DESC LIMIT 1",
-                     patient).fetchone()
-    state = latest["state"] if latest else "none"
-    if state in ("sent", "preview", "confirmed") and latest["expires"] <= api.now:
-        state = "expired"
-    key = latest["id"] if latest else None
-    revision = digest(json.dumps([actor, patient, key, state]))
-    return key, state, revision
-
-
-def stop_unavailable_invitation(api, actor, patient, action, revision):
-    """Retire only the issuer's displayed attempt. Withhold patient and status data."""
-    expected = {"confirm": "preview", "dispatch": "confirmed"}.get(action)
-    require(expected)
-    api.one("SELECT 1 FROM people p JOIN grants g ON g.practice=p.practice AND g.office=p.office "
-            "WHERE p.id=? AND p.practice=? AND p.office=? AND g.actor=? AND g.capability='invite'",
-            patient, fixture.A, fixture.OFF, actor)
-    key, state, current = invitation_state(api, actor, patient)
-    require(key and state == expected and revision == current)
-    changed = api.sql("UPDATE invites SET state='stopped',secret=NULL "
-                      "WHERE id=? AND actor=? AND patient=? AND state=?", key, actor, patient, expected)
-    require(changed.rowcount == 1)
-    # The installed trigger records the stop. Raising here would roll it back.
-    return {"available": False}
-
-
-def stop_withdrawn_attempt(api, action, *, fields, payload):
+def stop_withdrawn_attempt(api, action, *, fields=None, request=None, reader=None):
     """A withdrawn communication grant permits no disclosure or delivery."""
-    # Scope already matched the registrar session. Require the same named
-    # office role independently before retiring its own displayed attempt.
+    # Resolve the current office reader again before retiring their own attempt.
     staff = resolve_staff_actor(frappe.session.user, practice_id=fixture.A, office_id=fixture.OFF,
                                 capability="patient.read", for_update=True)
-    require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
-            == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
-    if payload is not None:
-        # The registry transport already checked the office and closed field set.
-        patient, revision = payload["patient_id"], payload["revision"]
+    if request is not None:
+        require(staff == reader)
+        patient, revision = request.patient, request.revision
     else:
+        require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
+                == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
         # A denied screen request has not reached Screen.handle's guard yet.
         require(frappe.request.method == "POST" and fields.get("key"))
         _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
         require(fields["guard"] == guard)
         patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=?",
                           fields["key"], staff.roster_id)["patient"]
-        key, _, revision = invitation_state(api, staff.roster_id, patient)
+        key, _, revision = registry_invitations.invitation_state(api, staff.roster_id, patient)
         require(key == fields["key"])
     api.staff(staff.roster_id, patient, "invite")
-    stop_unavailable_invitation(api, staff.roster_id, patient, action, revision)
+    registry_invitations.stop_unavailable_invitation(api, staff, patient, action, revision)
     # The only write so far is the terminal stop and its audit trigger. Anchor
     # it before both entry points roll back the rejected request.
     audit.commit_and_anchor(fixture.A)
 
 
-def invitation_result(api, actor, practice, office, patient, action, masked, *, current=None):
-    _, state, revision = current or invitation_state(api, actor, patient)
-    active = state in ("sent", "preview", "confirmed")
-    held = state == "stopped" and action in ("preview", "confirm", "dispatch")
-    permissions = {row["capability"] for row in api.sql(
-        "SELECT capability FROM grants WHERE actor=? AND practice=? AND office=?",
-        actor, practice, office)}
-    confirmed = action == "confirm" and state == "confirmed"
-    prepared(fixture.actor(), "invitation", [patient])
-    return dict(available=True, state=state, revision=revision, masked=masked,
-                confirmed=confirmed, held=held, assist=held and "assist" in permissions,
-                revoke=active and "revoke" in permissions,
-                replace=active and not masked and not confirmed)
-
-
 def registry_invitation(payload, practice, request_id):
-    action = payload.get("action")
-    fields = {"practice_id", "patient_id", "office_id", "action"}
-    if action != "status":
-        fields.add("revision")
-    v1.closed_fields(payload, fields)
-    if action not in ("status", "preview", "assist", "confirm", "dispatch", "revoke"):
-        raise v1.ApiFault(400, "invalid_request")
-    patient = v1.opaque_id(payload["patient_id"])
-    office = v1.opaque_id(payload["office_id"])
-    v1.authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
-    if (practice, office) != (fixture.A, fixture.OFF) or frappe.session.user != fixture.bench.REGISTRAR:
+    request = registry_invitations.InvitationRequest.parse(payload, practice)
+    reader = v1.authorize_request(practice_id=practice, office_id=request.office,
+                                  capability="patient.read", for_update=True)
+    if (practice, request.office) != (fixture.A, fixture.OFF):
         raise v1.ApiFault(404, "not_found")
+    if frappe.conf.get("t026_keycloak") == 1:
+        from open_practice import _t026_oidc
+
+        try:
+            _t026_oidc.principal(frappe.session.user)
+        except Held:
+            raise v1.ApiFault(404, "not_found") from None
     owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
                              v1._practice_day, v1._handle_key())
-    try:
-        with WebPortal(RegistryInvitationConnection(practice), portal_time, retain, registry_email=owner).command() as api:
-            actor = scope(api, payload=payload).actor
-            try:
-                require(api.staff(actor, patient, "invite")["enabled"])
-            except Held:
-                return stop_unavailable_invitation(api, actor, patient, action, payload.get("revision"))
-            current = invitation_state(api, actor, patient)
-            if action == "status":
-                return invitation_result(api, actor, practice, office, patient, action, None, current=current)
-            key, state, revision = current
-            if payload["revision"] != revision:
-                raise v1.ApiFault(409, "stale_revision")
-            masked = None
-            if action in ("preview", "assist"):
-                _, outcome, label = api.preview(actor, patient, assisted=action == "assist")
-                if outcome == "preview":
-                    masked = label
-            elif action in ("confirm", "dispatch"):
-                require(key and state == ("preview" if action == "confirm" else "confirmed"))
-                api.advance(actor, key, dispatch=action == "dispatch")
-            elif action == "revoke":
-                api.revoke_invitation(actor, patient, key)
+    portal = WebPortal(RegistryInvitationConnection(practice), portal_time, retain, registry_email=owner)
 
-            return invitation_result(api, actor, practice, office, patient, action, masked)
-    except InvitationUnavailable:
-        # The failed send and its prepared response rolled back together.
-        # Read the stopped state under the registry's outer transaction.
-        return invitation_result(api, actor, practice, office, patient, action, None)
-    except (Held, RegistryAccessDenied):
-        raise v1.ApiFault(404, "not_found") from None
+    def current_issuer():
+        try:
+            return fixture.actor()
+        except (RegistryAccessDenied, TimeoutError, ConnectionError):
+            if request.action in ("confirm", "dispatch"):
+                stop_withdrawn_attempt(portal, request.action, request=request, reader=reader)
+            raise RegistryAccessDenied() from None
+
+    return request.execute(portal, reader, current_issuer, prepared)
 
 
 @frappe.whitelist(methods=["POST"])

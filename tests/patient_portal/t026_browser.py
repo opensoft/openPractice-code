@@ -1984,7 +1984,10 @@ def registry_api(desk, statuses):
     def api(method, request, expected=200, fault=None, *, key=None):
         status, cache, body = desk.evaluate("""async ([method, request, key]) => {
             const csrf = document.querySelector('meta[name="registry-csrf"]').content;
-            const response = await fetch('/api/method/open_practice.registry.api.v1.' + method, {
+            const path = method === 'portal_invitation'
+                ? '/api/method/open_practice._t026.invitation_v1'
+                : '/api/method/open_practice.registry.api.v1.' + method;
+            const response = await fetch(path, {
                 method:'POST', headers:{'Content-Type':'application/json', 'X-Frappe-CSRF-Token':csrf,
                     'Cache-Control':'no-store', ...(key ? {'Idempotency-Key':key} : {})},
                 body:JSON.stringify({request})
@@ -2023,7 +2026,7 @@ def check_visit_task(page, *, done, touch=False):
 def exercise_household(browser):
     """Two adult patients with a shared mailbox and one verified non-self guarantor."""
     staff, patient, _, booking = verified_clinic_booking(browser)
-    practice, _, primary, other, _, _ = control("booking")
+    practice, office, primary, other, _, _ = control("booking")
     # The shared-mailbox rehearsal starts with the patient acting before any helper.
     earlier = patient.context.new_page()
     home(earlier)
@@ -2086,9 +2089,33 @@ def exercise_household(browser):
         return staff.locator("section").filter(has=staff.get_by_role("heading", name="Second guest", exact=True))
 
     print("STEP separately verify the second portal patient at the shared address", flush=True)
-    press(staff, "Invite to portal", within=second_row())
-    press(staff, "Confirm invitation")
-    press(staff, "Dispatch invitation")
+    scope = dict(practice_id=practice, office_id=office, patient_id=other)
+
+    def invitation(api, action="status", previous=None, status=200):
+        payload = dict(scope, action=action)
+        if previous:
+            payload["revision"] = previous["revision"]
+        fault = {404: "not_found", 409: "stale_revision"}.get(status)
+        return api("portal_invitation", payload, status, fault)
+
+    invitation(verify, status=404)
+    assert control("grant-issuer")
+    empty = invitation(verify)
+    assert empty["state"] == "none"
+    preview = invitation(verify, "preview", empty)
+    assert preview["state"] == "preview" and preview["masked"] == "r***@example.invalid"
+    assert not preview["revoke"]
+    observed = invitation(save)
+    assert observed["state"] == "preview" and observed["revision"] != preview["revision"]
+    invitation(save, "confirm", preview, 409)
+    invitation(save, "confirm", observed, 404)
+    assert control("status")["sent_email"] == 1
+    confirmed = invitation(verify, "confirm", preview)
+    assert confirmed["confirmed"] and confirmed["state"] == "confirmed"
+    sent = invitation(verify, "dispatch", confirmed)
+    assert sent["state"] == "sent" and invitation(save)["state"] == "sent"
+    invitation(verify, "dispatch", confirmed, 409)
+    print("STEP second registrar issued once and original registrar saw the result", flush=True)
     second.get_by_label("Invitation", exact=True).fill(receive("email"))
     press(second, "Present invitation", touch=True)
     ticket = second.locator("output").inner_text()
@@ -2102,6 +2129,11 @@ def exercise_household(browser):
     press(second, "Open my record", touch=True)
     active = control("status")
     assert active["access"] == active["verified"] == active["sent_email"] == 2
+    assert active["second_issuer"] == dict(preview=1, confirmed=1, sent=1)
+    assert active["second_views"]["issuer"] == 4 and active["second_views"]["observer"] == 2
+    assert control("withdraw-issuer")
+    invitation(verify, status=404)
+    assert verify("read_patient", dict(practice_id=practice, patient_id=other))["party_id"] == party
 
     def check_second():
         view = second.locator("main").inner_text()
@@ -2150,6 +2182,7 @@ def exercise_household(browser):
     return dict(counts=final, pages=dict(traffic), registry=dict(statuses), relationship_retained=True,
                 visit_tasks=dict(keyboard=True, touch=True, retry=True, persisted=True),
                 independent_activation=True, unavailable_and_zero=True, assignment_replayed=True,
+                second_issuer=True, withdrawn_issuer_denied=True,
                 tls="1.3", external_messages=0, callbacks=2)
 
 

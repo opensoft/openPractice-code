@@ -140,7 +140,13 @@ receiver in the run. Preserve the existing storage and disclosure checks.
 For the shared mailbox, create a four-person realm on a fresh site.
 Each adult, the registrar and the independent verifier must sign in once.
 The verifier checks the existing spouse in the registry. Confirm that
-revoking the second adult’s portal access preserves the guarantor relationship.
+this role alone cannot issue a portal invitation. Grant the second
+registrar contact resolution and invitation authority for this office.
+The original registrar may see status but cannot confirm the second
+registrar’s preview. Verify one delivery, both staff identities in the
+audit and separate staff verification before access. Withdraw the second
+issuer’s authority and confirm registry read still works. Revoking the
+second adult’s portal access must preserve the guarantor relationship.
 
 ```sh
 bash t026_keycloak.sh "$bench" "$browser" --household

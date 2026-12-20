@@ -182,7 +182,16 @@ def session(browser, user=None, *, mobile=False, status=200, guest_link=None):
     if user and KEYCLOAK:
         assert not guest_link
         pending_login[page] = user
-        assert page.goto(LOGIN + "entry").ok
+        entry = page.goto(LOGIN + "entry")
+        assert entry.status == 200 and entry.security_details()["protocol"] == "TLS 1.3"
+        assert entry.headers.get("referrer-policy") == "no-referrer"
+        assert "no-store" in entry.headers["cache-control"]
+        assert "frame-ancestors 'none'" in entry.headers["content-security-policy"]
+        expect(page).to_have_title("Sign in to openPractice")
+        expect(page.get_by_role("heading", name="Sign in to openPractice", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Sign in with Keycloak")).to_have_attribute(
+            "href", LOGIN.removeprefix(ORIGIN) + "begin"
+        )
         if user not in ("synthetic.portal@registry.test", "synthetic.household@registry.test"):
             keycloak_login(page, status=status)
         return page

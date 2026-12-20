@@ -100,10 +100,13 @@ receiver in the run. Preserve the existing storage and disclosure checks.
 
 1. Add `"$bench-keycloak"` to the runner's cleanup trap before starting it.
    Copy `_t026_oidc.py` beside `_t026.py` in the disposable container only.
-   This test entry point supplies the site check, callback address and
-   synthetic view selection. Run the packaged `patient_portal.frappe_login`
-   code from the same revision. It handles the redirect, code exchange and
-   session identity. Changing the configured client or callback requires a
+   The private fixture owns the GET routes, site check, local realm and
+   synthetic view selection. Use the packaged `patient_portal.frappe_entry`
+   and `patient_portal.frappe_login` from the same revision. The controller
+   renders sign-in and handles the return to the configured Frappe method.
+   Open the entry page and check the title, heading and exact sign-in link.
+   Check HTTPS, no storage and no referrer on both entry and return.
+   The login adapter handles code exchange and session identity. Changing the configured client or callback requires a
    fresh sign-in. No default portal route or practice grant is installed.
    Set `bench --site registry.localhost set-config t026_keycloak 1 --parse`.
 2. Include `t026_keycloak.conf` in the TLS proxy's HTTP block. Keep the

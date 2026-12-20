@@ -178,7 +178,7 @@ class FormScreen(Screen):
             from open_practice import _t026_oidc
 
             require(op == "home")
-            return self.page(_t026_oidc.BUTTON)
+            return self.page(_t026_oidc.controller().button)
         return super().patient(op, data)
 
     def staff_tasks(self, key):

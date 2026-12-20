@@ -8,6 +8,10 @@ on:
       - 'src/open_practice/group_scheduling.py'
       - 'src/open_practice/rounds_simulator.py'
       - 'src/open_practice/parallel_rounds.py'
+      - 'src/open_practice/recurring_rounds.py'
+      - 'src/open_practice/rebalance.py'
+      - 'src/open_practice/tests/test_recurring_rounds.py'
+      - 'src/open_practice/tests/test_rebalance.py'
       - 'src/open_practice/tests/test_parallel_rounds.py'
       - 'src/open_practice/tests/test_rounds_simulator.py'
       - 'tests/test_group_scheduling.py'
@@ -48,6 +52,7 @@ jobs:
           "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p test_accounts.py -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
           "$PORTAL_PYTHON" -m unittest discover -s apps/rounds_lab -p test_lab.py -v
       - name: Run the isolated portal contract suite
         run: |

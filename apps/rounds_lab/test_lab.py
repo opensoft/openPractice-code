@@ -118,6 +118,108 @@ class Walkthrough(unittest.TestCase):
         self.act("book-0")
         self.assertEqual([a.patient for a in self.lab.booked], ["nia", "theo"])
 
+    def test_self_link_is_private_until_review_and_can_be_combined_with_new_patients(self):
+        self.act("add")
+        self.act("link", person=["nia"])
+        self.assertFalse(self.lab.patients())
+        self.act("accounts")
+        with self.assertRaises(PermissionError):
+            self.act("family")
+        self.act("add")
+        with self.assertRaises(PermissionError):
+            self.act("invite")
+        self.act("register", person=["nia"])
+        self.act("review")
+        self.assertCountEqual(self.lab.patients(), ["maya", "nia"])
+        self.lab.store.revoke(next(g.id for g in self.lab.session.my_accounts() if g.subject == "maya"))
+        self.act("add")
+        self.assertNotIn("Accept invitation", document(self.lab, "sample"))
+
+    def test_invitation_is_for_returning_maya_only_and_stays_off_the_form(self):
+        self.act("add")
+        self.assertNotIn(self.lab.invite, document(self.lab, "sample"))
+        self.act("invite", person=["eli"])
+        self.assertEqual(self.lab.patients(), ["maya"])
+        self.act("logout")
+        for action in ("login", "signup", "verify", "signin", "add"):
+            self.act(action)
+        self.assertNotIn("Accept invitation", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("invite")
+        self.assertFalse(self.lab.patients())
+
+    def test_series_is_independent_of_roster_demand_and_rechecks_service(self):
+        self.act("site-A")
+        initial = self.lab.requests("A")
+        self.act("series")
+        cadence = [self.lab.cadence]
+        self.act("preview", subject=["A4"], cadence=cadence)
+        self.assertIn("5 available · 1 pending", document(self.lab, "sample"))
+        self.act("preview", subject=["A4"], cadence=cadence, skip=["2027-01-06"])
+        self.assertIn("4 available · 1 pending", document(self.lab, "sample"))
+        self.assertEqual(self.lab.requests("A"), initial)
+        with self.assertRaises(ValueError):
+            self.act("preview", subject=["B4"], cadence=cadence)
+        self.assertEqual(self.lab.resident, "A4")
+        self.lab.roster.discharge("departure", self.lab.original_period("A", "A4"),
+                                  at=NOW + timedelta(days=7))
+        self.assertEqual([row.status for row in self.lab.occurrences()],
+                         ["available", "skipped", "pending", "pending", "pending", "pending"])
+        self.lab.now += timedelta(days=7)
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
+    def test_entire_visit_must_fit_before_discharge(self):
+        for minutes, expected in ((74, "pending"), (75, "available")):
+            with self.subTest(minutes=minutes):
+                self.act("site-A")
+                self.act("series")
+                self.lab.roster.discharge("departure", self.lab.original_period("A", "A1"),
+                                          at=NOW + timedelta(minutes=minutes))
+                self.assertEqual(self.lab.occurrences()[0].status, expected)
+                self.act("logout")
+                self.act("login")
+                self.act("signin")
+
+    def test_series_clears_skips_on_change_and_holds_unknown_durations(self):
+        self.act("site-A")
+        self.act("series")
+        self.act("preview", subject=["A5"], cadence=["Every fourth Monday"], skip=["2027-01-04"])
+        self.assertIn("0 available · 3 pending", document(self.lab, "sample"))
+        self.assertFalse(self.lab.skipped)
+        self.act("back")
+        self.assertEqual(self.lab.page, "roster")
+
+    def test_rebalance_blocks_old_approval_and_keeps_both_reviews(self):
+        self.act("planner")
+        before = self.lab.routes().best
+        self.act("week")
+        self.assertEqual(self.lab.proposal.result.proposal[1].patient_minutes, 60)
+        self.act("change")
+        self.act("approve")
+        self.assertEqual(self.lab.proposal.status, "stale")
+        self.act("refresh")
+        wednesday = self.lab.proposal.result.proposal[1]
+        self.assertIn("new-booking", wednesday.scheduled)
+        self.assertEqual(wednesday.patient_minutes, 75)
+        self.act("approve")
+        self.act("back")
+        self.act("week")
+        self.assertEqual(self.lab.proposal.status, "approved")
+        self.assertEqual([p.status for p in self.lab.board.history(ACTOR)], ["stale", "approved"])
+        self.assertEqual(self.lab.routes().best, before)
+
+    def test_rebalance_decline_is_final_and_review_requires_active_grant(self):
+        self.act("planner")
+        self.act("week")
+        self.act("decline")
+        self.assertIn("Proposal declined", document(self.lab, "sample"))
+        with self.assertRaises(ValueError):
+            self.act("approve")
+        self.lab.store.revoke(self.lab.access("staff").id)
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
     def test_registration_then_a_group(self):
         self.act("add")
         self.act("register", person=["maya", "nia", "eli", "theo"])
@@ -319,7 +421,9 @@ class Walkthrough(unittest.TestCase):
         self.act("recalculate", **fields)
         html = document(self.lab, "example")
         self.assertIn("Visits that fit", html)
-        for term in ("$", "Target margin", "Reserved cost", "Projected profit"):
+        with self.assertRaises(PermissionError):
+            self.act("week")
+        for term in ("$", "Target margin", "Reserved cost", "Projected profit", "Rebalance week"):
             self.assertNotIn(term, html)
 
     def test_distinct_requests_for_one_resident_survive_roster_and_route(self):

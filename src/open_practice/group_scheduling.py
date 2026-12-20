@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import Callable, Iterable
 from uuid import uuid4
@@ -106,6 +106,39 @@ class Appointment:
     visit_type: str
     resources: tuple[str, ...]
     cancelled: bool = False
+    revision: int = 0
+
+
+@dataclass(frozen=True)
+class MoveBlock(Block):
+    """A replacement proposal tied to the exact appointments seen at preview."""
+
+    originals: tuple[Appointment, ...]
+
+    def changes_slots(self) -> bool:
+        return any(
+            (self.day, self.provider, start) != (old.day, old.provider, old.start)
+            for old, (_, start, _) in zip(self.originals, self.slots())
+        )
+
+
+def _original_visits(originals: tuple[Appointment, ...]) -> tuple[Visit, ...]:
+    return tuple(Visit(a.patient, a.end - a.start, a.visit_type, a.resources) for a in originals)
+
+
+def _appointments_for(block: Block) -> tuple[Appointment, ...]:
+    if isinstance(block, MoveBlock):
+        return tuple(
+            replace(old, day=block.day, provider=block.provider, start=start, end=end,
+                    revision=old.revision + 1)
+            for old, (_, start, end) in zip(block.originals, block.slots())
+        )
+    group = uuid4().hex
+    return tuple(
+        Appointment(uuid4().hex, group, block.day, block.site, block.provider,
+                    visit.patient, start, end, visit.visit_type, visit.resources)
+        for visit, start, end in block.slots()
+    )
 
 
 @dataclass(frozen=True)
@@ -174,6 +207,23 @@ def _search_dates(day: date | None, through: date | None) -> tuple[date, date]:
     return day or date.min, through or day or date.max
 
 
+@dataclass(frozen=True)
+class _Search:
+    day: date | None
+    through: date | None
+    provider: str | None
+    earliest: int
+    latest: int
+    step: int
+
+    def bounds(self) -> tuple[date, date]:
+        _interval(self.earliest, self.latest)
+        _minutes(self.step)
+        if self.provider is not None:
+            _references(self.provider)
+        return _search_dates(self.day, self.through)
+
+
 def _candidate_starts(windows: list[Window], first_minutes: int, latest_start: int, step: int) -> set[int]:
     starts = set()
     for window in windows:
@@ -209,16 +259,18 @@ class GroupSchedule:
         authorize: Callable[[str, str, str], bool],
         windows: Callable[[], Iterable[Window]],
         eligible: Callable[[Window, Visit, int], bool] | None = None,
+        service_start: Callable[[str, str], datetime | None] | None = None,
     ):
         _references(practice)
         self._practice = practice
         self._authorize = authorize
         self._windows = windows
         self._eligible = eligible
+        self._service_start = service_start
         self._lock = Lock()
         self._appointments: dict[str, Appointment] = {}
-        self._bookings: dict[tuple[str, str], tuple[Block, tuple[str, ...]]] = {}
-        self._needs: dict[tuple[str, str, str, date | None], Need] = {}
+        self._bookings: dict[tuple[str, str], tuple[Block, tuple[Appointment, ...]]] = {}
+        self._needs: dict[tuple[str, datetime | None, str, str, date | None], Need] = {}
 
     def _check_family(self, actor: str, site: str, visits: tuple[Visit, ...]) -> None:
         _references(actor, site)
@@ -236,9 +288,20 @@ class GroupSchedule:
                 grouped.setdefault((window.day, window.provider), []).append(window)
         return grouped
 
+    def _conflicts(self, block: Block, visit: Visit, start: int, end: int, excluded: set[str]) -> bool:
+        for appt in self._appointments.values():
+            if (appt.reference in excluded or appt.cancelled or appt.day != block.day
+                    or appt.start >= end or appt.end <= start):
+                continue
+            if (appt.provider == block.provider or appt.patient == visit.patient
+                    or not set(appt.resources).isdisjoint(visit.resources)):
+                return True
+        return False
+
     def _available(self, block: Block, windows: list[Window]) -> bool:
         # Each visit must fit a single eligible window for the same day, site
         # and provider. Adjacent visits may require different types or resources.
+        excluded = {a.reference for a in block.originals} if isinstance(block, MoveBlock) else set()
         for visit, start, end in block.slots():
             if not any(
                 window.start <= start and end <= window.end
@@ -248,13 +311,46 @@ class GroupSchedule:
                 for window in windows
             ):
                 return False
-            for appt in self._appointments.values():
-                if appt.cancelled or appt.day != block.day or appt.start >= end or appt.end <= start:
-                    continue
-                if (appt.provider == block.provider or appt.patient == visit.patient
-                        or not set(appt.resources).isdisjoint(visit.resources)):
-                    return False
+            if self._conflicts(block, visit, start, end, excluded):
+                return False
         return True
+
+    def _originals(self, actor: str, refs: tuple[str, ...]) -> tuple[Appointment, ...]:
+        _references(actor, *refs)
+        if not refs or len(set(refs)) != len(refs):
+            raise ValueError("Select one or more distinct appointments.")
+        selected = []
+        for ref in refs:
+            appointment = self._appointments.get(ref)
+            if appointment is None or self._authorize(actor, appointment.site, appointment.patient) is not True:
+                raise PermissionError("Cannot move the full selection.")
+            selected.append(appointment)
+        if any(a.cancelled or a.group != selected[0].group for a in selected):
+            raise ValueError("Select active appointments from a single family booking.")
+        return tuple(selected)
+
+    def _check_move(self, block: MoveBlock) -> None:
+        if not isinstance(block.originals, tuple) or any(not isinstance(a, Appointment) for a in block.originals):
+            raise ValueError("Invalid original appointments.")
+        current = self._originals(block.actor, tuple(a.reference for a in block.originals))
+        if current != block.originals:
+            raise ValueError("The original appointments changed. Search again.")
+        if block.site != current[0].site or block.visits != _original_visits(current):
+            raise ValueError("Keep the original site, patients and visit requirements.")
+        if not block.changes_slots():
+            raise ValueError("Choose a different time or provider.")
+
+    def move_options(
+        self, actor: str, references: Iterable[str], *,
+        day: date | None = None, through: date | None = None, provider: str | None = None,
+        earliest: int = 0, latest: int = 1440, step: int = 15,
+    ) -> tuple[Block, ...]:
+        """Preview an ordered subset of one booking. Confirm the chosen block with a fresh key."""
+        refs = tuple(references)
+        search = _Search(day, through, provider, earliest, latest, step)
+        with self._lock:
+            originals = self._originals(actor, refs)
+            return self._options(actor, originals[0].site, _original_visits(originals), search, originals)
 
     def family_options(
         self, actor: str, site: str, visits: Iterable[Visit], *,
@@ -262,27 +358,36 @@ class GroupSchedule:
         earliest: int = 0, latest: int = 1440, step: int = 15,
     ) -> tuple[Block, ...]:
         """Search one day, an inclusive day range, or all supplied windows."""
-        _interval(earliest, latest)
-        _minutes(step)
-        if provider is not None:
-            _references(provider)
-        first_day, last_day = _search_dates(day, through)
         visits = tuple(visits)
+        search = _Search(day, through, provider, earliest, latest, step)
         with self._lock:
-            self._check_family(actor, site, visits)
-            duration = sum(v.minutes for v in visits)
-            options = []
-            for (local_day, clinician), windows in self._site_windows(site).items():
-                if provider is not None and clinician != provider:
-                    continue
-                if not first_day <= local_day <= last_day:
-                    continue
-                starts = _candidate_starts(windows, visits[0].minutes, latest - duration, step)
-                for start in starts:
-                    block = Block(self._practice, actor, local_day, site, clinician, start, visits)
-                    if start >= earliest and self._available(block, windows):
-                        options.append(block)
-            return tuple(sorted(options, key=lambda b: (b.day, b.start, b.provider)))
+            return self._options(actor, site, visits, search)
+
+    def _options(
+        self, actor: str, site: str, visits: tuple[Visit, ...], search: _Search,
+        originals: tuple[Appointment, ...] = (),
+    ) -> tuple[Block, ...]:
+        first_day, last_day = search.bounds()
+        self._check_family(actor, site, visits)
+        duration = sum(v.minutes for v in visits)
+        options = []
+        for (local_day, clinician), windows in self._site_windows(site).items():
+            if search.provider is not None and clinician != search.provider:
+                continue
+            if not first_day <= local_day <= last_day:
+                continue
+            starts = _candidate_starts(windows, visits[0].minutes, search.latest - duration, search.step)
+            for start in starts:
+                args = self._practice, actor, local_day, site, clinician, start, visits
+                block = MoveBlock(*args, originals) if originals else Block(*args)
+                if self._offer(block, search.earliest, windows):
+                    options.append(block)
+        return tuple(sorted(options, key=lambda b: (b.day, b.start, b.provider)))
+
+    def _offer(self, block: Block, earliest: int, windows: list[Window]) -> bool:
+        if isinstance(block, MoveBlock) and not block.changes_slots():
+            return False
+        return block.start >= earliest and self._available(block, windows)
 
     def confirm(self, actor: str, block: Block, key: str) -> tuple[Appointment, ...]:
         """Recheck the whole selection in one critical section before recording it."""
@@ -295,23 +400,23 @@ class GroupSchedule:
             self._check_family(actor, block.site, block.visits)
             request = (actor, key)
             if request in self._bookings:
-                original, refs = self._bookings[request]
+                original, recorded = self._bookings[request]
                 if original != block:
                     raise ValueError("This request key was already used for another selection.")
-                return tuple(self._appointments[ref] for ref in refs)
+                # A move receipt is immutable even if a later move changed the booking.
+                if isinstance(original, MoveBlock):
+                    return recorded
+                return tuple(self._appointments[a.reference] for a in recorded)
+            if isinstance(block, MoveBlock):
+                self._check_move(block)
             windows = self._site_windows(block.site).get((block.day, block.provider), [])
             if not self._available(block, windows):
                 raise ValueError("The complete block is unavailable. Search again.")
-            group = uuid4().hex
-            appointments = tuple(
-                Appointment(uuid4().hex, group, block.day, block.site, block.provider,
-                            visit.patient, start, end, visit.visit_type, visit.resources)
-                for visit, start, end in block.slots()
-            )
+            appointments = _appointments_for(block)
             # Availability lookups may outlive a grant checked at entry.
             self._check_family(actor, block.site, block.visits)
             self._appointments.update((a.reference, a) for a in appointments)
-            self._bookings[request] = (block, tuple(a.reference for a in appointments))
+            self._bookings[request] = (block, appointments)
             return appointments
 
     def cancel(self, actor: str, reference: str) -> Appointment:
@@ -326,8 +431,9 @@ class GroupSchedule:
 
     def _visible(self, actor: str, site: str) -> tuple[Need, ...]:
         return tuple(
-            need for (location, *_), need in self._needs.items()
+            need for (location, admitted, *_), need in self._needs.items()
             if location == site and self._authorize(actor, site, need.patient) is True
+            and (self._service_start is None or self._service_start(site, need.patient) == admitted)
         )
 
     def demand(self, actor: str, site: str) -> tuple[Need, ...]:
@@ -335,6 +441,25 @@ class GroupSchedule:
         _references(actor, site)
         with self._lock:
             return self._visible(actor, site)
+
+    def _check_demand(self, actor, site, staged):
+        # Check every service interval first. A lookup may have outlived a grant.
+        if self._service_start is not None:
+            for _, admitted, patient, *_ in staged:
+                if self._service_start(site, patient) != admitted:
+                    raise PermissionError("Service period changed. Refresh the roster.")
+        if any(self._authorize(actor, site, need.patient) is not True for need in staged.values()):
+            raise PermissionError("Cannot request these visits.")
+
+    @staticmethod
+    def _combine_need(prior: Need | None, need: Need) -> Need:
+        if prior is None or prior == need:
+            return need
+        if prior.provider != need.provider or (
+            prior.minutes is not None and need.minutes not in (None, prior.minutes)
+        ):
+            raise ValueError("Conflicting request details require review.")
+        return prior if prior.minutes is not None else need
 
     def add_to_rounds(self, actor: str, site: str, needs: Iterable[Need]) -> tuple[Need, ...]:
         """Submit a batch, preserving distinct needs and an unresolved time estimate."""
@@ -345,16 +470,14 @@ class GroupSchedule:
             for need in batch:
                 if self._authorize(actor, site, need.patient) is not True:
                     raise PermissionError("Cannot request these visits.")
-                key = (site, need.patient, need.reference, need.day)
+                # A return to the same site must never reactivate prior demand.
+                admitted = self._service_start(site, need.patient) if self._service_start else None
+                if self._service_start is not None and admitted is None:
+                    raise PermissionError("No active service period for this request.")
+                key = (site, admitted, need.patient, need.reference, need.day)
                 prior = staged.get(key, self._needs.get(key))
-                if prior and prior != need:
-                    if prior.provider != need.provider or (
-                        prior.minutes is not None and need.minutes not in (None, prior.minutes)
-                    ):
-                        raise ValueError("Conflicting request details require review.")
-                    if prior.minutes is not None:
-                        continue
-                staged[key] = need
+                staged[key] = self._combine_need(prior, need)
+            self._check_demand(actor, site, staged)
             self._needs.update(staged)
             return self._visible(actor, site)
 

@@ -20,13 +20,21 @@ The returning fixture has separate scheduling and coverage management grants on 
 
 Coverage examples reserve the whole window and assume zero clinical receipts. For a $405 cost and 25% target margin, the simulated charge is $540 per round or $2,340 per month for 52 rounds a year. The visit estimate is separate. Both fee options use the full cost calculation to avoid rounding fractional provider hours too early. There is no contract, invoice or guarantee.
 
+## Change the plan
+
+- On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
+- After requesting a visit for Resident A4 at Willow Court, choose **Plan rounds** and **Simulate transfer**. A4 leaves Willow Court and appears at Oak Terrace. The practice holds the original request for review. The new facility can request a visit without seeing the previous request. This exercise models a trusted change to a service period.
+- Choose **Compare clinicians** to see an independent example for nine visits at one facility. Four clinicians are on the roster, three are eligible and two have confirmed availability. Reserving 60 minutes per clinician for travel and overhead leaves 120 and 60 visit minutes. All nine visits fit. A one-clinician cap or a single shared assistant reduces the count to seven. If Dr. Choi calls out, four visits fit.
+
+The parallel comparison considers a single day, a single site and one block per clinician. It tries up to 128 partial schedules per step, in request priority order. It may miss an optimal assignment. It does not infer clinical priorities, credentialing or coverage from the number of staff on the roster.
+
 ## Repeat the checks
 
 ```sh
 export PYTHONPATH=src
 python3 -m unittest discover -s tests/patient_portal
 python3 -m unittest discover -s tests -p test_group_scheduling.py
-python3 -m unittest open_practice.tests.test_rounds_simulator
+python3 -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

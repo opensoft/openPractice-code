@@ -189,6 +189,165 @@ class FamilyTests(TestCase):
         self.assertEqual((slot.start, slot.end), (570, 590))
         self.assertEqual(self.choices(), ())
 
+    def booked_family(self):
+        block, = self.choices()
+        booked = self.schedule.confirm("parent", block, "initial")
+        self.windows.append(replace(self.office, day=WED, provider="alternate"))
+        return block, booked
+
+    def test_move_overlapping_originals_leaves_other_visits_and_preserves_identity(self):
+        block, booked = self.booked_family()
+        refs = [booked[2].reference, booked[1].reference]
+        self.grants.remove(("parent", "office", "mother"))
+        move, = self.schedule.move_options("parent", refs, day=MON, step=5)
+        self.assertEqual((move.start, move.end), (570, 610))
+        moved = self.schedule.confirm("parent", move, "swap")
+        self.assertEqual(moved, (
+            replace(booked[2], start=570, end=590, revision=1),
+            replace(booked[1], start=590, end=610, revision=1),
+        ))
+        self.assertEqual(self.schedule.confirm("parent", move, "swap"), moved)
+        self.grants.add(("parent", "office", "mother"))
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"),
+                         (booked[0], moved[1], moved[0], booked[3]))
+        self.assertEqual(self.schedule.move_options("parent", refs, day=MON, step=5), ())
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", move, "stale")
+        self.grants.remove(("parent", "office", "child1"))
+        with self.assertRaises(PermissionError):
+            self.schedule.confirm("parent", move, "swap")
+
+    def test_move_to_original_slot_invalidates_old_previews_and_keeps_exact_receipts(self):
+        block, booked = self.booked_family()
+        refs = [booked[0].reference]
+        outbound, stale = self.schedule.move_options("parent", refs, day=WED)[:2]
+        receipt = self.schedule.confirm("parent", outbound, "out")
+        back, = self.schedule.move_options("parent", refs, day=MON)
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", back, "out")
+        returned, = self.schedule.confirm("parent", back, "back")
+        self.assertEqual(returned, replace(booked[0], revision=2))
+        self.assertEqual(self.schedule.confirm("parent", outbound, "out"), receipt)
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", stale, "stale")
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"), (returned, *booked[1:]))
+
+    def test_move_requires_active_authorized_appointments_from_one_group(self):
+        _, booked = self.booked_family()
+        ref = booked[0].reference
+        separate = self.choices(day=WED)[0]
+        other = self.schedule.confirm("parent", separate, "another")
+        for invalid in ([], [ref, ref], [ref, other[1].reference]):
+            with self.assertRaises(ValueError):
+                self.schedule.move_options("parent", invalid)
+        with self.assertRaises(PermissionError):
+            self.schedule.move_options("other", [ref])
+        with self.assertRaises(PermissionError):
+            self.schedule.move_options("parent", ["missing"])
+        refs = [ref, booked[1].reference]
+        move = self.schedule.move_options("parent", refs, day=MON, step=5)
+        self.assertEqual(move, ())
+        self.schedule.cancel("parent", ref)
+        with self.assertRaises(ValueError):
+            self.schedule.move_options("parent", refs)
+
+    def test_move_rejects_changed_terms_even_if_new_terms_would_fit(self):
+        block, booked = self.booked_family()
+        selected = booked[2]
+        move = self.schedule.move_options("parent", [selected.reference], day=WED)[0]
+        visit, = move.visits
+        self.windows.append(replace(self.windows[1], site="west"))
+        for invalid in (
+            replace(move, originals=()),
+            replace(move, originals=(visit,)),
+            replace(move, site="west"),
+            replace(move, visits=(FAMILY[1],)),
+            replace(move, visits=(replace(visit, minutes=15),)),
+            replace(move, visits=(replace(visit, visit_type="other"),)),
+            replace(move, visits=(replace(visit, resources=("device",)),)),
+            replace(move, day=MON, provider=selected.provider, start=selected.start),
+        ):
+            with self.assertRaises(ValueError):
+                self.schedule.confirm("parent", invalid, "move")
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"), booked)
+
+    def test_grant_loss_late_collision_and_cancellation_preserve_remaining_originals(self):
+        block, booked = self.booked_family()
+        refs = [a.reference for a in booked[:2]]
+        move = self.schedule.move_options("parent", refs, day=WED, provider="alternate")[0]
+        grant = ("parent", "office", "child1")
+        self.grants.remove(grant)
+        with self.assertRaises(PermissionError):
+            self.schedule.confirm("parent", move, "move")
+        self.grants.add(grant)
+        competing = self.choices(FAMILY[2:3], day=WED, earliest=570)[0]
+        self.schedule.confirm("parent", competing, "competing")
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", move, "move")
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"), booked)
+        cancelled = self.schedule.cancel("parent", refs[0])
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", move, "move")
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"), (cancelled, *booked[1:]))
+
+    def test_move_rechecks_each_resource_and_final_grant_before_releasing_any_slot(self):
+        revoke = False
+        grant = ("parent", "office", "mother")
+
+        def eligible(window, visit, _start):
+            if revoke and visit.patient == "child1":
+                self.grants.discard(grant)
+            return True
+
+        schedule = GroupSchedule(
+            "practice", windows=lambda: self.windows, eligible=eligible,
+            authorize=lambda actor, site, patient: (actor, site, patient) in self.grants,
+        )
+        pair = (FAMILY[0], Visit("child1", 20, "child", ("interpreter",)))
+        source = replace(self.office, visit_types=("standard", "child"), resources=("interpreter",))
+        target = replace(source, day=WED)
+        self.windows = [source, target]
+        initial = schedule.family_options("parent", "office", pair, day=MON)[0]
+        booked = schedule.confirm("parent", initial, "initial")
+        refs = [a.reference for a in booked]
+        move = schedule.move_options("parent", refs, day=WED)[0]
+        self.windows = [source, replace(target, resources=())]
+        with self.assertRaises(ValueError):
+            schedule.confirm("parent", move, "move")
+        self.windows = [source, target]
+        revoke = True
+        with self.assertRaises(PermissionError):
+            schedule.confirm("parent", move, "move")
+        self.grants.add(grant)
+        revoke = False
+        self.assertEqual(schedule.confirm("parent", initial, "initial"), booked)
+        moved = schedule.confirm("parent", move, "move")
+        self.assertEqual(moved, tuple(replace(a, day=WED, revision=1) for a in booked))
+
+    def test_competing_moves_cannot_apply_a_stale_preview_or_duplicate_a_retry(self):
+        block, booked = self.booked_family()
+        refs = [a.reference for a in booked[1:]]
+        moves = self.schedule.move_options("parent", refs, day=WED)
+        barrier = Barrier(2)
+
+        def move(index):
+            barrier.wait(timeout=5)
+            try:
+                return self.schedule.confirm("parent", moves[index], str(index))
+            except ValueError:
+                return ()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(move, (0, 1)))
+        self.assertEqual(sorted(map(len, results)), [0, 3])
+        winner = 0 if results[0] else 1
+        moved = results[winner]
+        self.assertEqual(self.schedule.confirm("parent", moves[winner], str(winner)), moved)
+        self.assertEqual(self.schedule.confirm("parent", block, "initial"), (booked[0], *moved))
+        self.assertEqual([(a.day, a.provider) for a in moved], [(WED, "alternate")] * 3)
+        self.assertEqual([a.reference for a in moved], refs)
+        self.assertEqual(len(self.choices(FAMILY[1:], day=MON)), 1)
+
     def race(self, keys):
         barrier = Barrier(len(keys))
         block, = self.choices()

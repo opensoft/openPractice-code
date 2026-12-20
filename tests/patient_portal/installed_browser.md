@@ -139,6 +139,12 @@ receiver in the run. Preserve the existing storage and disclosure checks.
 
 For the shared mailbox, create a four-person realm on a fresh site.
 Each adult, the registrar and the independent verifier must sign in once.
+Before the first booking, give the second registrar a separate in-person
+verification grant. Confirm the view shows only the pending patient and
+the activation form. Withdraw the grant before submission and check the
+patient is still pending. Grant it again, verify the patient, then withdraw
+it and check the verifier can no longer use that view. Confirm one proof
+in the audit under the second registrar and two prepared responses.
 The verifier checks the existing spouse in the registry. Confirm that
 this role alone cannot issue a portal invitation. Grant the second
 registrar contact resolution and invitation authority for this office.

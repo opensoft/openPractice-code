@@ -1585,7 +1585,38 @@ def exercise(browser, *, patient_first=False, installed=False):
                 independent_guest=True, pending_then_paid=True, external_messages=0)
 
 
-def verified_clinic_booking(browser):
+def independent_verification(verifier, proof):
+    def prepare():
+        home(verifier)
+        main = verifier.locator("main")
+        assert main.get_by_role("heading", name="Test", exact=True).count() == 1
+        assert main.get_by_role("button").all_inner_texts() == ["Activate access"]
+        assert "Invitation" not in main.inner_text() and "@" not in main.inner_text()
+        verifier.get_by_label("Verification reference").fill(proof)
+        verifier.get_by_label("Identity verified in person").check()
+
+    print("STEP independent verifier loses approval with a pending patient", flush=True)
+    home(verifier, 403)
+    assert control("grant-verifier")
+    prepare()
+    assert control("withdraw-verifier")
+    press(verifier, "Activate access", 403)
+    held = control("status")
+    assert held["verified"] == held["access"] == 0 and held["pending"] == 1
+    assert control("grant-verifier")
+    prepare()
+    press(verifier, "Activate access")
+    notice(verifier, "Access activated")
+    assert "No pending verifications" in verifier.locator("main").inner_text()
+    assert control("withdraw-verifier")
+    home(verifier, 403)
+    accepted = control("status")
+    assert accepted["access"] == accepted["independent_proofs"] == 1 and accepted["pending"] == 0
+    assert accepted["disclosures"]["portal_verification"] == 2
+    print("STEP independent verification recorded once without invitation authority", flush=True)
+
+
+def verified_clinic_booking(browser, *, verifier=None):
     staff = session(browser, "synthetic.registrar@registry.test")
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
     print("STEP activate synthetic patient and book a clinic visit", flush=True)
@@ -1602,11 +1633,14 @@ def verified_clinic_booking(browser):
     assert proof and control("status")["pending"] == 1
     press(patient, "Open my record", 403, touch=True)
     assert control("status")["access"] == 0
-    press(staff, "Patient details")
-    staff.get_by_label("Verification reference").fill(proof)
-    staff.get_by_label("Identity verified in person").check()
-    press(staff, "Activate access")
-    notice(staff, "Access activated")
+    if verifier is not None:
+        independent_verification(verifier, proof)
+    else:
+        press(staff, "Patient details")
+        staff.get_by_label("Verification reference").fill(proof)
+        staff.get_by_label("Identity verified in person").check()
+        press(staff, "Activate access")
+        notice(staff, "Access activated")
     home(patient)
     press(patient, "Open my record", touch=True)
     assert "Visit share" in patient.locator("main").inner_text()
@@ -2025,7 +2059,8 @@ def check_visit_task(page, *, done, touch=False):
 
 def exercise_household(browser):
     """Two adult patients with a shared mailbox and one verified non-self guarantor."""
-    staff, patient, _, booking = verified_clinic_booking(browser)
+    verifier = session(browser, "synthetic.concurrent-registrar@registry.test", status=403)
+    staff, patient, _, booking = verified_clinic_booking(browser, verifier=verifier)
     practice, office, primary, other, _, _ = control("booking")
     # The shared-mailbox rehearsal starts with the patient acting before any helper.
     earlier = patient.context.new_page()
@@ -2046,7 +2081,6 @@ def exercise_household(browser):
     control("shared")
     statuses = Counter()
     registrar = staff.context.new_page()
-    verifier = session(browser, "synthetic.concurrent-registrar@registry.test", status=403)
     for page in (registrar, verifier):
         assert page.goto(ORIGIN + "/registry-staff").ok
     save, verify = registry_api(registrar, statuses), registry_api(verifier, statuses)
@@ -2129,6 +2163,7 @@ def exercise_household(browser):
     press(second, "Open my record", touch=True)
     active = control("status")
     assert active["access"] == active["verified"] == active["sent_email"] == 2
+    assert active["independent_proofs"] == 2 and active["disclosures"]["portal_verification"] == 2
     assert active["second_issuer"] == dict(preview=1, confirmed=1, sent=1)
     assert active["second_views"]["issuer"] == 4 and active["second_views"]["observer"] == 2
     assert control("withdraw-issuer")
@@ -2182,7 +2217,7 @@ def exercise_household(browser):
     return dict(counts=final, pages=dict(traffic), registry=dict(statuses), relationship_retained=True,
                 visit_tasks=dict(keyboard=True, touch=True, retry=True, persisted=True),
                 independent_activation=True, unavailable_and_zero=True, assignment_replayed=True,
-                second_issuer=True, withdrawn_issuer_denied=True,
+                second_issuer=True, withdrawn_issuer_denied=True, withdrawn_verifier_denied=True,
                 tls="1.3", external_messages=0, callbacks=2)
 
 

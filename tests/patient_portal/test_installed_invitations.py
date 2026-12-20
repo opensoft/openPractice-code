@@ -358,3 +358,100 @@ class InstalledInvitations(TestCase):
             with self.subTest(change=change), self.assertRaises(ApiFault) as error:
                 InvitationRequest.parse(request | change, "A")
             self.assertEqual(error.exception.status, 400)
+
+
+class VerificationAtThePractice(TestCase):
+    def setUp(self):
+        self.site = Site(self.enterContext(TemporaryDirectory()))
+        self.staff = acting("verifier")
+        self.resolve = Mock(return_value=self.staff)
+        self.prepared = Mock()
+        self.change = self.site.change
+        self.change("INSERT INTO grants VALUES('verifier','A','west','verify')")
+        self.ticket = self.pending("a", STAFF)
+
+    def pending(self, patient, actor):
+        from synthetic_site import ALICE
+
+        key, _, _ = self.site.call("preview", actor, patient)
+        self.site.call("advance", actor, key)
+        self.site.call("advance", actor, key, dispatch=True)
+        return self.site.call("pending", ALICE, self.site.sent[-1][2])
+
+    def screen(self, op="home", *, patient="a", ticket=None, confirmed=True):
+        from open_practice.patient_portal.registry_invitations import RegistryVerification
+        from open_practice.patient_portal.views import Context, Screen
+
+        fields = {} if op == "home" else dict(guard="check", op=op, patient=patient, ticket=ticket or self.ticket)
+        if fields and confirmed:
+            fields["in_person"] = "yes"
+        with self.site.command() as portal:
+            desk = RegistryVerification(portal, self.staff, self.resolve, self.prepared)
+            return Screen(portal, Context("verifier", actor=self.staff.roster_id), "check",
+                          verification=desk).handle(fields)
+
+    def test_verifier_sees_only_current_pending_patients_in_the_selected_office(self):
+        for person, issuer, practice, office in (("c", "birch-staff", "B", "west"),
+                                                 ("d", "east-staff", "A", "east")):
+            self.change("INSERT INTO grants VALUES('verifier',?,?,'verify')", practice, office)
+            other = self.pending(person, issuer)
+            with self.assertRaises(Held):
+                self.screen("verify", patient=person, ticket=other)
+        self.pending_again()
+        page = self.screen()
+        self.assertIn("Alice Test", page)
+        self.assertEqual(page.count("Activate access"), 1)
+        for label in ("Brett Example", "Carol Test", "Dawn Example", "@example", self.ticket,
+                      "Invite to portal", "Revoke access", "Invitation ·", "Send arrival link"):
+            self.assertNotIn(label, page)
+        self.prepared.assert_called_once_with(self.staff, "verification", ["a"])
+        self.site.now += 600
+        self.assertIn("No pending verifications", self.screen())
+        self.prepared.assert_called_once()
+
+    def pending_again(self):
+        from synthetic_site import ALICE
+
+        # Another pending reference for the same invitation must not duplicate the patient.
+        self.site.call("pending", ALICE, self.site.sent[0][2])
+
+    def test_explicit_proof_is_required_and_the_audit_records_the_independent_verifier_once(self):
+        with self.assertRaises(Held):
+            self.screen("verify", confirmed=False)
+        page = self.screen("verify")
+        self.assertIn("Access activated", page)
+        self.assertIn("No pending verifications", page)
+        with self.assertRaises(Held):
+            self.screen("verify")
+        with self.site.connection() as db:
+            actors = db.execute("SELECT actor,patient FROM audit WHERE action='identity' AND outcome='verified'")
+            self.assertEqual([tuple(row) for row in actors], [("verifier", "a")])
+        self.assertEqual(self.site.count("access"), 1)
+        self.assertEqual(self.site.count("pending"), 0)
+
+    def test_a_read_grant_alone_never_activates_a_pending_sign_in(self):
+        self.screen()
+        self.change("DELETE FROM grants WHERE actor='verifier'")
+        for op in ("home", "verify"):
+            with self.assertRaises(Held):
+                self.screen(op)
+        self.assertEqual(self.site.count("access"), 0)
+        self.assertEqual(self.site.count("pending"), 1)
+
+    def test_changed_reader_before_response_rolls_back_activation_and_proof(self):
+        self.resolve.side_effect = [self.staff, replace(self.staff, party_id="other")]
+        with self.assertRaises(Held):
+            self.screen("verify")
+        self.prepared.assert_not_called()
+        self.assertEqual(self.site.count("access"), 0)
+        self.assertEqual(self.site.count("pending"), 1)
+        self.resolve.side_effect = None
+        self.assertIn("Access activated", self.screen("verify"))
+
+    def test_verifier_operations_do_not_include_invitation_or_access_management(self):
+        for action in ("invite", "assist_invite", "issue", "revoke", "confirm", "dispatch", "detail"):
+            with self.assertRaises(Held):
+                self.screen(action)
+        self.prepared.assert_not_called()
+        self.assertEqual(self.site.count("pending"), 1)
+        self.assertEqual(len(self.site.sent), 1)

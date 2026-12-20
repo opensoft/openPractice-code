@@ -76,11 +76,12 @@ def phone_action(service, number):
 
 
 class Screen:
-    def __init__(self, owner, context, guard, *, healthlinc_url=None, scheduling_phone=None, billing_phone=None):
+    def __init__(self, owner, context, guard, *, verification=None, healthlinc_url=None, scheduling_phone=None, billing_phone=None):
         self.scheduling = phone_action("scheduling", scheduling_phone)
         self.billing = phone_action("billing", billing_phone)
         self.healthlinc_url = healthlinc_url
         self.owner, self.ctx, self.guard = owner, context, guard
+        self.verification = verification
 
     def form(self, label, op, *, fields="", described_by="", **values):
         hidden = dict(op=op, guard=self.guard, **values)
@@ -135,6 +136,27 @@ class Screen:
         details = f'<p id="recipient">{action} {text(name)} · {text(contact)}</p>'
         button = self.form(action+" invitation", op, key=key, described_by="recipient")
         return f"<section>{details}{button}</section>"
+
+    def activation_form(self, key, *, heading=""):
+        proof = self.prompt("Verification reference", "ticket")
+        proof += '<label><input type="checkbox" name="in_person" value="yes" required>Identity verified in person</label>'
+        return self.form("Activate access", "verify", patient=key, fields=proof, described_by=heading)
+
+    def verifier(self, op, data):
+        desk = self.verification
+        require(desk and desk.portal is self.owner and self.ctx.actor == desk.reader.roster_id)
+        require(op in ("home", "verify"))
+        if op == "verify":
+            require(data.get("patient") and data.get("ticket"))
+            pending = desk.execute(patient=data["patient"], ticket=data["ticket"], in_person=data.get("in_person") == "yes")
+        else:
+            pending = desk.execute()
+        content = "<p>No pending verifications</p>" if not pending else ""
+        for number, (key, name) in enumerate(pending, 1):
+            heading = f"person-{number}"
+            content += f'<section><h2 id="{heading}">{text(name)}</h2>'
+            content += self.activation_form(key, heading=heading) + "</section>"
+        return self.page(content, "Access activated" if op == "verify" else "")
 
     def staff(self, op, data):
         api, actor = self.owner, self.ctx.actor
@@ -205,10 +227,8 @@ class Screen:
                                          revision=api.access_revision(actor, key))
                 if row["state"] is not None and self.allowed(key, "assist"):
                     content += self.form("Assist in person", "assist_invite", patient=key)
-                proof = self.prompt("Verification reference", "ticket")
-                proof += '<label><input type="checkbox" name="in_person" value="yes" required>Identity verified in person</label>'
                 if self.allowed(key, "verify"):
-                    content += self.form("Activate access", "verify", patient=key, fields=proof)
+                    content += self.activation_form(key)
                 content += self.staff_tasks(key)
             content += "</section>"
         return self.page(content, status)
@@ -461,7 +481,8 @@ class Screen:
 
     def handle(self, data):
         op = data.get("op", "home")
-        require(self.ctx.role in ("staff", "patient", "guest"))
         if data:
             require(data.get("guard") == self.guard)
-        return {"staff": self.staff, "patient": self.patient, "guest": self.guest}[self.ctx.role](op, data)
+        actions = {"staff": self.staff, "patient": self.patient, "guest": self.guest, "verifier": self.verifier}
+        require(self.ctx.role in actions)
+        return actions[self.ctx.role](op, data)

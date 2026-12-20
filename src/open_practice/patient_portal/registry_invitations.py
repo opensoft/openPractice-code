@@ -113,3 +113,39 @@ class InvitationRequest:
                     confirmed=confirmed, held=held, assist=held and "assist" in permissions,
                     revoke=active and "revoke" in permissions,
                     replace=active and not masked and not confirmed)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryVerification:
+    """Verify a pending patient in person under the host's practice lock."""
+
+    portal: Portal
+    reader: RegistryActor
+    authorize_read: Callable[[], RegistryActor]
+    prepared: Callable[[RegistryActor, str, list[str]], None]
+
+    def _check(self):
+        require(self.authorize_read() == self.reader)
+        self.portal.one("SELECT 1 FROM grants WHERE actor=? AND practice=? AND office=? AND capability='verify'",
+                        self.reader.roster_id, self.reader.practice_id, self.reader.office_id)
+
+    def execute(self, *, patient=None, ticket=None, in_person=False):
+        """The host binds the reader. Neither an invitation grant nor a destination is needed."""
+        self._check()
+        api = self.portal
+        scope = self.reader.practice_id, self.reader.office_id
+        if patient is not None:
+            require(patient and ticket)
+            person = api.patient(patient)
+            require((person["practice"], person["office"]) == scope)
+            api.activate(self.reader.roster_id, patient, ticket, verified_in_person=in_person)
+        # One patient may present the same invitation in multiple sign-in attempts.
+        rows = api.sql("SELECT p.id FROM people p WHERE p.practice=? AND p.office=? AND p.active=1 "
+                       "AND EXISTS(SELECT 1 FROM invites i JOIN pending t ON t.invite=i.id "
+                       "WHERE i.patient=p.id AND i.state='sent' AND i.expires>? AND t.expires>?) ORDER BY p.id",
+                       *scope, api.now, api.now).fetchall()
+        waiting = [(row["id"], api.patient(row["id"])["display"]) for row in rows]
+        self._check()
+        if waiting:
+            self.prepared(self.reader, "verification", [key for key, _ in waiting])
+        return waiting

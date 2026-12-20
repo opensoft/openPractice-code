@@ -109,6 +109,7 @@ def prepared(actor, action, subjects):
 
 class WebPortal(Portal):
     # Each screen request owns a new instance. Several reads can build one page.
+    verification = None
     disclosure = None
     download = None
 
@@ -273,8 +274,17 @@ def scope(api, *, fields=None):
         # Distinct authenticated subjects, even when both receive the same email.
         subject = "test-person" if user == PATIENT else "second-person"
         return Context("patient", identity=IDP._verified_subject(subject))
-    require(user == "Guest")
-    return Context("guest")
+    if user == "Guest":
+        return Context("guest")
+
+    # A separate verifier may have patient read without any delivery authority.
+    def current_reader():
+        return resolve_staff_actor(user, practice_id=fixture.A, office_id=fixture.OFF,
+                                   capability="patient.read", for_update=True)
+
+    reader = current_reader()
+    api.verification = registry_invitations.RegistryVerification(api, reader, current_reader, prepared)
+    return Context("verifier", actor=reader.roster_id)
 
 
 def restore(context, token):
@@ -358,7 +368,7 @@ def screen(**kwargs):
             reset_on_denial = bool(context.guest and (request.method == "GET" or current_task)) or bool(
                 context.epoch and not api.sql("SELECT 1 FROM access WHERE epoch=?", context.epoch).fetchone()
             )
-            view = FormScreen(api, context, guard,
+            view = FormScreen(api, context, guard, verification=api.verification,
                               healthlinc_url=frappe.conf.get("open_practice_healthlinc_url"),
                               **practice_phones())
             view.csrf = csrf

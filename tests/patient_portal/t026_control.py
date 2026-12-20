@@ -226,7 +226,7 @@ def audit_counts(rows, state):
         assert type(row["at"]) is int and state["started"] <= row["at"] <= now
         actor = row["actor"]
         if state["household"] and actor == f.bench.RACE_BINDING:
-            assert row["patient"] == f.other and row["action"] == "email"
+            assert (row["patient"], row["action"]) in ((f.other, "email"), (f.pid, "identity"))
             actor = "staff"
         elif actor == f.STAFF:
             actor = "staff"
@@ -288,6 +288,9 @@ def verified_disclosures(state, business):
             expected = ["north"]
         elif role == "portal_guest":
             assert actor in links and action == "portal_guest_" + links[actor]
+        elif state["household"] and action == "portal_verification":
+            assert (actor, role) == (f.bench.RACE_BINDING, f.bench.ROLE)
+            assert event["sequence"] <= state.get("shared_after", sequence)
         elif state["household"] and action == "portal_invitation" and event["subjects"] == [f.other]:
             assert role == f.bench.ROLE and actor in (f.STAFF, f.bench.RACE_BINDING)
             expected = [f.other]
@@ -354,7 +357,7 @@ def snapshot(state):
         stopped=sum(row["outcome"] == "stopped" for row in attempts),
         revoked=sum(row["actor"] == f.STAFF and row["patient"] == f.pid and row["action"] == "invitation"
                     and row["outcome"] == "revoked" for row in audit),
-        verified=sum(row["actor"] == f.STAFF and row["action"] == "identity"
+        verified=sum(row["action"] == "identity"
                      and row["outcome"] == "verified" for row in audit),
         day=f.day, history=f.count("history"),
         no_fee=f.scalar("SELECT COUNT(*) FROM cancellations WHERE disposition='no_fee' AND reason='approved'"),
@@ -381,9 +384,13 @@ def snapshot(state):
     if state["household"]:
         result["second_issuer"] = dict(Counter(row["outcome"] for row in attempts
                                                 if row["actor"] == f.bench.RACE_BINDING))
-    if state["household"] and result["access"] == 2:
-        assert {row["patient"] for row in audit if row["actor"] == f.STAFF and row["action"] == "identity"
-                and row["outcome"] == "verified"} == {f.pid, f.other}
+        proofs = [(row["patient"], row["actor"]) for row in audit
+                  if row["action"] == "identity" and row["outcome"] == "verified"]
+        expected = [(f.pid, f.bench.RACE_BINDING), (f.other, f.STAFF)]
+        assert len(proofs) <= 2 and set(proofs) == set(expected[:len(proofs)])
+        result["independent_proofs"] = len(proofs)
+        if result["access"] == 2:
+            assert len(proofs) == 2
     if "mail" in state:
         delivered = len(state["mail"].messages())
         visits = result["audit_counts"].get("staff.guest_visit.issued", 0)
@@ -582,6 +589,17 @@ def control(action, state):
         return get_expiry_in_seconds()
     if state["claim"] and action in ("claim-hold", "claim-final", "claim-freeze", "claim-readback"):
         return claim_control(action, state)
+    if state["household"] and action in ("grant-verifier", "withdraw-verifier"):
+        f.db.lock()
+        args = (f.bench.RACE_BINDING, f.A, f.OFF)
+        if action == "grant-verifier":
+            f.db.execute("INSERT INTO grants VALUES(?,?,?,'verify')", args)
+        else:
+            removed = f.db.execute("DELETE FROM grants WHERE actor=? AND practice=? AND office=? "
+                                   "AND capability='verify'", args)
+            assert removed.rowcount == 1
+        f.db.commit()
+        return True
     if state["household"] and action in ("grant-issuer", "withdraw-issuer"):
         # Patient read and guarantor verification alone give no invitation authority.
         f.db.lock()

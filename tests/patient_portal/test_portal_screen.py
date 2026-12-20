@@ -202,3 +202,38 @@ class PortalScreenTests(TestCase):
         self.assertIn("Signed out of openPractice", result.body)
         self.assertIn("Keycloak may still be signed in", result.body)
         self.assertNotIn("Finish signing out", result.body)
+
+    def test_practice_help_after_sign_out_and_on_guest_reopen(self):
+        destination = "https://healthlinc.example.test/app"
+        self.site.conf.update(open_practice_healthlinc_url=destination,
+                              open_practice_scheduling_phone="+1 (720) 555-0130",
+                              open_practice_billing_phone="720.555.0131")
+        reopen = SimpleNamespace(**vars(self.request))
+        logout, controller = self.post_sign_out()
+        controller.return_value.logout_link = ""
+        web = self.load()
+        self.binding(web, "patient")
+        self.context.signed_in = True
+        view = web.FormScreen(self.owner, self.context, "guard", healthlinc_url=destination,
+                              **web.practice_phones())
+        view.csrf = "form-proof"
+        self.assertIn("Open HealthLinc", view.page("<p>Visit</p>"))
+
+        signed_out = web.screen()
+        logout.assert_called_once_with()
+        self.assertIn("Signed out of openPractice", signed_out.body)
+        self.site.request = reopen
+        self.site.session.user = "Guest"
+        self.binding(web)
+        guest = web.screen()
+        self.assertIn("No account is needed", guest.body)
+
+        for stage, response in (("sign-out", signed_out), ("reopen", guest)):
+            with self.subTest(stage=stage):
+                self.assertEqual(response.status, 200)
+                self.assertIn('href="tel:+17205550130">Call scheduling</a>', response.body)
+                self.assertIn('href="tel:7205550131">Call billing</a>', response.body)
+                self.assertNotIn(destination, response.body)
+                self.assertNotIn("Open HealthLinc", response.body)
+                self.assertNotIn("Next appointment", response.body)
+                self.assertNotIn("My balance", response.body)

@@ -624,6 +624,23 @@ class Journeys(TestCase):
                   currency="USD", event="stale")
         self.assertEqual(self.s.count("paid"), 0)
 
+    def test_repeated_owner_snapshot_preserves_visit_and_payment(self):
+        thread = self.call("staff_book", STAFF, "a", "one", "first")[1]
+        _, visit = self.issue("visit", thread)
+        _, payment = self.issue("payment", "a1")
+        self.call("guest_ack", visit)
+        self.s.change("UPDATE slots SET instructions=instructions,starts=starts,revision=revision WHERE id='first'")
+        self.s.change("UPDATE visits SET slot=slot,patient=patient,version=version,eligible=eligible")
+        self.s.change("UPDATE money SET eligible=eligible,version=version,guest=guest WHERE id='a1'")
+        self.assertTrue(self.call("guest", visit, "visit")["done"])
+        self.call("guest_ack", visit)
+        self.assertEqual(self.s.count("acknowledgments"), 1)
+        self.assertEqual(self.call("guest", payment, "payment")["amount"], 1275)
+        self.s.change("UPDATE money SET eligible=0 WHERE id='a1'")
+        self.deny("guest", payment, "payment")
+        self.s.change("UPDATE slots SET instructions='New instructions' WHERE id='first'")
+        self.deny("guest", visit, "visit")
+
     def test_implicit_instruction_change(self):
         thread = self.call("staff_book", STAFF, "a", "one", "first")[1]
         _, old = self.issue("visit", thread)

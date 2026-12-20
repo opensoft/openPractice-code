@@ -1338,7 +1338,7 @@ def exercise_account_free(browser, *, contact_window=False):
     retry = resume_before_submit(visit, "Acknowledge", "Acknowledgment needed", touch=True)
     press(visit, "Acknowledge", touch=True)
     notice(visit, "Acknowledged")
-    assert control("status")["by_guest"] == 1
+    assert control("repeat-published-values")["by_guest"] == 1
     press(retry, "Acknowledge", touch=True)
     notice(retry, "Acknowledged")
     expect(retry.get_by_role("button", name="Acknowledge", exact=True)).to_have_count(0)
@@ -1381,6 +1381,7 @@ def exercise_account_free(browser, *, contact_window=False):
             notice(staff, "Link revoked")
             press(money, "Refresh", 403)
             assert control("status")["checkout"] == 0
+    assert control("repeat-published-values")["checkout"] == 0
     retry = resume_before_submit(money, "Pay now", "Payment due")
     press(money, "Pay now")
     notice(money, "Payment pending processor confirmation")
@@ -1428,7 +1429,7 @@ def exercise_account_free(browser, *, contact_window=False):
     assert final["audit_counts"]["processor.payment.posted"] == 1
     return dict(counts=final, pages=dict(traffic), tls="1.3", independent_guest=True, callbacks=2,
                 changed_instructions=True, available=True, revoked_both=True, external_messages=0,
-                second_tab_retries=dict(acknowledgment=1, checkout=1, paid_views=2))
+                unchanged_publications=2, second_tab_retries=dict(acknowledgment=1, checkout=1, paid_views=2))
 
 
 def facility_assignment(browser, other):

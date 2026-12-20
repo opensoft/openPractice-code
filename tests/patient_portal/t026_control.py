@@ -806,6 +806,14 @@ def control(action, state):
         assert f.count("money") == (2 if action == "online" else 0)
         assert frappe.db.sql("SELECT COUNT(*) FROM t026_owner_money")[0][0] == 2
         f.db.commit()
+    elif action == "repeat-published-values" and state["account_free"]:
+        # Repeat the owner's current publication under the same practice lock.
+        f.db.lock()
+        assert f.count("visits") == 1 and f.count("money") == 2
+        f.db.execute("UPDATE slots SET instructions=instructions, starts=starts, revision=revision WHERE id='s'")
+        f.db.execute("UPDATE visits SET slot=slot, patient=patient, version=version, eligible=eligible")
+        f.db.execute("UPDATE money SET eligible=eligible, version=version, guest=guest WHERE id='n'")
+        f.db.commit()
     elif action == "instructions" and state["account_free"]:
         f.db.lock()
         assert f.db.execute("UPDATE slots SET revision=2, instructions='Use main entrance' "

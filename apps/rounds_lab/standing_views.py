@@ -1,5 +1,6 @@
 """Practice capacity and facility confirmation screens for Willow Court."""
 from components import button, check, grid, line, panel, title, toolbar
+from cover_views import staff_cover
 from published_example import OPERATOR, SITE
 from published_views import resident_name
 
@@ -34,6 +35,7 @@ def standing(lab):
                    + button("Publish standing rounds", "publish-series"))
     else:
         actions = "<p>Check future availability and scheduling access for the full series.</p>"
+    cover = staff_cover(example) if book else ""
     if lab.wednesday.provider_access() != grant:
         raise PermissionError
     return (title("Willow Court · Dr. Lee", "Standing rounds",
@@ -41,7 +43,7 @@ def standing(lab):
                   "and a 10-minute buffer. Visits start at 9:30 AM.")
             + grid(panel("Time for visits", details)
                    + panel("Published dates" if book else "Review availability", actions))
-            + button("Back to route", "back", "secondary"))
+            + cover + button("Back to route", "back", "secondary"))
 
 
 def _date_item(row):

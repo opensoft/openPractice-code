@@ -77,12 +77,21 @@ class CoverReviewTests(TestCase):
         prior = self.prepare()
         for rows in ((), list(self.visits), ("unexpected",), self.visits[::-1],
                      (self.first, replace(self.second, provider="other")),
-                     (self.first, replace(self.second, resident="A1")),
                      (self.first, overlapping), (self.first, next_day), (overnight,)):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 self.review.prepare(self.session, self.selection, "proposal", rows)
         with self.assertRaises(PermissionError):
             self.resolve(prior)
+
+    def test_distinct_visits_for_one_resident_may_end_at_midnight(self):
+        midnight = (self.now + timedelta(days=1)).replace(hour=0)
+        late = replace(self.first, start=midnight - timedelta(minutes=15), end=midnight)
+        self.visits = (self.first, late)
+        token = self.prepare()
+        self.assertEqual(self.resolve(token), self.visits)
+        self.visits = (replace(late, end=midnight + timedelta(minutes=1)),)
+        with self.assertRaises(ValueError):
+            self.prepare()
 
     def test_one_ineligible_resident_blocks_whole_day(self):
         for changes in (dict(practice="south"), dict(organization="other"), dict(site="B"),
@@ -123,14 +132,16 @@ class CoverReviewTests(TestCase):
                               (self.store, ("roster",)), (self.store, ("schedule",))):
             user = store.sign_in(rights[0], verified=True)
             grant = self.membership(actor=rights[0], store=store, operations=rights)
+            selection = user.switch(grant.id)
             with self.assertRaises(PermissionError):
-                self.review.prepare(user, user.switch(grant.id), "proposal", self.visits)
+                self.review.prepare(user, selection, "proposal", self.visits)
 
     def test_current_session_selection_revocation_and_reissue(self):
         token = self.prepare()
         other = self.store.sign_in("coordinator", verified=True)
+        selection = other.switch(self.member.id)
         with self.assertRaises(PermissionError):
-            self.review.resolve(other, other.switch(self.member.id), token, "proposal", self.visits)
+            self.review.resolve(other, selection, token, "proposal", self.visits)
         self.session.switch(self.membership(site="B").id)
         self.selection = self.session.switch(self.member.id)
         with self.assertRaises(PermissionError):

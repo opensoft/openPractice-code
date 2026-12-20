@@ -1,5 +1,6 @@
 """Staff plan for one Wednesday and Willow Court's own calendar."""
 from components import button, check, dropdown, grid, line, metric, panel, title, toolbar
+from cover_views import facility_cover
 from published_example import MODES, ORIGINS, SOURCES
 
 WEDNESDAY = "Willow Court · Wednesday, January 6"
@@ -100,6 +101,11 @@ def _requests(choices, pending):
 def calendar(lab, clock):
     example = lab.wednesday
     grant = example.facility_access()
+    selection = lab.selection
+    # Read replacement options first so a transfer during the comparison
+    # also filters the calendar. Recheck the proposal after the calendar read.
+    cover = lab.standing.cover
+    proposal = cover.listing()
     if example.book:
         content = _published(lab, clock)
     elif lab.standing.book:
@@ -110,7 +116,8 @@ def calendar(lab, clock):
         content += _appointments(example, rows)
     else:
         content = title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.")
-    if example.facility_access() != grant:
+    content += facility_cover(cover, proposal)
+    if lab.selection != selection or example.facility_access() != grant:
         raise PermissionError
     return content + button("Back to roster", "back", "secondary")
 

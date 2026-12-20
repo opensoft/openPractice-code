@@ -62,11 +62,12 @@ class CoverCandidateTests(TestCase):
             self.assertIn("time", rejected.reason)
 
     def test_required_provider_on_one_visit_blocks_whole_substitution(self):
-        locked = replace(LAST, need=replace(LAST.need, provider="Lee"))
-        for option in compare(originals=(FIRST, locked)):
-            self.assertIn("provider", option.reason)
-            self.assertIsNone(option.segment)
-            self.assertIsNone(option.travel)
+        for provider in ("Lee", "Kim"):
+            locked = replace(LAST, need=replace(LAST.need, provider=provider))
+            for option in compare(originals=(FIRST, locked)):
+                self.assertIn("provider", option.reason)
+                self.assertIsNone(option.segment)
+                self.assertIsNone(option.travel)
 
     def test_other_work_conflicts_during_drives_setup_gap_visits_and_buffer(self):
         for minute in (480, 495, 500, 520, 544, 545, 565, 574):
@@ -101,8 +102,9 @@ class CoverCandidateTests(TestCase):
                 self.assertIsNone(option.travel)
 
     def test_reject_ambiguous_candidates_and_invalid_originals(self):
+        second = replace(KIM, start=490)
         with self.assertRaisesRegex(ValueError, "one candidate"):
-            compare(candidates=(KIM, replace(KIM, start=490)))
+            compare(candidates=(KIM, second))
         for originals in ((), (FIRST, FIRST), (FIRST, replace(LAST, provider="other")),
                           (FIRST, replace(LAST, need=replace(LAST.need, day=TUE))),
                           (replace(FIRST, end=516),), (replace(FIRST, need=replace(FIRST.need, day=None)),)):

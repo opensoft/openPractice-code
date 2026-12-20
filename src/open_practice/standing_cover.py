@@ -109,7 +109,8 @@ class CoverBook:
             self._history.append(offer)
             return offer
 
-    def respond(self, actor: str, reference: str, action: str) -> Offer:
+    def respond(self, actor: str, reference: str, action: str, *,
+                current: Callable[[], bool] = lambda: True) -> Offer:
         """Decide only the current proposal, preserving the first decision and its actor."""
         _references(actor, reference, action)
         if action not in _DECISIONS:
@@ -121,10 +122,14 @@ class CoverBook:
             self._require(actor, action, offer.originals, offer.segment)
             status = _DECISIONS[action]
             if offer.status != "proposed":
+                if current() is not True:
+                    raise PermissionError(_DENIED)
                 if (offer.status, offer.decided_by) != (status, actor):
                     raise ValueError("The coverage proposal already has a decision.")
                 return offer
             updated = replace(offer, status=status, decided_by=actor)
             self._require(actor, action, offer.originals, offer.segment)
+            if current() is not True:
+                raise PermissionError(_DENIED)
             self._history[-1] = updated
             return self._history[-1]

@@ -28,10 +28,8 @@ class _Cover:
 def _validate_day(visits: tuple[CalendarVisit, ...]) -> None:
     first = visits[0]
     if any(v.provider != first.provider or v.start.date() != first.start.date()
-           or v.end.date() != first.start.date() for v in visits):
+           or (v.end - datetime.resolution).date() != first.start.date() for v in visits):
         raise ValueError("Review one provider on a single UTC date.")
-    if len({v.resident for v in visits}) != len(visits):
-        raise ValueError("Each resident must appear once.")
     if any(a.end > b.start for a, b in zip(visits, visits[1:])):
         raise ValueError("Provide ordered visits without overlap.")
 

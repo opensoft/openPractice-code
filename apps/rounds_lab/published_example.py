@@ -219,7 +219,9 @@ class WednesdayRound:
     def _calendar_action(self, action, fields):
         self.facility_access()
         session, selection = self.lab.session, self.lab.selection
-        if action.startswith(("accept-", "decline-")):
+        if action.startswith("cover-"):
+            self.notice = self.lab.standing.cover.respond(action)
+        elif action.startswith(("accept-", "decline-")):
             self.notice = self.lab.relief.respond(action)
         elif action == "reserve":
             self._reserve(fields)

@@ -41,8 +41,8 @@ def _validate(originals: tuple[Reservation, ...]) -> None:
 
 def _conflict(segment: Segment, candidate: Candidate, visits: tuple[Reservation, ...],
               busy: tuple[Segment, ...]) -> str:
-    if any(r.need.provider not in (None, segment.provider) for r in visits):
-        return "A visit requires another provider."
+    if any(r.need.provider is not None for r in visits):
+        return "A visit requires a specific provider."
     if any(r.start < segment.start or r.end > segment.start + segment.minutes for r in visits):
         return "Cannot keep every original visit time."
     # The whole trip must be clear, even during setup, a gap or the final buffer.

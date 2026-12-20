@@ -117,7 +117,7 @@ class DayCover:
         return self.current_visits(visits) == visits
 
     def _permitted(self, grant, originals):
-        return (bool(originals) and self.lab.now <= self._at(DEPARTURE)
+        return (bool(originals) and not self.lab.round_day.started and self.lab.now <= self._at(DEPARTURE)
                 and (grant.expires_at is None or self._at(originals[-1].end) <= grant.expires_at))
 
     def _authorized(self, actor, action, originals, segment):

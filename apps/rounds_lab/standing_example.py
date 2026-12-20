@@ -32,8 +32,9 @@ class StandingRounds:
         self.review = SeriesReview(lab.store, lab.roster, clock=lambda: lab.now)
         self.saved = None
 
-    def schedule(self):
-        dates = {day for pattern in self.patterns.values() for day in pattern.dates()}
+    def schedule(self, only=None):
+        dates = {day for pattern in self.patterns.values() for day in pattern.dates()
+                 if only is None or day == only}
         windows, drives = [], []
         for day in sorted(dates):
             mode, minutes = DAYS[day.weekday()]
@@ -52,7 +53,7 @@ class StandingRounds:
         return upcoming
 
     def _future(self, day):
-        return self.lab.now <= _at(day, 540)
+        return self.lab.now <= _at(day, 540) and not (day == self.start and self.lab.round_day.started)
 
     def staff_action(self, action):
         grant = self.lab.wednesday.provider_access()

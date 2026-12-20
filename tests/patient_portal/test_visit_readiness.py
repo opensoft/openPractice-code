@@ -238,7 +238,7 @@ class VisitReadinessTests(TestCase):
             current, = self.service.entries(user, selected)
             self.service.set_ready(user, selected, current.token, True)
 
-        for read_held in (self.entries, lambda: self.service.status(self.visit)):
+        for read_held in (self.entries, self.service.reconcile, lambda: self.service.status(self.visit)):
             first, = self.entries()
             self.update(first, False)
             self.rows = []

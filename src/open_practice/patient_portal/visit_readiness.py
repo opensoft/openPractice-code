@@ -91,6 +91,18 @@ class VisitReadiness:
                     return
             raise PermissionError(_STALE)
 
+    def reconcile(self) -> None:
+        """Retire observed holds using the trusted complete list, even outside the board."""
+        with self._lock:
+            prior = dict(self._states)
+        if not prior:
+            return
+        confirmed = set(self._read())
+        with self._lock:
+            for visit in prior.keys() - confirmed:
+                if self._states.get(visit) is prior[visit]:
+                    del self._states[visit]
+
     def status(self, visit: CalendarVisit) -> bool | None:
         return self.statuses((visit,))[visit]
 

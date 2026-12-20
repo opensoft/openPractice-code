@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from billing_example import can_view_finance
 from components import choice
+from day_example import OPEN_DAY, SITE_DAY, STAFF_DAY, RoundDay
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
@@ -160,10 +161,13 @@ class Lab:
         )
         # A previous shift has already requested seven visits at three sites.
         for site, count in zip(SITES, (3, 2, 2)):
+            operations = {"roster", "schedule"}
+            if site in ("A", "B"):
+                operations.add("coordinate")
+            if site == "B":
+                operations.add("finance")
             self.store.add_login(ACTOR, PRACTICE, "facility", "operator-" + site,
-                                 site=site, evidence="fixture-membership-" + site,
-                                 operations={"roster", "schedule", "coordinate", "finance"} if site == "B"
-                                 else {"roster", "schedule"})
+                                 site=site, evidence="fixture-membership-" + site, operations=operations)
             for resident in ROSTERS[site]:
                 self.roster.admit("admit-" + resident, self.original_period(site, resident))
             self.schedule.add_to_rounds("prior-shift", site, [
@@ -177,6 +181,7 @@ class Lab:
         self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
         self.relief = FridayRound(self, PRACTICE, DAY + timedelta(days=4))
         self.standing = StandingRounds(self, PRACTICE, LEE, NEXT_DAY, CADENCES)
+        self.round_day = RoundDay(self)
 
     @staticmethod
     def original_period(site, resident):
@@ -341,7 +346,11 @@ class Lab:
             self._rounds(action, fields)
 
     def _rounds_page(self, action, fields):
-        if self.page == "planner":
+        if self.page in (STAFF_DAY, SITE_DAY):
+            self.round_day.act(action)
+        elif action == OPEN_DAY and self.page in ("standing", "calendar"):
+            self.round_day.open(self.page == "standing")
+        elif self.page == "planner":
             self._planner_action(action, fields)
         elif self.page == "standing":
             self.standing.staff_action(action)

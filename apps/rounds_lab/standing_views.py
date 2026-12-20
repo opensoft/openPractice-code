@@ -1,6 +1,7 @@
 """Practice capacity and facility confirmation screens for Willow Court."""
 from components import button, check, grid, line, panel, title, toolbar
 from cover_views import staff_cover
+from day_example import OPEN_DAY
 from published_example import OPERATOR, SITE
 from published_views import resident_name
 
@@ -36,6 +37,10 @@ def standing(lab):
     else:
         actions = "<p>Check future availability and scheduling access for the full series.</p>"
     cover = staff_cover(example) if book else ""
+    if lab.round_day.started:
+        actions += "<p>Monday rounds are underway. New bookings are closed for this date.</p>"
+    if book and lab.round_day.can_open(grant):
+        actions += button("Monday progress", OPEN_DAY)
     if lab.wednesday.provider_access() != grant:
         raise PermissionError
     return (title("Willow Court · Dr. Lee", "Standing rounds",

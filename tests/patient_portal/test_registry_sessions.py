@@ -361,6 +361,19 @@ class DeskBooking(TestCase):
             self.schedule.reconcile(self.patient, 102)
             self.assertEqual(self.api.db.sql.call_count, 2)
 
+    def test_linked_visit_with_unknown_end_cannot_be_assumed_historical(self):
+        self.schedule._reconciled_at = self.offer["starts"] - 1
+        broken = dict(self.visit, thread="broken", ends=None)
+        for visits in ([dict(broken)], [dict(self.visit), dict(broken)]):
+            with self.subTest(count=len(visits)):
+                before = [dict(v) for v in visits]
+                with self.assertRaises(Held):
+                    self.schedule.verify_many(self.patient, visits)
+                self.assertEqual(visits, before)
+        cancelled = [dict(broken, state="cancelled")]
+        self.schedule.verify_many(self.patient, cancelled)
+        self.assertEqual(cancelled, [])
+
     def test_retired_history_does_not_block_current_appointments(self):
         retired = dict(self.visit, id="past", state="cancelled", thread="old")
         edited = dict(self.visit, state="cancelled", thread="edited")

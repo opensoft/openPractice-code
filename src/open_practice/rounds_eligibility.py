@@ -122,7 +122,7 @@ def _permitted(need: Need, old: Assignment, substitutes: Iterable[str]) -> Need:
     candidates = (old.provider, *substitutes)
     _references(*candidates)
     allowed = tuple(p for p in dict.fromkeys(candidates) if need.providers is None or p in need.providers)
-    return replace(need, providers=allowed)
+    return Need(need.id, need.minutes, resident=need.resident, providers=allowed, resources=need.resources)
 
 
 def _slot(visit: Assignment):

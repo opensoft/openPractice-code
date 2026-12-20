@@ -23,6 +23,7 @@ COMPARE_FEES = "Compare fees"
 REMIND = "Preview reminder"
 COMPARE_CAPACITY = "Compare capacity"
 NIA_NAME = "Nia Lane"
+ELI_NAME = "Eli Lane"
 
 
 def exercise(page, url):
@@ -51,7 +52,7 @@ def exercise(page, url):
     page.get_by_label("Keep pending").select_option("eli")
     click("Simulate partial approval")
     click(SCHEDULE_FAMILY)
-    expect(page.get_by_label("Eli Lane")).to_have_count(0)
+    expect(page.get_by_label(ELI_NAME)).to_have_count(0)
     click(FIND_APPOINTMENTS)
     visible("70 min together")
     click(MY_ACCOUNTS)
@@ -68,7 +69,7 @@ def exercise(page, url):
     page.get_by_role("checkbox", name=NIA_NAME).check()
     click(REMIND)
     visible("Combined reminder preview only.")
-    page.get_by_role("checkbox", name="Eli Lane").check()
+    page.get_by_role("checkbox", name=ELI_NAME).check()
     click(REMIND)
     visible("Everyone must approve the same destination.")
     click("Check in ready visits (2)")
@@ -78,7 +79,7 @@ def exercise(page, url):
     fits()
     click("Back to appointments")
     page.get_by_label(NIA_NAME).check()
-    page.get_by_label("Eli Lane").check()
+    page.get_by_label(ELI_NAME).check()
     click("Move selected visits")
     visible("40 min together")
     click("9:00 AM – 9:40 AM")

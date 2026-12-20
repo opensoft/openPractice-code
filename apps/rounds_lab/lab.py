@@ -31,6 +31,7 @@ SCENARIOS = {"both": "Both clinicians", "solo": "Limit to one clinician",
              "callout": "One clinician calls out", "shared": "One shared assistant", **DATED}
 CHOI = "Dr. Choi"
 KIM = "Dr. Kim"
+LEE = "Dr. Lee"
 FAMILY = {"maya": ("Maya", 30), "nia": ("Nia", 20), "eli": ("Eli", 20), "theo": ("Theo", 20)}
 SITES = {"A": "Willow Court", "B": "Oak Terrace", "C": "Pine House"}
 ROSTERS = {site: tuple(f"{site}{i}" for i in range(1, 9 if site == "B" else 6)) for site in SITES}
@@ -56,7 +57,7 @@ def _team_inputs(scenario):
     """One synthetic site with 30 minutes reserved at each end of each shift."""
     clinicians = (
         parallel.Clinician(CHOI, 540, 720, 30, 30, confirmed=scenario != "callout"),
-        parallel.Clinician("Dr. Lee", 540, 660, 30, 30),
+        parallel.Clinician(LEE, 540, 660, 30, 30),
         parallel.Clinician(KIM, 540, 720, 30, 30, confirmed=False),
         parallel.Clinician("Dr. Patel", 540, 720, 30, 30, eligible=False),
     )
@@ -74,7 +75,7 @@ def dated_team(scenario):
     roster = [replace(c, confirmed=True) if c.provider == KIM else c for c in clinicians]
     terms = (PRACTICE, "A", "rounds")
     credentials = [Credential(*terms, CHOI, DAY, expires=NEXT_DAY),
-                   Credential(*terms, "Dr. Lee", DAY), Credential(*terms, KIM, NEXT_DAY)]
+                   Credential(*terms, LEE, DAY), Credential(*terms, KIM, NEXT_DAY)]
     permissions = {a.id: (KIM,) for a in prior.assignments if a.provider == CHOI}
     equipment = ()
     if scenario == "scanner":
@@ -581,7 +582,7 @@ class Lab:
         pattern = CADENCES[self.cadence]
         # The practice provided these remaining minutes after other visits and travel.
         modes = {0: "fixed", 2: "flexible", 4: "on-demand"}
-        segments = {day: groups.Segment(day, "Dr. Lee", 30, modes[day.weekday()],
+        segments = {day: groups.Segment(day, LEE, 30, modes[day.weekday()],
                                         confirmed=day != DAY + timedelta(days=4), start=540)
                     for day in pattern.dates()}
 

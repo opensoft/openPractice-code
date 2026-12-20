@@ -51,6 +51,7 @@ class StandingBook:
     def __init__(
         self, segments: Iterable[Segment], *,
         authorize: Callable[[str, Need, datetime, Segment], bool],
+        covered: Callable[[tuple[Segment, ...]], bool] | None = None,
     ):
         self._remaining: dict[date, Segment] = {}
         for segment in segments:
@@ -58,8 +59,9 @@ class StandingBook:
                 raise ValueError("Publish one confirmed window per date.")
             self._remaining[segment.day] = segment
         self._authorize = authorize
+        self._covered = covered
         self._lock = Lock()
-        self._bookings: dict[tuple[str, str, date], Reservation] = {}
+        self._bookings: dict[tuple[str, str, date, datetime], Reservation] = {}
         self._requests: dict[tuple[str, str], _Receipt] = {}
 
     @property
@@ -83,7 +85,7 @@ class StandingBook:
         window = self._remaining.get(need.day)
         if window != row.segment:
             raise ValueError("Published availability changed. Refresh the preview.")
-        if (need.patient, need.reference, need.day) in self._bookings:
+        if (need.patient, need.reference, need.day, admitted) in self._bookings:
             raise ValueError("This occurrence is already booked.")
         return Reservation(need, admitted, window.provider, window.start, window.start + need.minutes)
 
@@ -109,6 +111,9 @@ class StandingBook:
                 reservations = tuple(self._reserve(row, admitted) for row in rows)
             # Later date lookups may have outlived a grant for an earlier date.
             self._require(actor, rows, admitted)
+            # Check the entire series against one schedule after all per-visit reads.
+            if self._covered is not None and self._covered(tuple(r.segment for r in rows)) is not True:
+                raise PermissionError("Coverage changed. Review the current schedule.")
             if prior is None:
                 self._commit(request, _Receipt(rows, reservations))
             return reservations
@@ -118,5 +123,5 @@ class StandingBook:
             need = booking.need
             segment = self._remaining[need.day]
             self._remaining[need.day] = replace(segment, start=booking.end, minutes=segment.minutes - need.minutes)
-            self._bookings[need.patient, need.reference, need.day] = booking
+            self._bookings[need.patient, need.reference, need.day, booking.service_start] = booking
         self._requests[request] = receipt

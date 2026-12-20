@@ -49,11 +49,14 @@ def plan(practice: str, site: str, service: str, windows: Iterable[Window],
     if len({window.day for window in ordered}) != len(ordered):
         raise ValueError("Supply only one window per date.")
 
-    roster, drives, absences = tuple(credentials), tuple(estimates), tuple(leave)
+    roster, absences = tuple(credentials), tuple(leave)
+    drives: dict[date, list[Drive]] = {}
+    for drive in estimates:
+        drives.setdefault(drive.day, []).append(drive)
     rows = []
     for window in ordered:
         option, = compare(practice, site, window.day, service, (window.candidate,), (),
-                          roster, drives, setup=setup, leave=absences)
+                          roster, drives.get(window.day, ()), setup=setup, leave=absences)
         # A verified segment is usable even though no visits were requested.
         segment = replace(option.segment, mode=window.mode) if option.segment else None
         rows.append(Row(window.day, window.mode, option.provider, segment,

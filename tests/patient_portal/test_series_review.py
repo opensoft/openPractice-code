@@ -105,6 +105,21 @@ class SeriesReviewTests(TestCase):
         with self.assertRaises(PermissionError):
             self.prepare()
 
+    def test_first_visit_starts_during_calendar_read(self):
+        token = self.prepare()
+
+        def advance():
+            self.now = self.first.start + timedelta(seconds=1)
+            return self.now
+
+        self.roster._clock = advance
+        self.now = self.first.start
+        with self.assertRaises(PermissionError):
+            self.resolve(token)
+        self.now = self.first.start
+        with self.assertRaises(PermissionError):
+            self.prepare()
+
     def test_recheck_when_start_passes_or_earlier_discharge_is_recorded(self):
         token = self.prepare()
         self.now = self.first.start
@@ -133,8 +148,9 @@ class SeriesReviewTests(TestCase):
     def test_no_cross_session_use_context_switch_withdrawal_or_reissue(self):
         token = self.prepare()
         other = self.store.sign_in("coordinator", verified=True)
+        selection = other.switch(self.grant.id)
         with self.assertRaises(PermissionError):
-            self.review.resolve(other, other.switch(self.grant.id), token, self.visits)
+            self.review.resolve(other, selection, token, self.visits)
         self.session.switch(self.membership(site="B").id)
         with self.assertRaises(PermissionError):
             self.resolve(token)
@@ -167,8 +183,9 @@ class SeriesReviewTests(TestCase):
                               (self.store, ("schedule",)), (self.store, ("finance",))):
             member = self.membership(store=store, actor=rights[0], operations=rights)
             user = store.sign_in(rights[0], verified=True)
+            selection = user.switch(member.id)
             with self.assertRaises(PermissionError):
-                self.review.prepare(user, user.switch(member.id), self.visits)
+                self.review.prepare(user, selection, self.visits)
 
     def test_late_prepare_or_resolve_cannot_overwrite_newer_review(self):
         latest = []

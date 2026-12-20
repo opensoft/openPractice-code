@@ -39,7 +39,6 @@ class SeriesReview:
     def _validate(self, session, selection, visits) -> str:
         if type(visits) is not tuple or not visits:
             raise ValueError("Provide a nonempty tuple of available visits.")
-        now = _instant(self._clock())
         calendar = FacilityCalendar(self._store, self._roster, lambda: visits)
         rows = calendar.entries(session, selection)
         # The calendar filters unauthorized rows. A series must pass as a whole.
@@ -50,6 +49,7 @@ class SeriesReview:
         if any(a.start.date() == b.start.date() or a.end > b.start for a, b in zip(rows, rows[1:])):
             raise ValueError("Choose distinct dates without overlapping visits.")
         grant = session.require(selection, "schedule")
+        now = _instant(self._clock())
         if rows[0].start < now or (grant.expires_at is not None and rows[-1].end > grant.expires_at):
             raise PermissionError(_UNAVAILABLE)
         return grant.id

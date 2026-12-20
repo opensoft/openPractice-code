@@ -9,6 +9,7 @@ from pricing_example import MARGINS, pricing
 from published_example import OPERATOR, SITE
 from published_views import CALENDAR, calendar, friday_coverage, publication, resident_name
 from representatives import representatives
+from standing_views import confirm_series, dates_panel, standing
 from visit_prep import preparation
 
 SIGN_IN = "Sign in"
@@ -220,24 +221,41 @@ def _resident_row(default, needs, booked):
     return row + check("resident", default.patient, name, duration), True
 
 
+def _roster_bookings(lab, published, site):
+    booked, upcoming = {}, {}
+    if not published:
+        requests = lab.requests(site)
+        return booked, upcoming, requests, lab.roster.residents(lab.session, lab.selection)
+    entries, current = lab.wednesday.roster_data()
+    residents = lab.roster.residents(lab.session, lab.selection)
+    for row in entries:
+        if not row.within(lab.roster.active_period(row.practice, OPERATOR, site, row.resident)):
+            continue
+        if row.start.date() < lab.standing.start:
+            booked.setdefault(row.resident, row)
+        elif row.start >= lab.now:
+            upcoming.setdefault(row.resident, row)
+    requests = [need for need, stay in current if lab.roster.is_current(stay)]
+    return booked, upcoming, requests, residents
+
+
 def roster(lab):
     grant = lab.access("facility", "roster")
     site = grant.site
     published = (site, grant.subject) == (SITE, OPERATOR)
-    booked = {}
-    if published:
-        entries, current = lab.wednesday.roster_data()
-        booked = {row.resident: row for row in entries}
-        requests = [need for need, _ in current]
-    else:
-        requests = lab.requests(site)
+    selection = lab.selection
+    booked, upcoming, requests, residents = _roster_bookings(lab, published, site)
+    if selection != lab.selection or lab.access("facility") != grant:
+        raise PermissionError
     total = sum(r.minutes or 0 for r in requests)
     unknown = sum(r.minutes is None for r in requests)
     people = ""
     submit = ""
-    for p in lab.roster.residents(lab.session, lab.selection):
+    for p in residents:
         row, available = _resident_row(lab.need(p), [r for r in requests if r.patient == p], booked.get(p))
         people += row
+        if p in upcoming:
+            people += line(resident_name(p), f"Next in series · {upcoming[p].start:%a %b %d, %H:%M}")
         if available:
             submit = button("Add to rounds", "submit")
     if people:
@@ -253,28 +271,23 @@ def roster(lab):
 
 
 def series(lab):
-    site = lab.access("facility", "roster").site
+    grant = lab.access("facility", "roster")
+    site = grant.site
+    selection = lab.selection
+    period = lab.roster.require_resident(lab.session, selection, lab.resident)
     rows = lab.occurrences()
-    residents = lab.roster.residents(lab.session, lab.selection)
+    residents = lab.roster.residents(lab.session, selection)
+    if (selection != lab.selection or not lab.roster.is_current(period)
+            or lab.access("facility") != grant or lab.resident not in residents):
+        raise PermissionError
     controls = (select("subject", "Resident", residents, lab.resident)
                 + select("cadence", "Visit pattern", CADENCES, lab.cadence))
-    items = ""
-    for row in rows:
-        day = row.need.day
-        detail = row.reason
-        if row.segment:
-            detail = f"{row.segment.mode.capitalize()} · {row.need.minutes} min available"
-        items += check("skip", day.isoformat(), f"Skip {day:%a, %b %d}", detail,
-                       row.status == "skipped")
-    available = sum(row.status == "available" for row in rows)
-    pending = sum(row.status == "pending" for row in rows)
-    return (title(SITES[site], "Recurring rounds",
-                  "Preview a separate series for one resident. Monday is fixed, Wednesday is flexible "
-                  "and Friday needs confirmation. No visits are booked.")
-            + toolbar(controls + button("Update preview", "preview"))
-            + panel(f"{available} available · {pending} pending",
-                    "<p>Select any dates to skip, then update the preview. Changing the resident "
-                    "or pattern clears skipped dates.</p>" + items)
+    published = lab.standing.active(grant)
+    intro = ("Choose visits starting January 11. Review the dates and times before booking."
+             if published else "Preview a separate series for one resident. Monday is fixed, Wednesday is "
+             "flexible and Friday needs confirmation. No visits are booked.")
+    return (title(SITES[site], "Recurring rounds", intro)
+            + dates_panel(rows, published, controls)
             + button("Back to roster", "back", "secondary"))
 
 
@@ -328,9 +341,10 @@ def exercises(lab):
                    "<p>Try nine visits with a provider limit, a callout or one shared assistant.</p>"
                    + button("Compare clinicians", "team", "secondary"))
     if "conduct_rounds" in lab.access("staff").operations:
-        panels += panel("Wednesday at Willow Court",
+        panels += panel("Rounds at Willow Court",
                         "<p>Reserve travel time and offer the remaining minutes to the facility.</p>"
-                        + button("Wednesday round", "publication", "secondary"))
+                        + button("Wednesday round", "publication", "secondary")
+                        + button("Standing rounds", "standing", "secondary"))
     if "review" in lab.access("staff").operations:
         if lab.transferred:
             message = "Resident A4 has moved to Oak Terrace."
@@ -529,6 +543,7 @@ def document(lab, token, error=False):
               "relationships": relationships, "territories": territories,
               "billing": billing_settings, "finance": finance, "pricing": pricing,
               "estimates": duration_review, "representatives": representatives,
+              "standing": standing, "confirm-series": confirm_series,
               "friday": friday_coverage, "calendar": lambda current: calendar(current, time),
               "publication": lambda current: publication(current, time),
               "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]

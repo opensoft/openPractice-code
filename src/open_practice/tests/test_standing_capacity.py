@@ -10,6 +10,7 @@ from open_practice.rounds_travel import Capacity, Drive
 from open_practice.standing_capacity import Window, plan
 
 
+ON_DEMAND = "on-demand"
 MONDAY = date(2027, 1, 4)
 WEDNESDAY = MONDAY + timedelta(days=2)
 FRIDAY = MONDAY + timedelta(days=4)
@@ -22,7 +23,7 @@ class StandingCapacityTests(TestCase):
         self.monday = Window(MONDAY, "fixed", candidate)
         short = replace(candidate, block=replace(block, minutes=120))
         self.wednesday = Window(WEDNESDAY, "flexible", short)
-        self.friday = Window(FRIDAY, "on-demand", replace(short, confirmed=False))
+        self.friday = Window(FRIDAY, ON_DEMAND, replace(short, confirmed=False))
         self.credential = Credential("P", "A", "rounds", "Lee", MONDAY)
         self.drives = tuple(
             drive for day, outbound in ((MONDAY, 15), (WEDNESDAY, 20), (FRIDAY, 10))
@@ -46,7 +47,7 @@ class StandingCapacityTests(TestCase):
         self.assertEqual(wednesday.segment, Segment(WEDNESDAY, "Lee", 55, "flexible", True, 505))
         self.assertEqual(wednesday.travel, Capacity(505, 55, 20, 30, 590, False))
         self.assertEqual((monday.reason, wednesday.reason), ("", ""))
-        self.assertEqual((friday.day, friday.mode, friday.provider), (FRIDAY, "on-demand", "Lee"))
+        self.assertEqual((friday.day, friday.mode, friday.provider), (FRIDAY, ON_DEMAND, "Lee"))
         self.assertIn("unconfirmed", friday.reason)
         self.assertIsNone(friday.segment)
         self.assertIsNone(friday.travel)
@@ -60,7 +61,7 @@ class StandingCapacityTests(TestCase):
         friday = replace(self.friday, candidate=replace(self.friday.candidate, block=block, confirmed=True))
         kim = replace(self.credential, provider="Kim", start=FRIDAY)
         friday_row, = self.preview(windows=(friday,), credentials=(kim,), setup=10)
-        self.assertEqual(friday_row.segment, Segment(FRIDAY, "Kim", 60, "on-demand", True, 500))
+        self.assertEqual(friday_row.segment, Segment(FRIDAY, "Kim", 60, ON_DEMAND, True, 500))
         self.assertEqual(friday_row.reason, "")
 
     def test_later_leave_and_expiry_do_not_remove_earlier_capacity(self):
@@ -85,8 +86,9 @@ class StandingCapacityTests(TestCase):
             self.assertIsNone(unavailable.travel)
 
     def test_duplicate_dates_are_rejected_across_modes(self):
+        duplicate = replace(self.friday, day=MONDAY)
         with self.assertRaisesRegex(ValueError, "one window per date"):
-            self.preview(windows=(self.monday, replace(self.friday, day=MONDAY)))
+            self.preview(windows=(self.monday, duplicate))
 
     def test_empty_plan_and_invalid_inputs(self):
         self.assertEqual(self.preview(windows=()), ())

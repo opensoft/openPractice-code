@@ -6,6 +6,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from server import serve
 
+BACK_TO_ROSTER = "Back to roster"
 MY_ACCOUNTS = "My Accounts"
 WILLOW = "Willow Court"
 PLANNER = "Plan rounds"
@@ -109,7 +110,7 @@ def exercise(page, url):
     page.get_by_label("Visit pattern").select_option("Every fourth Monday")
     click(UPDATE_PREVIEW)
     visible("3 available · 0 pending")
-    click("Back to roster")
+    click(BACK_TO_ROSTER)
     page.get_by_label(RESIDENT_A4).check()
     click("Add to rounds")
     visible("4 requests")
@@ -330,7 +331,7 @@ def exercise(page, url):
     click("Prepare visit list")
     click("Verify prepared list")
     visible("Visit list verified · 3 current")
-    click("Back to roster")
+    click(BACK_TO_ROSTER)
     visible("2 requests")
     click(MY_ACCOUNTS)
     click("Oak Terrace")
@@ -373,6 +374,32 @@ def exercise(page, url):
     visible("15 min reserved")
     visible("35 min")
     expect(page.get_by_text(RESIDENT_A4, exact=True)).to_have_count(0)
+    fits()
+
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click("Standing rounds")
+    visible("Provider is on leave.")
+    click("Publish standing rounds")
+    visible("Published dates")
+    fits()
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    click("Recurring rounds")
+    visible("4 available · 2 pending")
+    page.get_by_label("Skip Wed, Jan 13").check()
+    click(UPDATE_PREVIEW)
+    visible("3 available · 2 pending")
+    click("Review available visits")
+    visible("Confirm recurring visits")
+    visible("Fri Jan 22")
+    fits()
+    click("Book 3 visits")
+    visible("Recurring visits booked · 3")
+    visible("Mon Jan 11, 09:30 – 09:45 · Dr. Lee")
+    expect(page.get_by_text("Wed Jan 13", exact=False)).to_have_count(0)
+    click(BACK_TO_ROSTER)
+    visible("Next in series · Mon Jan 11, 09:30")
     fits()
 
 

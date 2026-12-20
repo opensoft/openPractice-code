@@ -61,7 +61,7 @@ class StandingBookTests(TestCase):
 
     def test_final_stale_date_or_altered_segment_cannot_partially_consume_capacity(self):
         self.confirm(preview(self.book, OTHER)[2:], "other")
-        before = self.book.remaining, self.book.bookings
+        remaining, bookings = self.book.remaining, self.book.bookings
         with self.assertRaises(ValueError):
             self.confirm(self.rows)
         for changed in (replace(WEEK[0], start=545), replace(WEEK[0], minutes=25),
@@ -69,7 +69,8 @@ class StandingBookTests(TestCase):
             altered = replace(self.rows[0], segment=changed)
             with self.assertRaises(ValueError):
                 self.confirm((self.rows[1], altered))
-        self.assertEqual((self.book.remaining, self.book.bookings), before)
+        self.assertEqual(self.book.remaining, remaining)
+        self.assertEqual(self.book.bookings, bookings)
         self.assertEqual(len(self.confirm(preview(self.book))), 3)
 
     def test_refuse_duplicate_days_mixed_terms_and_nonavailable_occurrences(self):

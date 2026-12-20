@@ -2,6 +2,8 @@
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -167,3 +169,16 @@ class BrowserEvidence(TestCase):
                 with self.assertRaises(InterruptedError):
                     runpy.run_path(str(Path(__file__).with_name("t026_bridge.py")))
                 self.assertEqual(start.call_args.kwargs["env"], settings)
+
+
+class BrowserRunnerSafety(TestCase):
+    def test_optimized_python_stops_before_browser_setup(self):
+        for name in ("t026_browser.py", "browser_acceptance.py", "t026_bridge.py", "t026_control.py"):
+            with self.subTest(name=name):
+                # No site packages. Stop before argument parsing or external dependencies.
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-S", "-O", str(Path(__file__).with_name(name))],
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.strip(), "Portal browser checks require Python assertions.")

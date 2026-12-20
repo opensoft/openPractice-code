@@ -8,6 +8,7 @@ from components import choice
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
+from friday_example import FridayRound
 from published_example import WednesdayRound
 from visit_prep import Preparation
 
@@ -173,6 +174,7 @@ class Lab:
         self.operations = Operations(self, PRACTICE, NOW)
         self.prep = Preparation(self, PRACTICE)
         self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
+        self.relief = FridayRound(self, PRACTICE, DAY + timedelta(days=4))
 
     @staticmethod
     def original_period(site, resident):
@@ -337,6 +339,8 @@ class Lab:
     def _rounds_page(self, action, fields):
         if self.page == "planner":
             self._planner_action(action, fields)
+        elif self.page == "friday" or (self.page == "publication" and action == "friday"):
+            self.relief.staff_action(action)
         elif self.page in ("publication", "calendar"):
             self.wednesday.act(action, fields)
         elif self.page == "roster" and action == "calendar":

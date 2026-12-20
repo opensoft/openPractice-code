@@ -26,7 +26,7 @@ class WednesdayRound:
         self.provider = provider
         self.day = day
         self.book = None
-        self.calendar = FacilityCalendar(lab.store, lab.roster, self._visits)
+        self.calendar = FacilityCalendar(lab.store, lab.roster, self._all_visits)
         self.saved = None
         self.notice = ""
         self.origin = "office"
@@ -114,6 +114,10 @@ class WednesdayRound:
                     yield CalendarVisit(self.practice, OPERATOR, SITE, row.need.patient, row.service_start,
                                         self.provider, self._at(row.start), self._at(row.end))
 
+    def _all_visits(self):
+        yield from self._visits()
+        yield from self.lab.relief.accepted()
+
     def current(self):
         """Trusted practice projection. Never expose old admissions to the facility."""
         return tuple(v for v in self._visits() if v.within(
@@ -123,11 +127,17 @@ class WednesdayRound:
         self.provider_access()
         requests = {n.patient for n in self.lab.requests(SITE)
                     if n.reference == "checkup" and n.day is None}
-        pending = [r for r in self.book.receipts if r.status == "requested"]
+        history = self.lab.relief.history()
+        resolved = {(o.need, o.service_start) for o, covered in history if covered and o.status == "accepted"}
+        held = {(o.need, o.service_start) for o, covered in history if not covered and o.status != "declined"}
+        pending = [r for r in self.book.receipts
+                   if r.status == "requested" and (r.need, r.service_start) not in resolved]
         segment = self.book.segment
         finish = self._at(segment.start + segment.minutes)
         active = 0
         for row in pending:
+            if (row.need, row.service_start) in held:
+                continue
             period = self.lab.roster.active_period(self.practice, OPERATOR, SITE, row.need.patient)
             if (row.need.patient in requests and period and period.start == row.service_start
                     and (period.end is None or period.end >= finish)):
@@ -135,7 +145,8 @@ class WednesdayRound:
         return active, len(pending) - active
 
     def outstanding(self, needs):
-        booked = {v.resident for v in self.current()}
+        booked = {v.resident for v in self._all_visits() if v.within(
+            self.lab.roster.active_period(self.practice, OPERATOR, SITE, v.resident))}
         return tuple(n for n in needs if not (n.patient in booked and n.reference == "checkup"
                                               and n.day is None))
 
@@ -144,7 +155,7 @@ class WednesdayRound:
         self.facility_access()
         rows = self.calendar.entries(self.lab.session, self.lab.selection)
         return tuple(Need(v.resident, "checkup", (v.end - v.start) // timedelta(minutes=1),
-                          self.day, v.provider) for v in rows)
+                          v.start.date(), v.provider) for v in rows)
 
     def roster_data(self):
         """Join calendar and queue by admission after both sources finish reading."""
@@ -203,7 +214,9 @@ class WednesdayRound:
     def _calendar_action(self, action, fields):
         self.facility_access()
         session, selection = self.lab.session, self.lab.selection
-        if action == "reserve":
+        if action.startswith(("accept-", "decline-")):
+            self.notice = self.lab.relief.respond(action)
+        elif action == "reserve":
             self._reserve(fields)
         elif action == "prepare" and self.calendar.entries(session, selection):
             self.saved = self.calendar.prepare(session, selection)

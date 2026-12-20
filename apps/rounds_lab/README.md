@@ -26,7 +26,14 @@ Coverage examples reserve the whole window and assume zero clinical receipts. Fo
 2. Keep the default office departure, fixed hours and dated estimates. Choose **Publish sample round**, then **My Accounts** and **Willow Court**. Add A4 and A5 to rounds alongside the three existing requests. Open **Round calendar**, select everyone and choose **Book or request selected**. A1–A3 fill the window. A4 needs more capacity and A5 needs a duration estimate. Both stay in the shared queue. The calendar shows the booked visits without the provider’s private departure details.
 3. Choose **Prepare visit list** and **Verify prepared list**. A different selection, changed visible visits or ended access invalidates the old preview. This creates no file or export permission. Return to the provider view for remaining capacity, requests and holds. **Simulate transfer** moves A4 out of the Willow Court queue. Previously booked time stays reserved for practice review.
 
-The walkthrough uses one confirmed Wednesday window and UTC as the fictional practice clock. Both fixed and flexible rounds respect the approved limit. Changing a published window, resolving held requests and confirming a recurring series are outside this exercise. Reload to start over. The multi-site route and weekly comparisons remain separate previews.
+## Offer Friday capacity for an extra request
+
+1. After booking A1–A3 above, leave A4 at Willow Court. Open **My Accounts**, **Plan rounds**, **Wednesday round** and **Review Friday coverage**. Friday starts on demand. Choose **Confirm Friday availability** to compare two 90-minute blocks. After travel, setup and buffer, Dr. Kim has 50 minutes for visits and Dr. Lee has 30.
+2. Choose **Offer Friday to A4**. The practice holds 15 minutes with Dr. Kim and keeps 35 minutes free. A5 still needs a visit estimate. The offer leaves Wednesday unchanged.
+3. Switch through **My Accounts** to **Willow Court** and open **Round calendar**. Choose **Decline for Resident A4** to release the hold and leave the request open. The practice can offer it again. Choose **Accept for Resident A4** to book Friday from 13:15 to 13:30 and remove A4 from the request list.
+4. Try **Simulate transfer** from **Plan rounds** after proposing or accepting. The old facility loses the visit. Staff see the reserved minutes held for review and cannot offer them a second time.
+
+The exercise uses UTC as the fictional practice clock, one Wednesday window and one Friday clinician at one site. Both fixed and flexible rounds respect the approved limit. Changing a published window, resolving held requests and confirming a recurring series are outside this exercise. Reload to start over. The multi-site route and weekly comparisons remain separate previews.
 
 ## Try a different enrollment, visit pattern or weekly plan
 
@@ -84,6 +91,7 @@ python3 -m unittest open_practice.tests.test_rounds_session open_practice.tests.
 python3 -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing
 python3 -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility
 python3 -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel
+python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

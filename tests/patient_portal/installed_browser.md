@@ -100,6 +100,11 @@ receiver in the run. Preserve the existing storage and disclosure checks.
 
 1. Add `"$bench-keycloak"` to the runner's cleanup trap before starting it.
    Copy `_t026_oidc.py` beside `_t026.py` in the disposable container only.
+   This test entry point supplies the site check, callback address and
+   synthetic view selection. Run the packaged `patient_portal.frappe_login`
+   code from the same revision. It handles the redirect, code exchange and
+   session identity. Changing the configured client or callback requires a
+   fresh sign-in. No default portal route or practice grant is installed.
    Set `bench --site registry.localhost set-config t026_keycloak 1 --parse`.
 2. Include `t026_keycloak.conf` in the TLS proxy's HTTP block. Keep the
    disposable certificate's localhost DNS name and 127.0.0.1 IP address.

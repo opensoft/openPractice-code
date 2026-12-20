@@ -238,7 +238,11 @@ class Lab:
             self._intake(action, fields)
         elif self.page in ("family", "options", "confirmed"):
             self._family_booking(action, fields)
-        elif self.page == "planner" and action == "transfer":
+        else:
+            self._rounds_page(action, fields)
+
+    def _rounds_page(self, action, fields):
+        if self.page == "planner" and action == "transfer":
             self.simulate_transfer()
         elif self.page == "team" or (self.page == "planner" and action == "team"):
             self._compare_team(action, fields)

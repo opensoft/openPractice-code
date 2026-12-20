@@ -223,11 +223,15 @@ class PortalAccounts:
 
         grant = Grant(uuid4().hex, practice, kind, subject, site, relationship, rights, end)
         self._approvals[grant.id] = _Approval(actor, grant, evidence, now, request_id)
-        # A fresh review supersedes an earlier invitation even after access ends.
-        pending = self._invitations.get((practice, subject))
-        if kind == "patient" and pending and pending.actor == actor:
-            del self._invitations[practice, subject]
+        if kind == "patient":
+            self._retire_invitation(actor, practice, subject)
         return grant
+
+    def _retire_invitation(self, actor: str, practice: str, patient_id: str) -> None:
+        # A fresh review supersedes an earlier invitation even after access ends.
+        pending = self._invitations.get((practice, patient_id))
+        if pending and pending.actor == actor:
+            del self._invitations[practice, patient_id]
 
     def revoke(self, grant_id: str) -> None:
         with self._lock:

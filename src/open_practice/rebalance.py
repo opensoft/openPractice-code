@@ -69,6 +69,10 @@ class Proposal:
     status: str = "pending"
     reviewer: str | None = None
 
+    def closed(self, status: str, reviewer: str | None = None) -> "Proposal":
+        """Retain the original comparison and record its final disposition."""
+        return replace(self, status=status, reviewer=reviewer)
+
 
 @dataclass(frozen=True)
 class ReviewEvent:
@@ -120,7 +124,7 @@ class RebalanceReview:
             if current == previous:
                 return self._proposals.get(ref) if ref else None
             if ref and self._proposals[ref].status == "pending":
-                stale = replace(self._proposals[ref], status="stale")
+                stale = self._proposals[ref].closed("stale")
                 self._record(stale, actor, "supersede", current.revision)
             if current.revision == previous.revision:
                 raise ValueError("Changed inputs require a newer revision.")
@@ -149,7 +153,7 @@ class RebalanceReview:
             if proposal is None or proposal.status != "pending":
                 raise ValueError("Select a pending proposal for this practice.")
             if decision == "decline":
-                declined = replace(proposal, status="declined", reviewer=actor)
+                declined = proposal.closed("declined", actor)
                 return self._record(declined, actor, decision, None)
             if decision != "approve":
                 raise ValueError("Choose approve or decline.")
@@ -161,7 +165,7 @@ class RebalanceReview:
             if current.revision > snapshot.revision:
                 self._latest[proposal.week] = current, None
             status = "approved" if current == snapshot else "stale"
-            reviewed = replace(proposal, status=status, reviewer=actor)
+            reviewed = proposal.closed(status, actor)
             return self._record(reviewed, actor, decision, current.revision)
 
     def history(self, actor: str) -> tuple[Proposal, ...]:

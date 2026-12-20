@@ -55,7 +55,7 @@ class EnrollmentTests(TestCase):
         with self.assertRaises(ValueError):
             approve(receipt, "patient-1", evidence="review", operations={"view", "schedule"})
         with self.assertRaises(ValueError):
-            self.accept(self.invite({"view", "schedule"}))
+            self.invite({"view", "schedule"})
         self.assertEqual(self.session.my_accounts(), (grant,))
 
     def test_review_retires_old_invitation_even_after_revocation_or_expiry(self):

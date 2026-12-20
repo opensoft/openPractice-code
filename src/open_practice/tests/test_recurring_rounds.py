@@ -119,8 +119,9 @@ class RecurringRoundsTests(TestCase):
         self.assertEqual(denied[0].need, replace(changed, day=MON))
         outside = preview(need=changed, existing=(recorded,), in_service=lambda n: n.minutes <= 20)
         self.assertEqual(outside[0].status, "pending")
+        conflicting = replace(changed, day=MON)
         with self.assertRaises(ValueError):
-            preview(existing=(recorded, replace(changed, day=MON)))
+            preview(existing=(recorded, conflicting))
 
     def test_regeneration_suppresses_only_the_same_resident_series_and_date_without_writes(self):
         schedule = GroupSchedule("practice", authorize=lambda *args: True, windows=lambda: ())

@@ -7,7 +7,7 @@ A preview neither changes the demand queue nor reserves provider time.
 
 from bisect import bisect_left
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date
 
 from .group_scheduling import Need, Segment, _rounds_capacity
@@ -135,7 +135,7 @@ def preview_recurring(
     previous = None
     rows = []
     for day in dates:
-        dated = replace(need, day=day)
+        dated = Need(need.patient, need.reference, need.minutes, day, need.provider)
         effective = prior.get(day, dated)
         if authorize(effective) is not True:
             row = Occurrence(dated, "pending", "Scheduling permission needs review.")

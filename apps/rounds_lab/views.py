@@ -2,6 +2,7 @@
 from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
 
 SIGN_IN = "Sign in"
+MY_ACCOUNTS = "My Accounts"
 
 
 def patient_name(ref):
@@ -123,7 +124,7 @@ def accounts(lab):
         cards.append("<h2>Staff</h2><p>Compare routes and see which visits fit.</p>"
                      + button("Plan rounds", "planner", "secondary"))
     entries = "".join(f"<section><i>{i:02}</i>{card}</section>" for i, card in enumerate(cards, 1))
-    return (title("Welcome, Maya", "My Accounts", "Choose who you are acting for at Cedar Grove.")
+    return (title("Welcome, Maya", MY_ACCOUNTS, "Choose who you are acting for at Cedar Grove.")
             + f'<div class="cards">{entries}</div>')
 
 
@@ -141,7 +142,7 @@ def add(lab):
             actions += ("<p>Or use Maya’s sample invitation with a simulated identity check.</p>"
                         + button("Accept invitation", "invite", "secondary"))
         alternate = panel("Already a patient?", actions)
-    return (title("My Accounts", "Add Login",
+    return (title(MY_ACCOUNTS, "Add Login",
                   "The practice verifies each relationship separately.")
             + grid(registration + alternate))
 
@@ -395,7 +396,7 @@ def document(lab, token, error=False):
     navigation = ""
     if lab.session:
         if lab.page != "accounts":
-            navigation += button("My Accounts", "accounts", "link")
+            navigation += button(MY_ACCOUNTS, "accounts", "link")
         navigation += button("Sign out", "logout", "link")
     render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
               "accounts": accounts, "add": add, "family": family,

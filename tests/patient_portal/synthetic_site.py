@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 
+from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.workflows import Portal, SCHEMA, digest
 
 START = 1800000000
-ALICE = ("HealthLinc", "synthetic-patient", "synthetic-alice")
-BOB = ("HealthLinc", "synthetic-patient", "synthetic-bob")
+IDP = Keycloak("https://identity.test/realms/test", "synthetic-portal")
+ALICE = IDP._verified_subject("synthetic-alice")
+BOB = IDP._verified_subject("synthetic-bob")
 STAFF = "aster-staff"
 
 
@@ -33,7 +35,8 @@ class FixtureContacts:
 
 
 class Site:
-    def __init__(self, directory, *, registry_email=None, reopen=False):
+    def __init__(self, directory, *, registry_email=None, reopen=False, keycloak=IDP):
+        self.keycloak = keycloak
         self.registry_email = FixtureContacts() if registry_email is None else registry_email
         self.path = Path(directory) / "synthetic.sqlite"
         self.now = START
@@ -97,7 +100,7 @@ class Site:
         with self.connection() as db:
             deliveries = []
             service = Portal(db, lambda: self.now, lambda *args: deliveries.append(args),
-                             registry_email=self.registry_email)
+                             registry_email=self.registry_email, keycloak=self.keycloak)
             with service.command() as portal:
                 yield portal
             self.sent.extend(deliveries)

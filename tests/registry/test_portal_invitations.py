@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import test_contact_holds as holds
 from open_practice.patient_portal.views import Context, Screen
+from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.workflows import Held, Portal, SCHEMA
 from open_practice.registry import privacy
 from open_practice.registry.context import RegistryGrant
@@ -56,7 +57,8 @@ class RegistryInvitations(TestCase):
         owner = RegistryEmail(
             "staff-user", lambda: self.grant, self.lookup, lambda practice: self.day, self.registry.tokens,
         )
-        return Portal(self.db, lambda: 1800000000, lambda *row: self.sent.append(row), registry_email=owner)
+        return Portal(self.db, lambda: 1800000000, lambda *row: self.sent.append(row), registry_email=owner,
+                      keycloak=Keycloak("https://identity.test/realms/test", "test-portal"))
 
     def call(self, method, *args, **kw):
         with self.service().command() as service:
@@ -104,7 +106,7 @@ class RegistryInvitations(TestCase):
             self.assertNotIn(self.sent[0][2], str(rows))
 
     def test_permission_change_stops_outstanding_email_at_each_proof_step(self):
-        identity = ("HealthLinc", "synthetic-patient", "patient-one")
+        identity = Keycloak("https://identity.test/realms/test", "test-portal")._verified_subject("patient-one")
         for stage in ("pending", "activate"):
             with self.subTest(stage=stage):
                 key = self.confirm()

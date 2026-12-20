@@ -17,6 +17,7 @@ from open_practice.patient_portal.registry_email import RegistryContacts
 from open_practice.patient_portal.registry_sessions import Publication, RegistrySchedule
 from open_practice.registry.frappe_context import resolve_staff_actor
 from open_practice.patient_portal.views import Context, Screen
+from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.workflows import Held, InvitationUnavailable, Portal, digest, opaque, require
 from open_practice.registry import audit, patients
 from open_practice.registry.api import v1
@@ -30,6 +31,8 @@ COOKIE = "__Host-t026"
 KEY = Path("/tmp/t026-fixture.key")
 FAULT = Path("/tmp/t026-interruption")
 TTL = 900
+# The private bench maps fixture sessions. No external login runs here.
+IDP = Keycloak("https://identity.test/realms/test", "synthetic-portal")
 
 
 def cipher():
@@ -205,7 +208,7 @@ def scope(api, *, fields=None, payload=None):
     if user in (PATIENT, SHARED):
         # Distinct authenticated subjects, even when both receive the same email.
         subject = "test-person" if user == PATIENT else "second-person"
-        return Context("patient", identity=("HealthLinc", "synthetic-patient", subject))
+        return Context("patient", identity=IDP._verified_subject(subject))
     require(user == "Guest")
     return Context("guest")
 
@@ -279,7 +282,7 @@ def screen(**kwargs):
         db = WebConnection(fixture.A)
         owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
                                  v1._practice_day, v1._handle_key())
-        with WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db)).command() as api:
+        with WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db), keycloak=IDP).command() as api:
             context = scope(api, fields=fields)
             token, guard = restore(context, request.cookies.get(COOKIE))
             # Retire a denied current task, never the newer task in another tab.

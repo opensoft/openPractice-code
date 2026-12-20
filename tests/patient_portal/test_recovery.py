@@ -10,10 +10,10 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from open_practice.patient_portal.workflows import Held
-from synthetic_site import ALICE, START, STAFF, Site
+from synthetic_site import ALICE, IDP, START, STAFF, Site
 
 
-CONTROL = ("HealthLinc", "synthetic-patient", "synthetic-carol")
+CONTROL = IDP._verified_subject("synthetic-carol")
 PHASES = (
     "seed", "interrupt_disable", "check_still_on", "disable", "guest",
     "processor", "interrupt_enable", "check_still_off", "enable", "recover",

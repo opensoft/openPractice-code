@@ -173,7 +173,8 @@ def digest(value):
 class Portal:
     """One connection per request. Identity and delivery adapters are server-owned."""
 
-    def __init__(self, db, clock, deliver, *, registry_email, schedule=None):
+    def __init__(self, db, clock, deliver, *, registry_email, schedule=None, keycloak=None):
+        self.keycloak = keycloak
         self.contacts = registry_email
         self.schedule = schedule
         self.db, self.clock, self.deliver = db, clock, deliver
@@ -359,9 +360,15 @@ class Portal:
             if not current or current != invite["destination"] or invite["version"] != person["email_revision"]:
                 raise _InvitationChanged(invite["id"])
 
+    def identity_key(self, identity):
+        require(self.keycloak is not None)
+        try:
+            return self.keycloak.actor(identity)
+        except PermissionError:
+            raise Held from None
+
     def pending(self, identity, secret):
-        issuer, audience, subject = identity
-        require(issuer == "HealthLinc" and audience == "synthetic-patient" and subject)
+        subject = self.identity_key(identity)
         invite = self.one("SELECT * FROM invites WHERE secret=? AND state='sent' AND expires>?",
                           digest(secret), self.now)
         self._check_invitation(self.patient(invite["patient"]), invite)
@@ -387,8 +394,7 @@ class Portal:
         self.audit(verifier, patient, "identity", "verified")
 
     def login(self, identity):
-        issuer, audience, subject = identity
-        require(issuer == "HealthLinc" and audience == "synthetic-patient" and subject)
+        subject = self.identity_key(identity)
         epoch = self.one("SELECT epoch FROM access WHERE subject=?", subject)["epoch"]
         self.bound(epoch)
         return epoch

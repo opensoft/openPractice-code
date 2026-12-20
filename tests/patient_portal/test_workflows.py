@@ -149,10 +149,65 @@ class Journeys(TestCase):
         self.deny("login", BOB)
         self.assertEqual(self.s.count("access"), 1)
 
+    def test_no_patient_access_from_an_unbound_or_switched_sign_in(self):
+        from open_practice.patient_portal.identity import Keycloak
+        from open_practice.patient_portal.views import Context
+        from synthetic_site import IDP
+
+        epoch = self.s.enroll()
+        other = self.s.enroll("b", BOB)
+        realm = Keycloak("https://other.test/realms/test", IDP.client)
+        app = Keycloak(IDP.issuer, "different-client")
+        for foreign in (None, ALICE.actor, ("HealthLinc", "synthetic-patient", "synthetic-alice"),
+                        realm._verified_subject("synthetic-alice"), app._verified_subject("synthetic-alice")):
+            self.deny("login", foreign)
+            with self.assertRaises(Held):
+                self.screen(Context("patient", identity=foreign), "sign")
+        with self.assertRaises(Held):
+            self.screen(Context("patient", identity=BOB, signed_in=True, epoch=epoch), "home")
+        with self.s.command() as service:
+            service.keycloak = None
+            with self.assertRaises(Held):
+                service.login(ALICE)
+        self.assertNotEqual(epoch, other)
+        with self.s.connection() as db:
+            actors = {r[0] for r in db.execute("SELECT subject FROM access")}
+        self.assertEqual(actors, {ALICE.actor, BOB.actor})
+        self.assertNotEqual(ALICE.actor, realm._verified_subject("synthetic-alice").actor)
+
+    def test_keycloak_sign_in_requires_current_practice_and_site_grants(self):
+        from open_practice.patient_portal.accounts import PortalAccounts
+        from synthetic_site import IDP
+
+        store = PortalAccounts()
+        staff = IDP._verified_subject("clinician")
+        facility = IDP._verified_subject("administrator")
+        session = IDP.accounts(store, facility)
+        self.assertEqual(session.my_accounts(), ())
+        team = store.add_login(staff.actor, "A", "staff", STAFF, evidence="assignment", operations={"view"})
+        site = store.add_login(facility.actor, "A", "facility", "organization", site="west",
+                               evidence="membership", operations={"roster"})
+        for user in (facility, staff):
+            self.deny("login", user)
+        self.assertEqual(IDP.accounts(store, ALICE).my_accounts(), ())
+        with self.assertRaises(PermissionError):
+            session.switch(team.id)
+        selection = session.switch(site.id)
+        self.assertEqual(session.require(selection, "roster").site, "west")
+        with self.assertRaises(PermissionError):
+            session.require(selection, "view")
+        store.revoke(site.id)
+        with self.assertRaises(PermissionError):
+            session.require(selection, "roster")
+        authorized = IDP.accounts(store, staff)
+        self.assertEqual(authorized.require(authorized.switch(team.id), "view"), team)
+
     def test_expiry_reissue_and_identity(self):
+        from open_practice.patient_portal.identity import Keycloak
+        from synthetic_site import IDP
         token = self.sent()
-        self.deny("pending", ("Other", ALICE[1], ALICE[2]), token)
-        self.deny("pending", (ALICE[0], "Elsewhere", ALICE[2]), token)
+        self.deny("pending", Keycloak("other", IDP.client)._verified_subject("synthetic-alice"), token)
+        self.deny("pending", Keycloak(IDP.issuer, "other")._verified_subject("synthetic-alice"), token)
         pending = self.call("pending", BOB, token)
         self.deny("login", BOB)
         self.deny("activate", STAFF, "b", pending, verified_in_person=True)

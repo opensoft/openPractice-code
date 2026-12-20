@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from .identity import Principal
 from .workflows import CancellationChanged, Held, SlotTaken, instruction_version, opaque, require
 
 
@@ -15,7 +16,7 @@ class Context:
     """The host owns this state and supplies trusted actor and identity adapters."""
     role: str
     actor: str = ""
-    identity: tuple = ()
+    identity: Principal | None = None
     signed_in: bool = False
     epoch: str = ""
     guest: str = ""
@@ -250,11 +251,11 @@ class Screen:
     def patient(self, op, data):
         api, ctx = self.owner, self.ctx
         if op == "sign":
-            require(ctx.identity and ctx.identity[:2] == ("HealthLinc", "synthetic-patient"))
+            api.identity_key(ctx.identity)
             ctx.signed_in = True
         if not ctx.signed_in:
             require(op == "home")
-            return self.page(self.form("Sign in with HealthLinc", "sign"))
+            return self.page(self.form("Sign in with Keycloak", "sign"))
         if op == "pending":
             ticket = api.pending(ctx.identity, data["invite"])
             content = f"<p>Show this reference to practice staff in person.</p><output>{text(ticket)}</output>"
@@ -266,7 +267,7 @@ class Screen:
             return self.page(self.form("Present invitation", "pending", fields=self.prompt("Invitation", "invite"))
                              + self.form("Open my record", "enter"))
         epoch = ctx.epoch
-        api.bound(epoch)
+        require(api.login(ctx.identity) == epoch)
         status = ""
         if op == "book":
             try:

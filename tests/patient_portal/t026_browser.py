@@ -847,8 +847,8 @@ def exercise_invitations(browser, staff, original, patient):
     assert original["access"] == original["pending"] == 0
     control("shared")
     household = session(browser, "synthetic.household@registry.test")
-    press(patient, "Sign in with HealthLinc", touch=True)
-    press(household, "Sign in with HealthLinc")
+    press(patient, "Sign in with Keycloak", touch=True)
+    press(household, "Sign in with Keycloak")
 
     def patient_row():
         return staff.locator("section").filter(has=staff.get_by_role("heading", name="Test", exact=True))
@@ -1236,7 +1236,7 @@ def exercise(browser, *, patient_first=False, installed=False):
     invitation = receive("email")
     home(staff)
     assert "Invitation · sent" in staff.locator("main").inner_text()
-    press(patient, "Sign in with HealthLinc", touch=True)
+    press(patient, "Sign in with Keycloak", touch=True)
     patient.get_by_label("Invitation", exact=True).fill(invitation)
     press(patient, "Present invitation", touch=True)
     proof = patient.locator("output").inner_text()
@@ -1403,7 +1403,7 @@ def exercise(browser, *, patient_first=False, installed=False):
     with patient.expect_navigation(wait_until="domcontentloaded") as recovery:
         patient.get_by_role("link", name="Return to portal").tap()
     check(patient, recovery.value, 200)
-    expect(patient.get_by_role("button", name="Sign in with HealthLinc")).to_be_visible()
+    expect(patient.get_by_role("button", name="Sign in with Keycloak")).to_be_visible()
     help_checks.update(denied_help=True)
     press(current, "Acknowledge", touch=True)
     press(current, "Refresh", touch=True)
@@ -1451,7 +1451,7 @@ def verified_clinic_booking(browser):
     invitation = receive("email")
     home(staff)
     assert "Invitation · sent" in staff.locator("main").inner_text()
-    press(patient, "Sign in with HealthLinc", touch=True)
+    press(patient, "Sign in with Keycloak", touch=True)
     patient.get_by_label("Invitation", exact=True).fill(invitation)
     press(patient, "Present invitation", touch=True)
     proof = patient.locator("output").inner_text()
@@ -1533,7 +1533,7 @@ def exercise_delivery_timeout(browser):
     press(staff, "Confirm invitation")
     press(staff, "Dispatch invitation")
     patient = session(browser, "synthetic.portal@registry.test", mobile=True)
-    press(patient, "Sign in with HealthLinc", touch=True)
+    press(patient, "Sign in with Keycloak", touch=True)
     patient.get_by_label("Invitation", exact=True).fill(control("hand"))
     press(patient, "Present invitation", touch=True)
     proof = patient.locator("output").inner_text()
@@ -1564,7 +1564,7 @@ def exercise_idle(browser, *, default_interval=False):
 
     def open_record():
         page = session(browser, "synthetic.portal@registry.test", mobile=True)
-        press(page, "Sign in with HealthLinc", touch=True)
+        press(page, "Sign in with Keycloak", touch=True)
         press(page, "Open my record", touch=True)
         assert "Visit share" in page.locator("main").inner_text()
         return page
@@ -1921,7 +1921,7 @@ def exercise_household(browser):
     assert "Download Statement" not in view and "Pay now" not in view and "10:00" in view
     assert "Second guest" not in view and "Restricted" not in view
     second = session(browser, "synthetic.household@registry.test", mobile=True)
-    press(second, "Sign in with HealthLinc", touch=True)
+    press(second, "Sign in with Keycloak", touch=True)
     press(second, "Open my record", 403, touch=True)
     home(second)
 

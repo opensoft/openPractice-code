@@ -215,9 +215,9 @@ def verified_disclosures(state, business):
     # Keep only pseudonyms in memory to recognize older, now revoked activations.
     activations = state.setdefault("activations", {})
     for epoch, person, subject in frappe.db.sql("SELECT epoch, patient, subject FROM t026_access"):
-        expected = {"test-person": f.pid}
+        expected = {app.IDP._verified_subject("test-person").actor: f.pid}
         if state["household"]:
-            expected["second-person"] = f.other
+            expected[app.IDP._verified_subject("second-person").actor] = f.other
         assert expected[subject] == person
         assert activations.setdefault(app.digest("activation:" + epoch), person) == person
     second = Counter()

@@ -181,7 +181,7 @@ def check(browser, site, touch):
         click(staff, "Dispatch invitation")
         secret = site.sent[-1][2]
         assert old != secret
-        click(patient, "Sign in with HealthLinc")
+        click(patient, "Sign in with Keycloak")
         patient.get_by_label("Invitation").fill(old)
         assert click(patient, "Present invitation") == 403
         patient.goto(patient.url)

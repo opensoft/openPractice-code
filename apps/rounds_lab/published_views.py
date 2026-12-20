@@ -79,8 +79,7 @@ def _appointments(example, rows):
     return panel("Booked visits", content)
 
 
-def _requests(example):
-    choices, pending = example.choices()
+def _requests(choices, pending):
     content = ""
     for resident, (need, _) in choices.items():
         detail = f"{need.minutes} min" if need.minutes else "Estimate needed"
@@ -103,14 +102,13 @@ def calendar(lab, clock):
     if not example.book:
         return title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.") + back
     segment = example.book.segment
-    outstanding = _requests(example)
-    rows = example.calendar.entries(lab.session, lab.selection)
+    rows, choices, pending = example.calendar_data()
     details = (f"{MODES[segment.mode]} · {clock(segment.start)} – {clock(segment.start + segment.minutes)} "
                f"· {example.book.remaining} min available")
     content = title(WEDNESDAY, CALENDAR, details)
     if example.notice:
         content += f'<p role="status">{example.notice}</p>'
-    content += grid(_appointments(example, rows) + outstanding)
+    content += grid(_appointments(example, rows) + _requests(choices, pending))
     if example.facility_access() != grant:
         raise PermissionError
     return content + back

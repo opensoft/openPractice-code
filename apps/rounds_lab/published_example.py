@@ -155,16 +155,27 @@ class WednesdayRound:
         for need in self.lab.requests(SITE):
             period = periods.get(need.patient)
             if need.reference == "checkup" and need.day is None and period and roster.is_current(period):
-                yield need, period.start
+                yield need, period
 
-    def choices(self):
-        """Join existing undated requests to this offering by current service period."""
+    def calendar_data(self):
+        """Finish both reads before showing or reserving requests from the original stay."""
         grant = self.facility_access()
-        choices, pending = {}, {}
         if not self.book:
-            return choices, pending
+            return (), {}, {}
+        checkups = tuple(self._checkups())
+        rows = self.calendar.entries(self.lab.session, self.lab.selection)
+        choices, pending = self._choices(checkups)
+        if self.facility_access() != grant:
+            raise PermissionError
+        return rows, choices, pending
+
+    def _choices(self, checkups):
+        choices, pending = {}, {}
         prior = {(r.need.patient, r.service_start): r for r in self.book.receipts}
-        for need, admission in self._checkups():
+        for need, period in checkups:
+            if not self.lab.roster.is_current(period):
+                continue
+            admission = period.start
             receipt = prior.get((need.patient, admission))
             if self._authorize(self.lab.actor, self.practice, SITE, need.patient) != admission:
                 pending[need.patient] = "Window or service period needs review."
@@ -175,12 +186,10 @@ class WednesdayRound:
             elif receipt.status == "requested":
                 pending[need.patient] = (receipt.reason if receipt.need == need
                                          else "Estimate changed. Practice review required.")
-        if self.facility_access() != grant:
-            raise PermissionError
         return choices, pending
 
     def _reserve(self, fields):
-        choices, _ = self.choices()
+        _, choices, _ = self.calendar_data()
         people = fields.get("visit", [])
         if not people or len(people) != len(set(people)) or not set(people) <= choices.keys():
             raise ValueError

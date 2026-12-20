@@ -217,6 +217,25 @@ class PublishedRoundTests(TestCase):
         with patch.object(self.lab, "requests", read):
             self.assertNotIn("Resident A1", self.page())
 
+    def test_transfer_during_calendar_read_hides_selectable_and_pending_requests(self):
+        self.setup_round()
+        self.willow(("A5",))
+        self.act("reserve", visit=["A1", "A5"])
+        read = self.example.calendar._read
+
+        def during_read():
+            yield from read()
+            for ref in ("A2", "A5"):
+                self.lab.roster.transfer("move-" + ref, self.lab.original_period("A", ref),
+                                         "operator-B", "B", at=NOW)
+
+        with patch.object(self.example.calendar, "_read", during_read):
+            page = self.page()
+        self.assertNotIn("Resident A2", page)
+        self.assertNotIn("Resident A5", page)
+        self.assertIn("Resident A1", page)
+        self.assertIn("Resident A3", page)
+
     def test_only_the_current_facility_grant_can_open_or_use_the_list(self):
         self.setup_round()
         self.willow()

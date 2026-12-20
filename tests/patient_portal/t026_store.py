@@ -19,7 +19,8 @@ CREATE TABLE t026_people(id VARCHAR(150) PRIMARY KEY, practice VARCHAR(150), off
 CREATE TABLE t026_grants(actor VARCHAR(150), practice VARCHAR(150), office VARCHAR(150), capability VARCHAR(150),
  PRIMARY KEY(actor,practice,office,capability));
 CREATE TABLE t026_invites(id VARCHAR(150) PRIMARY KEY, patient VARCHAR(150), actor VARCHAR(150), destination TEXT,
- version BIGINT, expires BIGINT, state VARCHAR(150), secret VARCHAR(150) UNIQUE, assisted BIGINT, rowid BIGINT UNIQUE AUTO_INCREMENT INVISIBLE);
+ version BIGINT, expires BIGINT, state VARCHAR(150), secret VARCHAR(150) UNIQUE, assisted BIGINT, rowid BIGINT UNIQUE AUTO_INCREMENT INVISIBLE,
+ INDEX invites_patient (patient,rowid));
 CREATE TABLE t026_pending(ticket VARCHAR(150) PRIMARY KEY, invite VARCHAR(150), subject VARCHAR(150), expires BIGINT);
 CREATE TABLE t026_access(subject VARCHAR(150) PRIMARY KEY, patient VARCHAR(150) UNIQUE, epoch VARCHAR(150) UNIQUE);
 CREATE TABLE t026_clinicians(practice VARCHAR(150), clinician VARCHAR(150), enabled BIGINT, human BIGINT,
@@ -186,8 +187,21 @@ class Connection:
         sql, count = re.subn(r"\b(FROM|JOIN|INTO|UPDATE) ([a-z]+)\b", table, statement)
         if not count or sql.count("?") != len(args):
             raise ValueError("Unexpected fixture SQL")
+        # Use the current state under the practice lock, including requests
+        # that already made a registry read before waiting on that lock.
+        if sql.startswith("SELECT ") and "t026_invites" in sql:
+            sql += " FOR UPDATE"
         rows = frappe.db.sql(sql.replace("?", "%s"), tuple(args), as_dict=True)
         return Result([Row(row) for row in (rows or ())], frappe.db._cursor.rowcount)
+
+    def appointments(self, patient, threads):
+        check_site()
+        placeholders = ",".join(["%s"] * len(threads))
+        rows = frappe.db.sql(
+            f"SELECT id,appointment FROM t026_visits WHERE patient=%s AND id IN ({placeholders}) FOR UPDATE",
+            (patient, *threads),
+        )
+        return dict(rows)
 
     def appointment(self, thread):
         check_site()

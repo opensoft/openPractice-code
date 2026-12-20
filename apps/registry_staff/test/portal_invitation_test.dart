@@ -42,6 +42,8 @@ void main() {
     List<String> lookups, {
     bool canRead = true,
     Completer<http.Response>? preview,
+    Completer<http.Response>? revoke,
+    Completer<http.Response>? sessions,
   }) async {
     Record patient(String id) => {
       'patient_id': id,
@@ -63,6 +65,7 @@ void main() {
                   'office_label': 'Synthetic Office',
                   'can_search': true,
                   'can_read': canRead,
+                  'can_schedule': sessions != null,
                 },
               ],
             });
@@ -91,11 +94,40 @@ void main() {
               'contacts': {'phones': [], 'emails': [], 'addresses': []},
               'coverages': [],
             });
+          case 'list_sessions':
+            return sessions!.future;
           case 'invitation_v1':
+            if (sessions != null && body['patient_id'] == 'first') {
+              if (body['action'] == 'preview') {
+                return reply({
+                  'available': true,
+                  'state': 'preview',
+                  'masked': 'a***@example.invalid',
+                  'revision': 'preview',
+                });
+              }
+              if (body['action'] == 'confirm') {
+                return reply({
+                  'available': true,
+                  'state': 'confirmed',
+                  'confirmed': true,
+                  'revision': 'confirmed',
+                });
+              }
+            }
             if (body['action'] == 'preview') return preview!.future;
+            if (body['action'] == 'revoke') return revoke!.future;
             expect(body['action'], 'status');
             lookups.add(body['patient_id'] as String);
             if (!canRead) return http.Response('', 403);
+            if (revoke != null && body['patient_id'] == 'first') {
+              return reply({
+                'available': true,
+                'revision': 'r',
+                'state': revoke.isCompleted ? 'stopped' : 'sent',
+                'revoke': !revoke.isCompleted,
+              });
+            }
             return reply({'available': true, 'revision': 'r', 'state': 'none'});
           default:
             throw StateError('Unexpected registry request');
@@ -155,6 +187,79 @@ void main() {
       expect(lookups, [id]);
       expect(find.byType(PortalInvitation), findsNWidgets(2));
     }
+  });
+
+  testWidgets('selecting a second patient retains the confirmed invitation', (
+    tester,
+  ) async {
+    final sessions = Completer<http.Response>();
+    final lookups = <String>[];
+    await search(tester, lookups, sessions: sessions);
+    await tester.tap(find.text('Invite to portal').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm invitation'));
+    await tester.pumpAndSettle();
+    expect(find.text('Dispatch invitation'), findsOneWidget);
+    lookups.clear();
+    await tester.tap(find.text('Test second'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    sessions.complete(reply({'locations': [], 'providers': [], 'sessions': []}));
+    await tester.pumpAndSettle();
+    expect(lookups, isEmpty);
+    expect(find.text('Dispatch invitation'), findsOneWidget);
+  });
+
+  testWidgets('Back waits for a pending revoke before refreshing search', (
+    tester,
+  ) async {
+    final revoke = Completer<http.Response>();
+    final lookups = <String>[];
+    await search(tester, lookups, revoke: revoke);
+    await openRecord(tester, 'first');
+    await tester.tap(find.text('Revoke invitation'));
+    await tester.pumpAndSettle();
+    lookups.clear();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(lookups, isEmpty);
+    revoke.complete(
+      reply({'available': true, 'revision': 'new', 'state': 'stopped'}),
+    );
+    await tester.pumpAndSettle();
+    expect(lookups, ['first']);
+    expect(find.text('Invitation · stopped'), findsOneWidget);
+    expect(find.text('Revoke invitation'), findsNothing);
+    expect(find.text('Invitation · sent'), findsNothing);
+  });
+
+  testWidgets('a stopped assisted handoff gives channel-neutral guidance', (
+    tester,
+  ) async {
+    final api = RegistryApi(
+      MockClient((request) async {
+        final action = jsonDecode(request.body)['request']['action'];
+        return reply({
+          'available': true,
+          'revision': 'r',
+          'state': action == 'assist' ? 'preview' : 'stopped',
+          'assist': true,
+          'held': action == 'confirm',
+          if (action == 'assist') 'masked': 'In person',
+        });
+      }),
+      'csrf',
+      portalInvitations: true,
+    );
+    await tester.pumpWidget(view(api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Assist in person'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm invitation'));
+    await tester.pumpAndSettle();
+    expect(find.text('Invitation stopped. No invitation sent.'), findsOneWidget);
+    expect(find.textContaining('Email unavailable'), findsNothing);
   });
 
   testWidgets('a denial after Back clears the replacement patient record', (

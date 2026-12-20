@@ -54,6 +54,17 @@ class RegistryContacts:
         except (ApiFault, PatientNotFound, RegistryAccessDenied, TimeoutError, ConnectionError):
             return None
 
+    def invitation_binding(self, person, issuer, ref):
+        try:
+            return privacy.invitation_binding(
+                self._patient(person), issuer=issuer, contact_ref=ref,
+                day=self.practice_day(person["practice"]), tokens=self.tokens,
+            )
+        except PatientNotFound:
+            return None
+        except (ApiFault, RegistryAccessDenied, TimeoutError, ConnectionError):
+            raise Held() from None
+
     def issue_guest(self, staff, person, purpose, ref):
         channel = _GUEST_CHANNELS[purpose]
         try:

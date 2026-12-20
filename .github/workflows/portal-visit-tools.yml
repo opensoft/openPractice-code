@@ -5,6 +5,9 @@ on:
     paths:
       - 'apps/patient_portal/**'
       - 'src/open_practice/patient_portal/**'
+      - 'src/open_practice/registry/**'
+      - 'src/open_practice/frappe_session_desk.py'
+      - 'tests/registry/test_portal_*.py'
       - 'tests/patient_portal/**'
       - 'deploy/registry/runtime-lock.yml'
       - 'deploy/practicelab/requirements.txt'
@@ -41,6 +44,7 @@ jobs:
           python="$RUNNER_TEMP/portal-tests/bin/python"
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
           "$python" -m unittest discover -s tests/patient_portal -v
+          "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
       - name: Test and build the Flutter browser fixture
         run: |
           lock=deploy/registry/runtime-lock.yml

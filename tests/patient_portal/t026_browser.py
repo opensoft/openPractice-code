@@ -21,6 +21,9 @@ PHONE_ACTIONS = (("Call scheduling", "+1 (720) 555-0130", "+17205550130"),
 
 
 # Counts only. Never read or report cookie contents or browser storage entries.
+# Compare only synthetic deliveries received by this test. Keep values in
+# memory, including earlier messages after replacement. Persist counts only.
+delivery_markers = set()
 observations = Counter()
 counts = Counter()
 markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal guest",
@@ -33,7 +36,7 @@ def report(kind, value):
     observations[kind] += 1
     raw = value.lower()
     decoded = unquote_plus(value).lower()
-    if any(marker in raw or marker in decoded for marker in markers):
+    if any(marker in raw or marker in decoded for marker in (*markers, *delivery_markers)):
         observations["matching_" + kind] += 1
 
 
@@ -136,6 +139,9 @@ def receive(kind, *, with_link=False):
     first = control(kind)
     assert first == control(kind)
     assert control("received")["unread"] == 0
+    if kind in ("visit", "payment"):
+        assert isinstance(first[1], str) and first[1]
+        delivery_markers.add(first[1].lower())
     if with_link:
         return first[1], first[2] if len(first) == 3 else None
     return first[1]
@@ -1294,6 +1300,7 @@ def exercise(browser, *, patient_first=False, installed=False):
     control("after")
     press(guest, "Acknowledge", 503, touch=True)
     home(guest)
+    press(guest, "Resume previous task", touch=True)
     press(guest, "Refresh", touch=True)
     notice(guest, "Already acknowledged")
     assert control("status")["acknowledgments"] == 1
@@ -1316,9 +1323,13 @@ def exercise(browser, *, patient_first=False, installed=False):
     assert reverted["checkout"] == 0
     assert not any(key.endswith(".checkout.pending") for key in reverted["audit_counts"])
     home(payer)
+    if not patient_first:
+        press(payer, "Resume previous task")
     control("after")
     press(payer, "Pay now", 503, touch=patient_first)
     home(payer)
+    if not patient_first:
+        press(payer, "Resume previous task")
     state = control("status")
     checkout_event = initiator + ".checkout.pending"
     assert state["audit_counts"][checkout_event] == 1
@@ -2067,7 +2078,8 @@ if __name__ == "__main__":
                 result = exercise(browser, patient_first="--patient-first" in sys.argv[1:], installed=installed)
             assert observations["portal"] == sum(traffic.values())
             assert not any(counts.values()) and not any(key.startswith("matching_") for key in observations)
-            result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers))
+            result["observations"] = dict(observations=observations, peak_counts=counts, markers=len(markers),
+                                          guest_deliveries=len(delivery_markers))
             result["chromium"] = browser.version
             print("RESULT " + json.dumps(result), flush=True)
         finally:

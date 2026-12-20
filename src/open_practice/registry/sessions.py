@@ -1,7 +1,8 @@
 """Practice-scoped scheduling for patients registered in the versioned registry."""
 
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from hashlib import sha256
 import json
 from unicodedata import normalize
@@ -551,10 +552,22 @@ def shared_schedule(practice):
     return frappe.conf.get("open_practice_portal_schedule") == practice
 
 
-def capacity_available(db, booking, *, previous=None, override=False, staff=False):
+def _elapsed_start(day, minute, zone):
+    local = datetime.combine(day, datetime.min.time(), zone) + timedelta(minutes=minute)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        return None  # A skipped or repeated wall time has no unique appointment start.
+    return local.astimezone(timezone.utc)
+
+
+def capacity_available(db, booking, *, previous=None, override=False, staff=False, zone=None):
     """Both writers hold the practice lock. Read the current winner after waiting."""
     day = date.fromisoformat(booking["day"])
     start = _minute(booking["slot"])
+    zone = ZoneInfo(zone or db.get_value("Registry Practice", booking["registry_practice"],
+                                        "time_zone", for_update=True))
+    instant = _elapsed_start(day, start, zone)
+    if instant is None:
+        return False
     days = [day.isoformat()]
     if start < 14 and day > date.min:
         days.append((day - timedelta(days=1)).isoformat())
@@ -574,8 +587,11 @@ def capacity_available(db, booking, *, previous=None, override=False, staff=Fals
         minute = local_booking_minute(row.slot)
         if not minute:
             return False
-        offset = (date.fromisoformat(str(row.day)) - day).days * 1440 + _minute(minute) - start
-        if abs(offset) >= 15:
+        other = _elapsed_start(date.fromisoformat(str(row.day)), _minute(minute), zone)
+        if other is None:
+            return False
+        offset = (other - instant).total_seconds()
+        if abs(offset) >= 15 * 60:
             continue
         if staff and same_patient and offset == 0 and all(
             row[key] == booking[key] for key in ("registry_office", "location", "mode")

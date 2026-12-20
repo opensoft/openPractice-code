@@ -186,6 +186,44 @@ class Journeys(TestCase):
         self.deny("balances", epoch)
         self.assertEqual([d[0] for d in self.s.sent], ["email", "assisted"])
 
+    def test_old_revocation_does_not_affect_recovered_access(self):
+        from open_practice.patient_portal.views import Context
+        ctx = Context("staff", actor=STAFF)
+        self.s.enroll()
+        old = self.call("access_revision", STAFF, "a")
+        self.screen(ctx, "revoke", patient="a", revision=old)
+        epoch = self.s.enroll(assisted=True)
+        with self.assertRaises(Held):
+            self.screen(ctx, "revoke", patient="a", revision=old)
+        self.assertEqual(self.call("login", ALICE), epoch)
+
+    def test_schedule_edit_retires_forms_and_pending_cancellation(self):
+        epoch = self.s.enroll()
+        thread = self.call("book", epoch, "book", "first")[1]
+        shift = "UPDATE slots SET starts=starts+60,ends=ends+60 WHERE id='first'"
+        self.s.change(shift)
+        self.deny("cancel", epoch, "cancel", thread, 1)
+        self.deny("book", epoch, "move", "second", thread=thread, version=1)
+        self.assertEqual(self.call("cancel", epoch, "cancel", thread, 2)[0], "pending")
+        self.s.change(shift)
+        self.assertEqual(self.call("cancel", epoch, "cancel", thread, 2)[0], "superseded")
+        self.assertEqual(self.call("cancel", epoch, "again", thread, 3)[0], "pending")
+        for approve in (True, False):
+            self.deny("resolve_cancel", STAFF, "a", thread, version=2, approve=approve)
+        self.s.change("UPDATE people SET active=0 WHERE id='a'")
+        self.s.change("UPDATE people SET active=1 WHERE id='a'")
+        for approve in (True, False):
+            self.deny("resolve_cancel", STAFF, "a", thread, version=3, approve=approve)
+        self.assertEqual(self.s.count("cancellations"), 0)
+
+    def test_multiple_statements_have_distinct_download_labels(self):
+        from open_practice.patient_portal.views import Context
+        ctx = Context("patient", identity=ALICE, signed_in=True, epoch=self.s.enroll())
+        self.s.change("INSERT INTO documents VALUES('copy','a1',1,'Statement','Other',?,1,1)", START)
+        page = self.screen(ctx, "home")
+        for number in (1, 2):
+            self.assertIn(f"Download Statement · Document {number} · ", page)
+
     def test_last_place_across_locations(self):
         a = self.s.enroll()
         b = self.s.enroll("b", BOB)
@@ -273,6 +311,66 @@ class Journeys(TestCase):
         self.assertEqual(receipt, self.call("confirm_processor", checkout=first, event="one", **fields))
         self.assertEqual(self.s.count("paid"), 1)
         self.assertNotEqual(receipt, self.call("confirm_processor", checkout=second, event="two", **fields))
+
+    def test_late_confirmations_are_retained_per_checkout_in_either_order(self):
+        epoch = self.s.enroll()
+        fields = dict(account="merchant-A", amount=1275, currency="USD")
+        for bill, order in (("first", (1, 2)), ("reverse", (2, 1))):
+            self.s.change("INSERT INTO money VALUES(?,'a',1275,'Original',1,1,1,1)", bill)
+            checkouts = {}
+            for version in (1, 2):
+                # Model both in-flight rows written before the new checkout guard.
+                checkouts[version] = bill + str(version)
+                self.s.change("INSERT INTO checkout VALUES(?,?,?,1275,'merchant-A',NULL,NULL)",
+                              checkouts[version], bill, version)
+                self.s.change("UPDATE money SET explanation=? WHERE id=?", str(version), bill)
+            observed = {}
+            for version in order * 2:
+                self.s.now += 1
+                event = bill + str(version)
+                self.deny("confirm_processor", checkout=checkouts[version], event=event, **fields)
+                observed.setdefault(version, (event, self.s.now))
+            with self.s.connection() as db:
+                rows = db.execute("SELECT version,held_event,held_at FROM checkout WHERE bill=?", (bill,))
+                self.assertEqual({v: (event, at) for v, event, at in rows}, observed)
+            self.deny("checkout", epoch, bill, 3)
+            other = self.call("checkout", epoch, "a1", 1)
+            for event, _ in observed.values():
+                self.deny("confirm_processor", checkout=other, event=event, **fields)
+        self.assertEqual(self.s.count("paid"), 0)
+        self.assertFalse(any(row["kind"] == "Receipt" for row in self.call("documents", epoch)))
+
+    def test_started_visits_cannot_be_changed_from_an_earlier_form(self):
+        epoch = self.s.enroll()
+        _, thread = self.call("book", epoch, "fresh", "first")
+        self.s.change("UPDATE slots SET cutoff=starts+600 WHERE id='first'")
+        self.s.now = START + 2 * 86400
+        self.deny("cancel", epoch, "late-cancel", thread, 1)
+        self.deny("book", epoch, "late-move", "second", thread=thread, version=1)
+        self.assertEqual(self.s.count("history"), 1)
+
+    def test_hold_also_retains_the_current_inflight_confirmation(self):
+        epoch = self.s.enroll()
+        first = self.call("checkout", epoch, "a1", 1)
+        self.s.change("UPDATE money SET explanation='Revised' WHERE id='a1'")
+        self.deny("checkout", epoch, "a1", 2)
+        _, grant = self.issue("payment", "a1")
+        self.assertTrue(self.call("balances", epoch)[0]["pending"])
+        guest = self.call("guest", grant, "payment")
+        self.assertTrue(guest["pending"])
+        self.assertFalse(guest["can_retry"])
+        self.assertFalse(self.call("balances", epoch)[0]["can_retry"])
+        self.deny("guest_checkout", grant)
+        # A second outstanding checkout from an older build must still reconcile.
+        second = "earlier-v2"
+        self.s.change("INSERT INTO checkout VALUES(?,'a1',2,1275,'merchant-A',NULL,NULL)", second)
+        for checkout, event in ((first, "old"), (second, "new"), (second, "new")):
+            self.deny("confirm_processor", checkout=checkout, account="merchant-A",
+                      amount=1275, currency="USD", event=event)
+        with self.s.connection() as db:
+            rows = db.execute("SELECT id,held_event FROM checkout")
+            self.assertEqual(dict(rows), {first: "old", second: "new"})
+        self.assertEqual(self.s.count("paid"), 0)
 
     def test_owner_hold_survives_stale_confirmation_retry(self):
         epoch = self.s.enroll()
@@ -481,6 +579,48 @@ class Journeys(TestCase):
         self.assertEqual(self.s.count("acknowledgments"), 0)
         self.assertEqual(self.s.count("checkout"), 0)
         self.screen(ctx, "checkout", generation=ctx.generation)
+
+    def test_new_link_opens_the_entry_screen_even_with_an_active_guest_task(self):
+        from open_practice.patient_portal.views import Context
+        ctx = Context("guest")
+        thread = self.call("staff_book", STAFF, "a", "visit", "first")[1]
+        _, visit = self.issue("visit", thread)
+        _, payment = self.issue("payment", "a1")
+        for op, token in (("visit", visit), ("payment", payment), ("visit", visit)):
+            old = ctx.generation
+            self.screen(ctx, op, secret=token)
+            page = self.screen(ctx, "home")
+            for label in ("Visit link code", "Payment link code", "Resume previous task"):
+                self.assertIn(label, page)
+            self.assertNotIn("Patient Money View", page)
+            self.assertNotIn("<h2>Arrival instructions", page)
+            self.screen(ctx, "refresh", generation=ctx.generation)
+            with self.assertRaises(Held):
+                self.screen(ctx, "refresh", generation=old)
+
+    def test_guest_entry_and_refresh_each_record_one_read(self):
+        from open_practice.patient_portal.views import Context
+        thread = self.call("staff_book", STAFF, "a", "one", "first")[1]
+        for purpose, target in (("visit", thread), ("payment", "a1")):
+            ctx = Context("guest")
+            _, token = self.issue(purpose, target)
+            self.screen(ctx, purpose, secret=token)
+            with self.s.connection() as db:
+                def reads():
+                    return db.execute("SELECT count(*) FROM audit WHERE actor='guest' AND action=? "
+                                      "AND outcome='read'", (purpose,)).fetchone()[0]
+                self.assertEqual(reads(), 1)
+                self.screen(ctx, "refresh", generation=ctx.generation)
+                self.assertEqual(reads(), 2)
+
+    def test_detail_is_scoped_at_the_roster_read(self):
+        with self.s.command() as api:
+            self.assertEqual([r["id"] for r in api.roster(STAFF, patient="b")], ["b"])
+            self.assertEqual(api.roster(STAFF, patient="c"), [])
+            self.assertEqual(api.roster(STAFF, patient="d"), [])
+            plan = api.sql("EXPLAIN QUERY PLAN SELECT state FROM invites WHERE patient=? "
+                           "ORDER BY rowid DESC LIMIT 1", "b")
+            self.assertTrue(any("invites_patient" in row[3] for row in plan))
 
     def test_guest_form_matches_presented_task(self):
         from open_practice.patient_portal.views import Context

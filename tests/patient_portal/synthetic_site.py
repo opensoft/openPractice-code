@@ -17,6 +17,9 @@ class FixtureContacts:
         address = person["email"]
         return (address, digest(address)) if address else None
 
+    def invitation_binding(self, person, issuer, ref):
+        return digest(person["email"]) if person["email"] else None
+
     def guest_binding(self, person, purpose, ref):
         kind = "email" if purpose == "visit" else "sms"
         if person[kind]:

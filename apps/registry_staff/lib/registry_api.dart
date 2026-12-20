@@ -191,6 +191,32 @@ class RegistryApi {
     }
   }
 
+  // A record route can close while a write is still running. A replacement
+  // view must read after that write, without delaying unrelated patients.
+  final _invitationWrites = <(String, String, String), Completer<void>>{};
+
+  Future<Record> invitation(Record request) async {
+    final scope = (
+      request['practice_id'] as String,
+      request['office_id'] as String,
+      request['patient_id'] as String,
+    );
+    while (_invitationWrites.containsKey(scope)) {
+      await _invitationWrites[scope]!.future;
+    }
+    if (request['action'] == 'status') {
+      return call('portal_invitation', request);
+    }
+    final done = Completer<void>();
+    _invitationWrites[scope] = done;
+    try {
+      return await call('portal_invitation', request);
+    } finally {
+      _invitationWrites.remove(scope);
+      done.complete();
+    }
+  }
+
   Future<Map<String, dynamic>> call(
     String operation,
     Map<String, dynamic> request, {

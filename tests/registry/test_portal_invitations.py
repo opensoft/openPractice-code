@@ -103,6 +103,41 @@ class RegistryInvitations(TestCase):
             self.assertNotIn(EMAIL, str(rows))
             self.assertNotIn(self.sent[0][2], str(rows))
 
+    def test_permission_change_stops_outstanding_email_at_each_proof_step(self):
+        identity = ("HealthLinc", "synthetic-patient", "patient-one")
+        for stage in ("pending", "activate"):
+            with self.subTest(stage=stage):
+                key = self.confirm()
+                self.call("advance", key, dispatch=True)
+                secret = self.sent[-1][2]
+                if stage == "activate":
+                    with self.service().command() as service:
+                        ticket = service.pending(identity, secret)
+                    self.contacts[0]["version_id"] = "replacement"
+                else:
+                    self.restrict()
+                with self.assertRaises(Held), self.service().command() as service:
+                    if stage == "activate":
+                        service.activate(STAFF, PATIENT, ticket, verified_in_person=True)
+                    else:
+                        service.pending(identity, secret)
+                self.registry.instructions.clear()
+                self.contacts[0]["version_id"] = "mail-1"
+                with self.assertRaises(Held), self.service().command() as service:
+                    service.pending(identity, secret)
+                self.assertEqual(tuple(self.db.execute(
+                    "SELECT state,secret FROM invites WHERE id=?", (key,)).fetchone()), ("stopped", None))
+                for table in ("pending", "access"):
+                    self.assertEqual(self.db.execute("SELECT count(*) FROM "+table).fetchone()[0], 0)
+        self.restrict()
+        key, _, _ = self.call("preview", PATIENT, assisted=True)
+        self.call("advance", key)
+        self.call("advance", key, dispatch=True)
+        with self.service().command() as service:
+            ticket = service.pending(identity, self.sent[-1][2])
+        self.call("activate", PATIENT, ticket, verified_in_person=True)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM access").fetchone()[0], 1)
+
     def test_no_destination_still_allows_assisted_enrollment(self):
         self.contacts.clear()
         self.assertEqual(self.call("preview", PATIENT)[1:], ("stopped", "Contact held"))

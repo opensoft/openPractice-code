@@ -46,6 +46,53 @@ class AppointmentFeedback(TestCase):
             markup = Screen(api, self.user, "synthetic").handle(dict(guard="synthetic", op=op, **args))
         return Summary(markup)
 
+    def test_stale_staff_link_forms_and_lost_replies(self):
+        staff = Context("staff", actor=STAFF)
+
+        def submit(**values):
+            with self.site.command() as api:
+                return Screen(api, staff, "synthetic").handle(dict(guard="synthetic", **values))
+
+        def issue(purpose, target, version, nonce):
+            return dict(op="issue", patient="a", purpose=purpose, target=target,
+                        version=version, nonce=nonce)
+
+        page = submit(op="detail", patient="a")
+        self.assertIn('name="version" value="1/1"', page)
+        before = len(self.site.sent)
+        self.site.call("book", self.user.epoch, "move", "second", thread=self.thread, version=1)
+        self.site.change("UPDATE money SET explanation='Revised' WHERE id='a1'")
+        for old in (issue("visit", self.thread, "1/1", "visit"), issue("payment", "a1", "1", "pay")):
+            with self.assertRaises(Held):
+                submit(**old)
+        self.assertEqual(len(self.site.sent), before)
+        for form in (issue("visit", self.thread, "2/2", "send"), issue("payment", "a1", "2", "text")):
+            self.assertIn("Link issued", submit(**form))
+            self.assertIn("Link issued", submit(**form))
+            self.site.call("guest", self.site.sent[-1][2], form["purpose"])
+        self.assertEqual(len(self.site.sent), before+2)
+        self.assertEqual(self.site.count("links"), 2)
+
+    def test_repeated_actions_describe_the_displayed_visit_and_balance(self):
+        import re
+
+        _, second = self.site.call("book", self.user.epoch, "second", "second")
+        self.site.change("INSERT INTO money VALUES('other','a',1175,'Other share',1,1,1,1)")
+        page = self.view().markup
+        for action in ("Download calendar entry", "Request cancellation", "Acknowledge arrival instructions",
+                       "Pay now"):
+            refs = re.findall(r'<button aria-describedby="([^"]+)">'+action+r'[^<]*</button>', page)
+            self.assertEqual(len(refs), 2)
+            self.assertEqual(len(set(refs)), 2)
+            for ref in refs:
+                self.assertEqual(page.count(f'id="{ref}"'), 1)
+        self.assertIn("Balance 2 · USD 11.75 · Other share", page)
+        self.view("task", thread=second, version="1/2")
+        self.view("pay", bill="other", version="1")
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT visit FROM acknowledgments").fetchone()[0], second)
+            self.assertEqual(db.execute("SELECT bill FROM checkout").fetchone()[0], "other")
+
     def test_schedule_only_roster_can_resolve_without_invitation_details(self):
         self.view("cancel", nonce="request", thread=self.thread, version="1")
         with self.site.command() as api:

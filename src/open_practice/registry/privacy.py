@@ -318,11 +318,24 @@ def resolve_invitation_email(patient, actor, *, contact_ref, day, request_id, to
     if result["status"] != "permitted" or result["channel"] != "email":
         return None
     address = result["destination"]["address"]
-    binding = tokens.fingerprint("portal-invitation-email", [
+    return address, _invitation_binding(patient, actor.roster_id, contact_ref, address, subjects, history, tokens)
+
+
+def _invitation_binding(patient, issuer, ref, address, subjects, history, tokens):
+    return tokens.fingerprint("portal-invitation-email", [
         patient["practice_id"], patient["office_id"], patient["patient_id"],
-        actor.roster_id, contact_ref, address, _portal_versions(subjects, history),
+        issuer, ref, address, _portal_versions(subjects, history),
     ])
-    return address, binding
+
+
+def invitation_binding(patient, *, issuer, contact_ref, day, tokens):
+    """Recheck the issuing decision without sending mail or creating staff work."""
+    history = []
+    _, _, destination, subjects = _evaluate(patient, "patient", "email", day, portal_history=history)
+    if not destination:
+        return None
+    return _invitation_binding(patient, issuer, contact_ref, destination["address"],
+                               list(dict.fromkeys(subjects)), history, tokens)
 
 
 def _resolve(patient, actor, *, role, channel, contact_ref, day, request_id, tokens, portal_history=None):

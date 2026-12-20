@@ -81,6 +81,7 @@ class RegistrySchedule:
         self.db = connection
         self.publications = publications
         self._reconciled_at = None
+        self._listed = {}
         self._labels = None
 
     def _names(self, practice, provider):
@@ -133,12 +134,16 @@ class RegistrySchedule:
         fields = ("registry_practice", "registry_office", "registry_patient", "registry_provider",
                   "location", "mode", "day", "slot", "visit_type", "roster")
         self._reconciled_at = now
+        self._listed = {}
         self._labels = None
         batch = _OfferRead()
         matches = {}
         for offer in offers:
             if offer["id"] in self.publications:
-                booking = self._booking(patient, offer, batch=batch)
+                try:
+                    booking = self._booking(patient, offer, batch=batch)
+                except Held:
+                    continue  # An unusable publication cannot identify a Desk visit.
                 matches.setdefault(tuple(booking[k] for k in fields), []).append(offer)
         rows = frappe.db.get_values(
             desk.APPOINTMENT, {"registry_practice": practice, "registry_office": office,
@@ -150,7 +155,10 @@ class RegistrySchedule:
             if len(candidates) != 1 or row.stage != "scheduled" or self.db.linked(row.name):
                 continue
             offer, = candidates
-            self._eligible(patient, offer, batch=batch)
+            try:
+                self._eligible(patient, offer, batch=batch)
+            except Held:
+                continue
             thread = opaque()
             self.db.execute("INSERT INTO visits VALUES(?,?,?,'confirmed',1,?,1)",
                             (thread, key, offer["id"], str(uuid4())))
@@ -164,12 +172,44 @@ class RegistrySchedule:
         reference = self.db.appointment(visit["thread"])
         require(reference)
         row = desk._one(desk.APPOINTMENT, reference, (*booking, "stage", "events"), for_update=True)
+        self._check_row(reference, booking, row)
+        return booking, row
+
+    @staticmethod
+    def _check_row(reference, booking, row):
         require(row and row.name == reference and all(str(row[key]) == value for key, value in booking.items()))
         require(row.stage == json.loads(row.events)[-1]["stage"])
-        return booking, row
+
+    def verify_many(self, patient, visits):
+        """A list shares locked lookups. Actions still lock and verify their single occurrence."""
+        self._listed = {}
+        if not visits:
+            return
+        if len(visits) == 1:
+            self.verify(patient, visits[0])
+            return
+        batch = _OfferRead()
+        bookings = {v["thread"]: self._booking(patient, v, batch=batch) for v in visits}
+        refs = self.db.appointments(patient["id"], list(bookings))
+        require(set(refs) == set(bookings) and all(refs.values()) and len(set(refs.values())) == len(refs))
+        rows = frappe.db.get_values(
+            desk.APPOINTMENT, {"registry_practice": patient["practice"], "name": ["in", list(refs.values())]},
+            ("name", *next(iter(bookings.values())), "stage", "events"), as_dict=True, for_update=True,
+        )
+        by_name = {row.name: row for row in rows}
+        for visit in visits:
+            thread = visit["thread"]
+            ref, booking = refs[thread], bookings[thread]
+            row = by_name.get(ref)
+            self._check_row(ref, booking, row)
+            self._project(patient, visit, booking, row, self._reconciled_at)
+        self._listed = refs
 
     def verify(self, patient, visit, *, now=None):
         booking, row = self._locked_occurrence(patient, visit)
+        self._project(patient, visit, booking, row, now)
+
+    def _project(self, patient, visit, booking, row, now):
         visit["clinician"] = self._display(booking, visit)
         if visit["state"] == "cancelled":
             require(row.stage == "cancelled")
@@ -220,7 +260,8 @@ class RegistrySchedule:
 
     def choices(self, patient, offers, targets):
         batch = _OfferRead()
-        prior = {thread: self.db.appointment(thread) if thread else None for thread in targets}
+        prior = {thread: (self._listed.get(thread) or self.db.appointment(thread)) if thread else None
+                 for thread in targets}
         choices = {thread: [] for thread in targets}
         for offer in offers:
             try:
@@ -229,7 +270,8 @@ class RegistrySchedule:
                 continue
             displayed = dict(offer, clinician=self._display(booking, offer))
             for thread, previous in targets.items():
-                if previous != offer["id"] and sessions.capacity_available(batch, booking, previous=prior[thread]):
+                if previous != offer["id"] and sessions.capacity_available(
+                        batch, booking, previous=prior[thread], zone=offer["zone"]):
                     choices[thread].append(displayed)
         return choices
 
@@ -237,7 +279,7 @@ class RegistrySchedule:
         booking = self._eligible(patient, offer)
         # Include staff-entered visits at other offices or in other modes.
         prior = self.db.appointment(exclude) if exclude else None
-        if not sessions.capacity_available(frappe.db, booking, previous=prior, override=override):
+        if not sessions.capacity_available(frappe.db, booking, previous=prior, override=override, zone=offer["zone"]):
             raise SlotTaken()
 
     def save(self, patient, thread, offer, previous):

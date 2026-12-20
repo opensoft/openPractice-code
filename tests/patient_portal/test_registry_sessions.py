@@ -141,6 +141,47 @@ class DeskBooking(TestCase):
         with self.assertRaises(Held):
             self.check()
 
+    def test_elapsed_capacity_on_denver_clock_changes(self):
+        db = self.api.db
+        booking = self.schedule._booking(self.patient, self.offer)
+        booking.update(day="2030-03-10")
+        for entry, existing, available in (
+            ("01:55", "03:00", False), ("03:00", "01:55", False),
+            ("01:45", "03:00", True), ("03:00", "01:45", True),
+            ("02:10", "03:00", False), ("03:00", "02:10", False),
+        ):
+            booking.update(slot=entry)
+            db.get_values.return_value = [Record(self.row, day=booking["day"], slot=existing,
+                                                 registry_patient="other")]
+            self.assertEqual(owner.sessions.capacity_available(db, booking, staff=True), available)
+        db.get_values.return_value = []
+        booking.update(day="2030-11-03", slot="01:30")
+        self.assertFalse(owner.sessions.capacity_available(db, booking, staff=True))
+
+    def test_archived_location_or_provider_skips_unlinked_appointment(self):
+        self.db.execute.return_value = [self.offer]
+        self.db.linked.return_value = False
+        self.api.db.get_values.return_value = [self.row]
+        for source in (self.providers, self.locations):
+            original = source.return_value
+            source.return_value = []
+            self.schedule.reconcile(self.patient, 100)
+            self.db.bind.assert_not_called()
+            source.return_value = original
+        self.schedule.reconcile(self.patient, 100)
+        self.db.bind.assert_called_once()
+
+    def test_invalid_publication_does_not_block_a_valid_desk_match(self):
+        stamp = int(datetime(2030, 11, 3, 1, 15, tzinfo=ZoneInfo("America/Denver")).timestamp())
+        self.schedule.publications["ambiguous"] = self.schedule.publications["s"]
+        other = dict(self.offer, id="ambiguous", starts=stamp, ends=stamp+900)
+        self.db.execute.return_value = [other, self.offer]
+        self.db.linked.return_value = False
+        self.api.db.get_values.return_value = [self.row]
+        self.schedule.reconcile(self.patient, 100)
+        self.db.bind.assert_called_once()
+        self.assertEqual(self.db.bind.call_args.args[1], self.row.name)
+
     def test_overlap_crosses_midnight_and_excludes_the_end(self):
         booking = self.schedule._booking(self.patient, self.offer)
         db = self.api.db
@@ -191,6 +232,30 @@ class DeskBooking(TestCase):
             self.api.db.get_values.return_value = [Record(self.row, **{field: "different"})]
             self.schedule.reconcile(self.patient, 103)
         self.db.bind.assert_called_once()
+
+    def test_history_batches_occurrence_locks_and_rechecks_each_row(self):
+        visits = [dict(self.visit, thread=str(i)) for i in range(20)]
+        refs = {v["thread"]: "desk-"+v["thread"] for v in visits}
+        self.db.appointments.return_value = refs
+        rows = [Record(self.row, name=ref) for ref in refs.values()]
+        self.api.db.get_values.return_value = rows
+        self.api.db.get_value.reset_mock()
+        self.schedule.verify_many(self.patient, visits)
+        self.db.appointments.assert_called_once_with("alice", list(refs))
+        self.api.db.get_values.assert_called_once()
+        self.assertTrue(self.api.db.get_values.call_args.kwargs["for_update"])
+        self.assertEqual(self.api.db.get_value.call_count, 1)
+        self.schedule.choices(self.patient, [], {thread: "s" for thread in refs})
+        self.db.appointment.assert_not_called()
+        rows[-1].update(stage="available")
+        with self.assertRaises(Held):
+            self.schedule.verify_many(self.patient, visits)
+        rows[-1].update(events='[{"stage":"available"}]')
+        self.schedule.verify_many(self.patient, visits)
+        self.assertFalse(visits[-1]["eligible"])
+        with patch.object(owner.desk, "_one", return_value=self.row):
+            self.schedule.verify(self.patient, self.visit)
+        self.db.appointment.assert_called_once_with("thread")
 
     def test_capacity_list_batches_days_and_rechecks_under_write_lock(self):
         self.schedule.publications["other"] = self.schedule.publications["s"]

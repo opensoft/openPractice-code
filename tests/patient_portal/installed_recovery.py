@@ -115,6 +115,12 @@ def call(name, *args, user=None, **kwargs):
 def grant(active):
     db.lock()
     frappe.db.set_value("Registry Staff Grant", "t026-communication", "active", int(active))
+    # This isolated fixture owns the grant transition. Retire outstanding
+    # work in the same transaction, even if staff return before the next read.
+    if not active:
+        db.execute("UPDATE invites SET state='stopped',secret=NULL WHERE actor=? "
+                   "AND state IN ('preview','confirmed') AND patient IN "
+                   "(SELECT id FROM people WHERE practice=? AND office=?)", (STAFF, A, OFF))
     db.commit()
 
 
@@ -281,11 +287,12 @@ def recovery(new_payment):
 
 def invitations():
     assert call("preview", STAFF, pid, user=bench.OTHER_REGISTRAR)[1] == "stopped"
-    key = confirm()
-    grant(False)
-    assert call("advance", STAFF, key, dispatch=True) == "stopped"
-    grant(True)
-    refused("advance", STAFF, key, dispatch=True)
+    for dispatch in (False, True):
+        key = confirm() if dispatch else call("preview", STAFF, pid)[0]
+        grant(False)
+        grant(True)
+        refused("advance", STAFF, key, dispatch=dispatch)
+        assert db.execute("SELECT state FROM invites WHERE id=?", (key,)).fetchone()[0] == "stopped"
     assert not sent
     assert call("advance", STAFF, confirm(), dispatch=True) == "sent"
     assert len(sent) == 1 and sent[0][:2] == ("email", EMAIL)

@@ -29,6 +29,22 @@ class BrowserStorage(TestCase):
         self.api.db.sql.side_effect = [(("Ssl_version", tls),), (policy,), tuple(tables)]
         self.store.check_browser_storage(installed=installed)
 
+    def test_observer_counts_only_later_synthetic_delivery_markers(self):
+        spec = spec_from_file_location("t026_browser", Path(__file__).with_name("t026_browser.py"))
+        browser = module_from_spec(spec)
+        with patch.dict("sys.modules", {"playwright.sync_api": Mock()}):
+            spec.loader.exec_module(browser)
+        for kind in ("visit", "payment"):
+            reply = ("fixture", "example-" + kind)
+            browser.control = Mock(side_effect=[reply, reply, {"unread": 0}])
+            self.assertEqual(browser.receive(kind), reply[1])
+        browser.report("console", "EXAMPLE-VISIT")
+        browser.report("requests", "example%2Dpayment")
+        browser.report("urls", "visit-code")
+        self.assertEqual(dict(browser.observations), {
+            "console": 1, "matching_console": 1, "requests": 1, "matching_requests": 1, "urls": 1,
+        })
+
     def test_fresh_then_complete(self):
         self.check(self.native, installed=False, tls="TLSv1.2")
         self.check(self.native + self.portal)

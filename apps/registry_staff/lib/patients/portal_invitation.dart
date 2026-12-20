@@ -63,7 +63,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
       retry = false;
     });
     try {
-      final response = await api.call('portal_invitation', {
+      final response = await api.invitation({
         'practice_id': widget.practice,
         'office_id': widget.office,
         'patient_id': widget.patient,
@@ -113,7 +113,7 @@ class _PortalInvitationState extends State<PortalInvitation> {
           if (state == 'preview' && destination is String)
             Text('Confirm ${widget.name} · $destination'),
           if (data['held'] == true)
-            const Text('Email unavailable. No invitation sent.'),
+            const Text('Invitation stopped. No invitation sent.'),
           if (data['replace'] == true)
             const Text('A new invitation replaces the current one.'),
           Wrap(

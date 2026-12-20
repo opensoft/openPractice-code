@@ -115,6 +115,24 @@ class InstalledInvitations(TestCase):
         )
         self.app.audit.commit_and_anchor.side_effect = lambda practice: self.db.commit()
 
+    def test_withdrawn_communication_stops_only_the_current_confirmation(self):
+        old = self.preview()
+        current = self.preview()
+        other = self.preview("b")
+        self.withdraw_communication()
+        for previous in (old, other, current, current):
+            with self.assertRaises(transport.ApiFault) as failure:
+                self.request("confirm", previous)
+            self.assertEqual(failure.exception.status, 404)
+        self.app.audit.commit_and_anchor.assert_called_once_with("A")
+        self.app.prepared.assert_not_called()
+        self.app.fixture.actor.side_effect = None
+        self.assertEqual(self.request("status")["state"], "stopped")
+        self.assertEqual(self.request("status", patient="b")["state"], "preview")
+        with self.assertRaises(transport.ApiFault):
+            self.request("confirm", current)
+        self.assertEqual(self.site.count("handoff"), 0)
+
     def test_withdrawn_communication_commits_only_matching_registry_dispatch_stop(self):
         current = self.request("confirm", self.request("preview", self.request("status")))
         other = self.request("confirm", self.preview("b"), "b")
@@ -147,7 +165,15 @@ class InstalledInvitations(TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit WHERE outcome='stopped'").fetchone()[0], 1)
 
     def test_withdrawn_communication_screen_dispatch_requires_current_guard_and_key(self):
-        current = self.request("confirm", self.preview())
+        self.assert_withdrawn_screen_stop("dispatch")
+
+    def test_withdrawn_communication_screen_confirm_requires_current_guard_and_key(self):
+        self.assert_withdrawn_screen_stop("confirm")
+
+    def assert_withdrawn_screen_stop(self, action):
+        current = self.preview()
+        if action == "dispatch":
+            current = self.request("confirm", current)
         key, = self.db.execute("SELECT id FROM invites WHERE patient='a'").fetchone()
         self.withdraw_communication()
         request = self.app.frappe.request
@@ -155,7 +181,7 @@ class InstalledInvitations(TestCase):
         request.headers = {"Origin": self.app.ORIGIN}
         request.mimetype, request.content_length = "application/x-www-form-urlencoded", 150
         request.cookies = {self.app.COOKIE: "view"}
-        fields = dict(op="dispatch", key=key, guard="prior")
+        fields = dict(op=action, key=key, guard="prior")
         request.form.to_dict.return_value = fields
         request.form.lists.side_effect = lambda: [(k, [v]) for k, v in fields.items()]
         with patch.object(self.app.t026_store, "check_site", create=True), \
@@ -173,7 +199,7 @@ class InstalledInvitations(TestCase):
         self.app.fixture.actor.side_effect = None
         self.assertEqual(self.request("status")["state"], "stopped")
         with self.assertRaises(transport.ApiFault) as stale:
-            self.request("dispatch", current)
+            self.request(action, current)
         self.assertEqual(stale.exception.status, 409)
         self.assertEqual(self.site.count("handoff"), 0)
 

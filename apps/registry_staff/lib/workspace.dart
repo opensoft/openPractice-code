@@ -1032,7 +1032,9 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   ),
                 ),
               if (busy)
-                const LinearProgressIndicator(semanticsLabel: 'Working'),
+                const LinearProgressIndicator(semanticsLabel: 'Working')
+              else
+                const SizedBox.shrink(),
               if (accessLost)
                 TextButton(
                   onPressed: widget.goHome,
@@ -1201,6 +1203,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         scope?['office_id'] is! String)
       return tile;
     return Column(
+      key: ValueKey((scope!['practice_id'], scope!['office_id'], patient['patient_id'])),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Semantics(container: true, child: tile),

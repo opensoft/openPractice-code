@@ -108,8 +108,8 @@ class WebPortal(Portal):
     disclosure = None
     download = None
 
-    def roster(self, actor):
-        rows = super().roster(actor)
+    def roster(self, actor, *, patient=None):
+        rows = super().roster(actor, patient=patient)
         staff = fixture.actor()
         require(actor == staff.roster_id)
         if rows:
@@ -196,8 +196,9 @@ def scope(api, *, fields=None, payload=None):
         try:
             staff = fixture.actor()
         except RegistryAccessDenied:
-            if (fields and fields.get("op") == "dispatch") or (payload and payload["action"] == "dispatch"):
-                stop_withdrawn_dispatch(api, fields=fields, payload=payload)
+            action = payload["action"] if payload else (fields or {}).get("op")
+            if action in ("confirm", "dispatch"):
+                stop_withdrawn_attempt(api, action, fields=fields, payload=payload)
             raise
         require(staff.roster_id == fixture.STAFF)
         return Context("staff", actor=staff.roster_id)
@@ -342,10 +343,10 @@ def stop_unavailable_invitation(api, actor, patient, action, revision):
     return {"available": False}
 
 
-def stop_withdrawn_dispatch(api, *, fields, payload):
+def stop_withdrawn_attempt(api, action, *, fields, payload):
     """A withdrawn communication grant permits no disclosure or delivery."""
     # Scope already matched the registrar session. Require the same named
-    # office role independently before retiring its own confirmed attempt.
+    # office role independently before retiring its own displayed attempt.
     staff = resolve_staff_actor(frappe.session.user, practice_id=fixture.A, office_id=fixture.OFF,
                                 capability="patient.read", for_update=True)
     require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
@@ -358,12 +359,12 @@ def stop_withdrawn_dispatch(api, *, fields, payload):
         require(frappe.request.method == "POST" and fields.get("key"))
         _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
         require(fields["guard"] == guard)
-        patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=? AND state='confirmed'",
+        patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=?",
                           fields["key"], staff.roster_id)["patient"]
         key, _, revision = invitation_state(api, staff.roster_id, patient)
         require(key == fields["key"])
     api.staff(staff.roster_id, patient, "invite")
-    stop_unavailable_invitation(api, staff.roster_id, patient, "dispatch", revision)
+    stop_unavailable_invitation(api, staff.roster_id, patient, action, revision)
     # The only write so far is the terminal stop and its audit trigger. Anchor
     # it before both entry points roll back the rejected request.
     audit.commit_and_anchor(fixture.A)

@@ -68,7 +68,7 @@ class GuestContacts(TestCase):
         self.site.grant = None  # A guest does not need the sending staff user's session.
         self.assertEqual(self.invoke("guest", visit, "visit"), {"instructions": "Bring your ID", "done": False})
         self.assertEqual(self.invoke("guest", payment, "payment"),
-                         {"amount": 1275, "explanation": "Visit share", "pending": False})
+                         {"amount": 1275, "explanation": "Visit share", "pending": False, "can_retry": True})
         self.assertEqual(self.invoke("guest_ack", visit), "Acknowledged")
         checkout = self.invoke("guest_checkout", payment)
         self.assertEqual(self.invoke("guest_checkout", payment), checkout)
@@ -101,7 +101,8 @@ class GuestContacts(TestCase):
         self.restrict("no_email", "a")
         with self.site.service().command() as service:
             page = Screen(service, Context("staff", actor=STAFF), "fixture").handle(
-                dict(op="issue", patient=PATIENT, target="v", purpose="visit", guard="fixture"))
+                dict(op="issue", patient=PATIENT, target="v", purpose="visit", guard="fixture",
+                     version="1/1", nonce="first"))
         self.assertIn("Delivery held", page)
         self.assertNotIn("Link issued", page)
         self.assertEqual(self.site.sent, [])

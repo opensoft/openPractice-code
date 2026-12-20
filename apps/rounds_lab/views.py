@@ -221,17 +221,20 @@ def _resident_row(default, needs, booked):
 
 
 def roster(lab):
-    site = lab.access("facility", "roster").site
-    requests = lab.requests(site)
+    grant = lab.access("facility", "roster")
+    site = grant.site
+    published = (site, grant.subject) == (SITE, OPERATOR)
+    booked = {}
+    if published:
+        entries, current = lab.wednesday.roster_data()
+        booked = {row.resident: row for row in entries}
+        requests = [need for need, _ in current]
+    else:
+        requests = lab.requests(site)
     total = sum(r.minutes or 0 for r in requests)
     unknown = sum(r.minutes is None for r in requests)
     people = ""
     submit = ""
-    published = site == SITE and lab.access("facility", "roster").subject == OPERATOR
-    booked = {}
-    if published:
-        entries = lab.wednesday.calendar.entries(lab.session, lab.selection)
-        booked = {row.resident: row for row in entries}
     for p in lab.roster.residents(lab.session, lab.selection):
         row, available = _resident_row(lab.need(p), [r for r in requests if r.patient == p], booked.get(p))
         people += row

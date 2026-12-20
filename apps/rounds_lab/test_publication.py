@@ -217,6 +217,23 @@ class PublishedRoundTests(TestCase):
         with patch.object(self.lab, "requests", read):
             self.assertNotIn("Resident A1", self.page())
 
+    def test_readmission_during_roster_render_removes_old_request_and_minutes(self):
+        self.setup_round()
+        self.willow()
+        self.act("back")
+        read = self.example.calendar._read
+
+        def during_read():
+            yield from read()
+            self.lab.roster.discharge("end", self.lab.original_period("A", "A1"), at=NOW)
+            self.lab.roster.admit("return", ServicePeriod(PRACTICE, "operator-A", "A", "A1", NOW))
+
+        with patch.object(self.example.calendar, "_read", during_read):
+            page = self.page()
+        self.assertIn("2 requests", page)
+        self.assertIn("30 estimated minutes", page)
+        self.assertIn('name="resident" value="A1"', page)
+
     def test_transfer_during_calendar_read_hides_selectable_and_pending_requests(self):
         self.setup_round()
         self.willow(("A5",))

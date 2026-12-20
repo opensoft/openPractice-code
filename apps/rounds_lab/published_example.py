@@ -146,25 +146,26 @@ class WednesdayRound:
         return tuple(Need(v.resident, "checkup", (v.end - v.start) // timedelta(minutes=1),
                           self.day, v.provider) for v in rows)
 
-    def _checkups(self):
-        # Capture the service periods before looking up the queue. A transfer or
-        # readmission during the read must not move a request to a new stay.
+    def roster_data(self):
+        """Join calendar and queue by admission after both sources finish reading."""
+        grant = self.facility_access()
         roster = self.lab.roster
         periods = {p: roster.active_period(self.practice, OPERATOR, SITE, p)
                    for p in roster.residents(self.lab.session, self.lab.selection)}
-        for need in self.lab.requests(SITE):
-            period = periods.get(need.patient)
-            if need.reference == "checkup" and need.day is None and period and roster.is_current(period):
-                yield need, period
+        needs = self.lab.requests(SITE)
+        rows = self.calendar.entries(self.lab.session, self.lab.selection)
+        current = {p: period for p, period in periods.items() if period and roster.is_current(period)}
+        if self.facility_access() != grant:
+            raise PermissionError
+        return rows, tuple((n, current[n.patient]) for n in needs if n.patient in current)
 
     def calendar_data(self):
-        """Finish both reads before showing or reserving requests from the original stay."""
         grant = self.facility_access()
         if not self.book:
             return (), {}, {}
-        checkups = tuple(self._checkups())
-        rows = self.calendar.entries(self.lab.session, self.lab.selection)
-        choices, pending = self._choices(checkups)
+        rows, requests = self.roster_data()
+        choices, pending = self._choices((n, stay) for n, stay in requests
+                                         if n.reference == "checkup" and n.day is None)
         if self.facility_access() != grant:
             raise PermissionError
         return rows, choices, pending
@@ -173,8 +174,6 @@ class WednesdayRound:
         choices, pending = {}, {}
         prior = {(r.need.patient, r.service_start): r for r in self.book.receipts}
         for need, period in checkups:
-            if not self.lab.roster.is_current(period):
-                continue
             admission = period.start
             receipt = prior.get((need.patient, admission))
             if self._authorize(self.lab.actor, self.practice, SITE, need.patient) != admission:

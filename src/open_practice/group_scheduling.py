@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from threading import Lock
 from typing import Callable, Iterable
 from uuid import uuid4
@@ -259,16 +259,18 @@ class GroupSchedule:
         authorize: Callable[[str, str, str], bool],
         windows: Callable[[], Iterable[Window]],
         eligible: Callable[[Window, Visit, int], bool] | None = None,
+        service_start: Callable[[str, str], datetime | None] | None = None,
     ):
         _references(practice)
         self._practice = practice
         self._authorize = authorize
         self._windows = windows
         self._eligible = eligible
+        self._service_start = service_start
         self._lock = Lock()
         self._appointments: dict[str, Appointment] = {}
         self._bookings: dict[tuple[str, str], tuple[Block, tuple[Appointment, ...]]] = {}
-        self._needs: dict[tuple[str, str, str, date | None], Need] = {}
+        self._needs: dict[tuple[str, datetime | None, str, str, date | None], Need] = {}
 
     def _check_family(self, actor: str, site: str, visits: tuple[Visit, ...]) -> None:
         _references(actor, site)
@@ -429,8 +431,9 @@ class GroupSchedule:
 
     def _visible(self, actor: str, site: str) -> tuple[Need, ...]:
         return tuple(
-            need for (location, *_), need in self._needs.items()
+            need for (location, admitted, *_), need in self._needs.items()
             if location == site and self._authorize(actor, site, need.patient) is True
+            and (self._service_start is None or self._service_start(site, need.patient) == admitted)
         )
 
     def demand(self, actor: str, site: str) -> tuple[Need, ...]:
@@ -438,6 +441,25 @@ class GroupSchedule:
         _references(actor, site)
         with self._lock:
             return self._visible(actor, site)
+
+    def _check_demand(self, actor, site, staged):
+        # Check every service interval first. A lookup may have outlived a grant.
+        if self._service_start is not None:
+            for _, admitted, patient, *_ in staged:
+                if self._service_start(site, patient) != admitted:
+                    raise PermissionError("Service period changed. Refresh the roster.")
+        if any(self._authorize(actor, site, need.patient) is not True for need in staged.values()):
+            raise PermissionError("Cannot request these visits.")
+
+    @staticmethod
+    def _combine_need(prior: Need | None, need: Need) -> Need:
+        if prior is None or prior == need:
+            return need
+        if prior.provider != need.provider or (
+            prior.minutes is not None and need.minutes not in (None, prior.minutes)
+        ):
+            raise ValueError("Conflicting request details require review.")
+        return prior if prior.minutes is not None else need
 
     def add_to_rounds(self, actor: str, site: str, needs: Iterable[Need]) -> tuple[Need, ...]:
         """Submit a batch, preserving distinct needs and an unresolved time estimate."""
@@ -448,16 +470,14 @@ class GroupSchedule:
             for need in batch:
                 if self._authorize(actor, site, need.patient) is not True:
                     raise PermissionError("Cannot request these visits.")
-                key = (site, need.patient, need.reference, need.day)
+                # A return to the same site must never reactivate prior demand.
+                admitted = self._service_start(site, need.patient) if self._service_start else None
+                if self._service_start is not None and admitted is None:
+                    raise PermissionError("No active service period for this request.")
+                key = (site, admitted, need.patient, need.reference, need.day)
                 prior = staged.get(key, self._needs.get(key))
-                if prior and prior != need:
-                    if prior.provider != need.provider or (
-                        prior.minutes is not None and need.minutes not in (None, prior.minutes)
-                    ):
-                        raise ValueError("Conflicting request details require review.")
-                    if prior.minutes is not None:
-                        continue
-                staged[key] = need
+                staged[key] = self._combine_need(prior, need)
+            self._check_demand(actor, site, staged)
             self._needs.update(staged)
             return self._visible(actor, site)
 

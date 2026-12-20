@@ -13,6 +13,10 @@ def button(label, action, kind="primary"):
     return f'<button name="action" value="{action}" class="{kind}">{label}{icon}</button>'
 
 
+def grid(content):
+    return f'<div class="grid">{content}</div>'
+
+
 def title(eyebrow, heading, intro):
     return f'<div class="eyebrow">{eyebrow}</div><h1>{heading}</h1><p>{intro}</p>'
 
@@ -153,7 +157,7 @@ def options(lab):
     if not lab.options:
         return title("Patients", "No complete block", "No appointments were booked. Try a smaller group.")
     first = lab.options[0]
-    lab.check_preview(lab.booked if lab.moving else first.visits)
+    lab.check_preview(first.visits)
     choices = "".join(button(f"{time(b.start)} – {time(b.end)}", f"book-{i}", "secondary")
                       for i, b in enumerate(lab.options))
     instruction = ("Choose a new time for the selected visits. The others will stay in place."
@@ -164,10 +168,13 @@ def options(lab):
 
 
 def confirmed(lab):
-    lab.check_preview(lab.booked)
+    bookings = lab.visible_bookings()
     rows = ""
+    if lab.moving and not lab.options:
+        rows = ('<p role="alert">No replacement block fits. Your existing appointments are unchanged. '
+                'Select fewer people to search again.</p>')
     movable = False
-    for visit in sorted(lab.booked, key=lambda a: (a.day, a.start)):
+    for visit in sorted(bookings, key=lambda a: (a.day, a.start)):
         slot = f"{visit.day:%a %b %d} · {time(visit.start)} – {time(visit.end)}"
         name = patient_name(visit.patient)
         if visit.day == DAY:
@@ -179,7 +186,7 @@ def confirmed(lab):
         rows += ('<p class="note">Select the visits you want to move to next Monday. '
                  'The current times stay reserved until you confirm a replacement.</p>'
                  + button("Move selected visits", "move"))
-    count = len(lab.booked)
+    count = len(bookings)
     return (title("Family appointments", f"{count} appointment{'s' if count != 1 else ''} confirmed",
                   "These visits are on the sample calendar only.")
             + f'<section><h2>Dr. Rivera</h2>{rows}</section>')
@@ -239,7 +246,7 @@ def planner(lab):
         </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
         {pending}{button("Rebalance week", "week", "secondary")}</section>"""
     if management:
-        itinerary = '<div class="grid">' + itinerary + coverage(lab, plan) + '</div>'
+        itinerary = grid(itinerary + coverage(lab, plan))
     return lead + itinerary + exercises(lab)
 
 
@@ -259,7 +266,7 @@ def exercises(lab):
                        "Existing requests stay with the practice for review.")
             action = button("Simulate transfer", "transfer", "secondary")
         panels += f'<section><h2>Practice review</h2><div>{message}</div>{action}</section>'
-    return '<div class="grid">' + panels + '</div>'
+    return grid(panels)
 
 
 def team(lab):
@@ -280,7 +287,7 @@ def team(lab):
             'each and three take 30 minutes each. This comparison leaves the calendar unchanged.</p>'
             + f'<section class="controls"><label>Coverage scenario<select name="constraint">{scenarios}'
             + '</select></label>' + button("Compare capacity", "compare") + '</section>'
-            + f'<div class="grid">{cards}</div><h3>{len(result.pending)} pending</h3>{pending}'
+            + grid(cards) + f'<h3>{len(result.pending)} pending</h3>{pending}'
             + button("Back to route", "back", "secondary"))
 
 
@@ -312,7 +319,7 @@ def week(lab):
     gap = sim.territory_gap(32 * 60, 24 * 60)
     return (title("Rebalance · Separate weekly example", f"{result.saved_minutes} min saved",
                   "Four facilities across two days. East 1 must stay on Monday. Both options cover every visit.")
-            + f'<div class="grid">{rows}</div><p>North territory example · 32 hours needed and 24 available. '
+            + grid(rows) + '<p>North territory example · 32 hours needed and 24 available. '
             + f'Explore {gap // 60} more hours of qualified coverage.</p>' + button("Back to route", "back"))
 
 

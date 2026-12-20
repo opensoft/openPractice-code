@@ -68,7 +68,7 @@ class FacilityRoster:
         return destination
 
     def discharge(self, event_id: str, period: ServicePeriod, *, at: datetime) -> ServicePeriod:
-        closed = replace(period, end=at)
+        closed = replace(period, end=_instant(at))
         if period.end is not None and closed.end > period.end:
             raise ValueError("A discharge cannot extend service.")
         self._record(event_id, period, (closed,))
@@ -98,11 +98,15 @@ class FacilityRoster:
         return next((p for p in self._periods.get((practice, resident), ())
                      if p.organization == organization and p.site == site and p.contains(now)), None)
 
+    def service_start(self, practice: str, organization: str, site: str, resident: str) -> datetime | None:
+        """Trusted scheduling input. A new admission starts a separate demand period."""
+        with self._lock:
+            period = self._current(practice, organization, site, resident, _instant(self._clock()))
+            return period.start if period else None
+
     def serves(self, practice: str, organization: str, site: str, resident: str) -> bool:
         """Internal service check. Staff authorization is independently required."""
-        with self._lock:
-            return self._current(practice, organization, site, resident,
-                                 _instant(self._clock())) is not None
+        return self.service_start(practice, organization, site, resident) is not None
 
     def residents(self, session: PortalSession, selection: str) -> tuple[str, ...]:
         with self._lock:

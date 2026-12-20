@@ -58,6 +58,12 @@ class RosterTests(TestCase):
         with self.assertRaises(PermissionError):
             self.roster.require_resident(self.session, self.selection, "r1", self.period.start)
 
+    def test_discharge_without_an_instant_does_not_consume_the_event(self):
+        with self.assertRaises(ValueError):
+            self.roster.discharge("leave", self.period, at=None)
+        closed = self.roster.discharge("leave", self.period, at=self.later)
+        self.assertEqual(closed.end, self.later)
+
     def test_old_selection_expiry_and_revocation_deny_direct_and_list_reads(self):
         def denied(selection):
             with self.assertRaises(PermissionError):

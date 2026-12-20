@@ -1,5 +1,6 @@
 """Exercise the integration of the three independent models with fictional identities."""
 from contextlib import closing
+from datetime import timedelta
 from http.client import HTTPConnection
 import re
 from threading import Thread
@@ -7,10 +8,14 @@ import unittest
 from urllib.parse import urlencode
 
 from open_practice.patient_portal.accounts import Member
+from open_practice.patient_portal.roster import ServicePeriod
 
-from lab import ACTOR, PRACTICE, Lab, groups
+from lab import ACTOR, NOW, PRACTICE, Lab, groups
 from server import serve
 from views import document
+
+MY_ACCOUNTS = "My Accounts"
+NIA = "Nia Lane"
 
 
 class PreviewForms(unittest.TestCase):
@@ -38,8 +43,8 @@ class PreviewForms(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 page = response.read().decode()
             self.assertIn('role="alert"', page)
-            self.assertIn("My Accounts", page)
-            self.assertIn("Nia Lane", page)
+            self.assertIn(MY_ACCOUNTS, page)
+            self.assertIn(NIA, page)
             self.assertEqual("Eli Lane" in page, reapprove)
             self.assertNotIn("40 min together", page)
             self.assertNotIn("book-0", page)
@@ -75,9 +80,9 @@ class PreviewForms(unittest.TestCase):
                 self.assertEqual(status, 200)
                 status, accounts = request(token=form(login), action="signin")
                 self.assertEqual(status, 200)
-                self.assertIn("My Accounts", accounts)
+                self.assertIn(MY_ACCOUNTS, accounts)
                 self.assertEqual(request(token=first, action="login")[0], 409)
-                self.assertNotIn("My Accounts", request(token=second, action="planner")[1])
+                self.assertNotIn(MY_ACCOUNTS, request(token=second, action="planner")[1])
                 self.assertIn("Plan rounds", request(token=form(accounts), action="planner")[1])
             finally:
                 server.shutdown()
@@ -148,6 +153,51 @@ class Walkthrough(unittest.TestCase):
             else:
                 self.assertEqual(old, current)
 
+    def test_no_replacement_retains_the_confirmed_picker_for_a_smaller_move(self):
+        family = ["maya", "nia", "eli", "theo"]
+        self.act("add")
+        self.act("register", person=family)
+        self.act("review")
+        self.act("family")
+        self.act("find", person=family)
+        self.act("book-0")
+        self.act("move", person=family)
+        self.act("book-3")
+        self.act("accounts")
+        self.act("family")
+        self.act("find", person=family)
+        self.act("book-0")
+        original = self.lab.booked
+        self.act("move", person=family)
+        self.assertIn("No replacement block fits", document(self.lab, "sample"))
+        self.assertEqual(self.lab.booked, original)
+        self.act("move", person=["nia"])
+        self.act("book-0")
+        self.assertNotEqual(self.lab.booked[1].day, original[1].day)
+        self.assertEqual(self.lab.booked[0], original[0])
+
+    def test_move_rechecks_the_selected_grants_and_hides_revoked_siblings(self):
+        self.act("add")
+        family = ["maya", "nia", "eli", "theo"]
+        self.act("register", person=family)
+        self.act("review")
+        self.act("family")
+        self.act("find", person=family)
+        self.act("book-0")
+        grants = {g.subject: g.id for g in self.lab.session.my_accounts()}
+        self.lab.store.revoke(grants["theo"])
+        self.act("move", person=["nia"])
+        self.act("book-0")
+        html = document(self.lab, "sample")
+        self.assertIn("3 appointments confirmed", html)
+        self.assertNotIn("Theo Lane", html)
+        self.act("move", person=["eli"])
+        before = self.lab.booked
+        self.lab.store.revoke(grants["eli"])
+        with self.assertRaises(PermissionError):
+            self.act("book-0")
+        self.assertEqual(before, self.lab.booked)
+
     def test_transfer_closes_old_access_and_keeps_old_request_out_of_new_site(self):
         self.act("site-A")
         self.act("submit", resident=["A4"])
@@ -170,6 +220,33 @@ class Walkthrough(unittest.TestCase):
         self.act("submit", resident=["A4"])
         self.assertEqual(len(self.lab.requests("B")), 3)
 
+    def test_returning_resident_needs_a_new_request_after_transfer_or_discharge(self):
+        for transfer in (True, False):
+            with self.subTest(transfer=transfer):
+                self.lab = Lab()
+                self.act("login")
+                self.act("signin")
+                self.act("site-A")
+                self.act("submit", resident=["A4"])
+                original = self.lab.original_period("A", "A4")
+                roster = self.lab.roster
+                later = NOW + timedelta(days=2)
+                if transfer:
+                    west = roster.transfer("to-B", original, "operator-B", "B", at=NOW)
+                    roster.transfer("to-A", west, "operator-A", "A", at=later)
+                else:
+                    roster.discharge("leave", original, at=NOW)
+                    roster.admit("return", ServicePeriod(PRACTICE, "operator-A", "A", "A4", later))
+                self.lab.now = later
+                self.assertEqual(len(self.lab.requests("A")), 3)
+                self.act("accounts")
+                self.act("planner")
+                self.assertEqual(len(self.lab.requests("A")), 3)
+                self.act("accounts")
+                self.act("site-A")
+                self.act("submit", resident=["A4"])
+                self.assertEqual(len(self.lab.requests("A")), 4)
+
     def test_provider_comparison_protects_eligibility_and_resource_capacity(self):
         self.act("site-B")
         with self.assertRaises(PermissionError):
@@ -178,9 +255,13 @@ class Walkthrough(unittest.TestCase):
         self.act("planner")
         self.act("team")
         self.assertIn("9 of 9 visits fit", document(self.lab, "sample"))
-        for constraint in ("callout", "shared", "solo"):
+        cases = (("callout", 4, "1 available"), ("shared", 7, "No simultaneous provider"),
+                 ("solo", 7, "Provider cap reached"))
+        for constraint, count, reason in cases:
             self.act("compare", constraint=[constraint])
-            self.assertNotIn("9 of 9 visits fit", document(self.lab, "sample"))
+            html = document(self.lab, "sample")
+            self.assertIn(f"{count} of 9 visits fit", html)
+            self.assertIn(reason, html)
         self.act("back")
         self.assertEqual(len(self.lab.routes().best.scheduled), 7)
 
@@ -202,11 +283,11 @@ class Walkthrough(unittest.TestCase):
             self.lab.store.approve_patient(self.lab.pending.pop(subject), subject,
                                            evidence="verified-" + subject, operations=rights)
         self.act("accounts")
-        self.assertIn("Nia Lane", document(self.lab, "example"))
+        self.assertIn(NIA, document(self.lab, "example"))
         self.assertNotIn("nia", self.lab.unregistered())
         self.act("family")
         html = document(self.lab, "example")
-        self.assertNotIn("Nia Lane", html)
+        self.assertNotIn(NIA, html)
         self.assertIn("Eli Lane", html)
         self.act("find", person=["eli"])
         self.act("book-0")

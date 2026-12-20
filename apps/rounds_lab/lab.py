@@ -78,8 +78,9 @@ class Lab:
         self.actor = ACTOR
         self.session = None
         self.selection = None
-        self.store = PortalAccounts(clock=lambda: NOW)
-        self.roster = FacilityRoster(clock=lambda: NOW)
+        self.now = NOW
+        self.store = PortalAccounts(clock=lambda: self.now)
+        self.roster = FacilityRoster(clock=lambda: self.now)
         self.transferred = False
         self.held = ()
         self.scenario = "both"
@@ -91,6 +92,8 @@ class Lab:
         self.start, self.end = "home", "office"
         self.schedule = groups.GroupSchedule(
             PRACTICE, authorize=self.authorized,
+            service_start=lambda site, resident: self.roster.service_start(
+                PRACTICE, "operator-" + site, site, resident),
             windows=lambda: [groups.Window(day, "clinic", "Dr. Rivera", 540, 720)
                              for day in (DAY, NEXT_DAY)],
         )
@@ -192,8 +195,17 @@ class Lab:
     def check_preview(self, visits):
         current = self.session.require_patients(
             PRACTICE, [v.patient for v in visits], "schedule", selection=self.selection)
-        if current != self.preview:
+        if any(grant not in self.preview for grant in current):
             raise PermissionError
+
+    def visible_bookings(self):
+        active = set(self.session.my_accounts())
+        visible = {grant.subject for grant in self.preview if grant in active}
+        visits = [a for a in self.booked if a.patient in visible]
+        if not visits:
+            raise PermissionError
+        self.check_preview(visits)
+        return visits
 
     def act(self, action, fields):
         if not self.session:
@@ -277,24 +289,24 @@ class Lab:
             self.options = self.schedule.family_options(self.actor, "clinic", visits, day=DAY)
             self.page = "options"
         elif self.page == "confirmed" and action == "move":
-            self.check_preview(self.booked)
-            available = {a.patient: a.reference for a in self.booked if a.day == DAY}
+            available = {a.patient: a.reference for a in self.visible_bookings() if a.day == DAY}
             patients = selected(fields.get("person"), available)
             self.options = self.schedule.move_options(
                 self.actor, [available[p] for p in patients], day=NEXT_DAY)
             self.moving = True
-            self.page = "options"
+            self.page = "options" if self.options else "confirmed"
         elif self.page == "options" and action.startswith("book-"):
             index = int(action[5:])
             if not 0 <= index < len(self.options):
                 raise ValueError
             block = self.options[index]
-            self.check_preview(self.booked if self.moving else block.visits)
+            self.check_preview(block.visits)
             result = self.schedule.confirm(self.actor, block, uuid4().hex)
             if self.moving:
                 moved = {a.reference: a for a in result}
                 result = tuple(moved.get(a.reference, a) for a in self.booked)
             self.booked = result
+            self.moving = False
             self.page = "confirmed"
         else:
             raise PermissionError

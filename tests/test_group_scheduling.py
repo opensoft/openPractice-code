@@ -417,6 +417,28 @@ class RoundsTests(TestCase):
         )
         self.residents = (Need("r1", "a", 15), Need("r2", "b", 30), Need("r3", "c", 20), Need("r4", "d", 25))
 
+    def test_service_and_permissions_must_still_match_when_submitting_the_batch(self):
+        for reason in ("permission", "period", "missing"):
+            with self.subTest(reason=reason):
+                authorized = {"nurse", "staff"}
+                lookups = []
+
+                def service_start(site, patient):
+                    lookups.append(patient)
+                    if reason == "permission" and patient == "r2":
+                        authorized.discard("nurse")
+                    if reason == "missing":
+                        return None
+                    if reason == "period" and lookups.count(patient) > 1:
+                        return datetime(2027, 1, 2)
+                    return datetime(2027, 1, 1)
+
+                schedule = GroupSchedule("practice", windows=lambda: (), service_start=service_start,
+                                         authorize=lambda actor, site, patient: actor in authorized)
+                with self.assertRaises(PermissionError):
+                    schedule.add_to_rounds("nurse", "east", self.residents[:2])
+                self.assertEqual(schedule.demand("staff", "east"), ())
+
     def test_two_shifts_submit_one_need_without_a_provider_or_date(self):
         queue = self.schedule.add_to_rounds("nurse", "east", self.residents)
         self.assertEqual(sum(n.minutes for n in queue), 90)

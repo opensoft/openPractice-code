@@ -7,6 +7,8 @@ from playwright.sync_api import expect, sync_playwright
 from server import serve
 
 MY_ACCOUNTS = "My Accounts"
+WILLOW = "Willow Court"
+RESIDENT_A4 = "Resident A4"
 
 
 def exercise(page, url):
@@ -45,9 +47,9 @@ def exercise(page, url):
     expect(page.get_by_text("Mon Jan 11", exact=False)).to_have_count(2)
     fits()
     click(MY_ACCOUNTS)
-    click("Willow Court")
+    click(WILLOW)
     fits()
-    page.get_by_label("Resident A4").check()
+    page.get_by_label(RESIDENT_A4).check()
     click("Add to rounds")
     visible("4 requests")
     assert "Resident B1" not in page.locator("main").inner_text()
@@ -68,17 +70,18 @@ def exercise(page, url):
     visible("9 of 9 visits fit")
     page.get_by_label("Coverage scenario").select_option("shared")
     click("Compare capacity")
-    expect(page.get_by_text("9 of 9 visits fit")).to_have_count(0)
+    visible("7 of 9 visits fit")
+    visible("2 pending")
     fits()
     click("Back to route")
     click("Simulate transfer")
     visible("1 request held for review")
     click(MY_ACCOUNTS)
-    click("Willow Court")
-    assert "Resident A4" not in page.locator("main").inner_text()
+    click(WILLOW)
+    assert RESIDENT_A4 not in page.locator("main").inner_text()
     click(MY_ACCOUNTS)
     click("Oak Terrace")
-    expect(page.get_by_label("Resident A4")).to_be_visible()
+    expect(page.get_by_label(RESIDENT_A4)).to_be_visible()
     click("Sign out")
     click("Login")
     click("Register")
@@ -86,7 +89,7 @@ def exercise(page, url):
     visible("Email verified")
     click("Sign in")
     visible(MY_ACCOUNTS)
-    for label in ("Nia", "Willow Court", "Plan rounds"):
+    for label in ("Nia", WILLOW, "Plan rounds"):
         assert label not in page.locator("main").inner_text()
     click("Add Login")
     page.get_by_label("Maya Lane").uncheck()

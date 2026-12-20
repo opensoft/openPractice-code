@@ -26,6 +26,7 @@ REMIND = "Preview reminder"
 COMPARE_CAPACITY = "Compare capacity"
 NIA_NAME = "Nia Lane"
 ELI_NAME = "Eli Lane"
+WEDNESDAY_ROUND = "Wednesday round"
 
 
 def exercise(page, url):
@@ -301,7 +302,7 @@ def exercise(page, url):
 
     click(MY_ACCOUNTS)
     click(PLANNER)
-    click("Wednesday round")
+    click(WEDNESDAY_ROUND)
     visible("45 min")
     click("Allow home departure")
     page.get_by_label("Start from").select_option("home")
@@ -334,6 +335,27 @@ def exercise(page, url):
     click(MY_ACCOUNTS)
     click("Oak Terrace")
     expect(page.get_by_role("button", name=ROUND_CALENDAR)).to_have_count(0)
+    fits()
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click(WEDNESDAY_ROUND)
+    click("Review Friday coverage")
+    visible("Friday coverage")
+    click("Confirm Friday availability")
+    visible("50 min for visits · 25 min driving")
+    click("Offer Friday to A4")
+    visible("Awaiting facility")
+    fits()
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    click(ROUND_CALENDAR)
+    visible("Friday offers")
+    fits()
+    click("Accept for Resident A4")
+    visible("Friday visit confirmed.")
+    visible("Fri Jan 08, 13:15 – 13:30 · Dr. Kim")
+    visible("Visit duration needs review.")
+    expect(page.get_by_role("button", name="Decline for Resident A4")).to_have_count(0)
     fits()
 
 

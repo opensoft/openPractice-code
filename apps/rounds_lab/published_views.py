@@ -36,7 +36,8 @@ def _provider_status(example):
             + line("Requests held for review", held_requests)
             + line("Bookings held for review", held)
             + "<p>Open My Accounts, then Willow Court and Round calendar to schedule residents. "
-            "Visits held after a transfer keep their reserved time.</p>")
+            "Visits held after a transfer keep their reserved time.</p>"
+            + button("Review Friday coverage", "friday"))
 
 
 def publication(lab, clock):
@@ -69,7 +70,7 @@ def publication(lab, clock):
 
 def _appointments(example, rows):
     content = "".join(line(resident_name(row.resident),
-                           f"{row.start:%H:%M} – {row.end:%H:%M} · {row.provider}") for row in rows)
+                           f"{row.start:%a %b %d, %H:%M} – {row.end:%H:%M} · {row.provider}") for row in rows)
     if not rows:
         content = "<p>No visits booked yet.</p>"
     if example.saved:
@@ -102,13 +103,99 @@ def calendar(lab, clock):
     if not example.book:
         return title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.") + back
     segment = example.book.segment
+    proposals = lab.relief.portal.listings(lab.session, lab.selection)
     rows, choices, pending = example.calendar_data()
     details = (f"{MODES[segment.mode]} · {clock(segment.start)} – {clock(segment.start + segment.minutes)} "
                f"· {example.book.remaining} min available")
-    content = title(WEDNESDAY, CALENDAR, details)
+    content = title("Willow Court", CALENDAR, "Wednesday, January 6 · " + details)
     if example.notice:
         content += f'<p role="status">{example.notice}</p>'
+    if proposals:
+        content += _decisions(proposals, pending)
     content += grid(_appointments(example, rows) + _requests(choices, pending))
     if example.facility_access() != grant:
         raise PermissionError
     return content + back
+
+
+def _decisions(proposals, pending):
+    rows = ""
+    for item in proposals:
+        visit = item.visit
+        if visit.resident not in pending:
+            continue
+        pending.pop(visit.resident)
+        name = resident_name(visit.resident)
+        rows += (line(name, f"{visit.start:%a %b %d, %H:%M} – {visit.end:%H:%M} · {visit.provider}")
+                 + button(f"Accept for {name}", "accept-" + item.token)
+                 + button(f"Decline for {name}", "decline-" + item.token, "secondary"))
+    if not rows:
+        return ""
+    return panel("Friday offers", "<p>Accept to book. Declining leaves the request open.</p>" + rows)
+
+
+def _coverage_options(options):
+    rows = ""
+    for option in options:
+        if option.travel:
+            drive = option.travel.outbound + option.travel.inbound
+            summary = f"{option.segment.minutes} min for visits · {drive} min driving"
+            if option.reason:
+                summary += " · " + option.reason
+        else:
+            summary = option.reason
+        rows += line(option.provider, summary)
+    return panel("Provider comparison", "<p>Each 90-minute block includes both drives, five minutes "
+                 "of setup and a ten-minute buffer.</p>" + rows)
+
+
+def _decided(friday):
+    rows = ""
+    for offer, covered in friday.history():
+        if not covered:
+            if offer.status != "declined":
+                rows += line("Held for practice review", f"{offer.end - offer.start} min reserved")
+            continue
+        label = offer.status.capitalize()
+        if offer.status == "proposed":
+            label = "Awaiting facility"
+        rows += line(resident_name(offer.need.patient), label)
+    return panel("Offer history", rows) if rows else ""
+
+
+def _offer_actions(friday, chosen, requests):
+    actions = ""
+    available = []
+    if not friday.confirmed:
+        actions = button("Confirm Friday availability", "confirm")
+    elif chosen:
+        remaining = friday.book.remaining if friday.book else chosen.segment.minutes
+        actions = line("Available", f"{remaining} min")
+        available = [n for n in chosen.fits if n.minutes <= remaining]
+        for need in available:
+            actions += button(f"Offer Friday to {need.patient}", "offer-" + need.patient)
+    if not requests:
+        actions += "<p>No additional requests with verified durations are ready for an offer.</p>"
+    elif not friday.confirmed:
+        actions += "<p>Confirm an eligible provider’s availability before offering a visit.</p>"
+    elif not available:
+        actions += "<p>No matching visit fits. Requests remain open for practice review.</p>"
+    return actions
+
+
+def friday_coverage(lab):
+    grant = lab.wednesday.provider_access()
+    selection = lab.selection
+    friday = lab.relief
+    options, requests = friday.comparison()
+    chosen = friday.selected(options)
+    actions = _offer_actions(friday, chosen, requests)
+    recommendation = chosen.provider if chosen else "On demand"
+    content = (title("Willow Court · Friday, January 8", "Friday coverage",
+                     "Review overflow from Wednesday. An offer holds time until the facility responds. "
+                     "Unverified durations stay in the queue.")
+               + grid(_coverage_options(options) + panel(recommendation, actions))
+               + _decided(friday) + button("Back to Wednesday", "back", "secondary"))
+    if lab.selection != selection or lab.wednesday.provider_access() != grant:
+        raise PermissionError
+    return content

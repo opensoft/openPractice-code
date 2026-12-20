@@ -7,6 +7,9 @@ from open_practice.patient_portal.facility_calendar import CalendarVisit
 from open_practice.patient_portal.facility_offers import FacilityOffers
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 
+FIRST = "internal-1"
+SECOND = "internal-2"
+
 
 class FacilityOfferTests(TestCase):
     def setUp(self):
@@ -21,7 +24,7 @@ class FacilityOfferTests(TestCase):
                                                               self.now - self.hour))
         self.visit = CalendarVisit("north", "org", "east", "r1", self.period.start, "provider",
                                    self.now + self.hour, self.now + 2 * self.hour)
-        self.rows = {"internal-1": self.visit}
+        self.rows = {FIRST: self.visit}
         self.reads = 0
         self.during_read = lambda: None
         self.offers = FacilityOffers(self.store, self.roster, self.read, clock=lambda: self.now)
@@ -48,7 +51,7 @@ class FacilityOfferTests(TestCase):
         self.roster.admit("west", replace(self.period, site="west", resident="r2"))
         self.roster.admit("other", replace(self.period, organization="other", resident="r3"))
         earlier = replace(self.visit, start=self.now, end=self.visit.start)
-        self.rows.update({"internal-2": earlier,
+        self.rows.update({SECOND: earlier,
                           "other-practice": replace(self.visit, practice="south"),
                           "other-site": replace(self.visit, site="west", resident="r2"),
                           "other-org": replace(self.visit, organization="other", resident="r3"),
@@ -60,8 +63,8 @@ class FacilityOfferTests(TestCase):
         with self.assertRaises(FrozenInstanceError):
             first.token = "changed"
         self.assertNotIn("internal", repr(first))
-        self.assertEqual(self.resolve(first.token), "internal-2")
-        self.assertEqual(self.resolve(second.token), "internal-1")
+        self.assertEqual(self.resolve(first.token), SECOND)
+        self.assertEqual(self.resolve(second.token), FIRST)
         for operation in ("finance", "export", "pay"):
             with self.assertRaises(PermissionError):
                 self.session.require(self.selection, operation)
@@ -73,12 +76,13 @@ class FacilityOfferTests(TestCase):
             actor = role[0] + str(len(role))
             grant = self.membership(store=store, actor=actor, operations=role)
             user = store.sign_in(actor, verified=True)
+            selection = user.switch(grant.id)
             with self.assertRaises(PermissionError):
-                self.offers.listings(user, user.switch(grant.id))
+                self.offers.listings(user, selection)
         self.assertEqual(self.reads, 0)
 
     def test_identical_public_visits_remain_separate_and_refresh_is_bounded(self):
-        self.rows["internal-2"] = self.visit
+        self.rows[SECOND] = self.visit
         a, b = self.listings()
         self.assertNotEqual(a.token, b.token)
         self.rows = dict(reversed(list(self.rows.items())))
@@ -95,10 +99,10 @@ class FacilityOfferTests(TestCase):
 
     def test_changed_or_replaced_offer_never_retargets_a_token(self):
         listing, = self.listings()
-        self.rows["internal-1"] = replace(self.visit, provider="substitute")
+        self.rows[FIRST] = replace(self.visit, provider="substitute")
         with self.assertRaises(PermissionError):
             self.resolve(listing.token)
-        self.rows["internal-1"] = self.visit
+        self.rows[FIRST] = self.visit
         replacement, = self.listings()
         self.assertNotEqual(listing.token, replacement.token)
         self.rows = {"new-ref": self.visit}
@@ -110,8 +114,8 @@ class FacilityOfferTests(TestCase):
     def test_unrelated_offer_change_preserves_token_but_changed_time_requires_review(self):
         listing, = self.listings()
         self.rows["other"] = replace(self.visit, provider="another")
-        self.assertEqual(self.resolve(listing.token), "internal-1")
-        self.rows["internal-1"] = replace(self.visit, start=self.now)
+        self.assertEqual(self.resolve(listing.token), FIRST)
+        self.rows[FIRST] = replace(self.visit, start=self.now)
         with self.assertRaises(PermissionError):
             self.resolve(listing.token)
 
@@ -125,8 +129,9 @@ class FacilityOfferTests(TestCase):
         listing, = self.listings()
         for actor, grant in (("coordinator", self.grant), ("other", self.membership(actor="other"))):
             user = self.store.sign_in(actor, verified=True)
+            selection = user.switch(grant.id)
             with self.assertRaises(PermissionError):
-                self.offers.resolve(user, user.switch(grant.id), listing.token)
+                self.offers.resolve(user, selection, listing.token)
         self.session.switch(self.membership(site="west").id)
         with self.assertRaises(PermissionError):
             self.resolve(listing.token)
@@ -163,10 +168,10 @@ class FacilityOfferTests(TestCase):
         self.now = self.visit.start
         self.roster.transfer("return", west, "org", "east", at=self.now)
         self.assertEqual(self.listings(), ())
-        self.rows["internal-1"] = replace(self.visit, service_start=self.now)
+        self.rows[FIRST] = replace(self.visit, service_start=self.now)
         new, = self.listings()
         self.assertNotEqual(new.token, listing.token)
-        self.assertEqual(self.resolve(new.token), "internal-1")
+        self.assertEqual(self.resolve(new.token), FIRST)
 
     def test_revoke_during_lookup_and_reissue_deny_existing_token(self):
         listing, = self.listings()
@@ -178,6 +183,21 @@ class FacilityOfferTests(TestCase):
         with self.assertRaises(PermissionError):
             self.resolve(listing.token)
         self.assertNotEqual(self.listings()[0].token, listing.token)
+
+    def test_older_refresh_cannot_overwrite_newer_listing(self):
+        latest = []
+
+        def finish_newer_refresh():
+            self.during_read = lambda: None
+            self.rows[FIRST] = replace(self.visit, provider="updated")
+            latest.extend(self.listings())
+
+        self.during_read = finish_newer_refresh
+        with self.assertRaises(PermissionError):
+            self.listings()
+        listing, = latest
+        self.assertEqual(listing.visit.provider, "updated")
+        self.assertEqual(self.resolve(listing.token), FIRST)
 
     def test_start_passes_during_lookup(self):
         listing, = self.listings()

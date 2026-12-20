@@ -89,6 +89,20 @@ class ReliefCoverageTests(TestCase):
         with self.assertRaises(ValueError):
             self.options(needs=conflicting)
 
+    def test_undated_and_friday_versions_consume_only_one_slot(self):
+        first = self.needs[0]
+        friday = replace(first, day=FRIDAY)
+        for pair in ((first, friday), (friday, first)):
+            best, other = self.options(needs=pair)
+            self.assertEqual(best.provider, "Lee")
+            self.assertEqual(best.fits, (pair[0],))
+            self.assertEqual(other.fits, best.fits)
+        separate = replace(friday, reference="follow-up", minutes=15)
+        self.assertEqual(self.options(needs=(first, separate))[0].fits, (first, separate))
+        for conflict in (replace(friday, minutes=10), replace(friday, provider="Lee")):
+            with self.assertRaises(ValueError):
+                self.options(needs=(first, conflict))
+
     def test_current_site_and_service_scope_is_mandatory(self):
         for fields in ({"practice": "other"}, {"site": "B"}, {"service": "other"},
                        {"expires": FRIDAY}, {"active": False}, {"start": FRIDAY + timedelta(days=1)}):

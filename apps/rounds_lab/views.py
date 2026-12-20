@@ -7,7 +7,7 @@ from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
 from pricing_example import MARGINS, pricing
 from published_example import OPERATOR, SITE
-from published_views import CALENDAR, calendar, publication, resident_name
+from published_views import CALENDAR, calendar, friday_coverage, publication, resident_name
 from representatives import representatives
 from visit_prep import preparation
 
@@ -248,7 +248,7 @@ def roster(lab):
         submit += button("Visit readiness", "readiness", "secondary")
     return (title("Facility roster", SITES[site], "Request a visit without choosing a clinician or date. "
                   "Requests remain pending until the practice confirms capacity.")
-            + f'<section><h2>{len(requests)} requests</h2>'
+            + f'<section><h2>{len(requests)} {"request" if len(requests) == 1 else "requests"}</h2>'
             + f'<p>{total} estimated minutes · {unknown} awaiting an estimate</p>{people}{submit}</section>')
 
 
@@ -529,7 +529,7 @@ def document(lab, token, error=False):
               "relationships": relationships, "territories": territories,
               "billing": billing_settings, "finance": finance, "pricing": pricing,
               "estimates": duration_review, "representatives": representatives,
-              "calendar": lambda current: calendar(current, time),
+              "friday": friday_coverage, "calendar": lambda current: calendar(current, time),
               "publication": lambda current: publication(current, time),
               "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""

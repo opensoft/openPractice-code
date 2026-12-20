@@ -42,6 +42,7 @@ class FacilityOffers:
         self._clock = clock
         self._lock = Lock()
         self._tokens: WeakKeyDictionary[PortalSession, dict[str, _Offer]] = WeakKeyDictionary()
+        self._refreshes: WeakKeyDictionary[PortalSession, object] = WeakKeyDictionary()
 
     def _visible(self, session, selection) -> dict[CalendarVisit, list[str]]:
         proposals = {}
@@ -65,8 +66,15 @@ class FacilityOffers:
         return visible
 
     def _refresh(self, session, selection) -> dict[str, _Offer]:
+        # Keep external reads outside the lock. A slower read must never
+        # replace tokens issued by a newer refresh in the same session.
+        refresh = object()
+        with self._lock:
+            self._refreshes[session] = refresh
         visible = self._visible(session, selection)
         with self._lock:
+            if self._refreshes[session] is not refresh:
+                raise PermissionError(_UNAVAILABLE)
             now = _instant(self._clock())
             grant = session.require(selection, "schedule")
             prior = {offer: token for token, offer in self._tokens.get(session, {}).items()}

@@ -57,9 +57,20 @@ def _exclusion(candidate: Candidate, site: str, cleared: set[str], absent: set[s
     return ""
 
 
+def _for_day(needs: Iterable[Need], day: date) -> tuple[Need, ...]:
+    """One offer per patient and request on this day, even if supplied undated too."""
+    selected = {}
+    for need in _requests(needs):
+        if need.day not in (None, day):
+            continue
+        previous = selected.setdefault((need.patient, need.reference), need)
+        if (previous.minutes, previous.provider) != (need.minutes, need.provider):
+            raise ValueError("Conflicting details for a single visit require review.")
+    return tuple(selected.values())
+
+
 def _fit(segment: Segment, requests: tuple[Need, ...]) -> tuple[tuple[Need, ...], str]:
-    matching = [n for n in requests if n.day in (None, segment.day)
-                and n.provider in (None, segment.provider)]
+    matching = [n for n in requests if n.provider in (None, segment.provider)]
     if not matching:
         return (), "No requests match the date and provider."
     remaining = segment.minutes
@@ -93,7 +104,7 @@ def compare(practice: str, site: str, day: date, service: str, candidates: Itera
     _day(day)
     if type(setup) is not int or setup < 0:
         raise ValueError("Supply nonnegative setup minutes.")
-    requests = _requests(needs)
+    requests = _for_day(needs, day)
     cleared = {c.provider for c in credentials
                if (c.practice, c.site, c.service) == (practice, site, service) and c.valid(day)}
     absent = _absence(leave, day)

@@ -359,7 +359,7 @@ def check(browser, site, touch):
 
 
 
-def guest_only(browser, site, touch):
+def guest_only(browser, site, touch, *, same_tab_first=None):
     """Two guest journeys for an unregistered patient in a disabled practice."""
     metrics = dict(approved=0, refused=0, closed=0)
     thread = site.call("staff_book", STAFF, "a", "booking", "first")[1]
@@ -412,6 +412,13 @@ def guest_only(browser, site, touch):
         if not touch and response.value.status == 200:
             expect(page.get_by_role("link", name="Skip to practice help", exact=True)).to_be_focused()
         return response.value.status
+
+    if same_tab_first is not None:
+        context = Context("guest")
+        with page_for(browser, site, context, metrics, touch, fragment=f"#{same_tab_first}-code") as guest:
+            check_task_switches(guest, site, context, touch, same_tab_first, enter_code, press)
+        metrics.update(first=same_tab_first, switches=3, acknowledgment=1, posted=1, receipts=1, accounts=0)
+        return metrics
 
     def check_both_fields(page):
         expect(page.locator(".code-start:visible")).to_have_count(0)
@@ -480,6 +487,77 @@ def guest_only(browser, site, touch):
     return metrics
 
 
+def check_task_switches(page, site, context, touch, first, enter_code, press):
+    """Finish both guest tasks in one tab, then reopen each before settlement."""
+    assert first in ("visit", "payment")
+    codes = {"visit": site.sent[0][2], "payment": site.sent[1][2]}
+    order = (first, "payment" if first == "visit" else "visit")
+    for index, task in enumerate(order * 2):
+        if not index:
+            enter_code(page, task, codes[task])
+        else:
+            # A switch returns to plain entry with neither task selected.
+            assert not context.kind and not context.guest and not context.generation
+            expect(page.get_by_role("button", name="Resume previous task")).to_have_count(0)
+            fields = page.get_by_role("textbox")
+            expect(fields).to_have_count(2)
+            for field in fields.all():
+                expect(field).to_have_value("")
+            field = page.get_by_role("textbox", name=task.title() + " link code", exact=True)
+            if touch:
+                field.tap()
+            else:
+                for _ in range(1 if task == "visit" else 3):
+                    page.keyboard.press("Tab")
+                check_focus_ring(page)
+            expect(field).to_be_focused()
+            page.keyboard.type(codes[task])
+            assert field.input_value() == codes[task]
+
+        if task == "visit":
+            assert press(page, "See arrival instructions") == 200
+            expect(page.locator("main")).not_to_contain_text("USD")
+            expect(page.get_by_role("button", name="Pay now")).to_have_count(0)
+            if index < 2:
+                assert press(page, "Acknowledge") == 200
+                expect(page.get_by_role("status")).to_have_text("Acknowledged")
+            else:
+                expect(page.get_by_text("Already acknowledged")).to_be_visible()
+            expect(page.get_by_role("button", name="Acknowledge", exact=True)).to_have_count(0)
+            assert site.count("acknowledgments") == 1
+        else:
+            assert press(page, "View permitted amount") == 200
+            expect(page.locator("main")).not_to_contain_text("Arrival instructions")
+            expect(page.locator("main")).to_contain_text("USD 12.75")
+            if index >= 2:
+                expect(page.get_by_text("Awaiting confirmation")).to_be_visible()
+            assert press(page, "Pay now") == 200
+            expect(page.get_by_role("status")).to_have_text("Payment pending processor confirmation")
+            assert site.count("checkout") == 1
+        assert context.kind == task and not context.signed_in and not context.epoch
+        assert site.count("paid") == 0
+        if index < 3:
+            assert press(page, "Use another link", tabs=2 if task == "visit" else 3) == 200
+
+    with site.connection() as db:
+        checkout = db.execute("SELECT id FROM checkout").fetchone()[0]
+        assert not db.execute("SELECT 1 FROM documents WHERE kind='Receipt'").fetchone()
+    for _ in range(2):
+        site.call("confirm_processor", checkout=checkout, account="merchant-A", currency="USD",
+                  amount=1275, event="switch-confirmation")
+    assert site.count("acknowledgments") == site.count("checkout") == site.count("paid") == 1
+    assert site.count("invites") == site.count("pending") == site.count("access") == 0
+    with site.connection() as db:
+        assert db.execute("SELECT count(*) FROM documents WHERE kind='Receipt'").fetchone()[0] == 1
+    assert press(page, "Refresh", tabs=2 if context.kind == "payment" else 1) == 200
+    if context.kind == "payment":
+        expect(page.locator("main")).to_contain_text("USD 0.00")
+        expect(page.get_by_role("button", name="Pay now")).to_have_count(0)
+    else:
+        expect(page.get_by_role("status")).to_have_text("Already acknowledged")
+        expect(page.locator("main")).not_to_contain_text("USD")
+
+
 if __name__ == "__main__":
     # Missing zone data would otherwise look like a refused appointment read.
     try:
@@ -502,6 +580,11 @@ if __name__ == "__main__":
                         metrics["without_account"] = guest_only(browser, Site(separate), mode == "touch")
                         results[name+"_"+mode]["without_account"] = metrics["without_account"]
                     assert not Path(separate).exists()
+                    switches = results[name+"_"+mode]["same_tab"] = {}
+                    for first in ("visit", "payment"):
+                        with TemporaryDirectory() as directory:
+                            switches[first] = guest_only(browser, Site(directory), mode == "touch", same_tab_first=first)
+                        assert not Path(directory).exists()
             finally:
                 browser.close()
     print("RESULT "+json.dumps(results))

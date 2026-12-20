@@ -53,9 +53,9 @@ def revise_bill():
 
 def verified_actor(account):
     if frappe.conf.get("t026_keycloak") == 1:
-        from open_practice import _t026_oidc
+        from open_practice import portal_site
 
-        return _t026_oidc.IDP._verified_subject(test_subjects[account]).actor
+        return portal_site.IDP._verified_subject(test_subjects[account]).actor
     subject = "test-person" if account == app.PATIENT else "second-person"
     return app.IDP._verified_subject(subject).actor
 
@@ -72,25 +72,25 @@ def seed(account_free, *, claim=False, household=False):
             f.bench.seed_user(frappe, account, password)
     if use_keycloak:
         from pathlib import Path
-        from open_practice import _t026_oidc, frappe_keycloak
+        from open_practice import portal_site, frappe_keycloak
 
         # Even on a site with no patient accounts the link issuer is a signed-in registrar.
         expected = {f.bench.REGISTRAR}
         if sys.argv[1:] == ["--native-staff"]:
             from open_practice.frappe_account_signup import _new_website_user
 
-            assert frappe.conf.get("t026_native_staff") == 1 and _t026_oidc.split_clients()
+            assert frappe.conf.get("t026_native_staff") == 1 and portal_site.split_clients()
             assert frappe_keycloak.configuration()[:3] == (
-                _t026_oidc.ORIGIN, _t026_oidc.ISSUER, "openpractice-t026-staff")
+                portal_site.ORIGIN, portal_site.ISSUER, "openpractice-t026-staff")
             admin = "synthetic.practice-admin@registry.test"
             _new_website_user(admin, "/new-practice", creator=True)
-            f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
-            expected = {admin, app.PATIENT, _t026_oidc.FACILITY}
+            f.bench.seed_user(frappe, portal_site.FACILITY, password)
+            expected = {admin, app.PATIENT, portal_site.FACILITY}
         elif household:
             expected.update((app.PATIENT, app.SHARED, f.bench.RACE_REGISTRAR))
         elif not account_free:
-            f.bench.seed_user(frappe, _t026_oidc.FACILITY, password)
-            expected.update((app.PATIENT, app.SHARED, _t026_oidc.FACILITY, "synthetic.other-registrar@registry.test"))
+            f.bench.seed_user(frappe, portal_site.FACILITY, password)
+            expected.update((app.PATIENT, app.SHARED, portal_site.FACILITY, "synthetic.other-registrar@registry.test"))
         path = Path("/tmp/t026-subjects")
         subjects = json.loads(path.read_text())
         path.unlink()
@@ -98,7 +98,7 @@ def seed(account_free, *, claim=False, household=False):
         test_subjects.clear()
         test_subjects.update(subjects)
         for local_user, subject in subjects.items():
-            frappe_keycloak._bind(local_user, _t026_oidc.ISSUER, subject)
+            frappe_keycloak._bind(local_user, portal_site.ISSUER, subject)
     if use_keycloak or not account_free:
         frappe.db.commit()
     for sql in (
@@ -291,10 +291,10 @@ def verified_disclosures(state, business):
                 second[action] += 1
             assert action in ("portal_record", "portal_statement", "portal_receipt", "portal_calendar")
         elif role == "portal_facility":
-            from open_practice import _t026_oidc
+            from open_practice import portal_site
 
             assert action == "portal_facility_roster"
-            assert actor == app.digest("membership:" + verified_actor(_t026_oidc.FACILITY))
+            assert actor == app.digest("membership:" + verified_actor(portal_site.FACILITY))
             expected = ["north"]
         elif role == "portal_guest":
             assert actor in links and action == "portal_guest_" + links[actor]
@@ -627,11 +627,11 @@ def control(action, state):
         f.db.commit()
         return True
     if action in ("grant-facility", "withdraw-facility"):
-        from open_practice import _t026_oidc
+        from open_practice import portal_site
 
         assert frappe.conf.get("t026_keycloak") == 1 and not state["account_free"]
         f.db.lock()
-        args = (verified_actor(_t026_oidc.FACILITY), f.A, f.OFF, "roster:t026-alf")
+        args = (verified_actor(portal_site.FACILITY), f.A, f.OFF, "roster:t026-alf")
         if action == "grant-facility":
             f.db.execute("INSERT INTO grants VALUES(?,?,?,?)", args)
         else:

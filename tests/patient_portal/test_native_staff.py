@@ -48,7 +48,7 @@ class NativeStaffSite(TestCase):
     def test_native_staff_and_portal_use_distinct_clients_and_fixed_returns(self):
         portal, staff = self.realm.make_clients(split=True, native_staff=True)
         prefix = "https://127.0.0.1:8443/api/method/open_practice."
-        self.assertEqual(portal["redirectUris"], [prefix + "_t026_oidc.callback"])
+        self.assertEqual(portal["redirectUris"], [prefix + "patient_portal.sign_in.callback"])
         self.assertEqual(staff["redirectUris"], [prefix + "frappe_keycloak.callback"])
         self.assertNotEqual(staff["clientId"], portal["clientId"])
         self.assertEqual(self.realm.fixture_users(["--native-staff"]), ("practice-admin", "portal", "facility"))

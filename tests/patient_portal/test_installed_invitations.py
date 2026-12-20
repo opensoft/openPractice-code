@@ -87,7 +87,7 @@ class InstalledInvitations(TestCase):
 
     def keycloak(self, *identities):
         oidc = SimpleNamespace(principal=Mock(side_effect=identities))
-        self.enterContext(patch.object(open_practice, "_t026_oidc", oidc, create=True))
+        self.enterContext(patch.object(open_practice, "portal_site", oidc, create=True))
         self.app.frappe.conf.get.return_value = 1
         return oidc
 

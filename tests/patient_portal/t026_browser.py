@@ -38,7 +38,7 @@ markers = ("registry@example.invalid", "r***@example.invalid", "synthetic portal
 KEYCLOAK = os.environ.get("T026_KEYCLOAK") == "1"
 NATIVE_STAFF = sys.argv[1:] == ["--native-staff"]
 KEYCLOAK_SITE = "https://keycloak.test:9444" if NATIVE_STAFF else "https://localhost:9444"
-LOGIN = ORIGIN + "/api/method/open_practice._t026_oidc."
+LOGIN = ORIGIN + "/api/method/open_practice.patient_portal.sign_in."
 STAFF_LOGIN = ORIGIN + "/api/method/open_practice._t026_staff_oidc."
 SPLIT = os.environ.get("T026_SPLIT_CLIENTS") == "1"
 client_returns = Counter()

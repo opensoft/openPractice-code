@@ -35,7 +35,7 @@ def make_clients(*, split, native_staff=False):
                     directAccessGrantsEnabled=False, attributes={"pkce.code.challenge.method": "S256"},
                     redirectUris=["https://127.0.0.1:8443/api/method/open_practice." + module + ".callback"])
 
-    clients = [registration("openpractice-t026", "_t026_oidc")]
+    clients = [registration("openpractice-t026", "patient_portal.sign_in")]
     if split:
         module = "frappe_keycloak" if native_staff else "_t026_staff_oidc"
         clients.append(registration("openpractice-t026-staff", module))

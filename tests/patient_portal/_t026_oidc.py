@@ -1,4 +1,4 @@
-"""Private installed T026 login. Copied only to the isolated registry test site."""
+"""Synthetic portal_site binding. Install only on the disposable T026 site."""
 
 from pathlib import Path
 
@@ -8,6 +8,7 @@ import t026_store
 from open_practice.patient_portal.frappe_entry import PortalEntry
 from open_practice.patient_portal.frappe_login import PortalLogin
 from open_practice.patient_portal.identity import Keycloak
+from open_practice.patient_portal.sign_in import CALLBACK
 from open_practice.patient_portal.workflows import require
 
 
@@ -16,7 +17,6 @@ ISSUER = ("https://keycloak.test:9444/realms/portal-test" if frappe.conf.get("t0
 CLIENT = "openpractice-t026"
 ORIGIN = "https://127.0.0.1:8443"
 IDP = Keycloak(ISSUER, CLIENT)
-CALLBACK = "/api/method/open_practice._t026_oidc.callback"
 SECRET = Path("/tmp/t026-client")
 FACILITY = "synthetic.facility@registry.test"
 
@@ -73,18 +73,3 @@ def controller():
 
     check()
     return PortalEntry(LOGIN, portal.PATH, SECRET.read_text, prepare_view)
-
-
-@frappe.whitelist(allow_guest=True, methods=["GET"])
-def entry():
-    return controller().entry()
-
-
-@frappe.whitelist(allow_guest=True, methods=["GET"])
-def begin():
-    return controller().begin()
-
-
-@frappe.whitelist(allow_guest=True, methods=["GET"])
-def callback(state=None, code=None, error=None, **kwargs):
-    return controller().callback(state, code, error)

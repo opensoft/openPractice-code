@@ -99,11 +99,18 @@ fixture password in step 5. Keep the HealthLinc companion and private SMTP
 receiver in the run. Preserve the existing storage and disclosure checks.
 
 1. Add `"$bench-keycloak"` to the runner's cleanup trap before starting it.
-   Copy `_t026_oidc.py` beside `_t026.py` in the disposable container only.
-   The private fixture owns the GET routes, site check, local realm and
-   synthetic view selection. Use the packaged `patient_portal.frappe_entry`
-   and `patient_portal.frappe_login` from the same revision. The controller
-   renders sign-in and handles the return to the configured Frappe method.
+   Copy `_t026_oidc.py` as `open_practice/portal_site.py` beside `_t026.py`
+   in the disposable container only. It supplies the site check, synthetic
+   identity configuration and view selection. The app now owns the three GET
+   methods in `open_practice.patient_portal.sign_in`. The portal client returns
+   to `/api/method/open_practice.patient_portal.sign_in.callback`.
+   Opt in on the application worker with `OPEN_PRACTICE_PORTAL_SIGN_IN=1`
+   and run `bench --site registry.localhost set-config open_practice_portal_sign_in 1 --parse`
+   on this site. The worker registers no portal sign-in methods by default.
+   Each request requires the site flag, HTTPS, the site's controller,
+   the configured origin and the fixed portal return. Keep site configuration,
+   secrets, actors and grants out of the route module. The site must resolve
+   its own controller for every request.
    Open the entry page and check the title, heading and exact sign-in link.
    Check HTTPS, no storage and no referrer on both entry and return.
    The login adapter handles code exchange and session identity. Changing the configured client or callback requires a
@@ -141,7 +148,7 @@ The default isolated journeys use one client. To compare two clients,
 keep the same synthetic users, practice grants and journeys, and start
 with a new disposable site. Use the following changes together.
 
-1. Copy `_t026_staff_oidc.py` alongside `_t026_oidc.py` in the private
+1. Copy `_t026_staff_oidc.py` alongside `portal_site.py` in the private
    test container. Before launching the worker, run
    `bench --site registry.localhost set-config t026_split_clients 1 --parse`.
 2. Add `-e T026_SPLIT_CLIENTS=1` alongside `-e T026_KEYCLOAK=1`
@@ -158,8 +165,8 @@ with a new disposable site. Use the following changes together.
    assigns facilities. Record counts only.
 
 The registrar fixture exercises the packaged portal login adapter.
-The practice-admin signup callback is a distinct workflow. Both clients
-and their private return routes are disposable test inputs. This comparison
+The practice-admin signup callback is a distinct workflow. Both client registrations
+and the registrar callback are disposable test inputs. This comparison
 leaves the hosted client choice open.
 
 ### Practice administrator and portal users on one site

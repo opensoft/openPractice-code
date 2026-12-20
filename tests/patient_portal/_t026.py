@@ -165,10 +165,10 @@ class WebPortal(Portal):
 class FormScreen(Screen):
     def patient(self, op, data):
         if frappe.conf.get("t026_keycloak") == 1 and not self.ctx.signed_in:
-            from open_practice import _t026_oidc
+            from open_practice import portal_site
 
             require(op == "home")
-            return self.page(_t026_oidc.controller().button)
+            return self.page(portal_site.controller().button)
         return super().patient(op, data)
 
     def staff_tasks(self, key):
@@ -239,11 +239,11 @@ def scope(api, *, fields=None):
     user = frappe.session.user
     principal = None
     if user != "Guest" and frappe.conf.get("t026_keycloak") == 1:
-        from open_practice import _t026_oidc
+        from open_practice import portal_site
 
-        principal = _t026_oidc.principal(user)
-        api.keycloak = _t026_oidc.IDP
-        if user == _t026_oidc.FACILITY:
+        principal = portal_site.principal(user)
+        api.keycloak = portal_site.IDP
+        if user == portal_site.FACILITY:
             require(frappe.request.method == "GET" and not fields)
             return Context("facility", identity=principal)
     if user == fixture.bench.REGISTRAR:
@@ -412,9 +412,9 @@ def stop_withdrawn_attempt(api, action, *, fields=None, request=None, reader=Non
 def registry_invitation(payload, practice, request_id):
     def principal():
         if frappe.conf.get("t026_keycloak") == 1:
-            from open_practice import _t026_oidc
+            from open_practice import portal_site
 
-            return _t026_oidc.principal(frappe.session.user)
+            return portal_site.principal(frappe.session.user)
         # Only the disposable bench can substitute its local test identity.
         return IDP._verified_subject(frappe.session.user)
 

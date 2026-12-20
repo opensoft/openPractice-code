@@ -4,7 +4,7 @@ from pathlib import Path
 
 import frappe
 
-from open_practice import _t026_oidc as portal
+from open_practice import portal_site as portal
 from open_practice.patient_portal.frappe_entry import PortalEntry
 from open_practice.patient_portal.frappe_login import PortalLogin
 from open_practice.patient_portal.identity import Keycloak

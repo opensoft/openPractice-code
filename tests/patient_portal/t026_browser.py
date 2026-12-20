@@ -2252,7 +2252,14 @@ def check_visit_task(page, *, done, touch=False):
         link.press("Enter")
     expect(page.locator("#visit-tasks-1")).to_be_focused()
     expect(page.get_by_text("Arrival instructions acknowledged", exact=True)).to_have_count(int(done))
-    expect(page.get_by_role("button", name="Acknowledge arrival instructions")).to_have_count(int(not done))
+    button = page.get_by_role("button", name="Acknowledge arrival instructions")
+    expect(button).to_have_count(int(not done))
+    if not done and not touch:
+        page.keyboard.press("Tab")
+        expect(button).to_be_focused()
+        heading = page.locator("#visit-tasks-1")
+        instructions = page.locator("#visit-tasks-1 + p")
+        expect(button).to_have_accessible_description(heading.inner_text() + " " + instructions.inner_text())
 
 
 def check_signed_out_view(page):
@@ -2286,7 +2293,8 @@ def sign_out_patient(page, *, touch):
     exit_button = page.get_by_role("banner").get_by_role("button", name="Sign out", exact=True)
     expect(exit_button).to_be_visible()
     press(page, "Sign out", touch=touch)
-    notice(page, "Signed out of openPractice")
+    notice(page, "Signed out of openPractice. Keycloak may still be signed in. "
+                 "Sign out of Keycloak before sharing this browser.")
     check_signed_out_view(page)
     fresh = page.context.new_page()
     try:

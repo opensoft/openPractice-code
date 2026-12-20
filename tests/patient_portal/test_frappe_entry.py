@@ -69,6 +69,7 @@ class PortalEntryTests(TestCase):
                 result = self.entry.callback("state", "private code", "user_cancelled")
                 self.private(result, 403)
                 self.assertIn("Sign-in unavailable", result.body)
+                self.assertIn("Contact your practice", result.body)
                 self.assertIn('href="/api/method/practice.portal.begin"', result.body)
                 for detail in ("user_cancelled", "private code", "provider details", "private path"):
                     self.assertNotIn(detail, result.body)
@@ -86,6 +87,8 @@ class PortalEntryTests(TestCase):
         result = self.entry.callback("state", "code", None)
         self.private(result, 403)
         self.assertNotIn("Location", result.headers)
+        self.assertIn("Contact your practice", result.body)
+        self.assertIn("Sign in with Keycloak", result.body)
         self.site.db.rollback.assert_called_once_with()
         self.site.db.commit.assert_not_called()
 

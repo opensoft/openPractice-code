@@ -46,6 +46,37 @@ class AppointmentFeedback(TestCase):
             markup = Screen(api, self.user, "synthetic").handle(dict(guard="synthetic", op=op, **args))
         return Summary(markup)
 
+    def test_calendar_form_expires_after_a_move_or_publication_change(self):
+        import re
+
+        def current_form():
+            form, = [row for row in self.view().markup.split("</form>")
+                     if 'value="calendar"' in row]
+            return dict(re.findall(r'<input type=hidden name="([^"]+)" value="([^"]*)">', form))
+
+        def download(fields):
+            with self.site.command() as api:
+                return Screen(api, self.user, "synthetic").handle(fields)[2]
+
+        original = current_form()
+        first = download(original)
+        with self.assertRaises(Held):
+            download({key: original[key] for key in ("op", "guard", "thread")})
+        self.view("book", nonce="move", slot="second", target_revision="2",
+                  thread=self.thread, version="1")
+        with self.assertRaises(Held):
+            download(original)
+        updated = current_form()
+        second = download(updated)
+        self.assertNotEqual(first, second)
+        uids = [next(line for line in value.splitlines() if line.startswith(b"UID:"))
+                for value in (first, second)]
+        self.assertEqual(uids[0], uids[1])
+        self.site.change("UPDATE slots SET location='New room' WHERE id='second'")
+        with self.assertRaises(Held):
+            download(updated)
+        self.assertIn(b"New room", download(current_form()))
+
     def test_stale_staff_link_forms_and_lost_replies(self):
         staff = Context("staff", actor=STAFF)
 
@@ -76,6 +107,7 @@ class AppointmentFeedback(TestCase):
     def test_repeated_actions_describe_the_displayed_visit_and_balance(self):
         import re
 
+        self.site.change("UPDATE slots SET instructions='Bring a list' WHERE id='second'")
         _, second = self.site.call("book", self.user.epoch, "second", "second")
         self.site.change("INSERT INTO money VALUES('other','a',1175,'Other share',1,1,1,1)")
         page = self.view().markup
@@ -84,10 +116,16 @@ class AppointmentFeedback(TestCase):
             refs = re.findall(r'<button aria-describedby="([^"]+)">'+action+r'[^<]*</button>', page)
             self.assertEqual(len(refs), 2)
             self.assertEqual(len(set(refs)), 2)
-            for ref in refs:
-                self.assertEqual(page.count(f'id="{ref}"'), 1)
+            for i, ref in enumerate(refs):
+                for target in ref.split():
+                    self.assertEqual(page.count(f'id="{target}"'), 1)
+                if action == "Acknowledge arrival instructions":
+                    title, instructions = ref.split()
+                    self.assertEqual(title, f"visit-tasks-{i+1}")
+                    expected = ("Arrive ten minutes early. Bring your ID.", "Bring a list")[i]
+                    self.assertIn(f'<p id="{instructions}">{expected}</p>', page)
         self.assertIn("Balance 2 · USD 11.75 · Other share", page)
-        self.view("task", thread=second, version="1/2")
+        self.view("task", thread=second, version="1/3")
         self.view("pay", bill="other", version="1")
         with self.site.connection() as db:
             self.assertEqual(db.execute("SELECT visit FROM acknowledgments").fetchone()[0], second)

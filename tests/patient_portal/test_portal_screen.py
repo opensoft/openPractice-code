@@ -183,6 +183,10 @@ class PortalScreenTests(TestCase):
         logout.assert_called_once_with()
         self.assertEqual(result.status, 200)
         self.assertIn("Signed out of openPractice", result.body)
+        notice = result.body.split('id="notice"', 1)[1].split("</div>", 1)[0]
+        self.assertIn("Keycloak may still be signed in", notice)
+        self.assertIn("Sign out of Keycloak before sharing this browser", notice)
+        self.assertEqual(result.body.count("Keycloak may still be signed in"), 1)
         self.assertIn(controller.return_value.logout_link, result.body)
         self.assertNotIn("Open my record", result.body)
         self.assertNotIn("form-proof", result.body)
@@ -200,6 +204,10 @@ class PortalScreenTests(TestCase):
         self.assertEqual(result.status, 200)
         logout.assert_called_once_with()
         self.assertIn("Signed out of openPractice", result.body)
+        notice = result.body.split('id="notice"', 1)[1].split("</div>", 1)[0]
+        self.assertIn("Keycloak may still be signed in", notice)
+        self.assertIn("Sign out of Keycloak before sharing this browser", notice)
+        self.assertEqual(result.body.count("Keycloak may still be signed in"), 1)
         self.assertIn("Keycloak may still be signed in", result.body)
         self.assertNotIn("Finish signing out", result.body)
 

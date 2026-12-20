@@ -263,6 +263,19 @@ class DeskBooking(TestCase):
         self.schedule.reconcile(self.patient, 100)
         self.db.bind.assert_called_once()
 
+    def test_invalid_publication_times_do_not_hide_another_booking(self):
+        self.schedule.publications["bad"] = self.schedule.publications["s"]
+        self.api.db.get_values.return_value = [self.row]
+        for start, end in ((None, 900), (self.offer["starts"], None),
+                           (1893617100000, 1893617100900)):
+            with self.subTest(start=start, end=end):
+                self.db.bind.reset_mock()
+                other = dict(self.offer, id="bad", starts=start, ends=end)
+                self.db.execute.return_value = [other, self.offer]
+                self.schedule.reconcile(self.patient, 100)
+                self.db.bind.assert_called_once()
+                self.assertEqual(self.db.bind.call_args.args[1], self.row.name)
+
     def test_invalid_publication_does_not_block_a_valid_desk_match(self):
         stamp = int(datetime(2030, 11, 3, 1, 15, tzinfo=ZoneInfo("America/Denver")).timestamp())
         self.schedule.publications["ambiguous"] = self.schedule.publications["s"]

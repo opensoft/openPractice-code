@@ -354,6 +354,94 @@ class Journeys(TestCase):
         self.deny("resolve_cancel", STAFF, "a", thread, version=1, approve=True)
         self.call("staff_book", "east-staff", "d", "another", "east")
 
+    def test_refresh_keeps_unavailable_distinct_from_another_bills_zero(self):
+        from open_practice.patient_portal.views import Context
+
+        epoch = self.s.enroll()
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=epoch)
+        self.s.change("INSERT INTO money VALUES('z','a',0,'Zero share',1,1,0,0)")
+        self.s.change("UPDATE money SET amount=NULL WHERE id='a2'")
+        checkout = self.call("checkout", epoch, "a1", 1)
+        self.s.change("UPDATE money SET amount=NULL WHERE id='a1'")
+        pending = self.screen(patient, "home")
+        self.assertIn("Balance unavailable", pending)
+        self.assertIn("Payment pending processor confirmation", pending)
+        self.assertIn("USD 0.00", pending)
+        self.assertNotIn("No payment due", pending)
+        self.assertNotIn("Pay now", pending)
+        self.assertNotIn("Restricted guarantor", pending)
+        self.deny("confirm_processor", checkout=checkout, account="merchant-A",
+                  amount=1275, currency="USD", event="late")
+        self.assertIn("Payment under review", self.screen(patient, "home"))
+        self.s.change("UPDATE money SET readable=0 WHERE id='a1'")
+        cleared = self.screen(patient, "home")
+        self.assertIn("No payment due", cleared)
+        self.assertNotIn("Balance unavailable", cleared)
+        self.assertNotIn("Payment under review", cleared)
+
+    def test_unavailable_after_settlement_starts_a_new_responsibility_revision(self):
+        epoch = self.s.enroll()
+        _, link = self.issue("payment", "a1")
+        checkout = self.call("guest_checkout", link)
+        receipt = self.call("confirm_processor", checkout=checkout, account="merchant-A",
+                            amount=1275, currency="USD", event="settled")
+        self.assertEqual(self.call("guest", link, "payment")["amount"], 0)
+        self.assertEqual(self.call("document", epoch, receipt), b"Paid USD 12.75")
+        self.s.change("UPDATE money SET amount=NULL WHERE id='a1'")
+        with self.s.connection() as db:
+            version = db.execute("SELECT version FROM money WHERE id='a1'").fetchone()[0]
+        self.s.change("UPDATE money SET amount=0 WHERE id='a1'")
+        self.assertEqual(version, 2)
+        self.assertEqual(self.call("balances", epoch)[0]["version"], 3)
+        self.deny("guest", link, "payment")
+        self.deny("document", epoch, receipt)
+        self.assertEqual(self.s.count("paid"), 1)
+        self.assertEqual(self.s.count("documents"), 4)
+
+    def test_money_accepts_only_whole_cents_or_unavailable(self):
+        from sqlite3 import IntegrityError
+
+        for value in (12.5, "invalid"):
+            with self.subTest(value=value), self.assertRaises(IntegrityError):
+                self.s.change("UPDATE money SET amount=? WHERE id='a1'", value)
+            with self.subTest(insert=value), self.assertRaises(IntegrityError):
+                self.s.change("INSERT INTO money VALUES(?,'a',?,'Share',1,1,1,1)", str(value), value)
+        self.assertEqual(self.s.count("checkout"), 0)
+        for value in (None, 0, -25, 1275):
+            self.s.change("UPDATE money SET amount=? WHERE id='a1'", value)
+            with self.s.connection() as db:
+                self.assertEqual(db.execute("SELECT amount FROM money WHERE id='a1'").fetchone()[0], value)
+
+    def test_unavailable_with_zero_is_not_all_clear_before_checkout(self):
+        from open_practice.patient_portal.views import Context
+
+        epoch = self.s.enroll()
+        patient = Context("patient", identity=ALICE, signed_in=True, epoch=epoch)
+        self.s.change("INSERT INTO money VALUES('z','a',0,'Zero share',1,1,0,0)")
+        self.s.change("UPDATE money SET amount=NULL WHERE id='a1'")
+        page = self.screen(patient, "home")
+        self.assertIn("Balance unavailable", page)
+        self.assertIn("USD 0.00", page)
+        self.assertNotIn("No payment due", page)
+        self.assertNotIn("Pay now", page)
+        self.assertNotIn("Restricted guarantor", page)
+        self.assertEqual(self.s.count("checkout"), 0)
+
+    def test_appointment_and_instruction_revisions_are_required(self):
+        from sqlite3 import IntegrityError
+
+        epoch = self.s.enroll()
+        _, key = self.call("book", epoch, "book", "first")
+        self.call("patient_ack", epoch, key, "1/1")
+        for sql in ("UPDATE slots SET revision=NULL WHERE id='first'",
+                    "UPDATE visits SET version=NULL WHERE slot='first'"):
+            with self.subTest(sql=sql), self.assertRaises(IntegrityError):
+                self.s.change(sql)
+        self.s.change("UPDATE slots SET instructions='Different instructions' WHERE id='first'")
+        visit = next(row for row in self.call("visits", epoch) if row["thread"] == key)
+        self.assertFalse(visit["instructions_done"])
+        self.assertEqual(self.s.count("acknowledgments"), 1)
+
     def test_missing_financial_revision_is_rejected_even_during_withdrawal(self):
         from sqlite3 import IntegrityError
 

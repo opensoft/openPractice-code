@@ -1,5 +1,8 @@
 """Private fixture control channel. No HTTP endpoints and no live delivery."""
 
+if not __debug__:
+    raise SystemExit("Portal browser checks require Python assertions.")
+
 from collections import Counter
 import json
 import os

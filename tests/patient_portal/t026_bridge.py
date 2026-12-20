@@ -1,5 +1,8 @@
 """Relay only fixed synthetic test controls over private pipes. Never log deliveries."""
 
+if not __debug__:
+    raise SystemExit("Portal browser checks require Python assertions.")
+
 from contextlib import ExitStack
 import json
 import os

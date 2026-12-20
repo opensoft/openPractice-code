@@ -1,5 +1,8 @@
 """Chromium acceptance through the disposable Frappe HTTPS site."""
 
+if not __debug__:
+    raise SystemExit("Portal browser checks require Python assertions.")
+
 from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone

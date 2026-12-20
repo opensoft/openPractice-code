@@ -1,5 +1,8 @@
 """Run against the new handlers with synthetic owner services and a loopback-only HTTP adapter."""
 
+if not __debug__:
+    raise SystemExit("Portal browser checks require Python assertions.")
+
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json

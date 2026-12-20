@@ -6,6 +6,7 @@ from unittest import TestCase
 
 from open_practice.group_scheduling import GroupSchedule, Need, Segment
 from open_practice.weekly_capacity import Shift, split_week
+from open_practice.recurring_rounds import Pattern, preview_recurring
 
 
 MON = date(2027, 1, 4)
@@ -113,6 +114,33 @@ class WeeklyCapacityTests(TestCase):
         with self.assertRaises(PermissionError):
             preview(NEEDS[:1], [FIXED], authorize=lambda n, w: n in permitted, in_service=check_service)
 
+    def test_only_net_minutes_pass_to_recurring_rounds(self):
+        usable = FIXED.patient_segment()
+        self.assertEqual((usable.start, usable.minutes), (655, 30))
+        self.assertEqual(CALL.patient_segment().minutes, 0)
+        result = preview_recurring(Need("a", "therapy", 45), Pattern(MON, (0,), count=1),
+                                   [usable], authorize=lambda n: True, in_service=lambda n: True)
+        self.assertEqual(result[0].status, "pending")
+
+    def test_packing_retry_fits_all_visits_without_displacing_a_short_visit(self):
+        needs = [Need(str(i), "review", m) for i, m in enumerate((10, 10, 20, 20))]
+        second = replace(FIXED, window=replace(FIXED.window, day=WED))
+        result = preview(needs, [FIXED, second])
+        self.assertFalse(result.pending)
+        self.assertEqual([a.used for a in result.rows], [30, 30])
+        self.assertCountEqual([n for row in result.rows for n in row.assigned], needs)
+
+    def test_transfer_while_checking_another_resident_requires_a_refresh(self):
+        active = set(NEEDS[:2])
+
+        def service(need, window):
+            if need == NEEDS[1]:
+                active.discard(NEEDS[0])
+            return need in active
+
+        with self.assertRaises(PermissionError):
+            preview(NEEDS[:2], [FIXED], in_service=service)
+
     def test_independent_requests_do_not_double_book_a_resident_across_providers(self):
         first = Need("a", "review", 30, MON, "doc")
         second = Need("a", "therapy", 30, MON, "other")
@@ -122,6 +150,10 @@ class WeeklyCapacityTests(TestCase):
         self.assertEqual(result.rows[0].assigned, (first,))
         self.assertEqual(result.rows[1].assigned, (third, second))
         self.assertEqual(result.pending, ())
+        without_filler = preview([first, second], [FIXED, parallel])
+        self.assertEqual(without_filler.rows[1].assigned, (second,))
+        self.assertEqual(without_filler.rows[1].starts, (685,))
+        self.assertFalse(without_filler.pending)
         short = replace(parallel, window=replace(parallel.window, minutes=30))
         blocked = preview([first, second], [FIXED, short])
         self.assertEqual(blocked.pending[0].need, second)

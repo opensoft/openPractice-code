@@ -154,7 +154,7 @@ def exercise(page, url):
     for label in ("Nia", WILLOW, "Plan rounds"):
         assert label not in page.locator("main").inner_text()
     click(ADD_LOGIN)
-    page.get_by_label("Maya Lane").uncheck()
+    page.get_by_role("checkbox", name="Maya Lane").uncheck()
     click("Register selected")
     click(APPROVE_ACCESS)
     click(SCHEDULE_FAMILY)

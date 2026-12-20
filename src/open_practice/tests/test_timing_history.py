@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest import TestCase
@@ -77,6 +78,27 @@ class TimingHistoryTests(TestCase):
         self.assertEqual(self.history.forecast(DRIVE, 20).samples, 0)
         self.assertEqual(self.history.forecast(SETUP, 5).samples, 1)
 
+    def test_nested_intervals_are_excluded_across_keys_but_adjacent_time_counts(self):
+        for entry in (sample("trip", DRIVE, minutes=60), sample("nested", offset=5),
+                      sample("late", offset=30), sample("after", offset=60)):
+            self.history.record(entry)
+        forecast = self.history.forecast(CONTACT, default=20)
+        self.assertEqual(forecast.samples, 1)
+        self.assertEqual(set(forecast.excluded), {"nested", "late"})
+        self.assertEqual(self.history.forecast(DRIVE, default=20).samples, 0)
+
+    def test_concurrent_updates_have_distinct_replayable_revisions(self):
+        def update(minutes):
+            self.history.override(CONTACT, minutes, actor="staff", reason="reviewed")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(update, range(1, 101)))
+        for version, event in enumerate(self.history.revisions, 1):
+            self.assertEqual(event.version, version)
+            forecast = self.history.forecast(CONTACT, default=20, version=version)
+            self.assertEqual(forecast.minutes, event.override)
+        self.assertEqual(self.history.version, 100)
+
     def test_corrected_observations_preserve_prior_revision_and_audit(self):
         visit = sample("visit")
         changed = sample("visit", minutes=18)
@@ -90,6 +112,14 @@ class TimingHistoryTests(TestCase):
         original, edit = self.history.revisions
         self.assertEqual(original.observation, visit)
         self.assertEqual((edit.version, edit.actor, edit.reason), (2, "staff", "Correct end time"))
+
+    def test_contact_correction_retains_original_planned_duration(self):
+        self.history.record(sample("visit", planned_start=START, planned_end=START + timedelta(minutes=20)))
+        self.history.correct(sample("visit", minutes=24), actor="staff", reason="Actual contact")
+        changed = sample("visit", planned_start=START, planned_end=START + timedelta(minutes=24))
+        with self.assertRaises(ValueError):
+            self.history.correct(changed, actor="staff", reason="New plan")
+        self.assertEqual([event.observation.variance for event in self.history.revisions], [3, 4])
 
     def test_override_is_scoped_and_cannot_remove_floor(self):
         self.history.override(CONTACT, 12, actor="staff", reason="Reviewed")

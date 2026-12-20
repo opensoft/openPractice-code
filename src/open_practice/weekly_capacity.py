@@ -43,11 +43,18 @@ class Shift:
             return 0
         return self.net_minutes
 
+    def patient_segment(self) -> Segment:
+        """Pass this net capacity to other schedulers, excluding protected time."""
+        window = self.window
+        return Segment(window.day, window.provider, self.usable, window.mode,
+                       window.confirmed, self.patient_start)
+
 
 @dataclass(frozen=True)
 class Allocation:
     shift: Shift
     assigned: tuple[Need, ...]
+    starts: tuple[int, ...]
 
     @property
     def used(self) -> int:
@@ -119,34 +126,74 @@ def _options(
     return _Options(choices, "No remaining approved slot fits this visit.")
 
 
-def _fits(need: Need, shift: Shift, start: int, busy: Busy) -> bool:
-    if need.minutes is None or start + need.minutes > shift.patient_start + shift.usable:
-        return False
-    intervals = busy.get((shift.window.day, need.patient), ())
-    return all(start + need.minutes <= left or start >= right for left, right in intervals)
+def _first_start(need: Need, shift: Shift, cursor: int, busy: Busy) -> int | None:
+    if need.minutes is None:
+        return None
+    for left, right in sorted(busy.get((shift.window.day, need.patient), ())):
+        if cursor + need.minutes <= left:
+            break
+        cursor = max(cursor, right)
+    if cursor + need.minutes > shift.patient_start + shift.usable:
+        return None
+    return cursor
+
+
+def _next_visit(shift, waiting, cursor, busy):
+    best = None
+    for need, options in waiting.items():
+        if shift not in options:
+            continue
+        start = _first_start(need, shift, cursor, busy)
+        if start == cursor:
+            return need, start
+        if start is not None and (best is None or start < best[1]):
+            best = need, start
+    return best
 
 
 def _fill(shift: Shift, waiting: dict[Need, tuple[Shift, ...]], busy: Busy) -> Allocation:
     cursor = shift.patient_start
-    assigned = []
+    assigned, starts = [], []
     while cursor < shift.patient_start + shift.usable:
-        # Revisit a deferred resident when another visit advances the cursor.
-        candidate = next((n for n, options in waiting.items()
-                          if shift in options and _fits(n, shift, cursor, busy)), None)
-        if candidate is None or candidate.minutes is None:
+        slot = _next_visit(shift, waiting, cursor, busy)
+        if slot is None:
             break
-        end = cursor + candidate.minutes
-        busy.setdefault((shift.window.day, candidate.patient), []).append((cursor, end))
+        candidate, start = slot
+        cursor = start + candidate.minutes
+        busy.setdefault((shift.window.day, candidate.patient), []).append((start, cursor))
         assigned.append(candidate)
+        starts.append(start)
         del waiting[candidate]
-        cursor = end
-    return Allocation(shift, tuple(assigned))
+    return Allocation(shift, tuple(assigned), tuple(starts))
+
+
+def _allocate(windows, priority, options):
+    waiting = {n: options[n].shifts for n in priority if options[n].shifts}
+    busy: Busy = {}
+    rows = tuple(_fill(shift, waiting, busy) for shift in windows)
+    return rows, set(waiting)
+
+
+def _best_split(windows, requests, options):
+    def priority(need):
+        return len(options[need].shifts), need.day is None, need.provider is None
+
+    ordered = sorted(requests, key=priority)
+    rows, waiting = _allocate(windows, ordered, options)
+    if waiting:
+        # Retry once for fragmented capacity. Never displace a previously fitting request.
+        longest = sorted(ordered, key=lambda n: (priority(n), -(n.minutes or 0)))
+        if ordered != longest:
+            alternative, pending = _allocate(windows, longest, options)
+            if pending < waiting:
+                return alternative, pending
+    return rows, waiting
 
 
 def split_week(
     needs: Iterable[Need], shifts: Iterable[Shift], *, authorize: Check, in_service: Check,
 ) -> WeeklyPlan:
-    """Fit restricted requests first, breaking ties by roster order.
+    """Prefer constrained requests, then roster order, with one bounded packing retry.
 
     Both callbacks must check the full gross window, including travel. No
     assignment reserves time, extends a shift or removes a request from demand.
@@ -154,10 +201,10 @@ def split_week(
     windows = _windows(shifts)
     requests = _requests(needs)
     options = {n: _options(n, windows, authorize, in_service) for n in requests}
-    priority = sorted(requests, key=lambda n: (len(options[n].shifts), n.day is None, n.provider is None))
-    waiting = {n: options[n].shifts for n in priority if options[n].shifts}
-    busy: Busy = {}
-    rows = tuple(_fill(shift, waiting, busy) for shift in windows)
+    rows, waiting = _best_split(windows, requests, options)
+    # A resident may transfer while other visits are being evaluated.
+    if any(in_service(n, row.shift.window) is not True for row in rows for n in row.assigned):
+        raise PermissionError("Resident service changed. Refresh the site roster.")
     # Service lookups can outlive a grant checked at the start of the week preview.
     if any(authorize(n, row.shift.window) is not True for row in rows for n in row.assigned):
         raise PermissionError("Scheduling access changed. Refresh the site roster.")

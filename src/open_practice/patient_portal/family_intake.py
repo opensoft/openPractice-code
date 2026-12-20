@@ -48,8 +48,8 @@ def family_forms(members: Iterable[Member], *, defaults: Answers | None = None,
                  overrides: Mapping[str, Answers] | None = None) -> tuple[FamilyForm, ...]:
     """Build ordered forms for PortalSession.register_family, keyed by intake reference."""
     people = tuple(members)
-    if not all(isinstance(person, Member) for person in people):
-        raise ValueError("Provide a registration form for each member.")
+    if any(not isinstance(person, Member) or isinstance(person, FamilyForm) for person in people):
+        raise ValueError("Start from the original member list so individual choices are preserved.")
     shared = Answers() if defaults is None else defaults
     individual = {} if overrides is None else dict(overrides)
     if individual.keys() - {person.ref for person in people}:

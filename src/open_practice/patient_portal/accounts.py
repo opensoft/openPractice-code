@@ -181,8 +181,6 @@ class PortalAccounts:
         with self._lock:
             if request_id not in self._requests:
                 raise ValueError("Unknown intake request.")
-            if evidence == request_id:
-                raise ValueError("An intake receipt cannot verify authority.")
             actor, practice, member = self._requests[request_id]
             return self._issue(actor, practice, "patient", patient_id, None, member.relationship,
                                evidence, rights, expires_at, request_id, now=_instant(self._clock()))
@@ -200,9 +198,19 @@ class PortalAccounts:
             return self._issue(actor, practice, kind, subject, site, kind,
                                evidence, rights, expires_at, None, now=_instant(self._clock()))
 
+    def _check_patient_evidence(self, practice, request_id, evidence):
+        """A proof can reproduce one decision, including across separate reviews."""
+        if evidence in self._requests:
+            raise ValueError("An intake receipt cannot verify authority.")
+        if any(a.grant.kind == "patient" and a.grant.practice == practice
+               and a.evidence == evidence and a.request_id != request_id for a in self._approvals.values()):
+            raise ValueError("Supply separate proof for each patient decision.")
+
     def _issue(self, actor, practice, kind, subject, site, relationship,
                evidence, rights, expires_at, request_id, *, now):
         _references(actor, practice, subject, evidence)
+        if kind == "patient":
+            self._check_patient_evidence(practice, request_id, evidence)
         if not rights or not rights.issubset(_OPERATIONS[kind]):
             raise ValueError("Choose explicit operations permitted for this account.")
         end = None if expires_at is None else _instant(expires_at)

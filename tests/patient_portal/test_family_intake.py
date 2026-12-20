@@ -63,6 +63,11 @@ class FamilyIntakeTests(TestCase):
         with self.assertRaises(PermissionError):
             self.submit(self.forms)
 
+    def test_rebuilding_a_composed_form_cannot_drop_a_separate_contact(self):
+        with self.assertRaises(ValueError):
+            family_forms(self.forms, defaults=self.shared)
+        self.assertEqual(self.forms[2].answers.contact, "second-home")
+
     def test_changing_a_masked_default_still_changes_the_submission(self):
         def forms(defaults):
             return family_forms(self.members[:1], defaults=defaults,
@@ -92,6 +97,18 @@ class FamilyIntakeTests(TestCase):
         group = self.session.require_patients("practice", self.subjects, "schedule")
         self.assertEqual([g.relationship for g in group], ["self"] + ["dependent"] * 3)
         self.assertEqual(tuple(pending.values()), self.submit(self.forms))
+
+    def test_siblings_cannot_reuse_a_prior_receipt_or_proof_across_reviews(self):
+        first, second = self.submit(self.forms[1:3])
+        pending = {"child-a": first, "child-b": second}
+        held = self.review(pending, {first: "proof-a"})
+        self.assertEqual(held, {"child-b": second})
+        for wrong in (first, "proof-a"):
+            self.assertEqual(self.review(held, {second: wrong}), held)
+        self.assertEqual(self.review(pending, {first: "proof-a"}), held)
+        self.assertFalse(self.review(held, {second: "proof-b"}))
+        other, = self.session.register_family("other", "submission", self.forms[1:2])
+        self.assertFalse(self.review({"child-a": other}, {other: "proof-a"}))
 
     def test_review_checks_evidence_and_operations_before_granting_any_access(self):
         first, second = self.submit(self.forms[:2])

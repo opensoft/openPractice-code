@@ -9,6 +9,7 @@ no calendar, clinical, payroll or location service connection.
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import datetime, timezone
+from threading import Lock
 from types import MappingProxyType
 
 from .rounds_simulator import learned_minutes
@@ -113,7 +114,24 @@ class Forecast:
     min_samples: int
 
 
-def _exclusion(sample: Observation, records: dict[str, Observation]) -> str | None:
+def _overlaps(records: dict[str, Observation]) -> set[str]:
+    """Sweep each provider's intervals. Touching endpoints do not overlap."""
+    ordered = sorted((s for s in records.values() if s.minutes is not None),
+                     key=lambda s: (s.provider, s.start))
+    conflicts = set()
+    longest = None
+    for sample in ordered:
+        if longest is None or longest.provider != sample.provider:
+            longest = sample
+            continue
+        if sample.start < longest.end:
+            conflicts.update((sample.id, longest.id))
+        if sample.end > longest.end:
+            longest = sample
+    return conflicts
+
+
+def _exclusion(sample: Observation, conflicts: set[str]) -> str | None:
     if not sample.approved:
         return "Unapproved"
     if sample.interrupted:
@@ -122,11 +140,8 @@ def _exclusion(sample: Observation, records: dict[str, Observation]) -> str | No
         return "Exceptional delay"
     if sample.minutes is None:
         return "Missing or invalid endpoints"
-    for other in records.values():
-        if other.id == sample.id or other.provider != sample.provider or other.minutes is None:
-            continue
-        if other.start < sample.end and sample.start < other.end:
-            return "Overlapping intervals"
+    if sample.id in conflicts:
+        return "Overlapping intervals"
     return None
 
 
@@ -142,10 +157,11 @@ def _samples(records: dict[str, Observation], key: Key):
         elif sample.key == key:
             excluded[sample.id] = "Duplicate interval"
 
+    conflicts = _overlaps(unique)
     for sample in unique.values():
         if sample.key != key:
             continue
-        reason = _exclusion(sample, unique)
+        reason = _exclusion(sample, conflicts)
         if reason:
             excluded[sample.id] = reason
         else:
@@ -159,34 +175,44 @@ class TimingHistory:
     def __init__(self, practice: str):
         _reference(practice)
         self.practice = practice
+        self._lock = Lock()
         self._events: list[Revision] = []
         self._current: dict[str, Observation] = {}
 
     @property
     def version(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
     @property
     def revisions(self) -> tuple[Revision, ...]:
-        return tuple(self._events)
+        with self._lock:
+            return tuple(self._events)
 
     def record(self, sample: Observation) -> None:
-        previous = self._current.get(sample.id)
-        if previous == sample:
-            return
-        if previous is not None:
-            raise ValueError("Correct an existing observation explicitly.")
-        self._events.append(Revision(self.version + 1, "record", sample.key, sample))
-        self._current[sample.id] = sample
+        with self._lock:
+            previous = self._current.get(sample.id)
+            if previous == sample:
+                return
+            if previous is not None:
+                raise ValueError("Correct an existing observation explicitly.")
+            self._events.append(Revision(len(self._events) + 1, "record", sample.key, sample))
+            self._current[sample.id] = sample
 
     def correct(self, sample: Observation, *, actor: str, reason: str) -> None:
         _reference(actor)
         _reference(reason)
-        if sample.id not in self._current:
-            raise ValueError("Unknown observation for this practice.")
-        self._events.append(Revision(self.version + 1, "correct", sample.key, sample,
-                                     actor=actor, reason=reason))
-        self._current[sample.id] = sample
+        with self._lock:
+            if sample.id not in self._current:
+                raise ValueError("Unknown observation for this practice.")
+            prior = self._current[sample.id]
+            if sample.planned_start is None and sample.planned_end is None:
+                sample = replace(sample, planned_start=prior.planned_start, planned_end=prior.planned_end)
+            if (sample.planned_start, sample.planned_end) != (prior.planned_start, prior.planned_end):
+                raise ValueError("Corrections must retain the original plan.")
+            self._events.append(Revision(len(self._events) + 1, "correct", sample.key, sample,
+                                         actor=actor, reason=reason))
+            self._current[sample.id] = sample
 
     def override(self, key: Key, minutes: int | None, *, actor: str, reason: str) -> None:
         _validate(key)
@@ -194,18 +220,21 @@ class TimingHistory:
         _reference(reason)
         if minutes is not None and (type(minutes) is not int or minutes < 1):
             raise ValueError("Supply positive override minutes or None to clear.")
-        self._events.append(Revision(self.version + 1, "override", key, override=minutes,
-                                     actor=actor, reason=reason))
+        with self._lock:
+            self._events.append(Revision(len(self._events) + 1, "override", key, override=minutes,
+                                         actor=actor, reason=reason))
 
     def forecast(self, key: Key, default: int, minimum: int = 0, min_samples: int = 3,
                  *, version: int | None = None) -> Forecast:
         """Replay any history revision under the specified practice policy."""
         _validate(key)
-        version = self.version if version is None else version
-        if type(version) is not int or not 0 <= version <= self.version:
-            raise ValueError("Unknown timing history revision.")
+        with self._lock:
+            version = len(self._events) if version is None else version
+            if type(version) is not int or not 0 <= version <= len(self._events):
+                raise ValueError("Unknown timing history revision.")
+            snapshot = self._events[:version]
         records, override = {}, None
-        for event in self._events[:version]:
+        for event in snapshot:
             if event.observation is not None:
                 records[event.observation.id] = event.observation
             elif event.key == key:

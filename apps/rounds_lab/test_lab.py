@@ -282,7 +282,13 @@ class Walkthrough(unittest.TestCase):
         self.act("split")
         self.lab.roster.discharge("discharge", self.lab.original_period("A", "A3"),
                                   at=NOW + timedelta(days=2, hours=2))
-        self.assertEqual([p.need.patient for p in self.lab.allocation().pending], ["A3"])
+        # The earlier discharge leaves only Monday for A3, so A2 moves to Wednesday.
+        monday, wednesday, _ = self.lab.allocation().rows
+        self.assertIn("A3", [n.patient for n in monday.assigned])
+        self.assertEqual([n.patient for n in wednesday.assigned], ["A2"])
+        self.lab.roster.discharge("earlier", self.lab.original_period("A", "A1"),
+                                  at=NOW + timedelta(hours=2))
+        self.assertEqual([p.need.patient for p in self.lab.allocation().pending], ["A1"])
         self.lab.store.revoke(self.lab.access("staff").id)
         with self.assertRaises(PermissionError):
             document(self.lab, "sample")

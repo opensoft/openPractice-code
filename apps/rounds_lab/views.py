@@ -356,10 +356,8 @@ def shift_card(row):
     if window.mode == "on-demand" and not window.confirmed:
         return panel(heading, f"<p>{timing}</p><b>Awaiting coverage · 0 min available</b>")
     visits = ""
-    cursor = shift.patient_start
-    for need in row.assigned:
-        visits += line(f"Resident {need.patient}", f"{time(cursor)} – {time(cursor + need.minutes)}")
-        cursor += need.minutes
+    for need, start in zip(row.assigned, row.starts):
+        visits += line(f"Resident {need.patient}", f"{time(start)} – {time(start + need.minutes)}")
     return panel(heading, f"<p>{timing}</p><b>{row.used} of {shift.usable} min allocated</b>{visits}")
 
 

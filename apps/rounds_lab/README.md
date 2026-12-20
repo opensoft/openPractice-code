@@ -40,6 +40,14 @@ Choose **Login** then **Sign in**. The returning example includes several indepe
 - **Territories** shows a weekly shortage of eight hours in North. Try **Simulate North hire**. The Friday comparison in South uses one hour of spare capacity. Maple House and Park View fit separately. Together they require 98 minutes. Revenue, loaded time and other costs are synthetic estimates. The example uses one uncovered interval per area, day and qualification.
 - **Relationships** illustrates the openCRM boundary for one child, a nonpatient guarantor and a facility lead. Try **Simulate offline follow-up**, then **Withdraw** or **Retry locally**. Onboarding Maple House in openPractice removes the site from the prospect list. A current service relationship gives the organization a customer role without granting a portal login. This example models one service interval per site. No real connector, contact, permission, schedule, chart or financial record changes.
 
+## Compare dated coverage, shared charges and visit estimates
+
+Choose **Login** and **Sign in** for the fictional workplace roles. Switch through **My Accounts** between exercises.
+
+- **Coverage pricing** shows Oak Terrace with no patient visits. At 25% and a reserved cost of $405, 52 Tuesdays in 2027 yield $540 per round or $2,340 a month. Either option projects $7,020 annual operating profit. Select 2030 and **Compare fees** to see 53 Tuesdays and a $2,385 retainer. Skip the first Tuesday or change the site margin to compare alternatives. The practice margin is shared with **Plan rounds**. Its route card uses a fixed 52-round illustration. The dated simulation assumes the same reserved cost each week and twelve full monthly periods. It cannot activate terms, establish fair market value or issue a bill.
+- **Billing visibility** shows a $300 sample service split into $75 for Oak Terrace, $45 for the patient and $180 for insurance. Choose **Patient billed**, **Save visibility**, then **Simulate service permission**. In **Oak Terrace · Finance**, check that only $75 and $45 appear. Choose **Prepare summary**, switch back to the practice, and withdraw service permission. Return to finance and choose **View prepared summary**. Only the facility share remains. No file or money changes hands. This example is independent of the current round and its billing holds.
+- **Visit estimates** lets a provider set a 30-minute override for Willow Court resident A1. Try **Stale openHealthHub estimate**, then check **Willow Court** for the resulting minutes. **Connectors off** keeps the override. **Clear override** with connectors off leaves the checkup pending review. The provider can restore the original estimate with **Reset example**. Only this checkup changes in roster, route and weekly split previews. The recurring series, Rebalance example and original request remain independent. Direct openChart and hub inputs are fictional.
+
 ## Change the plan
 
 - On the family confirmation page, select Nia and Eli, then **Move selected visits**. Choose a new time on the following Monday. Their visits move together and retain their original references. Maya and Theo keep their appointments. Leaving before confirmation changes nothing.
@@ -58,6 +66,7 @@ python3 -m unittest open_practice.tests.test_rounds_simulator open_practice.test
 python3 -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance
 python3 -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history
 python3 -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories
+python3 -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing
 python3 -m unittest discover -s apps/rounds_lab -p test_lab.py
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

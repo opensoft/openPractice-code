@@ -2,8 +2,11 @@
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 
+from billing_example import can_view_finance
+from components import choice
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
+from pricing_example import MARGINS
 
 from open_practice import group_scheduling as groups
 from open_practice import parallel_rounds as parallel
@@ -81,13 +84,6 @@ def selected(values, allowed):
     return tuple(ref for ref in allowed if ref in values)
 
 
-def choice(fields, name, allowed):
-    values = fields.get(name, [])
-    if len(values) != 1 or values[0] not in allowed:
-        raise ValueError("Invalid selection.")
-    return values[0]
-
-
 class Lab:
     """One anonymous sandbox. No adapter to a live identity, calendar or chart."""
 
@@ -131,7 +127,7 @@ class Lab:
         for site, count in zip(SITES, (3, 2, 2)):
             self.store.add_login(ACTOR, PRACTICE, "facility", "operator-" + site,
                                  site=site, evidence="fixture-membership-" + site,
-                                 operations={"roster", "schedule", "coordinate"} if site == "B"
+                                 operations={"roster", "schedule", "coordinate", "finance"} if site == "B"
                                  else {"roster", "schedule"})
             for resident in ROSTERS[site]:
                 self.roster.admit("admit-" + resident, self.original_period(site, resident))
@@ -140,7 +136,7 @@ class Lab:
             ])
         self.store.add_login(ACTOR, PRACTICE, "staff", "employee",
                              evidence="fixture-assignment", operations={"schedule", "review",
-                                 "manage_coverage", "conduct_rounds", "manage_relationships"})
+                                 "manage_coverage", "conduct_rounds", "manage_relationships", "manage_billing"})
         self.operations = Operations(self, PRACTICE, NOW)
 
     @staticmethod
@@ -197,7 +193,12 @@ class Lab:
         grant = self.session.require(self.selection, "schedule")
         if grant.kind != "staff" and self.access("facility", "roster").site != site:
             raise PermissionError
-        return self.schedule.demand(self.actor, site)
+        needs = self.schedule.demand(self.actor, site)
+        if site == "A":
+            needs = self.operations.duration.apply(needs)
+        if self.session.require(self.selection, "schedule") != grant:
+            raise PermissionError
+        return needs
 
     def active_estimates(self):
         return self.estimates if self.use_history else {}
@@ -229,8 +230,9 @@ class Lab:
     def open_account(self, role, site=None, tool=None):
         candidates = (g for g in self.session.my_accounts()
                       if g.kind == role and g.practice == PRACTICE and g.site == site)
-        if tool == "readiness":
-            grant = next((g for g in candidates if can_coordinate(g)), None)
+        if tool in ("readiness", "finance"):
+            allowed = can_coordinate if tool == "readiness" else can_view_finance
+            grant = next((g for g in candidates if allowed(g)), None)
         else:
             required = {"roster", "schedule"} if role == "facility" else {"schedule"}
             if tool:
@@ -239,6 +241,8 @@ class Lab:
         if not grant:
             raise PermissionError
         self.selection = self.session.switch(grant.id)
+        if tool == "finance":
+            self.operations.billing.enter_finance(grant)
         self.page = tool or {"patient": "family", "facility": "roster", "staff": "planner"}[role]
 
     def check_preview(self, visits):
@@ -266,7 +270,7 @@ class Lab:
             self.page, self.selection, self.options = "accounts", None, ()
         elif self.page == "accounts":
             self._choose_account(action)
-        elif self.page in STAFF_TOOLS or self.page == "readiness":
+        elif self.page in STAFF_TOOLS or self.page in ("readiness", "finance"):
             self.operations.act(action, fields)
         elif self.page == "roster" and action == "readiness":
             self.operations.check_readiness()
@@ -326,8 +330,8 @@ class Lab:
             self.open_account("staff")
         elif action in STAFF_TOOLS:
             self.open_account("staff", tool=action)
-        elif action == "readiness":
-            self.open_account("facility", "B", tool="readiness")
+        elif action in ("readiness", "finance"):
+            self.open_account("facility", "B", tool=action)
         elif action.startswith("site-"):
             self.open_account("facility", action[5:])
         else:
@@ -437,13 +441,16 @@ class Lab:
             margin = self.margin
             if "margin" in fields:
                 self.access("staff", "manage_coverage")
-                margin = int(choice(fields, "margin", ("0", "15", "20", "25", "30", "35")))
+                margin = int(choice(fields, "margin", MARGINS))
+            previous_margin = self.margin
             self.start, self.end, self.minutes, self.margin = (
                 choice(fields, "start", ("home", "office")),
                 choice(fields, "end", ("home", "office")),
                 int(choice(fields, "minutes", ("120", "150", "180", "210", "240"))),
                 margin,
             )
+            if previous_margin != self.margin:
+                self.operations.pricing.version += 1
         else:
             raise PermissionError
 

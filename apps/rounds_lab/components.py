@@ -1,4 +1,11 @@
-"""Shared HTML for fixed fixture labels and calculated values only."""
+"""Shared forms for fixed fixture labels and calculated values only."""
+
+
+def choice(fields, name, allowed):
+    values = fields.get(name, [])
+    if len(values) != 1 or values[0] not in allowed:
+        raise ValueError("Invalid selection.")
+    return values[0]
 
 
 def button(label, action, kind="primary"):
@@ -28,3 +35,21 @@ def line(name, value):
 
 def panel(heading, content):
     return f"<section><h2>{heading}</h2>{content}</section>"
+
+
+def check(name, ref, text, detail, checked=False):
+    attr = "checked" if checked else ""
+    return (f'<label class="check"><input type="checkbox" name="{name}" value="{ref}" '
+            f'aria-label="{text}" {attr}><b>{text}</b><span>{detail}</span></label>')
+
+
+def select(name, label, options, current, suffix=""):
+    items = "".join(f'<option value="{k}" {"selected" if current == k else ""}>'
+                    f'{str(k).capitalize()}{suffix}</option>' for k in options)
+    return f'<label>{label}<select name="{name}">{items}</select></label>'
+
+
+def dropdown(name, label, choices, current=None):
+    options = "".join(f'<option value="{key}" {"selected" if key == current else ""}>{text}</option>'
+                      for key, text in choices.items())
+    return f'<label>{label}<select name="{name}">{options}</select></label>'

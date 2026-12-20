@@ -90,10 +90,19 @@ class Screen:
 
     @staticmethod
     def prompt(label, name, *, target=""):
-        anchor = f' id="{text(target)}"' if target else ""
+        anchor = f' id="{text(target)}-input"' if target else ""
         hint = f' aria-describedby="{text(target)}-next"' if target else ""
         return (f'<label>{text(label)}<input{anchor}{hint} name="{text(name)}" required '
                 'maxlength="180" autocomplete="off"></label>')
+
+    def guest_form(self, kind, action):
+        # Target an ordinary link first. Tab, Enter or a tap gives the
+        # reader a user action to switch from browsing to text entry.
+        target = f"{kind}-code"
+        fields = (f'<a id="{target}" class="code-start" href="#{target}-input">Enter your {kind} code</a>'
+                  + self.prompt(f"{kind.title()} link code", "secret", target=target)
+                  + f'<span id="{target}-next" hidden>Next button, {text(action)}</span>')
+        return self.form(action, kind, fields=fields)
 
     def page(self, content, status=""):
         app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
@@ -107,6 +116,7 @@ class Screen:
         border-radius:12px;margin:1rem 0;padding:1rem}}button,input{{padding:.75rem;
         max-width:100%;box-sizing:border-box;font:inherit;margin:.25rem 0;border-radius:8px}}
         button{{border:0;background:#075d5e;color:white;cursor:pointer}}a{{color:#074c76}}
+        .code-start{{display:none}}.code-start:target{{display:inline-block;padding:.75rem 0}}
         main>a{{display:inline-block;padding:.625rem 0}}
         label,input{{display:block}}:focus-visible{{outline:3px solid #a84e01;outline-offset:2px}}
         fieldset{{min-width:0}}legend{{max-width:100%}}small{{letter-spacing:.08em}}[role=status]{{font-weight:bold;color:#075654}}
@@ -404,13 +414,9 @@ class Screen:
             # Link fragments never reach the server. Always provide both entry
             # fields, even when another tab has an active task.
             resume = self.form("Resume previous task", "refresh", generation=ctx.generation) if ctx.guest else ""
-            visit = (self.prompt("Visit link code", "secret", target="visit-code")
-                     + '<span id="visit-code-next" hidden>Next button, See arrival instructions</span>')
-            payment = (self.prompt("Payment link code", "secret", target="payment-code")
-                       + '<span id="payment-code-next" hidden>Next button, View permitted amount</span>')
             return self.page("<p>Enter the code from your message. No account is needed.</p>"
-                             + self.form("See arrival instructions", "visit", fields=visit)
-                             + self.form("View permitted amount", "payment", fields=payment) + resume)
+                             + self.guest_form("visit", "See arrival instructions")
+                             + self.guest_form("payment", "View permitted amount") + resume)
         require(ctx.guest)
         result = ""
         if op in ("ack", "checkout", "refresh"):

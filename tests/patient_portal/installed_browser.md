@@ -507,17 +507,20 @@ before clearing its pending payload. Repeat the contact and expiration checks
 on a fresh site with `--contact-window`.
 
 Open the static link from each message in a new signed-out browser. It
-targets the visit or payment field and carries no code or patient data.
-Check that opening the link alone displays no instructions or balance.
-Verify focus on the matching code field before entering anything. Enter
-the separate code, then press Tab once. The focused button must be
+targets the visit or payment entry link and carries no code or patient data.
+Check that opening the link alone displays no visit details or balance.
+Verify only the matching **Enter your code** link is visible and focused.
+Press Tab, follow this link or tap the field. Verify focus before entry.
+Enter the separate code, check the exact value in memory and stop on a
+mismatch. Press Tab once from the field. The focused button must be
 **See arrival instructions** for a visit or **View permitted amount** for
 payment. Check both the accessible name and the visible focus indicator.
 Submit with Enter or tap. Verify the original actor survives an assisted
 retry and one simulated payment posts once.
 
-For a screen-reader run, record what the reader announces on the first
-Tab before returning to the field. Repeat with the staff window still
+For a screen-reader run, record the link name, the first Tab into the
+field and the next Tab to the action separately. Use the desktop
+keyboard on the first attempt before any programmatic entry or retry. Repeat with the staff window still
 open, using a separate guest context in the same browser. Record focus
 and spoken output separately. A keyboard test alone cannot establish
 what was announced.

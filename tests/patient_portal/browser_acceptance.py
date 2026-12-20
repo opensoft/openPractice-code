@@ -299,11 +299,26 @@ def guest_only(browser, site, touch):
 
     def enter_code(page, kind, code):
         field = page.get_by_role("textbox", name=kind.title() + " link code", exact=True)
-        expect(page.locator("input:target")).to_have_attribute("id", kind + "-code")
-        # Check before fill, which would move focus and hide a broken link.
+        start = page.locator("a.code-start:target")
+        expect(start).to_have_attribute("id", kind + "-code")
+        expect(start).to_be_focused()
+        expect(start).to_be_in_viewport()
+        expect(start).to_have_accessible_name(f"Enter your {kind} code")
+        expect(start).to_have_attribute("href", f"#{kind}-code-input")
+        expect(page.locator(".code-start:visible")).to_have_count(1)
+        expect(field).to_have_attribute("id", kind + "-code-input")
+        if touch:
+            field.tap()
+        else:
+            page.keyboard.press("Tab")
+        # Check before entry. Filling a field can silently move focus.
         expect(field).to_be_focused()
         expect(field).to_be_in_viewport()
-        field.fill(code)
+        if touch:
+            field.fill(code)
+        else:
+            page.keyboard.type(code)
+        assert field.input_value() == code
 
     def press(page, title, *, tabs=1):
         button = page.get_by_role("button", name=title, exact=True)
@@ -321,6 +336,23 @@ def guest_only(browser, site, touch):
         if not touch and response.value.status == 200:
             expect(page.get_by_role("link", name="Skip to practice help", exact=True)).to_be_focused()
         return response.value.status
+
+    # Following the entry link only moves focus. It never submits a code.
+    for kind in ("visit", "payment"):
+        with page_for(browser, site, Context("guest"), metrics, touch, fragment=f"#{kind}-code") as guest:
+            start = guest.get_by_role("link", name=f"Enter your {kind} code", exact=True)
+            expect(start).to_be_focused()
+            if touch:
+                start.tap()
+            else:
+                guest.keyboard.press("Enter")
+            field = guest.get_by_role("textbox", name=kind.title() + " link code", exact=True)
+            expect(field).to_be_focused()
+            expect(field).to_be_in_viewport()
+            expect(field).to_have_value("")
+            expect(guest.locator(".code-start:visible")).to_have_count(0)
+            assert guest.url.endswith(f"#{kind}-code-input")
+            guest.goto(guest.url.split("#")[0])
 
     with page_for(browser, site, Context("guest"), metrics, touch, fragment="#visit-code") as guest:
         enter_code(guest, "visit", site.sent[0][2])

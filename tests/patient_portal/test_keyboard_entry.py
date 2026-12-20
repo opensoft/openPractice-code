@@ -152,7 +152,12 @@ class KeyboardEntry(TestCase):
         self.site.change("UPDATE practices SET enabled=0 WHERE id='A'")
         page = self.page()
         for kind in ("visit", "payment"):
-            self.assertEqual([key for key, _ in page.targets].count(kind + "-code"), 1)
+            anchor = kind + "-code"
+            self.assertEqual([key for key, _ in page.targets].count(anchor), 1)
+            self.assertIn("#" + anchor + "-input", page.links)
+            self.assertIn("Enter your " + kind + " code", page.words)
+            self.assertIn((anchor + "-input", None), page.targets)
+            self.assertLess(page.targets.index((anchor, None)), page.targets.index((anchor + "-input", None)))
         self.assertFalse(self.guest.guest)
         self.assertEqual(self.site.count("access"), 0)
         self.assertNotIn("USD", " ".join(page.words))

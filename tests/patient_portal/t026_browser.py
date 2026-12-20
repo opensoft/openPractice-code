@@ -1054,11 +1054,26 @@ def open_guest_message(browser, kind, delivery, *, mobile=False):
     page = session(browser, mobile=mobile, guest_link=link)
     field = page.get_by_label(kind.title() + " link code", exact=True)
     if link:
-        expect(field).to_have_attribute("id", kind + "-code")
-        expect(page.locator("input:target")).to_have_attribute("id", kind + "-code")
+        start = page.locator("a.code-start:target")
+        expect(start).to_have_attribute("id", kind + "-code")
+        expect(start).to_be_focused()
+        expect(start).to_be_in_viewport()
+        expect(start).to_have_accessible_name(f"Enter your {kind} code")
+        expect(start).to_have_attribute("href", f"#{kind}-code-input")
+        expect(page.locator(".code-start:visible")).to_have_count(1)
+        expect(field).to_have_attribute("id", kind + "-code-input")
+        if mobile:
+            field.tap()
+        else:
+            page.keyboard.press("Tab")
+        # Check before entry. Filling a field can silently move focus.
         expect(field).to_be_focused()
         expect(field).to_be_in_viewport()
-    field.fill(code)
+    if link and not mobile:
+        page.keyboard.type(code)
+    else:
+        field.fill(code)
+    assert field.input_value() == code
     if link:
         # Exercise actual Tab order before the generic activation helper runs.
         page.keyboard.press("Tab")

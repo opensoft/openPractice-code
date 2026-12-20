@@ -190,7 +190,9 @@ class RegistrySchedule:
 
     def _historical(self, visit):
         return visit["state"] == "cancelled" or (
-            self._reconciled_at is not None and visit["ends"] <= self._reconciled_at
+            self._reconciled_at is not None
+            and type(visit["ends"]) is int
+            and visit["ends"] <= self._reconciled_at
         )
 
     def verify_many(self, patient, visits):

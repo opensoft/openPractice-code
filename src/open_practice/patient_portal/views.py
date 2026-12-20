@@ -111,10 +111,11 @@ class Screen:
         # A screen reader may announce the document title before the fragment
         # link. Both paths use one public title, even with a resumable task.
         topic = "Enter a visit or payment code" if guest_entry else "Practice visits"
+        keyboard_hint = " · Press Tab to reach the code field" if guest_entry else ""
         app_link = "" if self.ctx.role == "guest" else healthlinc_link(self.healthlinc_url)
         return f"""<!doctype html><html lang="en"><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>{topic} · Skip to practice help with the first link · Synthetic only</title>
+        <title>{topic}{keyboard_hint} · Skip to practice help with the first link · Synthetic only</title>
         <style>
         html{{scroll-padding-block:min(8rem,25vh)}}
         body{{margin:0 auto;max-width:44rem;padding:1rem;font:1rem/1.5 system-ui;color:#152c3d;
@@ -439,7 +440,7 @@ class Screen:
             # Link fragments never reach the server. Always provide both entry
             # fields, even when another tab has an active task.
             resume = self.form("Resume previous task", "refresh", generation=ctx.generation) if ctx.guest else ""
-            return self.page("<p>Enter the code from your message. No account is needed.</p>"
+            return self.page("<p>Tap the field or press Tab to enter the code from your message. No account is needed.</p>"
                              + self.guest_form("visit", "See arrival instructions")
                              + self.guest_form("payment", "View permitted amount") + resume,
                              guest_entry=True)

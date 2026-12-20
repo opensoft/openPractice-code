@@ -1,8 +1,11 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
-from components import button, grid, line, metric, panel, title, toolbar
+from billing_example import billing_settings, can_view_finance, finance
+from components import button, check, dropdown, grid, line, metric, panel, select, title, toolbar
+from estimate_example import duration_review
 from lab import ACTOR, CADENCES, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, sim, team_example
 from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
+from pricing_example import MARGINS, pricing
 
 SIGN_IN = "Sign in"
 MY_ACCOUNTS = "My Accounts"
@@ -16,18 +19,6 @@ def patient_name(ref):
 def time(minute):
     hour, minutes = divmod(minute, 60)
     return f"{hour % 12 or 12}:{minutes:02} {'AM' if hour < 12 else 'PM'}"
-
-
-def check(name, ref, text, detail, checked=False):
-    attr = "checked" if checked else ""
-    return (f'<label class="check"><input type="checkbox" name="{name}" value="{ref}" '
-            f'aria-label="{text}" {attr}><b>{text}</b><span>{detail}</span></label>')
-
-
-def select(name, label, options, current, suffix=""):
-    items = "".join(f'<option value="{k}" {"selected" if current == k else ""}>'
-                    f'{str(k).capitalize()}{suffix}</option>' for k in options)
-    return f'<label>{label}<select name="{name}">{items}</select></label>'
 
 
 # An illustration of the three synthetic stops. This never displays a private endpoint.
@@ -102,6 +93,8 @@ def accounts(lab):
                          for g in grants if g.kind == "facility" and {"schedule", "roster"} <= g.operations)
     if any(can_coordinate(g) for g in grants):
         facilities += button("Oak Terrace · Visit readiness", "readiness", "tile")
+    if any(can_view_finance(g) for g in grants):
+        facilities += button("Oak Terrace · Finance", "finance", "tile")
     cards = [f"<h2>Patients</h2>{family}"]
     if facilities:
         cards.append("<h2>Facilities</h2>" + facilities)
@@ -115,12 +108,6 @@ def accounts(lab):
     entries = "".join(f"<section><i>{i:02}</i>{card}</section>" for i, card in enumerate(cards, 1))
     return (title("Welcome, Maya", MY_ACCOUNTS, "Choose who you are acting for at Cedar Grove.")
             + f'<div class="cards">{entries}</div>')
-
-
-def dropdown(name, label, choices, current=None):
-    options = "".join(f'<option value="{key}" {"selected" if key == current else ""}>{text}</option>'
-                      for key, text in choices.items())
-    return f'<label>{label}<select name="{name}">{options}</select></label>'
 
 
 def add(lab):
@@ -277,7 +264,7 @@ def planner(lab):
                 + select("end", "Return to", ("office", "home"), lab.end)
                 + select("minutes", "Time window", (120, 150, 180, 210, 240), lab.minutes, " min"))
     if management:
-        controls += select("margin", "Target margin", (0, 15, 20, 25, 30, 35), lab.margin, "%")
+        controls += dropdown("margin", "Target margin", MARGINS, str(lab.margin))
     lead = (title("Practice staff · Dr. Choi", "Plan rounds", "Three required sites. "
                   "Try different endpoints and time windows. Changes are previews only.")
             + toolbar(controls + button("Recalculate", "recalculate")))
@@ -422,7 +409,7 @@ def coverage(lab, plan):
     quote = sim.coverage_quote(economics, lab.margin, 52)
     return f"""
         <section><h2>Coverage at zero visits</h2>
-        <p>52 rounds per year · {lab.margin}% target margin</p>
+        <p>52 rounds per year · {lab.margin}% target margin. For dated alternatives, open Coverage pricing in My Accounts.</p>
         {metric("Per round", f"${quote.per_round:,.2f}")}
         {metric("Monthly retainer", f"${quote.monthly:,.2f}")}
         {line("Reserved cost", f"${economics.cost:,.2f}")}
@@ -485,7 +472,9 @@ def document(lab, token, error=False):
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
               "planner": planner, "week": week, "team": team, "series": series,
               "split": split, "timing": timing, "provider": provider, "readiness": readiness,
-              "relationships": relationships, "territories": territories}[lab.page]
+              "relationships": relationships, "territories": territories,
+              "billing": billing_settings, "finance": finance, "pricing": pricing,
+              "estimates": duration_review}[lab.page]
     notice = '<p role="alert">Choose a valid selection and try again.</p>' if error else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">

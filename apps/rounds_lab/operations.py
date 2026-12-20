@@ -1,6 +1,10 @@
 """Synthetic practice activities. No delivery, calendars, charts or billing adapters."""
 from datetime import timedelta
 
+from billing_example import BillingExample
+from estimate_example import DurationExample
+from pricing_example import PricingExample
+
 from open_practice.patient_portal.relationships import Relationships
 from open_practice.rounds_session import RoundsSession, Visit
 from open_practice.territories import Prospect, Shift, Window, compare_prospects, coverage
@@ -9,6 +13,9 @@ STAFF_TOOLS = {
     "provider": ("conduct_rounds", "Provider rounds"),
     "relationships": ("manage_relationships", "Relationships"),
     "territories": ("manage_coverage", "Territories"),
+    "estimates": ("conduct_rounds", "Visit estimates"),
+    "billing": ("manage_billing", "Billing visibility"),
+    "pricing": ("manage_coverage", "Coverage pricing"),
 }
 MAPLE = "Maple House"
 FOLLOW_UP = "sample-follow-up"
@@ -42,6 +49,9 @@ class Operations:
         self.practice = practice
         self.hire = False
         self.admission = now - timedelta(days=30)
+        self.billing = BillingExample(lab, practice, now)
+        self.duration = DurationExample(lab, practice, now)
+        self.pricing = PricingExample()
         # Eight existing appointments, separate from the incoming request list.
         visits = [Visit(f"v{i}", f"B{i}", status="wrapped") for i in range(1, 6)]
         visits.extend((Visit("v6", "B6", status="seen"), Visit("v7", "B7"),
@@ -87,8 +97,17 @@ class Operations:
                 raise PermissionError
             self.rounds.set_ready(actor, ref, verb == "ready")
             return
+        if page == "finance":
+            self.billing.facility_action(action)
+            return
         grant = self.lab.access("staff", STAFF_TOOLS[page][0])
-        if page == "provider":
+        if page == "billing":
+            self.billing.configure(action, fields)
+        elif page == "pricing":
+            self.pricing.update(self.lab, action, fields)
+        elif page == "estimates":
+            self.duration.update(action)
+        elif page == "provider":
             self._visit(actor, action, verb, ref, fields)
         elif page == "relationships":
             self._relationship(action, grant)

@@ -107,6 +107,12 @@ class FacilityRoster:
         with self._lock:
             return self._current(practice, organization, site, resident, _instant(self._clock()))
 
+    def is_current(self, period: ServicePeriod) -> bool:
+        """Reject an obsolete snapshot after a transfer or a discharge during lookup."""
+        with self._lock:
+            return period == self._current(period.practice, period.organization, period.site,
+                                           period.resident, _instant(self._clock()))
+
     def service_start(self, practice: str, organization: str, site: str, resident: str) -> datetime | None:
         """A new admission starts a separate demand period."""
         period = self.active_period(practice, organization, site, resident)

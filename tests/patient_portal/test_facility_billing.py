@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import product
 from unittest import TestCase
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from open_practice.patient_portal import facility_billing as fb
 from open_practice.patient_portal.accounts import PortalAccounts
@@ -148,14 +149,16 @@ class FacilityBillingTests(TestCase):
         for grant in wrong:
             actor = "worker" if grant is roster else "finance"
             session = self.store.sign_in(actor, verified=True)
+            selection = session.switch(grant.id)
             with self.assertRaises(PermissionError):
-                self.billing.view(session, session.switch(grant.id), "visit")
+                self.billing.view(session, selection, "visit")
         foreign = PortalAccounts()
         grant = foreign.add_login("finance", "practice", "facility", "org", site="B",
                                   operations={"finance"}, evidence="membership")
         session = foreign.sign_in("finance", verified=True)
+        selection = session.switch(grant.id)
         with self.assertRaises(PermissionError):
-            self.billing.view(session, session.switch(grant.id), "visit")
+            self.billing.view(session, selection, "visit")
         self.assertFalse(self.billing.decisions[-1].allowed)
 
     def test_revocation_and_reissue_do_not_restore_a_link(self):
@@ -196,15 +199,36 @@ class FacilityBillingTests(TestCase):
         with self.assertRaises(PermissionError):
             self.view()
 
-    def during_lookup(self, callback):
-        original = self.roster.active_period
+    def during_lookup(self, callback, method="active_period"):
+        original = getattr(self.roster, method)
 
         def delayed(*scope):
             result = original(*scope)
             callback()
             return result
 
-        return patch.object(self.roster, "active_period", delayed)
+        return patch.object(self.roster, method, delayed)
+
+    def test_discharge_during_lookup_denies_the_first_collection(self):
+        self.visible()
+        self.authorize()
+        token = self.defer()
+
+        def discharge():
+            self.roster.discharge("departure", self.period, at=self.now)
+
+        with self.during_lookup(discharge), self.assertRaises(PermissionError):
+            self.collect(token)
+        self.assertFalse(self.billing.decisions[-1].allowed)
+
+    def test_repeated_local_hour_is_not_the_same_service_time(self):
+        local = ZoneInfo("America/New_York")
+        early = datetime(2027, 11, 7, 1, 30, tzinfo=local, fold=0)
+        late = early.replace(fold=1)
+        agreement = fb.Agreement("practice", "org", "B", "v2", late.replace(minute=15))
+        self.assertNotEqual(fb.Service("v", "B1", early, "g"), fb.Service("v", "B1", late, "g"))
+        self.assertFalse(agreement.covers(early))
+        self.assertTrue(agreement.covers(late))
 
     def test_recheck_finance_and_staff_after_roster_lookup(self):
         token = self.defer()
@@ -214,6 +238,24 @@ class FacilityBillingTests(TestCase):
         with self.during_lookup(lambda: self.store.revoke(self.grant.id)), self.assertRaises(PermissionError):
             self.collect(token)
         self.assertFalse(self.billing.decisions[-1].allowed)
+
+    def test_revocation_during_final_roster_check_blocks_prepared_summary(self):
+        self.visible()
+        self.authorize()
+        token = self.defer()
+        with self.during_lookup(lambda: self.store.revoke(self.grant.id), "is_current"):
+            with self.assertRaises(PermissionError):
+                self.collect(token)
+        self.assertFalse(self.billing.decisions[-1].allowed)
+
+    def test_expiration_during_final_roster_check_hides_other_amounts(self):
+        deadline = self.now + timedelta(minutes=1)
+        self.authorize(expires_at=deadline)
+        self.visible()
+        token = self.defer()
+        with self.during_lookup(lambda: setattr(self, "now", deadline), "is_current"):
+            self.assertEqual(self.collect(token), self.own)
+        self.assertEqual(self.billing.decisions[-1].at, deadline)
 
     def test_recheck_disclosure_clock_after_roster_lookup(self):
         until = self.now + timedelta(minutes=1)

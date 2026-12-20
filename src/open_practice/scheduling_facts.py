@@ -70,7 +70,10 @@ def _revision(value: int) -> bool:
 def _instant(value: datetime) -> datetime | None:
     if not isinstance(value, datetime) or value.utcoffset() is None:
         return None
-    return value.astimezone(timezone.utc)
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError:
+        return None
 
 
 def _route(source: Source) -> bool:
@@ -144,6 +147,8 @@ def resolve_duration(
             return _fallback(override, ["Scheduling approval or source changed. Refresh the estimate."])
     except PermissionError:
         return _fallback(override, ["Scheduling input is not authorized."])
+    except (TimeoutError, ConnectionError):
+        return _fallback(override, ["Scheduling input is unavailable."])
     if reasons or override is not None:
         conflict = fact.unit == "min" and _minutes(fact.value) and fact.value != override
         return _fallback(override, reasons, conflict)

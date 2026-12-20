@@ -24,6 +24,25 @@ def evaluate(fact=FACT, link=LINK, **options):
 
 
 class SchedulingFactsTests(TestCase):
+    def test_route_unavailable_on_either_read_preserves_override(self):
+        for failure in (1, 2):
+            checks = 0
+
+            def current():
+                nonlocal checks
+                checks += 1
+                if checks == failure:
+                    raise TimeoutError
+                return LINK
+
+            self.assertEqual(evaluate(current=current, override=30).minutes, 30)
+            checks = 0
+            self.assertEqual(evaluate(current=current).status, "review")
+
+    def test_unrepresentable_utc_observation_requires_review(self):
+        edge = datetime.min.replace(tzinfo=timezone(timedelta(hours=1)))
+        self.assertEqual(evaluate(replace(FACT, observed_at=edge)).status, "review")
+
     def test_approved_direct_and_hub_inputs_are_independent(self):
         direct = replace(FACT, source=DIRECT, value=20)
         direct_link = replace(LINK, source=DIRECT)

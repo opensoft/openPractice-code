@@ -29,12 +29,15 @@ class Agreement:
 
     def __post_init__(self):
         _references(self.practice, self.organization, self.site, self.version)
-        start = _instant(self.start)
-        if self.end is not None and _instant(self.end) <= start:
-            raise ValueError("Invalid agreement period.")
+        object.__setattr__(self, "start", _instant(self.start))
+        if self.end is not None:
+            object.__setattr__(self, "end", _instant(self.end))
+            if self.end <= self.start:
+                raise ValueError("Invalid agreement period.")
 
     def covers(self, at: datetime) -> bool:
-        return self.start <= at and (self.end is None or at < self.end)
+        instant = _instant(at)
+        return self.start <= instant and (self.end is None or instant < self.end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +49,7 @@ class Service:
 
     def __post_init__(self):
         _references(self.reference, self.resident, self.guarantor)
-        _instant(self.at)
+        object.__setattr__(self, "at", _instant(self.at))
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +150,7 @@ class FacilityBilling:
                 raise ValueError("Review the current determination before correcting it.")
             if current is None:
                 period = self._period(service.resident)
-                if period is None or not period.contains(service.at):
+                if period is None or not period.contains(service.at) or not self._roster.is_current(period):
                     raise ValueError("No matching service period.")
                 self._admissions[service.reference] = period.start
             self._history[decision] = revision
@@ -175,12 +178,13 @@ class FacilityBilling:
         revision = self._history[self._current[reference]]
         line = revision.service
         period = self._period(line.resident)
-        # Roster resolution may take time. Recheck both grant and clock after it.
+        if (period is None or period.start != self._admissions[reference]
+                or not period.contains(line.at) or not self._roster.is_current(period)):
+            raise PermissionError(_DENIED)
+        # Both roster reads may take time. Refresh the grant and clock after the last one.
         grant = self._require(session, selection, kind)
         now = _instant(self._clock())
-        if (period is None or period.start != self._admissions[reference]
-                or not period.contains(line.at) or not period.contains(now)
-                or not self._agreement.covers(now) or line.at > now):
+        if not period.contains(now) or not self._agreement.covers(now) or line.at > now:
             raise PermissionError(_DENIED)
         return revision, grant, now
 
@@ -231,6 +235,20 @@ class FacilityBilling:
         self._decisions.append(Decision(self._agreement, now, session._actor, action,
                                         reference, False, frozenset()))
         raise PermissionError(_DENIED) from None
+
+    def practice_view(self, session, selection, reference):
+        """Return the current determination and settings only to practice billing staff."""
+        with self._lock:
+            try:
+                revision, _, now = self._line(session, selection, "staff", reference)
+            except PermissionError:
+                self._deny(session, "practice_view", reference)
+            visible = self._visibility.current_fields(now) if self._visibility else frozenset()
+            permission = self._permissions.get(reference)
+            approved = permission.current_fields(now) if permission else frozenset()
+            self._decisions.append(Decision(self._agreement, now, session._actor, "practice_view",
+                                            reference, True, frozenset(FIELDS)))
+            return revision.allocation, visible, approved
 
     def view(self, session, selection, reference) -> dict[str, int]:
         return self._output(session, selection, reference, "view")

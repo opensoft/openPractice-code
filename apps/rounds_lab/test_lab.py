@@ -8,6 +8,7 @@ import unittest
 from urllib.parse import urlencode
 
 from open_practice.patient_portal.accounts import Member
+from open_practice.patient_portal.facility_billing import Allocation
 from open_practice.patient_portal.roster import ServicePeriod
 
 from lab import ACTOR, NOW, PRACTICE, Lab, groups
@@ -96,6 +97,215 @@ class Walkthrough(unittest.TestCase):
 
     def act(self, name, **fields):
         self.lab.act(name, fields)
+
+    def switch_to(self, page):
+        self.act("accounts")
+        self.act(page)
+
+    def test_confirmed_shares_are_filtered_for_every_combination(self):
+        amounts = {"patient_billed": "$45.00", "patient_paid": "$10.00",
+                   "insurance_billed": "$180.00", "insurance_paid": "$120.00"}
+        self.act("billing")
+        self.act("permit")
+        for mask in range(16):
+            selected = [key for i, key in enumerate(amounts) if mask & (1 << i)]
+            self.act("save", disclose=selected)
+            self.switch_to("finance")
+            page = document(self.lab, "sample")
+            self.assertIn("$75.00", page)
+            self.assertNotIn("$300.00", page)
+            for key, amount in amounts.items():
+                self.assertEqual(amount in page, key in selected)
+            self.switch_to("billing")
+
+    def test_facility_summary_rechecks_per_service_permission(self):
+        self.act("billing")
+        self.act("save", disclose=["patient_billed"])
+        self.switch_to("finance")
+        self.assertNotIn("$45.00", document(self.lab, "sample"))
+        with self.assertRaises(PermissionError):
+            self.act("permit")
+        self.switch_to("billing")
+        self.act("permit")
+        self.switch_to("finance")
+        self.assertIn("$45.00", document(self.lab, "sample"))
+        self.act("prepare")
+        self.switch_to("billing")
+        self.act("withdraw")
+        self.switch_to("finance")
+        self.act("collect")
+        page = document(self.lab, "sample")
+        self.assertIn("Prepared summary", page)
+        self.assertIn("$75.00", page)
+        self.assertNotIn("$45.00", page)
+        self.lab.roster.discharge("departure", self.lab.original_period("B", "B1"), at=NOW)
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
+    def test_practice_and_facility_use_the_same_corrected_allocation(self):
+        self.act("billing")
+        self.act("save", disclose=["patient_billed", "patient_paid"])
+        self.act("permit")
+        example = self.lab.operations.billing
+        example.billing.record(example.service, Allocation(30000, 8500, 5500, 16000),
+                               decision="updated", replaces="sample-split")
+        staff = document(self.lab, "sample")
+        self.assertIn("Unconfirmed", staff)
+        self.switch_to("finance")
+        for page in (staff, document(self.lab, "sample")):
+            self.assertIn("$85.00", page)
+            self.assertIn("$55.00", page)
+            self.assertNotIn("$75.00", page)
+        with self.assertRaises(PermissionError):
+            example.billing.practice_view(self.lab.session, self.lab.selection, example.service.reference)
+
+    def test_fully_held_service_never_implies_zero_on_either_output(self):
+        self.act("finance")
+        self.act("prepare")
+        example = self.lab.operations.billing
+        example.billing.record(example.service, Allocation(30000, 0, 0, 0, held=30000),
+                               decision="held", replaces="sample-split")
+        for action in ("current", "collect"):
+            self.act(action)
+            page = document(self.lab, "sample")
+            self.assertIn("Pending determination", page)
+            self.assertNotIn("$", page)
+        self.switch_to("billing")
+        practice = document(self.lab, "sample")
+        self.assertIn("Pending determination", practice)
+        self.assertIn("$300.00", practice)
+        self.assertNotIn("$0.00", practice)
+
+    def test_reissued_finance_access_opens_fresh_view_without_old_summary(self):
+        self.act("finance")
+        self.act("prepare")
+        self.act("collect")
+        self.lab.store.revoke(self.lab.access("facility", "finance").id)
+        self.lab.store.add_login(ACTOR, PRACTICE, "facility", "operator-B", site="B",
+                                 evidence="replacement", operations={"finance"})
+        self.switch_to("finance")
+        page = document(self.lab, "sample")
+        self.assertIn("$75.00", page)
+        self.assertNotIn("View prepared summary", page)
+        with self.assertRaises(PermissionError):
+            self.act("collect")
+
+    def test_billing_and_planning_remain_separate_from_scheduling(self):
+        for grant in self.lab.session.my_accounts():
+            self.lab.store.revoke(grant.id)
+        self.lab.store.add_login(ACTOR, PRACTICE, "staff", "employee",
+                                 evidence="scheduler-role", operations={"schedule"})
+        self.lab.store.add_login(ACTOR, PRACTICE, "facility", "another-operator", site="B",
+                                 evidence="other-finance", operations={"finance"})
+        for action in ("pricing", "finance", "billing", "estimates"):
+            with self.assertRaises(PermissionError):
+                self.act(action)
+        self.act("planner")
+        self.assertNotIn("Target margin", document(self.lab, "sample"))
+
+    def test_pricing_calendar_and_practice_margin_are_independent_of_site_override(self):
+        self.act("pricing")
+        initial = document(self.lab, "sample")
+        for text in ("$405.00", "$540.00", "$2,340.00", "$28,080.00", "$7,020.00"):
+            self.assertIn(text, initial)
+        self.act("calculate", year=["2030"], closure=["none"], rate=["25"], margin=["30"])
+        self.assertIn("$2,385.00", document(self.lab, "sample"))
+        self.assertEqual(self.lab.margin, 30)
+        self.act("calculate", year=["2030"], closure=["first"], rate=["25"], margin=["30"])
+        self.assertIn("$2,340.00", document(self.lab, "sample"))
+        with self.assertRaises(ValueError):
+            self.act("calculate", year=["2027"], closure=["none"], rate=["100"], margin=["5"])
+        self.assertEqual(self.lab.margin, 30)
+        self.lab.store.revoke(self.lab.access("staff", "manage_coverage").id)
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+
+    def test_changed_practice_margin_versions_the_dated_comparison(self):
+        self.act("pricing")
+        model = self.lab.operations.pricing
+        previous = model.projection(self.lab)
+        self.switch_to("planner")
+        self.act("recalculate", start=["home"], end=["office"], minutes=["180"], margin=["30"])
+        self.switch_to("pricing")
+        current = model.projection(self.lab)
+        self.assertGreater(current.version, previous.version)
+        self.assertNotEqual(current.quote, previous.quote)
+
+    def test_duration_affects_only_one_request_across_roster_and_planner(self):
+        self.act("estimates")
+        self.act("override")
+        self.act("stale")
+        page = document(self.lab, "sample")
+        self.assertIn("30 min", page)
+        self.assertIn("stale", page)
+        self.switch_to("site-A")
+        self.lab.schedule.add_to_rounds(ACTOR, "A", [groups.Need("A1", "follow-up", 25)])
+        roster = document(self.lab, "sample")
+        self.assertIn("85 estimated minutes", roster)
+        self.assertNotIn("openHealthHub", roster)
+        self.switch_to("planner")
+        self.assertEqual([r.minutes for r in self.lab.requests("A")], [30, 15, 15, 25])
+        self.assertEqual(self.lab.schedule.demand(ACTOR, "A")[0].minutes, 15)
+        self.act("split")
+        self.assertEqual(sum(row.used for row in self.lab.allocation().rows), 45)
+        self.switch_to("estimates")
+        self.act("offline")
+        self.assertIn("30 min", document(self.lab, "sample"))
+        self.act("clear")
+        self.switch_to("site-A")
+        self.assertIn("55 estimated minutes · 1 awaiting", document(self.lab, "sample"))
+        self.switch_to("estimates")
+        self.act("chart")
+        self.switch_to("site-A")
+        self.assertIn("75 estimated minutes", document(self.lab, "sample"))
+
+    def test_revocation_during_duration_review_does_not_return_roster_demand(self):
+        self.act("estimates")
+        self.act("chart")
+        self.switch_to("site-A")
+        grant = self.lab.access("facility", "schedule")
+        duration = self.lab.operations.duration
+        resolve = duration.decision
+
+        def revoke_after_lookup():
+            result = resolve()
+            self.lab.store.revoke(grant.id)
+            return result
+
+        duration.decision = revoke_after_lookup
+        with self.assertRaises(PermissionError):
+            self.lab.requests("A")
+
+    def test_unapproved_route_and_outage_keep_both_portals_available(self):
+        self.act("add")
+        self.act("invite")
+        self.switch_to("estimates")
+        self.act("override")
+        self.act("denied")
+        page = document(self.lab, "sample")
+        self.assertIn("The scheduling route is not approved.", page)
+        self.assertIn("30 min", page)
+        self.act("offline")
+        self.switch_to("site-A")
+        self.assertIn("60 estimated minutes", document(self.lab, "sample"))
+        self.switch_to("family")
+        self.act("find", person=["maya"])
+        self.assertIn("30 min together", document(self.lab, "sample"))
+
+    def test_estimate_does_not_follow_readmission_or_a_revoked_provider(self):
+        self.act("estimates")
+        self.act("override")
+        self.lab.roster.discharge("old", self.lab.original_period("A", "A1"), at=NOW)
+        self.lab.roster.admit("new", ServicePeriod(PRACTICE, "operator-A", "A", "A1", NOW))
+        with self.assertRaises(PermissionError):
+            document(self.lab, "sample")
+        self.switch_to("site-A")
+        self.act("submit", resident=["A1"])
+        self.assertEqual(next(n.minutes for n in self.lab.requests("A") if n.patient == "A1"), 15)
+        self.switch_to("estimates")
+        self.lab.store.revoke(self.lab.access("staff", "conduct_rounds").id)
+        with self.assertRaises(PermissionError):
+            self.act("clear")
 
     def test_new_parent_verifies_then_signs_in_without_workplace_access(self):
         self.act("logout")

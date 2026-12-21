@@ -7,6 +7,8 @@ needed to submit. Never load clinical details or use a previous admission.
 
 from contextlib import closing
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 import sqlite3
 from uuid import uuid4
 
@@ -34,6 +36,23 @@ class Demand:
         return sum(row.need.minutes is None for row in self.requests)
 
 
+@dataclass(frozen=True, repr=False)
+class Draft:
+    revision: str
+    residents: tuple[str, ...]
+    needs_review: bool
+
+
+class DraftConflict(ValueError):
+    def __init__(self, current):
+        super().__init__("Review the current selection before saving or submitting.")
+        self.current = current
+
+
+def _scope(grant):
+    return grant.practice, grant.subject, grant.site
+
+
 class FacilityRequests:
     def __init__(self, database, store, roster, *, resolve):
         self.database = database
@@ -47,6 +66,21 @@ class FacilityRequests:
                     resident TEXT NOT NULL, admission TEXT NOT NULL, reference TEXT NOT NULL, minutes INTEGER,
                     requester TEXT NOT NULL, grant_id TEXT NOT NULL, created TEXT NOT NULL,
                     UNIQUE(practice,organization,site,resident,admission,reference)
+                )
+            """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS facility_drafts(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    version TEXT NOT NULL, entries TEXT NOT NULL, editor TEXT NOT NULL, edited TEXT NOT NULL,
+                    PRIMARY KEY(practice,organization,site)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS facility_submissions(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    revision TEXT NOT NULL, actor TEXT NOT NULL, grant_id TEXT NOT NULL,
+                    PRIMARY KEY(practice,organization,site,revision)
                 )
             """)
 
@@ -84,13 +118,83 @@ class FacilityRequests:
         db.execute("INSERT INTO facility_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (uuid4().hex, *key, need.minutes, actor, grant.id, created))
 
+    def _draft(self, db, session, selection, grant):
+        residents = self.roster.residents(session, selection)
+        periods = self._periods(grant, residents)
+        scope = _scope(grant)
+        row = db.execute("SELECT version,entries FROM facility_drafts WHERE practice=? AND organization=? AND site=?",
+                         scope).fetchone()
+        version, entries = (row[0], json.loads(row[1])) if row else (None, [])
+        admissions = {ref: p.start.isoformat() for ref, p in periods.items()}
+        visible = tuple(ref for ref, start in entries if admissions.get(ref) == start)
+        # Bind even an unsaved selection to the admissions the editor saw.
+        key = json.dumps((scope, version, admissions), sort_keys=True)
+        current = Draft(sha256(key.encode()).hexdigest(), visible, len(visible) != len(entries))
+        self._check(session, selection, grant, periods)
+        return current, periods
+
+    def draft(self, session, selection):
+        grant = self._grant(session, selection)
+        with closing(sqlite3.connect(self.database)) as db:
+            return self._draft(db, session, selection, grant)[0]
+
+    def _write_draft(self, db, grant, actor, entries):
+        db.execute("INSERT INTO facility_drafts VALUES(?,?,?,?,?,?,?) "
+                   "ON CONFLICT(practice,organization,site) DO UPDATE SET version=excluded.version, "
+                   "entries=excluded.entries,editor=excluded.editor,edited=excluded.edited",
+                   (*_scope(grant), uuid4().hex, json.dumps(entries), actor, self.roster._clock().isoformat()))
+
+    def save_draft(self, session, selection, residents, *, revision):
+        """Share a selection without requesting time. An empty selection clears it."""
+        grant = self._grant(session, selection)
+        if type(residents) is not tuple or len(set(residents)) != len(residents):
+            raise ValueError("Select distinct residents.")
+        _references(revision, *residents)
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current, periods = self._draft(db, session, selection, grant)
+            if revision != current.revision:
+                raise DraftConflict(current)
+            if not set(residents) <= periods.keys():
+                raise PermissionError("Refresh the resident roster.")
+            entries = [(ref, periods[ref].start.isoformat()) for ref in residents]
+            self._write_draft(db, grant, session._actor, entries)
+            updated, _ = self._draft(db, session, selection, grant)
+            self._check(session, selection, grant, periods)
+            return updated
+
+    @staticmethod
+    def _submitted(db, grant, actor, revision):
+        return db.execute("SELECT 1 FROM facility_submissions WHERE practice=? AND organization=? AND site=? "
+                          "AND revision=? AND actor=? AND grant_id=?",
+                          (*_scope(grant), revision, actor, grant.id)).fetchone() is not None
+
+    def submit_draft(self, session, selection, *, revision):
+        """Consume a reviewed draft once. A retry returns the current authorized queue."""
+        grant = self._grant(session, selection)
+        _references(revision)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("BEGIN")
+            if self._submitted(db, grant, session._actor, revision):
+                return self.current(session, selection)
+            current, roster = self._draft(db, session, selection, grant)
+            if current.revision != revision or current.needs_review:
+                raise DraftConflict(current)
+            if not current.residents:
+                raise ValueError("Select at least one resident.")
+            periods = {ref: roster[ref] for ref in current.residents}
+        return self._submit(session, selection, grant, periods, revision)
+
     def submit(self, session, selection, residents):
         """Create all selected requests together. Duplicate shifts share a single need."""
         grant = self._grant(session, selection)
         if type(residents) is not tuple or not residents or len(set(residents)) != len(residents):
             raise ValueError("Select distinct residents.")
         _references(*residents)
-        periods = self._periods(grant, residents)
+        return self._submit(session, selection, grant, self._periods(grant, residents))
+
+    def _submit(self, session, selection, grant, periods, revision=None):
+        # Resolve outside the write transaction. Compare the draft again under the lock.
         needs = []
         for resident, period in periods.items():
             self._check(session, selection, grant, {resident: period})
@@ -98,6 +202,15 @@ class FacilityRequests:
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
+            if revision is not None:
+                if self._submitted(db, grant, session._actor, revision):
+                    return self.current(session, selection)
+                current, _ = self._draft(db, session, selection, grant)
+                if revision != current.revision or current.needs_review:
+                    raise DraftConflict(current)
+                db.execute("INSERT INTO facility_submissions VALUES(?,?,?,?,?,?)",
+                           (*_scope(grant), revision, session._actor, grant.id))
+                self._write_draft(db, grant, session._actor, [])
             created = self.roster._clock().isoformat()
             for period, need in zip(periods.values(), needs):
                 self._save(db, period, need, session._actor, grant, created)

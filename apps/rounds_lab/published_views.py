@@ -71,9 +71,13 @@ def publication(lab, clock):
     return lead + body + button("Back to route", "back", "secondary")
 
 
-def _appointments(example, rows):
-    content = "".join(line(resident_name(row.resident),
-                           f"{row.start:%a %b %d, %H:%M} – {row.end:%H:%M} · {row.provider}") for row in rows)
+def _appointments(example, rows, outcomes):
+    content = ""
+    for row in rows:
+        label = resident_name(row.resident)
+        if row in outcomes:
+            label += " · Seen" if outcomes[row] == "seen" else " · Needs scheduling"
+        content += line(label, f"{row.start:%a %b %d, %H:%M} – {row.end:%H:%M} · {row.provider}")
     if not rows:
         content = "<p>No visits booked yet.</p>"
     if example.saved:
@@ -107,15 +111,18 @@ def calendar(lab, clock):
     # also filters the calendar. Recheck the proposal after the calendar read.
     cover = lab.standing.cover
     proposal = cover.listing()
+    # Resolve outcomes before reading appointments and pending requests.
+    # A transfer during this lookup must filter the current response.
+    outcomes = lab.round_day.outcomes() or {}
     rows = ()
     if example.book:
-        content, rows = _published(lab, clock)
+        content, rows = _published(lab, clock, outcomes)
     elif lab.standing.book:
         rows = example.calendar.entries(lab.session, lab.selection)
         content = title(WILLOW, CALENDAR, "Standing rounds start on January 11.")
         if example.notice:
             content += f'<p role="status">{example.notice}</p>'
-        content += _appointments(example, rows)
+        content += _appointments(example, rows, outcomes)
     else:
         content = title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.")
     content += facility_cover(cover, proposal, rows)
@@ -126,7 +133,7 @@ def calendar(lab, clock):
     return content + button("Back to roster", "back", "secondary")
 
 
-def _published(lab, clock):
+def _published(lab, clock, outcomes):
     example = lab.wednesday
     segment = example.book.segment
     proposals = lab.relief.portal.listings(lab.session, lab.selection)
@@ -138,7 +145,7 @@ def _published(lab, clock):
         content += f'<p role="status">{example.notice}</p>'
     if proposals:
         content += _decisions(proposals, pending)
-    return content + grid(_appointments(example, rows) + _requests(choices, pending)), rows
+    return content + grid(_appointments(example, rows, outcomes) + _requests(choices, pending)), rows
 
 
 def _decisions(proposals, pending):

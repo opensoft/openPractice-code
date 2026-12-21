@@ -75,8 +75,9 @@ class ReconciliationTests(TestCase):
 
     def test_reject_unfinished_statuses_and_invalid_original_booking_snapshots(self):
         for status in ("waiting", "skipped", "in_contact"):
+            unfinished = replace(THIRD, status=status)
             with self.subTest(status=status), self.assertRaises(ValueError):
-                reconcile(WINDOW, (FIRST, SECOND, replace(THIRD, status=status)), VISITS)
+                reconcile(WINDOW, (FIRST, SECOND, unfinished), VISITS)
         cases = ((), None, list(BOOKINGS), (FIRST, SECOND, None), (SECOND, FIRST, THIRD),
                  (FIRST, SECOND, replace(THIRD, reference="first")),
                  (FIRST, SECOND, replace(THIRD, start=600)), (FIRST, SECOND, replace(THIRD, end=631)),

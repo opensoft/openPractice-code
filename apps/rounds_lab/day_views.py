@@ -32,6 +32,8 @@ def _patient(visit, start, ready, token, status, clock):
         return line(label, "In progress")
     if status == "seen":
         return line(label, "Seen")
+    if status == "queued":
+        return line(label, "Needs scheduling")
     content = line(label, READINESS[ready])
     if status == "skipped":
         content += line("Visit", "Return requested" if ready else "Skipped for now")
@@ -56,7 +58,7 @@ def _actions(desk, work, clock):
             verb = "Return to" if visit.status == "skipped" else "Start"
             actions += button(f"{verb} {visit.resident} at {clock(work.next_slot.start)}",
                               desk.action(work, "start", visit))
-        elif visit.status == "waiting" and not visit.ready:
+        elif visit.status == "waiting" and _can_skip(visit, work):
             label = f"Skip {visit.resident} for now"
             if counts[visit.resident] > 1:
                 label += f" · {desk.bookings[visit.reference].start:%H:%M}"
@@ -64,11 +66,18 @@ def _actions(desk, work, clock):
     return actions
 
 
+def _can_skip(visit, work):
+    return not visit.ready or visit.reference in work.review or (work.overrun and not work.next_slot)
+
+
 def _worklist(day, run, ready, clock):
     work = day.worklist(run, ready)
     if not work:
         return ""
     desk = day.onsite
+    closeout = "" if work.active else desk.closeout.render(work)
+    if desk.closeout.pending or desk.closeout.closed:
+        return closeout
     content = ("<h3>Dr. Lee’s worklist</h3><p>Simulate each visit at the time shown. "
                "The original bookings stay in place.</p>")
     for ref in work.review:
@@ -77,10 +86,17 @@ def _worklist(day, run, ready, clock):
     if work.overrun:
         content += line("Ready visits beyond capacity", f"{work.overrun} min · Review needed")
     content += _actions(desk, work, clock)
-    if not (work.next_slot or work.active or work.overrun or work.review):
-        content += ("<p>All visits seen. Documentation and billing holds remain open.</p>"
-                    if all(v.status == "seen" for v in work.visits) else "<p>Waiting for readiness.</p>")
-    return content
+    return content + _waiting(work) + closeout
+
+
+def _waiting(work):
+    if work.next_slot or work.active or work.overrun or work.review:
+        return ""
+    if all(v.status == "seen" for v in work.visits):
+        return "<p>All visits seen. Documentation and billing holds remain open.</p>"
+    if any(v.status in ("waiting", "skipped") for v in work.visits):
+        return "<p>Waiting for readiness.</p>"
+    return ""
 
 
 def _arrival(trip, estimate, clock):

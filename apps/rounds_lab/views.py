@@ -228,6 +228,7 @@ def _roster_bookings(lab, published, site):
     if not published:
         requests = lab.requests(site)
         return booked, upcoming, requests, lab.roster.residents(lab.session, lab.selection)
+    outcomes = lab.round_day.outcomes()
     entries, current = lab.wednesday.roster_data()
     residents = lab.roster.residents(lab.session, lab.selection)
     for row in entries:
@@ -235,8 +236,11 @@ def _roster_bookings(lab, published, site):
             continue
         if row.start.date() < lab.standing.start:
             booked.setdefault(row.resident, row)
-        elif row.start >= lab.now:
+        elif row.start >= lab.now and row not in (outcomes or {}):
             upcoming.setdefault(row.resident, row)
+    if outcomes is None:
+        # Only a first appointment on Monday has an unknown disposition.
+        upcoming = {person: row for person, row in upcoming.items() if row.start.date() != lab.standing.start}
     requests = [need for need, stay in current if lab.roster.is_current(stay)]
     return booked, upcoming, requests, residents
 

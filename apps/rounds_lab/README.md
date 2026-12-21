@@ -79,6 +79,16 @@ This local exercise uses fixed example reports, a five-minute setup allowance an
 
 The example links one staff grant to Dr. Lee for contact. Reporting another provider’s trip gives no contact rights. The worklist offers ready visits in booking order. It checks that the full visit fits the admission, staff access and patient window. A delay can put a visit up for review. Simulated time advances by the planned duration. Finish an active visit before simulating a transfer of that resident. Oak Terrace’s separate **Provider rounds** exercise covers documentation and closeout.
 
+## Close the round with one missed visit
+
+1. Follow the first two steps above. Leave A1 unavailable. End A4 at 10 AM.
+2. Choose **Resident unavailable** as A1’s reason. Leave A4’s documentation open or choose **Wrap A4 · 09:45** to simulate finishing it.
+3. Select **Review closeout**. Check the 30 booked minutes, 15 simulated contact minutes, 15 minutes still to schedule and two billing holds. **Back to visits** lets you revise the decisions. Previewing leaves the round open.
+4. Select **Confirm closeout**. Dr. Lee owns any unfinished documentation. A1 returns to the sample scheduling queue with a reason. The original appointment times, remaining capacity and billing holds stay intact.
+5. Open **Willow Court**. The roster advances to the next booking. Staff with coordination access see A1 as **Needs scheduling** and A4 as **Seen** in the calendar and Monday progress. Reasons, documentation and billing details stay with the practice.
+
+The queue and assignments exist only in this walkthrough. A changed roster requires practice reconciliation before the round can close. Contact durations are simulated and never become training observations, clinical records, payroll entries or claims.
+
 ## Try a different enrollment, visit pattern or weekly plan
 
 - On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.
@@ -138,7 +148,7 @@ python3 -m unittest open_practice.tests.test_published_rounds open_practice.test
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
 python3 -m unittest open_practice.tests.test_cover_candidates open_practice.tests.test_standing_cover
-python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch open_practice.tests.test_round_queue
+python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch open_practice.tests.test_round_queue open_practice.tests.test_round_reconciliation
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

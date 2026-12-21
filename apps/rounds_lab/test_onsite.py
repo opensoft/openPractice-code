@@ -24,7 +24,7 @@ SKIP_A1 = "Skip A1 for now"
 WORKLIST = "Dr. Lee’s worklist"
 
 
-class OnSiteTests(BookedMonday, TestCase):
+class OnSiteMonday(BookedMonday):
     def click(self, label):
         self.act(self.control(label))
 
@@ -45,6 +45,8 @@ class OnSiteTests(BookedMonday, TestCase):
         self.assertNotIn(WORKLIST, self.page())
         self.click(LATE_ARRIVAL)
 
+
+class OnSiteTests(OnSiteMonday, TestCase):
     def test_return_to_the_original_visit_after_seeing_another_resident(self):
         self.arrive(AWAY_A1, READY_A4)
         self.assertNotIn(START_A1, self.page())

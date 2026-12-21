@@ -24,6 +24,9 @@ CONTROLS = 'value="([^"]+)"[^>]*>'
 
 class BookedMonday:
     def setUp(self):
+        self.book_pair()
+
+    def book_pair(self, skip_monday_for_first=False):
         self.lab = Lab()
         self.day = self.lab.round_day
         for action in ("login", "signin", "planner", "standing", "publish-series"):
@@ -31,7 +34,8 @@ class BookedMonday:
         for resident in ("A1", "A4"):
             self.switch(WILLOW)
             self.act("series")
-            self.lab.act("review-series", {"subject": [resident], "cadence": [self.lab.cadence]})
+            skip = [NEXT_DAY.isoformat()] if skip_monday_for_first and resident == "A1" else []
+            self.lab.act("review-series", {"subject": [resident], "cadence": [self.lab.cadence], "skip": skip})
             self.act("book-series")
         self.book = self.lab.standing.book
         self.booked = self.book.bookings

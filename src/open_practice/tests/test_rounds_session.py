@@ -8,6 +8,9 @@ from unittest import TestCase
 from open_practice.rounds_session import RoundsSession, Visit
 
 
+OWNER = "Dr. Lee"
+
+
 def fixture():
     wrapped = [Visit(f"v{i}", f"A{i}", "wrapped") for i in range(1, 6)]
     return (*wrapped, Visit("v6", "A6", "seen"), Visit("v7", "A7"), Visit("v8", "A8", ready=False))
@@ -49,7 +52,7 @@ class RoundsSessionTests(TestCase):
         session.wrap("doc", "v7")
         self.assertEqual(session.progress("v7"), "wrapped")
         self.assertEqual(session.facility_view("nurse")[6].status, "seen")
-        report = session.close("doc", owner="Dr. Lee", missed={})
+        report = session.close("doc", owner=OWNER, missed={})
         self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 8, 6, 8))
         self.assertEqual([v.reference for v in report.outstanding], ["v6", "v8"])
         self.assertEqual(session.progress("v8"), "seen")
@@ -119,7 +122,7 @@ class RoundsSessionTests(TestCase):
         session.skip("doc", "v7")
         session.start("doc", "v8")
         session.end("doc", "v8")
-        report = session.close("doc", owner="Dr. Lee", missed={"v7": "Unavailable"})
+        report = session.close("doc", owner=OWNER, missed={"v7": "Unavailable"})
         self.assertEqual((report.seen, report.wrapped, report.holds), (7, 5, 8))
         self.assertFalse(report.returned[0].ready)
         self.assertEqual(report.returned[0].reason, "Unavailable")
@@ -134,13 +137,13 @@ class RoundsSessionTests(TestCase):
         self.session.end("doc", "v7")
 
     def review(self):
-        return self.session.review_close("doc", owner="Dr. Lee", missed={"v8": "Unavailable"})
+        return self.session.review_close("doc", owner=OWNER, missed={"v8": "Unavailable"})
 
     def test_preview_does_not_assign_or_return_until_confirmation_and_preserves_holds(self):
         self.finish_seven()
         before = self.session.clinician_view("doc")
         reasons = {"v8": "Unavailable"}
-        review = self.session.review_close("doc", owner="Dr. Lee", missed=reasons)
+        review = self.session.review_close("doc", owner=OWNER, missed=reasons)
         reasons["v8"] = "Changed after review"
         self.assertEqual(self.session.clinician_view("doc"), before)
         self.assertIsNone(self.session.report("doc"))
@@ -148,7 +151,7 @@ class RoundsSessionTests(TestCase):
         report = review.report
         self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 7, 5, 8))
         self.assertEqual([(v.reference, v.owner) for v in report.outstanding],
-                         [("v6", "Dr. Lee"), ("v7", "Dr. Lee")])
+                         [("v6", OWNER), ("v7", OWNER)])
         self.assertEqual(report.returned[0].reason, "Unavailable")
         with self.assertRaises(FrozenInstanceError):
             review.report = report
@@ -156,7 +159,7 @@ class RoundsSessionTests(TestCase):
         confirmed = self.session.confirm_close("doc", review)
         self.assertEqual(confirmed, report)
         self.assertIs(self.session.confirm_close("doc", review), confirmed)
-        self.assertIs(self.session.close("doc", owner="Dr. Lee", missed={"v8": "Unavailable"}), confirmed)
+        self.assertIs(self.session.close("doc", owner=OWNER, missed={"v8": "Unavailable"}), confirmed)
         self.assertEqual(self.session.progress("v8"), "queued")
         with self.assertRaises(ValueError):
             self.review()
@@ -182,7 +185,7 @@ class RoundsSessionTests(TestCase):
         review = self.review()
         copy = replace(review)
         other = self.make(self.session.clinician_view("doc"))
-        foreign = other.review_close("doc", owner="Dr. Lee", missed={"v8": "Unavailable"})
+        foreign = other.review_close("doc", owner=OWNER, missed={"v8": "Unavailable"})
         for invalid in (None, prior, copy, foreign):
             with self.assertRaises(PermissionError):
                 self.session.confirm_close("doc", invalid)
@@ -245,7 +248,7 @@ class RoundsSessionTests(TestCase):
         with self.assertRaises(PermissionError):
             self.session.confirm_close("doc", before_wrap)
         direct = self.review()
-        self.session.close("doc", owner="Dr. Lee", missed={"v8": "Unavailable"})
+        self.session.close("doc", owner=OWNER, missed={"v8": "Unavailable"})
         with self.assertRaises(PermissionError):
             self.session.confirm_close("doc", direct)
 
@@ -284,13 +287,13 @@ class RoundsSessionTests(TestCase):
     def test_seven_seen_five_wrapped_two_assigned_one_returned_with_all_holds(self):
         self.finish_seven()
         missed = {"v8": "Unavailable"}
-        report = self.session.close("doc", owner="Dr. Lee", missed=missed)
+        report = self.session.close("doc", owner=OWNER, missed=missed)
         self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 7, 5, 8))
         self.assertEqual([(v.reference, v.owner) for v in report.outstanding],
-                         [("v6", "Dr. Lee"), ("v7", "Dr. Lee")])
+                         [("v6", OWNER), ("v7", OWNER)])
         self.assertEqual(report.returned, (replace(self.visits[-1], status="queued", reason="Unavailable"),))
         self.assertEqual(self.session.report("doc"), report)
-        self.assertEqual(self.session.close("doc", owner="Dr. Lee", missed=missed), report)
+        self.assertEqual(self.session.close("doc", owner=OWNER, missed=missed), report)
         with self.assertRaises(ValueError):
             self.session.close("doc", owner="Another", missed=missed)
         with self.assertRaises(ValueError):
@@ -316,12 +319,12 @@ class RoundsSessionTests(TestCase):
         actual = self.session.clinician_view("doc")
         self.assertEqual([v.reference for v in actual], [v.reference for v in self.visits])
         self.assertEqual((actual[6].status, actual[7].status), ("wrapped", "seen"))
-        report = self.session.close("doc", owner="Dr. Lee", missed={})
+        report = self.session.close("doc", owner=OWNER, missed={})
         self.assertEqual((report.seen, report.wrapped, report.holds), (8, 6, 8))
 
     def test_facility_reads_progress_only_and_cannot_act_as_clinician(self):
         self.finish_seven()
-        self.session.close("doc", owner="Dr. Lee", missed={"v8": "Private reason"})
+        self.session.close("doc", owner=OWNER, missed={"v8": "Private reason"})
         rows = self.session.facility_view("nurse")
         self.assertEqual([v.status for v in rows], ["seen"] * 7 + ["queued"])
         for row in rows:

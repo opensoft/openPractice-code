@@ -60,6 +60,7 @@ def verify(page, url):
         expect(page.get_by_text(f"{i + 1} of 3 reviewed", exact=False).first).to_be_visible()
     expect(page.get_by_role("heading", name="5 requests · 89 patient minutes")).to_be_visible()
     expect(page.get_by_role("heading", name="One or two clinicians?", exact=True)).to_be_visible()
+    expect(page.get_by_text("With one shared kit", exact=False).first).to_be_visible()
     click(page, "Rebalance week")
     click(page, "Approve proposal")
     expect(page.get_by_role("heading", name="Weekly proposal · Approved")).to_be_visible()

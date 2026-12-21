@@ -173,17 +173,22 @@ class FacilityRequests:
         """Consume a reviewed draft once. A retry returns the current authorized queue."""
         grant = self._grant(session, selection)
         _references(revision)
+        periods = self._draft_periods(session, selection, grant, revision)
+        if periods is None:
+            return self.current(session, selection)
+        return self._submit(session, selection, grant, periods, revision)
+
+    def _draft_periods(self, session, selection, grant, revision):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("BEGIN")
             if self._submitted(db, grant, session._actor, revision):
-                return self.current(session, selection)
+                return None
             current, roster = self._draft(db, session, selection, grant)
             if current.revision != revision or current.needs_review:
                 raise DraftConflict(current)
             if not current.residents:
                 raise ValueError("Select at least one resident.")
-            periods = {ref: roster[ref] for ref in current.residents}
-        return self._submit(session, selection, grant, periods, revision)
+            return {ref: roster[ref] for ref in current.residents}
 
     def submit(self, session, selection, residents):
         """Create all selected requests together. Duplicate shifts share a single need."""
@@ -199,12 +204,18 @@ class FacilityRequests:
         for resident, period in periods.items():
             self._check(session, selection, grant, {resident: period})
             needs.append(self.resolve(period))
+        self._commit(session, selection, grant, periods, revision, needs)
+        # Close both initial and replay transactions before reading fresh demand.
+        self._check(session, selection, grant, periods)
+        return self.current(session, selection)
+
+    def _commit(self, session, selection, grant, periods, revision, needs):
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
             if revision is not None:
                 if self._submitted(db, grant, session._actor, revision):
-                    return self.current(session, selection)
+                    return
                 current, _ = self._draft(db, session, selection, grant)
                 if revision != current.revision or current.needs_review:
                     raise DraftConflict(current)
@@ -215,8 +226,6 @@ class FacilityRequests:
             for period, need in zip(periods.values(), needs):
                 self._save(db, period, need, session._actor, grant, created)
             self._check(session, selection, grant, periods)
-        self._check(session, selection, grant, periods)
-        return self.current(session, selection)
 
     def current(self, session, selection):
         grant = self._grant(session, selection)

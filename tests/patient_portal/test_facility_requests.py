@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -120,6 +122,30 @@ class FacilityRequestsTests(TestCase):
         queue.resolve = lambda _: self.fail("Do not resolve a submitted revision twice")
         self.assertEqual(queue.submit_draft(*evening, revision=before.revision), result)
         self.assertEqual(queue.draft(*evening), after)
+
+    def test_retries_release_database_before_reading_the_current_queue(self):
+        saved = self.save(("one",))
+        evening = self.login("evening")
+        other = self.open_queue()
+        read = self.queue.current
+
+        def current(session, selection):
+            # Simulate a writer arriving precisely before the reply is read.
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("BEGIN EXCLUSIVE")
+            self.save(("two",))
+            return read(session, selection)
+
+        def race(period):
+            other.submit_draft(*evening, revision=saved.revision)
+            return Need(period.resident, "review", 15)
+
+        self.queue.resolve = race
+        self.queue.current = current
+        for _ in range(2):
+            result = self.queue.submit_draft(*evening, revision=saved.revision)
+            self.assertEqual(result.known_minutes, 15)
+            self.assertEqual(other.draft(*self.shift).residents, ("two",))
 
     def test_simultaneous_save_returns_winning_selection_to_other_editor(self):
         revision = self.queue.draft(*self.shift).revision

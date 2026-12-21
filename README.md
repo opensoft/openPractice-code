@@ -1,5 +1,27 @@
 # openPractice-code
 
+## v0.3.0 portal source candidate
+
+Use fictional data on loopback only. The [walkthrough](apps/rounds_lab/README.md)
+combines login and family registration, clinic appointments, facility rounds and
+staff planning. It keeps exercise state in memory. There is no live portal,
+connector, clinical write or billing activation in this profile.
+
+From this directory with Python 3.10 or later and the project test dependencies
+installed, run the following command to exercise the eleven local case groups.
+
+```sh
+python3 -I -B scripts/verify_portal_release.py
+```
+
+The JSON on standard output counts successful test executions. Failures,
+missing tests, skips and optimized Python stop the run. Run the Chromium
+walkthrough separately as described in the linked guide. See
+`spec/releases/v0.3.0.md` in the assembled source for the remaining gates.
+These checks alone do not authorize deployment or publication.
+
+## Repository layout
+
 The **code leg** of the `openpractice` project: the implementation and its
 tests. The requirements it implements live in
 [`opensoft/openPractice-spec`](https://github.com/opensoft/openPractice-spec).

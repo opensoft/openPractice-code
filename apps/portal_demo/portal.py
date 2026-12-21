@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from html import escape
 from secrets import token_urlsafe
 
-from practice import NAMES, SITES, duration, require, schedulable
+from practice import FamilyFilter, NAMES, SITES, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
 from series import WEEKLY, weekly_preview
@@ -40,6 +40,7 @@ class PortalUI:
         self.offers = ()
         self.focus = None
         self.message = ""
+        self.filters = FamilyFilter()
         self.screen = self.login_page
         self.site = "N1"
 
@@ -63,6 +64,7 @@ class PortalUI:
         self.offers = ()
         self.focus = None
         self.screen = screen
+        self.filters = FamilyFilter()
         self.message = message
 
     def sign_in(self, who):
@@ -189,13 +191,20 @@ class PortalUI:
 
     def family(self, ref=None):
         self.navigate(self.calendar)
-        self.focus = ref
+        self.focus = {ref} if ref else None
 
-    def find(self, refs):
-        self.active, self.offers = self.db.search(self.who, self.session, refs)
+    def searches(self):
+        for label, filters in self.filters.choices():
+            yield label, lambda refs, f=filters: self.find(refs, filters=f)
+
+    def find(self, refs, *, filters=None):
+        filters = filters or self.filters
+        self.offers = ()
+        self.active, self.offers = self.db.search(self.who, self.session, refs, filters=filters)
         self.focus = set(refs)
+        self.filters = filters
         if not self.offers:
-            self.message = "No matching consecutive visits remain. Try a smaller group."
+            self.message = "No consecutive visits fit. Try another day or provider."
 
     def confirm(self, offer, request_id):
         visits = self.db.booking.confirm(self.db.command, self.db.principal(self.who), self.session,
@@ -207,7 +216,14 @@ class PortalUI:
                         "Find consecutive visits with one provider on the same day. Times are in UTC.")
         fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
                          for r in schedulable(self.session))
-        content += panel(self.form("Find appointments", self.find, fields))
+        buttons = []
+        for label, action in self.searches():
+            key = token_urlsafe(24)
+            self.actions[key] = action
+            buttons.append(f'<button type="submit" name="action" value="{key}">{escape(label)}</button>')
+        content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
+                         '<p>Choose a day or provider to search again for the selected family members.</p>'
+                         '<div class="buttons">' + "".join(buttons) + '</div></form>')
         if self.offers:
             content += ('<h2>Available blocks</h2>'
                         '<p>Choose one block. Availability is checked again when you confirm.</p>')

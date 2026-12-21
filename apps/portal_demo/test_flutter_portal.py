@@ -90,6 +90,32 @@ class PortalApiTests(TestCase):
         self.submit("Sign in as Maya")
         self.assertNotIn("Confirmed appointments", str(self.page))
 
+    def test_conflict_keeps_the_filtered_children_and_clears_offers(self):
+        def search(who, household):
+            self.submit("Sign in as " + who)
+            self.submit("Add Login")
+            for step in ("Register selected", "Simulate registry match", "Simulate practice approval"):
+                self.submit(step, *household)
+            self.submit("Schedule family")
+            self.submit("Dr. Lake", *household[1:3])
+            self.submit("Fri, Jan 8", *household[1:3])
+
+        search("Maya", ("maya", "nia", "theo", "eli"))
+        waiting = self.client, self.page
+        self.client = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+        self.page = self.read()
+        self.submit("Register")
+        self.submit("Simulate email verification")
+        search("Lea", ("lea", "jo", "liv", "finn"))
+        self.submit("Confirm appointments")
+        self.client, self.page = waiting
+        self.submit("Confirm appointments")
+        self.assertIn("That time was taken", self.page["message"])
+        self.assertNotIn("Confirm appointments", str(self.page))
+        calendar = self.page["sections"][0]
+        self.assertIn("Fri, Jan 8 · Dr. Lake", calendar["lines"])
+        self.assertEqual({c["ref"] for c in calendar["choices"] if c["checked"]}, {"nia", "theo"})
+
     def test_roster_through_review(self):
         self.submit("Sign in as Maya")
         self.submit("Willow Court")

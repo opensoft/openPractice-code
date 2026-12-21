@@ -8,11 +8,14 @@ from itertools import combinations
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
 from rounds import WEEK
+from staffing import SECOND, available_sites
 
 
 HEADING = "Capacity by requested date"
 NOTE = ("Preview only. One 180-minute Monday block covers up to three facilities. "
         "Jan 4 keeps the current Monday workload first. Later Mondays assume an empty block. "
+        "The overflow comparison assumes a second 180-minute shift from the office, "
+        "the same travel and visit estimates, and no shared equipment or room constraints. "
         "Friday needs confirmation. No time is reserved.")
 
 
@@ -75,6 +78,36 @@ def route_for_day(data, day, visits, deadlines=None):
     return min(plans, key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order), default=None)
 
 
+def overflow_route(data, day, visits, primary, deadlines):
+    """Keep the first route fixed and use an independent block for unscheduled visits."""
+    if day.weekday() != 0 or not primary:
+        return None
+    remaining = [v for v in visits if v.id not in primary.scheduled]
+    if not remaining:
+        return None
+    sites = available_sites(SECOND, day)
+    block = replace(data.first, provider=SECOND, eligible_sites=sites, start="office", end="office")
+    other = replace(data, first=block, baseline=((), data.baseline[1]), visits=(), protected=())
+    return route_for_day(other, day, remaining, deadlines)
+
+
+def _overflow_summary(data, day, visits, primary, deadlines):
+    remaining = [v.id for v in visits if v.id not in primary.scheduled]
+    if not remaining:
+        return " No second shift needed for these requests."
+    extra = overflow_route(data, day, visits, primary, deadlines)
+    if not extra:
+        return (f" No additional visits fit with {SECOND}. Check eligibility, service dates and travel. "
+                f"Still pending · {', '.join(remaining)}.")
+    stops = " → ".join(SITES[stop.site] for stop in extra.stops)
+    pending = [ref for ref in remaining if ref not in extra.scheduled]
+    text = (f" {SECOND} could cover {len(extra.scheduled)} more · {stops} · {', '.join(extra.scheduled)}. "
+            f"Second shift · {extra.patient_minutes} patient minutes, {extra.drive_minutes} driving, "
+            f"{extra.overhead_minutes} setup and transitions, {extra.buffer_minutes} buffer, "
+            f"{extra.remaining_minutes} free.")
+    return text + (" Still pending · " + ", ".join(pending) + "." if pending else " All requests would fit.")
+
+
 def _describe(data, day, visits, deadlines):
     total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
@@ -95,7 +128,7 @@ def _describe(data, day, visits, deadlines):
         summary += " Dated visits that fit · " + ", ".join(fitted) + "."
     if restricted:
         summary += " Check service dates · " + ", ".join(restricted) + "."
-    return summary
+    return summary + _overflow_summary(data, day, visits, plan, deadlines)
 
 
 def capacity_lines(planner, data):

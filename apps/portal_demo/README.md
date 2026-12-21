@@ -36,6 +36,8 @@ The demo uses local offer rows and the owner's transaction boundary. It does not
 
 Request three Mondays at several facilities, then open **Plan rounds** and **Capacity by requested date**. Each date uses one provider and a single morning block across up to three stops. The first Monday protects the existing Monday workload. The preview considers earlier discharge deadlines first, then shorter visits for equal deadlines. Later Mondays assume that the same provider and travel estimates are available with no other commitments. The preview uses current visit forecasts, checks each dated visit can finish before or at discharge and leaves the saved requests intact. Friday requests remain pending until coverage is confirmed.
 
+When dated visits remain, compare a second Monday shift for Dr. Vale. The first route stays fixed. The second route starts and ends at the office and covers only remaining visits at eligible sites. Dr. Vale does not serve River Grove in this example. The comparison assumes independent resources and reports unfilled requests. It does not reserve visits or search every possible split between providers.
+
 ### Compare staffing and shared equipment
 
 Open **Oak Terrace**, add all three available residents to rounds, and open **Plan rounds**. Confirm the three Oak Terrace closeouts. In the Wednesday example, a single clinician fits three of four visits. Two can cover all four. If every visit needs the same kit and it is available only from 09:30 to 10:30, just two fit. This comparison uses one site at a time and makes no reservations.

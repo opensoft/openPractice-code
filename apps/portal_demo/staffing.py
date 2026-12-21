@@ -24,6 +24,13 @@ def _credentials(site):
             Credential(PRACTICE, site, SERVICE, RELIEF, WEEK, expires=WEDNESDAY))
 
 
+def available_sites(provider, day, service=SERVICE):
+    """Dated fixture credentials for a clinician with a separate confirmed shift."""
+    return frozenset(site for site in SITES if any(
+        c.provider == provider and c.practice == PRACTICE and c.site == site
+        and c.service == service and c.valid(day) for c in _credentials(site)))
+
+
 def _window(data, site):
     require(site in SITES)
     return (data.first, WEEK) if site in data.baseline[0] else (data.second, WEDNESDAY)

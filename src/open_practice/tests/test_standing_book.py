@@ -173,3 +173,147 @@ class StandingBookTests(TestCase):
         self.assertEqual(sorted(map(len, results)), [0, 2])
         self.assertEqual(len(self.book.bookings), 2)
         self.assertEqual(sum(s.minutes for s in self.book.remaining), 45)
+
+    def returned_visit(self, *, returned=None, covered=None, need=RESIDENT):
+        self.book = StandingBook(WEEK, authorize=self.authorize, covered=covered,
+                                 returned=returned or (lambda *args: True))
+        return self.confirm(preview(self.book, need)[:1])[0]
+
+    def test_rebook_one_missed_visit_keeps_admission_duration_and_unrelated_capacity(self):
+        original = self.returned_visit()
+        other = self.confirm(preview(self.book, OTHER)[2:], "other")[0]
+        prior = self.book.remaining
+        self.assertIsNone(self.book.replacement(original))
+        booked = self.book.rebook("evening", original, prior[2])
+        self.assertEqual(booked.need, replace(original.need, day=FRI))
+        self.assertEqual((booked.provider, booked.start, booked.end), ("other", other.end, 660))
+        self.assertEqual(booked.service_start, original.service_start)
+        self.assertEqual(self.book.replacement(original), booked)
+        self.assertEqual(self.book.bookings, (original, other, booked))
+        self.assertEqual(self.book.remaining[:2], prior[:2])
+        self.assertEqual(self.book.remaining[2].minutes, 0)
+        self.assertEqual(self.confirm(self.rows[:1]), (original,))
+        with self.assertRaises(ValueError):
+            self.book.rebook("day", original, prior[2])
+        with self.assertRaises(ValueError):
+            self.book.rebook("day", original, prior[1])
+        self.assertEqual(self.book.remaining[1], prior[1])
+
+    def test_rebook_requires_exact_queued_original_and_current_service(self):
+        original = self.confirm(self.rows[:1])[0]
+        with self.assertRaises(PermissionError):
+            self.book.rebook("day", original, WEEK[1])
+        original = self.returned_visit()
+        for invalid in (None, replace(original, provider="other"), replace(original, start=541),
+                        replace(original, service_start=ADMITTED + timedelta(days=1))):
+            with self.assertRaises(ValueError):
+                self.book.rebook("day", invalid, WEEK[1])
+        with self.assertRaises(PermissionError):
+            self.book.rebook("unknown", original, WEEK[1])
+        self.periods["A1"] += timedelta(days=1)
+        with self.assertRaises(PermissionError):
+            self.book.rebook("day", original, WEEK[1])
+        self.assertEqual(self.book.bookings, (original,))
+        self.assertIsNone(self.book.replacement(original))
+
+    def test_rebook_rejects_changed_or_unpublished_window_and_respects_continuity(self):
+        original = self.returned_visit(need=replace(RESIDENT, provider="doc"))
+        for invalid in (self.book.remaining[0], WEEK[2], replace(WEEK[1], confirmed=False),
+                        replace(WEEK[1], start=605), replace(WEEK[1], day=FRI + timedelta(days=4))):
+            with self.assertRaises(ValueError):
+                self.book.rebook("day", original, invalid)
+        self.assertIsNone(self.book.replacement(original))
+        booked = self.book.rebook("day", original, WEEK[1])
+        self.assertEqual((booked.provider, booked.need.provider), ("doc", "doc"))
+
+    def test_rebook_does_not_displace_reserved_cadence_or_ignore_other_references(self):
+        original = self.returned_visit()
+        other = replace(RESIDENT, reference="review")
+        self.confirm(preview(self.book, other)[2:], "review")
+        before = self.book.remaining
+        with self.assertRaises(ValueError):
+            self.book.rebook("day", original, before[2])
+        with self.assertRaises(ValueError):
+            self.book.rebook("day", original, before[1], min_days=3)
+        self.assertEqual(self.book.remaining, before)
+        self.assertEqual(self.book.rebook("day", original, before[1], min_days=2).need.day, WED)
+
+    def test_rebook_checks_previous_visits_and_validates_minimum_spacing(self):
+        original = self.returned_visit()
+        self.confirm(preview(self.book)[1:2], "wednesday")
+        for invalid in (False, 0, -1, 2.5, 3):
+            with self.assertRaises(ValueError):
+                self.book.rebook("day", original, WEEK[2], min_days=invalid)
+        self.assertEqual(self.book.remaining[2], WEEK[2])
+        self.assertEqual(self.book.rebook("day", original, WEEK[2], min_days=2).need.day, FRI)
+
+    def test_rebook_stale_or_insufficient_capacity_cannot_shorten_the_original(self):
+        original = self.returned_visit(need=replace(RESIDENT, minutes=30))
+        self.confirm(preview(self.book, OTHER)[2:], "other")
+        before = self.book.remaining
+        for invalid in (WEEK[1], WEEK[2], before[2]):
+            with self.assertRaises(ValueError):
+                self.book.rebook("day", original, invalid)
+        self.assertEqual(self.book.remaining, before)
+        self.assertIsNone(self.book.replacement(original))
+
+    def test_coverage_change_or_late_revocation_prevents_rebooking_atomically(self):
+        def cover(segments):
+            if segments == (WEEK[2],):
+                self.access.clear()
+            return segments != (WEEK[1],)
+
+        original = self.returned_visit(covered=cover)
+        for target in WEEK[1:]:
+            with self.assertRaises(PermissionError):
+                self.book.rebook("day", original, target)
+        self.assertEqual(self.book.bookings, (original,))
+        self.assertEqual(self.book.remaining[1:], WEEK[1:])
+
+    def test_queue_state_is_checked_after_coverage_before_any_capacity_is_used(self):
+        calls = []
+
+        def returned(actor, visit, segment):
+            calls.append((actor, visit, segment))
+            return True if len(calls) == 1 else 1
+
+        original = self.returned_visit(returned=returned)
+        with self.assertRaises(PermissionError):
+            self.book.rebook("day", original, WEEK[1])
+        self.assertEqual(calls, [("day", original, WEEK[1])] * 2)
+        self.assertEqual(self.book.remaining[1], WEEK[1])
+        self.assertIsNone(self.book.replacement(original))
+
+    def test_revocation_during_final_queue_lookup_cannot_consume_a_slot(self):
+        reads = []
+
+        def returned(actor, visit, segment):
+            reads.append(actor)
+            if len(reads) == 2:
+                self.access.remove(actor)
+            return True
+
+        original = self.returned_visit(returned=returned)
+        with self.assertRaises(PermissionError):
+            self.book.rebook("day", original, WEEK[1])
+        self.assertEqual(self.book.bookings, (original,))
+        self.assertEqual(self.book.remaining[1:], WEEK[1:])
+        self.assertIsNone(self.book.replacement(original))
+
+    def test_competing_shifts_cannot_replace_a_single_visit_on_two_dates(self):
+        original = self.returned_visit()
+        barrier = Barrier(2)
+
+        def attempt(actor, target):
+            barrier.wait(timeout=5)
+            try:
+                return self.book.rebook(actor, original, target)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = pool.map(attempt, ("day", "evening"), WEEK[1:])
+            winner, = [r for r in results if r is not None]
+        self.assertEqual(self.book.replacement(original), winner)
+        self.assertEqual(self.book.bookings, (original, winner))
+        self.assertEqual(sum(s.minutes for s in self.book.remaining), 45)

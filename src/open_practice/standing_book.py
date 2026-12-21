@@ -52,6 +52,7 @@ class StandingBook:
         self, segments: Iterable[Segment], *,
         authorize: Callable[[str, Need, datetime, Segment], bool],
         covered: Callable[[tuple[Segment, ...]], bool] | None = None,
+        returned: Callable[[str, Reservation, Segment], bool] | None = None,
     ):
         self._remaining: dict[date, Segment] = {}
         for segment in segments:
@@ -60,9 +61,11 @@ class StandingBook:
             self._remaining[segment.day] = segment
         self._authorize = authorize
         self._covered = covered
+        self._returned = returned
         self._lock = Lock()
         self._bookings: dict[tuple[str, str, date, datetime], Reservation] = {}
         self._requests: dict[tuple[str, str], _Receipt] = {}
+        self._replacements: dict[Reservation, Reservation] = {}
 
     @property
     def remaining(self) -> tuple[Segment, ...]:
@@ -76,9 +79,23 @@ class StandingBook:
         with self._lock:
             return tuple(self._bookings.values())
 
+    def replacement(self, original: Reservation) -> Reservation | None:
+        """Trusted lookup only. Verify current access and admission before display."""
+        with self._lock:
+            return self._replacements.get(original)
+
     def _require(self, actor: str, rows: tuple[Occurrence, ...], admitted: datetime) -> None:
         if any(self._authorize(actor, row.need, admitted, row.segment) is not True for row in rows):
             raise PermissionError("Recheck access, service and eligibility for the selected dates.")
+
+    def _recheck(self, actor: str, rows: tuple[Occurrence, ...], admitted: datetime) -> None:
+        # Later date lookups may have outlived a grant for an earlier date.
+        self._require(actor, rows, admitted)
+        if self._covered is not None:
+            if self._covered(tuple(r.segment for r in rows)) is not True:
+                raise PermissionError("Coverage changed. Review the current schedule.")
+            # Coverage reads may outlive the facility grant or admission.
+            self._require(actor, rows, admitted)
 
     def _reserve(self, row: Occurrence, admitted: datetime) -> Reservation:
         need = row.need
@@ -109,22 +126,62 @@ class StandingBook:
                 reservations = prior.reservations
             else:
                 reservations = tuple(self._reserve(row, admitted) for row in rows)
-            # Later date lookups may have outlived a grant for an earlier date.
-            self._require(actor, rows, admitted)
-            # Check the entire series against one schedule after all per-visit reads.
-            if self._covered is not None:
-                if self._covered(tuple(r.segment for r in rows)) is not True:
-                    raise PermissionError("Coverage changed. Review the current schedule.")
-                # Coverage reads may outlive the facility grant or admission.
-                self._require(actor, rows, admitted)
+            self._recheck(actor, rows, admitted)
             if prior is None:
-                self._commit(request, _Receipt(rows, reservations))
+                for booking in reservations:
+                    self._commit(booking)
+                self._requests[request] = _Receipt(rows, reservations)
             return reservations
 
-    def _commit(self, request: tuple[str, str], receipt: _Receipt) -> None:
-        for booking in receipt.reservations:
-            need = booking.need
-            segment = self._remaining[need.day]
-            self._remaining[need.day] = replace(segment, start=booking.end, minutes=segment.minutes - need.minutes)
-            self._bookings[need.patient, need.reference, need.day, booking.service_start] = booking
-        self._requests[request] = receipt
+    def _commit(self, booking: Reservation) -> None:
+        need = booking.need
+        segment = self._remaining[need.day]
+        self._remaining[need.day] = replace(segment, start=booking.end, minutes=segment.minutes - need.minutes)
+        self._bookings[need.patient, need.reference, need.day, booking.service_start] = booking
+
+    def _require_returned(self, actor: str, original: Reservation, segment: Segment) -> None:
+        if self._returned is None or self._returned(actor, original, segment) is not True:
+            raise PermissionError("Check current access and the returned visit before rebooking.")
+
+    def _check_dates(self, original: Reservation, day: date, min_days: int) -> None:
+        if original in self._replacements:
+            raise ValueError("This visit already has a replacement.")
+        if day <= original.need.day:
+            raise ValueError("Choose a later published date.")
+        # The missed visit did not deliver care. Protect all other commitments,
+        # including different visit types on either side of the proposed date.
+        for booked in self._bookings.values():
+            if booked == original or booked.need.patient != original.need.patient:
+                continue
+            if abs((day - booked.need.day).days) < min_days:
+                raise ValueError("The replacement is too close to another booked visit.")
+
+    def rebook(
+        self, actor: str, original: Reservation, segment: Segment, *, min_days: int = 1,
+    ) -> Reservation:
+        """Replace one returned visit, retaining its original reservation and admission.
+
+        The returned callback must verify current queue status and access without
+        re-entering this book. Reject repeats even if another shift proposes them.
+        """
+        _references(actor)
+        if type(min_days) is not int or min_days < 1:
+            raise ValueError("Choose positive whole days for visit spacing.")
+        if type(original) is not Reservation or type(segment) is not Segment or not segment.confirmed:
+            raise ValueError("Select a booked visit and a confirmed replacement window.")
+        with self._lock:
+            if original not in self._bookings.values():
+                raise ValueError("Select an original reservation from this book.")
+            self._require_returned(actor, original, segment)
+            rows = (Occurrence(replace(original.need, day=segment.day), "available", "", segment),)
+            _selection(rows)
+            self._require(actor, rows, original.service_start)
+            self._check_dates(original, segment.day, min_days)
+            booking = self._reserve(rows[0], original.service_start)
+            self._recheck(actor, rows, original.service_start)
+            self._require_returned(actor, original, segment)
+            # A queue lookup can outlive the current grant or admission.
+            self._require(actor, rows, original.service_start)
+            self._commit(booking)
+            self._replacements[original] = booking
+            return booking

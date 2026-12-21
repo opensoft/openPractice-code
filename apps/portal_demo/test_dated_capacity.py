@@ -51,6 +51,18 @@ class DatedCapacityTests(TestCase):
         self.assertFalse(self.planner.history())
         self.assertNotIn("Capacity by requested date", self.ui.render())
 
+    def test_equal_deadlines_are_independent_of_roster_order(self):
+        for i in range(3):
+            self.planner.closeout("N1", i, include_return=True)
+        data = self.planner.snapshot()
+        visits = [Visit(f"{site}-{number}", site, minutes)
+                  for site, minutes in (("N1", 22), ("S1", 15)) for number in (2, 3)]
+        plan = route_for_day(data, WEEK, visits)
+        self.assertEqual(set(plan.scheduled), {"N1-1", "S1-1", "N1-2", "S1-2", "S1-3"})
+        self.assertEqual(plan.remaining_minutes, 6)
+        self.assertEqual(plan, route_for_day(data, WEEK, visits[::-1]))
+        self.assertEqual(plan.drive_minutes, 57)
+
     def test_updated_estimates_and_unconfirmed_fridays(self):
         self.submit("N2")
         self.submit("S2", weekday=4)

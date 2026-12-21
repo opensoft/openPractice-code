@@ -52,6 +52,8 @@ on:
       - 'src/open_practice/tests/test_rounds_session.py'
       - 'src/open_practice/tests/test_territories.py'
       - 'src/open_practice/timing_history.py'
+      - 'src/open_practice/reviewed_timings.py'
+      - 'src/open_practice/tests/test_reviewed_timings.py'
       - 'src/open_practice/tests/test_weekly_capacity.py'
       - 'src/open_practice/tests/test_timing_history.py'
       - 'src/open_practice/rebalance.py'
@@ -115,7 +117,7 @@ jobs:
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_clinic_capacity -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
-          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history open_practice.tests.test_reviewed_timings -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_round_dispatch open_practice.tests.test_round_arrival -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_round_queue open_practice.tests.test_round_reconciliation -v

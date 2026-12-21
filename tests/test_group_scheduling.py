@@ -92,6 +92,85 @@ class FamilyTests(TestCase):
         booked = self.schedule.confirm("parent", offers[0], "pair")
         self.assertEqual([a.patient for a in booked], ["child3", "child1"])
 
+    def test_selected_child_first_unlocks_a_short_window_with_required_resources(self):
+        child = Visit("child2", 20, "pediatric", ("assistant",))
+        visits = (*FAMILY[:2], child, FAMILY[3])
+        early = replace(self.office, end=560, visit_types=("pediatric",), resources=("assistant",))
+        later = replace(self.office, start=560)
+        self.windows = [later, early, replace(early, provider="other"), replace(later, provider="other")]
+        self.assertEqual(self.choices(visits), ())
+        self.assertEqual(self.choices(visits, first_patient="child2", earliest=541), ())
+        offer, = self.choices(iter(visits), first_patient="child2", day=MON, through=WED, provider="doctor")
+        self.assertEqual(offer.visits, (child, FAMILY[0], FAMILY[1], FAMILY[3]))
+        self.assertEqual((offer.day, offer.provider, offer.site), (MON, "doctor", "office"))
+        booked = self.schedule.confirm("parent", offer, "preferred")
+        self.assertEqual(
+            [(a.patient, a.start, a.end) for a in booked],
+            [("child2", 540, 560), ("mother", 560, 590), ("child1", 590, 610), ("child3", 610, 630)],
+        )
+        self.assertEqual((booked[0].visit_type, booked[0].resources), ("pediatric", ("assistant",)))
+        self.assertEqual(self.schedule.confirm("parent", offer, "preferred"), booked)
+        self.grants.remove(("parent", "office", "child2"))
+        with self.assertRaises(PermissionError):
+            self.schedule.current_appointment("parent", booked[0].reference)
+        self.assertEqual(self.schedule.current_appointment("parent", booked[1].reference), booked[1])
+
+    def test_first_patient_must_be_selected_and_authorized_without_adding_visits(self):
+        pair = FAMILY[:2]
+        self.assertEqual(self.choices(pair, first_patient="mother"), self.choices(pair))
+        for invalid in ("child2", "stranger", " ", 1):
+            with self.assertRaises(ValueError):
+                self.choices(pair, first_patient=invalid)
+        self.grants.remove(("parent", "office", "child1"))
+        with self.assertRaises(PermissionError):
+            self.choices(pair, first_patient="child1")
+
+    def test_grant_expiry_during_calendar_read_withholds_family_options(self):
+        def read():
+            self.grants.discard(("parent", "office", "child3"))
+            return self.windows
+
+        schedule = GroupSchedule(
+            "practice", windows=read,
+            authorize=lambda actor, site, patient: (actor, site, patient) in self.grants,
+        )
+        with self.assertRaises(PermissionError):
+            schedule.family_options("parent", "office", FAMILY)
+
+    def test_reordered_search_rechecks_the_first_grant_after_last_eligibility_lookup(self):
+        checked = []
+
+        def eligible(window, visit, start):
+            checked.append((visit.patient, start))
+            if visit.patient == "child3":
+                self.grants.discard(("parent", "office", "child2"))
+            return True
+
+        schedule = GroupSchedule(
+            "practice", windows=lambda: self.windows, eligible=eligible,
+            authorize=lambda actor, site, patient: (actor, site, patient) in self.grants,
+        )
+        with self.assertRaises(PermissionError):
+            schedule.family_options("parent", "office", FAMILY, first_patient="child2", latest=630)
+        self.assertEqual(checked, [("child2", 540), ("mother", 560), ("child1", 590), ("child3", 610)])
+
+    def test_resource_claim_after_reordered_search_prevents_partial_family_booking(self):
+        interpreter = ("interpreter",)
+        self.windows = [replace(self.office, resources=interpreter),
+                        Window(MON, "west", "another", 560, 590, resources=interpreter)]
+        family = (replace(FAMILY[0], resources=interpreter), *FAMILY[1:])
+        offer, = self.choices(family, first_patient="child3")
+        external = (Visit("stranger", 30, resources=interpreter),)
+        competing, = self.schedule.family_options("other", "west", external)
+        reservation, = self.schedule.confirm("other", competing, "other")
+        with self.assertRaises(ValueError):
+            self.schedule.confirm("parent", offer, "preferred")
+        self.assertEqual(self.choices(family, first_patient="child3"), ())
+        self.assertEqual(self.choices(), (replace(offer, visits=FAMILY),))
+        self.schedule.cancel("other", reservation.reference)
+        self.assertEqual(self.choices(family, first_patient="child3"), (offer,))
+        self.assertEqual(len(self.schedule.confirm("parent", offer, "preferred")), 4)
+
     def test_selection_does_not_transfer_to_another_actor_or_practice(self):
         block, = self.choices()
         other = GroupSchedule("other", authorize=lambda *args: True, windows=lambda: self.windows)

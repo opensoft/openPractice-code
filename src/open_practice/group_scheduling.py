@@ -215,6 +215,16 @@ class _Search:
     earliest: int
     latest: int
     step: int
+    first_patient: str | None = None
+
+    def order(self, visits: tuple[Visit, ...]) -> tuple[Visit, ...]:
+        if self.first_patient is None:
+            return visits
+        _references(self.first_patient)
+        for index, visit in enumerate(visits):
+            if visit.patient == self.first_patient:
+                return (visit, *visits[:index], *visits[index + 1:])
+        raise ValueError("Choose the first patient from the selected visits.")
 
     def bounds(self) -> tuple[date, date]:
         _interval(self.earliest, self.latest)
@@ -356,12 +366,19 @@ class GroupSchedule:
         self, actor: str, site: str, visits: Iterable[Visit], *,
         day: date | None = None, through: date | None = None, provider: str | None = None,
         earliest: int = 0, latest: int = 1440, step: int = 15,
+        first_patient: str | None = None,
     ) -> tuple[Block, ...]:
-        """Search one day, an inclusive day range, or all supplied windows."""
+        """Search one day, an inclusive range, or all windows in the chosen visit order.
+
+        A selected patient can go first. The other visits retain their relative order.
+        """
         visits = tuple(visits)
-        search = _Search(day, through, provider, earliest, latest, step)
+        search = _Search(day, through, provider, earliest, latest, step, first_patient)
         with self._lock:
-            return self._options(actor, site, visits, search)
+            options = self._options(actor, site, visits, search)
+            # Window and eligibility lookups may outlive an earlier grant.
+            self._check_family(actor, site, visits)
+            return options
 
     def _options(
         self, actor: str, site: str, visits: tuple[Visit, ...], search: _Search,
@@ -369,6 +386,7 @@ class GroupSchedule:
     ) -> tuple[Block, ...]:
         first_day, last_day = search.bounds()
         self._check_family(actor, site, visits)
+        visits = search.order(visits)
         duration = sum(v.minutes for v in visits)
         options = []
         for (local_day, clinician), windows in self._site_windows(site).items():

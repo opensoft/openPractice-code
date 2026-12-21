@@ -55,6 +55,7 @@ def route_for_day(data, day, visits, deadlines=None):
     optional = sorted({v.site for v in visits if v.site in data.overhead and v.site in block.eligible_sites}
                       - set(required))
     deadlines = deadlines or {}
+
     # This capacity comparison protects prior work and earlier cutoffs. For equal
     # deadlines, compare shorter contacts first so roster order cannot lower the count.
     def priority(visit):

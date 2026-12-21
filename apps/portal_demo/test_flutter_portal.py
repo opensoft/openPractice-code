@@ -97,8 +97,10 @@ class PortalApiTests(TestCase):
         self.submit("My Accounts")
         self.submit("Plan rounds")
         self.assertIn("90 patient minutes", str(self.page))
-        for _ in range(3):
+        for minutes in (18, 19, 17):
+            self.assertIn(f"{minutes} min drive back", str(self.page))
             self.submit("Confirm Willow Court closeout")
+        self.assertIn("12 min drive in · 8 min setup · 18 min drive back", str(self.page))
         self.assertIn("111 patient minutes", str(self.page))
         self.submit("Rebalance week")
         self.submit("Approve proposal")

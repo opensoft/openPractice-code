@@ -9,7 +9,7 @@ from secrets import token_urlsafe
 
 from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
-from rounds import Planner, TRIPS, date_of, roster_view, signature
+from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, roster_view, signature
 
 
 def section(heading, lines=(), actions=(), choices=()):
@@ -188,10 +188,15 @@ class FlutterPortal(PortalUI):
         visit = next(v for v in data.visits if v.site == site)
         name = SITES[site]
         lines = [f"{index} of 3 reviewed · {visit.minutes} min per resident",
-                 f"{data.travel['office', site]} min drive in · {data.overhead[site]} min setup"]
+                 f"{data.travel['office', site]} min drive in · {data.overhead[site]} min setup · "
+                 f"{data.travel[site, 'office']} min drive back"]
         actions = []
         if index < len(TRIPS):
             drive, setup, minutes = TRIPS[index]
-            lines.append(f"Prior round · {date_of(site, index)} · {minutes} min each · {drive} drive · {setup} setup")
-            actions.append(self.tap(f"Confirm {name} closeout", lambda: planner.closeout(site, index)))
+            lines.append(f"Prior round · {date_of(site, index)} · {minutes} min each · {drive} min drive in · "
+                         f"{setup} min setup · {RETURN_MINUTES[index]} min drive back")
+            actions.append(self.tap(f"Confirm {name} closeout",
+                                    lambda: planner.closeout(site, index, include_return=True)))
+        elif planner.recorded(site, returns=True) < 3:
+            lines.append("Return drive still uses the default. Start a fresh demo to review three return trips.")
         return section(name + " · Prior rounds", lines, actions)

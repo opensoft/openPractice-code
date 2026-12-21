@@ -7,7 +7,7 @@ from unittest import TestCase
 
 from open_practice.group_scheduling import Segment
 from open_practice.round_dispatch import RoundDispatch
-from open_practice.round_events import RoundEvents, WeeklyRebalance
+from open_practice.round_events import ReturnTrip, RoundEvents, WeeklyRebalance
 from open_practice.round_queue import QueueVisit, Slot
 from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rebalance import RebalanceReview, WeekInputs
@@ -91,6 +91,39 @@ class ReviewedTimingTests(TestCase):
         self.allowed.clear()
         with self.assertRaises(PermissionError):
             job.tick("planner", monday)
+
+    def test_return_drives_change_only_the_measured_direction_and_period(self):
+        for day in range(3):
+            stream, dispatch, session, inputs = self.closed(day)
+            trip = ReturnTrip("office", "morning", 620, 644)
+            for _ in range(2):
+                stream.record(self.store, "planner", dispatch, session, **inputs, return_trip=trip)
+            if day < 2:
+                self.assertEqual(self.read().travel["north", "office"], 15)
+        self.store = self.open_store()
+        forecast = self.read()
+        self.assertEqual(forecast.timing_revision, 12)
+        self.assertEqual(forecast.travel["office", "north"], 10)
+        self.assertEqual(forecast.travel["north", "office"], 24)
+        self.assertEqual(forecast.overhead["north"], 9)
+        self.assertEqual(forecast.compare().baseline[0].drive_minutes, 34)
+        afternoon = self.store.week("planner", "practice", MONDAY, self.inputs, contacts={}, period="afternoon")
+        self.assertEqual(afternoon.travel["north", "office"], 15)
+        self.assertEqual(self.inputs.travel["north", "office"], 15)
+
+    def test_bad_return_rejects_whole_closeout_and_replay_cannot_rewrite_it(self):
+        stream, dispatch, session, inputs = self.closed()
+        for invalid in (ReturnTrip("office", "morning", 596, 610), ReturnTrip("north", "morning", 610, 625),
+                        (610, 630)):
+            with self.assertRaises(ValueError):
+                stream.record(self.store, "planner", dispatch, session, **inputs, return_trip=invalid)
+        self.assertEqual(self.read().timing_revision, 0)
+        trip = ReturnTrip("office", "morning", 597, 615)
+        stream.record(self.store, "planner", dispatch, session, **inputs, return_trip=trip)
+        for changed in (None, replace(trip, destination="other"), replace(trip, arrived=616)):
+            with self.assertRaises(ValueError):
+                stream.record(self.store, "planner", dispatch, session, **inputs, return_trip=changed)
+        self.assertEqual(self.read().timing_revision, 4)
 
     def test_contact_must_finish_by_access_deadline(self):
         stream, dispatch, session, inputs = self.closed()

@@ -8,7 +8,7 @@ from open_practice.group_scheduling import Segment
 from open_practice.rebalance import RebalanceReview, WeekInputs
 from open_practice.reviewed_timings import ReviewedTimings
 from open_practice.round_dispatch import RoundDispatch
-from open_practice.round_events import RoundEvents, WeeklyRebalance
+from open_practice.round_events import ReturnTrip, RoundEvents, WeeklyRebalance
 from open_practice.round_queue import QueueVisit, Slot
 from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rounds_simulator import Block, Visit
@@ -19,6 +19,7 @@ STAFF = "planner"
 PROVIDER = "Dr. Choi"
 WEEK = NOW.date()
 TRIPS = ((12, 8, 22), (13, 9, 23), (11, 7, 21))
+RETURN_MINUTES = (18, 19, 17)
 
 
 def request(practice, session, site, refs):
@@ -79,13 +80,14 @@ class Planner:
         require((practice, week) == (PRACTICE, WEEK))
         return inputs(self.practice, self.store, week)
 
-    def recorded(self, site):
+    def recorded(self, site, *, returns=False):
         require(site in SITES and self.check("review"))
+        key = ["travel", site, "office", "morning"] if returns else ["setup", site]
         with self.practice.connection() as db:
-            return sum(json.loads(r[0])["key"] == ["setup", site] for r in db.execute(
+            return sum(json.loads(r[0])["key"] == key for r in db.execute(
                 "SELECT body FROM round_observations WHERE practice=?", (PRACTICE,)))
 
-    def closeout(self, site, index):
+    def closeout(self, site, index, *, include_return=False):
         require(0 <= index < len(TRIPS) and index == self.recorded(site))
         drive, setup, minutes = TRIPS[index]
         segment = Segment(date_of(site, index), PROVIDER, 60, confirmed=True, start=540)
@@ -112,7 +114,12 @@ class Planner:
             contacts.append(Slot(ref, 540+i*minutes, 540+(i+1)*minutes))
             types[ref] = "follow-up"
         work.close(STAFF, owner="team", missed={})
+        return_trip = None
+        if include_return is True:  # Only clients displaying the return leg can confirm it.
+            depart = contacts[-1].end + 5
+            return_trip = ReturnTrip("office", "morning", depart, depart + RETURN_MINUTES[index])
         return stream.record(self.store, STAFF, trip, work, bookings=tuple(bookings),
+                             return_trip=return_trip,
                              contacts=tuple(contacts), visit_types=types, setup=(540-setup, 540))
 
     def history(self):

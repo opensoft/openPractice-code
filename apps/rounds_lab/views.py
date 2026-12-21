@@ -172,10 +172,11 @@ def family(lab):
         short, minutes = FAMILY[ref]
         people += check("person", ref, name, "", not saved or ref in saved)
         people += dropdown("visit-" + ref, f"Visit for {short}", visit_types(minutes), saved.get(ref))
+    latest = button("View latest booking", "latest", "secondary") if lab.latest_visits() else ""
     return (title("Patients", "Schedule family",
                   "Choose who needs a visit at the clinic. Everyone you select will see the same provider back to back.")
             + grid(panel("Who needs care?", people) + panel("When and with whom?", lab.clinic.preferences(patients)))
-            + button("Find appointments", "find"))
+            + button("Find appointments", "find") + latest)
 
 
 def _times(blocks):

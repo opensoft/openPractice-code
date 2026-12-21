@@ -63,7 +63,17 @@ def family_preferences(page, click, visible, fits):
     fits()
     click("12:00 PM – 1:40 PM")
     visible(CONFIRMED)
-    visible("Mon Jan 11 · 12:00 PM – 12:30 PM")
+    first_visit = "Mon Jan 11 · 12:00 PM – 12:30 PM"
+    visible(first_visit)
+    fits()
+    for role in (PLANNER, WILLOW, SCHEDULE_FAMILY):
+        click(MY_ACCOUNTS)
+        click(role)
+        fits()
+    click("View latest booking")
+    visible(CONFIRMED)
+    visible(first_visit)
+    expect(page.get_by_text(WILLOW, exact=False)).to_have_count(0)
     fits()
 
 

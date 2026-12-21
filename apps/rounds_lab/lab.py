@@ -151,6 +151,7 @@ class Lab:
         self.pending = {}
         self.intake_answers = {}
         self.booked = []
+        self.booking_grants = ()
         self.options = ()
         self.minutes, self.margin = 180, 25
         self.start, self.end = "home", "office"
@@ -312,11 +313,15 @@ class Lab:
         if any(grant not in self.preview for grant in current):
             raise PermissionError
 
-    def visible_bookings(self):
+    def latest_visits(self):
+        # A later search may have a different selection or new grants.
         active = set(self.session.my_accounts())
-        visible = {grant.subject for grant in self.preview if grant in active}
-        visits = [a for a in self.booked if a.patient in visible and not a.cancelled
-                  and self.schedule.current_appointment(self.actor, a.reference) == a]
+        visible = {grant.subject for grant in self.booking_grants if grant in active}
+        return [a for a in self.booked if a.patient in visible and not a.cancelled
+                and self.schedule.current_appointment(self.actor, a.reference) == a]
+
+    def visible_bookings(self):
+        visits = self.latest_visits()
         if not visits:
             raise PermissionError
         self.check_preview(visits)
@@ -343,7 +348,9 @@ class Lab:
             self._intake(action, fields)
         elif self.page == "prepare":
             self.prep.act(action, fields)
-        elif self.page in ("family", "options", "confirmed"):
+        elif self.page == "family":
+            self._family_start(action, fields)
+        elif self.page in ("options", "confirmed"):
             self._family_booking(action, fields)
         else:
             self._rounds_page(action, fields)
@@ -492,8 +499,13 @@ class Lab:
         self.intake_answers = {p: a for p, a in self.intake_answers.items() if p in remaining}
         self.page = "accounts"
 
-    def _family_booking(self, action, fields):
-        if self.page == "family" and action == "find":
+    def _family_start(self, action, fields):
+        if action == "latest":
+            self.preview = self.booking_grants
+            self.visible_bookings()
+            self.moving = False
+            self.page = "confirmed"
+        elif action == "find":
             refs = selected(fields.get("person"), self.patients())
             self.preview = self.session.require_patients(PRACTICE, refs, "schedule",
                                                          selection=self.selection)
@@ -502,7 +514,11 @@ class Lab:
             self.moving = False
             self.options = blocks
             self.page = "options"
-        elif self.page == "options" and action == "change-search" and not self.moving:
+        else:
+            raise PermissionError
+
+    def _family_booking(self, action, fields):
+        if self.page == "options" and action == "change-search" and not self.moving:
             self.access("patient")
             self.search.cancel()
             self.options = ()
@@ -544,6 +560,7 @@ class Lab:
             reviewed = self.search.take(self.session, self.selection, index)
             try:
                 self.booked = self.schedule.confirm(self.actor, reviewed, uuid4().hex)
+                self.booking_grants = self.preview
             except ValueError:
                 self.options = ()
                 self.page = "family"

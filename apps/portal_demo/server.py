@@ -147,7 +147,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 ui.act(action, refs)
             except SlotTaken:
-                ui.navigate(ui.calendar, "That time was taken. Search again for current openings.")
+                ui.offers = ()
+                ui.message = "That time was taken. Search again for current openings."
             except (ValueError, PermissionError, Held):
                 ui.offers = ()
                 ui.message = "Check your selection. The available records may have changed."

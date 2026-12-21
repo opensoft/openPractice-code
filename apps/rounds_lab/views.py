@@ -164,6 +164,7 @@ def review(lab):
 
 
 def family(lab):
+    latest = button("View latest booking", "latest", "secondary") if lab.latest_visits() else ""
     lab.access("patient")
     patients = {p: patient_name(p) for p in lab.patients()}
     people = ""
@@ -175,7 +176,7 @@ def family(lab):
     return (title("Patients", "Schedule family",
                   "Choose who needs a visit at the clinic. Everyone you select will see the same provider back to back.")
             + grid(panel("Who needs care?", people) + panel("When and with whom?", lab.clinic.preferences(patients)))
-            + button("Find appointments", "find"))
+            + button("Find appointments", "find") + latest)
 
 
 def _times(blocks):

@@ -138,6 +138,12 @@ Choose **Login** and **Sign in** for the fictional workplace roles. Switch throu
 
 The sample clinic offers standard visits and extended visits that add ten minutes and require a consultation room. Dr. Rivera has the room in the morning. Dr. Lee has it in the afternoon. The planner protects Dr. Lee’s entire January 11 morning trip, including both drives, setup and buffer, even before residents are booked. Patients see only the clinic options. Moving a subset retains the same provider. Each search applies to one practice, clinic and local calendar. There are no live calendar holds or writes.
 
+## Return to the latest family booking
+
+After confirming a family visit, switch to **Plan rounds** or **Willow Court** with the returning login. Choose **My Accounts**, **Schedule family** and **View latest booking** to see the appointment times again. You can still prepare for eligible visits. An unfinished search leaves the latest confirmed group in place.
+
+This shortcut shows only the most recently confirmed group in the current exercise. It omits cancelled appointments and requires the original scheduling grants to remain active. A new grant does not restore the earlier confirmation. Signing out clears the exercise.
+
 ## Prepare a family visit and review access
 
 - In **My Accounts**, open **Caregiver access**. The sample reviewer can compare two independently verified representatives for one child. The first has scheduling permission for one day and the second can view balances for two days. Prepare the first caregiver’s summary, revoke scheduling access or advance one day, then check the summary. The other caregiver keeps their separate permission. The example clock is isolated.

@@ -7,6 +7,7 @@ scope, provider, slot, measurement and proposal decisions stay with the host.
 import json
 from secrets import token_urlsafe
 
+from origins import alternatives
 from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
@@ -190,6 +191,8 @@ class FlutterPortal(PortalUI):
         cards.append(section(f"Weekly proposal · {status.title()}",
                              [f"{result.saved_minutes} minutes of driving saved",
                               "Review records a preference. Confirmed calendars stay unchanged."], choices))
+        for heading, lines in alternatives(planner, data, result):
+            cards.append(section(heading, ["Preview only. Approval keeps the office endpoints.", *lines]))
         return cards
 
     def history_card(self, planner, data, site):

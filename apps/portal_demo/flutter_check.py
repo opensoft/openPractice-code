@@ -62,6 +62,7 @@ def verify(page, url):
     click(page, HOME)
     click(page, PLAN)
     expect(page.get_by_role("heading", name="5 requests · 75 patient minutes")).to_be_visible()
+    expect(page.get_by_role("heading", name="Capacity by requested date", exact=True)).to_be_visible()
     for i in range(3):
         click(page, "Confirm Willow Court closeout")
         expect(page.get_by_text(f"{i + 1} of 3 reviewed", exact=False).first).to_be_visible()

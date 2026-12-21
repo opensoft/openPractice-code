@@ -167,13 +167,16 @@ class DemoRequests(FacilityRequests):
         return visible, {row.resident for row in rows}
 
     def for_review(self, planner, practice, rosters, names):
+        return [f"{names[site]} · {row.label()}" for site, row, _ in self.review_rows(planner, practice, rosters)]
+
+    def review_rows(self, planner, practice, rosters):
         require(planner.practice.requests is self and planner.check("schedule") and planner.check("review"))
         result = []
         for site, residents in rosters.items():
             scope = practice, "group-" + site, site
             periods = self.roster.active_periods(*scope, residents)
             for row in self._pending(scope, periods):
-                result.append(f"{names[site]} · {row.label()}")
+                result.append((site, row, periods[row.resident]))
             require(periods == self.roster.active_periods(*scope, residents))
         require(planner.check("schedule") and planner.check("review"))
         return result

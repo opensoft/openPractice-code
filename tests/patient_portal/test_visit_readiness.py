@@ -3,6 +3,7 @@ from dataclasses import FrozenInstanceError, fields, replace
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from unittest import TestCase
+from unittest.mock import patch
 
 from open_practice.patient_portal.accounts import PortalAccounts
 from open_practice.patient_portal.facility_calendar import CalendarVisit
@@ -86,6 +87,71 @@ class VisitReadinessTests(TestCase):
             self.assertIsNone(entry.token)
         self.assertEqual(self.entries()[1].progress, "skipped")
 
+    def test_outcomes_exclude_active_visits_and_never_create_edit_tokens(self):
+        self.assertEqual(self.service.outcomes(self.session, self.selection), {})
+        stages = ("waiting", "skipped", "in_contact", "seen", "wrapped", "queued")
+        self.rows = [replace(self.visit, start=self.visit.start + i * self.hour,
+                             end=self.visit.end + i * self.hour) for i in range(len(stages))]
+        progress = dict(zip(self.rows, stages))
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress.__getitem__)
+        with patch("open_practice.patient_portal.visit_readiness.uuid4") as issue:
+            actual = self.service.outcomes(self.session, self.selection)
+            issue.assert_not_called()
+        self.assertEqual(actual, {self.rows[3]: "seen", self.rows[4]: "seen", self.rows[5]: "queued"})
+
+    def test_outcomes_read_only_selected_admission_and_retire_old_tokens(self):
+        reads = []
+
+        def progress(visit):
+            self.assertFalse(self.service._lock.locked())
+            self.assertFalse(self.roster._lock.locked())
+            reads.append(visit)
+            return stage
+
+        stage = "waiting"
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        entry, = self.entries()
+        self.roster.admit("west", replace(self.period, site="B", resident="B1"))
+        self.roster.admit("other", replace(self.period, practice="other"))
+        self.rows.extend([replace(self.visit, site="B", resident="B1"),
+                          replace(self.visit, practice="other"),
+                          replace(self.visit, service_start=self.period.start - self.hour)])
+        stage = "wrapped"
+        self.assertEqual(self.service.outcomes(self.session, self.selection), {self.visit: "seen"})
+        self.assertEqual(reads, [self.visit, self.visit])
+        stage = "waiting"
+        with self.assertRaises(PermissionError):
+            self.update(entry, True)
+
+    def test_outcomes_reject_changed_confirmation_and_selection_during_progress(self):
+        def progress(visit):
+            change()
+            return "queued"
+
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        for change in (lambda: self.rows.clear(), lambda: self.session.switch(self.grant.id)):
+            self.rows = [self.visit]
+            with self.assertRaises(PermissionError):
+                self.service.outcomes(self.session, self.selection)
+
+    def test_outcomes_recheck_transfer_or_withdrawal_after_progress(self):
+        def progress(visit):
+            if transfer:
+                self.roster.transfer("move", self.period, "org", "B", at=self.now)
+            else:
+                self.store.revoke(self.grant.id)
+            return "seen"
+
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        transfer = False
+        with self.assertRaises(PermissionError):
+            self.service.outcomes(self.session, self.selection)
+        user, selected, _ = self.login("second")
+        transfer = True
+        with self.assertRaises(PermissionError):
+            self.service.outcomes(user, selected)
+        self.assertEqual(self.service.outcomes(user, selected), {})
+
     def test_contact_without_refresh_rejects_prior_tokens_for_every_editor(self):
         stage = "waiting"
         self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
@@ -149,6 +215,9 @@ class VisitReadinessTests(TestCase):
             with self.assertRaises(PermissionError) as failure:
                 self.entries()
             self.assertNotIn(private, str(failure.exception))
+            with self.assertRaises(PermissionError) as outcome_error:
+                self.service.outcomes(self.session, self.selection)
+            self.assertNotIn(private, str(outcome_error.exception))
             with self.assertRaises(PermissionError):
                 self.update(first, True)
         self.assertIsNone(self.service.status(self.visit))
@@ -189,10 +258,14 @@ class VisitReadinessTests(TestCase):
             with self.assertRaises(PermissionError):
                 self.service.entries(user, selection)
             with self.assertRaises(PermissionError):
+                self.service.outcomes(user, selection)
+            with self.assertRaises(PermissionError):
                 self.service.set_ready(user, selection, "unknown", True)
         user, selection, _ = self.login("first", store=PortalAccounts())
         with self.assertRaises(PermissionError):
             self.service.entries(user, selection)
+        with self.assertRaises(PermissionError):
+            self.service.outcomes(user, selection)
 
     def test_staff_board_reads_once_and_returns_only_requested_current_visits(self):
         second = replace(self.visit, start=self.visit.end, end=self.visit.end + self.hour)

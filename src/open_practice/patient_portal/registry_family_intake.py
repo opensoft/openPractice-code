@@ -66,7 +66,8 @@ class RegistryIntake:
         receipts = []
         for position, form in enumerate(payload):
             receipt = opaque()
-            api.sql("INSERT INTO family_intake(receipt,office,practice,actor,submission,position,form,submitted,purpose) "
+            api.sql("INSERT INTO family_intake(receipt,office,practice,actor,submission,"
+                    "position,form,submitted,purpose) "
                     "VALUES(?,?,?,?,?,?,?,?,?)", receipt, self.office, *scope, position, form, api.now, purpose)
             receipts.append(receipt)
         return tuple(receipts)

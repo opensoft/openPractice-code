@@ -62,6 +62,23 @@ class DemoTests(TestCase):
         restored = Practice(self.path)
         self.assertEqual(len(restored.appointments(restored.login("lea"))), 1)
 
+    def test_old_closeouts_do_not_imply_a_reviewed_return(self):
+        from unittest.mock import Mock
+        from weekly import planner_page
+
+        planner = Planner(self.site, self.session)
+        planner.closeout("N1", 0)
+        restored = Practice(self.path)
+        planner = Planner(restored, restored.login("maya"))
+        for i in (1, 2):
+            planner.closeout("N1", i, include_return=True)
+        self.assertEqual(planner.recorded("N1", returns=True), 2)
+        self.assertEqual(planner.snapshot().travel["N1", "office"], 15)
+        self.assertEqual(planner.snapshot().travel["office", "N1"], 12)
+        ui = Mock()
+        ui.button.return_value = ""
+        self.assertIn("Return drive still uses the default", planner_page(ui, planner))
+
     def test_roster_scope_and_closeout_refresh(self):
         with self.assertRaises(Held):
             request(self.site, self.session, "N1", ["N1-2", "S1-2"])
@@ -75,7 +92,7 @@ class DemoTests(TestCase):
         second = signature(review.snapshot())
         review.compare(second)
         for i in range(3):
-            review.closeout("N1", i)
+            review.closeout("N1", i, include_return=True)
             self.assertEqual(review.snapshot().visits[0].minutes, 22 if i == 2 else 15)
         with self.assertRaises(Held):
             review.compare(second, "approve")

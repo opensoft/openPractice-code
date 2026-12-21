@@ -1,6 +1,6 @@
 """Staff-only weekly review on the synthetic clock."""
 
-from rounds import PROVIDER, SITES, TRIPS, date_of, signature
+from rounds import PROVIDER, RETURN_MINUTES, SITES, TRIPS, date_of, signature
 
 
 END_PANEL = "</section>"
@@ -32,7 +32,7 @@ def planner_page(ui, planner):
         ui.message = "Review saved. Confirmed calendars are unchanged."
 
     def record(site, index):
-        summary = planner.closeout(site, index)
+        summary = planner.closeout(site, index, include_return=True)
         ui.message = (f"Saved {summary.contact_minutes} patient minutes for {SITES[site]}. "
                       "Run Rebalance again to review the latest estimates.")
 
@@ -62,7 +62,8 @@ def planner_page(ui, planner):
     elif history:
         content += '<p role="status">Requests or estimates changed. Run Rebalance to see a current comparison.</p>'
     content += ('<h2>Review prior rounds</h2><p>Confirm three fictional closeouts at a site to learn its '
-                'visit, setup and drive times in each direction. Each prior round included all four residents.</p><div class="grid">')
+                'visit, setup and drive times in each direction. Each prior round included all four residents.'
+                '</p><div class="grid">')
     for site, name in SITES.items():
         index = planner.recorded(site)
         contact = next(v.minutes for v in data.visits if v.site == site)
@@ -71,11 +72,15 @@ def planner_page(ui, planner):
                     f'<p>{data.travel["office", site]} min drive in · {data.overhead[site]} min setup · '
                     f'{data.travel[site, "office"]} min drive back</p>')
         if index < len(TRIPS):
-            drive, setup, minutes, back = TRIPS[index]
+            drive, setup, minutes = TRIPS[index]
+            back = RETURN_MINUTES[index]
             day = date_of(site, index).strftime("%b %-d")
             content += (f'<article>Actuals · {day}, 2026<div>{minutes} min each · {drive} min drive in · '
                         f'{setup} min setup · {back} min drive back</div></article>')
             content += ui.button("Confirm " + name + " closeout", lambda s=site, i=index: record(s, i), "light")
+        elif planner.recorded(site, returns=True) < 3:
+            content += ('<small>Return drive still uses the default. Start a fresh demo and confirm '
+                        'three return trips here to learn that direction.</small>')
         else:
             content += '<small>Forecast updated from history</small>'
         content += END_PANEL

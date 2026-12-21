@@ -6,6 +6,7 @@ on:
       - 'apps/patient_portal/**'
       - 'apps/registry_staff/**'
       - 'apps/rounds_lab/**'
+      - 'apps/portal_demo/**'
       - 'src/open_practice/group_scheduling.py'
       - 'src/open_practice/clinic_capacity.py'
       - 'src/open_practice/tests/test_clinic_capacity.py'
@@ -107,6 +108,7 @@ jobs:
           "$python" -m unittest discover -s tests/patient_portal -v
           "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
           "$python" -m unittest discover -s tests/registry -p 'test_audit.py' -v
+          "$python" -m unittest discover -s apps/portal_demo -v
       - name: Test the portal, group scheduling and rounds on Python 3.10
         env:
           PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}

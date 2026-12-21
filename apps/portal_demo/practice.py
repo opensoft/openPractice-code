@@ -1,0 +1,181 @@
+"""One local synthetic practice. No credentials, email delivery or real identities."""
+
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+
+from open_practice.group_scheduling import Visit
+from open_practice.patient_portal.accounts import Member, PortalAccounts
+from open_practice.patient_portal.family_intake import Answers, family_forms
+from open_practice.patient_portal.identity import Keycloak
+from open_practice.patient_portal.registry_family_access import FamilyAccess
+from open_practice.patient_portal.registry_family_booking import FamilyBooking
+from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
+from open_practice.patient_portal.workflows import Portal, SCHEMA, require
+
+NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
+PRACTICE = "Cedar Grove"
+OFFICE = "West"
+IDP = Keycloak("https://identity.invalid/realms/demo", "synthetic-portal")
+ACCESS = FamilyAccess(PRACTICE, OFFICE)
+FAMILIES = {"maya": ("Maya", "Nia", "Eli", "Theo"), "lea": ("Lea", "Jo", "Finn", "Liv")}
+NAMES = {n.lower(): n for family in FAMILIES.values() for n in family}
+SITES = {"N1": "Willow Court", "N2": "Oak Terrace", "S1": "Pine House", "S2": "River Grove"}
+ROSTERS = {site: tuple(f"{site}-{i}" for i in range(1, 5)) for site in SITES}
+
+
+def duration(ref):
+    return 30 if ref in FAMILIES else 20
+
+
+def selected(values, options):
+    require(values and len(set(values)) == len(values) and set(values) <= set(options))
+    return tuple(x for x in options if x in values)
+
+
+def clock():
+    return int(NOW.timestamp())
+
+
+class Practice:
+    def __init__(self, directory):
+        self.path = Path(directory) / "practice.sqlite"
+        with self.connection() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                self.seed(db)
+            require(db.execute("PRAGMA user_version").fetchone()[0] == 1)
+        self.accounts = PortalAccounts(clock=lambda: NOW)
+        self.roster = FacilityRoster(clock=lambda: NOW)
+        self.booking = FamilyBooking(self.accounts, PRACTICE, OFFICE)
+        actor = IDP.actor(self.principal("maya"))
+        self.accounts.add_login(actor, PRACTICE, "staff", "planner", evidence="demo-planner",
+                                operations=("schedule", "conduct_rounds", "review"))
+        for site, residents in ROSTERS.items():
+            org = "group-" + site
+            self.accounts.add_login(actor, PRACTICE, "facility", org, site=site,
+                                    evidence="membership-" + site, operations=("roster", "coordinate"))
+            for resident in residents:
+                self.roster.admit("admit-" + resident, ServicePeriod(PRACTICE, org, site, resident, NOW))
+
+    @contextmanager
+    def connection(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.create_function("portal_now", 0, clock)
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+
+    @contextmanager
+    def command(self):
+        with self.connection() as db:
+            def no_delivery(*_):
+                raise PermissionError("No external delivery in the demo.")
+            owner = Portal(db, clock, no_delivery, registry_email=None, keycloak=IDP)
+            with owner.command() as api:
+                yield api
+
+    def seed(self, db):
+        db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        ACCESS.install(db)
+        FamilyBooking.install(db)
+        db.execute("CREATE TABLE logins (id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO logins VALUES ('maya')")
+        db.execute("CREATE TABLE demand (resident TEXT PRIMARY KEY)")
+        db.executemany("INSERT INTO demand VALUES (?)", [(refs[0],) for refs in ROSTERS.values()])
+        db.execute("""CREATE TABLE comparisons (
+            calendar INTEGER, timings INTEGER, trigger TEXT, result TEXT, status TEXT,
+            PRIMARY KEY (calendar, timings))""")
+        db.execute("INSERT INTO practices VALUES (?,1,'demo')", (PRACTICE,))
+        for actor, right in [("registry", "review_intake"), ("reviewer", "review_representation")]:
+            db.execute("INSERT INTO grants VALUES(?,?,?,?)", (actor, PRACTICE, OFFICE, right))
+        # Each published block has a 30-minute adult slot and three child slots.
+        for provider, hour in [("Dr. Aspen", 9), ("Dr. Lake", 14)]:
+            db.execute("INSERT INTO clinicians VALUES (?,?,1,1,1)", (PRACTICE, provider))
+            for day in (5, 6, 7, 8):
+                start = int(NOW.replace(day=day, hour=hour).timestamp())
+                for minutes in (30, 20, 20, 20):
+                    end = start + minutes * 60
+                    db.execute("INSERT INTO slots VALUES (?,?,?,?,?,?,?,'UTC',1,0,?,'Demo',1)",
+                               (str(start), PRACTICE, OFFICE, provider, "West clinic", start, end, start-3600))
+                    start = end
+        db.execute("PRAGMA user_version=1")
+
+    def registered(self, who):
+        with self.connection() as db:
+            return db.execute("SELECT 1 FROM logins WHERE id=?", (who,)).fetchone() is not None
+
+    def verify(self):
+        with self.connection() as db:
+            db.execute("INSERT OR IGNORE INTO logins VALUES ('lea')")
+
+    def principal(self, who):
+        require(who in FAMILIES and self.registered(who))
+        return IDP._verified_subject("fixture-" + who)
+
+    def login(self, who):
+        return ACCESS.session(self.accounts, self.principal(who), self.command, self.connection)
+
+    def intake(self, who):
+        actor = IDP.actor(self.principal(who))
+        with self.connection() as db:
+            return {json.loads(r["form"])["ref"]: r for r in db.execute(
+                "SELECT i.form,i.receipt,i.patient,a.id FROM family_intake i "
+                "LEFT JOIN family_access a ON i.receipt=a.receipt WHERE i.actor=?", (actor,))}
+
+    def available(self, who):
+        current = self.intake(who)
+        return [n.lower() for n in FAMILIES[who] if n.lower() not in current]
+
+    def register(self, who, session, refs):
+        refs = selected(refs, self.available(who))
+        members = [Member(ref, "self" if ref == who else "dependent") for ref in refs]
+        forms = family_forms(members, defaults=Answers(contact="contact-" + who, confirmed=True))
+        session.register_family(PRACTICE, "family-" + "-".join(refs), forms)
+
+    def simulate_review(self, who, stage, refs):
+        # Separate synthetic registry and representation staff. The portal identity
+        # never supplies an actor, patient ID, grant, receipt or evidence string.
+        rows = self.intake(who)
+        pending = [ref for ref, row in rows.items() if row["id"] is None
+                   and (row["patient"] is None) == (stage == "match")]
+        with self.command() as api:
+            for ref in selected(refs, pending):
+                receipt = rows[ref]["receipt"]
+                if stage == "match":
+                    api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
+                            ref, PRACTICE, OFFICE, NAMES[ref])
+                    ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + ref)
+                else:
+                    require(stage == "approve")
+                    ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,
+                                   scheduling=True, expires=clock() + 86400 * 60)
+
+    def search(self, who, session, refs):
+        patients = schedulable(session)
+        refs = selected(refs, patients)
+        active = session.switch(patients[refs[0]].id)
+        visits = tuple(Visit(ref, duration(ref)) for ref in refs)
+        offers = self.booking.search(self.command, self.principal(who), session, active, visits)
+        return active, offers
+
+    def appointments(self, session):
+        patients = schedulable(session)
+        with self.connection() as db:
+            return [r for r in db.execute(
+                "SELECT v.patient,s.starts,s.ends,s.clinician,s.location FROM visits v "
+                "JOIN slots s ON s.id=v.slot WHERE v.state='confirmed' ORDER BY s.starts")
+                    if r["patient"] in patients]
+
+
+def schedulable(session):
+    grants = {g.subject: g for g in session.my_accounts() if g.kind == "patient" and "schedule" in g.operations}
+    return {ref: grants[ref] for ref in NAMES if ref in grants}
+
+
+def select_role(session, kind, site=None):
+    match = next((g for g in session.my_accounts() if g.kind == kind and g.site == site), None)
+    if match is None:
+        raise PermissionError
+    return session.switch(match.id)

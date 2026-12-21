@@ -1,0 +1,245 @@
+"""Server-rendered portal. Single-use forms retain all trusted choices on the host."""
+
+from datetime import datetime, timezone
+from html import escape
+from secrets import token_urlsafe
+
+from practice import FAMILIES, NAMES, SITES, duration, require, schedulable
+from rounds import Planner, request, roster_view
+from weekly import planner_page
+
+
+SCHEDULE_FAMILY = "Schedule family"
+
+
+def checkbox(key, label, checked=False):
+    mark = " checked" if checked else ""
+    return (f'<label><input type="checkbox" name="ref" value="{escape(key)}"{mark}>'
+            f'<span>{escape(label)}</span></label>')
+
+
+def stamp(instant, day=False):
+    return datetime.fromtimestamp(instant, timezone.utc).strftime("%a, %b %-d · %H:%M" if day else "%H:%M")
+
+
+def title(section, heading, detail):
+    return f'<small>{section}</small><h1>{heading}</h1><p>{detail}</p>'
+
+
+def panel(content):
+    return f'<section>{content}</section>'
+
+
+class PortalUI:
+    def __init__(self, practice):
+        self.db = practice
+        self.who = self.session = None
+        self.actions = {}
+        self.offers = ()
+        self.focus = None
+        self.message = ""
+        self.screen = self.login_page
+        self.site = "N1"
+
+    def form(self, label, callback, fields="", style=""):
+        token = token_urlsafe(24)
+        self.actions[token] = callback
+        return (f'<form method="post" action="/" class="{style}">'
+                f'<input type="hidden" name="action" value="{token}">{fields}'
+                f'<button type="submit">{escape(label)}</button></form>')
+
+    def button(self, label, callback, style=""):
+        return self.form(label, lambda refs: callback(), style=style)
+
+    def act(self, token, refs):
+        action = self.actions.get(token)
+        require(action is not None)
+        self.actions.clear()
+        action(refs)
+
+    def navigate(self, screen, message=""):
+        self.offers = ()
+        self.focus = None
+        self.screen = screen
+        self.message = message
+
+    def sign_in(self, who):
+        self.session = self.db.login(who)
+        self.who = who
+        self.navigate(self.accounts)
+
+    def sign_out(self):
+        if self.session:
+            self.session.logout()
+        self.who = self.session = None
+        self.navigate(self.login_page, "Signed out. Your synthetic records are saved.")
+
+    def login_page(self):
+        welcome = title("Cedar Grove · January 2027", "Welcome to your portal",
+                        "Choose a fictional login. No password or personal information is needed.")
+        returning = ('<h2>Maya</h2><p>Register a family, coordinate facility visits and plan rounds '
+                     'with one login.</p>' + self.button("Sign in as Maya", lambda: self.sign_in("maya")))
+        if self.db.registered("lea"):
+            other = ('<h2>Lea</h2><p>Patient and family access only. This household has its own records.</p>'
+                     + self.button("Sign in as Lea", lambda: self.sign_in("lea")))
+        else:
+            other = ('<h2>New here?</h2><p>Create a second household without a practice invitation. '
+                     'Patient access starts after review.</p>'
+                     + self.button("Register", lambda: self.navigate(self.verify), "light"))
+        return welcome + '<div class="grid">' + panel(returning) + panel(other) + '</div>'
+
+    def verify(self):
+        def complete():
+            self.db.verify()
+            self.navigate(self.login_page, "Lea’s demo login is verified. Sign in to add patients.")
+
+        return title("Register", "Create Lea’s login", "Email verification is simulated on this device.") + panel(
+            self.button("Simulate email verification", complete)
+            + self.button("Back to login", lambda: self.navigate(self.login_page), "text"))
+
+    def accounts(self):
+        grants = self.session.my_accounts()
+        patients = schedulable(self.session)
+        outstanding = sum(r["id"] is None for r in self.db.intake(self.who).values())
+        content = title(f"Welcome, {NAMES[self.who]}", "My Accounts", "Choose how you want to use the portal today.")
+        family = f'<small>Family</small><h2>{len(patients)} connected patients</h2>'
+        if outstanding:
+            family += f'<p>{outstanding} awaiting practice review</p>'
+        for ref in patients:
+            label = NAMES[ref] + (" · Self" if ref == self.who else " · Dependent")
+            family += self.button(label, lambda r=ref: self.family(r), "link")
+        if patients:
+            family += self.button(SCHEDULE_FAMILY, lambda: self.family())
+        family += self.button("Review registrations" if outstanding else "Add Login",
+                              lambda: self.navigate(self.intake), "light" if patients else "")
+        work = ""
+        if any(g.kind == "staff" for g in grants):
+            work += panel('<small>Staff · Cedar Grove</small><h2>Provider schedule</h2>'
+                          '<p>Review prior visits and plan Monday and Wednesday rounds.</p>'
+                          + self.button("Plan rounds", lambda: self.navigate(self.planner)))
+        facilities = [g.site for g in grants if g.kind == "facility"]
+        if facilities:
+            work += panel('<small>Facilities</small><h2>Resident rosters</h2>' + "".join(
+                self.button(SITES[s], lambda site=s: self.facility(site), "link") for s in facilities))
+        return content + '<div class="grid"><div>' + panel(family) + self.visits() + '</div><div>' + work + '</div></div>'
+
+    def intake(self):
+        content = title("Add Login · New patients", "Register family",
+                        "Choose any family members. Each person gets a separate registration and access review.")
+        entries = self.db.intake(self.who)
+        for stage, caption, label in [
+                ("match", "Submitted · awaiting registry match", "Simulate registry match"),
+                ("approve", "Matched · awaiting representation review", "Simulate practice approval")]:
+            pending = [ref for ref, row in entries.items() if row["id"] is None
+                       and (row["patient"] is None) == (stage == "match")]
+            if pending:
+                fields = "".join(checkbox(r, NAMES[r], True) for r in pending)
+                content += panel(f'<h2>{caption}</h2><p>Demo only · Act as a separate practice reviewer.</p>'
+                                 + self.form(label, lambda refs, st=stage: self.review(st, refs), fields))
+        available = self.db.available(self.who)
+        if available:
+            fields = "".join(checkbox(r, NAMES[r] + (" · Self" if r == self.who else " · Child"), True)
+                             for r in available)
+            content += panel('<h2>New patients</h2><p>Use the household’s fictional contact for everyone selected.</p>'
+                             + self.form("Register selected", self.register, fields))
+        patients = schedulable(self.session)
+        if patients:
+            names = ", ".join(NAMES[r] for r in patients)
+            content += panel(f'<h2>Scheduling available</h2><p>{names}</p>'
+                             + self.button(SCHEDULE_FAMILY, lambda: self.family()))
+        return content
+
+    def register(self, refs):
+        self.db.register(self.who, self.session, refs)
+        self.message = "Registration received. Practice review is still required."
+
+    def review(self, stage, refs):
+        self.db.simulate_review(self.who, stage, refs)
+        self.message = ("Registry records matched. Access still requires approval." if stage == "match"
+                        else "Access approved for the selected family members.")
+
+    def visits(self):
+        rows = self.db.appointments(self.session)
+        if not rows:
+            return ""
+        return panel('<h2>Confirmed appointments</h2>' + "".join(
+            f'<article><b>{NAMES[r["patient"]]} · {r["clinician"]}</b>'
+            f'<div>{stamp(r["starts"], True)}–{stamp(r["ends"])} UTC · {r["location"]}</div></article>'
+            for r in rows))
+
+    def family(self, ref=None):
+        self.navigate(self.calendar)
+        self.focus = ref
+
+    def find(self, refs):
+        self.active, self.offers = self.db.search(self.who, self.session, refs)
+        self.focus = set(refs)
+        if not self.offers:
+            self.message = "No matching consecutive visits remain. Try a smaller group."
+
+    def confirm(self, offer, request_id):
+        visits = self.db.booking.confirm(self.db.command, self.db.principal(self.who), self.session,
+                                         self.active, request_id, offer.choices)
+        self.navigate(self.accounts, f"Confirmed {len(visits)} individual appointments on one calendar.")
+
+    def calendar(self):
+        content = title("Family calendar", SCHEDULE_FAMILY,
+                        "Find consecutive visits with one provider on the same day. Times are in UTC.")
+        fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
+                         for r in schedulable(self.session))
+        content += panel(self.form("Find appointments", self.find, fields))
+        if self.offers:
+            content += '<h2>Available blocks</h2><p>Choose one block. Availability is checked again when you confirm.</p>'
+            content += '<div class="grid">'
+            for offer in self.offers:
+                start = offer.starts
+                itinerary = []
+                for choice in offer.choices:
+                    itinerary.append(f"{stamp(start)} {NAMES[choice.patient]}")
+                    start += duration(choice.patient) * 60
+                detail = (f'<h3>{stamp(offer.starts, True)}–{stamp(offer.ends)}</h3>'
+                          f'<b>{offer.clinician} · {offer.location}</b><p>{" · ".join(itinerary)}</p>')
+                content += panel(detail + self.button("Confirm appointments",
+                                                       lambda o=offer, key=token_urlsafe(24): self.confirm(o, key)))
+            content += '</div>'
+        return content + self.visits()
+
+    def facility(self, site):
+        self.navigate(self.roster)
+        self.site = site
+
+    def roster(self):
+        rows = roster_view(self.db, self.session, self.site)
+        minutes = sum(m for _, m, waiting in rows if waiting)
+        content = title("Facility · Resident roster", SITES[self.site],
+                        "Request visits without choosing a date or provider. The practice will review capacity.")
+        queued = "".join(f'<article>Resident {r} · {m} min</article>' for r, m, waiting in rows if waiting)
+        fields = "".join(checkbox(r, f"Resident {r} · {m} min") for r, m, waiting in rows if not waiting)
+        if fields:
+            content += panel('<h2>Available residents</h2>' + self.form("Add to rounds", self.request, fields))
+        return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
+                               '<p>Pending practice scheduling</p>')
+
+    def request(self, refs):
+        request(self.db, self.session, self.site, refs)
+        self.message = "The practice can now see the selected residents in its rounds demand."
+
+    def planner(self):
+        return planner_page(self, Planner(self.db, self.session))
+
+    def render(self):
+        self.actions.clear()
+        body = self.screen()
+        nav = ""
+        if self.session:
+            nav = self.button("My Accounts", lambda: self.navigate(self.accounts), "text")
+            nav += self.button("Sign out", self.sign_out, "text")
+        message = f'<div role="status">{escape(self.message)}</div>' if self.message else ""
+        self.message = ""
+        return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<title>openPractice · Persistent portal demo</title><link rel="stylesheet" href="/style.css">'
+                '</head><body><header><nav><strong><i>+</i> openPractice</strong>' + nav + '</nav></header>'
+                '<main><div class="banner">v0.3.0 · Isolated demo · Synthetic data only · Changes are saved</div>'
+                + message + body + '</main><footer>Cedar Grove · Fictional dates and identities · '
+                'No external messages or live bookings</footer></body></html>')

@@ -1,0 +1,29 @@
+# openPractice v0.3.0 local portal
+
+This opt-in UI runs the synthetic SQL portal and the reviewed rounds adapters together. It is separate from the Flutter client and the in-memory `apps/rounds_lab` examples. Use one local process on loopback with a private data directory. The logins, registry matches, independent representation reviews, clinic offers and prior rounds are fictional. Anyone with access to this demo can select these personas. Never use actual records, credentials or external delivery.
+
+## Run locally
+
+From the code root with the project's Python dependencies installed, choose a new private folder outside the checkout. For example, in a Linux shell, run
+
+```sh
+data="$(mktemp -d)"
+printf '%s\n' "$data"
+PYTHONPATH=src python3 -B apps/portal_demo/server.py --data "$data"
+```
+
+Open [the local portal](http://127.0.0.1:8030/). Save the printed directory and pass that same path again to reopen the data. Use a different empty folder for another rehearsal. The optional `--container` switch is only for a private internal network behind a loopback proxy.
+
+The app uses one SQLite file per directory. It preserves synthetic login registration, intake, representation grants, confirmed visits, demand, reviewed measurements and proposal decisions. Temporary sessions and unconfirmed offers end on restart. The fixed provider, staff and facility assignments are reloaded from the fixtures. The synthetic clock is Monday, January 4, 2027 UTC.
+
+## Exercise the integrations
+
+1. Sign in as Maya. Choose **Add Login**, register all four patients or a subset, then simulate a registry match. Only a separate simulated practice approval enables scheduling. Select **My Accounts** to see the approved patients. Use **Register** from the login screen for Lea’s independent household with no staff or facility access.
+2. Choose **Schedule family** and **Find appointments**. Review a block and confirm it. Four visits take 90 minutes. The server verifies availability again and confirms the whole group together. Each family has its own appointment list. For a conflict, have both households search in separate browser profiles before either confirms.
+3. Open **Willow Court**, select residents and use **Add to rounds**. Return to **My Accounts**, choose **Plan rounds** and **Rebalance week**. Confirm all three prior Willow Court closeouts to update estimates. Compare again and approve or decline. This runs the Monday job on demand. Approval saves a staff preference and leaves confirmed calendars alone.
+
+The demo uses local offer rows and the owner's transaction boundary. It does not contact a live identity provider, Frappe site, EHR, CRM, email service or calendar. No scheduled background jobs run.
+
+## Checks
+
+Run `PYTHONPATH=src python3 -B -m unittest discover -s apps/portal_demo`. The Playwright exercise requires Chromium at `/usr/bin/chromium` and **changes the demo data**. Use only a fresh, disposable instance. Set `DEMO` to its base URL. Run `python3 apps/portal_demo/browser_check.py exercise`, restart the host with the same data directory and run `python3 apps/portal_demo/browser_check.py persisted`.

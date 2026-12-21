@@ -1,0 +1,137 @@
+"""Transactional confirmation of server-selected consecutive portal offers.
+
+The trusted host owns the account store, practice, office and command scope.
+No HTTP route. Install the receipt table only in an isolated synthetic site.
+Existing Session Desk publication and capacity rules still apply per visit.
+"""
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from hashlib import sha256
+import json
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .accounts import PortalSession, _references
+from .workflows import Held, SlotTaken, current_reservation, digest, opaque, require
+
+
+@dataclass(frozen=True, repr=False)
+class Choice:
+    patient: str
+    grant: str
+    slot: str
+    revision: int
+
+    def __post_init__(self):
+        _references(self.patient, self.grant, self.slot)
+        require(type(self.revision) is int and self.revision > 0)
+
+
+def _day(offer):
+    try:
+        zone = ZoneInfo(offer["zone"])
+        start, end = (datetime.fromtimestamp(offer[key], zone) for key in ("starts", "ends"))
+    except (OverflowError, OSError, TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+        raise Held() from exc
+    require(start.utcoffset() == end.utcoffset())
+    require(start.date() == end.date() or end.time() == datetime.min.time()
+            and end.date().toordinal() == start.date().toordinal() + 1)
+    return start.date()
+
+
+def _resource(api, offer):
+    if api.schedule is None:
+        return offer["clinician"], offer["location"]
+    # Never group installed slots by matching display labels.
+    publication = api.schedule.publications.get(offer["id"])
+    require(publication is not None)
+    return publication.provider_id, publication.location_id, publication.mode
+
+
+class FamilyBooking:
+    def __init__(self, accounts, practice, office):
+        _references(practice, office)
+        self.accounts, self.practice, self.office = accounts, practice, office
+
+    @staticmethod
+    def install(db):
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS family_bookings(
+                practice TEXT NOT NULL, actor TEXT NOT NULL, request TEXT NOT NULL,
+                intent TEXT NOT NULL, group_id TEXT NOT NULL UNIQUE, visits TEXT NOT NULL,
+                PRIMARY KEY(practice, actor, request)
+            )
+        """)
+
+    def _authorize(self, actor, session, selection, choices):
+        require(isinstance(session, PortalSession) and session._store is self.accounts and session._actor == actor)
+        current = session.require(selection, "schedule")
+        require(current.kind == "patient" and current.practice == self.practice)
+        grants = session.require_patients(self.practice, [c.patient for c in choices], "schedule", selection=selection)
+        require(all(g.id == c.grant for g, c in zip(grants, choices)))
+        return current.id
+
+    def _patients(self, api, choices):
+        patients = [api.patient(c.patient) for c in choices]
+        require(all((p["practice"], p["office"]) == (self.practice, self.office) for p in patients))
+        return patients
+
+    def _place(self, api, actor, patients, choices):
+        group = opaque()
+        resource = previous_end = None
+        visits = []
+        for patient, choice in zip(patients, choices):
+            offers = api._published(patient, choice.slot)
+            if len(offers) != 1 or offers[0]["revision"] != choice.revision:
+                raise SlotTaken()
+            offer = offers[0]
+            identity = (_resource(api, offer), offer["zone"], _day(offer))
+            if resource is not None:
+                require(identity == resource and offer["starts"] == previous_end)
+            resource, previous_end = identity, offer["ends"]
+            # _reserve rechecks the individual offer under the owner's lock,
+            # writes the same calendar and history as an individual booking.
+            outcome, thread = api._reserve(patient, digest(group), choice.slot, "", 0, actor, "", choice.revision)
+            require(outcome == "confirmed")
+            visits.append(thread)
+        return group, tuple(visits)
+
+    def confirm(self, command, principal, session, selection, key, choices):
+        """Commit as a group, then check delivery using a fresh owner transaction.
+
+        The host supplies a reusable command factory. A delivery failure never
+        reverses the group. Reconcile with the original request key on retry.
+        """
+        _references(key, selection)
+        require(type(choices) is tuple and choices and all(type(c) is Choice for c in choices))
+        require(len({c.patient for c in choices}) == len(choices))
+        with command() as api:
+            actor = api.identity_key(principal)
+            selected = self._authorize(actor, session, selection, choices)
+            intent = json.dumps([self.office, selected, [asdict(c) for c in choices]], sort_keys=True)
+            fingerprint = sha256(intent.encode()).hexdigest()
+            patients = self._patients(api, choices)
+            scope = self.practice, actor, digest(key)
+            receipt = api.sql("SELECT intent,visits FROM family_bookings "
+                              "WHERE practice=? AND actor=? AND request=?", *scope).fetchone()
+            if receipt is None:
+                group, visits = self._place(api, actor, patients, choices)
+                api.sql("INSERT INTO family_bookings VALUES(?,?,?,?,?,?)",
+                        *scope, fingerprint, group, json.dumps(visits))
+            else:
+                require(receipt["intent"] == fingerprint)
+                visits = tuple(json.loads(receipt["visits"]))
+            self._authorize(actor, session, selection, choices)
+
+        # Both first delivery and replay must use current registry scope. A
+        # transfer can invalidate a visit without changing the session grants.
+        with command() as api:
+            require(api.identity_key(principal) == actor)
+            self._authorize(actor, session, selection, choices)
+            self._patients(api, choices)
+            require(len(visits) == len(choices))
+            for choice, thread in zip(choices, visits):
+                visit = api._visit(choice.patient, thread)
+                require(current_reservation(visit, choice.slot, 1, choice.revision))
+        self._authorize(actor, session, selection, choices)
+        return visits

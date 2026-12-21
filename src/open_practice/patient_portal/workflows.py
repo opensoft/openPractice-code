@@ -185,6 +185,12 @@ def digest(value):
     return sha256(value.encode()).hexdigest()
 
 
+def current_reservation(visit, slot, version, revision):
+    """A replay may return only the originally confirmed, still eligible occurrence."""
+    return (visit["eligible"] and visit["state"] == "confirmed" and visit["id"] == slot
+            and visit["version"] == version and (revision is None or visit["revision"] == revision))
+
+
 class Portal:
     """One connection per request. Identity and delivery adapters are server-owned."""
 
@@ -493,13 +499,16 @@ class Portal:
     def _published(self, p, slot=None):
         # Installed publications identify providers through the native roster.
         # Only the standalone fixture uses a clinician label as its local key.
+        # Keep the exact-slot lookup indexable during grouped confirmations.
+        target = "" if slot is None else "AND s.id=? "
+        params = () if slot is None else (slot,)
         return self.sql(
             "SELECT s.* FROM slots s WHERE s.practice=? AND s.office=? AND s.enabled=1 "
-            "AND s.starts>? AND s.cutoff>? AND s.ends>s.starts AND (? IS NULL OR s.id=?) "
+            f"AND s.starts>? AND s.cutoff>? AND s.ends>s.starts {target}"
             "AND (?=1 OR EXISTS(SELECT 1 FROM clinicians c WHERE c.practice=s.practice "
             "AND c.clinician=s.clinician AND c.enabled=1 AND c.human=1 AND c.designated=1)) "
             "ORDER BY s.starts,s.id",
-            p["practice"], p["office"], self.now, self.now, slot, slot, int(self.schedule is not None),
+            p["practice"], p["office"], self.now, self.now, *params, int(self.schedule is not None),
         ).fetchall()
 
     def _offering(self, p, slot, exclude, *, override=False):
@@ -578,9 +587,7 @@ class Portal:
         result = self._retry(patient, nonce, action)
         if result:
             current = self._visit(patient, result[1])
-            if (not current["eligible"] or current["state"] != "confirmed" or current["id"] != slot
-                    or current["version"] != (version + 1 if thread else 1)
-                    or (target_revision is not None and current["revision"] != target_revision)):
+            if not current_reservation(current, slot, version + 1 if thread else 1, target_revision):
                 return "changed", result[1]
             return result
         previous = self._visit(patient, thread) if thread else None

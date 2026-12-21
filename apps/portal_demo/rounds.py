@@ -81,6 +81,8 @@ class Planner:
         self.store = ReviewedTimings(practice.path, PRACTICE, authorize=self.authorize)
 
     def check(self, operation):
+        if self.session._store is not self.practice.accounts:
+            raise PermissionError("Select a staff account in this practice.")
         grant = self.session.require(self.selection, operation)
         return grant.kind == "staff" and grant.subject == STAFF and grant.practice == PRACTICE
 

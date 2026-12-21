@@ -8,6 +8,7 @@ from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
+from series import weekly_preview
 from weekly_requests import PENDING
 
 
@@ -91,6 +92,29 @@ class WeeklyRequestTests(TestCase):
         current = self.form()
         self.assertEqual(list(current.draft.residents), self.refs)
         self.assertFalse(current.weekly)
+
+    def test_same_visit_fits_at_exact_admission_and_membership_end(self):
+        self.form().apply(self.ui, ["N1-2"], save=True)
+        end = NOW + timedelta(days=14, hours=1, minutes=15)
+        periods = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-2",))
+        self.practice.roster.discharge("ending", periods["N1-2"], at=end)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="temporary", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=end)
+        form = RosterForm(self.practice, session, "N1")
+        self.assertIn("Mon Jan 04, Mon Jan 11, Mon Jan 18 · Fits approved capacity.", " ".join(weekly_preview(form)))
+        form.apply(self.ui, ["N1-2"], save=False, weekday=0)
+        self.assertEqual(len(RosterForm(self.practice, session, "N1").weekly), 3)
+        self.assertEqual(len(self.form().weekly), 3)
+
+    def test_another_store_with_the_same_role_cannot_access_the_review_queue(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        with TemporaryDirectory() as folder:
+            unrelated = Practice(folder)
+            with self.assertRaises(PermissionError):
+                Planner(self.practice, unrelated.login("maya")).weekly_requests()
 
     def test_changes_of_role_or_resident_service_are_rechecked(self):
         form = self.form()

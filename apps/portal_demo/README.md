@@ -22,6 +22,12 @@ The app uses one SQLite file per directory. It preserves synthetic login registr
 2. Choose **Schedule family** and **Find appointments**. Review a block and confirm it. Four visits take 90 minutes. The server verifies availability again and confirms the whole group together. Each family has its own appointment list. For a conflict, have both households search in separate browser profiles before either confirms.
 3. Open **Willow Court**, select residents and use **Add to rounds**. Return to **My Accounts**, choose **Plan rounds** and **Rebalance week**. In either demo, confirm all three prior Willow Court closeouts to learn 12 minutes to the facility and 18 minutes back, plus setup and resident time. Closeouts without a reviewed return keep the fallback. Use a fresh demo directory for three complete measurements. Compare again and approve or decline. This runs the Monday job on demand. Approval saves a staff preference and leaves confirmed calendars alone.
 
+### Request weekly rounds
+
+On a facility roster select one or more available residents, then choose **Save draft**. Review the Monday and Friday examples. **Submit saved draft** requests a single visit for each resident. **Request 3 Mondays** and **Request 3 on-demand Fridays** send all three dates for each resident to practice review, including visits that exceed the example window.
+
+Sign in again to see the dated requests on the roster and in **Plan rounds**. These requests stay separate from undated demand in Rebalance. They do not reserve time or confirm Friday coverage.
+
 The demo uses local offer rows and the owner's transaction boundary. It does not contact a live identity provider, Frappe site, EHR, CRM, email service or calendar. No scheduled background jobs run.
 
 ## Checks

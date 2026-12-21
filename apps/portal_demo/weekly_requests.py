@@ -18,9 +18,10 @@ def weekly_pattern(today, weekday):
     return Pattern(today, (weekday,), count=3)
 
 
-def _covered(period, day, expires=None):
+def _covered(period, day, minutes, expires=None):
+    """A request needs room for the visit, without reserving a specific start."""
     start = datetime.combine(day, time(9), timezone.utc)
-    end = start + timedelta(minutes=30)
+    end = start + timedelta(minutes=minutes)
     return (period.contains(start) and (period.end is None or end <= period.end)
             and (expires is None or end <= expires))
 
@@ -67,7 +68,7 @@ class DemoRequests(FacilityRequests):
             if expected.get(ref) != need.minutes:
                 raise DurationChanged("Review current visit lengths.")
             for day in dates:
-                require(_covered(period, day, grant.expires_at))
+                require(_covered(period, day, need.minutes, grant.expires_at))
                 entries.append((*scope, ref, period.start.isoformat(), day.isoformat(), need.minutes,
                                 draft.revision, session._actor, grant.id, now.isoformat()))
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
@@ -85,7 +86,7 @@ class DemoRequests(FacilityRequests):
             session.require(selection, "coordinate")
             self._check(session, selection, grant, periods)
 
-    def _pending(self, scope, periods):
+    def _pending(self, scope, periods, expires=None):
         with closing(sqlite3.connect(self.database)) as db:
             rows = db.execute("SELECT resident,admission,day,minutes FROM weekly_requests "
                               "WHERE practice=? AND organization=? AND site=? ORDER BY day,resident", scope)
@@ -93,7 +94,7 @@ class DemoRequests(FacilityRequests):
             for ref, admission, value, minutes in rows:
                 period = periods.get(ref)
                 day = date.fromisoformat(value)
-                if period and period.start.isoformat() == admission and _covered(period, day):
+                if period and period.start.isoformat() == admission and _covered(period, day, minutes, expires):
                     result.append(Occurrence(ref, day, minutes))
             return tuple(result)
 
@@ -101,7 +102,7 @@ class DemoRequests(FacilityRequests):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
         periods = self._periods(grant, self.roster.residents(session, selection))
-        rows = self._pending((grant.practice, grant.subject, grant.site), periods)
+        rows = self._pending((grant.practice, grant.subject, grant.site), periods, grant.expires_at)
         self._check(session, selection, grant, periods)
         session.require(selection, "coordinate")
         return rows

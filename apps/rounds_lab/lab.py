@@ -253,6 +253,10 @@ class Lab:
     def active_estimates(self):
         return self.estimates if self.use_history else {}
 
+    def route_requests(self, site):
+        # The undated route example cannot dispatch a dated clinician request.
+        return tuple(n for n in self.requests(site) if n.day is None and n.provider is None)
+
     def routes(self, *, learned=None):
         self.access("staff")
         if learned is None:
@@ -263,7 +267,7 @@ class Lab:
         counts = {}
         visits = []
         for site in SITES:
-            for need in self.requests(site):
+            for need in self.route_requests(site):
                 number = counts[need.patient] = counts.get(need.patient, 0) + 1
                 label = need.patient if number == 1 else f"{need.patient} · request {number}"
                 minutes = forecast_duration(need, forecasts)

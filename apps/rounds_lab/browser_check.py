@@ -551,9 +551,17 @@ def exercise(page, url):
     click("Confirm closeout")
     visible("Monday round closed")
     visible("Billing holds preserved")
+    follow_up = "Request follow-up for A4 · Mon Feb 08"
+    pending = "Pending · Mon Feb 08 · 15 min"
+    fits()
+    click(follow_up)
+    visible(pending)
+    expect(page.get_by_role("button", name=follow_up)).to_have_count(0)
     fits()
     click(MY_ACCOUNTS)
     click(WILLOW)
+    visible(pending)
+    expect(page.get_by_text("Follow-up requests", exact=True)).to_have_count(0)
     expect(page.get_by_text("Next in series · Wed Jan 13, 09:30", exact=True)).to_have_count(1)
     click(ROUND_CALENDAR)
     visible("Resident A1 · Needs scheduling")

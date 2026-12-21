@@ -216,7 +216,8 @@ def _resident_row(default, needs, booked):
     row = line(name, f"Booked · {booked.start:%a %b %d, %H:%M}") if booked else ""
     for index, need in enumerate(needs, 1):
         duration = f"{need.minutes} min" if need.minutes else "Estimate pending"
-        row += line(name, f"Request {index} · {duration}")
+        status = f"Pending · {need.day:%a %b %d}" if need.day else f"Request {index}"
+        row += line(name, f"{status} · {duration}")
     if booked or any((n.reference, n.day) == (default.reference, default.day) for n in needs):
         return row, False
     duration = f"{default.minutes} min" if default.minutes else "Estimate pending"
@@ -318,7 +319,7 @@ def planner(lab):
                   if old else "Previous order exceeds the window.")
     stops = ""
     for index, stop in enumerate(plan.stops, 1):
-        total = len(lab.requests(stop.site))
+        total = len(lab.route_requests(stop.site))
         stops += line(f"{index} · {SITES[stop.site]}",
                       f"{len(stop.scheduled)} of {total} · {stop.patient_minutes} min")
     pending = "".join(line(f"Resident {p}", result.reasons[p]) for p in plan.pending)

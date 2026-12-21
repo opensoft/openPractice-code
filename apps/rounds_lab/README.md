@@ -94,6 +94,14 @@ The facility reviews one missed visit at a time. The example uses the earliest l
 
 The queue and assignments exist only in this walkthrough. A changed roster requires practice reconciliation before the round can close. Contact durations are simulated and never become training observations, clinical records, payroll entries or claims.
 
+## Request a follow-up after a completed visit
+
+1. Close Monday’s round as above with A1 missed and A4 seen. Dr. Lee can request a follow-up for A4 with or without completing the separate documentation step.
+2. Choose **Request follow-up for A4 · Mon Feb 08**. The example uses the original 15 minutes with Dr. Lee and requires two calendar days between visits. It checks the published time left after travel, overhead, buffer and other bookings. If no date fits, review the schedule later.
+3. Switch through **My Accounts** to **Willow Court**. A4 has a **Pending** request for February 8. The roster includes those 15 minutes once. The visit has no reserved time. A new recurring checkup for A4 on that date needs review. A1 can still take an available slot through the separate missed-visit flow.
+
+The request needs an active admission and the assigned clinician’s scheduling and rounds permissions. It leaves the closed round, documentation and billing holds intact. The undated route preview excludes dated requests. This exercise stops at demand intake. It sends no message and creates no appointment, chart entry or charge.
+
 ## Try a different enrollment, visit pattern or weekly plan
 
 - On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.

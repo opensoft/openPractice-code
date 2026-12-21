@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from threading import Barrier
 from unittest import TestCase
 
@@ -405,6 +405,175 @@ class FamilyTests(TestCase):
         block, = self.choices()
         with self.assertRaises(ValueError):
             self.schedule.confirm("parent", block, " ")
+
+
+class FollowUpTests(TestCase):
+    def setUp(self):
+        self.admitted = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self.current = self.admitted
+        self.staff = {"clinician", "other"}
+        self.need = Need("r1", "follow-up-1", 15, WED, "doc")
+        self.schedule = GroupSchedule(
+            "practice", windows=lambda: self.fail("Follow-ups must not read a calendar."),
+            authorize=lambda actor, site, patient: actor in self.staff,
+            service_start=lambda site, patient: self.current,
+        )
+
+    def request(self, need, *, actor="clinician", site="east", authorize=lambda: True):
+        return self.schedule.request_follow_up(actor, site, need, service_start=self.admitted, authorize=authorize)
+
+    def test_dated_follow_up_retries_once_without_disturbing_other_requests(self):
+        prior = (Need("r1", "checkup"), Need("r1", "therapy", 20, FRI), Need("r2", "review", 30, WED))
+        self.schedule.add_to_rounds("other", "east", prior)
+        saved = self.request(self.need)
+        self.assertEqual(saved, self.need)
+        self.assertIs(self.request(replace(self.need), actor="other"), saved)
+        self.assertEqual(self.schedule.demand("other", "east"), (*prior, self.need))
+        self.assertEqual(self.request(self.need, site="west"), self.need)
+        self.assertEqual(self.schedule.demand("other", "west"), (self.need,))
+
+    def test_spacing_and_clinician_are_checked_before_insertion(self):
+        def request(min_days, authorize):
+            self.schedule.request_follow_up("clinician", "east", self.need, service_start=self.admitted,
+                                            authorize=authorize, min_days=min_days)
+
+        for invalid in (0, True, -1):
+            with self.assertRaises(ValueError):
+                request(invalid, lambda: True)
+        answers = iter((True, False))
+        with self.assertRaises(PermissionError):
+            request(2, lambda: next(answers))
+        self.assertEqual(self.schedule.demand("other", "east"), ())
+
+    def test_changed_source_terms_or_competing_date_leave_the_queue_unchanged(self):
+        self.request(self.need)
+        for change in ({"day": FRI}, {"minutes": 20}, {"provider": "other"}, {"reference": "follow-up-2"}):
+            altered = replace(self.need, **change)
+            with self.assertRaises(ValueError):
+                self.request(altered)
+        self.assertEqual(self.schedule.demand("other", "east"), (self.need,))
+        other = replace(self.need, reference="follow-up-2", day=FRI)
+        self.assertEqual(self.request(other), other)
+
+    def test_preexisting_dated_request_blocks_follow_up_even_without_an_estimate(self):
+        existing = Need("r1", "review", day=WED)
+        self.schedule.add_to_rounds("other", "east", [existing])
+        with self.assertRaises(ValueError):
+            self.request(self.need)
+        self.assertEqual(self.schedule.demand("other", "east"), (existing,))
+
+    def test_a_follow_up_neither_changes_a_booked_visit_nor_reserves_the_requested_date(self):
+        self.schedule = GroupSchedule(
+            "practice", windows=lambda: [Window(day, "east", "doc", 540, 555) for day in (MON, WED)],
+            authorize=lambda actor, site, patient: actor in self.staff,
+            service_start=lambda site, patient: self.current,
+        )
+        visit = [Visit("r1", 15)]
+        monday, wednesday = self.schedule.family_options("other", "east", visit)
+        booked, = self.schedule.confirm("other", monday, "visit")
+        saved = self.request(self.need)
+        self.assertEqual(self.schedule.current_appointment("other", booked.reference), booked)
+        with self.assertRaises(PermissionError):
+            self.schedule.current_appointment("former", booked.reference)
+        self.assertEqual(self.schedule.family_options("other", "east", visit), (wednesday,))
+        extra = Need("r1", "other-request", 15, WED)
+        self.assertEqual(self.schedule.add_to_rounds("other", "east", [extra]), (saved, extra))
+        self.assertIs(self.request(self.need), saved)
+
+    def test_date_duration_and_verified_active_admission_are_required(self):
+        for invalid in (None, replace(self.need, minutes=None), replace(self.need, day=None)):
+            with self.assertRaises(ValueError):
+                self.request(invalid)
+        unscoped = GroupSchedule("practice", windows=lambda: (), authorize=lambda *args: True)
+        with self.assertRaises(PermissionError):
+            unscoped.request_follow_up("clinician", "east", self.need, service_start=self.admitted,
+                                      authorize=lambda: True)
+        self.current = None
+        with self.assertRaises(PermissionError):
+            self.schedule.request_follow_up("clinician", "east", self.need, service_start=None,
+                                           authorize=lambda: True)
+        self.current = self.admitted
+        self.assertEqual(self.schedule.demand("other", "east"), ())
+
+    def test_retries_recheck_clinician_scheduling_and_exact_admission(self):
+        with self.assertRaises(PermissionError):
+            self.request(self.need, authorize=lambda: 1)
+        self.assertEqual(self.schedule.demand("other", "east"), ())
+        self.request(self.need)
+        with self.assertRaises(PermissionError):
+            self.request(self.need, authorize=lambda: False)
+        self.staff.remove("clinician")
+        with self.assertRaises(PermissionError):
+            self.request(self.need)
+        self.current = datetime(2027, 1, 3, tzinfo=timezone.utc)
+        with self.assertRaises(PermissionError):
+            self.request(self.need, actor="other")
+        self.assertEqual(self.schedule.demand("other", "east"), ())
+        changed = replace(self.need, day=FRI)
+        self.schedule.request_follow_up("other", "east", changed, service_start=self.current,
+                                        authorize=lambda: True)
+        self.assertEqual(self.schedule.demand("other", "east"), (changed,))
+
+    def test_revocation_or_transfer_during_clinician_lookup_aborts_even_a_retry(self):
+        def revoke():
+            self.staff.discard("clinician")
+            return True
+
+        def transfer():
+            self.current = None
+            return True
+
+        for callback in (revoke, transfer):
+            with self.assertRaises(PermissionError):
+                self.request(self.need, authorize=callback)
+            self.staff.add("clinician")
+            self.current = self.admitted
+            self.assertEqual(self.schedule.demand("other", "east"), ())
+        self.request(self.need)
+        with self.assertRaises(PermissionError):
+            self.request(self.need, authorize=transfer)
+        self.current = self.admitted
+        self.assertEqual(self.schedule.demand("other", "east"), (self.need,))
+
+    def test_late_loss_of_access_during_second_clinician_check_blocks_new_and_retry(self):
+        for retry in (False, True):
+            if retry:
+                self.request(self.need)
+            for change in ("assignment", "admission"):
+                calls = 0
+
+                def update():
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        if change == "assignment":
+                            self.staff.remove("clinician")
+                        else:
+                            self.current = None
+                    return True
+
+                with self.assertRaises(PermissionError):
+                    self.request(self.need, authorize=update)
+                self.staff.add("clinician")
+                self.current = self.admitted
+                self.assertEqual(self.schedule.demand("other", "east"), (self.need,) if retry else ())
+
+    def test_simultaneous_identical_and_competing_requests_have_one_queue_entry(self):
+        competing = replace(self.need, reference="follow-up-2")
+        barrier = Barrier(3)
+
+        def submit(need):
+            barrier.wait(timeout=5)
+            try:
+                return self.request(need)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first, retry, other = pool.map(submit, (self.need, self.need, competing))
+        self.assertEqual(first, retry)
+        self.assertNotEqual(first is None, other is None)
+        self.assertEqual(self.schedule.demand("other", "east"), (first or other,))
 
 
 class RoundsTests(TestCase):

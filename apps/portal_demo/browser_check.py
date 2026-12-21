@@ -143,6 +143,9 @@ def exercise(browser, url):
     click(family, "Request 3 on-demand Fridays")
     see(family, "Weekly requests awaiting review")
     see(family, "Fri Jan 22 · Resident N1-4 · 22 min · On-demand")
+    click(family, "Withdraw N1-4 · Jan 15")
+    see(family, "Request withdrawn for N1-4 on Jan 15.")
+    assert "Fri Jan 15 · Resident N1-4" not in family.locator("body").inner_text()
     click(family, SIGN_OUT)
     print("PASS roster, closeouts, refreshed estimates, superseded and approved proposal", flush=True)
 
@@ -157,6 +160,8 @@ def persisted(browser, url):
         see(page, name + " · Dr. Aspen")
     click(page, WILLOW_COURT)
     see(page, "66 patient minutes")
+    assert "Fri Jan 15 · Resident N1-4" not in page.locator("body").inner_text()
+    see(page, "Fri Jan 22 · Resident N1-4")
     click(page, MY_ACCOUNTS)
     click(page, PLAN_ROUNDS)
     see(page, "50 minutes of driving saved")

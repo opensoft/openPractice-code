@@ -310,6 +310,10 @@ class PortalUI:
         self.navigate(self.roster)
         self.site = site
 
+    def withdraw_request(self, form, row):
+        form.queue.withdraw_weekly(form.session, form.selection, row)
+        self.message = f"Request withdrawn for {row.resident} on {row.day:%b %d}. Other dates are unchanged."
+
     def roster(self):
         form = RosterForm(self.db, self.session, self.site)
         rows = form.rows
@@ -330,7 +334,9 @@ class PortalUI:
             content += panel(f"<h2>{WEEKLY}</h2>" + "".join(f"<p>{escape(line)}</p>" for line in lines))
         if form.weekly:
             content += panel(f"<h2>{PENDING}</h2>" + "".join(
-                f"<p>{escape(row.label())}</p>" for row in form.weekly))
+                f"<p>{escape(row.label())}</p>"
+                + self.button(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r), "light")
+                for row in form.weekly))
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
                                '<p>Pending practice scheduling</p>')
 

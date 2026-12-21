@@ -65,5 +65,16 @@ def scheduled_review():
         if type(target) is not ReviewTarget or target.job.board.practice in practices:
             raise ValueError("Use one review target per practice.")
         practices.add(target.job.board.practice)
+    # This is a dedicated scheduler transaction. A later failure must not
+    # roll back another site's inbox or prevent independent practices running.
+    failure = None
     for target in targets:
-        target.run(now)
+        try:
+            target.run(now)
+            frappe.db.commit()
+        except Exception as error:
+            frappe.db.rollback()
+            if failure is None:
+                failure = error
+    if failure is not None:
+        raise failure

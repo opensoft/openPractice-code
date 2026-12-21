@@ -40,12 +40,13 @@ class RebalanceReviewTests(TestCase):
         self.reads.append((practice, week))
         return self.inputs
 
-    def run_timer(self, *, flag=1, day=MONDAY, actor=STAFF, app="host", duplicate=False):
+    def run_timer(self, *, flag=1, day=MONDAY, actor=STAFF, app="host", duplicate=False, extra=()):
         site = Mock(conf={"open_practice_weekly_rebalance": flag, "open_practice_rebalance_host_app": app})
         site.get_installed_apps.return_value = ["host"]
         target = ReviewTarget(actor, WeeklyRebalance(self.board, enabled=True), self.inbox)
         host = Mock()
-        host.weekly_targets.return_value = [target, target] if duplicate else [target]
+        host.weekly_targets.return_value = [target, target] if duplicate else [target, *extra]
+        self.timer_db = site.db
         clock = Mock()
         clock.now.return_value = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
         with patch.dict("sys.modules", {"frappe": site, "host.rebalance_site": host}), \
@@ -66,6 +67,20 @@ class RebalanceReviewTests(TestCase):
             self.run_timer(actor="outside")
         self.assertEqual(self.reads, [])
         self.inbox.assert_not_called()
+
+    def test_practice_failure_isolated_from_other_reviews(self):
+        self.inbox = Mock()
+        other = RebalanceReview("practice-b", authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+        second = ReviewTarget("outside", WeeklyRebalance(other, enabled=True), Mock())
+        with self.assertRaises(PermissionError):
+            self.run_timer(actor="revoked", extra=(second,))
+        self.inbox.assert_not_called()
+        second.enqueue.assert_called_once()
+        self.timer_db.rollback.assert_called_once()
+        self.timer_db.commit.assert_called_once()
+        self.run_timer(extra=(second,))
+        self.inbox.assert_called_once()
+        self.assertEqual(second.enqueue.call_args_list[0], second.enqueue.call_args_list[1])
 
     def test_registered_timer_shares_manual_review_and_retries_with_stable_key(self):
         self.assertIn("open_practice.rebalance_scheduler.scheduled_review",

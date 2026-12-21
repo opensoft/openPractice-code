@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "open_practice.tests.test_"
 LAB = "test_lab.Walkthrough.test_"
+VISIT = "test_next_visit.NextVisitTests.test_"
 
 CASES = {
     "030-01": ("test_accounts", "test_keyboard_entry", "test_portal_screen", "test_lab.PreviewForms",
@@ -17,7 +18,12 @@ CASES = {
                LAB + "new_parent_verifies_then_signs_in_without_workplace_access",
                LAB + "partial_review_keeps_one_child_out_of_scheduling"),
     "030-03": ("test_workflows", "test_recovery", "test_calendar", "test_facility_calendar", "test_roster",
-               "test_next_visit", LAB + "transfer_closes_old_access_and_keeps_old_request_out_of_new_site"),
+               VISIT + "next_is_per_person_across_bookings_in_any_order",
+               VISIT + "move_two_cancel_one_then_switch_through_both_workplace_roles",
+               VISIT + "withdrawal_on_final_read_and_reissue_hide_original_visit",
+               VISIT + "cancellation_before_calendar_snapshot_shows_the_later_visit",
+               VISIT + "both_patient_permissions_are_required",
+               LAB + "transfer_closes_old_access_and_keeps_old_request_out_of_new_site"),
     "030-04": ("test_relationships", LAB + "withdrawn_follow_up_stays_closed_and_onboarding_removes_the_prospect"),
     "030-05": ("test_group_scheduling.FamilyTests", "test_family_search", "test_family_clinic",
                "test_family_return", MODEL + "family_coordination", MODEL + "clinic_capacity"),
@@ -27,6 +33,9 @@ CASES = {
                MODEL + "recurring_rounds", MODEL + "round_rebooking", MODEL + "standing_book"),
     "030-07": (MODEL + "rounds_simulator", MODEL + "rounds_travel", MODEL + "parallel_rounds",
                MODEL + "rounds_eligibility", MODEL + "standing_capacity", MODEL + "weekly_capacity",
+               VISIT + "switch_during_calculation_withholds_the_route",
+               VISIT + "withdrawal_during_calculation_withholds_even_an_infeasible_route",
+               VISIT + "directed_drives_reconcile_with_accepted_estimates_and_trip_totals",
                "test_cover", LAB + "next_monday_flags_expiry_and_limits_shared_equipment"),
     "030-08": (MODEL + "timing_history", MODEL + "rebalance",
                LAB + "timing_comparison_changes_future_plans_without_writing_requests"),

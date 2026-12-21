@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'apps/patient_portal/**'
+      - 'apps/registry_staff/**'
       - 'apps/rounds_lab/**'
       - 'src/open_practice/group_scheduling.py'
       - 'src/open_practice/rounds_simulator.py'
@@ -56,9 +57,19 @@ on:
       - 'src/open_practice/tests/test_rounds_simulator.py'
       - 'tests/test_group_scheduling.py'
       - 'src/open_practice/patient_portal/**'
+      - 'src/open_practice/registry/**'
+      - 'src/open_practice/frappe_account_signup.py'
+      - 'src/open_practice/frappe_keycloak.py'
+      - 'src/open_practice/open_practice/doctype/openpractice_desk_appointment/**'
+      - 'src/open_practice/frappe_session_desk.py'
+      - 'tests/registry/test_contact_holds.py'
+      - 'tests/registry/test_portal_*.py'
+      - 'tests/registry/test_audit.py'
       - 'tests/patient_portal/**'
       - 'deploy/registry/runtime-lock.yml'
       - 'deploy/practicelab/requirements.txt'
+      - 'deploy/practicelab/regression-requirements.txt'
+      - 'deploy/practicelab/portal-py310-requirements.txt'
       - '.github/workflows/portal-visit-tools.yml'
 
 permissions:
@@ -79,12 +90,23 @@ jobs:
         with:
           python-version: '3.10'
           update-environment: false
-      - name: Test calendar, portal accounts, group scheduling and rounds on Python 3.10
+      - name: Run the isolated portal contract suite
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/portal-tests"
+          python="$RUNNER_TEMP/portal-tests/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -v
+          "$python" -m unittest discover -s tests/registry -p 'test_portal_*.py' -v
+          "$python" -m unittest discover -s tests/registry -p 'test_audit.py' -v
+      - name: Test the portal, group scheduling and rounds on Python 3.10
         env:
           PORTAL_PYTHON: ${{ steps.portal-python.outputs.python-path }}
         run: |
           "$PORTAL_PYTHON" --version
-          "$PORTAL_PYTHON" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
+          "$PORTAL_PYTHON" -m venv "$RUNNER_TEMP/portal-tests-310"
+          python="$RUNNER_TEMP/portal-tests-310/bin/python"
+          "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/portal-py310-requirements.txt
+          "$python" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
@@ -115,11 +137,18 @@ jobs:
           "$sdk/bin/flutter" analyze --no-pub
           "$sdk/bin/flutter" test --no-pub
           "$sdk/bin/flutter" build web --release --no-pub --no-web-resources-cdn --target tool/browser_fixture.dart
-      - name: Verify visit tools and synthetic portal journeys in Chromium
+      - name: Test staff invitation access, delivery and revocation
+        working-directory: apps/registry_staff
+        run: |
+          "$RUNNER_TEMP/flutter/bin/flutter" pub get --enforce-lockfile
+          "$RUNNER_TEMP/flutter/bin/flutter" test --no-pub test/portal_invitation_test.dart
+      - name: Verify Flutter visit tools and rounds in Chromium
         run: |
           python3 -m venv "$RUNNER_TEMP/portal-browser"
           python="$RUNNER_TEMP/portal-browser/bin/python"
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/requirements.txt
-          "$python" -m playwright install --with-deps chromium
+          "$python" -m playwright install --with-deps chromium firefox
           "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web
           "$python" apps/rounds_lab/browser_check.py
+      - name: Test patient and guest journeys with keyboard and touch in Chromium and Firefox
+        run: '"$RUNNER_TEMP/portal-browser/bin/python" tests/patient_portal/browser_acceptance.py'

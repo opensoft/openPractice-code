@@ -324,7 +324,9 @@ def _book(values):
     return _appointments([row])[0]
 
 
-def save_session_booking(reference, booking, *, replay_of=None):
+def save_session_booking(reference, booking, *, replay_of=None, replacing=None):
+    if replacing is not None and ("registry_practice" not in booking or replay_of is not None):
+        raise TransitionConflict("Only a new registry occurrence can replace a scheduled visit.")
     scope = ({key: booking[key] for key in ("registry_practice", "registry_office")}
              if "registry_practice" in booking else LEGACY_APPOINTMENT)
     fields = (*APPOINTMENT_FIELDS, "registry_practice", "registry_office", "registry_patient", "registry_provider")
@@ -336,8 +338,12 @@ def save_session_booking(reference, booking, *, replay_of=None):
         patient_key = "registry_patient" if "registry_practice" in booking else "patient"
         filters = {**scope, **{key: booking[key] for key in (patient_key, "location", "mode", "day")},
                    "slot": ["like", f"{booking['slot']}%"]}
-        candidates = frappe.db.get_values(APPOINTMENT, filters, ("name", "slot"), as_dict=True, for_update=True)
-        matches = [row.name for row in candidates if local_booking_minute(row.slot) == booking["slot"]]
+        candidates = frappe.db.get_values(APPOINTMENT, filters, ("name", "slot", "stage"), as_dict=True, for_update=True)
+        # The portal has locked and verified the source occurrence. Keep it
+        # scheduled until the replacement has been saved in this transaction.
+        matches = [row.name for row in candidates
+                   if row.get("stage") != "cancelled" and local_booking_minute(row.slot) == booking["slot"]
+                   and not (row.name == replacing and row.get("stage") == "scheduled")]
         if len(matches) > 1:
             raise TransitionConflict("Multiple saved appointments use this time. Review them before booking again.")
         existing = _one(APPOINTMENT, {"name": matches[0], **scope}, fields, for_update=True) if matches else None
@@ -362,7 +368,7 @@ def save_session_booking(reference, booking, *, replay_of=None):
 def advance_session_row(row, values):
     events = json.loads(row.events)
     stage = events[-1]["stage"]
-    if values.get("stage") != stage or stage == "wrapped":
+    if values.get("stage") != stage or stage not in STAGES[:-1]:
         raise TransitionConflict("This session has moved on. Use the current action.")
     if stage == "ended" and values.get("chart_complete") is not True:
         raise ValueError("Confirm the clinician finished charting before wrap-up.")

@@ -15,6 +15,8 @@ from uuid import uuid4
 
 import frappe
 
+from .context import RegistryActor
+
 
 _EVENT = "Registry Audit Event"
 _VALUE = "Registry Audit Value"
@@ -183,6 +185,60 @@ def record_event(actor, *, action, request_id, subjects, before=None, after=None
         for ref in values.values():
             ref["owner"] = value_owner
     return _append_event(actor, action, request_id, subjects, reason_code, values)
+
+
+@dataclass(frozen=True, slots=True)
+class PortalViewer:
+    """An audit reference for a prepared response. This conveys no access rights."""
+
+    practice_id: str
+    office_id: str
+    roster_id: str  # Activation or membership digest, or the independent guest grant ID.
+    kind: str
+
+    @property
+    def role(self):
+        return {"activation": "portal_patient", "membership": "portal_facility",
+                "visit": "portal_guest", "payment": "portal_guest"}[self.kind]
+
+
+_PORTAL_RESPONSES = {
+    "staff": {"staff_list", "staff_detail", "invitation", "verification"},
+    "activation": {"record", "statement", "receipt", "calendar"},
+    "membership": {"facility_roster"},
+    "visit": {"guest_visit"},
+    "payment": {"guest_payment"},
+}
+
+
+def record_portal_response(actor: RegistryActor | PortalViewer, *, practice_id, office_id, action, subjects):
+    """Record the authorized response before the caller commits and anchors it.
+
+    The caller supplies resolved references under its practice lock. Multiple
+    reads can prepare one response. Preparation does not imply delivery.
+    """
+    if (not isinstance(actor, (RegistryActor, PortalViewer)) or not practice_id or not office_id
+            or (actor.practice_id, actor.office_id) != (practice_id, office_id)
+            or not isinstance(actor.roster_id, str) or not actor.roster_id):
+        raise AuditUnavailable("Portal audit scope is unavailable.")
+    if isinstance(actor, RegistryActor):
+        kind = "staff"
+        if not actor.role or actor.role in {"portal_patient", "portal_guest", "portal_facility"}:
+            raise AuditUnavailable("Portal staff role is unavailable.")
+    else:
+        kind = actor.kind
+        pattern = r"[A-Za-z0-9_-]{32}" if kind in ("visit", "payment") else r"[0-9a-f]{64}"
+        if not isinstance(kind, str) or kind == "staff" or not re.fullmatch(pattern, actor.roster_id):
+            raise AuditUnavailable("Portal viewer reference is unavailable.")
+    if (not isinstance(action, str) or action not in _PORTAL_RESPONSES.get(kind, ())
+            or not isinstance(subjects, (list, tuple))
+            or not subjects or any(not isinstance(key, str) or not key.strip() for key in subjects)
+            or len(set(subjects)) != len(subjects)
+            or (action not in ("staff_list", "verification", "facility_roster") and len(subjects) != 1)):
+        raise AuditUnavailable("Portal response is unavailable.")
+    _lock_practice(practice_id)
+    return _append_event(actor, "portal_" + action, uuid4().hex, list(subjects),
+                         "prepared", {}, source="patient_portal")
 
 
 def _held_work_digest(practice, doctype, record):

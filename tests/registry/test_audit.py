@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
+from open_practice.registry.context import RegistryActor
+
 with patch.dict("sys.modules", {"frappe": Mock()}):
     from open_practice.registry import audit
-from open_practice.registry.context import RegistryActor
 
 
 class TransactionStore:
@@ -95,6 +96,102 @@ class RegistryAuditTests(TestCase):
         override.start()
         self.addCleanup(override.stop)
         audit.initialize_practice_anchor(self.practice)
+
+    def portal(self, actor, action, *subjects):
+        return audit.record_portal_response(
+            actor, practice_id=self.practice, office_id=self.actor.office_id,
+            action=action, subjects=list(subjects),
+        )
+
+    def viewer(self, kind):
+        reference = "a" * 32 if kind in ("visit", "payment") else "b" * 64
+        return audit.PortalViewer(self.practice, self.actor.office_id, reference, kind)
+
+    def test_portal_preparation_records_exact_views_in_the_callers_transaction(self):
+        cases = [
+            (self.actor, "staff_list", ["first", "second"], "registrar"),
+            (self.actor, "staff_detail", ["second"], "registrar"),
+            (self.actor, "invitation", ["first"], "registrar"),
+            (self.actor, "verification", ["first", "second"], "registrar"),
+            (self.viewer("activation"), "record", ["first"], "portal_patient"),
+            (self.viewer("activation"), "statement", ["first"], "portal_patient"),
+            (self.viewer("activation"), "receipt", ["first"], "portal_patient"),
+            (self.viewer("activation"), "calendar", ["first"], "portal_patient"),
+            (self.viewer("visit"), "guest_visit", ["first"], "portal_guest"),
+            (self.viewer("payment"), "guest_payment", ["first"], "portal_guest"),
+            (self.viewer("membership"), "facility_roster", ["resident"], "portal_facility"),
+        ]
+        before = self.store.commits
+        requests = set()
+        for actor, action, subjects, role in cases:
+            ref = self.portal(actor, action, *subjects)
+            event = json.loads(self.store.pending["Registry Audit Event", ref]["metadata"])
+            self.assertEqual(event["actor_id"], actor.roster_id)
+            self.assertEqual(event["role"], role)
+            self.assertEqual(event["practice_id"], self.practice)
+            self.assertEqual(event["office_id"], self.actor.office_id)
+            self.assertEqual(event["action"], "portal_" + action)
+            self.assertEqual(event["source"], "patient_portal")
+            self.assertEqual(event["reason_code"], "prepared")
+            self.assertEqual(event["values"], {})
+            self.assertEqual(event["subjects"], subjects)
+            self.assertRegex(event["request_id"], r"^[0-9a-f]{32}$")
+            requests.add(event["request_id"])
+        self.assertEqual(len(requests), len(cases))
+        self.assertEqual(self.store.commits, before)
+        audit.commit_and_anchor(self.practice)
+        self.assertEqual(audit.verify_practice(self.practice), len(cases))
+
+    def test_portal_respects_the_current_practice_and_office(self):
+        from dataclasses import replace
+
+        for actor in (self.actor, self.viewer("activation")):
+            for change in ({"office_id": None}, {"office_id": "other"}, {"practice_id": "other"}, {"roster_id": ""}):
+                with self.subTest(change=change), self.assertRaises(audit.AuditUnavailable):
+                    self.portal(replace(actor, **change), "staff_detail" if actor is self.actor else "record", "first")
+        self.assertFalse(self.store.pending)
+
+    def test_portal_uses_the_correct_journal_source_for_each_role(self):
+        for viewer, action in (
+            (self.actor, "record"), (self.actor, "unknown"),
+            (self.viewer("activation"), "invitation"), (self.viewer("visit"), "guest_payment"),
+            (self.viewer("payment"), "guest_visit"), (self.viewer("membership"), "record"),
+            (audit.ChargeIntake(self.practice, self.actor.office_id, "operator"), "staff_detail"),
+        ):
+            with self.subTest(action=action), self.assertRaises(audit.AuditUnavailable):
+                self.portal(viewer, action, "first")
+        self.assertFalse(self.store.pending)
+
+    def test_portal_rejects_ambiguous_subjects_before_preparing_a_response(self):
+        for action, subjects in (("staff_list", []), ("verification", ["first", "first"]),
+                                 ("staff_detail", ["first", "second"]), ("invitation", [""]),
+                                 ("statement", ["first", "second"]), ("guest_visit", ["first", "second"])):
+            viewer = {"statement": self.viewer("activation"), "guest_visit": self.viewer("visit")}.get(action, self.actor)
+            with self.subTest(action=action), self.assertRaises(audit.AuditUnavailable):
+                self.portal(viewer, action, *subjects)
+        self.assertFalse(self.store.pending)
+
+    def test_portal_requires_references_for_the_correct_viewer_kind(self):
+        from dataclasses import replace
+
+        for actor, action in (
+            (replace(self.viewer("activation"), roster_id="raw input"), "record"),
+            (replace(self.viewer("membership"), roster_id="a" * 32), "facility_roster"),
+            (replace(self.viewer("visit"), roster_id="b" * 64), "guest_visit"),
+            (replace(self.viewer("activation"), kind="staff"), "staff_detail"),
+            (replace(self.actor, role="portal_patient"), "invitation"),
+        ):
+            with self.subTest(action=action), self.assertRaises(audit.AuditUnavailable):
+                self.portal(actor, action, "first")
+        self.assertFalse(self.store.pending)
+
+    def test_portal_lost_practice_lock_prevents_an_event(self):
+        self.store.db.get_value.side_effect = None
+        self.store.db.get_value.return_value = None
+        with self.assertRaises(audit.AuditUnavailable):
+            self.portal(self.actor, "staff_detail", "first")
+        self.store.db.get_value.assert_called_with("Registry Practice", self.practice, "name", for_update=True)
+        self.assertFalse(self.store.pending)
 
     def test_history_follows_audit_order_even_when_the_clock_moves_back(self):
         def event(ref, operation, reason, timestamp):

@@ -26,6 +26,7 @@ class PatientLifecycleReviews extends StatefulWidget {
     required this.office,
     required this.onAccessLost,
     required this.onPatientChanged,
+    this.onRecordClosed,
     super.key,
   });
 
@@ -33,6 +34,7 @@ class PatientLifecycleReviews extends StatefulWidget {
   final Record office;
   final VoidCallback onAccessLost;
   final VoidCallback onPatientChanged;
+  final ValueChanged<String>? onRecordClosed;
 
   @override
   State<PatientLifecycleReviews> createState() =>
@@ -213,9 +215,10 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
     });
   });
 
-  void _openPatient(String patientId) {
+  Future<void> _openPatient(String patientId) async {
     final notifyAccessLost = widget.onAccessLost;
-    Navigator.of(context).push(
+    final onRecordClosed = widget.onRecordClosed;
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (source) => PatientRecord(
           api: widget.api,
@@ -236,6 +239,7 @@ class _PatientLifecycleReviewsState extends State<PatientLifecycleReviews> {
         ),
       ),
     );
+    onRecordClosed?.call(patientId);
   }
 
   List<Widget> _scope(Record scope) => [

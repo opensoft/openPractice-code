@@ -1,6 +1,8 @@
 """Practice-scoped scheduling for patients registered in the versioned registry."""
 
 from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from hashlib import sha256
 import json
 from unicodedata import normalize
@@ -39,7 +41,7 @@ def _scope(payload, practice):
     )
 
 
-def _clinicians(practice, *, selected=None):
+def _clinicians(practice, *, selected=None, include_raw=False):
     """Only explicit human clinicians. Scheduling access alone confers no eligibility."""
     # Recheck eligibility with a locking read on booking, even if earlier
     # practice or patient reads established a transaction snapshot.
@@ -72,6 +74,9 @@ def _clinicians(practice, *, selected=None):
         choices.append({"provider_id": row.provider_id, "label": label})
     counts = Counter(_location_key(item["label"]) for item in choices)
     for item in choices:
+        if include_raw:
+            # Portal display must not copy the internal roster ID suffix.
+            item["raw_label"] = item["label"]
         if counts[_location_key(item["label"])] > 1:
             suffix = f" ({item['provider_id']})"
             item["label"] += suffix
@@ -84,7 +89,47 @@ def _location_key(value):
     return normalize("NFC", " ".join(value.casefold().split()))
 
 
-def _location_rows(office):
+def _lock_setup_clinic(office, source, label):
+    # Setup saves take the setup lock before practice. Booking already owns
+    # practice, so never wait on a concurrent save in the opposite order.
+    try:
+        rows = frappe.db.sql(
+            """SELECT setup.office_name
+                 FROM `tabRegistry Office` AS office
+                 JOIN `tabRegistry Practice` AS practice
+                   ON practice.name = office.practice AND practice.primary_office = office.name
+                 JOIN `tabOpenPractice Practice Setup` AS setup ON setup.name = practice.setup_source
+                WHERE office.name = %s AND setup.name = %s AND setup.connection_status = %s
+                  AND setup.office_name <> ''
+                FOR UPDATE NOWAIT""",
+            (office, source, CONNECTED),
+        )
+    except frappe.QueryTimeoutError:
+        return False
+    return bool(rows and rows[0][0] == label)
+
+
+def _lock_booking_site(office, site):
+    # Desk archive and rename take a facility lock, independent of the practice.
+    # The list can be an older snapshot. Compare the raw label before disambiguation.
+    link = frappe.db.get_value(SESSION_LOCATION, {"office": office, "facility": site.location_id},
+                               "name", for_update=True)
+    if not link:
+        # Setup clinics and registered ALFs use the link itself as the location.
+        source = frappe.db.get_value(SESSION_LOCATION, {"office": office, "name": site.location_id},
+                                     ("setup_source", "alf_key", "alf_label"), as_dict=True, for_update=True)
+        if not source:
+            return False
+        if source.alf_key:
+            return not source.setup_source and site.kind == "alf" and source.alf_label == site.label
+        return bool(source.setup_source and site.kind == "clinic"
+                    and _lock_setup_clinic(office, source.setup_source, site.label))
+    current = frappe.db.get_value(desk.FACILITY, site.location_id, ("archived", "kind", "label"),
+                                  as_dict=True, for_update=True)
+    return bool(current and not current.archived and current.kind == site.kind and current.label == site.label)
+
+
+def _location_rows(office, *, selected=None):
     rows = frappe.db.sql(
         """SELECT DISTINCT site.name AS location_id, site.label, site.kind
              FROM `tabRegistry Session Location` AS link
@@ -106,6 +151,10 @@ def _location_rows(office):
             ORDER BY label, location_id""",
         (office, office, CONNECTED, office), as_dict=True,
     )
+    if selected is not None:
+        site = next((row for row in rows if row.location_id == selected), None)
+        if not site or not _lock_booking_site(office, site):
+            return []
     # Distinct facilities can share a display name. Use the same label in both views.
     counts = Counter(_location_key(row.label) for row in rows)
     for row in rows:
@@ -356,7 +405,8 @@ def list_sessions(payload, practice, request_id):
     locations = _location_rows(office)
     kinds = {row.location_id: row.kind for row in locations}
     rows = frappe.get_all(
-        desk.APPOINTMENT, filters={"registry_practice": practice, "registry_office": office, "day": day},
+        desk.APPOINTMENT, filters={"registry_practice": practice, "registry_office": office, "day": day,
+                                   "stage": ["!=", "cancelled"]},
         fields=SESSION_FIELDS, order_by="slot asc, name asc",
     )
     audit.record_event(
@@ -541,12 +591,87 @@ def _booking_receipt(actor, patient, intent):
     return name, digest, reference
 
 
+def shared_schedule(practice):
+    """Only the practice explicitly enrolled in the pilot shares this 15-minute pool."""
+    return frappe.conf.get("open_practice_portal_schedule") == practice
+
+
+def _elapsed_start(day, minute, zone):
+    local = datetime.combine(day, datetime.min.time(), zone) + timedelta(minutes=minute)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        return None  # A skipped or repeated wall time has no unique appointment start.
+    return local.astimezone(timezone.utc)
+
+
+def capacity_available(db, booking, *, previous=None, override=False, staff=False, zone=None):
+    """Both writers hold the practice lock. Read the current winner after waiting."""
+    return bool(available_sources(db, booking, (previous,), override=override, staff=staff, zone=zone))
+
+
+def available_sources(db, booking, sources, *, override=False, staff=False, zone=None):
+    """Return the source appointments that can move here. None represents a new booking."""
+    allowed = set(sources)
+    day = date.fromisoformat(booking["day"])
+    start = _minute(booking["slot"])
+    zone = ZoneInfo(zone or db.get_value("Registry Practice", booking["registry_practice"],
+                                        "time_zone", for_update=True))
+    instant = _elapsed_start(day, start, zone)
+    if instant is None or not allowed:
+        return set()
+    days = [day.isoformat()]
+    if start < 14 and day > date.min:
+        days.append((day - timedelta(days=1)).isoformat())
+    if start > 1425 and day < date.max:
+        days.append((day + timedelta(days=1)).isoformat())
+    rows = db.get_values(
+        desk.APPOINTMENT, {"registry_practice": booking["registry_practice"], "day": ["in", days]},
+        ("name", "registry_office", "registry_provider", "registry_patient", "location", "mode", "day", "slot", "stage"),
+        as_dict=True, for_update=True,
+    )
+    for row in rows:
+        if row.stage == "cancelled" or (len(allowed) == 1 and row.name in allowed):
+            continue
+        if _blocks_capacity(row, booking, instant, zone, override=override, staff=staff):
+            # Only the move replacing this very occurrence can ignore its conflict.
+            allowed.intersection_update((row.name,))
+            if not allowed:
+                break
+    return allowed
+
+
+def _blocks_capacity(row, booking, instant, zone, *, override, staff):
+    same_patient = row.registry_patient == booking["registry_patient"]
+    if not same_patient and (override or row.registry_provider != booking["registry_provider"]):
+        return False
+    minute = local_booking_minute(row.slot)
+    if not minute:
+        return True
+    other = _elapsed_start(date.fromisoformat(str(row.day)), _minute(minute), zone)
+    if other is None:
+        return True
+    offset = (other - instant).total_seconds()
+    if abs(offset) >= 15 * 60:
+        return False
+    if staff and same_patient and offset == 0 and all(
+        row[key] == booking[key] for key in ("registry_office", "location", "mode")
+    ):
+        # The Desk validates the full natural-key match and any original receipt.
+        return False
+    return True
+
+
+def _minute(value):
+    hour, minute = value.split(":")
+    return int(hour) * 60 + int(minute)
+
+
 def book_session(payload, practice, request_id):
     closed_fields(payload, SCOPE_FIELDS | {"patient_id", "provider_id", "location_id", "day", "time", "mode"}, {"visit_type"})
     office, actor = _scope(payload, practice)
     patient = opaque_id(payload["patient_id"])
     location = opaque_id(payload["location_id"])
-    site = next((row for row in _location_rows(office) if row.location_id == location), None)
+    sites = _location_rows(office, selected=location if shared_schedule(practice) else None)
+    site = next((row for row in sites if row.location_id == location), None)
     if site is None:
         raise ApiFault(404, "not_found")
     try:
@@ -569,6 +694,12 @@ def book_session(payload, practice, request_id):
         "roster": "[]", "visit_type": visit, "registry_provider": provider,
     }
     receipt, digest, replay_of = _booking_receipt(actor, patient, {**payload, "visit_type": visit})
+    if shared_schedule(practice):
+        if replay_of is None and not capacity_available(frappe.db, booking, staff=True):
+            raise ApiFault(409, "session_conflict")
+        # A fresh request after cancellation needs a new occurrence. Stale
+        # retries still have to identify the saved occurrence via replay_of.
+        reference = "visit-" + sha256(receipt.encode()).hexdigest()
     try:
         reference = desk.save_session_booking(reference, booking, replay_of=replay_of)
     except TransitionConflict:

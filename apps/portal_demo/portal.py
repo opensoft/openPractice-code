@@ -13,6 +13,9 @@ from weekly_requests import PENDING
 
 SCHEDULE_FAMILY = "Schedule family"
 VIEW_ONLY = "Simulate view-only approval"
+ACCESS_REVIEW = "Review family access"
+ACCESS_NOTE = ("Demo only. Act as the practice reviewer to end one person’s access through this login. "
+               "Existing appointments stay scheduled. Restoring access requires a new practice review.")
 
 
 def view_details(grants):
@@ -136,6 +139,8 @@ class PortalUI:
             family += self.button(label, lambda r=ref: self.family(r), "link")
         if patients:
             family += self.button(SCHEDULE_FAMILY, lambda: self.family())
+        if connected(grants):
+            family += self.button(ACCESS_REVIEW, lambda: self.navigate(self.access_review), "light")
         if outstanding or self.db.available(self.who):
             family += self.button("Review registrations" if outstanding else "Add Login",
                                   lambda: self.navigate(self.intake), "light" if patients else "")
@@ -150,6 +155,23 @@ class PortalUI:
                 self.button(SITES[s], lambda site=s: self.facility(site), "link") for s in facilities))
         return (content + '<div class="grid"><div>' + panel(family) + self.visits()
                 + '</div><div>' + work + '</div></div>')
+
+    def access_rows(self):
+        for ref, grant in connected(self.session.my_accounts()).items():
+            role = "Self" if grant.relationship == "self" else "Dependent"
+            rights = "View and schedule" if "schedule" in grant.operations else "View only"
+            line = f"{NAMES[ref]} · {role} · {rights} until {grant.expires_at:%b %d, %Y %H:%M} UTC"
+            yield line, "Simulate revocation for " + NAMES[ref], lambda g=grant: self.end_access(g)
+
+    def access_review(self):
+        body = title("My Accounts", ACCESS_REVIEW, ACCESS_NOTE)
+        for line, label, command in self.access_rows():
+            body += panel(f"<p>{escape(line)}</p>" + self.button(label, command, "light"))
+        return body
+
+    def end_access(self, grant):
+        self.db.simulate_revocation(self.who, self.session, grant)
+        self.navigate(self.accounts, "Access ended for this login. Appointments are unchanged.")
 
     def withdraw(self, receipt):
         self.session.withdraw_registration(receipt)
@@ -242,11 +264,22 @@ class PortalUI:
                                          self.active, request_id, offer.choices)
         self.navigate(self.accounts, f"Confirmed {len(visits)} individual appointments on one calendar.")
 
+    def calendar_patients(self):
+        patients = schedulable(self.session)
+        if self.offers:
+            # Another browser may have ended a relationship after the search.
+            for offer in self.offers:
+                if any(c.patient not in patients or patients[c.patient].id != c.grant for c in offer.choices):
+                    self.offers = ()
+                    self.message = "Family access changed. Review the remaining patients before searching again."
+                    break
+        return patients
+
     def calendar(self):
         content = title("Family calendar", SCHEDULE_FAMILY,
                         "Find consecutive visits with one provider on the same day. Times are in UTC.")
         fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
-                         for r in schedulable(self.session))
+                         for r in self.calendar_patients())
         buttons = self.choice_buttons(self.searches())
         content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
                          '<p>Choose a day or provider to search again for the selected family members.</p>'

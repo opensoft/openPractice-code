@@ -9,7 +9,7 @@ from secrets import token_urlsafe
 
 from staffing import HEADING, staffing_lines
 from origins import alternatives
-from portal import PortalUI, SCHEDULE_FAMILY, stamp, view_details
+from portal import ACCESS_NOTE, ACCESS_REVIEW, PortalUI, SCHEDULE_FAMILY, stamp, view_details
 from practice import NAMES, SITES, connected, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 from series import WEEKLY, weekly_preview
@@ -94,6 +94,8 @@ class FlutterPortal(PortalUI):
         for ref, receipt in outstanding.items():
             actions.append(self.tap("Withdraw registration for " + NAMES[ref], lambda r=receipt: self.withdraw(r)))
         grants = self.session.my_accounts()
+        if connected(grants):
+            actions.append(self.jump(ACCESS_REVIEW, self.access_review))
         status = f"{len(connected(grants))} connected patients · {pending} awaiting review"
         sections = [section(f"{NAMES[self.who]}’s family", [status, *view_details(grants)], actions)]
         if any(g.kind == "staff" for g in grants):
@@ -104,6 +106,12 @@ class FlutterPortal(PortalUI):
             sections.append(section("Facility rosters", actions=[
                 self.tap(SITES[s], lambda site=s: self.facility(site)) for s in sites]))
         return "My Accounts", sections + self.booked()
+
+    def access_review(self):
+        sections = [section("Practice review", [ACCESS_NOTE])]
+        for line, label, command in self.access_rows():
+            sections.append(section(line, actions=[self.tap(label, command)]))
+        return ACCESS_REVIEW, sections
 
     def booked(self):
         visits = self.db.appointments(self.session)
@@ -141,7 +149,7 @@ class FlutterPortal(PortalUI):
 
     def calendar(self):
         choices = [option(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
-                   for r in schedulable(self.session)]
+                   for r in self.calendar_patients()]
         actions = [self.action(label, command) for label, command in self.searches()]
         sections = [section("One day, one provider", [
             self.filters.summary(), "All times in UTC. Choose a day or provider to search again.",

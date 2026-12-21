@@ -229,6 +229,15 @@ class Practice:
                     ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,
                                    scheduling=stage == "approve", expires=clock() + 86400 * 60)
 
+    def simulate_revocation(self, who, session, grant):
+        """Act as the fixture reviewer, scoped to one active relationship of this login."""
+        require(session._store is self.accounts)
+        principal = self.principal(who)
+        with self.command() as api, self.accounts._lock:
+            require(api.identity_key(principal) == session._actor)
+            require(connected(session._accounts(NOW)).get(grant.subject) == grant)
+            ACCESS.revoke(api, "reviewer", grant.id)
+
     def search(self, who, session, refs, *, filters=FamilyFilter()):
         require(type(filters) is FamilyFilter)
         patients = schedulable(session)
@@ -240,6 +249,7 @@ class Practice:
         return active, offers
 
     def appointments(self, session):
+        require(session._store is self.accounts)
         patients = schedulable(session)
         with self.connection() as db:
             return [r for r in db.execute(

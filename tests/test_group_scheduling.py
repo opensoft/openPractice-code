@@ -445,6 +445,40 @@ class FollowUpTests(TestCase):
             request(2, lambda: next(answers))
         self.assertEqual(self.schedule.demand("other", "east"), ())
 
+    def test_interval_guard_runs_last_for_new_and_retried_requests(self):
+        checks = []
+
+        def admitted(site, patient):
+            checks.append("admission")
+            return self.admitted
+
+        def permitted(actor, site, patient):
+            checks.append("schedule")
+            return actor in self.staff
+
+        schedule = GroupSchedule("practice", windows=lambda: (), service_start=admitted, authorize=permitted)
+
+        def request(allowed):
+            def current():
+                checks.append("interval")
+                return allowed
+
+            checks.clear()
+            return schedule.request_follow_up("clinician", "east", self.need, service_start=self.admitted,
+                                              authorize=lambda: True, current=current)
+
+        with self.assertRaises(PermissionError):
+            request(1)
+        self.assertEqual(schedule.demand("other", "east"), ())
+        saved = request(True)
+        self.assertEqual(checks[-2:], ["schedule", "interval"])
+        self.assertEqual(checks.count("interval"), 1)
+        with self.assertRaises(PermissionError):
+            request(False)
+        self.assertEqual(checks[-2:], ["schedule", "interval"])
+        self.assertIs(request(True), saved)
+        self.assertEqual(schedule.demand("other", "east"), (saved,))
+
     def test_changed_source_terms_or_competing_date_leave_the_queue_unchanged(self):
         self.request(self.need)
         for change in ({"day": FRI}, {"minutes": 20}, {"provider": "other"}, {"reference": "follow-up-2"}):

@@ -492,12 +492,13 @@ class GroupSchedule:
 
     def request_follow_up(
         self, actor: str, site: str, need: Need, *, service_start: datetime, authorize: Callable[[], bool],
-        min_days: int = 1,
+        min_days: int = 1, current: Callable[[], bool] | None = None,
     ) -> Need:
         """Request one dated visit without reserving a calendar slot.
 
-        The trusted adapter supplies a stable source reference and a current
-        clinician check. The callback can run twice under the lock and must not re-enter.
+        The trusted adapter supplies the source reference and clinician check.
+        For a timed visit, current must verify both clinician authority and the
+        entire interval in the active admission. Callbacks must not re-enter.
         """
         _references(actor, site)
         if type(min_days) is not int or min_days < 1:
@@ -515,16 +516,17 @@ class GroupSchedule:
                 raise PermissionError("Clinician access is required for a follow-up.")
             # The clinician lookup may outlive either the admission or scheduling grant.
             self._check_demand(actor, site, staged)
-            # A later service lookup can shorten the stay without changing its start.
-            if authorize() is not True:
+            existing = self._needs.get(key)
+            if existing != need:
+                self._check_spacing(scope, need, min_days)
+            # A timed adapter supplies a combined final check instead of repeating
+            # the clinician lookup. No start-only roster read may follow it.
+            if current is None and authorize() is not True:
                 raise PermissionError("Review the clinician and resident service period.")
             self._check_demand(actor, site, staged)
-            existing = self._needs.get(key)
-            if existing == need:
-                return existing
-            self._check_spacing(scope, need, min_days)
-            self._needs[key] = need
-            return need
+            if current is not None and current() is not True:
+                raise PermissionError("Review the proposed visit and current service period.")
+            return self._needs.setdefault(key, need)
 
     def _check_spacing(self, scope, need: Need, min_days: int) -> None:
         for identity, prior in self._needs.items():

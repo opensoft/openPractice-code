@@ -24,11 +24,13 @@ def _reference(visit):
 
 
 def _check(desk, selection, proposal):
-    # Also called while the demand queue is locked. Never re-enter the
-    # queue, the standing book, or the clinician session here.
+    # Final check while the standing book and demand queue are locked.
+    # Never re-enter either book or the clinician session here.
     day = desk.day
     lab = day.lab
     windows = day.rounds._windows()
+    # A future discharge can shorten this admission without changing its start.
+    # Check both complete visits and the exact staff grant after all other reads.
     require_follow_up(lab.session, selection, day.clinician, lab.roster,
                       proposal.original, proposal.candidate)
     return (lab.selection == selection and day.onsite is desk and desk.closeout.closed is not None
@@ -95,7 +97,8 @@ def request(desk, work, row, proposal):
     def enqueue():
         return lab.schedule.request_follow_up(
             lab.actor, proposal.original.site, proposal.need, service_start=proposal.original.service_start,
-            authorize=lambda: _check(desk, selection, proposal), min_days=SPACING)
+            authorize=lambda: lab.selection == selection and desk.day._access(True) == desk.day.clinician,
+            current=lambda: _check(desk, selection, proposal), min_days=SPACING)
 
     book.queue_if_current(snapshot, enqueue)
 

@@ -98,7 +98,22 @@ class FollowUpTests(ClosedMonday, TestCase):
         self.assertIn("Request follow-up for A4 · Mon Mar 08", self.page())
         self.assert_unchanged()
 
+    def test_service_ending_during_second_admission_read_prevents_request(self):
+        self._discharge_during_request(2)
+
     def test_service_ending_during_final_admission_read_prevents_request(self):
+        self._discharge_during_request(3)
+
+    def test_service_ending_exactly_at_visit_end_still_covers_the_whole_visit(self):
+        self.close()
+        token = self.control(REQUEST)
+        self.lab.roster.discharge("boundary", self.lab.original_period("A", "A4"),
+                                  at=datetime(2027, 2, 8, 9, 45, tzinfo=timezone.utc))
+        self.act(token)
+        self.assertIn(PENDING, self.page())
+        self.assert_unchanged()
+
+    def _discharge_during_request(self, lookup):
         self.close()
         token = self.control(REQUEST)
         schedule = self.lab.schedule
@@ -108,13 +123,14 @@ class FollowUpTests(ClosedMonday, TestCase):
         def discharge(actor, site, staged):
             nonlocal reads
             reads += 1
-            if reads == 2:
+            if reads == lookup:
                 self.lab.roster.discharge("late", self.lab.original_period("A", "A4"),
                                           at=datetime(2027, 2, 8, 9, 40, tzinfo=timezone.utc))
             original(actor, site, staged)
 
         with patch.object(schedule, "_check_demand", discharge), self.assertRaises(PermissionError):
             self.act(token)
+        self.assertGreaterEqual(reads, lookup)
         self.assertFalse(any(n.patient == "A4" for n in self.lab.requests("A")))
         self.assert_unchanged()
 

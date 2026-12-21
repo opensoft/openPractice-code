@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Authorized documentation status response 1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "contract": {
+      "const": "openpractice-ehr-documentation-status"
+    },
+    "contract_version": {
+      "const": "1.0"
+    },
+    "request": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "tenant": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "practice": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "chart": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "link": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "patient": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "encounter": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255
+    },
+    "status": {
+      "enum": [
+        "unsigned",
+        "final",
+        "withdrawn",
+        "unavailable"
+      ]
+    }
+  },
+  "required": [
+    "contract",
+    "contract_version",
+    "request",
+    "tenant",
+    "practice",
+    "chart",
+    "link",
+    "patient",
+    "encounter",
+    "status"
+  ]
+}

@@ -6,6 +6,7 @@ import '../registry_api.dart';
 import '../reviews/duplicate_retirement.dart';
 import 'identity_label.dart';
 import 'ehr_corrections.dart';
+import 'ehr_link.dart';
 import 'lifecycle.dart';
 import 'communication_editor.dart';
 import 'record_editor.dart';
@@ -1580,6 +1581,23 @@ class _PatientRecordState extends State<PatientRecord> {
   }
 
   List<Widget> _recordContents(Record patient) {
+    final notify = widget.onAccessLost;
+    void endLinkSession() {
+      if (mounted) {
+        setState(() {
+          _clearAccess();
+          error = 'Access ended. Sign in again.';
+        });
+        final recordRoute = ModalRoute.of(context);
+        if (recordRoute != null &&
+            recordRoute.isActive &&
+            !recordRoute.isCurrent) {
+          Navigator.of(context).popUntil((route) => route == recordRoute);
+        }
+      }
+      notify();
+    }
+
     final contacts = patient['contacts'] as Record;
     final editable = !busy && !stale && editor == null;
     final versions = _rows(contacts, 'history');
@@ -1615,6 +1633,21 @@ class _PatientRecordState extends State<PatientRecord> {
     ];
     return [
       _heading(patientName(patient)),
+      if (_can('ehr_link') && patient['active'] == true)
+        Visibility(
+          key: const ValueKey('patient-ehr-link'),
+          visible: editable,
+          maintainState: true,
+          child: EhrLink(
+            api: widget.api,
+            patientId: widget.patientId,
+            scope: (
+              practice: widget.practiceId,
+              office: patient['office_id'] as String,
+            ),
+            onAccessLost: endLinkSession,
+          ),
+        ),
       if (_can('ehr_correction'))
         for (final item in _rows(patient, 'ehr_corrections'))
           EhrCorrection(

@@ -5,7 +5,7 @@ from html import escape
 from secrets import token_urlsafe
 
 from practice import FAMILIES, NAMES, SITES, duration, require, schedulable
-from rounds import Planner, request, roster_view
+from rounds import Planner, RosterForm
 from weekly import planner_page
 
 
@@ -210,20 +210,25 @@ class PortalUI:
         self.site = site
 
     def roster(self):
-        rows = roster_view(self.db, self.session, self.site)
+        form = RosterForm(self.db, self.session, self.site)
+        rows = form.rows
         minutes = sum(m for _, m, waiting in rows if waiting)
         content = title("Facility · Resident roster", SITES[self.site],
                         "Request visits without choosing a date or provider. The practice will review capacity.")
         queued = "".join(f'<article>Resident {r} · {m} min</article>' for r, m, waiting in rows if waiting)
-        fields = "".join(checkbox(r, f"Resident {r} · {m} min") for r, m, waiting in rows if not waiting)
-        if fields:
-            content += panel('<h2>Available residents</h2>' + self.form("Add to rounds", self.request, fields))
+        fields = "".join(checkbox(r, f"Resident {r} · {m} min", r in form.draft.residents)
+                         for r, m, waiting in rows if not waiting)
+        if fields or form.review:
+            buttons = []
+            for label, command in form.choices(self):
+                key = token_urlsafe(24)
+                self.actions[key] = command
+                buttons.append(f'<button type="submit" name="action" value="{key}">{escape(label)}</button>')
+            content += panel(f'<h2>Available residents</h2><p>{escape(form.instructions())}</p>'
+                             f'<form method="post" action="/">{fields}<div class="buttons">'
+                             + "".join(buttons) + '</div></form>')
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
                                '<p>Pending practice scheduling</p>')
-
-    def request(self, refs):
-        request(self.db, self.session, self.site, refs)
-        self.message = "The practice can now see the selected residents in its rounds demand."
 
     def planner(self):
         return planner_page(self, Planner(self.db, self.session))

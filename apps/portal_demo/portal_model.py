@@ -9,7 +9,7 @@ from secrets import token_urlsafe
 
 from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
-from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, roster_view, signature
+from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 
 
 def section(heading, lines=(), actions=(), choices=()):
@@ -139,13 +139,15 @@ class FlutterPortal(PortalUI):
         return SCHEDULE_FAMILY, sections + self.booked()
 
     def roster(self):
-        rows = roster_view(self.db, self.session, self.site)
-        available = [option(r, f"Resident {r} · {m} min", False) for r, m, waiting in rows if not waiting]
+        form = RosterForm(self.db, self.session, self.site)
+        rows = form.rows
+        available = [option(r, f"Resident {r} · {m} min", r in form.draft.residents)
+                     for r, m, waiting in rows if not waiting]
         total = sum(m for _, m, waiting in rows if waiting)
         sections = []
-        if available:
-            sections.append(section("Available residents", ["Request visits without choosing a date or provider."],
-                                    [self.action("Add to rounds", self.request)], available))
+        if available or form.review:
+            actions = [self.action(label, command) for label, command in form.choices(self)]
+            sections.append(section("Available residents", [form.instructions()], actions, available))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections

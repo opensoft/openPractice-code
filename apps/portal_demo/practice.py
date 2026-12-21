@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import sqlite3
 
-from open_practice.group_scheduling import Visit
+from open_practice.group_scheduling import Need, Visit
+from open_practice.patient_portal.facility_requests import FacilityRequests
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms
 from open_practice.patient_portal.identity import Keycloak
@@ -56,9 +57,12 @@ class Practice:
         for site, residents in ROSTERS.items():
             org = "group-" + site
             self.accounts.add_login(actor, PRACTICE, "facility", org, site=site,
-                                    evidence="membership-" + site, operations=("roster", "coordinate"))
+                                    evidence="membership-" + site, operations=("roster", "coordinate", "schedule"))
             for resident in residents:
                 self.roster.admit("admit-" + resident, ServicePeriod(PRACTICE, org, site, resident, NOW))
+
+        self.requests = FacilityRequests(self.path, self.accounts, self.roster,
+                                         resolve=lambda period: Need(period.resident, "follow-up", 15))
 
     @contextmanager
     def connection(self):

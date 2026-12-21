@@ -25,16 +25,28 @@ RETURN_MINUTES = (18, 19, 17)
 def request(practice, session, site, refs):
     selection = select_role(session, "facility", site)
     session.require(selection, "coordinate")
-    roster = practice.roster
-    with practice.connection() as db:
-        for ref in selected(refs, roster.residents(session, selection)):
-            roster.require_resident(session, selection, ref)
-            db.execute("INSERT OR IGNORE INTO demand VALUES (?)", (ref,))
+    residents = selected(refs, practice.roster.residents(session, selection))
+    practice.requests.submit(session, selection, residents)
 
 
-def demand(practice):
+def demand(practice, sites=tuple(SITES)):
+    """Combine the original fixed demo admissions with subsequently submitted needs."""
+    active = set()
     with practice.connection() as db:
-        return {r[0] for r in db.execute("SELECT resident FROM demand")}
+        for site in sites:
+            org = "group-" + site
+            periods = practice.roster.active_periods(PRACTICE, org, site, ROSTERS[site])
+            saved = set(db.execute("SELECT resident,admission FROM facility_requests "
+                                   "WHERE practice=? AND organization=? AND site=?",
+                                   (PRACTICE, org, site)).fetchall())
+            requested = {(r[0], r[1]) for r in saved}
+            for ref, period in periods.items():
+                if period is None:
+                    continue
+                if (ref, period.start.isoformat()) in requested or (
+                        period.start == NOW and db.execute("SELECT 1 FROM demand WHERE resident=?", (ref,)).fetchone()):
+                    active.add(ref)
+    return active
 
 
 def inputs(practice, store, week):
@@ -145,9 +157,11 @@ class Planner:
                 require(changed.rowcount == 1)
 
 
-def roster_view(practice, session, site):
+def roster_view(practice, session, site, *, selection=None):
     """Expose only forecasts for the resident list the membership can see."""
-    selection = select_role(session, "facility", site)
+    selection = selection or select_role(session, "facility", site)
+    grant = session.require(selection, "coordinate")
+    require((grant.practice, grant.subject, grant.site) == (PRACTICE, "group-" + site, site))
     residents = practice.roster.residents(session, selection)
     store = ReviewedTimings(practice.path, PRACTICE, authorize=lambda a, p, op: (
         a == STAFF and p == PRACTICE and op == "forecast"))
@@ -156,7 +170,56 @@ def roster_view(practice, session, site):
     data = WeekInputs(block, block, visits, {}, {}, ((site,), ()), revision=1)
     forecast = store.week(STAFF, PRACTICE, WEEK, data, period="morning",
                           contacts={r: ("contact", r, "follow-up") for r in residents})
-    active = demand(practice)
+    active = demand(practice, (site,))
     for resident in residents:
         practice.roster.require_resident(session, selection, resident)
     return [(v.id, v.minutes, v.id in active) for v in forecast.visits]
+
+
+class RosterForm:
+    """Hold the site, current grant selection and draft revision behind one-use buttons."""
+
+    def __init__(self, practice, session, site):
+        self.session = session
+        self.selection = select_role(session, "facility", site)
+        self.queue = practice.requests
+        self.rows = roster_view(practice, session, site, selection=self.selection)
+        self.draft = self.queue.draft(session, self.selection)
+        self.available = tuple(ref for ref, _, waiting in self.rows if not waiting)
+        self.minutes = sum(m for ref, m, waiting in self.rows if not waiting and ref in self.draft.residents)
+        self.review = self.draft.needs_review or not set(self.draft.residents) <= set(self.available)
+
+    def instructions(self):
+        if self.review:
+            return "The roster changed. Review the current residents and save again before submitting."
+        if self.draft.residents:
+            return f"Shared draft · {self.minutes} patient minutes. Save any changes before submitting."
+        return "Save for the next shift or request visits now. Only submitted requests count toward rounds."
+
+    def choices(self, ui):
+        actions = [("Save draft", lambda refs: self.apply(ui, refs, save=True))]
+        if not self.review:
+            label = "Submit saved draft" if self.draft.residents else "Add to rounds"
+            actions.append((label, lambda refs: self.apply(ui, refs, save=False)))
+        return actions
+
+    def apply(self, ui, refs, *, save):
+        args = self.session, self.selection
+        self.session.require(self.selection, "coordinate")
+        if self.queue.draft(*args).revision != self.draft.revision:
+            ui.message = "Another shift or the roster changed this draft. Review the latest selection."
+            return
+        people = selected(refs, self.available) if refs else ()
+        if save:
+            self.queue.save_draft(*args, people, revision=self.draft.revision)
+            ui.message = "Draft saved for the next shift." if people else "Draft cleared."
+            return
+        require(people and not self.review)
+        if self.draft.residents:
+            if set(people) != set(self.draft.residents):
+                ui.message = "Save the changed selection before submitting."
+                return
+            self.queue.submit_draft(*args, revision=self.draft.revision)
+        else:
+            self.queue.submit(*args, people)
+        ui.message = "The practice can now see the selected residents in its rounds demand."

@@ -1,4 +1,4 @@
-"""Transactional confirmation of server-selected consecutive portal offers.
+"""Search and transactional confirmation of consecutive portal offers.
 
 The trusted host owns the account store, practice, office and command scope.
 No HTTP route. Install the receipt table only in an isolated synthetic site.
@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..group_scheduling import Visit
 from .accounts import PortalSession, _references
 from .workflows import Held, SlotTaken, current_reservation, digest, opaque, require
 
@@ -27,6 +28,17 @@ class Choice:
         require(type(self.revision) is int and self.revision > 0)
 
 
+@dataclass(frozen=True, repr=False)
+class FamilyOffer:
+    """Keep choices on the server for confirmation. Display only the summary."""
+    starts: int
+    ends: int
+    zone: str
+    clinician: str
+    location: str
+    choices: tuple[Choice, ...]
+
+
 def _day(offer):
     try:
         zone = ZoneInfo(offer["zone"])
@@ -34,6 +46,7 @@ def _day(offer):
     except (OverflowError, OSError, TypeError, ValueError, ZoneInfoNotFoundError) as exc:
         raise Held() from exc
     require(start.utcoffset() == end.utcoffset())
+    require(all(t.replace(fold=0).utcoffset() == t.replace(fold=1).utcoffset() for t in (start, end)))
     require(start.date() == end.date() or end.time() == datetime.min.time()
             and end.date().toordinal() == start.date().toordinal() + 1)
     return start.date()
@@ -46,6 +59,61 @@ def _resource(api, offer):
     publication = api.schedule.publications.get(offer["id"])
     require(publication is not None)
     return publication.provider_id, publication.location_id, publication.mode
+
+
+@dataclass(frozen=True)
+class SearchWindow:
+    """Optional owner-time bounds in epoch seconds and native scheduling preferences."""
+    start: int
+    end: int
+    provider: str | None = None
+    location: str | None = None
+
+    def __post_init__(self):
+        require(type(self.start) is int and type(self.end) is int and self.start < self.end)
+        _references(*(ref for ref in (self.provider, self.location) if ref is not None))
+
+    def includes(self, row, resource):
+        return (self.start <= row["starts"] and row["ends"] <= self.end
+                and self.provider in (None, resource[0]) and self.location in (None, resource[1]))
+
+
+def _index(api, patient, minutes, window):
+    """Index candidates by identity and instant, independent of display labels."""
+    offers = api._booking_choices_for(patient, ())[""]
+    by_start = {}
+    for row in offers:
+        if row["ends"] - row["starts"] != minutes * 60:
+            continue
+        try:
+            identity = _resource(api, row), row["zone"], _day(row)
+        except Held:
+            continue
+        if window and not window.includes(row, identity[0]):
+            continue
+        # The owner orders equivalent publications by slot id.
+        by_start.setdefault((identity, row["starts"]), row)
+    return by_start
+
+
+def _chains(api, visits, patients, grants, limit, window=None):
+    indexes = [_index(api, patient, visit.minutes, window) for visit, patient in zip(visits, patients)]
+    result = []
+    for (identity, start), first in indexes[0].items():
+        end = start
+        choices = []
+        for index, grant in zip(indexes, grants):
+            row = index.get((identity, end))
+            if row is None:
+                break
+            choices.append(Choice(grant.subject, grant.id, row["id"], row["revision"]))
+            end = row["ends"]
+        else:
+            result.append(FamilyOffer(start, end, first["zone"], first["clinician"],
+                                      first["location"], tuple(choices)))
+            if len(result) == limit:
+                break
+    return tuple(result)
 
 
 class FamilyBooking:
@@ -63,13 +131,38 @@ class FamilyBooking:
             )
         """)
 
-    def _authorize(self, actor, session, selection, choices):
+    def _grants(self, actor, session, selection, choices):
         require(isinstance(session, PortalSession) and session._store is self.accounts and session._actor == actor)
         current = session.require(selection, "schedule")
         require(current.kind == "patient" and current.practice == self.practice)
         grants = session.require_patients(self.practice, [c.patient for c in choices], "schedule", selection=selection)
+        return current.id, grants
+
+    def _authorize(self, actor, session, selection, choices):
+        selected, grants = self._grants(actor, session, selection, choices)
         require(all(g.id == c.grant for g, c in zip(grants, choices)))
-        return current.id
+        return selected
+
+    def search(self, command, principal, session, selection, visits, *, window=None, limit=10):
+        """Project ordered standard visits from trusted durations. No capacity is held."""
+        _references(selection)
+        require(window is None or type(window) is SearchWindow)
+        require(type(limit) is int and 1 <= limit <= 100)
+        require(type(visits) is tuple and visits and all(
+            type(v) is Visit and v.visit_type == "standard" and not v.resources for v in visits))
+        require(len({v.patient for v in visits}) == len(visits))
+        with command() as api:
+            actor = api.identity_key(principal)
+            selected, grants = self._grants(actor, session, selection, visits)
+            patients = self._patients(api, visits)
+            results = _chains(api, visits, patients, grants, limit, window)
+        # A registry transfer can happen before delivery without revoking a session grant.
+        with command() as api:
+            require(api.identity_key(principal) == actor)
+            require(self._grants(actor, session, selection, visits) == (selected, grants))
+            self._patients(api, visits)
+        require(self._grants(actor, session, selection, visits) == (selected, grants))
+        return results
 
     def _patients(self, api, choices):
         patients = [api.patient(c.patient) for c in choices]

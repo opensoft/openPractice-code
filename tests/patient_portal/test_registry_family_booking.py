@@ -7,8 +7,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from open_practice.group_scheduling import Visit
 from open_practice.patient_portal.accounts import Member, PortalAccounts
-from open_practice.patient_portal.registry_family_booking import FamilyBooking, Choice
+from open_practice.patient_portal.registry_family_booking import FamilyBooking, Choice, SearchWindow
 from open_practice.patient_portal.workflows import Held, SlotTaken
 from synthetic_site import ALICE, BOB, IDP, STAFF, START, Site
 
@@ -48,6 +49,70 @@ class FamilyBookingTests(TestCase):
 
     def book(self, key="original", actor=ALICE):
         return self.booking.confirm(self.site.command, actor, self.session, self.selection, key, tuple(self.choices))
+
+    def search(self, visits=None, **options):
+        if visits is None:
+            visits = tuple(Visit(p, m) for p, m in zip(self.people, (30, 20, 20, 20)))
+        return self.booking.search(self.site.command, ALICE, self.session, self.selection, visits, **options)
+
+    def test_find_and_confirm_one_chain_without_a_hold(self):
+        offer, = self.search()
+        # "first" and "slot-a" publish equivalent starts. Pick the first stable id once.
+        self.assertEqual(offer.choices, (Choice("a", self.grants[0].id, "first", 1), *self.choices[1:]))
+        self.assertEqual(offer.ends - offer.starts, 90 * 60)
+        self.assertEqual(self.site.count("history"), 0)
+        self.assertEqual(self.search((Visit("b", 30), Visit("a", 20)))[0].choices[0].patient, "b")
+        result = self.booking.confirm(self.site.command, ALICE, self.session, self.selection, "key", offer.choices)
+        self.assertEqual(len(result), 4)
+        self.assertEqual(self.search(), ())
+
+    def test_competing_staff_booking_after_search_rechecks_every_slot(self):
+        offer, = self.search()
+        self.site.call("staff_book", STAFF, "child3", "desk", "slot-child3")
+        self.assertEqual(self.search(), ())
+        with self.assertRaises(SlotTaken):
+            self.booking.confirm(self.site.command, ALICE, self.session, self.selection, "key", offer.choices)
+        self.assertEqual(self.site.count("history"), 1)
+
+    def test_search_requires_supported_terms_and_current_grants(self):
+        self.assertEqual(len(self.search((Visit("a", 30),), limit=1)), 1)
+        for visits in [(), (Visit("a", 30),) * 2, (Visit("a", 30, "extended"),),
+                       (Visit("a", 30, resources=("equipment",)),)]:
+            with self.assertRaises(Held):
+                self.search(visits)
+        self.assertEqual(self.search((Visit("a", 40),)), ())
+        self.accounts.revoke(self.grants[-1].id)
+        with self.assertRaises(PermissionError):
+            self.search()
+
+    def test_window_and_preferences_apply_to_the_entire_group(self):
+        start = START + 2 * 86400
+        end = start + 90 * 60
+        valid = SearchWindow(start, end, "Dr Aspen", "West clinic")
+        self.assertEqual(len(self.search(window=valid)), 1)
+        for window in [SearchWindow(start + 1, end), SearchWindow(start, end - 1),
+                       SearchWindow(start, end, "Dr Lake"), SearchWindow(start, end, location="East clinic")]:
+            self.assertEqual(self.search(window=window), ())
+
+    def test_transfer_before_search_response_withholds_whole_offer(self):
+        @contextmanager
+        def transfer_at_commit():
+            with self.site.command() as api:
+                yield api
+            self.site.change("UPDATE people SET office='east' WHERE id='child3'")
+
+        visits = tuple(Visit(p, m) for p, m in zip(self.people, (30, 20, 20, 20)))
+        with self.assertRaises(Held):
+            self.booking.search(transfer_at_commit, ALICE, self.session, self.selection, visits)
+
+    def test_gap_location_change_and_revision(self):
+        self.site.change("UPDATE slots SET revision=2 WHERE id='slot-child3'")
+        self.assertEqual(self.search()[0].choices[-1].revision, 2)
+        self.site.change("UPDATE slots SET location='Different' WHERE id='slot-child3'")
+        self.assertEqual(self.search(), ())
+        self.site.change("UPDATE slots SET location='West clinic',starts=starts+60,ends=ends+60 "
+                         "WHERE id='slot-child3'")
+        self.assertEqual(self.search(), ())
 
     def test_four_visits_and_reopen_replay(self):
         result = self.book()

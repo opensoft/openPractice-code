@@ -26,6 +26,108 @@ class RoundsSessionTests(TestCase):
     def make(self, visits, practice="practice", site="site"):
         return RoundsSession(practice, site, visits, authorize=lambda *scope: scope in self.grants)
 
+    def confirmed(self, readiness):
+        return RoundsSession("practice", "site", self.visits, readiness=readiness,
+                             authorize=lambda *scope: scope in self.grants)
+
+    def test_external_readiness_allows_skip_other_visit_then_return_to_same_booking(self):
+        source = {"v7": False, "v8": True}
+        session = self.confirmed(source.get)
+        self.assertEqual([v.ready for v in session.facility_view("nurse")[-2:]], [False, True])
+        self.assertEqual([v.ready for v in session.clinician_view("doc")[-2:]], [False, True])
+        session.skip("doc", "v7")
+        self.assertEqual(session.progress("v7"), "skipped")
+        session.start("doc", "v8")
+        self.assertEqual(session.progress("v8"), "in_contact")
+        source.update(v7=True, v8=False)
+        visits = session.clinician_worklist("doc").visits
+        self.assertTrue(visits[6].ready)
+        self.assertTrue(visits[7].ready)
+        session.end("doc", "v8")
+        session.start("doc", "v7")
+        session.end("doc", "v7")
+        session.wrap("doc", "v7")
+        self.assertEqual(session.progress("v7"), "wrapped")
+        self.assertEqual(session.facility_view("nurse")[6].status, "seen")
+        report = session.close("doc", owner="Dr. Lee", missed={})
+        self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 8, 6, 8))
+        self.assertEqual([v.reference for v in report.outstanding], ["v6", "v8"])
+        self.assertEqual(session.progress("v8"), "seen")
+
+    def test_external_readiness_is_required_at_contact_and_cannot_be_set_locally(self):
+        source = {"v7": True}
+        session = self.confirmed(source.get)
+        self.assertTrue(session.clinician_worklist("doc").visits[6].ready)
+        for invalid in (None, False, 1, "ready"):
+            source["v7"] = invalid
+            with self.assertRaises(ValueError):
+                session.start("doc", "v7")
+            self.assertFalse(session.facility_view("nurse")[6].ready)
+            self.assertFalse(session.clinician_worklist("doc").busy)
+        with self.assertRaises(PermissionError):
+            session.set_ready("nurse", "v7", True)
+        self.assertEqual(session.progress("v7"), "waiting")
+        session.skip("doc", "v7")
+        with self.assertRaises(PermissionError):
+            session.set_ready("nurse", "v7", True)
+        with self.assertRaises(ValueError):
+            session.start("doc", "v7")
+        self.assertEqual(session.progress("v7"), "skipped")
+
+    def test_revocation_during_readiness_refresh_does_not_open_contact_or_take_clinician(self):
+        grant = ("doc", "practice", "site", "clinician", "A7")
+
+        def refresh(ref):
+            if ref == "v7":
+                self.grants.discard(grant)
+            return True
+
+        session = self.confirmed(refresh)
+        with self.assertRaises(PermissionError):
+            session.start("doc", "v7")
+        self.assertEqual(session.progress("v7"), "waiting")
+        self.assertFalse(session.clinician_worklist("doc").busy)
+        session.start("doc", "v8")
+        self.assertEqual(session.progress("v8"), "in_contact")
+
+    def test_views_filter_revoked_grants_after_lookups_and_never_query_hidden_or_finished_visits(self):
+        reads = []
+
+        def refresh(ref):
+            reads.append(ref)
+            if ref == "v8":
+                self.grants.discard(("doc", "practice", "site", "clinician", "A7"))
+                self.grants.discard(("nurse", "practice", "site", "facility", "A7"))
+            return True
+
+        session = self.confirmed(refresh)
+        self.assertNotIn("A7", [v.resident for v in session.clinician_view("doc")])
+        self.assertNotIn("A7", [v.resident for v in session.facility_view("nurse")])
+        self.assertEqual(reads, ["v7", "v8", "v8"])
+
+    def test_progress_returns_only_status_without_access_or_readiness_callbacks(self):
+        def unexpected(*args):
+            self.fail("Progress lookup must not invoke a callback.")
+
+        session = RoundsSession("practice", "site", self.visits, authorize=unexpected, readiness=unexpected)
+        self.assertEqual(session.progress("v7"), "waiting")
+        with self.assertRaises(PermissionError):
+            session.progress("unknown")
+
+    def test_closeout_keeps_current_unavailability_holds_and_reason_separate_from_progress(self):
+        session = self.confirmed({"v7": False, "v8": True}.get)
+        session.skip("doc", "v7")
+        session.start("doc", "v8")
+        session.end("doc", "v8")
+        report = session.close("doc", owner="Dr. Lee", missed={"v7": "Unavailable"})
+        self.assertEqual((report.seen, report.wrapped, report.holds), (7, 5, 8))
+        self.assertFalse(report.returned[0].ready)
+        self.assertEqual(report.returned[0].reason, "Unavailable")
+        self.assertEqual(session.progress("v7"), "queued")
+        self.grants.remove(("doc", "practice", "site", "clinician", "A7"))
+        with self.assertRaises(PermissionError):
+            session.clinician_worklist("doc")
+
     def finish_seven(self):
         self.session.skip("doc", "v8")
         self.session.start("doc", "v7")

@@ -119,6 +119,14 @@ class RebalanceReview:
         self._latest: dict[date, tuple[WeekInputs, str | None]] = {}
         self._proposals: dict[str, Proposal] = {}
         self._events: list[ReviewEvent] = []
+        self._decision_store = None
+
+    def bind_decisions(self, store):
+        """Attach the host decision journal before the first proposal."""
+        with self._lock:
+            if self._proposals or self._decision_store is not None:
+                raise ValueError("Attach one decision journal to a fresh board.")
+            self._decision_store = store
 
     @property
     def practice(self):
@@ -130,6 +138,8 @@ class RebalanceReview:
             raise PermissionError("Current practice staff access is required.")
 
     def _record(self, proposal: Proposal, actor: str, action: str, observed: WeekInputs | None) -> Proposal:
+        if self._decision_store is not None:
+            proposal = self._decision_store.reconcile(proposal)
         self._proposals[proposal.id] = proposal
         self._events.append(ReviewEvent(self._practice, proposal.id, proposal.week,
                                         proposal.revision, actor, action, proposal.status,
@@ -161,11 +171,32 @@ class RebalanceReview:
             self._check(actor)
             previous = self._previous(actor, week, current)
             if previous is not None:
+                if self._decision_store is not None and previous.status == "pending":
+                    previous = self._decision_store.reconcile(previous)
+                    self._proposals[previous.id] = previous
                 return previous
             proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare(),
                                 timing_revision=current.timing_revision)
-            self._latest[week] = current, proposal.id
-            return self._record(proposal, actor, trigger, current)
+            recorded = self._record(proposal, actor, trigger, current)
+            self._latest[week] = current, recorded.id
+            return recorded
+
+    def comparison(self, actor, monday, revision, timing_revision):
+        """Check a queued comparison without generating a manual proposal on read."""
+        with self._lock:
+            self._check(actor)
+            if type(monday) is not date or monday.weekday() != 0:
+                raise ValueError("Select the Monday of the review week.")
+            current = self._read(self._practice, monday)
+            self._check(actor)
+            if (current.revision, current.timing_revision) != (revision, timing_revision):
+                return None
+            prior = self._latest.get(monday)
+            if prior:
+                snapshot, ref = prior
+                if snapshot != current or not ref or self._proposals[ref].status != "pending":
+                    return None
+            return current.compare()
 
     def review(self, actor: str, proposal_id: str, decision: str) -> Proposal:
         with self._lock:

@@ -2,11 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from itertools import permutations
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from open_practice import hooks, rebalance_scheduler
 from open_practice.rebalance import RebalanceReview, WeekInputs
+from open_practice.rebalance_inbox import ReviewInbox
 from open_practice.rebalance_scheduler import ReviewTarget, scheduled_review
 from open_practice.round_events import WeeklyRebalance
 from open_practice.rounds_simulator import Block, Visit
@@ -39,6 +42,100 @@ class RebalanceReviewTests(TestCase):
     def read(self, practice, week):
         self.reads.append((practice, week))
         return self.inputs
+
+    def create_inbox(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "reviews.sqlite"
+        self.monday = datetime.combine(MONDAY, datetime.min.time(), tzinfo=timezone.utc)
+        return ReviewInbox(self.path, self.board)
+
+    def test_inbox_survives_worker_restart_and_separates_read_receipts(self):
+        inbox = self.create_inbox()
+        target = inbox.target(STAFF, enabled=True)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(target.run, (self.monday, self.monday)))
+        notice = inbox.notice(REVIEWER, MONDAY)
+        self.assertFalse(notice.read)
+        self.assertTrue(inbox.notice(REVIEWER, MONDAY, acknowledge=notice.key).read)
+        fresh = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+        reopened = ReviewInbox(self.path, fresh)
+        self.assertTrue(reopened.notice(REVIEWER, MONDAY).read)
+        self.assertEqual(fresh.history(REVIEWER), ())
+        reopened.target(STAFF, enabled=True).run(self.monday)
+        self.assertTrue(reopened.notice(REVIEWER, MONDAY).read)
+        self.assertFalse(reopened.notice(STAFF, MONDAY).read)
+        self.assertEqual(self.board.history(REVIEWER)[0].status, "pending")
+        self.assertNotIn(b"private", self.path.read_bytes())
+
+    def test_inbox_rejects_stale_acknowledgment_and_revision_rollback(self):
+        inbox = self.create_inbox()
+        job = inbox.target(STAFF, enabled=True)
+        job.run(self.monday)
+        original = inbox.notice(REVIEWER, MONDAY)
+        self.inputs = replace(self.inputs, timing_revision=1)
+        self.assertIsNone(inbox.notice(REVIEWER, MONDAY))
+        self.assertEqual(len(self.board.history(REVIEWER)), 1)
+        job.run(self.monday)
+        with self.assertRaises(ValueError):
+            inbox.notice(REVIEWER, MONDAY, acknowledge=original.key)
+        self.assertFalse(inbox.notice(REVIEWER, MONDAY).read)
+        self.inputs = replace(self.inputs, revision=2, timing_revision=0)
+        fresh = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+        worker = ReviewInbox(self.path, fresh)
+        retry = worker.target(STAFF, enabled=True)
+        with self.assertRaises(ValueError):
+            retry.run(self.monday)
+        self.inputs = replace(self.inputs, revision=3, timing_revision=1)
+        retry.run(self.monday)
+        self.assertEqual(worker.notice(STAFF, MONDAY).key.calendar_revision, 3)
+
+    def test_worker_with_stale_calendar_cannot_decide_after_another_delivery(self):
+        inbox = self.create_inbox()
+        job = inbox.target(STAFF, enabled=True)
+        job.run(self.monday)
+        old = self.inputs
+        other = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=lambda *_: old)
+        ReviewInbox(self.path, other)
+        prior = other.propose(STAFF, MONDAY)
+        self.inputs = replace(self.inputs, revision=2)
+        job.run(self.monday)
+        with self.assertRaises(ValueError):
+            other.review(REVIEWER, prior.id, "approve")
+        self.assertEqual(inbox.notice(STAFF, MONDAY).key.calendar_revision, 2)
+
+    def test_closed_revision_stays_closed_for_existing_worker_and_restart(self):
+        inbox = self.create_inbox()
+        for revision, decision in enumerate(("decline", "approve"), 1):
+            self.inputs = replace(self.inputs, revision=revision)
+            inbox.target(STAFF, enabled=True).run(self.monday)
+            notice = inbox.notice(REVIEWER, MONDAY)
+            worker = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+            concurrent = ReviewInbox(self.path, worker)
+            other = worker.propose(STAFF, MONDAY)
+            proposal = self.board.propose(STAFF, MONDAY)
+            closed = self.board.review(REVIEWER, proposal.id, decision)
+            with self.assertRaises(ValueError):
+                worker.review(REVIEWER, other.id, "approve")
+            fresh = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+            restarted = ReviewInbox(self.path, fresh)
+            for host, board in ((concurrent, worker), (restarted, fresh)):
+                self.assertIsNone(host.notice(REVIEWER, MONDAY))
+                with self.assertRaises(ValueError):
+                    host.notice(REVIEWER, MONDAY, acknowledge=notice.key)
+                host.target(STAFF, enabled=True).run(self.monday)
+                self.assertEqual(board.propose(STAFF, MONDAY).status, closed.status)
+
+    def test_inbox_hides_closed_reviews_and_other_practices(self):
+        inbox = self.create_inbox()
+        inbox.target(STAFF, enabled=True).run(self.monday)
+        other = RebalanceReview("practice-b", authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+        self.assertIsNone(ReviewInbox(self.path, other).notice("outside", MONDAY))
+        with self.assertRaises(PermissionError):
+            inbox.notice("outside", MONDAY)
+        proposal, = self.board.history(STAFF)
+        self.board.review(REVIEWER, proposal.id, "decline")
+        self.assertIsNone(inbox.notice(REVIEWER, MONDAY))
 
     def run_timer(self, *, flag=1, day=MONDAY, actor=STAFF, app="host", duplicate=False, extra=()):
         site = Mock(conf={"open_practice_weekly_rebalance": flag, "open_practice_rebalance_host_app": app})

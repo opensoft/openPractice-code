@@ -120,6 +120,10 @@ class RebalanceReview:
         self._proposals: dict[str, Proposal] = {}
         self._events: list[ReviewEvent] = []
 
+    @property
+    def practice(self):
+        return self._practice
+
     def _check(self, actor: str) -> None:
         _reference(actor)
         if self._authorize(actor, self._practice) is not True:

@@ -54,6 +54,8 @@ on:
       - 'src/open_practice/timing_history.py'
       - 'src/open_practice/reviewed_timings.py'
       - 'src/open_practice/round_events.py'
+      - 'src/open_practice/hooks.py'
+      - 'src/open_practice/rebalance_scheduler.py'
       - 'src/open_practice/tests/test_reviewed_timings.py'
       - 'src/open_practice/tests/test_weekly_capacity.py'
       - 'src/open_practice/tests/test_timing_history.py'

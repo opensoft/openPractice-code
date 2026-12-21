@@ -29,8 +29,9 @@ class RoundQueueTests(TestCase):
                          Plan((Slot("second", 585, 600),), ("first",), 0))
         session.start("Lee", "second")
         session.set_ready("coordinator", "first", True)
+        during_contact = snapshot()
         with self.assertRaisesRegex(ValueError, "between contacts"):
-            preview(WINDOW, snapshot(), available=590)
+            preview(WINDOW, during_contact, available=590)
         session.end("Lee", "second")
         before = snapshot()
         self.assertEqual(preview(WINDOW, before, available=600),
@@ -46,6 +47,15 @@ class RoundQueueTests(TestCase):
         self.assertEqual(preview(window, visits, available=580),
                          Plan((Slot("first", 580, 595), Slot("second", 595, 610),
                                Slot("third", 610, 625)), (), 0))
+
+    def test_service_limit_applies_to_the_full_delayed_visit(self):
+        tight = replace(FIRST, valid_until=599)
+        exact = replace(SECOND, valid_until=600)
+        self.assertEqual(preview(WINDOW, (tight, exact), available=585),
+                         Plan((Slot("second", 585, 600),), (), 0, ("first",)))
+        for limit in (-1, False, 599.5, 1441):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                replace(FIRST, valid_until=limit)
 
     def test_not_ready_visits_wait_without_reserving_time(self):
         visits = (replace(FIRST, ready=False), replace(SECOND, status="skipped", ready=False))

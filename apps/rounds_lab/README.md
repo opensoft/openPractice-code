@@ -68,7 +68,16 @@ This example covers one site on the first Monday, with up to two substitutes and
 4. Return to Willow Court’s **Monday progress**. The estimated arrival is 9:25–9:35 AM. The coordinator sees no departure, route or buffer details. Mark A4 ready when available.
 5. In the staff view, choose **Dr. Kim arrived at 9:30 AM**. Both views now show the reported arrival. The first departure closes this Monday to further direct bookings and pre-trip callouts. Other dates remain available.
 
-This local exercise uses fixed example reports, a five-minute setup allowance and an illustrative arrival range of five minutes on either side of the estimate. Readiness never starts contact or changes a reservation. No GPS, live messaging, attendance, clinical or payroll update occurs. Oak Terrace’s separate **Provider rounds** exercise covers contact and closeout.
+This local exercise uses fixed example reports, a five-minute setup allowance and an illustrative arrival range of five minutes on either side of the estimate. Readiness never starts contact or changes a reservation. No GPS, live messaging, attendance, clinical or payroll update occurs.
+
+## Skip and return to a booked resident
+
+1. Start a fresh walkthrough, book A1 and A4 in order for January 11 and keep Dr. Lee. In Willow Court’s **Monday progress**, mark A1 unavailable and A4 ready.
+2. In **Plan rounds → Standing rounds → Monday progress**, report Dr. Lee leaving 15 minutes late and arriving at 9:40 AM. Choose **Skip A1 for now** and then **Start A4 at 9:45 AM**.
+3. Return to Willow Court’s **Monday progress**. A4 is in progress and its readiness controls are closed. Mark A1 ready.
+4. Back in Dr. Lee’s worklist, end A4 at 10 AM. Choose **Return to A1 at 10:00 AM** and end A1 at 10:15. Willow Court sees both visits as seen. Both retain their original bookings and billing holds.
+
+The example links one staff grant to Dr. Lee for contact. Reporting another provider’s trip gives no contact rights. The worklist offers ready visits in booking order. It checks that the full visit fits the admission, staff access and patient window. A delay can put a visit up for review. Simulated time advances by the planned duration. Finish an active visit before simulating a transfer of that resident. Oak Terrace’s separate **Provider rounds** exercise covers documentation and closeout.
 
 ## Try a different enrollment, visit pattern or weekly plan
 
@@ -129,7 +138,7 @@ python3 -m unittest open_practice.tests.test_published_rounds open_practice.test
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
 python3 -m unittest open_practice.tests.test_cover_candidates open_practice.tests.test_standing_cover
-python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch
+python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch open_practice.tests.test_round_queue
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

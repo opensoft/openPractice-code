@@ -22,7 +22,7 @@ LATE_WINDOW = "9:25 AM – 9:35 AM"
 CONTROLS = 'value="([^"]+)"[^>]*>'
 
 
-class RoundDayTests(TestCase):
+class BookedMonday:
     def setUp(self):
         self.lab = Lab()
         self.day = self.lab.round_day
@@ -75,6 +75,8 @@ class RoundDayTests(TestCase):
         self.assertEqual(self.book.bookings, self.booked)
         self.assertEqual(self.book.remaining, self.capacity)
 
+
+class RoundDayTests(BookedMonday, TestCase):
     def test_readiness_is_shared_and_delay_preserves_calendar(self):
         self.act(OPEN_DAY)
         self.act(self.control(READY_A1))
@@ -116,8 +118,11 @@ class RoundDayTests(TestCase):
         self.staff()
         self.act(OPEN_DAY)
         self.act(self.control("Dr. Kim arrived at 9:30 AM"))
+        delayed = "Expected start</span><b>9:35 AM"
+        self.assertIn(delayed, self.page())
         self.calendar()
         self.act(OPEN_DAY)
+        self.assertIn(delayed, self.page())
         self.assertIn("On site</span><b>9:30 AM", self.page())
         self.assertNotIn(LATE_WINDOW, self.page())
         self.assert_unchanged()

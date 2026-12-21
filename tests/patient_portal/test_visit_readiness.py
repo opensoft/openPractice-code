@@ -144,10 +144,11 @@ class VisitReadinessTests(TestCase):
         stage = "waiting"
         self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
         first, = self.entries()
-        for stage in ("private-note", None, {"reason": "private-note"}):
+        private = "private-note"
+        for stage in (private, None, {"reason": private}):
             with self.assertRaises(PermissionError) as failure:
                 self.entries()
-            self.assertNotIn("private-note", str(failure.exception))
+            self.assertNotIn(private, str(failure.exception))
             with self.assertRaises(PermissionError):
                 self.update(first, True)
         self.assertIsNone(self.service.status(self.visit))

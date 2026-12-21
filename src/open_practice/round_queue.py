@@ -21,12 +21,15 @@ class QueueVisit:
     end: int
     status: str
     ready: bool
+    valid_until: int | None = None
 
     def __post_init__(self):
         _references(self.reference, self.status)
         _interval(self.start, self.end)
         if self.status not in _STATUSES:
             raise ValueError("Unknown visit status.")
+        if self.valid_until is not None:
+            _minutes(self.valid_until, 0)
         if type(self.ready) is not bool:
             raise ValueError("Supply explicit readiness for each visit.")
 
@@ -43,6 +46,7 @@ class Plan:
     slots: tuple[Slot, ...]
     waiting: tuple[str, ...]
     overrun: int
+    review: tuple[str, ...] = ()
 
 
 def _validate(segment: Segment, visits: tuple[QueueVisit, ...]) -> None:
@@ -70,10 +74,12 @@ def preview(segment: Segment, visits: tuple[QueueVisit, ...], *, available: int)
     never start early. Overrun measures minutes from the segment end to a
     later projected finish, even past midnight. It is zero when there are no
     ready visits left. The return trip and buffer remain reserved.
+    A visit that would end after its service or access deadline needs
+    review and does not consume another resident's time.
     """
     _minutes(available, 0)
     _validate(segment, visits)
-    slots, waiting = [], []
+    slots, waiting, review = [], [], []
     cursor = available
     for visit in visits:
         if visit.status not in _PENDING:
@@ -82,7 +88,11 @@ def preview(segment: Segment, visits: tuple[QueueVisit, ...], *, available: int)
             waiting.append(visit.reference)
             continue
         start = max(cursor, visit.start)
-        cursor = start + (visit.end - visit.start)
+        end = start + (visit.end - visit.start)
+        if visit.valid_until is not None and end > visit.valid_until:
+            review.append(visit.reference)
+            continue
+        cursor = end
         slots.append(Slot(visit.reference, start, cursor))
     overrun = max(0, cursor - (segment.start + segment.minutes)) if slots else 0
-    return Plan(tuple(slots), tuple(waiting), overrun)
+    return Plan(tuple(slots), tuple(waiting), overrun, tuple(review))

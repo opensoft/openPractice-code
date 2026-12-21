@@ -1,8 +1,8 @@
 """One synthetic site round. Contact, wrap-up and billing holds are independent.
 
 The adapter supplies trusted prescheduled visits and checks the current role,
-practice, site and resident on every operation. There is no chart, calendar,
-queue or billing integration. A returned visit is an item in the local closeout.
+practice, site and resident for each actor. It must authorize the exact trip
+before reading progress. A returned visit is an item in the local closeout.
 """
 
 from collections.abc import Callable, Iterable, Mapping
@@ -89,16 +89,22 @@ def _reconcile(visits: Iterable[Visit], owner: str, missed: dict[str, str]) -> d
 
 
 class RoundsSession:
-    """Access checks take (actor, practice, site, role, resident) and must return True."""
+    """Callbacks run under the session lock and must not re-enter the session.
+
+    Access checks take (actor, practice, site, role, resident) and must return
+    True. An external readiness source owns all updates for its visits.
+    """
 
     def __init__(
         self, practice: str, site: str, visits: Iterable[Visit], *,
         authorize: Callable[[str, str, str, str, str], bool],
+        readiness: Callable[[str], bool | None] | None = None,
     ):
         _references(practice, site)
         self._practice = practice
         self._site = site
         self._authorize = authorize
+        self._readiness = readiness
         self._visits = _initial(visits)
         self._lock = Lock()
         self._contact_actor: str | None = None
@@ -108,18 +114,34 @@ class RoundsSession:
     def _allowed(self, actor: str, role: str, visit: Visit) -> bool:
         return self._authorize(actor, self._practice, self._site, role, visit.resident) is True
 
+    def _refresh(self, visit: Visit) -> Visit:
+        if self._readiness is not None and visit.status in ("waiting", "skipped"):
+            visit = replace(visit, ready=self._readiness(visit.reference) is True)
+        return visit
+
     def _visible(self, actor: str, role: str) -> tuple[Visit, ...]:
         _references(actor)
-        candidates = [v for v in self._visits.values() if self._allowed(actor, role, v)]
+        candidates = [self._refresh(v) for v in self._visits.values() if self._allowed(actor, role, v)]
         # Refreshing a later resident can invalidate an earlier grant.
         visible = tuple(v for v in candidates if self._allowed(actor, role, v))
         if not visible:
             raise PermissionError("No authorized round visits.")
         return visible
 
-    def _require_round(self, actor: str) -> None:
-        if len(self._visible(actor, "clinician")) != len(self._visits):
+    def _require_round(self, actor: str) -> tuple[Visit, ...]:
+        visible = self._visible(actor, "clinician")
+        if len(visible) != len(self._visits):
             raise PermissionError("Closeout requires access to the full round.")
+        return visible
+
+    def progress(self, reference: str) -> str:
+        """Status only for a trusted adapter that authorizes the current calendar visit."""
+        _references(reference)
+        with self._lock:
+            visit = self._visits.get(reference)
+            if visit is None:
+                raise PermissionError("Unknown round visit.")
+            return visit.status
 
     def facility_view(self, actor: str) -> tuple[Progress, ...]:
         with self._lock:
@@ -158,12 +180,17 @@ class RoundsSession:
             raise ValueError("Readiness must be explicit.")
         with self._lock:
             visit = self._require(actor, ref, "facility", ("waiting", "skipped"))
+            if self._readiness is not None:
+                raise PermissionError("Update readiness through the confirmed visit list.")
             self._visits[ref] = replace(visit, ready=ready)
 
     def _advance(self, actor: str, ref: str, status: str) -> None:
         with self._lock:
             visit = self._require(actor, ref, "clinician", _ALLOWED_FROM[status])
             if status == "in_contact":
+                visit = self._refresh(visit)
+                if self._readiness is not None and not self._allowed(actor, "clinician", visit):
+                    raise PermissionError("Cannot update this visit.")
                 if not visit.ready or self._contact_actor is not None:
                     raise ValueError("Contact requires a ready resident and a free clinician.")
                 self._contact_actor = actor
@@ -189,12 +216,12 @@ class RoundsSession:
         """Require an owner for unwrapped visits and a reason for every skipped visit."""
         reasons = dict(missed)
         with self._lock:
-            self._require_round(actor)
+            visible = self._require_round(actor)
             if self._report is not None:
                 if self._receipt != (owner, reasons):
                     raise ValueError("The round already closed with different instructions.")
                 return self._report
-            updated = _reconcile(self._visits.values(), owner, reasons.copy())
+            updated = _reconcile(visible, owner, reasons.copy())
             visits = tuple(updated.values())
             returned = tuple(v for v in visits if v.status == "queued")
             report = Closeout(

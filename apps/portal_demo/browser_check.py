@@ -87,6 +87,8 @@ def exercise(browser, url):
     family.get_by_label("Resident N1-3").check()
     click(family, "Save draft")
     see(family, "Shared draft · 30 patient minutes")
+    see(family, "Weekly rounds preview")
+    see(family, "Resident N1-2 · 15 min · Fri Jan 08, Fri Jan 15, Fri Jan 22 · On-demand coverage needs confirmation.")
     see(family, "Requested · 15 patient minutes")
     click(family, SIGN_OUT)
     click(family, SIGN_IN_AS_MAYA)

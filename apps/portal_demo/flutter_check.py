@@ -35,6 +35,7 @@ def verify(page, url):
     click(page, WILLOW)
     page.get_by_role("checkbox", name="Resident N1-2").click()
     click(page, "Save draft")
+    expect(page.get_by_role("heading", name="Weekly rounds preview", exact=True)).to_be_visible()
     click(page, "Clear draft")
     expect(page.get_by_role("button", name="Clear draft", exact=True)).to_have_count(0)
     resident = page.get_by_role("checkbox", name="Resident N1-2")

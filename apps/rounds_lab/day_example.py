@@ -54,7 +54,7 @@ class RoundDay:
         return tuple(v for run in self._confirmed_runs() for v in run.visits)
 
     def runs(self):
-        runs = self._confirmed_runs()
+        runs = tuple(self._confirmed_runs())
         if not runs:
             self.readiness.reconcile()
         return runs
@@ -65,22 +65,23 @@ class RoundDay:
         cover = self.rounds.cover
         schedule = self.rounds.schedule(only=self.rounds.start)
         if not schedule:
-            return ()
+            return
         row, = schedule
         if row.segment:
             current = cover.current_visits(cover.assigned_visits(cover.originals()))
-            if not current or cover.absent:
-                return ()
-            return (Run(row.segment, row.travel.outbound, current),)
+            if current and not cover.absent:
+                yield Run(row.segment, row.travel.outbound, current)
+            return
         offer = cover.book.current
         if not offer or offer.status != "accepted":
-            return ()
+            return
         slots = offer.segment if isinstance(offer.segment, tuple) else (offer.segment,)
         outbound = {provider: minutes for provider, _, minutes, _ in OPTIONS}
         visits = cover.replacements()
-        return tuple(Run(slot, outbound[slot.provider], assigned)
-                     for slot in dict.fromkeys(slots)
-                     if (assigned := tuple(v for v in visits if v.provider == slot.provider)))
+        for slot in dict.fromkeys(slots):
+            assigned = tuple(v for v in visits if v.provider == slot.provider)
+            if assigned:
+                yield Run(slot, outbound[slot.provider], assigned)
 
     def _authorized(self, actor, practice, site, segment):
         # The dispatch log calls this under its lock. Only read the booking plan.
@@ -100,7 +101,10 @@ class RoundDay:
     def can_open(self, grant):
         return self.covered(grant, (v for run in self.runs() for v in run.visits))
 
-    def open(self, staff):
+    def open(self):
+        if self.lab.page not in ("standing", "calendar"):
+            raise PermissionError
+        staff = self.lab.page == "standing"
         grant = self._access(staff)
         if not self.can_open(grant) or self._access(staff) != grant:
             raise PermissionError

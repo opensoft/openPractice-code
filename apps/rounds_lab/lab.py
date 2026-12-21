@@ -348,8 +348,8 @@ class Lab:
     def _rounds_page(self, action, fields):
         if self.page in (STAFF_DAY, SITE_DAY):
             self.round_day.act(action)
-        elif action == OPEN_DAY and self.page in ("standing", "calendar"):
-            self.round_day.open(self.page == "standing")
+        elif action == OPEN_DAY:
+            self.round_day.open()
         elif self.page == "planner":
             self._planner_action(action, fields)
         elif self.page == "standing":

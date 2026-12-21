@@ -7,6 +7,8 @@ on:
       - 'apps/registry_staff/**'
       - 'apps/rounds_lab/**'
       - 'src/open_practice/group_scheduling.py'
+      - 'src/open_practice/clinic_capacity.py'
+      - 'src/open_practice/tests/test_clinic_capacity.py'
       - 'src/open_practice/rounds_simulator.py'
       - 'src/open_practice/parallel_rounds.py'
       - 'src/open_practice/recurring_rounds.py'
@@ -108,6 +110,7 @@ jobs:
           "$python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/portal-py310-requirements.txt
           "$python" -m unittest discover -s tests/patient_portal -p 'test_*.py' -v
           "$PORTAL_PYTHON" -m unittest discover -s tests -p test_group_scheduling.py -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_clinic_capacity -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_simulator open_practice.tests.test_parallel_rounds -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history -v

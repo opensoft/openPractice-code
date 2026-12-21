@@ -86,8 +86,9 @@ class FamilySearchTests(TestCase):
         limited = self.approve("sibling", rights={"view", "balances"})
         for patient in ("sibling", "unlinked"):
             mixed = self.visits + (Visit(patient, 20),)
+            block = replace(self.block, visits=mixed)
             with self.assertRaises(PermissionError):
-                self.search.prepare(self.user, self.selection, (replace(self.block, visits=mixed),))
+                self.search.prepare(self.user, self.selection, (block,))
         self.selection = self.user.switch(limited.id)
         with self.assertRaises(PermissionError):
             self.prepare()

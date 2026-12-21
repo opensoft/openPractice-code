@@ -375,10 +375,7 @@ class GroupSchedule:
         visits = tuple(visits)
         search = _Search(day, through, provider, earliest, latest, step, first_patient)
         with self._lock:
-            options = self._options(actor, site, visits, search)
-            # Window and eligibility lookups may outlive an earlier grant.
-            self._check_family(actor, site, visits)
-            return options
+            return self._options(actor, site, visits, search)
 
     def _options(
         self, actor: str, site: str, visits: tuple[Visit, ...], search: _Search,
@@ -400,6 +397,8 @@ class GroupSchedule:
                 block = MoveBlock(*args, originals) if originals else Block(*args)
                 if self._offer(block, search.earliest, windows):
                     options.append(block)
+        # Window and eligibility lookups may outlive a grant for a new or moved visit.
+        self._check_family(actor, site, visits)
         return tuple(sorted(options, key=lambda b: (b.day, b.start, b.provider)))
 
     def _offer(self, block: Block, earliest: int, windows: list[Window]) -> bool:

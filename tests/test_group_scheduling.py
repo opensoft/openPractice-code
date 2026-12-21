@@ -137,6 +137,26 @@ class FamilyTests(TestCase):
         with self.assertRaises(PermissionError):
             schedule.family_options("parent", "office", FAMILY)
 
+    def test_withdrawal_during_move_search_withholds_the_original_appointment(self):
+        expired = False
+
+        def read():
+            if expired:
+                self.grants.discard(("parent", "office", "child3"))
+            return [self.office, replace(self.office, day=WED)]
+
+        schedule = GroupSchedule(
+            "practice", windows=read,
+            authorize=lambda actor, site, patient: (actor, site, patient) in self.grants,
+        )
+        block, = schedule.family_options("parent", "office", FAMILY, day=MON)
+        booked = schedule.confirm("parent", block, "first")
+        refs = [visit.reference for visit in booked]
+        expired = True
+        with self.assertRaises(PermissionError):
+            schedule.move_options("parent", refs, day=WED)
+        self.assertEqual(schedule.current_appointment("parent", refs[0]), booked[0])
+
     def test_reordered_search_rechecks_the_first_grant_after_last_eligibility_lookup(self):
         checked = []
 

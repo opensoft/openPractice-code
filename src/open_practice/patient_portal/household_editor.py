@@ -104,8 +104,8 @@ def _render(view, revision, entries):
     return view.page(content + view.form("Back to My Accounts", "home"))
 
 
-def edit_household(access, view, actor, op, data):
-    """Render or edit the current draft. A successful submission returns None."""
+def edit_household(access, view, actor, op, data, *, accounts):
+    """Return to current accounts after submission, including a stale retry."""
     api = view.owner
     scope = access.practice, access.office, actor
     expected = {"op", "guard", "csrf_token"}
@@ -119,7 +119,7 @@ def edit_household(access, view, actor, op, data):
         "WHERE i.practice=? AND i.office=? AND i.actor=? AND i.submission=? AND i.purpose='register'",
         *scope, digest(data["revision"]),
     ).fetchone():
-        return None
+        return accounts(view, actor, "Registration submitted previously. No new request was created.")
     row = api.sql("SELECT revision,entries FROM household_drafts WHERE practice=? AND office=? AND actor=?",
                   *scope).fetchone()
     if row is None:
@@ -138,7 +138,7 @@ def edit_household(access, view, actor, op, data):
         for receipt, entry in zip(receipts, entries):
             api.sql("INSERT INTO registration_labels VALUES(?,?)", receipt, entry[0])
         api.sql("DELETE FROM household_drafts WHERE revision=?", revision)
-        return None
+        return accounts(view, actor, "Registration submitted for practice review.")
     require(op in ("family_add", "family_undo"))
     _edit(entries, op, data)
     updated = opaque()

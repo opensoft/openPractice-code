@@ -266,13 +266,20 @@ class PortalScreenTests(TestCase):
             self.assertIn("Registration withdrawn.", page.body)
             self.assertNotIn("&lt;First&gt;", page.body)
             self.assertIn("Second", page.body)
-        self.family_post(web, "family_register", revision=submission)
+        replay = self.family_post(web, "family_register", revision=submission)
+        self.assertIn("No new request was created.", replay.body)
+        self.assertNotIn("&lt;First&gt;", replay.body)
+        self.assertIn("Second", replay.body)
         with self.registry.command() as api:
             self.assertEqual(review_labels(self.access, api, STAFF), {receipts[1]: "Second"})
             self.assertEqual([ref for ref, _ in self.access.pending(api, STAFF)], receipts[1:])
             self.assertEqual(api.sql("SELECT count(*) FROM audit WHERE outcome='withdrawn'").fetchone()[0], 1)
             with self.assertRaises(Held):
                 self.access.match(api, STAFF, receipts[0], "a", evidence="old")
+        self.family_post(web, "family_withdraw", revision=tokens[1])
+        replay = self.family_post(web, "family_register", revision=submission)
+        self.assertIn("No new request was created.", replay.body)
+        self.assertNotIn("Pending registrations", replay.body)
         self.assertEqual(self.registry.count("family_intake"), 2)
 
     def test_pending_status_is_neutral_and_withdrawal_excludes_approval(self):
@@ -419,7 +426,8 @@ class PortalScreenTests(TestCase):
         logout, controller = self.post_sign_out()
         web = self.load()
         self.binding(web, "patient")
-        controller.return_value.logout_link = '<a href="https://id.example.test/logout">Finish signing out of Keycloak</a>'
+        controller.return_value.logout_link = (
+            '<a href="https://id.example.test/logout">Finish signing out of Keycloak</a>')
         result = web.screen()
         logout.assert_called_once_with()
         self.assertEqual(result.status, 200)
@@ -431,8 +439,8 @@ class PortalScreenTests(TestCase):
         self.assertIn(controller.return_value.logout_link, result.body)
         self.assertNotIn("Open my record", result.body)
         self.assertNotIn("form-proof", result.body)
-        result.delete_cookie.assert_called_once_with(web.COOKIE, path="/", secure=True, httponly=True,
-                                                    samesite="Strict")
+        result.delete_cookie.assert_called_once_with(
+            web.COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
         self.save.assert_not_called()
         self.owner.record_response.assert_not_called()
 

@@ -67,10 +67,7 @@ class FamilyPanel:
             if op == "family_withdraw":
                 withdraw(self.access, view, actor, data)
                 return self._accounts(view, actor, "Registration withdrawn.")
-            result = edit_household(self.access, view, actor, op, data)
-            if result is not None:
-                return result
-            return self._accounts(view, actor, "Registration submitted for practice review.")
+            return edit_household(self.access, view, actor, op, data, accounts=self._accounts)
         require(op in ("family_review", "family_register"))
         expected = {"op", "guard", "csrf_token"}
         if op == "family_register":

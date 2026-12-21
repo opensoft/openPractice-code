@@ -1,7 +1,7 @@
 """Dated demand for review in the synthetic host. No provider time is reserved."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 import sqlite3
 
@@ -31,6 +31,10 @@ class Occurrence:
     resident: str
     day: date
     minutes: int
+    revision: str = field(repr=False)
+
+    def withdrawal_label(self):
+        return f"Withdraw {self.resident} · {self.day:%b %d}"
 
     def label(self):
         mode = "On-demand" if self.day.weekday() == 4 else "Flexible"
@@ -51,6 +55,40 @@ class DemoRequests(FacilityRequests):
                     PRIMARY KEY(practice,organization,site,resident,admission,day)
                 )
             """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS withdrawn_weekly_requests(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    resident TEXT NOT NULL, admission TEXT NOT NULL, day TEXT NOT NULL,
+                    minutes INTEGER NOT NULL, revision TEXT NOT NULL, requester TEXT NOT NULL,
+                    original_grant TEXT NOT NULL, created TEXT NOT NULL, withdrawn_by TEXT NOT NULL,
+                    grant_id TEXT NOT NULL, withdrawn_at TEXT NOT NULL,
+                    PRIMARY KEY(practice,organization,site,resident,admission,day,revision)
+                )
+            """)
+
+    def withdraw_weekly(self, session, selection, row):
+        """Move only the displayed pending occurrence to history in one transaction."""
+        grant = self._grant(session, selection)
+        session.require(selection, "coordinate")
+        periods = self._periods(grant, (row.resident,))
+        period = periods[row.resident]
+        require(_covered(period, row.day, row.minutes, grant.expires_at))
+        key = (grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat(),
+               row.day.isoformat(), row.minutes, row.revision)
+        where = ("WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=? "
+                 "AND day=? AND minutes=? AND revision=?")
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check(session, selection, grant, periods)
+            actor = session._actor, grant.id, self.roster._clock().isoformat()
+            moved = db.execute("INSERT INTO withdrawn_weekly_requests "
+                               "SELECT practice,organization,site,resident,admission,day,minutes,revision,"
+                               "actor,grant_id,created,?,?,? FROM weekly_requests " + where, actor + key)
+            require(moved.rowcount == 1)
+            require(db.execute("DELETE FROM weekly_requests " + where, key).rowcount == 1)
+            session.require(selection, "coordinate")
+            self._check(session, selection, grant, periods)
 
     def seeded(self, db, period):
         """Only the original demo admission owns an undated request from the seed table."""
@@ -107,14 +145,14 @@ class DemoRequests(FacilityRequests):
 
     def _pending(self, scope, periods):
         with closing(sqlite3.connect(self.database)) as db:
-            rows = db.execute("SELECT resident,admission,day,minutes FROM weekly_requests "
+            rows = db.execute("SELECT resident,admission,day,minutes,revision FROM weekly_requests "
                               "WHERE practice=? AND organization=? AND site=? ORDER BY day,resident", scope)
             result = []
-            for ref, admission, value, minutes in rows:
+            for ref, admission, value, minutes, revision in rows:
                 period = periods.get(ref)
                 day = date.fromisoformat(value)
                 if period and period.start.isoformat() == admission and _covered(period, day, minutes):
-                    result.append(Occurrence(ref, day, minutes))
+                    result.append(Occurrence(ref, day, minutes, revision))
             return tuple(result)
 
     def weekly_state(self, session, selection):

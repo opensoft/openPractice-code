@@ -103,7 +103,6 @@ def calendar(lab, clock):
     example = lab.wednesday
     grant = example.facility_access()
     selection = lab.selection
-    lab.round_day.readiness.reconcile()
     # Read replacement options first so a transfer during the comparison
     # also filters the calendar. Recheck the proposal after the calendar read.
     cover = lab.standing.cover

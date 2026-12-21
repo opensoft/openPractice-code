@@ -271,6 +271,19 @@ class RoundDayTests(TestCase):
         self.act(OPEN_DAY)
         self.assertNotIn(READY, self.page())
 
+    def test_hold_observed_only_on_roster_retires_readiness(self):
+        self.act(OPEN_DAY)
+        self.act(self.control(READY_A1))
+        self.switch(WILLOW)
+        leave = (self.lab.standing.provider, NEXT_DAY)
+        self.lab.standing.leave.add(leave)
+        self.assertIn("Next in series · Wed Jan 13", self.page())
+        self.lab.standing.leave.remove(leave)
+        self.act("calendar")
+        self.act(OPEN_DAY)
+        self.assertNotIn(READY, self.page())
+        self.assertIn(READY_A1, self.page())
+
     def test_staff_observing_a_held_pair_also_retires_readiness(self):
         self.split()
         self.act(OPEN_DAY)

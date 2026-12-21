@@ -1,8 +1,8 @@
 """Optional patient section of My Accounts for the isolated portal host.
 
-The host supplies a reviewed household draft for the verified principal. Only a
-revision token travels back through the form. The host owns the labels, forms,
-practice, office and submission key. This view never creates a login epoch.
+The host supplies a reviewed draft or installs the isolated household editor.
+Practice, office and intake references stay server-owned. This view never
+creates a login epoch.
 """
 
 from dataclasses import asdict, dataclass
@@ -12,6 +12,7 @@ from typing import Callable
 
 from .accounts import _references
 from .family_intake import FamilyForm
+from .household_editor import edit_household
 from .registry_family_access import FamilyAccess, _active_patients
 from .views import text
 from .workflows import require
@@ -33,7 +34,7 @@ class HouseholdDraft:
 @dataclass(frozen=True)
 class FamilyPanel:
     access: FamilyAccess
-    load_draft: Callable
+    load_draft: Callable | None
 
     def _accounts(self, view, actor, status=""):
         self.access._enabled(view.owner)
@@ -60,6 +61,11 @@ class FamilyPanel:
         if op == "home":
             return self._accounts(view, actor)
         require(view.csrf and data.get("csrf_token") == view.csrf)
+        if self.load_draft is None:
+            result = edit_household(self.access, view, actor, op, data)
+            if result is not None:
+                return result
+            return self._accounts(view, actor, "Registration submitted for practice review.")
         require(op in ("family_review", "family_register"))
         expected = {"op", "guard", "csrf_token"}
         if op == "family_register":

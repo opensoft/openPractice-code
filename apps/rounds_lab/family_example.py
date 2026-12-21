@@ -1,5 +1,6 @@
 """Sample clinic schedule and explicit family search preferences."""
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta, timezone
 
 from components import choice, dropdown
 from open_practice.clinic_capacity import clinic_windows
@@ -29,10 +30,38 @@ class Preferences:
 class Clinic:
     def __init__(self, today, next_day, standing):
         self.today, self.next_day, self.standing = today, next_day, standing
+        self._references = {}
         self.saved = Preferences()
 
     def reset(self):
         self.saved = Preferences()
+
+    def remember(self, visits, grants):
+        # Index references, never a copy of the visit time or cancellation state.
+        by_patient = {grant.subject: grant for grant in grants}
+        for visit in visits:
+            self._references.setdefault(by_patient[visit.patient], set()).add(visit.reference)
+
+    @staticmethod
+    def can_view(grant):
+        return grant.kind == "patient" and {"view", "schedule"} <= grant.operations
+
+    def next_visit(self, lab):
+        selection = lab.selection
+        grant = lab.access("patient", "view")
+        if not self.can_view(grant):
+            raise PermissionError
+        upcoming = []
+        for reference in self._references.get(grant, ()):
+            visit = lab.schedule.current_appointment(lab.actor, reference)
+            if visit.patient != grant.subject or visit.site != CLINIC:
+                raise PermissionError
+            start = datetime.combine(visit.day, time.min, timezone.utc) + timedelta(minutes=visit.start)
+            if not visit.cancelled and start >= lab.now:
+                upcoming.append(visit)
+        if selection != lab.selection or lab.access("patient", "view") != grant:
+            raise PermissionError
+        return grant.subject, min(upcoming, key=lambda v: (v.day, v.start, v.reference), default=None)
 
     def providers(self):
         return {"rivera": RIVERA, "lee": self.standing.provider, "any": "Any eligible provider"}

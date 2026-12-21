@@ -81,22 +81,40 @@ def verified(_):
             + button(SIGN_IN, "signin"))
 
 
+def next_visit(lab):
+    person, visit = lab.clinic.next_visit(lab)
+    heading = title("Patients", "Next appointment", patient_name(person))
+    if visit is None:
+        return heading + panel("No upcoming appointments", "No confirmed visit is scheduled in this exercise.")
+    return heading + panel("Confirmed", line("Date", f"{visit.day:%A, %B %d, %Y}")
+                           + line("Time", f"{time(visit.start)} – {time(visit.end)} UTC")
+                           + line("Provider", visit.provider) + line("Location", f"{PRACTICE} clinic"))
+
+
+def _patient_rows(patients, clinic):
+    rows = ""
+    for person, grant in patients.items():
+        detail = "Self" if person == "maya" else "Child"
+        if "schedule" not in grant.operations:
+            detail += " · Scheduling unavailable"
+        rows += line(patient_name(person), detail)
+        if clinic.can_view(grant):
+            rows += button(f"Next visit for {FAMILY[person][0]}", f"next-{person}", "link")
+    return rows
+
+
 def accounts(lab):
-    patients = lab.patients(operation=None)
-    schedulable = set(lab.patients())
-    family = "".join(line(patient_name(p),
-                          ("Self" if p == "maya" else "Child")
-                          + ("" if p in schedulable else " · Scheduling unavailable"))
-                     for p in patients)
+    grants = [g for g in lab.session.my_accounts() if g.practice == PRACTICE]
+    patients = {g.subject: g for g in grants if g.kind == "patient"}
+    family = _patient_rows(patients, lab.clinic)
     if not patients:
         family = "<p>No patient profiles yet. Register yourself, your children or both.</p>"
     if lab.pending:
         family += button("Review pending registrations", "pending", "link")
     if lab.unregistered():
         family += button("Add Login", "add")
-    if schedulable:
+    if any("schedule" in grant.operations for grant in patients.values()):
         family += button("Schedule family", "family")
-    grants = [g for g in lab.session.my_accounts() if g.practice == PRACTICE]
     facilities = "".join(button(SITES[g.site], "site-" + g.site, "tile")
                          for g in grants if g.kind == "facility" and {"schedule", "roster"} <= g.operations)
     if any(can_coordinate(g) for g in grants):
@@ -327,8 +345,15 @@ def series(lab):
             + button("Back to roster", "back", "secondary"))
 
 
+def _drive_times(legs):
+    names = {**SITES, "home": "Home", "office": "Office"}
+    rows = "".join(line(f"{names[start]} → {names[end]}", f"{minutes} min")
+                   for start, end, minutes in legs)
+    return "<h3>Drive times</h3>" + rows
+
+
 def planner(lab):
-    result = lab.routes()
+    result, legs = lab.route_preview()
     plan = result.best
     management = "manage_coverage" in lab.access("staff").operations
     controls = (select("start", "Start from", ("home", "office"), lab.start)
@@ -359,7 +384,8 @@ def planner(lab):
     itinerary = f"""
         <section><h2>Suggested order</h2><div class="stats">
         {metric("Visits that fit", len(plan.scheduled))}{metric("Driving", str(plan.drive_minutes)+" min")}
-        </div>{stops}<p>{timing}</p><p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
+        </div>{stops}<p>{timing}</p>{_drive_times(legs)}
+        <p class="note">{comparison}</p><h3>{len(plan.pending)} pending</h3>
         {pending}{review}</section>"""
     if management:
         itinerary = grid(itinerary + coverage(lab, plan))
@@ -577,6 +603,7 @@ def document(lab, token, error=False):
     render = {"welcome": welcome, "login": login, "verify": verify, "verified": verified,
               "accounts": accounts, "add": add, "family": family,
               "review": review, "options": options, "confirmed": confirmed, "roster": roster,
+              "next-visit": next_visit,
               "planner": planner, "week": week, "team": team, "series": series,
               "split": split, "timing": timing, "provider": provider, "readiness": readiness,
               "relationships": relationships, "territories": territories,

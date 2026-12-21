@@ -66,9 +66,21 @@ def family_preferences(page, click, visible, fits):
     first_visit = "Mon Jan 11 · 12:00 PM – 12:30 PM"
     visible(first_visit)
     fits()
-    for role in (PLANNER, WILLOW, SCHEDULE_FAMILY):
+    click(MY_ACCOUNTS)
+    click("Next visit for Nia")
+    visible("Next appointment")
+    visible("12:00 PM – 12:30 PM UTC")
+    expect(page.get_by_text(ELI_NAME, exact=False)).to_have_count(0)
+    fits()
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    visible("Home → Willow Court")
+    visible("Pine House → Office")
+    fits()
+    for role in (WILLOW, SCHEDULE_FAMILY):
         click(MY_ACCOUNTS)
         click(role)
+        expect(page.get_by_text("Drive times", exact=True)).to_have_count(0)
         fits()
     click("View latest booking")
     visible(CONFIRMED)

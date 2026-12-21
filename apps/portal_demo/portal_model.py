@@ -7,6 +7,7 @@ scope, provider, slot, measurement and proposal decisions stay with the host.
 import json
 from secrets import token_urlsafe
 
+from staffing import HEADING, staffing_lines
 from origins import alternatives
 from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
@@ -178,6 +179,7 @@ class FlutterPortal(PortalUI):
         if current:
             sections += self.proposal(planner, data, current["status"])
         sections += [self.history_card(planner, data, site) for site in SITES]
+        sections.append(section(HEADING, staffing_lines(planner, data)))
         return "Plan rounds", sections
 
     def proposal(self, planner, data, status):

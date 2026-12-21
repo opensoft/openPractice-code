@@ -97,6 +97,8 @@ def exercise(browser, url):
     click(family, MY_ACCOUNTS)
     click(family, PLAN_ROUNDS)
     see(family, "6 requests · 90 patient minutes")
+    see(family, "One or two clinicians?")
+    see(family, "3 rostered · 2 eligible · 2 confirmed")
     click(family, "Rebalance week")
     click(family, "Confirm Willow Court closeout")
     see(family, "Requests or estimates changed")

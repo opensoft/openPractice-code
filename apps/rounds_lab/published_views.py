@@ -1,6 +1,7 @@
 """Staff plan for one Wednesday and Willow Court's own calendar."""
 from components import button, check, dropdown, grid, line, metric, panel, title, toolbar
 from cover_views import facility_cover
+from day_example import OPEN_DAY
 from published_example import MODES, ORIGINS, SOURCES
 
 WEDNESDAY = "Willow Court · Wednesday, January 6"
@@ -118,6 +119,8 @@ def calendar(lab, clock):
     else:
         content = title(WEDNESDAY, CALENDAR, "No published window yet. You can still request rounds.")
     content += facility_cover(cover, proposal, rows)
+    if lab.round_day.covered(grant, rows):
+        content += button("Monday progress", OPEN_DAY)
     if lab.selection != selection or example.facility_access() != grant:
         raise PermissionError
     return content + button("Back to roster", "back", "secondary")

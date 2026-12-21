@@ -1,6 +1,8 @@
 """Server-rendered walkthrough. Display only fixed fixture labels and computed values."""
 from billing_example import billing_settings, can_view_finance, finance
 from components import button, check, dropdown, grid, line, metric, panel, select, title, toolbar
+from day_example import SITE_DAY, STAFF_DAY
+from day_views import progress
 from estimate_example import duration_review
 from lab import ACTOR, CADENCES, DATED, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, dated_team, sim, team_example
 from operations import STAFF_TOOLS, can_coordinate
@@ -544,6 +546,8 @@ def document(lab, token, error=False):
               "billing": billing_settings, "finance": finance, "pricing": pricing,
               "estimates": duration_review, "representatives": representatives,
               "standing": standing, "confirm-series": confirm_series,
+              STAFF_DAY: lambda current: progress(current, time),
+              SITE_DAY: lambda current: progress(current, time),
               "friday": friday_coverage, "calendar": lambda current: calendar(current, time),
               "publication": lambda current: publication(current, time),
               "prepare": lambda current: preparation(current, patient_name, time)}[lab.page]

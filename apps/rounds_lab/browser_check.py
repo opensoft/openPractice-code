@@ -30,6 +30,7 @@ ELI_NAME = "Eli Lane"
 WEDNESDAY_ROUND = "Wednesday round"
 STANDING = "Standing rounds"
 RECURRING = "Recurring rounds"
+MONDAY = "Monday progress"
 
 
 def exercise(page, url):
@@ -458,6 +459,37 @@ def exercise(page, url):
     visible("Mon Jan 11, 09:30 – 09:45 · Dr. Kim")
     visible("Mon Jan 11, 09:45 – 10:00 · Dr. Choi")
     visible("Wed Jan 13, 09:30 – 09:45 · Dr. Lee")
+    fits()
+
+    click(MONDAY)
+    click("Mark A1 ready at 09:30")
+    click("Mark A4 unavailable at 09:45")
+    visible("Unavailable")
+    fits()
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click(STANDING)
+    click(MONDAY)
+    visible("Ready")
+    visible("Unavailable")
+    click("Dr. Kim left 15 min late")
+    visible("5 min · Review needed")
+    fits()
+    click(MY_ACCOUNTS)
+    click(WILLOW)
+    click(ROUND_CALENDAR)
+    click(MONDAY)
+    visible("9:25 AM – 9:35 AM")
+    visible("Expected start")
+    expect(page.get_by_text("5 min · Review needed", exact=True)).to_have_count(0)
+    click("Mark A4 ready at 09:45")
+    fits()
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click(STANDING)
+    click(MONDAY)
+    click("Dr. Kim arrived at 9:30 AM")
+    visible("On site")
     fits()
 
 

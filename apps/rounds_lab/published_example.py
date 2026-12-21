@@ -119,6 +119,8 @@ class WednesdayRound:
         yield from self.lab.relief.accepted()
 
     def _calendar_visits(self):
+        # Roster, calendar and saved-list reads can all observe a coverage hold.
+        self.lab.round_day.readiness.reconcile()
         # Standing appointments do not discharge one-off requests for this week.
         yield from self._all_visits()
         yield from self.lab.standing.confirmed_visits()

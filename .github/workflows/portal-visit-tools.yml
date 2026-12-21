@@ -11,6 +11,10 @@ on:
       - 'src/open_practice/recurring_rounds.py'
       - 'src/open_practice/weekly_capacity.py'
       - 'src/open_practice/rounds_session.py'
+      - 'src/open_practice/round_dispatch.py'
+      - 'src/open_practice/round_arrival.py'
+      - 'src/open_practice/tests/test_round_dispatch.py'
+      - 'src/open_practice/tests/test_round_arrival.py'
       - 'src/open_practice/territories.py'
       - 'src/open_practice/coverage_pricing.py'
       - 'src/open_practice/scheduling_facts.py'
@@ -82,6 +86,7 @@ jobs:
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_recurring_rounds open_practice.tests.test_rebalance -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_weekly_capacity open_practice.tests.test_timing_history -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_rounds_session open_practice.tests.test_territories -v
+          "$PORTAL_PYTHON" -m unittest open_practice.tests.test_round_dispatch open_practice.tests.test_round_arrival -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_scheduling_facts open_practice.tests.test_coverage_pricing -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_family_coordination open_practice.tests.test_rounds_eligibility -v
           "$PORTAL_PYTHON" -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel -v

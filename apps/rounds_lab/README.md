@@ -60,6 +60,16 @@ Choose **Offer both clinicians**. Willow Court can review each provider alongsid
 
 This example covers one site on the first Monday, with up to two substitutes and one handoff between visits. It prefers one clinician when possible. Otherwise it selects the complete pair with the least driving. A transfer, expired access or unavailable substitute can prevent approval. The practice must review unresolved holds. The example does not dispatch a provider, record attendance or change payroll.
 
+## Follow Monday rounds at Willow Court
+
+1. Book A1 and A4 for January 11. Keep Dr. Lee or accept the two-clinician offer above. The following times assume Dr. Kim and Dr. Choi are covering the round.
+2. In **Willow Court → Round calendar → Monday progress**, mark A1 ready and A4 unavailable. The example gives the Willow Court coordinator explicit coordination permission in addition to roster and scheduling access. A held visit is excluded. A replacement needs a new readiness report.
+3. In **My Accounts → Plan rounds → Standing rounds → Monday progress**, choose **Dr. Kim left 15 min late**. The expected start moves from 9:30 to 9:35 AM. The practice sees five minutes beyond the available patient time. The original booking and Dr. Choi’s trip stay unchanged.
+4. Return to Willow Court’s **Monday progress**. The estimated arrival is 9:25–9:35 AM. The coordinator sees no departure, route or buffer details. Mark A4 ready when available.
+5. In the staff view, choose **Dr. Kim arrived at 9:30 AM**. Both views now show the reported arrival. The first departure closes this Monday to further direct bookings and pre-trip callouts. Other dates remain available.
+
+This local exercise uses fixed example reports, a five-minute setup allowance and an illustrative arrival range of five minutes on either side of the estimate. Readiness never starts contact or changes a reservation. No GPS, live messaging, attendance, clinical or payroll update occurs. Oak Terrace’s separate **Provider rounds** exercise covers contact and closeout.
+
 ## Try a different enrollment, visit pattern or weekly plan
 
 - On a fresh **Sign in**, choose **Add Login**. **Link existing patient** sends Maya’s fictional details for a private match. Practice approval is still required. On a separate run, **Accept invitation** simulates an independent identity check and redeems a single-use invitation for Maya alone. The invitation stays inside the exercise. No email or registry lookup occurs.
@@ -119,6 +129,7 @@ python3 -m unittest open_practice.tests.test_published_rounds open_practice.test
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
 python3 -m unittest open_practice.tests.test_cover_candidates open_practice.tests.test_standing_cover
+python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'
 # Requires Playwright and Chromium. CHROMIUM_PATH can select a local Chromium.
 python3 apps/rounds_lab/browser_check.py

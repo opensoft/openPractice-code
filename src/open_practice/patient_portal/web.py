@@ -48,7 +48,7 @@ class FormScreen(Screen):
             require(op == "home")
             return self.page(_controller().button)
         require(op != "sign")
-        family_actions = ("home", "family_review", "family_register", "family_add", "family_undo")
+        family_actions = ("home", "family_review", "family_register", "family_add", "family_undo", "family_withdraw")
         if self.family is not None and not self.ctx.epoch and op in family_actions:
             return self.family.show(self, op, data)
         return super().patient(op, data)

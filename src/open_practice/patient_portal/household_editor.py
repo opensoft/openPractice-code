@@ -33,8 +33,44 @@ def review_labels(access, api, staff):
     access._reviewer(api, staff)
     return {r["receipt"]: r["label"] for r in api.sql(
         "SELECT i.receipt,l.label FROM family_intake i JOIN registration_labels l ON l.receipt=i.receipt "
-        "WHERE i.practice=? AND i.office=? AND i.patient IS NULL AND i.purpose='register'",
+        "WHERE i.practice=? AND i.office=? AND i.patient IS NULL AND i.withdrawn IS NULL AND i.purpose='register'",
         access.practice, access.office)}
+
+
+def _submitted(api, access, actor):
+    # A registry match alone must not change what the household sees. Only
+    # display labels supplied by this identity, never the registry's names.
+    return api.sql(
+        "SELECT i.receipt,l.label,i.withdrawn FROM family_intake i "
+        "JOIN registration_labels l ON l.receipt=i.receipt "
+        "WHERE i.practice=? AND i.office=? AND i.actor=? AND i.purpose='register' "
+        "AND NOT EXISTS (SELECT 1 FROM family_access a WHERE a.receipt=i.receipt) "
+        "ORDER BY i.rowid", access.practice, access.office, actor)
+
+
+def submitted_panel(access, view, actor):
+    items = []
+    for row in _submitted(view.owner, access, actor):
+        if row["withdrawn"] is None:
+            label = row["label"]
+            action = view.form(f"Withdraw registration for {label}", "family_withdraw",
+                               revision=digest(row["receipt"]))
+            items.append(f'<li>{text(label)} · Submitted for review{action}</li>')
+    if not items:
+        return ""
+    view.owner.audit(actor, None, "registration_status", "displayed")
+    return "<h3>Pending registrations</h3><ul>" + "".join(items) + "</ul>"
+
+
+def withdraw(access, view, actor, data):
+    """The owner transaction serializes withdrawal with matching and approval."""
+    require(set(data) == {"op", "guard", "csrf_token", "revision"})
+    api = view.owner
+    row = next((r for r in _submitted(api, access, actor) if digest(r["receipt"]) == data["revision"]), None)
+    require(row is not None)
+    if row["withdrawn"] is None:
+        api.sql("UPDATE family_intake SET withdrawn=? WHERE receipt=?", api.now, row["receipt"])
+        api.audit(actor, None, "registration", "withdrawn")
 
 
 def _edit(entries, op, data):

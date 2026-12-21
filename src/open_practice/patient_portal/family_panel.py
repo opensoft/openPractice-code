@@ -12,7 +12,7 @@ from typing import Callable
 
 from .accounts import _references
 from .family_intake import FamilyForm
-from .household_editor import edit_household
+from .household_editor import edit_household, submitted_panel, withdraw
 from .registry_family_access import FamilyAccess, _active_patients
 from .views import text
 from .workflows import require
@@ -48,6 +48,8 @@ class FamilyPanel:
             items.append(f'<li>{text(row["display"])} · {relationship} · {rights}</li>')
         body = "<h2>My Accounts</h2><h3>Patients</h3>"
         body += "<ul>" + "".join(items) + "</ul>" if items else "<p>No approved patient accounts yet.</p>"
+        if self.load_draft is None:
+            body += submitted_panel(self.access, view, actor)
         body += view.form("Add Login", "family_review")
         body += view.form("Present invitation", "pending", fields=view.prompt("Invitation", "invite"))
         body += view.form("Open my record", "enter")
@@ -62,6 +64,9 @@ class FamilyPanel:
             return self._accounts(view, actor)
         require(view.csrf and data.get("csrf_token") == view.csrf)
         if self.load_draft is None:
+            if op == "family_withdraw":
+                withdraw(self.access, view, actor, data)
+                return self._accounts(view, actor, "Registration withdrawn.")
             result = edit_household(self.access, view, actor, op, data)
             if result is not None:
                 return result

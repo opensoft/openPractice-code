@@ -135,8 +135,9 @@ class PortalUI:
             family += self.button(label, lambda r=ref: self.family(r), "link")
         if patients:
             family += self.button(SCHEDULE_FAMILY, lambda: self.family())
-        family += self.button("Review registrations" if outstanding else "Add Login",
-                              lambda: self.navigate(self.intake), "light" if patients else "")
+        if outstanding or self.db.available(self.who):
+            family += self.button("Review registrations" if outstanding else "Add Login",
+                                  lambda: self.navigate(self.intake), "light" if patients else "")
         work = ""
         if any(g.kind == "staff" for g in grants):
             work += panel('<small>Staff · Cedar Grove</small><h2>Provider schedule</h2>'
@@ -189,6 +190,8 @@ class PortalUI:
             names = ", ".join(NAMES[r] for r in patients)
             content += panel(f'<h2>Scheduling available</h2><p>{names}</p>'
                              + self.button(SCHEDULE_FAMILY, lambda: self.family()))
+        elif not available and not self.db.pending(self.who):
+            content += panel("<h2>Registration complete</h2><p>Review access for each person in My Accounts.</p>")
         return content
 
     def registration_action(self):

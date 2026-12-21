@@ -88,7 +88,8 @@ class FlutterPortal(PortalUI):
         actions = [self.tap(NAMES[ref], lambda r=ref: self.family(r)) for ref in patients]
         if patients:
             actions.append(self.tap(SCHEDULE_FAMILY, self.family))
-        actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
+        if pending or self.db.available(self.who):
+            actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
         for ref, receipt in outstanding.items():
             actions.append(self.tap("Withdraw registration for " + NAMES[ref], lambda r=receipt: self.withdraw(r)))
         grants = self.session.my_accounts()
@@ -133,6 +134,8 @@ class FlutterPortal(PortalUI):
                                      for r in available]))
         if schedulable(self.session):
             sections.append(section("Approved patients", actions=[self.tap(SCHEDULE_FAMILY, self.family)]))
+        if not sections:
+            sections.append(section("Registration complete", ["Review access for each person in My Accounts."]))
         return "Register family", sections
 
     def calendar(self):

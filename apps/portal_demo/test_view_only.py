@@ -59,6 +59,22 @@ class FamilyScopeTests(TestCase):
         self.assertFalse(schedulable(html.session))
         self.assertFalse(self.site.pending("maya"))
 
+    def test_completed_view_only_household_has_a_useful_final_screen(self):
+        self.ui.register(["maya", "theo"])
+        self.site.simulate_review("maya", "match", ["maya", "theo"])
+        self.approve(VIEW_ONLY, ["maya", "nia", "eli", "theo"])
+        for client in (PortalUI, FlutterPortal):
+            ui = client(self.site)
+            ui.sign_in("maya")
+            page = ui.render()
+            self.assertEqual(page.count("View only until"), 4)
+            self.assertNotIn("Add Login", page)
+            self.assertNotIn("Schedule family", page)
+            ui.navigate(ui.intake)
+            result = ui.render()
+            self.assertIn("Registration complete", result)
+            self.assertNotIn("Schedule family", result)
+
     def test_revocation_and_household_isolation(self):
         self.approve(VIEW_ONLY, ["nia"])
         self.ui.navigate(self.ui.accounts)

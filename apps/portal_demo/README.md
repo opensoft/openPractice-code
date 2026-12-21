@@ -24,6 +24,10 @@ The app uses one SQLite file per directory. It preserves synthetic login registr
 
 The demo uses local offer rows and the owner's transaction boundary. It does not contact a live identity provider, Frappe site, EHR, CRM, email service or calendar. No scheduled background jobs run.
 
+### Compare staffing and shared equipment
+
+Open **Oak Terrace**, add all three available residents to rounds, and open **Plan rounds**. Confirm the three Oak Terrace closeouts. In the Wednesday example, a single clinician fits three of four visits. Two can cover all four. If every visit needs the same kit and it is available only from 09:30 to 10:30, just two fit. This comparison uses one site at a time and makes no reservations.
+
 ## Checks
 
 Run `PYTHONPATH=src python3 -B -m unittest discover -s apps/portal_demo`. The Playwright exercise requires Chromium at `/usr/bin/chromium` and **changes the demo data**. Use only a fresh, disposable instance. Set `DEMO` to its base URL. Run `python3 apps/portal_demo/browser_check.py exercise`, restart the host with the same data directory and run `python3 apps/portal_demo/browser_check.py persisted`.

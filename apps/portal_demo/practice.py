@@ -177,7 +177,9 @@ class Practice:
         actor = IDP.actor(self.principal(who))
         with self.connection() as db:
             return {json.loads(r["form"])["ref"]: r for r in db.execute(
-                "SELECT i.form,i.receipt,i.patient,a.id,i.actor,a.revoked,a.closed_by FROM family_intake i "
+                "SELECT i.form,i.receipt,i.patient,a.id,i.actor,a.revoked,a.closed_by, "
+                "EXISTS(SELECT 1 FROM retired_matches r WHERE r.receipt=i.receipt) AS retired "
+                "FROM family_intake i "
                 "LEFT JOIN family_access a ON i.receipt=a.receipt WHERE i.actor=? AND i.practice=? "
                 "AND i.office=? AND i.purpose='register' AND i.withdrawn IS NULL ORDER BY i.rowid",
                 (actor, PRACTICE, OFFICE))}
@@ -194,7 +196,7 @@ class Practice:
         # or a pending review cannot start this synthetic renewal path.
         household = {name.lower() for name in FAMILIES[who]}
         return {ref: row["id"] for ref, row in self.intake(who).items()
-                if ref in household
+                if ref in household and not row["retired"]
                 and row["revoked"] is not None and row["closed_by"] == "reviewer"}
 
     def request_review(self, who, session, ref, previous, revision):

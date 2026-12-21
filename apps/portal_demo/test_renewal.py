@@ -69,6 +69,18 @@ class RenewalTests(TestCase):
         self.assertIn("Nia · Dependent · View only", browser.render())
         self.assertNotIn("nia", schedulable(browser.session))
 
+    def test_registry_retirement_after_revocation_disables_stale_request(self):
+        self.ui.end_access(self.grant)
+        _, command = next(self.ui.renewal_actions())
+        with self.site.connection() as db:
+            db.execute("UPDATE people SET active=0 WHERE id='nia'")
+        self.ui.navigate(self.ui.intake)
+        self.assertNotIn("Request new review for Nia", self.ui.render())
+        with self.assertRaises(Held):
+            command()
+        self.assertFalse(self.site.pending("maya"))
+        self.assertFalse(self.site.renewable("maya"))
+
     def test_scope_and_stale_review_controls(self):
         with self.assertRaises(Held):
             self.request()

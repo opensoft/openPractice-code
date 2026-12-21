@@ -563,6 +563,28 @@ def exercise(page, url):
     expect(page.get_by_text("Documentation · Dr. Lee", exact=True)).to_have_count(0)
     expect(page.get_by_text("Queue · Resident unavailable", exact=True)).to_have_count(0)
     fits()
+    review = "Review replacement for A1 · 09:30"
+    click(review)
+    visible("A1 · Mon Feb 08, 09:30 – 09:45 · Dr. Lee")
+    fits()
+    click("Keep waiting")
+    click(review)
+    click("Confirm replacement")
+    visible("Rebooked")
+    expect(page.get_by_role("button", name=review)).to_have_count(0)
+    fits()
+    click("Back to calendar")
+    visible("Resident A1 · Rebooked")
+    visible("Mon Feb 08, 09:30 – 09:45 · Dr. Lee")
+    fits()
+    click(MY_ACCOUNTS)
+    click(PLANNER)
+    click(STANDING)
+    click(MONDAY)
+    visible("Rebooked · Resident unavailable")
+    for label, value in (("Returned at closeout", "15 min"), ("Still to schedule", "0 min")):
+        expect(page.locator(".line").filter(has_text=label).locator("b")).to_have_text(value)
+    fits()
 
 
 if __name__ == "__main__":

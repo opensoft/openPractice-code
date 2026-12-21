@@ -130,8 +130,9 @@ class RebookingReviewTests(TestCase):
             user, selected, _ = self.login(missing, rights)
             with self.assertRaises(PermissionError):
                 self.review.prepare(user, selected, self.original, self.candidate)
+        different_store = PortalAccounts()
         with self.assertRaises(ValueError):
-            RebookingReview(PortalAccounts(), self.roster, self.readiness)
+            RebookingReview(different_store, self.roster, self.readiness)
         token = self.prepare()
         other = self.store.sign_in("coordinator", verified=True)
         selected = other.switch(self.grant.id)

@@ -87,6 +87,11 @@ The example links one staff grant to Dr. Lee for contact. Reporting another prov
 4. Select **Confirm closeout**. Dr. Lee owns any unfinished documentation. A1 returns to the sample scheduling queue with a reason. The original appointment times, remaining capacity and billing holds stay intact.
 5. Open **Willow Court**. The roster advances to the next booking. Staff with coordination access see A1 as **Needs scheduling** and A4 as **Seen** in the calendar and Monday progress. Reasons, documentation and billing details stay with the practice.
 
+6. In **Monday progress**, choose **Review replacement for A1 · 09:30**. With the original four dates booked for each resident, the first available time is Monday, February 8 at 9:30 AM. **Keep waiting** dismisses the offer without reserving any time.
+7. Review again and select **Confirm replacement**. The calendar shows the original as **Rebooked** and a separate 15-minute visit with Dr. Lee on February 8. Other visits keep their times. In the practice’s **Monday progress**, **Returned at closeout** stays at 15 minutes and **Still to schedule** falls to zero. Both billing holds remain.
+
+The facility reviews one missed visit at a time. The example uses the earliest later confirmed window with enough published time, leaving two calendar days between commitments for that resident. The missed visit itself does not count toward spacing. A changed appointment time requires another review. If coverage is withdrawn after booking, the replacement goes on hold and its minutes return to the outstanding total. The facility cannot book a second replacement.
+
 The queue and assignments exist only in this walkthrough. A changed roster requires practice reconciliation before the round can close. Contact durations are simulated and never become training observations, clinical records, payroll entries or claims.
 
 ## Try a different enrollment, visit pattern or weekly plan
@@ -147,6 +152,7 @@ python3 -m unittest open_practice.tests.test_family_coordination open_practice.t
 python3 -m unittest open_practice.tests.test_published_rounds open_practice.tests.test_rounds_travel
 python3 -m unittest open_practice.tests.test_rounds_offers open_practice.tests.test_relief_coverage
 python3 -m unittest open_practice.tests.test_standing_book open_practice.tests.test_standing_capacity
+python3 -m unittest open_practice.tests.test_round_rebooking
 python3 -m unittest open_practice.tests.test_cover_candidates open_practice.tests.test_standing_cover
 python3 -m unittest open_practice.tests.test_round_arrival open_practice.tests.test_round_dispatch open_practice.tests.test_round_queue open_practice.tests.test_round_reconciliation
 python3 -m unittest discover -s apps/rounds_lab -p 'test*.py'

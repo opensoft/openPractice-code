@@ -3,6 +3,7 @@ from collections import Counter
 
 from components import button, grid, line, panel, title
 from day_example import STAFF_DAY
+from rebook_example import OUTCOMES
 
 READINESS = {True: "Ready", False: "Unavailable", None: "Not reported"}
 
@@ -30,10 +31,8 @@ def _patient(visit, start, ready, token, status, clock):
     label = f"Resident {visit.resident} · {booked}"
     if status == "in_contact":
         return line(label, "In progress")
-    if status == "seen":
-        return line(label, "Seen")
-    if status == "queued":
-        return line(label, "Needs scheduling")
+    if status in OUTCOMES:
+        return line(label, OUTCOMES[status])
     content = line(label, READINESS[ready])
     if status == "skipped":
         content += line("Visit", "Return requested" if ready else "Skipped for now")
@@ -70,12 +69,12 @@ def _can_skip(visit, work):
     return not visit.ready or visit.reference in work.review or (work.overrun and not work.next_slot)
 
 
-def _worklist(day, run, ready, clock):
+def _worklist(day, run, ready, statuses, clock):
     work = day.worklist(run, ready)
     if not work:
         return ""
     desk = day.onsite
-    closeout = "" if work.active else desk.closeout.render(work)
+    closeout = "" if work.active else desk.closeout.render(work, statuses)
     if desk.closeout.pending or desk.closeout.closed:
         return closeout
     content = ("<h3>Dr. Lee’s worklist</h3><p>Simulate each visit at the time shown. "
@@ -110,6 +109,7 @@ def progress(lab, clock):
     day = lab.round_day
     staff = lab.page == STAFF_DAY
     rows, ready, tokens, statuses = day.board(staff)
+    replacements = "" if staff else day.rebooking.render(statuses)
     intro = ("Report each trip separately. Review delays before changing any appointment." if staff else
              "Update readiness for each visit. Arrival estimates do not change appointment times.")
     cards = ""
@@ -124,7 +124,8 @@ def progress(lab, clock):
             body += _patient(visit, None if onsite else start, ready[visit],
                              tokens.get(visit), statuses[visit], clock)
         if staff and onsite:
-            body += _worklist(day, run, ready, clock)
+            body += _worklist(day, run, ready, statuses, clock)
         cards += panel(run.segment.provider, body)
     return (title("Willow Court · Monday, January 11", "Round progress", intro)
-            + grid(cards) + button("Back to standing rounds" if staff else "Back to calendar", "back", "secondary"))
+            + grid(cards) + replacements
+            + button("Back to standing rounds" if staff else "Back to calendar", "back", "secondary"))

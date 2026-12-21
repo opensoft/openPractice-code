@@ -67,7 +67,8 @@ class StandingRounds:
             segments = self.publishable(self.schedule(), grant)
             if not segments or self.lab.wednesday.provider_access() != grant:
                 raise PermissionError
-            self.book = StandingBook(segments, authorize=self._authorized, covered=self._covered)
+            self.book = StandingBook(segments, authorize=self._authorized, covered=self._covered,
+                                     returned=self.lab.round_day.rebooking.authorized)
         else:
             raise PermissionError
 

@@ -67,11 +67,19 @@ class StandingBook:
         self._requests: dict[tuple[str, str], _Receipt] = {}
         self._replacements: dict[Reservation, Reservation] = {}
 
+    def snapshot(self) -> tuple[tuple[Segment, ...], tuple[Reservation, ...]]:
+        """Return matching windows and commitments for one trusted planning read."""
+        with self._lock:
+            return self._windows(), tuple(self._bookings.values())
+
+    def _windows(self) -> tuple[Segment, ...]:
+        return tuple(self._remaining[day] for day in sorted(self._remaining))
+
     @property
     def remaining(self) -> tuple[Segment, ...]:
         """Exact windows to supply to the next preview, including zero minutes when full."""
         with self._lock:
-            return tuple(self._remaining[day] for day in sorted(self._remaining))
+            return self._windows()
 
     @property
     def bookings(self) -> tuple[Reservation, ...]:
@@ -180,8 +188,8 @@ class StandingBook:
             booking = self._reserve(rows[0], original.service_start)
             self._recheck(actor, rows, original.service_start)
             self._require_returned(actor, original, segment)
-            # A queue lookup can outlive the current grant or admission.
-            self._require(actor, rows, original.service_start)
+            # Queue lookup may outlive the current coverage, grant or admission.
+            self._recheck(actor, rows, original.service_start)
             self._commit(booking)
             self._replacements[original] = booking
             return booking

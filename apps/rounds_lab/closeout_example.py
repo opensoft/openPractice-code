@@ -1,8 +1,10 @@
 """Review Monday's synthetic visit dispositions before explicitly closing the round."""
 from dataclasses import replace
+from datetime import timedelta
 
 from components import button, choice, dropdown, line
 from open_practice.round_reconciliation import reconcile
+from rebook_example import OUTCOMES
 
 REASONS = {
     "away": "Resident unavailable",
@@ -41,19 +43,30 @@ def _instructions(desk, work, reasons):
     return controls
 
 
-def _summary(desk, report, timing):
+def _summary(desk, report, timing, statuses=None):
+    # Preview returns every skipped visit. After closeout use only the board's
+    # validated snapshot, without consulting the roster or schedule again.
+    outcomes = {v.reference: statuses[desk.bookings[v.reference]] if statuses is not None else "queued"
+                for v in report.returned}
+    waiting = (desk.bookings[ref] for ref, status in outcomes.items() if status != "rebooked")
+    remaining = sum((visit.end - visit.start) // timedelta(minutes=1) for visit in waiting)
     content = (line("Visits seen", f"{report.seen} of {report.total}")
                + line("Wrapped", report.wrapped)
                + line("Billing holds preserved", report.holds)
                + line("Booked patient time", f"{timing.booked_minutes} min")
                + line("Simulated contact", f"{timing.contact_minutes} min")
                + line("Between contacts", f"{timing.gap_minutes} min")
-               + line("Still to schedule", f"{timing.returned_minutes} min"))
+               + line("Returned at closeout", f"{timing.returned_minutes} min")
+               + line("Still to schedule", f"{remaining} min"))
     if timing.overrun:
         content += line("Beyond patient window", f"{timing.overrun} min")
     for visit in report.outstanding + report.returned:
         booked = desk.bookings[visit.reference]
-        detail = "Documentation · " + visit.owner if visit.status == "seen" else "Queue · " + visit.reason
+        if visit.status == "seen":
+            detail = "Documentation · " + visit.owner
+        else:
+            status = outcomes[visit.reference]
+            detail = ("Queue" if status == "queued" else OUTCOMES[status]) + " · " + visit.reason
         content += line(f"{visit.resident} · {booked.start:%H:%M}", detail)
     return content
 
@@ -100,13 +113,13 @@ class RoundCloseout:
         else:
             raise PermissionError
 
-    def render(self, work):
+    def render(self, work, statuses):
         desk = self.desk
         if desk.day.reviewed_run() != desk.run:
             self.pending = None
             return "<p>The visit list changed. The practice must reconcile this round.</p>"
         if self.closed:
-            return "<h3>Monday round closed</h3>" + _summary(desk, *self.closed)
+            return "<h3>Monday round closed</h3>" + _summary(desk, *self.closed, statuses=statuses)
         if not self._matches(work):
             self.pending = None
             reasons = self.draft if self.selection == desk.day.lab.selection else {}

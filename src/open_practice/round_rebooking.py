@@ -46,6 +46,14 @@ def _commitments(bookings: tuple[Reservation, ...]) -> dict[date, Reservation]:
     return last
 
 
+def _check_window(window: Segment, dates: set[date], last: dict[date, Reservation]) -> None:
+    if type(window) is not Segment or window.day in dates:
+        raise ValueError("Supply one remaining segment per published date.")
+    prior = last.get(window.day)
+    if prior and (window.provider != prior.provider or window.start < prior.end):
+        raise ValueError("Remaining capacity must follow all existing visits for that clinician.")
+
+
 def options(
     original: Reservation, remaining: tuple[Segment, ...], bookings: tuple[Reservation, ...], *,
     min_days: int = 1,
@@ -69,12 +77,8 @@ def options(
     dates = set()
     choices = []
     for window in remaining:
-        if type(window) is not Segment or window.day in dates:
-            raise ValueError("Supply one remaining segment per published date.")
+        _check_window(window, dates, last)
         dates.add(window.day)
-        prior = last.get(window.day)
-        if prior and (window.provider != prior.provider or window.start < prior.end):
-            raise ValueError("Remaining capacity must follow all existing visits for that clinician.")
         if not window.confirmed or window.day <= need.day:
             continue
         if window.minutes < need.minutes or need.provider not in (None, window.provider):

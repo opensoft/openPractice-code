@@ -21,7 +21,7 @@ REMAINING = "Still to schedule</span><b>15 min"
 STAFF_ONLY = (CLOSED, REASON, OWNER, "Billing", "Wrapped", "Simulated contact", "onsite-")
 
 
-class MondayCloseoutTests(OnSiteMonday, TestCase):
+class ClosedMonday(OnSiteMonday):
     def missed_visit(self):
         self.arrive(AWAY_A1, READY_A4)
         self.click(SKIP_A1)
@@ -36,6 +36,8 @@ class MondayCloseoutTests(OnSiteMonday, TestCase):
         fields = self.reasons()
         self.lab.act(self.control(REVIEW), fields)
 
+
+class MondayCloseoutTests(ClosedMonday, TestCase):
     def test_preview_assigns_nothing_and_confirm_preserves_both_holds(self):
         self.missed_visit()
         self.review()

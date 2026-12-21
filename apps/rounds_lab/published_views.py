@@ -3,6 +3,7 @@ from components import button, check, dropdown, grid, line, metric, panel, title
 from cover_views import facility_cover
 from day_example import OPEN_DAY
 from published_example import MODES, ORIGINS, SOURCES
+from rebook_example import OUTCOMES
 
 WEDNESDAY = "Willow Court · Wednesday, January 6"
 CALENDAR = "Round calendar"
@@ -76,7 +77,7 @@ def _appointments(example, rows, outcomes):
     for row in rows:
         label = resident_name(row.resident)
         if row in outcomes:
-            label += " · Seen" if outcomes[row] == "seen" else " · Needs scheduling"
+            label += " · " + OUTCOMES[outcomes[row]]
         content += line(label, f"{row.start:%a %b %d, %H:%M} – {row.end:%H:%M} · {row.provider}")
     if not rows:
         content = "<p>No visits booked yet.</p>"

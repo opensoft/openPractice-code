@@ -284,6 +284,20 @@ class StandingBookTests(TestCase):
         self.assertEqual(self.book.remaining[1], WEEK[1])
         self.assertIsNone(self.book.replacement(original))
 
+    def test_coverage_lost_during_final_queue_lookup_cannot_consume_a_slot(self):
+        reads = []
+
+        def returned(actor, visit, segment):
+            reads.append(actor)
+            return True
+
+        original = self.returned_visit(returned=returned, covered=lambda segments: len(reads) < 2)
+        before = self.book.snapshot()
+        with self.assertRaises(PermissionError):
+            self.book.rebook("day", original, WEEK[1])
+        self.assertEqual(self.book.snapshot(), before)
+        self.assertIsNone(self.book.replacement(original))
+
     def test_revocation_during_final_queue_lookup_cannot_consume_a_slot(self):
         reads = []
 

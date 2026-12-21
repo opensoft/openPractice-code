@@ -43,8 +43,7 @@ def demand(practice, sites=tuple(SITES)):
             for ref, period in periods.items():
                 if period is None:
                     continue
-                if (ref, period.start.isoformat()) in requested or (
-                        period.start == NOW and db.execute("SELECT 1 FROM demand WHERE resident=?", (ref,)).fetchone()):
+                if (ref, period.start.isoformat()) in requested or practice.requests.seeded(db, period):
                     active.add(ref)
     return active
 
@@ -81,6 +80,8 @@ class Planner:
         self.store = ReviewedTimings(practice.path, PRACTICE, authorize=self.authorize)
 
     def check(self, operation):
+        if self.session._store is not self.practice.accounts:
+            raise PermissionError("Select a staff account in this practice.")
         grant = self.session.require(self.selection, operation)
         return grant.kind == "staff" and grant.subject == STAFF and grant.practice == PRACTICE
 
@@ -91,6 +92,9 @@ class Planner:
     def snapshot(self, practice=PRACTICE, week=WEEK):
         require((practice, week) == (PRACTICE, WEEK))
         return inputs(self.practice, self.store, week)
+
+    def weekly_requests(self):
+        return self.practice.requests.for_review(self, PRACTICE, ROSTERS, SITES)
 
     def recorded(self, site, *, returns=False):
         require(site in SITES and self.check("review"))
@@ -179,7 +183,8 @@ class RosterForm:
         self.queue = practice.requests
         self.rows = roster_view(practice, session, site, selection=self.selection)
         self.draft = self.queue.draft(session, self.selection)
-        self.available = tuple(ref for ref, _, waiting in self.rows if not waiting)
+        self.weekly, requested = self.queue.weekly_state(session, self.selection)
+        self.available = tuple(ref for ref, _, waiting in self.rows if not waiting and ref not in requested)
         self.minutes = sum(m for ref, m, waiting in self.rows if not waiting and ref in self.draft.residents)
         self.review = self.draft.needs_review or not set(self.draft.residents) <= set(self.available)
 
@@ -195,9 +200,12 @@ class RosterForm:
         if not self.review:
             label = "Submit saved draft" if self.draft.residents else "Add to rounds"
             actions.append((label, lambda refs: self.apply(ui, refs, save=False)))
+            if self.draft.residents:
+                for day, caption in ((0, "Request 3 Mondays"), (4, "Request 3 on-demand Fridays")):
+                    actions.append((caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)))
         return actions
 
-    def apply(self, ui, refs, *, save):
+    def apply(self, ui, refs, *, save, weekday=None):
         args = self.session, self.selection
         self.session.require(self.selection, "coordinate")
         if self.queue.draft(*args).revision != self.draft.revision:
@@ -214,6 +222,11 @@ class RosterForm:
             return
         expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}
         try:
+            if weekday is not None:
+                require(self.draft.residents and not save)
+                self.queue.submit_weekly(*args, self.draft, weekday, expected)
+                ui.message = "Weekly requests sent for practice review. No time is reserved."
+                return
             if self.draft.residents:
                 self.queue.submit_draft(*args, revision=self.draft.revision, expected_minutes=expected)
             else:

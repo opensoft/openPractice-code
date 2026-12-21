@@ -1,0 +1,141 @@
+"""Dated demand for review in the synthetic host. No provider time is reserved."""
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+import sqlite3
+
+from open_practice.patient_portal.facility_requests import DraftConflict, DurationChanged, FacilityRequests
+from open_practice.patient_portal.workflows import require
+from open_practice.recurring_rounds import Pattern
+
+
+PENDING = "Weekly requests awaiting review"
+
+
+def weekly_pattern(today, weekday):
+    require(type(weekday) is int and weekday in (0, 4))
+    return Pattern(today, (weekday,), count=3)
+
+
+def _covered(period, day, minutes, expires=None):
+    """A request needs room for the visit, without reserving a specific start."""
+    start = datetime.combine(day, time(9), timezone.utc)
+    end = start + timedelta(minutes=minutes)
+    return (period.contains(start) and (period.end is None or end <= period.end)
+            and (expires is None or end <= expires))
+
+
+@dataclass(frozen=True)
+class Occurrence:
+    resident: str
+    day: date
+    minutes: int
+
+    def label(self):
+        mode = "On-demand" if self.day.weekday() == 4 else "Flexible"
+        return f"{self.day:%a %b %d} · Resident {self.resident} · {self.minutes} min · {mode}"
+
+
+class DemoRequests(FacilityRequests):
+    def __init__(self, *args, initial, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.initial = initial
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS weekly_requests(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    resident TEXT NOT NULL, admission TEXT NOT NULL, day TEXT NOT NULL,
+                    minutes INTEGER NOT NULL, revision TEXT NOT NULL, actor TEXT NOT NULL,
+                    grant_id TEXT NOT NULL, created TEXT NOT NULL,
+                    PRIMARY KEY(practice,organization,site,resident,admission,day)
+                )
+            """)
+
+    def seeded(self, db, period):
+        """Only the original demo admission owns an undated request from the seed table."""
+        return period.start == self.initial and db.execute(
+            "SELECT 1 FROM demand WHERE resident=?", (period.resident,)).fetchone() is not None
+
+    @staticmethod
+    def _save(db, period, need, actor, grant, created):
+        # Check inside the one-off write transaction, including dates hidden from this coordinator.
+        existing = db.execute("SELECT day,minutes FROM weekly_requests WHERE practice=? AND organization=? "
+                              "AND site=? AND resident=? AND admission=?",
+                              (period.practice, period.organization, period.site, period.resident,
+                               period.start.isoformat()))
+        require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in existing))
+        FacilityRequests._save(db, period, need, actor, grant, created)
+
+    def submit_weekly(self, session, selection, draft, weekday, expected):
+        """Consume one reviewed draft, or leave the entire selection untouched."""
+        grant = self._grant(session, selection)
+        session.require(selection, "coordinate")
+        require(draft.residents and not draft.needs_review)
+        scope = grant.practice, grant.subject, grant.site
+        periods = self._periods(grant, draft.residents)
+        now = self.roster._clock()
+        dates = weekly_pattern(now.date(), weekday).dates()
+        entries = []
+        for ref, period in periods.items():
+            self._check(session, selection, grant, periods)
+            need = self.resolve(period)
+            require(need.patient == ref and need.reference == "follow-up" and need.minutes is not None)
+            if expected.get(ref) != need.minutes:
+                raise DurationChanged("Review current visit lengths.")
+            for day in dates:
+                require(_covered(period, day, need.minutes, grant.expires_at))
+                entries.append((*scope, ref, period.start.isoformat(), day.isoformat(), need.minutes,
+                                draft.revision, session._actor, grant.id, now.isoformat()))
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current, _ = self._draft(db, session, selection, grant)
+            if current != draft:
+                raise DraftConflict(current)
+            self._check(session, selection, grant, periods)
+            for ref, period in periods.items():
+                key = (*scope, ref, period.start.isoformat())
+                existing = db.execute("SELECT 1 FROM weekly_requests WHERE practice=? AND organization=? AND site=? "
+                                      "AND resident=? AND admission=? UNION ALL SELECT 1 FROM facility_requests "
+                                      "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?",
+                                      key + key)
+                require(existing.fetchone() is None and not self.seeded(db, period))
+            db.executemany("INSERT INTO weekly_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)", entries)
+            self._write_draft(db, grant, session._actor, [])
+            session.require(selection, "coordinate")
+            self._check(session, selection, grant, periods)
+
+    def _pending(self, scope, periods):
+        with closing(sqlite3.connect(self.database)) as db:
+            rows = db.execute("SELECT resident,admission,day,minutes FROM weekly_requests "
+                              "WHERE practice=? AND organization=? AND site=? ORDER BY day,resident", scope)
+            result = []
+            for ref, admission, value, minutes in rows:
+                period = periods.get(ref)
+                day = date.fromisoformat(value)
+                if period and period.start.isoformat() == admission and _covered(period, day, minutes):
+                    result.append(Occurrence(ref, day, minutes))
+            return tuple(result)
+
+    def weekly_state(self, session, selection):
+        grant = self._grant(session, selection)
+        session.require(selection, "coordinate")
+        periods = self._periods(grant, self.roster.residents(session, selection))
+        rows = self._pending((grant.practice, grant.subject, grant.site), periods)
+        visible = tuple(row for row in rows
+                        if _covered(periods[row.resident], row.day, row.minutes, grant.expires_at))
+        self._check(session, selection, grant, periods)
+        session.require(selection, "coordinate")
+        return visible, {row.resident for row in rows}
+
+    def for_review(self, planner, practice, rosters, names):
+        require(planner.practice.requests is self and planner.check("schedule") and planner.check("review"))
+        result = []
+        for site, residents in rosters.items():
+            scope = practice, "group-" + site, site
+            periods = self.roster.active_periods(*scope, residents)
+            for row in self._pending(scope, periods):
+                result.append(f"{names[site]} · {row.label()}")
+            require(periods == self.roster.active_periods(*scope, residents))
+        require(planner.check("schedule") and planner.check("review"))
+        return result

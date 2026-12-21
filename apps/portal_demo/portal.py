@@ -8,6 +8,7 @@ from practice import FamilyFilter, NAMES, SITES, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
 from series import WEEKLY, weekly_preview
+from weekly_requests import PENDING
 
 
 SCHEDULE_FAMILY = "Schedule family"
@@ -253,7 +254,7 @@ class PortalUI:
                         "Request visits without choosing a date or provider. The practice will review capacity.")
         queued = "".join(f'<article>Resident {r} · {m} min</article>' for r, m, waiting in rows if waiting)
         fields = "".join(checkbox(r, f"Resident {r} · {m} min", r in form.draft.residents)
-                         for r, m, waiting in rows if not waiting)
+                         for r, m, _ in rows if r in form.available)
         if fields or form.review:
             buttons = []
             for label, command in form.choices(self):
@@ -268,6 +269,9 @@ class PortalUI:
         lines = weekly_preview(form)
         if lines:
             content += panel(f"<h2>{WEEKLY}</h2>" + "".join(f"<p>{escape(line)}</p>" for line in lines))
+        if form.weekly:
+            content += panel(f"<h2>{PENDING}</h2>" + "".join(
+                f"<p>{escape(row.label())}</p>" for row in form.weekly))
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
                                '<p>Pending practice scheduling</p>')
 

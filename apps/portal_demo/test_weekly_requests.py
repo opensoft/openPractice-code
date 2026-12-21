@@ -1,0 +1,184 @@
+import json
+from datetime import timedelta
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from open_practice.patient_portal.facility_requests import DraftConflict
+from open_practice.patient_portal.roster import ServicePeriod
+from open_practice.patient_portal.workflows import Held
+from portal_model import FlutterPortal
+from practice import NOW, PRACTICE, Practice, select_role
+from rounds import Planner, RosterForm, demand
+from series import weekly_preview
+from weekly_requests import PENDING
+
+
+class WeeklyRequestTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = folder.name
+        self.practice = Practice(self.path)
+        self.ui = FlutterPortal(self.practice)
+        self.ui.sign_in("maya")
+        self.ui.facility("N1")
+        self.refs = ["N1-2", "N1-3", "N1-4"]
+        self.form().apply(self.ui, self.refs, save=True)
+
+    def form(self):
+        return RosterForm(self.practice, self.ui.session, "N1")
+
+    def test_every_date_including_overflow_survives_restart_without_booking(self):
+        before = demand(self.practice)
+        panel = json.loads(self.ui.render())["sections"][0]
+        key = next(a["key"] for a in panel["actions"] if a["label"] == "Request 3 Mondays")
+        self.ui.act(key, self.refs)
+        self.assertIn(PENDING, self.ui.render())
+        restored = Practice(self.path)
+        form = RosterForm(restored, restored.login("maya"), "N1")
+        self.assertFalse(form.draft.residents or form.available)
+        expected = {(ref, day) for ref in self.refs for day in (4, 11, 18)}
+        self.assertEqual({(r.resident, r.day.day) for r in form.weekly}, expected)
+        self.assertEqual(len(form.weekly), 9)
+        self.assertEqual(sum(r.minutes for r in form.weekly), 135)
+        self.assertFalse(RosterForm(restored, restored.login("maya"), "N2").weekly)
+        planner = Planner(restored, restored.login("maya"))
+        self.assertEqual(len(planner.weekly_requests()), 9)
+        self.assertEqual(demand(restored), before)
+        self.assertEqual(len(planner.snapshot().visits), 4)
+        self.assertFalse(planner.history())
+        self.assertFalse(restored.appointments(restored.login("maya")))
+
+    def test_changed_or_replayed_selection_does_not_overwrite_newer_work(self):
+        form = self.form()
+        other = RosterForm(self.practice, self.practice.login("maya"), "N1")
+        form.apply(self.ui, ["N1-3"], save=False, weekday=4)
+        self.assertIn("Save the changed selection", self.ui.message)
+        self.assertFalse(other.weekly)
+        form.apply(self.ui, self.refs, save=False, weekday=4)
+        other.apply(self.ui, self.refs, save=False, weekday=0)
+        self.assertIn("latest selection", self.ui.message)
+        current = self.form()
+        self.assertEqual(len(current.weekly), 9)
+        self.assertEqual({r.day.day for r in current.weekly}, {8, 15, 22})
+        self.assertTrue(all("On-demand" in row.label() for row in current.weekly))
+
+    def test_recheck_during_resolution_preserves_concurrent_draft(self):
+        form = self.form()
+        other = RosterForm(self.practice, self.practice.login("maya"), "N1")
+
+        def delayed(period):
+            if period.resident == "N1-4":
+                other.apply(self.ui, ["N1-2"], save=True)
+            return self.practice._need(period)
+
+        self.practice.requests.resolve = delayed
+        with self.assertRaises(DraftConflict):
+            form.apply(self.ui, self.refs, save=False, weekday=0)
+        current = self.form()
+        self.assertEqual(current.draft.residents, ("N1-2",))
+        self.assertFalse(current.weekly)
+
+    def test_new_estimate_or_short_admission_keeps_the_whole_draft(self):
+        form = self.form()
+        planner = Planner(self.practice, self.practice.login("maya"))
+        for i in range(3):
+            planner.closeout("N1", i)
+        form.apply(self.ui, self.refs, save=False, weekday=4)
+        self.assertIn("Estimates changed", self.ui.message)
+        periods = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-4",))
+        self.practice.roster.discharge("ending", periods["N1-4"], at=NOW + timedelta(days=9))
+        with self.assertRaises(Held):
+            self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        current = self.form()
+        self.assertEqual(list(current.draft.residents), self.refs)
+        self.assertFalse(current.weekly)
+
+    def test_same_visit_fits_at_exact_admission_and_membership_end(self):
+        self.form().apply(self.ui, ["N1-2"], save=True)
+        end = NOW + timedelta(days=14, hours=1, minutes=15)
+        periods = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-2",))
+        self.practice.roster.discharge("ending", periods["N1-2"], at=end)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="temporary", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=end)
+        form = RosterForm(self.practice, session, "N1")
+        self.assertIn("Mon Jan 04, Mon Jan 11, Mon Jan 18 · Fits approved capacity.", " ".join(weekly_preview(form)))
+        form.apply(self.ui, ["N1-2"], save=False, weekday=0)
+        self.assertEqual(len(RosterForm(self.practice, session, "N1").weekly), 3)
+        self.assertEqual(len(self.form().weekly), 3)
+
+    def test_hidden_dates_still_block_duplicate_one_off_requests(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="short", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=1))
+        form = RosterForm(self.practice, session, "N1")
+        self.assertFalse(form.weekly)
+        self.assertFalse(form.available)
+        with self.assertRaises(Held):
+            form.apply(self.ui, ["N1-2"], save=False)
+        with self.assertRaises(Held):
+            self.practice.requests.submit(session, form.selection, ("N1-2",))
+        self.assertFalse(self.practice.requests.current(session, form.selection).requests)
+        self.assertEqual(len(self.form().weekly), 9)
+
+    def test_initial_demand_blocks_a_series_only_for_its_original_admission(self):
+        queue = self.practice.requests
+        form = self.form()
+        args = self.ui.session, form.selection
+        draft = queue.save_draft(*args, ("N1-1",), revision=form.draft.revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-1": 15})
+        self.assertEqual(queue.draft(*args), draft)
+        self.assertFalse(queue.weekly_state(*args)[0])
+
+        roster = self.practice.roster
+        scope = PRACTICE, "group-N1", "N1"
+        original = roster.active_periods(*scope, ("N1-1",))["N1-1"]
+        roster.discharge("ended", original, at=NOW + timedelta(hours=2))
+        later = NOW + timedelta(days=1)
+        roster.admit("returned", ServicePeriod(*scope, "N1-1", later))
+        roster._clock = lambda: later
+        self.assertNotIn("N1-1", demand(self.practice))
+        fresh = queue.save_draft(*args, ("N1-1",), revision=queue.draft(*args).revision)
+        queue.submit_weekly(*args, fresh, 0, {"N1-1": 15})
+        self.assertEqual(len(queue.weekly_state(*args)[0]), 3)
+
+    def test_weekly_submission_cannot_duplicate_an_existing_one_off(self):
+        self.form().apply(self.ui, [], save=True)
+        form = self.form()
+        form.apply(self.ui, ["N1-3"], save=False)
+        queue = self.practice.requests
+        args = self.ui.session, form.selection
+        draft = queue.save_draft(*args, ("N1-2", "N1-3"), revision=queue.draft(*args).revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-2": 15, "N1-3": 15})
+        self.assertFalse(self.form().weekly)
+
+    def test_another_store_with_the_same_role_cannot_access_the_review_queue(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        with TemporaryDirectory() as folder:
+            unrelated = Practice(folder)
+            with self.assertRaises(PermissionError):
+                Planner(self.practice, unrelated.login("maya")).weekly_requests()
+
+    def test_changes_of_role_or_resident_service_are_rechecked(self):
+        form = self.form()
+        select_role(self.ui.session, "facility", "N2")
+        with self.assertRaises(PermissionError):
+            form.apply(self.ui, self.refs, save=False, weekday=4)
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        planner = Planner(self.practice, self.practice.login("maya"))
+        self.assertEqual(len(planner.weekly_requests()), 9)
+        periods = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-2",))
+        self.practice.roster.discharge("ending", periods["N1-2"], at=NOW + timedelta(days=5))
+        self.assertEqual(len(planner.weekly_requests()), 7)
+        self.assertEqual(len(self.form().weekly), 7)
+        select_role(planner.session, "facility", "N1")
+        with self.assertRaises(PermissionError):
+            planner.weekly_requests()

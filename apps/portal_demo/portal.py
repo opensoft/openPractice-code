@@ -7,6 +7,7 @@ from secrets import token_urlsafe
 from practice import NAMES, SITES, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
+from series import WEEKLY, weekly_preview
 
 
 SCHEDULE_FAMILY = "Schedule family"
@@ -248,6 +249,9 @@ class PortalUI:
                              + "".join(buttons) + '</div></form>')
         if form.draft.residents or form.review:
             content += self.button("Clear draft", lambda: form.apply(self, (), save=True), "light")
+        lines = weekly_preview(form)
+        if lines:
+            content += panel(f"<h2>{WEEKLY}</h2>" + "".join(f"<p>{escape(line)}</p>" for line in lines))
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
                                '<p>Pending practice scheduling</p>')
 

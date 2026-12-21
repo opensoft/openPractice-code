@@ -1,0 +1,52 @@
+"""Read-only weekly alternatives for a saved roster in the synthetic portal."""
+
+from open_practice.group_scheduling import Need, Segment
+from open_practice.patient_portal.roster_series import RosterSeries, SeriesDemand, Supply
+from open_practice.recurring_rounds import Pattern
+from practice import NOW, require
+
+
+WEEKLY = "Weekly rounds preview"
+SUMMARY = ("Compare three Mondays with three on-demand Fridays for the saved draft. "
+           "Each example has 30 patient minutes after travel and setup. "
+           "No time is reserved. Submitting the draft requests one visit per resident.")
+
+
+def _alternative(form, weekday):
+    pattern = Pattern(NOW.date(), (weekday,), count=3)
+    flexible = weekday == 0
+
+    def read(grant, periods):
+        # Each site has its own synthetic pool of remaining minutes, shared across residents.
+        provider = "demo-" + grant.site
+        minutes = {ref: value for ref, value, waiting in form.rows if not waiting}
+        demand = tuple(SeriesDemand(p, Need(p.resident, "follow-up", minutes[p.resident]), pattern)
+                       for p in periods)
+        capacity = tuple(Segment(day, provider, 30, mode="flexible" if flexible else "on-demand",
+                                 confirmed=flexible, start=540) for day in pattern.dates())
+        return Supply(grant.practice, grant.subject, grant.site, "UTC", demand, capacity)
+
+    series = RosterSeries(form.queue.store, form.queue.roster, read=read,
+                          eligible=lambda d, s: s.provider == "demo-" + d.admission.site)
+    return series.preview(form.session, form.selection, form.draft.residents)
+
+
+def weekly_preview(form):
+    if form.review or not form.draft.residents:
+        return ()
+
+    def check():
+        form.session.require(form.selection, "coordinate")
+        require(form.queue.draft(form.session, form.selection) == form.draft)
+
+    check()
+    lines = [SUMMARY]
+    for weekday in (0, 4):
+        grouped = {}
+        for row in _alternative(form, weekday):
+            key = row.need.patient, row.need.minutes, row.reason
+            grouped.setdefault(key, []).append(row.need.day.strftime("%a %b %d"))
+        for (ref, minutes, reason), dates in grouped.items():
+            lines.append(f"Resident {ref} · {minutes} min · {', '.join(dates)} · {reason}")
+    check()
+    return lines

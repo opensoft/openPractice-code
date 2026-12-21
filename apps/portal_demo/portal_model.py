@@ -12,6 +12,7 @@ from origins import alternatives
 from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
+from series import WEEKLY, weekly_preview
 
 
 def section(heading, lines=(), actions=(), choices=()):
@@ -157,6 +158,9 @@ class FlutterPortal(PortalUI):
             # Flutter disables selection actions when no boxes are checked.
             clear = self.tap("Clear draft", lambda: form.apply(self, (), save=True))
             sections.append(section("Shared draft", actions=[clear]))
+        lines = weekly_preview(form)
+        if lines:
+            sections.append(section(WEEKLY, lines))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections

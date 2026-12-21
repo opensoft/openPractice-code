@@ -35,6 +35,7 @@ def register(page):
     see(page, "awaiting registry match")
     click(page, "Simulate registry match")
     see(page, "Access still requires approval")
+    see(page, "Simulate view-only approval")
     assert not page.get_by_text("Schedule family").count()
     click(page, "Simulate practice approval")
     click(page, "Schedule family")

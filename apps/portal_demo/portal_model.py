@@ -9,8 +9,8 @@ from secrets import token_urlsafe
 
 from staffing import HEADING, staffing_lines
 from origins import alternatives
-from portal import PortalUI, SCHEDULE_FAMILY, stamp
-from practice import NAMES, SITES, duration, schedulable
+from portal import PortalUI, SCHEDULE_FAMILY, stamp, view_details
+from practice import NAMES, SITES, connected, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 from series import WEEKLY, weekly_preview
 
@@ -91,9 +91,9 @@ class FlutterPortal(PortalUI):
         actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
         for ref, receipt in outstanding.items():
             actions.append(self.tap("Withdraw registration for " + NAMES[ref], lambda r=receipt: self.withdraw(r)))
-        sections = [section(f"{NAMES[self.who]}’s family",
-                            [f"{len(patients)} connected patients · {pending} awaiting review"], actions)]
         grants = self.session.my_accounts()
+        status = f"{len(connected(grants))} connected patients · {pending} awaiting review"
+        sections = [section(f"{NAMES[self.who]}’s family", [status, *view_details(grants)], actions)]
         if any(g.kind == "staff" for g in grants):
             sections.append(section("Staff · Cedar Grove", ["Review visit history and plan rounds."],
                                     [self.jump("Plan rounds", self.planner)]))
@@ -120,9 +120,11 @@ class FlutterPortal(PortalUI):
             refs = [r for r, row in entries.items() if row["id"] is None
                     and (row["patient"] is None) == (stage == "match")]
             if refs:
-                sections.append(section(heading, ["Act as a separate fictional practice reviewer."],
-                                        [self.action(label, self.review_action(stage, entries))],
-                                        [option(r, NAMES[r]) for r in refs]))
+                actions = [self.action(name, command) for name, command in self.review_choices(stage, label, entries)]
+                lines = ["Act as a separate fictional practice reviewer."]
+                if stage == "approve":
+                    lines.append("Practice approval includes scheduling.")
+                sections.append(section(heading, lines, actions, [option(r, NAMES[r]) for r in refs]))
         available = self.db.available(self.who)
         if available:
             sections.append(section("New patients", ["Use the household’s fictional contact for this selection."],

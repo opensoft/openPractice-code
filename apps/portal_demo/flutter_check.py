@@ -27,6 +27,7 @@ def verify(page, url):
     click(page, "Add Login")
     click(page, "Register selected")
     click(page, "Simulate registry match")
+    expect(page.get_by_role("button", name="Simulate view-only approval", exact=True)).to_be_visible()
     click(page, "Simulate practice approval")
     click(page, "Schedule family")
     click(page, "Dr. Lake")

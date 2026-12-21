@@ -4,13 +4,21 @@ from datetime import datetime, timezone
 from html import escape
 from secrets import token_urlsafe
 
-from practice import FamilyFilter, NAMES, SITES, duration, require, schedulable
+from practice import FamilyFilter, NAMES, SITES, connected, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
 from series import WEEKLY, weekly_preview
 
 
 SCHEDULE_FAMILY = "Schedule family"
+VIEW_ONLY = "Simulate view-only approval"
+
+
+def view_details(grants):
+    for ref, grant in connected(grants).items():
+        if "schedule" not in grant.operations:
+            role = "Self" if grant.relationship == "self" else "Dependent"
+            yield f"{NAMES[ref]} · {role} · View only until {grant.expires_at:%b %d, %Y %H:%M} UTC"
 
 
 def checkbox(key, label, checked=False):
@@ -50,6 +58,14 @@ class PortalUI:
         return (f'<form method="post" action="/" class="{style}">'
                 f'<input type="hidden" name="action" value="{token}">{fields}'
                 f'<button type="submit">{escape(label)}</button></form>')
+
+    def choice_buttons(self, choices):
+        buttons = []
+        for label, action in choices:
+            key = token_urlsafe(24)
+            self.actions[key] = action
+            buttons.append(f'<button type="submit" name="action" value="{key}">{escape(label)}</button>')
+        return '<div class="buttons">' + "".join(buttons) + '</div>'
 
     def button(self, label, callback, style=""):
         return self.form(label, lambda refs: callback(), style=style)
@@ -107,7 +123,8 @@ class PortalUI:
         pending = self.db.pending(self.who)
         outstanding = len(pending)
         content = title(f"Welcome, {NAMES[self.who]}", "My Accounts", "Choose how you want to use the portal today.")
-        family = f'<small>Family</small><h2>{len(patients)} connected patients</h2>'
+        family = f'<small>Family</small><h2>{len(connected(grants))} connected patients</h2>'
+        family += "".join(f"<p>{escape(line)}</p>" for line in view_details(grants))
         if outstanding:
             family += f'<p>{outstanding} awaiting practice review</p>'
             for ref, receipt in pending.items():
@@ -141,6 +158,11 @@ class PortalUI:
                     if row["id"] is None and (row["patient"] is None) == (stage == "match")}
         return lambda refs: self.review(stage, refs, expected)
 
+    def review_choices(self, stage, label, entries):
+        yield label, self.review_action(stage, entries)
+        if stage == "approve":
+            yield VIEW_ONLY, self.review_action("view", entries)
+
     def intake(self):
         content = title("Add Login · New patients", "Register family",
                         "Choose any family members. Each person gets a separate registration and access review.")
@@ -152,8 +174,10 @@ class PortalUI:
                        and (row["patient"] is None) == (stage == "match")]
             if pending:
                 fields = "".join(checkbox(r, NAMES[r], True) for r in pending)
-                content += panel(f'<h2>{caption}</h2><p>Demo only · Act as a separate practice reviewer.</p>'
-                                 + self.form(label, self.review_action(stage, entries), fields))
+                buttons = self.choice_buttons(self.review_choices(stage, label, entries))
+                note = " Practice approval includes scheduling." if stage == "approve" else ""
+                content += panel(f'<h2>{caption}</h2><p>Demo only · Act as a separate practice reviewer.{note}</p>'
+                                 f'<form method="post" action="/">{fields}{buttons}</form>')
         available = self.db.available(self.who)
         if available:
             fields = "".join(checkbox(r, NAMES[r] + (" · Self" if r == self.who else " · Child"), True)
@@ -177,8 +201,11 @@ class PortalUI:
 
     def review(self, stage, refs, expected):
         self.db.simulate_review(self.who, stage, refs, expected=expected)
-        self.message = ("Registry records matched. Access still requires approval." if stage == "match"
-                        else "Access approved for the selected family members.")
+        self.message = {
+            "match": "Registry records matched. Access still requires approval.",
+            "approve": "Scheduling approved for the selected family members.",
+            "view": "View only approved. See My Accounts for access details.",
+        }[stage]
 
     def visits(self):
         rows = self.db.appointments(self.session)
@@ -216,14 +243,10 @@ class PortalUI:
                         "Find consecutive visits with one provider on the same day. Times are in UTC.")
         fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
                          for r in schedulable(self.session))
-        buttons = []
-        for label, action in self.searches():
-            key = token_urlsafe(24)
-            self.actions[key] = action
-            buttons.append(f'<button type="submit" name="action" value="{key}">{escape(label)}</button>')
+        buttons = self.choice_buttons(self.searches())
         content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
                          '<p>Choose a day or provider to search again for the selected family members.</p>'
-                         '<div class="buttons">' + "".join(buttons) + '</div></form>')
+                         f'{buttons}</form>')
         if self.offers:
             content += ('<h2>Available blocks</h2>'
                         '<p>Choose one block. Availability is checked again when you confirm.</p>')
@@ -255,14 +278,9 @@ class PortalUI:
         fields = "".join(checkbox(r, f"Resident {r} · {m} min", r in form.draft.residents)
                          for r, m, waiting in rows if not waiting)
         if fields or form.review:
-            buttons = []
-            for label, command in form.choices(self):
-                key = token_urlsafe(24)
-                self.actions[key] = command
-                buttons.append(f'<button type="submit" name="action" value="{key}">{escape(label)}</button>')
+            buttons = self.choice_buttons(form.choices(self))
             content += panel(f'<h2>Available residents</h2><p>{escape(form.instructions())}</p>'
-                             f'<form method="post" action="/">{fields}<div class="buttons">'
-                             + "".join(buttons) + '</div></form>')
+                             f'<form method="post" action="/">{fields}{buttons}</form>')
         if form.draft.residents or form.review:
             content += self.button("Clear draft", lambda: form.apply(self, (), save=True), "light")
         lines = weekly_preview(form)

@@ -225,9 +225,9 @@ class Practice:
                                 ref, PRACTICE, OFFICE, NAMES[ref])
                     ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + receipt)
                 else:
-                    require(stage == "approve")
+                    require(stage in ("approve", "view"))
                     ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,
-                                   scheduling=True, expires=clock() + 86400 * 60)
+                                   scheduling=stage == "approve", expires=clock() + 86400 * 60)
 
     def search(self, who, session, refs, *, filters=FamilyFilter()):
         require(type(filters) is FamilyFilter)
@@ -248,9 +248,14 @@ class Practice:
                     if r["patient"] in patients]
 
 
+def connected(grants):
+    current = {g.subject: g for g in grants
+               if g.kind == "patient" and g.practice == PRACTICE and "view" in g.operations}
+    return {ref: current[ref] for ref in NAMES if ref in current}
+
+
 def schedulable(session):
-    grants = {g.subject: g for g in session.my_accounts() if g.kind == "patient" and "schedule" in g.operations}
-    return {ref: grants[ref] for ref in NAMES if ref in grants}
+    return {ref: g for ref, g in connected(session.my_accounts()).items() if "schedule" in g.operations}
 
 
 def select_role(session, kind, site=None):

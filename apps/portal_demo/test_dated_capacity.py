@@ -3,7 +3,7 @@ from datetime import timedelta
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from dated_capacity import capacity_lines, overflow_route, route_for_day
+from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
 from portal_model import FlutterPortal
@@ -71,6 +71,27 @@ class DatedCapacityTests(TestCase):
         self.assertIn("Still pending", lines[2])
         self.assertEqual(len(self.planner.weekly_requests()), 36)
         self.assertFalse(self.planner.history())
+
+    def test_flexible_site_split_keeps_coverage_at_restricted_site(self):
+        for site in ROSTERS:
+            self.submit(site)
+        data = self.planner.snapshot()
+        visits = [Visit(r, s, 15) for s, refs in ROSTERS.items() for r in refs[1:]]
+        day = WEEK + timedelta(days=7)
+        count, first, second = better_split(data, day, visits, {}, 9)
+        self.assertEqual(count, 12)
+        self.assertEqual(first.order, ("S1", "S2"))
+        self.assertEqual(second.order, ("N1", "N2"))
+        self.assertEqual(first.drive_minutes + second.drive_minutes, 70)
+        self.assertFalse(set(first.scheduled) & set(second.scheduled))
+        self.assertEqual(set(first.scheduled + second.scheduled), {v.id for v in visits})
+        self.assertIsNone(better_split(data, day, visits, {}, 12))
+        self.assertIsNone(better_split(data, day + timedelta(days=4), visits, {}, 0))
+        self.assertIsNone(better_split(data, day, visits, {"S2-2": 34}, 11))
+        self.assertIn("If routes can change · 12 of 12 dated visits fit.", capacity_lines(self.planner, data)[2])
+        _, current, other = better_split(data, WEEK, visits, {}, 0)
+        self.assertTrue({"N1-1", "S1-1"} <= set(current.scheduled))
+        self.assertFalse(set(current.scheduled) & set(other.scheduled))
 
     def test_overloaded_primary_keeps_its_work_and_does_not_hide_independent_shift(self):
         for site in ("N1", "S1"):

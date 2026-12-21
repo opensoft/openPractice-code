@@ -1,12 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from open_practice.group_scheduling import Need, Segment
 from open_practice.patient_portal.accounts import PortalAccounts
-from open_practice.patient_portal.facility_requests import FacilityRequests
+from open_practice.patient_portal.facility_requests import DraftConflict, FacilityRequests
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 from open_practice.patient_portal.roster_series import RosterSeries, SeriesDemand, Supply
 from open_practice.recurring_rounds import Pattern
@@ -102,6 +104,124 @@ class FacilityRequestsTests(TestCase):
         self.roster.discharge("leave", self.periods[1], at=self.now)
         rows = self.open_queue().current(*self.shift).requests
         self.assertEqual([row.need.patient for row in rows], ["three", "one"])
+
+    def save(self, residents):
+        return self.queue.save_draft(*self.shift, residents, revision=self.queue.draft(*self.shift).revision)
+
+    def test_draft_crosses_shifts_and_restart_but_only_submission_creates_demand(self):
+        before = self.save(self.people[::-1])
+        evening = self.login("evening")
+        queue = self.open_queue()
+        self.assertEqual(queue.draft(*evening), before)
+        self.assertEqual(queue.current(*evening).requests, ())
+        result = queue.submit_draft(*evening, revision=before.revision)
+        self.assertEqual([row.need.patient for row in result.requests], list(self.people[::-1]))
+        self.assertEqual((result.known_minutes, result.unresolved), (45, 1))
+        self.assertFalse(self.queue.draft(*self.shift).residents)
+        after = self.save(("two",))
+        queue.resolve = lambda _: self.fail("Do not resolve a submitted revision twice")
+        self.assertEqual(queue.submit_draft(*evening, revision=before.revision), result)
+        self.assertEqual(queue.draft(*evening), after)
+
+    def test_retries_release_database_before_reading_the_current_queue(self):
+        saved = self.save(("one",))
+        evening = self.login("evening")
+        other = self.open_queue()
+        read = self.queue.current
+
+        def current(session, selection):
+            # Simulate a writer arriving precisely before the reply is read.
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("BEGIN EXCLUSIVE")
+            self.save(("two",))
+            return read(session, selection)
+
+        def race(period):
+            other.submit_draft(*evening, revision=saved.revision)
+            return Need(period.resident, "review", 15)
+
+        self.queue.resolve = race
+        self.queue.current = current
+        for _ in range(2):
+            result = self.queue.submit_draft(*evening, revision=saved.revision)
+            self.assertEqual(result.known_minutes, 15)
+            self.assertEqual(other.draft(*self.shift).residents, ("two",))
+
+    def test_simultaneous_save_returns_winning_selection_to_other_editor(self):
+        revision = self.queue.draft(*self.shift).revision
+        evening = self.login("evening")
+
+        def save(shift, ref):
+            try:
+                return True, self.queue.save_draft(*shift, (ref,), revision=revision)
+            except DraftConflict as conflict:
+                return False, conflict.current
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(save, (self.shift, evening), ("one", "two")))
+        self.assertEqual(sum(won for won, _ in results), 1)
+        self.assertEqual(results[0][1], results[1][1])
+        self.assertEqual(self.queue.current(*evening).requests, ())
+
+    def test_old_draft_is_not_submitted_for_a_new_admission(self):
+        before = self.save(("one", "two"))
+        self.now += timedelta(hours=1)
+        self.roster.discharge("leave", self.periods[0], at=self.now)
+        self.roster.admit("again", ServicePeriod("p", "org", "north", "one", self.now))
+        with self.assertRaises(DraftConflict) as error:
+            self.queue.submit_draft(*self.shift, revision=before.revision)
+        current = error.exception.current
+        self.assertEqual(current.residents, ("two",))
+        self.assertTrue(current.needs_review)
+        with self.assertRaises(DraftConflict):
+            self.queue.submit_draft(*self.shift, revision=current.revision)
+        with self.assertRaises(DraftConflict):
+            self.queue.save_draft(*self.shift, ("one",), revision=before.revision)
+        new = self.save(current.residents)
+        self.assertFalse(new.needs_review)
+        result = self.queue.submit_draft(*self.shift, revision=new.revision)
+        self.assertEqual([row.need.patient for row in result.requests], ["two"])
+
+    def test_draft_access_checks_and_different_site(self):
+        before = self.save(("one",))
+        west = self.login("west", "west")
+        self.assertEqual(self.queue.draft(*west).residents, ())
+        with self.assertRaises(DraftConflict) as error:
+            self.queue.submit_draft(*west, revision=before.revision)
+        self.assertFalse(error.exception.current.residents)
+        with self.assertRaises(PermissionError):
+            self.queue.draft(*self.login("roster", operations=("roster",)))
+        with self.assertRaises(PermissionError):
+            self.save(("outside",))
+        self.shift[0].logout()
+        with self.assertRaises(PermissionError):
+            self.queue.submit_draft(*self.shift, revision=before.revision)
+
+    def test_edit_during_resolution_preserves_new_draft_and_creates_no_requests(self):
+        before = self.save(("one",))
+        other = self.login("other")
+
+        def resolve(period):
+            self.queue.save_draft(*other, ("two",), revision=before.revision)
+            return Need(period.resident, "review", 15)
+
+        self.queue.resolve = resolve
+        with self.assertRaises(DraftConflict) as error:
+            self.queue.submit_draft(*self.shift, revision=before.revision)
+        self.assertEqual(error.exception.current.residents, ("two",))
+        self.assertEqual(self.queue.current(*self.shift).requests, ())
+
+    def test_failed_submission_keeps_selection_and_can_retry(self):
+        self.queue.submit(*self.shift, ("two",))
+        saved = self.save(("one", "two"))
+        self.minutes["two"] = 32
+        with self.assertRaises(ValueError):
+            self.queue.submit_draft(*self.shift, revision=saved.revision)
+        self.assertEqual(self.queue.draft(*self.shift), saved)
+        self.assertEqual(self.queue.current(*self.shift).known_minutes, 30)
+        self.minutes["two"] = 30
+        result = self.queue.submit_draft(*self.shift, revision=saved.revision)
+        self.assertEqual(result.known_minutes, 45)
 
     def test_existing_request_minutes_feed_recurring_preview(self):
         self.queue.submit(*self.shift, self.people)

@@ -50,8 +50,18 @@ class BrowserStorage(TestCase):
     def test_fresh_then_complete(self):
         self.check(self.native, installed=False, tls="TLSv1.2")
         self.check(self.native + self.portal)
-        self.assertEqual(len(self.portal), 25)
+        self.assertEqual(len(self.portal), 26)
+        self.assertIn(("t026_family_bookings", "BASE TABLE", "InnoDB"), self.portal)
         self.api.db.sql_ddl.assert_not_called()
+
+    def test_group_receipt_queries_stay_in_the_fixture(self):
+        connection = self.store.Connection("practice")
+        self.api.db.sql.return_value = []
+        connection.execute("SELECT visits FROM family_bookings WHERE practice=?", ("practice",))
+        self.api.db.sql.assert_called_once_with(
+            "SELECT visits FROM t026_family_bookings WHERE practice=%s FOR UPDATE", ("practice",), as_dict=True)
+        with self.assertRaises(ValueError):
+            connection.execute("SELECT visits FROM family_bookings_other")
 
     def test_disposable_site_only(self):
         self.api.local.site = "other.localhost"

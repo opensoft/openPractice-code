@@ -61,7 +61,24 @@ def _resource(api, offer):
     return publication.provider_id, publication.location_id, publication.mode
 
 
-def _index(api, patient, minutes):
+@dataclass(frozen=True)
+class SearchWindow:
+    """Optional owner-time bounds in epoch seconds and native scheduling preferences."""
+    start: int
+    end: int
+    provider: str | None = None
+    location: str | None = None
+
+    def __post_init__(self):
+        require(type(self.start) is int and type(self.end) is int and self.start < self.end)
+        _references(*(ref for ref in (self.provider, self.location) if ref is not None))
+
+    def includes(self, row, resource):
+        return (self.start <= row["starts"] and row["ends"] <= self.end
+                and self.provider in (None, resource[0]) and self.location in (None, resource[1]))
+
+
+def _index(api, patient, minutes, window):
     """Index candidates by identity and instant, independent of display labels."""
     offers = api._booking_choices_for(patient, ())[""]
     by_start = {}
@@ -72,13 +89,15 @@ def _index(api, patient, minutes):
             identity = _resource(api, row), row["zone"], _day(row)
         except Held:
             continue
+        if window and not window.includes(row, identity[0]):
+            continue
         # The owner orders equivalent publications by slot id.
         by_start.setdefault((identity, row["starts"]), row)
     return by_start
 
 
-def _chains(api, visits, patients, grants, limit):
-    indexes = [_index(api, patient, visit.minutes) for visit, patient in zip(visits, patients)]
+def _chains(api, visits, patients, grants, limit, window=None):
+    indexes = [_index(api, patient, visit.minutes, window) for visit, patient in zip(visits, patients)]
     result = []
     for (identity, start), first in indexes[0].items():
         end = start
@@ -124,9 +143,10 @@ class FamilyBooking:
         require(all(g.id == c.grant for g, c in zip(grants, choices)))
         return selected
 
-    def search(self, command, principal, session, selection, visits, *, limit=10):
+    def search(self, command, principal, session, selection, visits, *, window=None, limit=10):
         """Project ordered standard visits from trusted durations. No capacity is held."""
         _references(selection)
+        require(window is None or type(window) is SearchWindow)
         require(type(limit) is int and 1 <= limit <= 100)
         require(type(visits) is tuple and visits and all(
             type(v) is Visit and v.visit_type == "standard" and not v.resources for v in visits))
@@ -135,7 +155,12 @@ class FamilyBooking:
             actor = api.identity_key(principal)
             selected, grants = self._grants(actor, session, selection, visits)
             patients = self._patients(api, visits)
-            results = _chains(api, visits, patients, grants, limit)
+            results = _chains(api, visits, patients, grants, limit, window)
+        # A registry transfer can happen before delivery without revoking a session grant.
+        with command() as api:
+            require(api.identity_key(principal) == actor)
+            require(self._grants(actor, session, selection, visits) == (selected, grants))
+            self._patients(api, visits)
         require(self._grants(actor, session, selection, visits) == (selected, grants))
         return results
 

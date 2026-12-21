@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from open_practice.group_scheduling import Visit
 from open_practice.patient_portal.accounts import Member, PortalAccounts
-from open_practice.patient_portal.registry_family_booking import FamilyBooking, Choice
+from open_practice.patient_portal.registry_family_booking import FamilyBooking, Choice, SearchWindow
 from open_practice.patient_portal.workflows import Held, SlotTaken
 from synthetic_site import ALICE, BOB, IDP, STAFF, START, Site
 
@@ -84,6 +84,26 @@ class FamilyBookingTests(TestCase):
         self.accounts.revoke(self.grants[-1].id)
         with self.assertRaises(PermissionError):
             self.search()
+
+    def test_window_and_preferences_apply_to_the_entire_group(self):
+        start = START + 2 * 86400
+        end = start + 90 * 60
+        valid = SearchWindow(start, end, "Dr Aspen", "West clinic")
+        self.assertEqual(len(self.search(window=valid)), 1)
+        for window in [SearchWindow(start + 1, end), SearchWindow(start, end - 1),
+                       SearchWindow(start, end, "Dr Lake"), SearchWindow(start, end, location="East clinic")]:
+            self.assertEqual(self.search(window=window), ())
+
+    def test_transfer_before_search_response_withholds_whole_offer(self):
+        @contextmanager
+        def transfer_at_commit():
+            with self.site.command() as api:
+                yield api
+            self.site.change("UPDATE people SET office='east' WHERE id='child3'")
+
+        visits = tuple(Visit(p, m) for p, m in zip(self.people, (30, 20, 20, 20)))
+        with self.assertRaises(Held):
+            self.booking.search(transfer_at_commit, ALICE, self.session, self.selection, visits)
 
     def test_gap_location_change_and_revision(self):
         self.site.change("UPDATE slots SET revision=2 WHERE id='slot-child3'")

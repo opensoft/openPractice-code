@@ -1,11 +1,14 @@
 """Synthetic site round with independent clinician and coordinator permissions."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from threading import Barrier
 from unittest import TestCase
 
 from open_practice.rounds_session import RoundsSession, Visit
+
+
+OWNER = "Dr. Lee"
 
 
 def fixture():
@@ -49,7 +52,7 @@ class RoundsSessionTests(TestCase):
         session.wrap("doc", "v7")
         self.assertEqual(session.progress("v7"), "wrapped")
         self.assertEqual(session.facility_view("nurse")[6].status, "seen")
-        report = session.close("doc", owner="Dr. Lee", missed={})
+        report = session.close("doc", owner=OWNER, missed={})
         self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 8, 6, 8))
         self.assertEqual([v.reference for v in report.outstanding], ["v6", "v8"])
         self.assertEqual(session.progress("v8"), "seen")
@@ -119,7 +122,7 @@ class RoundsSessionTests(TestCase):
         session.skip("doc", "v7")
         session.start("doc", "v8")
         session.end("doc", "v8")
-        report = session.close("doc", owner="Dr. Lee", missed={"v7": "Unavailable"})
+        report = session.close("doc", owner=OWNER, missed={"v7": "Unavailable"})
         self.assertEqual((report.seen, report.wrapped, report.holds), (7, 5, 8))
         self.assertFalse(report.returned[0].ready)
         self.assertEqual(report.returned[0].reason, "Unavailable")
@@ -133,16 +136,164 @@ class RoundsSessionTests(TestCase):
         self.session.start("doc", "v7")
         self.session.end("doc", "v7")
 
+    def review(self):
+        return self.session.review_close("doc", owner=OWNER, missed={"v8": "Unavailable"})
+
+    def test_preview_does_not_assign_or_return_until_confirmation_and_preserves_holds(self):
+        self.finish_seven()
+        before = self.session.clinician_view("doc")
+        reasons = {"v8": "Unavailable"}
+        review = self.session.review_close("doc", owner=OWNER, missed=reasons)
+        reasons["v8"] = "Changed after review"
+        self.assertEqual(self.session.clinician_view("doc"), before)
+        self.assertIsNone(self.session.report("doc"))
+        self.assertEqual(self.session.progress("v8"), "skipped")
+        report = review.report
+        self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 7, 5, 8))
+        self.assertEqual([(v.reference, v.owner) for v in report.outstanding],
+                         [("v6", OWNER), ("v7", OWNER)])
+        self.assertEqual(report.returned[0].reason, "Unavailable")
+        with self.assertRaises(FrozenInstanceError):
+            review.report = report
+        self.session.set_ready("nurse", "v8", False)
+        confirmed = self.session.confirm_close("doc", review)
+        self.assertEqual(confirmed, report)
+        self.assertIs(self.session.confirm_close("doc", review), confirmed)
+        self.assertIs(self.session.close("doc", owner=OWNER, missed={"v8": "Unavailable"}), confirmed)
+        self.assertEqual(self.session.progress("v8"), "queued")
+        with self.assertRaises(ValueError):
+            self.review()
+
+    def test_review_enforces_the_same_contact_wrap_owner_and_missed_visit_rules(self):
+        with self.assertRaises(ValueError):
+            self.review()
+        self.session.skip("doc", "v8")
+        self.session.start("doc", "v7")
+        with self.assertRaises(ValueError):
+            self.review()
+        self.session.end("doc", "v7")
+        for owner, missed in (("", {"v8": "Away"}), ("doc", {}), ("doc", {"v8": " "}),
+                              ("doc", {"v8": "Away", "v7": "Extra"})):
+            with self.assertRaises(ValueError):
+                self.session.review_close("doc", owner=owner, missed=missed)
+        self.assertIsNone(self.session.report("doc"))
+
+    def test_review_is_bound_to_actor_session_and_exact_latest_object(self):
+        self.finish_seven()
+        self.grants.update(("other", "practice", "site", "clinician", v.resident) for v in self.visits)
+        prior = self.review()
+        review = self.review()
+        copy = replace(review)
+        other = self.make(self.session.clinician_view("doc"))
+        foreign = other.review_close("doc", owner=OWNER, missed={"v8": "Unavailable"})
+        for invalid in (None, prior, copy, foreign):
+            with self.assertRaises(PermissionError):
+                self.session.confirm_close("doc", invalid)
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("other", review)
+        self.assertIsNone(self.session.report("doc"))
+        self.assertEqual(self.session.confirm_close("doc", review), review.report)
+
+    def test_corrupted_report_is_rejected_before_any_visit_changes(self):
+        self.finish_seven()
+        review = self.review()
+        # Simulate an adapter replacing the payload even on a frozen review.
+        object.__setattr__(review, "report", replace(review.report, holds=0))
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", review)
+        self.assertIsNone(self.session.report("doc"))
+        self.assertEqual(self.session.progress("v8"), "skipped")
+        fresh = self.review()
+        saved = self.session.confirm_close("doc", fresh)
+        object.__setattr__(fresh, "report", replace(saved, holds=0))
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", fresh)
+        self.assertEqual(self.session.report("doc").holds, 8)
+
+    def test_review_preserves_individual_billing_holds_with_no_outstanding_work(self):
+        visits = (self.visits[0], replace(self.visits[1], billing_hold=False))
+        session = self.make(visits)
+        review = session.review_close("doc", owner="", missed={})
+        self.assertEqual((review.report.holds, review.report.wrapped), (1, 2))
+        self.assertEqual(session.confirm_close("doc", review), review.report)
+        self.assertEqual(session.clinician_view("doc"), visits)
+
+    def test_external_readiness_change_requires_a_new_review_even_after_restoration(self):
+        source = {"v7": True, "v8": False}
+        self.session = self.confirmed(source.get)
+        self.finish_seven()
+        stale = self.review()
+        source["v8"] = True
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", stale)
+        source["v8"] = False
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", stale)
+        source["v8"] = True
+        current = self.review()
+        self.assertTrue(current.report.returned[0].ready)
+        report = self.session.confirm_close("doc", current)
+        self.assertEqual((report.seen, report.holds), (7, 8))
+        self.assertEqual(self.session.progress("v8"), "queued")
+
+    def test_local_changes_retire_previews_and_direct_close_cannot_be_claimed_as_confirmation(self):
+        self.finish_seven()
+        initial = self.review()
+        self.session.set_ready("nurse", "v8", True)
+        self.session.set_ready("nurse", "v8", False)
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", initial)
+        before_wrap = self.review()
+        self.session.wrap("doc", "v7")
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", before_wrap)
+        direct = self.review()
+        self.session.close("doc", owner=OWNER, missed={"v8": "Unavailable"})
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", direct)
+
+    def test_full_access_is_rechecked_on_review_confirmation_and_replay(self):
+        self.finish_seven()
+        with self.assertRaises(PermissionError):
+            self.session.review_close("nurse", owner="Nurse", missed={"v8": "Unavailable"})
+        review = self.review()
+        grant = ("doc", "practice", "site", "clinician", "A1")
+        self.grants.remove(grant)
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", review)
+        self.grants.add(grant)
+        self.assertIsNone(self.session.report("doc"))
+        current = self.review()
+        self.session.confirm_close("doc", current)
+        self.grants.remove(grant)
+        with self.assertRaises(PermissionError):
+            self.session.confirm_close("doc", current)
+
+    def test_simultaneous_confirmations_publish_one_closeout(self):
+        self.finish_seven()
+        review = self.review()
+        barrier = Barrier(2)
+
+        def confirm(_):
+            barrier.wait(timeout=5)
+            return self.session.confirm_close("doc", review)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(confirm, range(2))
+        self.assertIs(first, second)
+        self.assertIs(first, self.session.report("doc"))
+        self.assertEqual(len(first.returned), 1)
+
     def test_seven_seen_five_wrapped_two_assigned_one_returned_with_all_holds(self):
         self.finish_seven()
         missed = {"v8": "Unavailable"}
-        report = self.session.close("doc", owner="Dr. Lee", missed=missed)
+        report = self.session.close("doc", owner=OWNER, missed=missed)
         self.assertEqual((report.total, report.seen, report.wrapped, report.holds), (8, 7, 5, 8))
         self.assertEqual([(v.reference, v.owner) for v in report.outstanding],
-                         [("v6", "Dr. Lee"), ("v7", "Dr. Lee")])
+                         [("v6", OWNER), ("v7", OWNER)])
         self.assertEqual(report.returned, (replace(self.visits[-1], status="queued", reason="Unavailable"),))
         self.assertEqual(self.session.report("doc"), report)
-        self.assertEqual(self.session.close("doc", owner="Dr. Lee", missed=missed), report)
+        self.assertEqual(self.session.close("doc", owner=OWNER, missed=missed), report)
         with self.assertRaises(ValueError):
             self.session.close("doc", owner="Another", missed=missed)
         with self.assertRaises(ValueError):
@@ -168,12 +319,12 @@ class RoundsSessionTests(TestCase):
         actual = self.session.clinician_view("doc")
         self.assertEqual([v.reference for v in actual], [v.reference for v in self.visits])
         self.assertEqual((actual[6].status, actual[7].status), ("wrapped", "seen"))
-        report = self.session.close("doc", owner="Dr. Lee", missed={})
+        report = self.session.close("doc", owner=OWNER, missed={})
         self.assertEqual((report.seen, report.wrapped, report.holds), (8, 6, 8))
 
     def test_facility_reads_progress_only_and_cannot_act_as_clinician(self):
         self.finish_seven()
-        self.session.close("doc", owner="Dr. Lee", missed={"v8": "Private reason"})
+        self.session.close("doc", owner=OWNER, missed={"v8": "Private reason"})
         rows = self.session.facility_view("nurse")
         self.assertEqual([v.status for v in rows], ["seen"] * 7 + ["queued"])
         for row in rows:

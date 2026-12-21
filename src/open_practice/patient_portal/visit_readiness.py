@@ -104,6 +104,13 @@ class VisitReadiness:
             self._recheck(session, selection, refresh, prior, progress)
             return tuple(self._states[v].entry(v, session, selection) for v in progress)
 
+    def outcomes(self, session: PortalSession, selection: str) -> dict[CalendarVisit, str]:
+        """Only terminal scheduling outcomes, without creating readiness edit tokens."""
+        refresh, prior, progress = self._visible(session, selection)
+        with self._lock:
+            self._recheck(session, selection, refresh, prior, progress)
+            return {visit: stage for visit, stage in progress.items() if stage in ("seen", "queued")}
+
     def set_ready(self, session: PortalSession, selection: str, token: str, ready: bool) -> None:
         if type(ready) is not bool or type(token) is not str:
             raise ValueError("Supply an edit token and an explicit availability flag.")

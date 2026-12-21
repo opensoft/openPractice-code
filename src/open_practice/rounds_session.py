@@ -37,6 +37,22 @@ class Closeout:
     returned: tuple[Visit, ...]
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class CloseReview:
+    """Keep this exact in-memory preview for confirmation by the reviewing actor."""
+
+    report: Closeout
+
+
+@dataclass(frozen=True, slots=True)
+class _Reviewed:
+    actor: str
+    review: CloseReview
+    visits: tuple[Visit, ...]
+    owner: str
+    missed: tuple[tuple[str, str], ...]
+
+
 @dataclass(frozen=True)
 class Worklist:
     visits: tuple[Visit, ...]
@@ -70,22 +86,34 @@ def _initial(visits: Iterable[Visit]) -> dict[str, Visit]:
     return roster
 
 
-def _reconcile(visits: Iterable[Visit], owner: str, missed: dict[str, str]) -> dict[str, Visit]:
+def _reconcile(
+    visits: Iterable[Visit], owner: str, missed: dict[str, str],
+) -> tuple[dict[str, Visit], Closeout]:
+    reasons = missed.copy()
     updated = {}
     for visit in visits:
         if visit.status == "seen":
             _references(owner)
             visit = replace(visit, owner=owner)
         elif visit.status == "skipped":
-            reason = missed.pop(visit.reference, "")
+            reason = reasons.pop(visit.reference, "")
             _references(reason)
             visit = replace(visit, status="queued", reason=reason)
         elif visit.status != "wrapped":
             raise ValueError("Complete contact or explicitly skip each remaining visit.")
         updated[visit.reference] = visit
-    if missed:
+    if reasons:
         raise ValueError("Only skipped visits can return to the queue.")
-    return updated
+    rows = tuple(updated.values())
+    returned = tuple(v for v in rows if v.status == "queued")
+    report = Closeout(
+        total=len(rows), seen=len(rows) - len(returned),
+        wrapped=sum(v.status == "wrapped" for v in rows),
+        holds=sum(v.billing_hold for v in rows),
+        outstanding=tuple(v for v in rows if v.status == "seen"),
+        returned=returned,
+    )
+    return updated, report
 
 
 class RoundsSession:
@@ -110,6 +138,7 @@ class RoundsSession:
         self._contact_actor: str | None = None
         self._report: Closeout | None = None
         self._receipt: tuple[str, dict[str, str]] | None = None
+        self._reviewed: _Reviewed | None = None
 
     def _allowed(self, actor: str, role: str, visit: Visit) -> bool:
         return self._authorize(actor, self._practice, self._site, role, visit.resident) is True
@@ -182,7 +211,9 @@ class RoundsSession:
             visit = self._require(actor, ref, "facility", ("waiting", "skipped"))
             if self._readiness is not None:
                 raise PermissionError("Update readiness through the confirmed visit list.")
-            self._visits[ref] = replace(visit, ready=ready)
+            if visit.ready != ready:
+                self._reviewed = None
+                self._visits[ref] = replace(visit, ready=ready)
 
     def _advance(self, actor: str, ref: str, status: str) -> None:
         with self._lock:
@@ -199,6 +230,7 @@ class RoundsSession:
                     raise PermissionError("Only the attending clinician can end contact.")
                 self._contact_actor = None
             self._visits[ref] = replace(visit, status=status)
+            self._reviewed = None
 
     def skip(self, actor: str, ref: str) -> None:
         self._advance(actor, ref, "skipped")
@@ -212,6 +244,49 @@ class RoundsSession:
     def wrap(self, actor: str, ref: str) -> None:
         self._advance(actor, ref, "wrapped")
 
+    def review_close(self, actor: str, *, owner: str, missed: Mapping[str, str]) -> CloseReview:
+        """Preview the full closeout without assigning work or returning any visit."""
+        reasons = dict(missed)
+        with self._lock:
+            visible = self._require_round(actor)
+            if self._report is not None:
+                raise ValueError("This round is already closed.")
+            self._reviewed = None
+            _, report = _reconcile(visible, owner, reasons)
+            review = CloseReview(report)
+            self._reviewed = _Reviewed(actor, review, visible, owner, tuple(reasons.items()))
+            return review
+
+    def confirm_close(self, actor: str, review: CloseReview) -> Closeout:
+        """Revalidate the entire snapshot, including externally managed readiness."""
+        with self._lock:
+            saved = self._reviewed
+            if saved is None or saved.actor != actor or saved.review is not review:
+                raise PermissionError("Review the current round before confirming.")
+            if self._report is not None:
+                self._require_round(actor)
+                if self._report != review.report:
+                    raise PermissionError("Review the current round before confirming.")
+                return self._report
+            # A failed recheck retires this preview even if the state later changes back.
+            self._reviewed = None
+            visible = self._require_round(actor)
+            if visible != saved.visits:
+                raise PermissionError("The round changed. Review the current visits.")
+            return self._commit_close(visible, saved.owner, dict(saved.missed), saved)
+
+    def _commit_close(
+        self, visible: tuple[Visit, ...], owner: str, reasons: dict[str, str], reviewed: _Reviewed | None,
+    ) -> Closeout:
+        updated, report = _reconcile(visible, owner, reasons)
+        if reviewed is not None and report != reviewed.review.report:
+            raise PermissionError("The closeout differs from the reviewed report.")
+        self._visits = updated
+        self._receipt = (owner, reasons)
+        self._reviewed = reviewed
+        self._report = report
+        return report
+
     def close(self, actor: str, *, owner: str, missed: Mapping[str, str]) -> Closeout:
         """Require an owner for unwrapped visits and a reason for every skipped visit."""
         reasons = dict(missed)
@@ -221,20 +296,7 @@ class RoundsSession:
                 if self._receipt != (owner, reasons):
                     raise ValueError("The round already closed with different instructions.")
                 return self._report
-            updated = _reconcile(visible, owner, reasons.copy())
-            visits = tuple(updated.values())
-            returned = tuple(v for v in visits if v.status == "queued")
-            report = Closeout(
-                total=len(visits), seen=len(visits) - len(returned),
-                wrapped=sum(v.status == "wrapped" for v in visits),
-                holds=sum(v.billing_hold for v in visits),
-                outstanding=tuple(v for v in visits if v.status == "seen"),
-                returned=returned,
-            )
-            self._visits = updated
-            self._receipt = (owner, reasons)
-            self._report = report
-            return report
+            return self._commit_close(visible, owner, reasons, None)
 
     def report(self, actor: str) -> Closeout | None:
         with self._lock:

@@ -101,6 +101,14 @@ class RoundDay:
             return False
         return bool(monday) and (grant.expires_at is None or all(v.end <= grant.expires_at for v in monday))
 
+    def outcomes(self):
+        if not self.onsite:
+            return {}
+        if not self.can_open(self.lab.wednesday.facility_access()):
+            # Unknown progress cannot identify the next appointment reliably.
+            return None
+        return self.readiness.outcomes(self.lab.session, self.lab.selection)
+
     def can_open(self, grant):
         return self.covered(grant, (v for run in self.runs() for v in run.visits))
 
@@ -125,6 +133,8 @@ class RoundDay:
         if staff:
             ready = self.readiness.statuses(v for run in runs for v in run.visits)
             statuses = {visit: self.progress(visit) for visit in ready}
+            # Only the assigned clinician's worklist shows documentation state.
+            statuses = {v: "seen" if status == "wrapped" else status for v, status in statuses.items()}
         else:
             entries = self.readiness.entries(self.lab.session, selection)
             ready = {e.visit: e.ready for e in entries}
@@ -164,7 +174,7 @@ class RoundDay:
         self.started = True
         self._actions.clear()
 
-    def act(self, action):
+    def act(self, action, fields):
         staff = self.lab.page == STAFF_DAY
         grant = self._access(staff)
         if action == "back":
@@ -172,7 +182,7 @@ class RoundDay:
         elif staff and self.onsite and action.startswith("onsite-"):
             if grant != self.clinician or not self._review:
                 raise PermissionError
-            self.onsite.act(action)
+            self.onsite.act(action, fields)
         elif staff and action in self._actions:
             self._record_trip(grant, action)
         elif not staff and action.startswith(("ready-", "unavailable-")) and self.can_open(grant):

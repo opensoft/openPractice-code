@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from uuid import uuid4
 
+from closeout_example import RoundCloseout
 from open_practice.round_queue import QueueVisit, Slot, preview
 from open_practice.rounds_session import Progress, RoundsSession, Visit
 
@@ -28,6 +29,8 @@ class OnSite:
         self.available = run.estimate(trip).starts[0]
         self.active = None
         self._actions = {}
+        self.contacts = []
+        self.closeout = RoundCloseout(self)
         # A single provider's confirmed times do not overlap. Bind each
         # reference to its full calendar record, including the admission.
         self.bookings = {v.start.isoformat(): v for v in run.visits}
@@ -98,12 +101,12 @@ class OnSite:
         self._actions.clear()
         return self._work(ready)
 
-    def action(self, work, verb, visit):
+    def action(self, work, verb, visit=None):
         token = "onsite-" + uuid4().hex
-        self._actions[token] = self.day.lab.selection, work, verb, visit.reference
+        self._actions[token] = self.day.lab.selection, work, verb, visit.reference if visit else None
         return token
 
-    def act(self, token):
+    def act(self, token, fields):
         if token not in self._actions:
             raise PermissionError
         selection, work, verb, ref = self._actions[token]
@@ -112,13 +115,21 @@ class OnSite:
         if selection != self.day.lab.selection or work != self._work(ready):
             raise PermissionError
         actor = self.day.clinician.id
-        if verb == "skip":
+        if not work.active and not self.closeout.pending:
+            # The worklist posts all visible selections with each button.
+            self.closeout.remember(work, fields)
+        if ref is None:
+            self.closeout.act(verb, work, fields)
+        elif verb == "wrap":
+            self.session.wrap(actor, ref)
+        elif verb == "skip":
             self.session.skip(actor, ref)
         elif verb == "start" and work.next_slot and ref == work.next_slot.reference:
             self.session.start(actor, ref)
             self.active = work.next_slot
         elif verb == "end" and self.active and self.active.reference == ref:
             self.session.end(actor, ref)
+            self.contacts.append(self.active)
             self.available = self.active.end
             self.active = None
         else:

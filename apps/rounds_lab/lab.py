@@ -151,6 +151,7 @@ class Lab:
         self.pending = {}
         self.intake_answers = {}
         self.booked = []
+        self.preview = ()
         self.booking_grants = ()
         self.options = ()
         self.minutes, self.margin = 180, 25

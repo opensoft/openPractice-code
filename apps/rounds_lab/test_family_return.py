@@ -12,6 +12,7 @@ from test_round_follow_up import PENDING, REQUEST
 from views import document
 
 LATEST = "View latest booking"
+NIA = "Nia Lane"
 
 
 class FamilyReturnTests(TestCase):
@@ -46,13 +47,13 @@ class FamilyReturnTests(TestCase):
         self.act("latest")
         self.assertEqual(self.lab.visible_bookings(), original)
         self.act("prepare")
-        self.assertIn("Nia Lane", self.page())
+        self.assertIn(NIA, self.page())
         self.family()
         self.book(["theo"])
         self.family()
         self.act("latest")
         self.assertEqual([v.patient for v in self.lab.visible_bookings()], ["theo"])
-        self.assertNotIn("Nia Lane", self.page())
+        self.assertNotIn(NIA, self.page())
 
     def test_revocation_and_new_grant_cannot_reopen_an_old_confirmation(self):
         self.act("review")
@@ -86,7 +87,7 @@ class FamilyReturnTests(TestCase):
 
         with patch.object(self.lab.schedule, "current_appointment", withdraw), self.assertRaises(PermissionError):
             self.page()
-        self.assertNotIn("Nia Lane", self.page())
+        self.assertNotIn(NIA, self.page())
         self.act("latest")
         self.assertEqual([v.patient for v in self.lab.visible_bookings()], ["eli"])
 
@@ -102,7 +103,7 @@ class FamilyReturnTests(TestCase):
         self.family()
         self.act("latest")
         self.assertEqual([v.patient for v in self.lab.visible_bookings()], ["maya", "theo"])
-        self.assertNotIn("Nia Lane", self.page())
+        self.assertNotIn(NIA, self.page())
         self.assertNotIn("Eli Lane", self.page())
         self.act("logout")
         self.act("login")

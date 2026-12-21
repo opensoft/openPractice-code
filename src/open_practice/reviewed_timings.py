@@ -12,7 +12,8 @@ import json
 import sqlite3
 
 from .rebalance import WeekInputs
-from .timing_history import Observation, TimingHistory, _reference
+from .rounds_simulator import learned_minutes
+from .timing_history import Observation, _group_samples, _reference, _validate
 
 
 def _decode(body):
@@ -55,6 +56,8 @@ class ReviewedTimings:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(actor, self._practice, "record")
+            if sample.approved:
+                self._check(actor, self._practice, "approve")
             prior = db.execute("SELECT body FROM round_observations WHERE practice=? AND reference=?",
                                (self._practice, sample.id)).fetchone()
             if prior is None:
@@ -66,7 +69,7 @@ class ReviewedTimings:
     def _snapshot(self, week):
         # This isolated profile uses UTC weeks. Keep the revision inclusive
         # of excluded rows so that a changed feed invalidates old proposals.
-        history = TimingHistory(self._practice)
+        records = {}
         count = 0
         with closing(self._connect()) as db:
             rows = db.execute("SELECT body FROM round_observations WHERE practice=? ORDER BY rowid",
@@ -74,9 +77,15 @@ class ReviewedTimings:
             for (body,) in rows:
                 count += 1
                 sample = _decode(body)
-                if sample.end is not None and sample.end.date() < week:
-                    history.record(sample)
-        return history, count
+                if sample.start is None or sample.start.date() >= week:
+                    continue
+                # A spanning interval can conflict with Sunday observations
+                # but is not a completed sample for this forecast.
+                if sample.end is not None and sample.end.date() >= week:
+                    sample = replace(sample, approved=False)
+                records[sample.id] = sample
+        groups, _ = _group_samples(records)
+        return groups, count
 
     def week(self, actor: str, practice: str, week: date, calendar: WeekInputs, *, contacts, period: str):
         """Apply comparable prior observations without shortening required contact time."""
@@ -86,19 +95,20 @@ class ReviewedTimings:
             raise ValueError("Supply the Monday of the requested week.")
         if contacts.keys() - {visit.id for visit in calendar.visits}:
             raise ValueError("A contact cohort must refer to a current visit.")
-        history, count = self._snapshot(week)
+        groups, count = self._snapshot(week)
         visits = []
         for visit in calendar.visits:
             if visit.id in contacts and visit.minutes is not None:
                 key = contacts[visit.id]
                 if not isinstance(key, tuple) or len(key) != 3 or key[0] != "contact":
                     raise ValueError("Supply a patient and visit type for each contact cohort.")
-                estimate = history.forecast(key, visit.minutes, minimum=visit.minutes)
-                visit = replace(visit, minutes=estimate.minutes)
+                _validate(key)
+                minutes = learned_minutes(groups.get(key, ()), visit.minutes, minimum=visit.minutes)
+                visit = replace(visit, minutes=minutes)
             visits.append(visit)
-        travel = {(a, b): history.forecast(("travel", a, b, period), minutes).minutes
+        travel = {(a, b): learned_minutes(groups.get(("travel", a, b, period), ()), minutes)
                   for (a, b), minutes in calendar.travel.items()}
-        overhead = {site: history.forecast(("setup", site), minutes).minutes
+        overhead = {site: learned_minutes(groups.get(("setup", site), ()), minutes)
                     for site, minutes in calendar.overhead.items()}
         self._check(actor, practice, "forecast")
         # Both revisions are monotone. The calendar owner also advances its

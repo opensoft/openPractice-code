@@ -74,6 +74,23 @@ class ReviewedTimingTests(TestCase):
         self.inputs = replace(self.inputs, visits=(Visit("v1", "north", None), self.inputs.visits[1]))
         self.assertIsNone(self.read().visits[0].minutes)
 
+    def test_observation_crossing_week_start_can_invalidate_an_earlier_contact(self):
+        self.store.record("planner", self.sample(0))
+        self.store.record("planner", self.sample(1))
+        sunday = datetime(2027, 1, 3, 23, 20, tzinfo=timezone.utc)
+        self.store.record("planner", Observation("prior", CONTACT, sunday, sunday + timedelta(minutes=26),
+                                                 approved=True, provider="provider"))
+        self.store.record("planner", Observation("spanning", DRIVE, sunday + timedelta(minutes=20),
+                                                 sunday + timedelta(minutes=46), approved=True, provider="provider"))
+        self.assertEqual(self.read().visits[0].minutes, 20)
+
+    def test_recorder_cannot_approve_or_read_other_practices(self):
+        recorder = ReviewedTimings(self.path, "other", authorize=lambda a, p, op: op == "record")
+        with self.assertRaises(PermissionError):
+            recorder.record("recorder", self.sample(0))
+        recorder.record("recorder", replace(self.sample(0), approved=False))
+        self.assertEqual(self.read().revision, self.inputs.revision)
+
     def test_authority_and_practice_are_rechecked(self):
         with self.assertRaises(PermissionError):
             self.read("other")

@@ -145,8 +145,9 @@ def _exclusion(sample: Observation, conflicts: set[str]) -> str | None:
     return None
 
 
-def _samples(records: dict[str, Observation], key: Key):
-    values, excluded, seen, unique = [], {}, set(), {}
+def _group_samples(records: dict[str, Observation]):
+    """Check provider overlap once across all cohorts before grouping usable minutes."""
+    values, excluded, seen, unique = {}, {}, set(), {}
     # Equivalent entries under different IDs count once. Conflicting
     # descriptions of the same interval still require review.
     for sample in records.values():
@@ -154,19 +155,17 @@ def _samples(records: dict[str, Observation], key: Key):
         if signature not in seen:
             seen.add(signature)
             unique[sample.id] = sample
-        elif sample.key == key:
-            excluded[sample.id] = "Duplicate interval"
+        else:
+            excluded.setdefault(sample.key, {})[sample.id] = "Duplicate interval"
 
     conflicts = _overlaps(unique)
     for sample in unique.values():
-        if sample.key != key:
-            continue
         reason = _exclusion(sample, conflicts)
         if reason:
-            excluded[sample.id] = reason
+            excluded.setdefault(sample.key, {})[sample.id] = reason
         else:
-            values.append(sample.minutes)
-    return values, MappingProxyType(excluded)
+            values.setdefault(sample.key, []).append(sample.minutes)
+    return values, excluded
 
 
 class TimingHistory:
@@ -240,7 +239,8 @@ class TimingHistory:
             elif event.key == key:
                 override = event.override
 
-        values, excluded = _samples(records, key)
+        groups, exclusions = _group_samples(records)
+        values, excluded = groups.get(key, []), MappingProxyType(exclusions.get(key, {}))
         minutes = learned_minutes(values, default, minimum, min_samples)
         if key[0] == "contact" and default == 0:
             raise ValueError("A contact forecast needs a positive practice default.")

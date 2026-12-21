@@ -99,7 +99,7 @@ def response(packet):
     return b64encode(packet).decode("ascii")
 
 
-def exchange(cfg, uid, version, packet, *, patient_link=False):
+def exchange(cfg, uid, version, packet, *, patient_link=False, handoff=False, timeout=(3, 12)):
     import requests
 
     chart = cfg["role"] == "chart"
@@ -107,6 +107,9 @@ def exchange(cfg, uid, version, packet, *, patient_link=False):
     method = "open_practice.ehr_site.receive" if chart else "open_chart.ehr_site.read"
     if patient_link:
         method = ("open_practice" if chart else "open_chart") + ".ehr_links.receive"
+    if handoff:
+        check(not chart and not patient_link)
+        method = "open_chart.ehr_handoff.receive"
     origin = cfg["origin"]
     url = urlsplit(origin)
     local = (
@@ -124,7 +127,7 @@ def exchange(cfg, uid, version, packet, *, patient_link=False):
         result = client.post(
             origin + "/api/method/" + method,
             headers=headers,
-            timeout=(3, 12),
+            timeout=timeout,
             allow_redirects=False,
             json={"wire": b64encode(packet).decode("ascii"), "uid": uid, "version": version},
         )

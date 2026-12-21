@@ -44,9 +44,11 @@ has_permission = {
     "OpenPractice Desk Appointment": "open_practice.permission_hooks.appointment",
 }
 
-before_request = ["open_practice.registry.recovery.require_serving"]
+before_request = ["open_practice.registry.recovery.require_serving", "open_practice.staff_sso.before_request"]
 before_job = ["open_practice.registry.recovery.require_serving"]
 after_request = ["open_practice.registry.api.v1.prevent_cache"]
+
+on_logout = "open_practice.staff_sso.forget_session"
 
 on_login = [
     "open_practice.frappe_keycloak.require_bound_user_sso",
@@ -61,3 +63,5 @@ scheduler_events = {
         "open_practice.registry.ehr_correction_site.escalate_due",
     ]}
 }
+
+openpractice_patient_link_peer = ["open_practice.ehr_handoff.peer"]

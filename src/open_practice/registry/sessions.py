@@ -477,16 +477,24 @@ def _apply_billing_status(sessions, practice, office):
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name)
 
     held = charge_reconciliation.preview_holds(practice, (entry[3] for entry in pending))
+    preview = None
     for row, case, reason, check in pending:
         if check in held:
             row.update(ready_for_billing=False, billing_check_required=True)
             continue
         if signed and not case:
             # Only mapped, authorized visits with an explicit check action reach this point.
-            # The signed protocol cannot distinguish unsigned from missing or unconfirmed facts.
+            # Use a separate, explicit status. Silence keeps the existing neutral clock.
             deadlines = frappe.conf.get("open_practice_test_filing_deadlines")
             due = deadlines.get(row["appointment_id"]) if isinstance(deadlines, dict) else None
-            row["filing_clock"] = filing_clock(due)
+            clock = filing_clock(due)
+            if preview is None:
+                from open_practice.ehr_handoff import StatusPreview
+                preview = StatusPreview()
+            if preview.unsigned(check[2], links[row["patient_id"]]):
+                row.update(documentation_hold=dict(clock, status="unsigned"), billing_case_id=None)
+                continue
+            row["filing_clock"] = clock
         if reason:
             row.update(manual_billing=True)
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name if case else None)

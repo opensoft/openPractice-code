@@ -77,6 +77,20 @@ def intercept(route, trial):
     return route.fulfill(status=status, json={"message": message}, headers={"Cache-Control": "no-store"})
 
 
+def select_chart_patient(page, *, retained=False):
+    target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
+    target.click()
+    expect(target).to_be_focused()
+    # Flutter can replace the focused input as it attaches the editing keyboard.
+    page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    expect(target).to_be_focused()
+    expect(target).to_have_attribute("autocomplete", "off")
+    if not retained:
+        expect(target).to_have_value("")
+        target.press_sequentially("OC-1", delay=75)
+    expect(target).to_have_value("OC-1")
+
+
 def exercise(browser, trial, width):
     errors = []
     page = browser.new_page(viewport={"width": width, "height": 820}, service_workers="block")
@@ -91,14 +105,7 @@ def exercise(browser, trial, width):
     original = "Synthetic-Ana Synthetic-María Synthetic-Example"
 
     def compare(*, retained=False, held=False, requests=0):
-        target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
-        target.click()
-        expect(target).to_be_focused()
-        expect(target).to_have_attribute("autocomplete", "off")
-        if not retained:
-            expect(target).to_have_value("")
-            target.fill("OC-1")
-        expect(target).to_have_value("OC-1")
+        select_chart_patient(page, retained=retained)
         button("Compare records").click()
         expect(page.locator('flt-text-editing-host form [autocomplete="on"]')).to_have_count(0)
         if held:
@@ -123,8 +130,20 @@ def exercise(browser, trial, width):
     compare(retained=True)
     trial.patients["patient-1"]["revision"] = "revision-b"
     sign()
-    expect(page.locator("flt-semantics").get_by_text("The comparison is no longer available.", exact=False)).to_be_visible()
-    compare(retained=True)
+    # Confirmation may already have reached the chart. Check the journal
+    # before offering either a new comparison or a create request.
+    expect(page.locator("flt-semantics").get_by_text("The records changed. Check the latest request", exact=False)).to_be_visible()
+    expect(button("Compare records")).to_have_count(0)
+    expect(button("Create a new openChart patient")).to_have_count(0)
+    expect(button("Confirm link")).to_have_count(0)
+    assert not trial.chart.requests and not trial.links.rows()
+    with page.expect_response(lambda response: response.url == ORIGIN + API + "reconcile_ehr_link") as checked:
+        button("Check latest request").click()
+    assert checked.value.status == 200
+    assert checked.value.json()["message"]["result"] == {"status": "no_request"}
+    expect(page.locator("flt-semantics").get_by_text("No saved request was found.", exact=False)).to_be_visible()
+    assert not trial.chart.requests and not trial.links.rows()
+    compare()
     pending = page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)
     exchange = trial.chart.exchange
 
@@ -190,10 +209,7 @@ def exercise_recovery(browser, fixture, width, *, create):
     if create:
         button("Create a new openChart patient").click()
     else:
-        target = page.get_by_role("textbox", name="openChart patient ID", exact=True)
-        target.click()
-        target.fill("OC-1")
-        expect(target).to_have_value("OC-1")
+        select_chart_patient(page)
         button("Compare records").click()
     page.get_by_role("checkbox").click()
     waiting = page.locator("flt-semantics").get_by_text("The result is pending verification.", exact=False)

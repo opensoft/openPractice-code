@@ -1,4 +1,4 @@
-"""Request-scoped initial links for a provisioned registry. No public endpoint.
+"""Request-scoped initial links for a provisioned registry. Only the staff API is exposed.
 
 The trusted caller supplies a site route, an admitted peer and the private
 journal key. Registry reads and audit use a dedicated connection. Neither

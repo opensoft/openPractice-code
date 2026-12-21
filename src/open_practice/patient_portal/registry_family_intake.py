@@ -35,13 +35,16 @@ class RegistryIntake:
                 UNIQUE(practice,proof)
             )
         """)
+        # Existing isolated sites only accepted registration requests.
+        if "purpose" not in {r[1] for r in db.execute("PRAGMA table_info(family_intake)")}:
+            db.execute("ALTER TABLE family_intake ADD COLUMN purpose TEXT NOT NULL DEFAULT 'register'")
         db.execute("CREATE INDEX IF NOT EXISTS family_intake_pending "
                    "ON family_intake(practice,office,submitted,submission,position) WHERE patient IS NULL")
 
     def _enabled(self, api):
         api.one("SELECT 1 FROM practices WHERE id=? AND enabled=1", self.practice)
 
-    def submit(self, api, principal, key, forms):
+    def submit(self, api, principal, key, forms, *, purpose="register"):
         actor = api.identity_key(principal)
         self._enabled(api)
         _references(key)
@@ -49,19 +52,22 @@ class RegistryIntake:
         require(forms and all(type(form) is FamilyForm for form in forms))
         require(len({form.ref for form in forms}) == len(forms))
         require(sum(form.relationship == "self" for form in forms) <= 1)
+        require(purpose == "register" or
+                (purpose == "link" and len(forms) == 1 and forms[0].relationship == "self"))
         payload = [json.dumps(asdict(form), sort_keys=True) for form in forms]
         scope = self.practice, actor, digest(key)
-        rows = api.sql("SELECT receipt,office,form FROM family_intake WHERE practice=? AND actor=? "
+        rows = api.sql("SELECT receipt,office,form,purpose FROM family_intake WHERE practice=? AND actor=? "
                        "AND submission=? ORDER BY position", *scope).fetchall()
         if rows:
+            require(all(r["purpose"] == purpose for r in rows))
             require([(r["office"], r["form"]) for r in rows] == [(self.office, f) for f in payload])
             return tuple(r["receipt"] for r in rows)
 
         receipts = []
         for position, form in enumerate(payload):
             receipt = opaque()
-            api.sql("INSERT INTO family_intake(receipt,office,practice,actor,submission,position,form,submitted) "
-                    "VALUES(?,?,?,?,?,?,?,?)", receipt, self.office, *scope, position, form, api.now)
+            api.sql("INSERT INTO family_intake(receipt,office,practice,actor,submission,position,form,submitted,purpose) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)", receipt, self.office, *scope, position, form, api.now, purpose)
             receipts.append(receipt)
         return tuple(receipts)
 
@@ -70,10 +76,12 @@ class RegistryIntake:
         api.one("SELECT 1 FROM grants WHERE actor=? AND practice=? AND office=? AND capability='review_intake'",
                 staff, self.practice, self.office)
 
-    def pending(self, api, staff):
+    def pending(self, api, staff, *, purpose="register"):
         self._reviewer(api, staff)
+        require(purpose in ("register", "link"))
         rows = api.sql("SELECT receipt,form FROM family_intake WHERE practice=? AND office=? "
-                       "AND patient IS NULL ORDER BY submitted,submission,position", self.practice, self.office)
+                       "AND patient IS NULL AND purpose=? ORDER BY submitted,submission,position",
+                       self.practice, self.office, purpose)
         result = []
         for row in rows:
             form = json.loads(row["form"])

@@ -42,6 +42,15 @@ class FamilyAccessTests(TestCase):
             return self.access.approve(api, staff, receipt, evidence=proof, scheduling=scheduling,
                                        expires=START + 600)
 
+    def test_link_review_is_distinct_from_new_registration(self):
+        ref = self.session.request_link("A", "retry", "form")
+        self.assertEqual(self.session.request_link("A", "retry", "form"), ref)
+        with self.assertRaises(Held):
+            self.session.register_family("A", "retry", (Member("form", "self"),))
+        with self.site.command() as api:
+            self.assertFalse(self.access.pending(api, STAFF))
+            self.assertEqual([p[0] for p in self.access.pending(api, STAFF, purpose="link")], [ref])
+
     def test_separate_authority_and_evidence_exact_retries(self):
         self.assertEqual(self.session.my_accounts(), ())
         for proof in (self.parent, self.child, "submission", "match-a", "match-b"):

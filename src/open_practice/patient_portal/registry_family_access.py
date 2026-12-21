@@ -28,6 +28,10 @@ class FamilyAccess(RegistryIntake):
                 UNIQUE(practice, proof)
             )
         """)
+        db.execute("CREATE INDEX IF NOT EXISTS family_match_proof ON family_intake(proof)")
+        db.execute("CREATE INDEX IF NOT EXISTS family_submission ON family_intake(submission)")
+        db.execute("CREATE INDEX IF NOT EXISTS family_match_patient ON family_intake(patient)")
+        db.execute("CREATE INDEX IF NOT EXISTS family_patient ON family_access(patient)")
         db.execute("CREATE INDEX IF NOT EXISTS family_actor ON family_access(actor,practice,patient)")
         # Retiring or transferring a person also invalidates an unapproved match.
         # A later return to this office requires a fresh intake and review.
@@ -73,10 +77,11 @@ class FamilyAccess(RegistryIntake):
         require(not api.sql("SELECT 1 FROM family_intake WHERE receipt=? OR proof=? OR submission=? "
                             "UNION ALL SELECT 1 FROM invites WHERE id=? OR secret=?",
                             evidence, proof, proof, evidence, proof).fetchone())
-        require(not api.sql("SELECT 1 FROM family_access WHERE practice=? AND (proof=? OR "
-                            "(actor=? AND revoked IS NULL AND expires>? AND "
-                            "(patient=? OR (relationship='self' AND ?='self'))))",
-                            self.practice, proof, row["actor"], api.now, row["patient"], relationship).fetchone())
+        require(not api.sql("SELECT 1 FROM family_access WHERE practice=? AND proof=?",
+                            self.practice, proof).fetchone())
+        require(not api.sql("SELECT 1 FROM family_access WHERE practice=? AND actor=? AND revoked IS NULL "
+                            "AND expires>? AND (patient=? OR (relationship='self' AND ?='self'))",
+                            self.practice, row["actor"], api.now, row["patient"], relationship).fetchone())
         grant = opaque()
         api.sql("INSERT INTO family_access(id,receipt,practice,office,actor,patient,relationship,reviewer,"
                 "proof,scheduling,issued,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -114,7 +119,7 @@ class FamilySession(PortalSession):
         with self._command() as api, self._store._lock:
             self._check_session()
             require(api.identity_key(self._principal) == self._actor)
-            return self._access.submit(api, self._principal, submission_id, forms)
+            return self._access.submit(api, self._principal, submission_id, forms, purpose=purpose)
 
     def _patients(self):
         # Use the owner clock even if the in-memory staff clock differs.

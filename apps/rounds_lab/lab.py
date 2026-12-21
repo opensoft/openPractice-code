@@ -308,23 +308,29 @@ class Lab:
         self.page = tool or {"patient": "family", "facility": "roster", "staff": "planner"}[role]
 
     def check_preview(self, visits):
+        self._check_grants(visits, self.preview, self.selection)
+
+    def _check_grants(self, visits, original, selection):
         current = self.session.require_patients(
-            PRACTICE, [v.patient for v in visits], "schedule", selection=self.selection)
-        if any(grant not in self.preview for grant in current):
+            PRACTICE, [v.patient for v in visits], "schedule", selection=selection)
+        if any(grant not in original for grant in current):
             raise PermissionError
 
     def latest_visits(self):
         # A later search may have a different selection or new grants.
+        selection = self.selection
         active = set(self.session.my_accounts())
         visible = {grant.subject for grant in self.booking_grants if grant in active}
-        return [a for a in self.booked if a.patient in visible and not a.cancelled
-                and self.schedule.current_appointment(self.actor, a.reference) == a]
+        visits = [a for a in self.booked if a.patient in visible and not a.cancelled
+                  and self.schedule.current_appointment(self.actor, a.reference) == a]
+        if visits:
+            self._check_grants(visits, self.booking_grants, selection)
+        return visits
 
     def visible_bookings(self):
         visits = self.latest_visits()
         if not visits:
             raise PermissionError
-        self.check_preview(visits)
         return visits
 
     def act(self, action, fields):

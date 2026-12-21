@@ -1,6 +1,7 @@
 """Reopen only the latest authorized family group after changing roles."""
 from datetime import timedelta
 from unittest import TestCase
+from unittest.mock import patch
 
 from lab import Lab, PRACTICE
 from open_practice.patient_portal.accounts import Member
@@ -68,6 +69,26 @@ class FamilyReturnTests(TestCase):
         self.assertNotIn(LATEST, self.page())
         with self.assertRaises(PermissionError):
             self.act("latest")
+
+    def test_revocation_during_calendar_lookup_withholds_the_stale_form(self):
+        self.act("review")
+        self.family()
+        self.book(["nia", "eli"])
+        self.family()
+        nia = next(g for g in self.lab.preview if g.subject == "nia")
+        read = self.lab.schedule.current_appointment
+
+        def withdraw(actor, reference):
+            visit = read(actor, reference)
+            if visit.patient == "eli":
+                self.lab.store.revoke(nia.id)
+            return visit
+
+        with patch.object(self.lab.schedule, "current_appointment", withdraw), self.assertRaises(PermissionError):
+            self.page()
+        self.assertNotIn("Nia Lane", self.page())
+        self.act("latest")
+        self.assertEqual([v.patient for v in self.lab.visible_bookings()], ["eli"])
 
     def test_expired_and_cancelled_visits_drop_out_individually(self):
         for person, receipt in self.lab.pending.items():

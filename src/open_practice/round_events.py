@@ -11,6 +11,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from .group_scheduling import Segment, _interval, _references
+from .rebalance import RebalanceReview
 from .round_reconciliation import reconcile
 from .timing_history import Observation
 
@@ -79,6 +80,9 @@ class RoundEvents:
         residents = {v.reference: v.resident for v in visits}
         plans = {v.reference: v for v in bookings}
         for contact in contacts:
+            deadline = plans[contact.reference].valid_until
+            if deadline is not None and contact.end > deadline:
+                raise ValueError("Review contact beyond the service or access deadline.")
             key = ("contact", residents[contact.reference], visit_types[contact.reference])
             samples.append(self._sample(occurrence, key, contact.start, contact.end, plan=plans[contact.reference]))
 
@@ -99,7 +103,7 @@ class WeeklyRebalance:
     This profile uses the same UTC Monday boundary as ReviewedTimings.week.
     The board deduplicates retries of the same calendar and timing revisions.
     """
-    board: object
+    board: RebalanceReview
     enabled: bool = False
 
     def tick(self, actor, now):

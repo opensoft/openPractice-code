@@ -92,6 +92,17 @@ class ReviewedTimingTests(TestCase):
         with self.assertRaises(PermissionError):
             job.tick("planner", monday)
 
+    def test_contact_must_finish_by_access_deadline(self):
+        stream, dispatch, session, inputs = self.closed()
+        first, last = inputs["bookings"]
+        inputs["bookings"] = (replace(first, valid_until=590), last)
+        with self.assertRaises(ValueError):
+            stream.record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 0)
+        inputs["bookings"] = (replace(first, valid_until=597), last)
+        stream.record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 3)
+
     def test_changed_contact_cannot_rewrite_closeout(self):
         stream, dispatch, session, inputs = self.closed()
         stream.record(self.store, "planner", dispatch, session, **inputs)

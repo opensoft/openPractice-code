@@ -72,6 +72,16 @@ class RosterSeriesTests(TestCase):
         self.assertEqual([r.segment.provider for r in monday], ["b", "a", "a", "a"])
         self.assertEqual(tuple(r.need.patient for r in monday), self.people)
 
+    def test_short_constrained_visit_keeps_the_longer_block_intact(self):
+        first, second, third, fourth = self.supply.demand
+        third = replace(third, need=replace(third.need, minutes=30, provider="a"))
+        window = replace(self.windows[0], minutes=60)
+        windows = (window, replace(window, start=660, minutes=30), replace(window, provider="b"))
+        self.supply = replace(self.supply, remaining=windows, demand=(first, second, third, fourth))
+        monday = self.preview()[::3]
+        self.assertEqual([r.status for r in monday], ["available", "available", "available", "pending"])
+        self.assertEqual(monday[2].segment.start, 660)
+
     def test_window_already_underway_and_late_response(self):
         self.now = self.now.replace(hour=9, minute=5, second=1)
         monday = self.preview()[::3]

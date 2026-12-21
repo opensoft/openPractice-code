@@ -105,7 +105,7 @@ class RosterSeries:
             raise PermissionError("Refresh the roster.")
         now = _instant(self._roster._clock())
         if any(row.segment and not _fits(row.segment, row.need.minutes, zone, now,
-                                        periods[row.need.patient], grant.expires_at) for row in rows):
+                                         periods[row.need.patient], grant.expires_at) for row in rows):
             raise ValueError("An offered time has passed. Refresh the preview.")
         return rows
 
@@ -153,6 +153,10 @@ def _occurrence(day, demand, candidates, previous, grant, zone):
 
     pattern = Pattern(day, (day.weekday(),), count=1, min_days=demand.pattern.min_days)
     prior = demand.prior + ((previous,) if previous else ())
+    # Prefer an exact fit so a short visit does not split a longer block.
+    confirmed = [s for s in candidates if s.confirmed]
+    if confirmed:
+        candidates = (min(confirmed, key=lambda s: (s.minutes, s.start, s.provider)),)
     row, = preview_recurring(
         demand.need, pattern, candidates, authorize=authorized,
         in_service=lambda need: _active_on(demand.admission, need.day, zone), existing=prior,

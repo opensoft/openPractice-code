@@ -39,7 +39,6 @@ def web_assets(root):
     return files
 
 
-
 class Handler(BaseHTTPRequestHandler):
     timeout = 8
 

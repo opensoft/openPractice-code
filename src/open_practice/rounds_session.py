@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from threading import Lock
 
-from .group_scheduling import _references
+from .group_scheduling import Segment, _references
 
 
 @dataclass(frozen=True)
@@ -127,8 +127,12 @@ class RoundsSession:
         self, practice: str, site: str, visits: Iterable[Visit], *,
         authorize: Callable[[str, str, str, str, str], bool],
         readiness: Callable[[str], bool | None] | None = None,
+        segment: Segment | None = None,
     ):
         _references(practice, site)
+        if segment is not None and (type(segment) is not Segment or not segment.confirmed):
+            raise ValueError("Bind the round to a confirmed segment.")
+        self._segment = segment
         self._practice = practice
         self._site = site
         self._authorize = authorize
@@ -297,6 +301,16 @@ class RoundsSession:
                     raise ValueError("The round already closed with different instructions.")
                 return self._report
             return self._commit_close(visible, owner, reasons, None)
+
+    def closed_visits(self, actor, practice, site, segment):
+        """Only the bound, fully visible closeout can supply actual visit dispositions."""
+        with self._lock:
+            if self._segment is None or (practice, site, segment) != (self._practice, self._site, self._segment):
+                raise PermissionError("Select the original round assignment.")
+            visits = self._require_round(actor)
+            if self._report is None:
+                raise ValueError("Complete closeout before reconciling times.")
+            return visits
 
     def report(self, actor: str) -> Closeout | None:
         with self._lock:

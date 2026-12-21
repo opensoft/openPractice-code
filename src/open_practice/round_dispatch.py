@@ -59,6 +59,16 @@ class RoundDispatch:
             trip = self._trips.get((segment.day, segment.provider))
             return trip if trip is not None and trip.segment == segment else None
 
+    def completed_trip(self, actor, practice, site, segment):
+        """Authorize a completed trip for the exact provider window."""
+        if (practice, site) != (self._practice, self._site):
+            raise PermissionError("Select the original dispatch site.")
+        self._require(actor, segment)
+        trip = self.get(segment)
+        if trip is None or trip.arrived is None:
+            raise ValueError("A completed trip is required.")
+        return trip
+
     def _require(self, actor: str, segment: Segment) -> None:
         if self._authorize(actor, self._practice, self._site, segment) is not True:
             raise PermissionError("Recheck dispatch access and current provider assignment.")

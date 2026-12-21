@@ -39,6 +39,13 @@ class ReviewedTimings:
                 )
             """)
 
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS round_receipts(
+                    practice TEXT NOT NULL, occurrence TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    PRIMARY KEY(practice, occurrence)
+                )
+            """)
+
     def _connect(self):
         return sqlite3.connect(self._database, timeout=10)
 
@@ -49,22 +56,40 @@ class ReviewedTimings:
 
     def record(self, actor: str, sample: Observation):
         """Append once. A conflicting observation needs explicit correction review."""
-        self._check(actor, self._practice, "record")
-        if type(sample) is not Observation:
-            raise ValueError("Supply a timing observation.")
-        body = json.dumps(asdict(sample), default=datetime.isoformat, sort_keys=True)
+        self._append(actor, self._practice, (sample,))
+
+    def _append(self, actor, practice, samples, *, receipt=None, recheck=None):
+        self._check(actor, practice, "record")
+        if not samples or not all(type(sample) is Observation for sample in samples):
+            raise ValueError("Supply timing observations.")
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            self._check(actor, self._practice, "record")
-            if sample.approved:
-                self._check(actor, self._practice, "approve")
-            prior = db.execute("SELECT body FROM round_observations WHERE practice=? AND reference=?",
-                               (self._practice, sample.id)).fetchone()
-            if prior is None:
-                db.execute("INSERT INTO round_observations VALUES(?,?,?,?)",
-                           (self._practice, sample.id, body, actor))
-            elif prior[0] != body:
-                raise ValueError("Review the changed observation before correcting history.")
+            self._check(actor, practice, "record")
+            if any(sample.approved for sample in samples):
+                self._check(actor, practice, "approve")
+            if receipt:
+                occurrence, fingerprint = receipt
+                db.execute("INSERT OR IGNORE INTO round_receipts VALUES(?,?,?)", (practice, occurrence, fingerprint))
+                prior = db.execute("SELECT fingerprint FROM round_receipts WHERE practice=? AND occurrence=?",
+                                   (practice, occurrence)).fetchone()
+                if prior != (fingerprint,):
+                    raise ValueError("Review the changed closeout before correcting history.")
+            for sample in samples:
+                self._insert(db, actor, sample)
+            if recheck:
+                recheck()
+                self._check(actor, practice, "record")
+                self._check(actor, practice, "approve")
+
+    def _insert(self, db, actor, sample):
+        body = json.dumps(asdict(sample), default=datetime.isoformat, sort_keys=True)
+        prior = db.execute("SELECT body FROM round_observations WHERE practice=? AND reference=?",
+                           (self._practice, sample.id)).fetchone()
+        if prior is None:
+            db.execute("INSERT INTO round_observations VALUES(?,?,?,?)",
+                       (self._practice, sample.id, body, actor))
+        elif prior[0] != body:
+            raise ValueError("Review the changed observation before correcting history.")
 
     def _snapshot(self, week):
         # This isolated profile uses UTC weeks. Keep the revision inclusive

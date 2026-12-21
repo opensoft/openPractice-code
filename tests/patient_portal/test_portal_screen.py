@@ -151,8 +151,8 @@ class PortalScreenTests(TestCase):
         self.access = FamilyAccess("A", "west")
         with self.registry.connection() as db:
             self.access.install(db)
-        forms = family_forms([Member("self-ref", "self")] + [Member("child-" + str(i), "dependent")
-                                                            for i in range(3)])
+        children = [Member("child-" + str(i), "dependent") for i in range(3)]
+        forms = family_forms([Member("self-ref", "self"), *children])
         draft = HouseholdDraft("opaque-key", tuple(zip(("<Parent>", "A", "B", "C"), forms)))
         self.load_draft = Mock(return_value=draft)
         web = self.load()
@@ -216,6 +216,9 @@ class PortalScreenTests(TestCase):
         self.assertIn("Alice Test", result.body)
         self.assertIn("Scheduling available", result.body)
         self.assertNotIn(grant, result.body)
+        with self.registry.connection() as db:
+            count = db.execute("SELECT count(*) FROM audit WHERE action='my_accounts'").fetchone()[0]
+            self.assertEqual(count, 1)
         self.registry.now += 60
         self.assertNotIn("Alice Test", self.family_post(web, "home").body)
 

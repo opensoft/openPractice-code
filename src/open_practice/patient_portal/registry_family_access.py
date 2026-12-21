@@ -14,6 +14,23 @@ from .views import text
 from .workflows import digest, opaque, require
 
 
+def _active_patients(db, actor, *, office_scope=None):
+    """Share the current eligibility query between session checks and the web panel."""
+    query = """
+        SELECT a.id, a.practice, a.patient, a.relationship, a.scheduling, a.expires, p.display
+        FROM family_access a JOIN people p
+        ON a.patient=p.id AND a.practice=p.practice AND a.office=p.office
+        JOIN practices s ON s.id=a.practice
+        WHERE p.active=1 AND s.enabled=1 AND a.actor=? AND a.revoked IS NULL
+        AND a.issued<=portal_now() AND a.expires>portal_now()
+    """
+    params = (actor,)
+    if office_scope is not None:
+        query += " AND a.practice=? AND a.office=?"
+        params += office_scope
+    return db.execute(query + " ORDER BY a.issued,a.rowid", params).fetchall()
+
+
 class FamilyAccess(RegistryIntake):
     @staticmethod
     def install(db):
@@ -124,14 +141,7 @@ class FamilySession(PortalSession):
     def _patients(self):
         # Use the owner clock even if the in-memory staff clock differs.
         with self._connection() as db:
-            rows = db.execute("""
-                SELECT a.*, p.display FROM family_access a JOIN people p
-                ON a.patient=p.id AND a.practice=p.practice AND a.office=p.office
-                JOIN practices s ON s.id=a.practice
-                WHERE p.active=1 AND s.enabled=1 AND a.actor=? AND a.revoked IS NULL
-                AND a.issued<=portal_now() AND a.expires>portal_now()
-                ORDER BY a.issued,a.rowid
-            """, (self._actor,)).fetchall()
+            rows = _active_patients(db, self._actor)
         return tuple((Grant(r["id"], r["practice"], "patient", r["patient"], None, r["relationship"],
                             frozenset(("view", "schedule") if r["scheduling"] else ("view",)),
                             datetime.fromtimestamp(r["expires"], timezone.utc)), r["display"]) for r in rows)

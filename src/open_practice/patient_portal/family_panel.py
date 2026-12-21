@@ -12,7 +12,7 @@ from typing import Callable
 
 from .accounts import _references
 from .family_intake import FamilyForm
-from .registry_family_access import FamilyAccess
+from .registry_family_access import FamilyAccess, _active_patients
 from .views import text
 from .workflows import require
 
@@ -37,14 +37,11 @@ class FamilyPanel:
 
     def _accounts(self, view, actor, status=""):
         self.access._enabled(view.owner)
-        rows = view.owner.sql(
-            "SELECT p.display,a.relationship,a.scheduling FROM family_access a JOIN people p "
-            "ON a.patient=p.id AND a.practice=p.practice AND a.office=p.office "
-            "WHERE a.practice=? AND a.office=? AND a.actor=? AND p.active=1 AND a.revoked IS NULL "
-            "AND a.issued<=? AND a.expires>? ORDER BY a.issued,a.id",
-            self.access.practice, self.access.office, actor, view.owner.now, view.owner.now)
+        scope = self.access.practice, self.access.office
+        rows = _active_patients(view.owner.db, actor, office_scope=scope)
         items = []
         for row in rows:
+            view.owner.audit(actor, row["patient"], "my_accounts", "displayed")
             relationship = "Self" if row["relationship"] == "self" else "Dependent"
             rights = "Scheduling available" if row["scheduling"] else "View only"
             items.append(f'<li>{text(row["display"])} · {relationship} · {rights}</li>')

@@ -3,6 +3,9 @@
 from rounds import PROVIDER, SITES, TRIPS, date_of, signature
 
 
+END_PANEL = "</section>"
+
+
 def route(plan):
     stops = []
     for stop in plan.stops:
@@ -42,7 +45,7 @@ def planner_page(ui, planner):
         content += (f'<article><b>{name} · {sum(v.minutes for v in visits)} min</b>'
                     f'<div>{detail}</div></article>')
     content += '<p>Rebalance simulates the Monday job using the saved requests and reviewed history.</p>'
-    content += ui.button("Rebalance week", propose) + '</section>'
+    content += ui.button("Rebalance week", propose) + END_PANEL
     if current:
         result = data.compare()
         content += (f'<section><small>Weekly proposal · {current["status"].title()}</small>'
@@ -55,7 +58,7 @@ def planner_page(ui, planner):
         if current["status"] == "pending":
             content += '<div class="buttons">' + ui.button("Approve proposal", lambda: review("approve"))
             content += ui.button("Decline", lambda: review("decline"), "light") + '</div>'
-        content += '</section>'
+        content += END_PANEL
     elif history:
         content += '<p role="status">Requests or estimates changed. Run Rebalance to see a current comparison.</p>'
     content += ('<h2>Review prior rounds</h2><p>Confirm three fictional closeouts at a site to learn its '
@@ -75,8 +78,13 @@ def planner_page(ui, planner):
             content += ui.button("Confirm " + name + " closeout", lambda s=site, i=index: record(s, i), "light")
         else:
             content += '<small>Forecast updated from history</small>'
-        content += '</section>'
+        content += END_PANEL
     content += '</div>'
+    return content + review_history(history, current)
+
+
+def review_history(history, current):
+    content = ""
     if history:
         content += '<section><h2>Review history</h2>'
         for row in history:
@@ -85,5 +93,5 @@ def planner_page(ui, planner):
                 status = "superseded"
             content += (f'<article>{row["calendar"]} requests · {row["timings"]} measurements · '
                         f'<b>{status.title()}</b></article>')
-        content += '</section>'
+        content += END_PANEL
     return content

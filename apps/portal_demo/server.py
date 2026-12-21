@@ -42,12 +42,19 @@ class Handler(BaseHTTPRequestHandler):
     def same_host(self):
         host = self.headers.get("Host", "")
         try:
-            parsed = urlsplit("http://" + host)
-            if parsed.hostname not in ("127.0.0.1", "localhost", gethostname()):
+            target = urlsplit("//" + host)
+            if target.netloc != host or target.username is not None:
                 return False
+            if target.hostname not in ("127.0.0.1", "localhost", gethostname()):
+                return False
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            source = urlsplit(origin)
+            return (source.scheme == "http" and source.netloc == host
+                    and not (source.path or source.query or source.fragment))
         except ValueError:
             return False
-        return self.headers.get("Origin", "http://" + host) == "http://" + host
 
     def browser(self):
         cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
@@ -119,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(code=303, sid=sid)
 
     def log_message(self, *_):
+        # Keep request details and local activity out of the server log.
         pass
 
 

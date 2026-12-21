@@ -55,8 +55,9 @@ class DemoTests(TestCase):
         second, rival = self.site.search("lea", other, ["jo"])
         book = self.site.booking.confirm
         book(self.site.command, self.site.principal("lea"), other, second, "child", rival[0].choices)
+        principal = self.site.principal("maya")
         with self.assertRaises(SlotTaken):
-            book(self.site.command, self.site.principal("maya"), self.session, first, "all", offers[0].choices)
+            book(self.site.command, principal, self.session, first, "all", offers[0].choices)
         self.assertFalse(self.site.appointments(self.session))
         restored = Practice(self.path)
         self.assertEqual(len(restored.appointments(restored.login("lea"))), 1)

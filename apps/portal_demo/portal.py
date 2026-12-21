@@ -9,6 +9,9 @@ from rounds import Planner, request, roster_view
 from weekly import planner_page
 
 
+SCHEDULE_FAMILY = "Schedule family"
+
+
 def checkbox(key, label, checked=False):
     mark = " checked" if checked else ""
     return (f'<label><input type="checkbox" name="ref" value="{escape(key)}"{mark}>'
@@ -106,7 +109,7 @@ class PortalUI:
             label = NAMES[ref] + (" · Self" if ref == self.who else " · Dependent")
             family += self.button(label, lambda r=ref: self.family(r), "link")
         if patients:
-            family += self.button("Schedule family", lambda: self.family())
+            family += self.button(SCHEDULE_FAMILY, lambda: self.family())
         family += self.button("Review registrations" if outstanding else "Add Login",
                               lambda: self.navigate(self.intake), "light" if patients else "")
         work = ""
@@ -143,7 +146,7 @@ class PortalUI:
         if patients:
             names = ", ".join(NAMES[r] for r in patients)
             content += panel(f'<h2>Scheduling available</h2><p>{names}</p>'
-                             + self.button("Schedule family", lambda: self.family()))
+                             + self.button(SCHEDULE_FAMILY, lambda: self.family()))
         return content
 
     def register(self, refs):
@@ -180,7 +183,7 @@ class PortalUI:
         self.navigate(self.accounts, f"Confirmed {len(visits)} individual appointments on one calendar.")
 
     def calendar(self):
-        content = title("Family calendar", "Schedule family",
+        content = title("Family calendar", SCHEDULE_FAMILY,
                         "Find consecutive visits with one provider on the same day. Times are in UTC.")
         fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
                          for r in schedulable(self.session))
@@ -233,7 +236,7 @@ class PortalUI:
             nav += self.button("Sign out", self.sign_out, "text")
         message = f'<div role="status">{escape(self.message)}</div>' if self.message else ""
         self.message = ""
-        return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
                 '<title>openPractice · Persistent portal demo</title><link rel="stylesheet" href="/style.css">'
                 '</head><body><header><nav><strong><i>+</i> openPractice</strong>' + nav + '</nav></header>'

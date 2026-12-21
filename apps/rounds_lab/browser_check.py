@@ -582,8 +582,9 @@ def exercise(page, url):
     click(STANDING)
     click(MONDAY)
     visible("Rebooked · Resident unavailable")
-    for label, value in (("Returned at closeout", "15 min"), ("Still to schedule", "0 min")):
-        expect(page.locator(".line").filter(has_text=label).locator("b")).to_have_text(value)
+    totals = page.locator(".line")
+    expect(totals.filter(has_text="Returned at closeout").locator("b")).to_have_text("15 min")
+    expect(totals.filter(has_text="Still to schedule").locator("b")).to_have_text("0 min")
     fits()
 
 

@@ -1,8 +1,10 @@
 """Frappe portal screen contract, independent of the isolated registry adapter."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib import import_module
 import os
+import re
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -135,6 +137,105 @@ class PortalScreenTests(TestCase):
         self.assertNotIn("No account is needed", result.body)
         self.assertIn('href="' + web.PATH + '"', result.body)
         result.set_cookie.assert_not_called()
+
+    def household(self):
+        from open_practice.patient_portal.accounts import Member
+        from open_practice.patient_portal.family_intake import family_forms
+        from open_practice.patient_portal.family_panel import FamilyPanel, HouseholdDraft
+        from open_practice.patient_portal.registry_family_access import FamilyAccess
+        from synthetic_site import ALICE, Site
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.registry = Site(folder.name)
+        self.access = FamilyAccess("A", "west")
+        with self.registry.connection() as db:
+            self.access.install(db)
+        forms = family_forms([Member("self-ref", "self")] + [Member("child-" + str(i), "dependent")
+                                                            for i in range(3)])
+        draft = HouseholdDraft("opaque-key", tuple(zip(("<Parent>", "A", "B", "C"), forms)))
+        self.load_draft = Mock(return_value=draft)
+        web = self.load()
+        self.site.session.user = "patient"
+        self.site.sessions.get_csrf_token.return_value = "form-proof"
+        self.context = Context("patient", identity=ALICE, signed_in=True)
+
+        @contextmanager
+        def command():
+            with self.registry.command() as api:
+                api.verification = None
+                api.record_response = Mock()
+                yield api
+
+        self.host.screen_controller.return_value = web.PortalScreen(
+            self.origin, command, Mock(return_value=self.context), Mock(return_value=("view", "guard")),
+            Mock(), Mock(), family=FamilyPanel(self.access, self.load_draft))
+        return web
+
+    def family_post(self, web, op, **values):
+        self.request.method = "POST"
+        self.request.headers = {"Origin": self.origin}
+        self.request.mimetype = "application/x-www-form-urlencoded"
+        self.request.content_length = 180
+        data = dict(op=op, guard="guard", csrf_token="form-proof")
+        data.update(values)
+        self.request.form = Mock()
+        self.request.form.lists.return_value = [(k, [v]) for k, v in data.items()]
+        self.request.form.to_dict.return_value = data
+        return web.screen()
+
+    def test_household_review_before_submission_and_independent_access(self):
+        from synthetic_site import STAFF, START
+
+        web = self.household()
+        page = web.screen()
+        self.assertIn("My Accounts", page.body)
+        self.assertIn("Add Login", page.body)
+        self.assertIn("Present invitation", page.body)
+        self.load_draft.assert_not_called()
+        review = self.family_post(web, "family_review").body
+        self.assertIn("&lt;Parent&gt;", review)
+        self.assertEqual(review.count("dependent</li>"), 3)
+        for value in ("opaque-key", "child-0", "self-ref"):
+            self.assertNotIn(value, review)
+        revision = re.search(r'name="revision" value="([0-9a-f]+)"', review)[1]
+        self.assertEqual(self.registry.count("family_intake"), 0)
+        for _ in range(2):
+            result = self.family_post(web, "family_register", revision=revision)
+            self.assertIn("Registration submitted", result.body)
+            self.assertNotIn("Alice Test", result.body)
+        self.assertEqual(self.registry.count("family_intake"), 4)
+        self.assertEqual(self.registry.count("access"), 0)
+        for op in ("review_intake", "review_representation"):
+            self.registry.change("INSERT INTO grants VALUES(?, 'A','west',?)", STAFF, op)
+        with self.registry.command() as api:
+            receipt, _ = self.access.pending(api, STAFF)[0]
+            self.access.match(api, STAFF, receipt, "a", evidence="match")
+            grant = self.access.approve(api, STAFF, receipt, evidence="decision", expires=START + 60, scheduling=True)
+        result = self.family_post(web, "home")
+        self.assertIn("Alice Test", result.body)
+        self.assertIn("Scheduling available", result.body)
+        self.assertNotIn(grant, result.body)
+        self.registry.now += 60
+        self.assertNotIn("Alice Test", self.family_post(web, "home").body)
+
+    def test_household_rejects_changed_identity_draft_and_extra_fields(self):
+        from dataclasses import replace
+        from synthetic_site import ALICE, BOB
+
+        web = self.household()
+        for values in [{"csrf_token": "other"}, {"guard": "other"}, {"patient": "a"}]:
+            self.assertEqual(self.family_post(web, "family_review", **values).status, 403)
+        self.load_draft.assert_not_called()
+        body = self.family_post(web, "family_review").body
+        revision = re.search(r'name="revision" value="([0-9a-f]+)"', body)[1]
+        self.context.identity = BOB
+        self.assertEqual(self.family_post(web, "family_register", revision=revision).status, 403)
+        self.context.identity = ALICE
+        original = self.load_draft.return_value
+        self.load_draft.return_value = replace(original, entries=original.entries[:-1])
+        self.assertEqual(self.family_post(web, "family_register", revision=revision).status, 403)
+        self.assertEqual(self.registry.count("family_intake"), 0)
 
     def test_authenticated_form_keeps_csrf_and_posts_back_to_the_application_screen(self):
         web = self.load()

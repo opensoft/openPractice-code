@@ -15,6 +15,7 @@ from werkzeug.wrappers import Response
 from open_practice.registry import patients
 from open_practice.registry.context import RegistryAccessDenied
 
+from .family_panel import FamilyPanel
 from .frappe_site import site_binding
 from .identity import Principal
 from .views import Context, Screen
@@ -28,6 +29,7 @@ TTL = 900
 
 class FormScreen(Screen):
     action = PATH
+    family: FamilyPanel | None = None
 
     def form(self, label, op, **fields):
         if self.ctx.role != "guest":
@@ -46,6 +48,8 @@ class FormScreen(Screen):
             require(op == "home")
             return self.page(_controller().button)
         require(op != "sign")
+        if self.family is not None and not self.ctx.epoch and op in ("home", "family_review", "family_register"):
+            return self.family.show(self, op, data)
         return super().patient(op, data)
 
 
@@ -120,6 +124,7 @@ class PortalScreen:
     save: Callable[[Context, str, str], None]
     facility: Callable[[Portal, Principal], str]
     form_type: type[FormScreen] = FormScreen
+    family: FamilyPanel | None = None
 
     def _sign_out(self, fields, csrf):
         from frappe.handler import logout
@@ -186,6 +191,8 @@ class PortalScreen:
                                       healthlinc_url=_companion_url(self.origin),
                                       **practice_phones())
                 view.csrf = csrf
+                if self.family is not None:
+                    view.family = self.family
                 result = view.handle(fields)
                 api.record_response(result)
                 self.save(context, token, guard)

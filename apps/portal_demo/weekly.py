@@ -1,5 +1,6 @@
 """Staff-only weekly review on the synthetic clock."""
 
+from origins import alternatives
 from rounds import PROVIDER, RETURN_MINUTES, SITES, TRIPS, date_of, signature
 
 
@@ -59,6 +60,9 @@ def planner_page(ui, planner):
             content += '<div class="buttons">' + ui.button("Approve proposal", lambda: review("approve"))
             content += ui.button("Decline", lambda: review("decline"), "light") + '</div>'
         content += END_PANEL
+        for heading, lines in alternatives(planner, data, result):
+            content += (f'<section><h3>{heading}</h3><p>Preview only. Approval keeps the office endpoints.</p>'
+                        + "".join(f"<article>{line}</article>" for line in lines) + END_PANEL)
     elif history:
         content += '<p role="status">Requests or estimates changed. Run Rebalance to see a current comparison.</p>'
     content += ('<h2>Review prior rounds</h2><p>Confirm three fictional closeouts at a site to learn its '

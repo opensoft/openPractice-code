@@ -1,0 +1,53 @@
+"""Advisory alternatives for one staff proposal. No address or calendar updates."""
+
+from dataclasses import replace
+from itertools import product
+
+from open_practice.rounds_simulator import simulate
+
+from rounds import PROVIDER, STAFF
+
+
+# Synthetic, directed morning allowances for Dr. Choi's fictional north home.
+_HOME = {("home", "N1"): 6, ("N1", "home"): 9, ("home", "N2"): 8, ("N2", "home"): 7,
+         ("home", "S1"): 36, ("S1", "home"): 34, ("home", "S2"): 32, ("S2", "home"): 35}
+_LABEL = {"office": "Practice office", "home": "Provider home"}
+
+
+def _compare(block, plan, data, travel):
+    """Keep the stop order and every proposed visit. Count any additional capacity."""
+    keep = set(plan.scheduled)
+    visits = sorted((v for v in data.visits if v.site in plan.order), key=lambda v: v.id not in keep)
+    choices = []
+    for start, end in product(_LABEL, repeat=2):
+        candidate = simulate(replace(block, start=start, end=end), visits, travel, data.overhead,
+                             required=plan.order, baseline=plan.order).baseline
+        if candidate and keep.issubset(candidate.scheduled):
+            choices.append((start, end, candidate))
+    # Prefer the office on ties. Report only verified, feasible alternatives.
+    choices.sort(key=lambda row: (len(row[2].pending), row[2].drive_minutes, row[:2].count("home")))
+    return choices
+
+
+def alternatives(planner, data, result):
+    """Render transient staff-only choices separately from the decision being saved."""
+    def allowed():
+        return (planner.check("review") and planner.check("schedule")
+                and (STAFF, PROVIDER) in planner.practice.home_permissions
+                and data.first.provider == data.second.provider == PROVIDER)
+
+    if not allowed():
+        return ()
+    travel = {**data.travel, **_HOME}
+    cards = []
+    for day, block, plan in zip(("Monday", "Wednesday"), (data.first, data.second), result.proposal):
+        choices = _compare(block, plan, data, travel)
+        lines = []
+        for i, (start, end, candidate) in enumerate(choices):
+            prefix = "Suggested · " if i == 0 and len(choices) > 1 else ""
+            lines.append(f"{prefix}Start from {_LABEL[start]} · Finish at {_LABEL[end]} · "
+                         f"{candidate.drive_minutes} min driving · {len(candidate.scheduled)} visits · "
+                         f"{len(candidate.pending)} waiting · {candidate.remaining_minutes} min free")
+        if len(choices) > 1:
+            cards.append((day + " travel options", lines))
+    return tuple(cards) if allowed() else ()

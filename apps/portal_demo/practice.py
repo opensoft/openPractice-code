@@ -50,6 +50,8 @@ class Practice:
         self.accounts = PortalAccounts(clock=lambda: NOW)
         self.roster = FacilityRoster(clock=lambda: NOW)
         self.booking = FamilyBooking(self.accounts, PRACTICE, OFFICE)
+        # Independent, synthetic permission for the staff planner and this provider only.
+        self.home_permissions = {("planner", "Dr. Choi")}
         actor = IDP.actor(self.principal("maya"))
         self.accounts.add_login(actor, PRACTICE, "staff", "planner", evidence="demo-planner",
                                 operations=("schedule", "conduct_rounds", "review"))

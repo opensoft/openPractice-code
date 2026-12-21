@@ -115,6 +115,18 @@ class FamilyAccess(RegistryIntake):
             api.sql("UPDATE family_access SET revoked=?,closed_by=? WHERE id=?", api.now, staff, grant)
             api.audit(staff, row["patient"], "representation", "revoked")
 
+    def withdraw_registration(self, api, principal, receipt):
+        """Withdraw one personal registration before a representation decision."""
+        self._enabled(api)
+        actor = api.identity_key(principal)
+        row = api.one("SELECT withdrawn FROM family_intake WHERE receipt=? AND practice=? AND office=? "
+                      "AND actor=? AND purpose='register' AND NOT EXISTS "
+                      "(SELECT 1 FROM family_access WHERE receipt=?)",
+                      receipt, self.practice, self.office, actor, receipt)
+        if row["withdrawn"] is None:
+            api.sql("UPDATE family_intake SET withdrawn=? WHERE receipt=?", api.now, receipt)
+            api.audit(actor, None, "registration", "withdrawn")
+
     def session(self, accounts, principal, command, connection):
         return FamilySession(accounts, self, principal, command, connection)
 
@@ -137,6 +149,12 @@ class FamilySession(PortalSession):
             self._check_session()
             require(api.identity_key(self._principal) == self._actor)
             return self._access.submit(api, self._principal, submission_id, forms, purpose=purpose)
+
+    def withdraw_registration(self, receipt):
+        with self._command() as api, self._store._lock:
+            self._check_session()
+            require(api.identity_key(self._principal) == self._actor)
+            self._access.withdraw_registration(api, self._principal, receipt)
 
     def _patients(self):
         # Use the owner clock even if the in-memory staff clock differs.

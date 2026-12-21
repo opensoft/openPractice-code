@@ -101,11 +101,15 @@ class PortalUI:
     def accounts(self):
         grants = self.session.my_accounts()
         patients = schedulable(self.session)
-        outstanding = sum(r["id"] is None for r in self.db.intake(self.who).values())
+        pending = self.db.pending(self.who)
+        outstanding = len(pending)
         content = title(f"Welcome, {NAMES[self.who]}", "My Accounts", "Choose how you want to use the portal today.")
         family = f'<small>Family</small><h2>{len(patients)} connected patients</h2>'
         if outstanding:
             family += f'<p>{outstanding} awaiting practice review</p>'
+            for ref, receipt in pending.items():
+                family += self.button("Withdraw registration for " + NAMES[ref],
+                                      lambda r=receipt: self.withdraw(r), "light")
         for ref in patients:
             label = NAMES[ref] + (" · Self" if ref == self.who else " · Dependent")
             family += self.button(label, lambda r=ref: self.family(r), "link")
@@ -124,6 +128,15 @@ class PortalUI:
                 self.button(SITES[s], lambda site=s: self.facility(site), "link") for s in facilities))
         return content + '<div class="grid"><div>' + panel(family) + self.visits() + '</div><div>' + work + '</div></div>'
 
+    def withdraw(self, receipt):
+        self.session.withdraw_registration(receipt)
+        self.navigate(self.accounts, "Registration withdrawn. You can submit a new registration.")
+
+    def review_action(self, stage, entries):
+        expected = {ref: row["receipt"] for ref, row in entries.items()
+                    if row["id"] is None and (row["patient"] is None) == (stage == "match")}
+        return lambda refs: self.review(stage, refs, expected)
+
     def intake(self):
         content = title("Add Login · New patients", "Register family",
                         "Choose any family members. Each person gets a separate registration and access review.")
@@ -136,7 +149,7 @@ class PortalUI:
             if pending:
                 fields = "".join(checkbox(r, NAMES[r], True) for r in pending)
                 content += panel(f'<h2>{caption}</h2><p>Demo only · Act as a separate practice reviewer.</p>'
-                                 + self.form(label, lambda refs, st=stage: self.review(st, refs), fields))
+                                 + self.form(label, self.review_action(stage, entries), fields))
         available = self.db.available(self.who)
         if available:
             fields = "".join(checkbox(r, NAMES[r] + (" · Self" if r == self.who else " · Child"), True)
@@ -154,8 +167,8 @@ class PortalUI:
         self.db.register(self.who, self.session, refs)
         self.message = "Registration received. Practice review is still required."
 
-    def review(self, stage, refs):
-        self.db.simulate_review(self.who, stage, refs)
+    def review(self, stage, refs, expected):
+        self.db.simulate_review(self.who, stage, refs, expected=expected)
         self.message = ("Registry records matched. Access still requires approval." if stage == "match"
                         else "Access approved for the selected family members.")
 

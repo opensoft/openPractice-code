@@ -68,9 +68,7 @@ def withdraw(access, view, actor, data):
     api = view.owner
     row = next((r for r in _submitted(api, access, actor) if digest(r["receipt"]) == data["revision"]), None)
     require(row is not None)
-    if row["withdrawn"] is None:
-        api.sql("UPDATE family_intake SET withdrawn=? WHERE receipt=?", api.now, row["receipt"])
-        api.audit(actor, None, "registration", "withdrawn")
+    access.withdraw_registration(api, view.ctx.identity, row["receipt"])
 
 
 def _edit(entries, op, data):

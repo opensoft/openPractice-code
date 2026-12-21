@@ -48,6 +48,13 @@ def exercise(browser, url):
         page.goto(url)
         layout(page)
     click(family, SIGN_IN_AS_MAYA)
+    click(family, "Add Login")
+    for name in ("Maya", "Eli", "Theo"):
+        family.get_by_label(name + " ·").uncheck()
+    click(family, "Register selected")
+    click(family, MY_ACCOUNTS)
+    click(family, "Withdraw registration for Nia")
+    see(family, "Registration withdrawn.")
     register(family)
     click(family, FIND_APPOINTMENTS)
     see(family, "09:00–10:30")

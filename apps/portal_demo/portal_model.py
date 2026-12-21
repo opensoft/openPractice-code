@@ -80,11 +80,14 @@ class FlutterPortal(PortalUI):
 
     def accounts(self):
         patients = schedulable(self.session)
-        pending = sum(r["id"] is None for r in self.db.intake(self.who).values())
+        outstanding = self.db.pending(self.who)
+        pending = len(outstanding)
         actions = [self.tap(NAMES[ref], lambda r=ref: self.family(r)) for ref in patients]
         if patients:
             actions.append(self.tap(SCHEDULE_FAMILY, self.family))
         actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
+        for ref, receipt in outstanding.items():
+            actions.append(self.tap("Withdraw registration for " + NAMES[ref], lambda r=receipt: self.withdraw(r)))
         sections = [section(f"{NAMES[self.who]}’s family",
                             [f"{len(patients)} connected patients · {pending} awaiting review"], actions)]
         grants = self.session.my_accounts()
@@ -115,7 +118,7 @@ class FlutterPortal(PortalUI):
                     and (row["patient"] is None) == (stage == "match")]
             if refs:
                 sections.append(section(heading, ["Act as a separate fictional practice reviewer."],
-                                        [self.action(label, lambda selected, st=stage: self.review(st, selected))],
+                                        [self.action(label, self.review_action(stage, entries))],
                                         [option(r, NAMES[r]) for r in refs]))
         available = self.db.available(self.who)
         if available:

@@ -15,8 +15,8 @@ python3 -I -B scripts/verify_portal_release.py
 ```
 
 The JSON on standard output counts successful test executions. Failures,
-missing tests, skips and optimized Python stop the run. Run the Chromium
-walkthrough separately as described in the linked guide. See
+missing or empty test selections, skips and optimized Python stop the run.
+Run the Chromium walkthrough separately as described in the linked guide. See
 `spec/releases/v0.3.0.md` in the assembled source for the remaining gates.
 These checks alone do not authorize deployment or publication.
 

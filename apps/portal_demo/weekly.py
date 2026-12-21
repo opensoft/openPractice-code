@@ -1,6 +1,9 @@
 """Staff-only weekly review on the synthetic clock."""
 
+from html import escape
+
 from origins import alternatives
+from weekly_requests import PENDING
 from staffing import HEADING, staffing_lines
 from rounds import PROVIDER, RETURN_MINUTES, SITES, TRIPS, date_of, signature
 
@@ -48,6 +51,10 @@ def planner_page(ui, planner):
                     f'<div>{detail}</div></article>')
     content += '<p>Rebalance simulates the Monday job using the saved requests and reviewed history.</p>'
     content += ui.button("Rebalance week", propose) + END_PANEL
+    requests = planner.weekly_requests()
+    if requests:
+        content += (f'<section><h2>{PENDING}</h2><p>These dates await review outside the undated route plan.</p>'
+                    + "".join(f"<article>{escape(line)}</article>" for line in requests) + END_PANEL)
     if current:
         result = data.compare()
         content += (f'<section><small>Weekly proposal · {current["status"].title()}</small>'

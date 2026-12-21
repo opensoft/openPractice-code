@@ -11,7 +11,7 @@ from open_practice.group_scheduling import Need, Visit
 from open_practice.rebalance import WeekInputs
 from open_practice.reviewed_timings import ReviewedTimings
 from open_practice.rounds_simulator import Block, Visit as RoundVisit
-from open_practice.patient_portal.facility_requests import FacilityRequests
+from weekly_requests import DemoRequests
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms
 from open_practice.patient_portal.identity import Keycloak
@@ -99,7 +99,7 @@ class Practice:
             for resident in residents:
                 self.roster.admit("admit-" + resident, ServicePeriod(PRACTICE, org, site, resident, NOW))
 
-        self.requests = FacilityRequests(self.path, self.accounts, self.roster, resolve=self._need)
+        self.requests = DemoRequests(self.path, self.accounts, self.roster, resolve=self._need)
 
     def forecast(self, site, residents):
         """Use the same reviewed contact history for roster display and submitted minutes."""

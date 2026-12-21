@@ -13,6 +13,7 @@ from portal import PortalUI, SCHEDULE_FAMILY, stamp
 from practice import NAMES, SITES, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 from series import WEEKLY, weekly_preview
+from weekly_requests import PENDING
 
 
 def section(heading, lines=(), actions=(), choices=()):
@@ -150,7 +151,7 @@ class FlutterPortal(PortalUI):
         form = RosterForm(self.db, self.session, self.site)
         rows = form.rows
         available = [option(r, f"Resident {r} · {m} min", r in form.draft.residents)
-                     for r, m, waiting in rows if not waiting]
+                     for r, m, _ in rows if r in form.available]
         total = sum(m for _, m, waiting in rows if waiting)
         sections = []
         if available or form.review:
@@ -163,6 +164,8 @@ class FlutterPortal(PortalUI):
         lines = weekly_preview(form)
         if lines:
             sections.append(section(WEEKLY, lines))
+        if form.weekly:
+            sections.append(section(PENDING, [row.label() for row in form.weekly]))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections
@@ -182,6 +185,9 @@ class FlutterPortal(PortalUI):
             lines.append("Demand or estimates changed. Run Rebalance again.")
         sections = [section(f"{len(data.visits)} requests · {total} patient minutes", lines,
                             [self.tap("Rebalance week", lambda: planner.compare(key))])]
+        requests = planner.weekly_requests()
+        if requests:
+            sections.append(section(PENDING, ["These dates await review outside the undated route plan.", *requests]))
         if current:
             sections += self.proposal(planner, data, current["status"])
         sections += [self.history_card(planner, data, site) for site in SITES]

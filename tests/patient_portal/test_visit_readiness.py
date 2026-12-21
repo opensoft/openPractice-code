@@ -49,7 +49,8 @@ class VisitReadinessTests(TestCase):
         self.assertEqual(first.visit, self.visit)
         self.assertIsNone(first.ready)
         self.assertEqual(self.entries(), (first, second))
-        self.assertEqual({f.name for f in fields(Entry)}, {"visit", "ready", "token"})
+        self.assertEqual({f.name for f in fields(Entry)}, {"visit", "ready", "token", "progress"})
+        self.assertEqual(first.progress, "waiting")
         with self.assertRaises(FrozenInstanceError):
             first.ready = True
         for bad in (0, 1, "true", None):
@@ -66,6 +67,118 @@ class VisitReadinessTests(TestCase):
         self.assertEqual(current, second)
         self.update(changed, True)
         self.assertIs(self.service.status(self.visit), True)
+
+    def test_progress_limits_tokens_to_waiting_and_skipped_and_hides_wrap_up(self):
+        stages = ("waiting", "skipped", "in_contact", "seen", "wrapped", "queued")
+        progress = {replace(self.visit, start=self.visit.start + i * self.hour,
+                            end=self.visit.end + i * self.hour): stage for i, stage in enumerate(stages)}
+        self.rows = list(progress)
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress.__getitem__)
+        entries = self.entries()
+        self.assertEqual([e.progress for e in entries],
+                         ["waiting", "skipped", "in_contact", "seen", "seen", "queued"])
+        self.assertNotIn("wrapped", repr(entries))
+        for entry in entries[:2]:
+            self.assertIsInstance(entry.token, str)
+            self.update(entry, True)
+            self.assertIs(self.service.status(entry.visit), True)
+        for entry in entries[2:]:
+            self.assertIsNone(entry.token)
+        self.assertEqual(self.entries()[1].progress, "skipped")
+
+    def test_contact_without_refresh_rejects_prior_tokens_for_every_editor(self):
+        stage = "waiting"
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
+        first, = self.entries()
+        user, selected, _ = self.login("second")
+        second, = self.service.entries(user, selected)
+        stage = "in_contact"
+        with self.assertRaises(PermissionError):
+            self.update(first, True)
+        self.assertIsNone(self.entries()[0].token)
+        self.assertIsNone(self.service.status(self.visit))
+        stage = "waiting"
+        with self.assertRaises(PermissionError):
+            self.service.set_ready(user, selected, second.token, False)
+        self.assertNotEqual(self.entries()[0].token, first.token)
+
+    def test_skip_requires_fresh_token_and_closing_the_visit_retires_it(self):
+        stage = "waiting"
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
+        first, = self.entries()
+        stage = "skipped"
+        with self.assertRaises(PermissionError):
+            self.update(first, True)
+        skipped, = self.entries()
+        self.update(skipped, False)
+        current, = self.entries()
+        stage = "queued"
+        with self.assertRaises(PermissionError):
+            self.update(current, True)
+        self.assertIs(self.service.status(self.visit), False)
+        self.assertIsNone(self.entries()[0].token)
+
+    def test_progress_is_read_only_for_authorized_rows_and_never_by_statuses(self):
+        reads = []
+
+        def progress(visit):
+            self.assertFalse(self.service._lock.locked())
+            self.assertFalse(self.roster._lock.locked())
+            reads.append(visit)
+            self.assertIsNone(self.service.status(visit))
+            return "waiting"
+
+        self.rows.extend([replace(self.visit, resident="unknown"), replace(self.visit, practice="other")])
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        user, selection, _ = self.login("limited", operations={"roster", "schedule"})
+        with self.assertRaises(PermissionError):
+            self.service.entries(user, selection)
+        self.assertEqual(self.service.statuses((self.visit,)), {self.visit: None})
+        self.assertEqual(reads, [])
+        entry, = self.entries()
+        self.update(entry, True)
+        self.assertIs(self.service.status(self.visit), True)
+        self.assertEqual(reads, [self.visit, self.visit])
+
+    def test_unknown_progress_blocks_reads_and_writes_without_echoing_private_data(self):
+        stage = "waiting"
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
+        first, = self.entries()
+        for stage in ("private-note", None, {"reason": "private-note"}):
+            with self.assertRaises(PermissionError) as failure:
+                self.entries()
+            self.assertNotIn("private-note", str(failure.exception))
+            with self.assertRaises(PermissionError):
+                self.update(first, True)
+        self.assertIsNone(self.service.status(self.visit))
+
+    def test_revoke_during_progress_read_denies_update(self):
+        def progress(_):
+            if revoke:
+                self.store.revoke(self.grant.id)
+            return "waiting"
+
+        revoke = False
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        first, = self.entries()
+        revoke = True
+        with self.assertRaises(PermissionError):
+            self.update(first, True)
+        self.assertIsNone(self.service.status(self.visit))
+
+    def test_transfer_during_progress_read_denies_update(self):
+        def progress(_):
+            if transfer:
+                self.roster.transfer("transfer", self.period, "org", "B", at=self.now)
+            return "waiting"
+
+        transfer = False
+        self.service = VisitReadiness(self.store, self.roster, self.read, progress=progress)
+        first, = self.entries()
+        transfer = True
+        with self.assertRaises(PermissionError):
+            self.update(first, True)
+        self.assertEqual(self.entries(), ())
 
     def test_all_three_grants_and_original_store_required_before_read(self):
         self.during_read = lambda: self.fail("Unauthorized appointment read")

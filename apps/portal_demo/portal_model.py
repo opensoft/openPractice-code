@@ -7,6 +7,7 @@ scope, provider, slot, measurement and proposal decisions stay with the host.
 import json
 from secrets import token_urlsafe
 
+from dated_capacity import HEADING as CAPACITY_HEADING, capacity_lines
 from staffing import HEADING, staffing_lines
 from origins import alternatives
 from portal import PortalUI, SCHEDULE_FAMILY, stamp, view_details
@@ -193,6 +194,7 @@ class FlutterPortal(PortalUI):
         requests = planner.weekly_requests()
         if requests:
             sections.append(section(PENDING, ["These dates await review outside the undated route plan.", *requests]))
+            sections.append(section(CAPACITY_HEADING, capacity_lines(planner, data)))
         if current:
             sections += self.proposal(planner, data, current["status"])
         sections += [self.history_card(planner, data, site) for site in SITES]

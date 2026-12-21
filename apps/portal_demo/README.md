@@ -30,6 +30,10 @@ Sign in again to see the dated requests on the roster and in **Plan rounds**. Th
 
 The demo uses local offer rows and the owner's transaction boundary. It does not contact a live identity provider, Frappe site, EHR, CRM, email service or calendar. No scheduled background jobs run.
 
+### Compare dated visits across sites
+
+Request three Mondays at several facilities, then open **Plan rounds** and **Capacity by requested date**. Each date uses one provider and a single morning block across up to three stops. The first Monday protects the existing Monday workload. Later Mondays assume that the same provider and travel estimates are available with no other commitments. The preview uses current visit forecasts and leaves the saved requests intact. Friday requests remain pending until coverage is confirmed.
+
 ### Compare staffing and shared equipment
 
 Open **Oak Terrace**, add all three available residents to rounds, and open **Plan rounds**. Confirm the three Oak Terrace closeouts. In the Wednesday example, a single clinician fits three of four visits. Two can cover all four. If every visit needs the same kit and it is available only from 09:30 to 10:30, just two fit. This comparison uses one site at a time and makes no reservations.

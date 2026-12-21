@@ -2,6 +2,7 @@
 
 from html import escape
 
+from dated_capacity import HEADING as CAPACITY_HEADING, capacity_lines
 from origins import alternatives
 from weekly_requests import PENDING
 from staffing import HEADING, staffing_lines
@@ -55,6 +56,9 @@ def planner_page(ui, planner):
     if requests:
         content += (f'<section><h2>{PENDING}</h2><p>These dates await review outside the undated route plan.</p>'
                     + "".join(f"<article>{escape(line)}</article>" for line in requests) + END_PANEL)
+        content += (f"<section><h2>{CAPACITY_HEADING}</h2>"
+                    + "".join(f"<article>{escape(line)}</article>" for line in capacity_lines(planner, data))
+                    + END_PANEL)
     if current:
         result = data.compare()
         content += (f'<section><small>Weekly proposal · {current["status"].title()}</small>'

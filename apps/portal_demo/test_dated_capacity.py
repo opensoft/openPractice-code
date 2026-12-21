@@ -1,0 +1,93 @@
+from dataclasses import replace
+from datetime import timedelta
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from dated_capacity import capacity_lines, route_for_day
+from open_practice.patient_portal.workflows import Held
+from open_practice.rounds_simulator import Visit
+from portal_model import FlutterPortal
+from practice import PRACTICE, ROSTERS, Practice, select_role
+from rounds import Planner, RosterForm, WEEK, demand
+
+
+class DatedCapacityTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.site = Practice(folder.name)
+        self.ui = FlutterPortal(self.site)
+        self.ui.sign_in("maya")
+        self.planner = Planner(self.site, self.site.login("maya"))
+
+    def submit(self, site, weekday=0):
+        refs = list(ROSTERS[site][1:])
+        self.ui.facility(site)
+        RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=True)
+        RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=False, weekday=weekday)
+
+    def test_one_daily_budget_across_four_sites_and_current_monday_protected(self):
+        initial = demand(self.site)
+        for site in ROSTERS:
+            self.submit(site)
+        data = self.planner.snapshot()
+        visits = [Visit(ref, site, 15) for site, residents in ROSTERS.items() for ref in residents[1:]]
+        current = route_for_day(data, WEEK, visits)
+        self.assertTrue({"N1-1", "S1-1"} <= set(current.scheduled))
+        self.assertEqual(len(current.scheduled), 6)
+        later = route_for_day(data, WEEK + timedelta(days=7), visits)
+        self.assertEqual(len(later.scheduled), 6)
+        self.assertEqual(later.drive_minutes, 35)
+        for route in (current, later):
+            self.assertLessEqual(len(route.order), 3)
+            used = route.patient_minutes + route.drive_minutes + route.overhead_minutes + route.buffer_minutes
+            self.assertEqual(used + route.remaining_minutes, 180)
+        lines = capacity_lines(self.planner, data)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("12 requested · 4 fit · 8 pending", lines[1])
+        self.assertIn("12 requested · 6 fit · 6 pending", lines[2])
+        self.assertEqual(len(self.planner.weekly_requests()), 36)
+        self.assertEqual(demand(self.site), initial)
+        self.assertFalse(self.planner.history())
+        self.assertNotIn("Capacity by requested date", self.ui.render())
+
+    def test_updated_estimates_and_unconfirmed_fridays(self):
+        self.submit("N2")
+        self.submit("S2", weekday=4)
+        initial = self.planner.snapshot()
+        for i in range(3):
+            self.planner.closeout("N2", i, include_return=True)
+        with self.assertRaises(Held):
+            capacity_lines(self.planner, initial)
+        lines = capacity_lines(self.planner, self.planner.snapshot())
+        self.assertEqual(sum("All pending on-demand" in line for line in lines), 3)
+        self.assertIn("66 patient minutes, 30 driving, 8 setup", lines[3])
+        self.assertEqual(len(self.planner.weekly_requests()), 18)
+        self.assertTrue(all("15 min" in line for line in self.planner.weekly_requests()))
+
+    def test_unknown_travel_and_authority_loss(self):
+        self.submit("N1")
+        data = self.planner.snapshot()
+        visits = [Visit("N1-2", "N1", 15)]
+        self.assertIsNone(route_for_day(replace(data, travel={}), WEEK, visits))
+        select_role(self.planner.session, "facility", "N1")
+        with self.assertRaises(PermissionError):
+            capacity_lines(self.planner, data)
+
+    def test_early_discharge_and_late_roster_change(self):
+        self.submit("N2")
+        scope = PRACTICE, "group-N2", "N2"
+        period = self.site.roster.active_periods(*scope, ("N2-3",))["N2-3"]
+        self.site.roster.discharge("short", period, at=period.start + timedelta(days=7, hours=2))
+        lines = capacity_lines(self.planner, self.planner.snapshot())
+        self.assertIn("Check service dates · N2-3", lines[2])
+        original = self.site.forecast
+
+        def changed(site, residents):
+            period = self.site.roster.active_periods(*scope, ("N2-4",))["N2-4"]
+            self.site.roster.discharge("late", period, at=period.start + timedelta(days=1))
+            return original(site, residents)
+
+        self.site.forecast = changed
+        with self.assertRaises(Held):
+            capacity_lines(self.planner, self.planner.snapshot())

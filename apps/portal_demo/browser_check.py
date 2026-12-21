@@ -158,6 +158,8 @@ def persisted(browser, url):
     see(page, "21 measurements · Approved")
     see(page, "6 requests · 111 patient minutes")
     see(page, "Willow Court · Fri Jan 08 · Resident N1-4 · 22 min · On-demand")
+    see(page, "Capacity by requested date")
+    see(page, "Fri Jan 08 · 1 requested · All pending on-demand confirmation.")
     click(page, SIGN_OUT)
     click(page, "Sign in as Lea")
     see(page, "Jo · Dr. Lake")

@@ -167,6 +167,23 @@ class RebalanceReview:
             self._latest[week] = current, proposal.id
             return self._record(proposal, actor, trigger, current)
 
+    def comparison(self, actor, monday, revision, timing_revision):
+        """Check a queued comparison without generating a manual proposal on read."""
+        with self._lock:
+            self._check(actor)
+            if type(monday) is not date or monday.weekday() != 0:
+                raise ValueError("Select the Monday of the review week.")
+            current = self._read(self._practice, monday)
+            self._check(actor)
+            if (current.revision, current.timing_revision) != (revision, timing_revision):
+                return None
+            prior = self._latest.get(monday)
+            if prior:
+                snapshot, ref = prior
+                if snapshot != current or not ref or self._proposals[ref].status != "pending":
+                    return None
+            return current.compare()
+
     def review(self, actor: str, proposal_id: str, decision: str) -> Proposal:
         with self._lock:
             self._check(actor)

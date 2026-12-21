@@ -153,6 +153,17 @@ class RoundDay:
         self._actions[token] = event, run.segment, minute
         return token
 
+    def _record_trip(self, grant, action):
+        event, segment, reported = self._actions.pop(action)
+        record = self.dispatch.depart if event == "depart" else self.dispatch.arrive
+        trip = record(grant.id, segment, reported)
+        if trip.arrived is not None and segment.provider == self.rounds.provider:
+            self.onsite = OnSite(self, self.reviewed_run(), trip)
+        # The walkthrough serializes actions per form. Booking checks can
+        # read this flag without taking the dispatch lock inside the book.
+        self.started = True
+        self._actions.clear()
+
     def act(self, action):
         staff = self.lab.page == STAFF_DAY
         grant = self._access(staff)
@@ -163,15 +174,7 @@ class RoundDay:
                 raise PermissionError
             self.onsite.act(action)
         elif staff and action in self._actions:
-            event, segment, minute = self._actions.pop(action)
-            record = self.dispatch.depart if event == "depart" else self.dispatch.arrive
-            trip = record(grant.id, segment, minute)
-            if trip.arrived is not None and segment.provider == self.rounds.provider:
-                self.onsite = OnSite(self, self.reviewed_run(), trip)
-            # The walkthrough serializes actions per form. Booking checks can
-            # read this flag without taking the dispatch lock inside the book.
-            self.started = True
-            self._actions.clear()
+            self._record_trip(grant, action)
         elif not staff and action.startswith(("ready-", "unavailable-")) and self.can_open(grant):
             verb, _, token = action.partition("-")
             self.readiness.set_ready(self.lab.session, self.lab.selection, token, verb == "ready")

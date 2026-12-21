@@ -83,6 +83,13 @@ def _worklist(day, run, ready, clock):
     return content
 
 
+def _arrival(trip, estimate, clock):
+    if trip and trip.arrived is not None:
+        return line("On site", clock(trip.arrived))
+    return line("En route" if trip else "Expected arrival",
+                f"{clock(estimate.earliest)} – {clock(estimate.latest)}")
+
+
 def progress(lab, clock):
     day = lab.round_day
     staff = lab.page == STAFF_DAY
@@ -92,11 +99,7 @@ def progress(lab, clock):
     cards = ""
     for run, trip in rows:
         estimate = run.estimate(trip)
-        if trip and trip.arrived is not None:
-            body = line("On site", clock(trip.arrived))
-        else:
-            body = line("En route" if trip else "Expected arrival",
-                        f"{clock(estimate.earliest)} – {clock(estimate.latest)}")
+        body = _arrival(trip, estimate, clock)
         if staff:
             body += _staff_trip(day, run, trip, estimate, clock)
         body += "<h3>Scheduled visits</h3>"

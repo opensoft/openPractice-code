@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 import sqlite3
 
-from open_practice.group_scheduling import Visit
+from open_practice.group_scheduling import Need, Visit
+from open_practice.rebalance import WeekInputs
+from open_practice.reviewed_timings import ReviewedTimings
+from open_practice.rounds_simulator import Block, Visit as RoundVisit
+from open_practice.patient_portal.facility_requests import FacilityRequests
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms
 from open_practice.patient_portal.identity import Keycloak
@@ -56,9 +60,26 @@ class Practice:
         for site, residents in ROSTERS.items():
             org = "group-" + site
             self.accounts.add_login(actor, PRACTICE, "facility", org, site=site,
-                                    evidence="membership-" + site, operations=("roster", "coordinate"))
+                                    evidence="membership-" + site, operations=("roster", "coordinate", "schedule"))
             for resident in residents:
                 self.roster.admit("admit-" + resident, ServicePeriod(PRACTICE, org, site, resident, NOW))
+
+        self.requests = FacilityRequests(self.path, self.accounts, self.roster, resolve=self._need)
+
+    def forecast(self, site, residents):
+        """Use the same reviewed contact history for roster display and submitted minutes."""
+        store = ReviewedTimings(self.path, PRACTICE, authorize=lambda a, p, op: (
+            a == "planner" and p == PRACTICE and op == "forecast"))
+        visits = tuple(RoundVisit(r, site, 15) for r in residents)
+        block = Block("Dr. Choi", 180, "office", "office", frozenset((site,)))
+        data = WeekInputs(block, block, visits, {}, {}, ((site,), ()), revision=1)
+        inputs = store.week("planner", PRACTICE, NOW.date(), data, period="morning",
+                            contacts={r: ("contact", r, "follow-up") for r in residents})
+        return inputs.visits
+
+    def _need(self, period):
+        visit, = self.forecast(period.site, (period.resident,))
+        return Need(visit.id, "follow-up", visit.minutes)
 
     @contextmanager
     def connection(self):

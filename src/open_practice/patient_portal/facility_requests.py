@@ -43,6 +43,10 @@ class Draft:
     needs_review: bool
 
 
+class DurationChanged(ValueError):
+    """The host's saved preview differs from the newly resolved durations."""
+
+
 class DraftConflict(ValueError):
     def __init__(self, current):
         super().__init__("Review the current selection before saving or submitting.")
@@ -128,7 +132,11 @@ class FacilityRequests:
         admissions = {ref: p.start.isoformat() for ref, p in periods.items()}
         visible = tuple(ref for ref, start in entries if admissions.get(ref) == start)
         # Bind even an unsaved selection to the admissions the editor saw.
-        key = json.dumps((scope, version, admissions), sort_keys=True)
+        # The request log is append-only. A direct request also invalidates an
+        # open roster form, even when it never passed through a saved draft.
+        count = db.execute("SELECT count(*) FROM facility_requests WHERE practice=? AND organization=? AND site=?",
+                           scope).fetchone()[0]
+        key = json.dumps((scope, version, admissions, count), sort_keys=True)
         current = Draft(sha256(key.encode()).hexdigest(), visible, len(visible) != len(entries))
         self._check(session, selection, grant, periods)
         return current, periods
@@ -169,14 +177,14 @@ class FacilityRequests:
                           "AND revision=? AND actor=? AND grant_id=?",
                           (*_scope(grant), revision, actor, grant.id)).fetchone() is not None
 
-    def submit_draft(self, session, selection, *, revision):
+    def submit_draft(self, session, selection, *, revision, expected_minutes=None):
         """Consume a reviewed draft once. A retry returns the current authorized queue."""
         grant = self._grant(session, selection)
         _references(revision)
         periods = self._draft_periods(session, selection, grant, revision)
         if periods is None:
             return self.current(session, selection)
-        return self._submit(session, selection, grant, periods, revision)
+        return self._submit(session, selection, grant, periods, revision, expected_minutes=expected_minutes)
 
     def _draft_periods(self, session, selection, grant, revision):
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -190,29 +198,43 @@ class FacilityRequests:
                 raise ValueError("Select at least one resident.")
             return {ref: roster[ref] for ref in current.residents}
 
-    def submit(self, session, selection, residents):
+    def submit(self, session, selection, residents, *, empty_revision=None, expected_minutes=None):
         """Create all selected requests together. Duplicate shifts share a single need."""
         grant = self._grant(session, selection)
         if type(residents) is not tuple or not residents or len(set(residents)) != len(residents):
             raise ValueError("Select distinct residents.")
         _references(*residents)
-        return self._submit(session, selection, grant, self._periods(grant, residents))
+        if empty_revision is not None:
+            _references(empty_revision)
+        return self._submit(session, selection, grant, self._periods(grant, residents),
+                            empty_revision=empty_revision, expected_minutes=expected_minutes)
 
-    def _submit(self, session, selection, grant, periods, revision=None):
+    def _submit(self, session, selection, grant, periods, revision=None, *, empty_revision=None,
+                expected_minutes=None):
         # Resolve outside the write transaction. Compare the draft again under the lock.
         needs = []
         for resident, period in periods.items():
             self._check(session, selection, grant, {resident: period})
             needs.append(self.resolve(period))
-        self._commit(session, selection, grant, periods, revision, needs)
+        # A host preview is only a precondition. It cannot supply or override duration.
+        if expected_minutes is not None:
+            actual = {need.patient: need.minutes for need in needs if type(need) is Need}
+            if actual != expected_minutes:
+                self._check(session, selection, grant, periods)
+                raise DurationChanged("Review the current minutes before submitting.")
+        self._commit(session, selection, grant, periods, revision, needs, empty_revision)
         # Close both initial and replay transactions before reading fresh demand.
         self._check(session, selection, grant, periods)
         return self.current(session, selection)
 
-    def _commit(self, session, selection, grant, periods, revision, needs):
+    def _commit(self, session, selection, grant, periods, revision, needs, empty_revision):
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
+            if empty_revision is not None:
+                current, _ = self._draft(db, session, selection, grant)
+                if current.revision != empty_revision or current.needs_review or current.residents:
+                    raise DraftConflict(current)
             if revision is not None:
                 if self._submitted(db, grant, session._actor, revision):
                     return

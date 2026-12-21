@@ -182,9 +182,11 @@ class FlutterPortal(PortalUI):
         if lines:
             sections.append(section(WEEKLY, lines))
         if form.weekly:
-            withdrawals = [self.tap(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r))
-                           for row in form.weekly]
-            sections.append(section(PENDING, [row.label() for row in form.weekly], withdrawals))
+            changes = []
+            for row in form.weekly:
+                changes.append(self.tap(row.move_label(), lambda r=row: self.move_request(form, r)))
+                changes.append(self.tap(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r)))
+            sections.append(section(PENDING, [row.label() for row in form.weekly], changes))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections

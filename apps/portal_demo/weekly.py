@@ -1,6 +1,7 @@
 """Staff-only weekly review on the synthetic clock."""
 
 from origins import alternatives
+from staffing import HEADING, staffing_lines
 from rounds import PROVIDER, RETURN_MINUTES, SITES, TRIPS, date_of, signature
 
 
@@ -89,6 +90,8 @@ def planner_page(ui, planner):
             content += '<small>Forecast updated from history</small>'
         content += END_PANEL
     content += '</div>'
+    content += (f"<section><h2>{HEADING}</h2>"
+                + "".join(f"<article>{line}</article>" for line in staffing_lines(planner, data)) + END_PANEL)
     return content + review_history(history, current)
 
 

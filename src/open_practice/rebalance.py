@@ -177,8 +177,9 @@ class RebalanceReview:
                 return previous
             proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare(),
                                 timing_revision=current.timing_revision)
-            self._latest[week] = current, proposal.id
-            return self._record(proposal, actor, trigger, current)
+            recorded = self._record(proposal, actor, trigger, current)
+            self._latest[week] = current, recorded.id
+            return recorded
 
     def comparison(self, actor, monday, revision, timing_revision):
         """Check a queued comparison without generating a manual proposal on read."""

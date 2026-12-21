@@ -82,8 +82,13 @@ class RebalanceReviewTests(TestCase):
         self.assertFalse(inbox.notice(REVIEWER, MONDAY).read)
         self.inputs = replace(self.inputs, revision=2, timing_revision=0)
         fresh = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+        worker = ReviewInbox(self.path, fresh)
+        retry = worker.target(STAFF, enabled=True)
         with self.assertRaises(ValueError):
-            ReviewInbox(self.path, fresh).target(STAFF, enabled=True).run(self.monday)
+            retry.run(self.monday)
+        self.inputs = replace(self.inputs, revision=3, timing_revision=1)
+        retry.run(self.monday)
+        self.assertEqual(worker.notice(STAFF, MONDAY).key.calendar_revision, 3)
 
     def test_worker_with_stale_calendar_cannot_decide_after_another_delivery(self):
         inbox = self.create_inbox()

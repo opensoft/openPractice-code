@@ -120,30 +120,63 @@ class RosterSeries:
                 due[day].append(index)
 
         for day in sorted(due):
-            windows = capacity[day]
+            windows = frozenset(capacity[day])
+            eligible = {}
 
-            def candidates(index):
-                request = supply.demand[index]
-                return [s for s in windows if request.need.provider in (None, s.provider)
-                        and _fits(s, request.need.minutes, zone, now, request.admission, grant.expires_at)
-                        and self._eligible(request, s) is True]
+            def allowed(index, window):
+                if (index, window) not in eligible:
+                    request = supply.demand[index]
+                    eligible[index, window] = (
+                        request.need.provider in (None, window.provider)
+                        and _fits(window, request.need.minutes, zone, now, request.admission, grant.expires_at)
+                        and self._eligible(request, window) is True
+                    )
+                return eligible[index, window]
 
-            # Prioritize residents with fewer eligible providers on this date.
-            # Recheck each remaining window after earlier visits consume time.
-            def choices(index):
-                return len({s.provider for s in candidates(index) if s.confirmed})
+            ranked = sorted(due[day], key=lambda i: len({
+                s.provider for s in windows if s.confirmed and allowed(i, s)
+            }))
+            plans = {windows: (0, ())}
+            for index in ranked:
+                def options(free):
+                    candidates = [s for s in free if allowed(index, s)]
+                    return _occurrence(day, supply.demand[index], candidates, previous.get(index), grant, zone)
 
-            for index in sorted(due[day], key=choices):
-                request = supply.demand[index]
-                row = _occurrence(day, request, candidates(index), previous.get(index), grant, zone)
+                plans = _advance(plans, options)
+            _, chosen = next(iter(plans.values()))
+            for index, row in zip(ranked, chosen):
                 if row.status == "available":
-                    window, used = row.segment, row.need.minutes
-                    windows.remove(window)
-                    if used < window.minutes:
-                        windows.add(replace(window, start=window.start + used, minutes=window.minutes - used))
                     previous[index] = row.need
                 results[index].append(row)
         return tuple(row for series in results for row in series)
+
+
+def _advance(plans, options):
+    """Retain alternative provider assignments so an early tie can be resolved later.
+
+    As in parallel rounds, bound the search. Equal free windows are interchangeable
+    for remaining residents. Keep the best result for each distinct remainder.
+    """
+    expanded = {}
+
+    def retain(free, count, rows):
+        if free not in expanded or expanded[free][0] < count:
+            expanded[free] = count, rows
+
+    for windows, (count, rows) in plans.items():
+        row, fits = options(windows)
+        if row.status != "available":
+            retain(windows, count, rows + (row,))
+            continue
+        for window in fits:
+            free = windows - {window}
+            used = row.need.minutes
+            if used < window.minutes:
+                free = free | {replace(window, start=window.start + used, minutes=window.minutes - used)}
+            retain(free, count + 1, rows + (replace(row, segment=window),))
+
+    best = sorted(expanded, key=lambda free: expanded[free][0], reverse=True)[:128]
+    return {free: expanded[free] for free in best}
 
 
 def _occurrence(day, demand, candidates, previous, grant, zone):
@@ -154,11 +187,11 @@ def _occurrence(day, demand, candidates, previous, grant, zone):
     pattern = Pattern(day, (day.weekday(),), count=1, min_days=demand.pattern.min_days)
     prior = demand.prior + ((previous,) if previous else ())
     # Prefer an exact fit so a short visit does not split a longer block.
-    confirmed = [s for s in candidates if s.confirmed]
+    confirmed = sorted((s for s in candidates if s.confirmed), key=lambda s: (s.minutes, s.start, s.provider))
     if confirmed:
-        candidates = (min(confirmed, key=lambda s: (s.minutes, s.start, s.provider)),)
+        candidates = confirmed[:1]
     row, = preview_recurring(
         demand.need, pattern, candidates, authorize=authorized,
         in_service=lambda need: _active_on(demand.admission, need.day, zone), existing=prior,
     )
-    return row
+    return row, confirmed

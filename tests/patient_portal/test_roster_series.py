@@ -72,6 +72,20 @@ class RosterSeriesTests(TestCase):
         self.assertEqual([r.segment.provider for r in monday], ["b", "a", "a", "a"])
         self.assertEqual(tuple(r.need.patient for r in monday), self.people)
 
+    def test_equally_constrained_residents_can_reassign_an_earlier_provider(self):
+        choices = {"one": ("a", "b"), "two": ("a", "c"), "three": ("a", "c")}
+        self.eligible.side_effect = lambda d, s: s.provider in choices[d.need.patient]
+        windows = tuple(replace(self.windows[0], minutes=60, provider=p) for p in ("a", "b", "c"))
+        self.people = self.people[:3]
+        self.supply = replace(self.supply, remaining=windows, demand=self.supply.demand[:3])
+        for _ in range(2):
+            monday = self.preview()[::3]
+            assigned = {r.need.patient: r.segment.provider for r in monday}
+            self.assertEqual(set(assigned.values()), {"a", "b", "c"})
+            self.assertEqual(assigned["one"], "b")
+            self.people = self.people[::-1]
+            self.supply = replace(self.supply, demand=self.supply.demand[::-1])
+
     def test_short_constrained_visit_keeps_the_longer_block_intact(self):
         first, second, third, fourth = self.supply.demand
         third = replace(third, need=replace(third.need, minutes=30, provider="a"))

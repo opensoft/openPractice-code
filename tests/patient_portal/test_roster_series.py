@@ -64,6 +64,35 @@ class RosterSeriesTests(TestCase):
         with self.assertRaises(ValueError):
             self.preview()
 
+    def test_allocate_scarce_provider_first_without_reordering_the_display(self):
+        extra = replace(self.windows[0], provider="b", minutes=60)
+        self.supply = replace(self.supply, remaining=self.windows + (extra,))
+        self.eligible.side_effect = lambda d, s: s.provider == "a" or d.need.patient == "one"
+        monday = self.preview()[::3]
+        self.assertEqual([r.segment.provider for r in monday], ["b", "a", "a", "a"])
+        self.assertEqual(tuple(r.need.patient for r in monday), self.people)
+
+    def test_window_already_underway_and_late_response(self):
+        self.now = self.now.replace(hour=9, minute=5, second=1)
+        monday = self.preview()[::3]
+        self.assertEqual([r.segment.start for r in monday if r.segment], [546, 606])
+
+        def advance(demand, window):
+            self.now = self.now.replace(hour=10)
+            return True
+
+        self.eligible.side_effect = advance
+        with self.assertRaisesRegex(ValueError, "Refresh"):
+            self.preview()
+
+    def test_spacing_applies_across_days_but_only_after_actual_allocation(self):
+        first, *rest = self.supply.demand
+        first = replace(first, pattern=replace(first.pattern, min_days=3))
+        self.supply = replace(self.supply, demand=(first, *rest))
+        self.assertIn("spacing", self.preview()[1].reason)
+        self.supply = replace(self.supply, remaining=self.windows[1:])
+        self.assertEqual(self.preview()[1].status, "available")
+
     def test_unknown_duration_and_existing_occurrence_use_no_extra_capacity(self):
         first, second, *rest = self.supply.demand
         first = replace(first, need=replace(first.need, minutes=None))

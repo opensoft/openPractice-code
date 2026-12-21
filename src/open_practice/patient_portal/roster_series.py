@@ -5,6 +5,7 @@ travel and setup. Only resident selections come from the facility. Consume each
 provider minute once within the preview. No publication or booking is made.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -39,6 +40,22 @@ class Supply:
     zone: str
     demand: tuple[SeriesDemand, ...]
     remaining: tuple[Segment, ...]
+
+
+def _remaining(windows, now, zone):
+    """Trim elapsed time up to the next whole local minute."""
+    local = now.astimezone(zone)
+    minute = local.hour * 60 + local.minute + int(bool(local.second or local.microsecond))
+    by_day = defaultdict(set)
+    _rounds_capacity(tuple(s for s in windows if s.confirmed))
+    for window in windows:
+        if window.day < local.date() or not (window.confirmed or window.mode == "on-demand"):
+            continue
+        start = max(window.start, minute) if window.day == local.date() else window.start
+        left = window.start + window.minutes - start
+        if left > 0:
+            by_day[window.day].add(replace(window, start=start, minutes=left))
+    return by_day
 
 
 def _fits(window, minutes, zone, now, admission, expires):
@@ -82,40 +99,62 @@ class RosterSeries:
         if ((supply.practice, supply.organization, supply.site) != scope
                 or tuple(d.admission for d in supply.demand) != tuple(periods.values())):
             raise PermissionError("Refresh the current service periods.")
-        rows = self._plan(grant, supply)
+        zone = ZoneInfo(supply.zone)
+        rows = self._plan(grant, supply, zone)
         if self._roster.active_periods(*scope, residents) != periods or _authorize(session, selection) != grant:
             raise PermissionError("Refresh the roster.")
+        now = _instant(self._roster._clock())
+        if any(row.segment and not _fits(row.segment, row.need.minutes, zone, now,
+                                        periods[row.need.patient], grant.expires_at) for row in rows):
+            raise ValueError("An offered time has passed. Refresh the preview.")
         return rows
 
-    def _plan(self, grant, supply):
-        zone = ZoneInfo(supply.zone)
+    def _plan(self, grant, supply, zone):
         now = _instant(self._roster._clock())
-        # Check provider overlaps before filtering by resident eligibility.
-        windows = {s for s in supply.remaining if s.confirmed or s.mode == "on-demand"}
-        _rounds_capacity(tuple(s for s in supply.remaining if s.confirmed))
-        results = []
-        for demand in supply.demand:
-            rows = self._series(grant, demand, windows, zone, now)
-            for row in rows:
+        capacity = _remaining(supply.remaining, now, zone)
+        due = defaultdict(list)
+        results = [[] for _ in supply.demand]
+        previous = {}
+        for index, demand in enumerate(supply.demand):
+            for day in demand.pattern.dates():
+                due[day].append(index)
+
+        for day in sorted(due):
+            windows = capacity[day]
+
+            def candidates(index):
+                request = supply.demand[index]
+                return [s for s in windows if request.need.provider in (None, s.provider)
+                        and _fits(s, request.need.minutes, zone, now, request.admission, grant.expires_at)
+                        and self._eligible(request, s) is True]
+
+            # Prioritize residents with fewer eligible providers on this date.
+            # Recheck each remaining window after earlier visits consume time.
+            def choices(index):
+                return len({s.provider for s in candidates(index) if s.confirmed})
+
+            for index in sorted(due[day], key=choices):
+                request = supply.demand[index]
+                row = _occurrence(day, request, candidates(index), previous.get(index), grant, zone)
                 if row.status == "available":
-                    window = row.segment
-                    used = row.need.minutes
+                    window, used = row.segment, row.need.minutes
                     windows.remove(window)
                     if used < window.minutes:
                         windows.add(replace(window, start=window.start + used, minutes=window.minutes - used))
-                results.append(row)
-        return tuple(results)
+                    previous[index] = row.need
+                results[index].append(row)
+        return tuple(row for series in results for row in series)
 
-    def _series(self, grant, demand, windows, zone, now):
-        def authorized(need):
-            return (need.patient == demand.admission.resident and
-                    (grant.expires_at is None or datetime.combine(need.day, time.min, zone) < grant.expires_at))
 
-        def available(window):
-            return (_fits(window, demand.need.minutes, zone, now, demand.admission, grant.expires_at)
-                    and self._eligible(demand, window) is True)
+def _occurrence(day, demand, candidates, previous, grant, zone):
+    def authorized(need):
+        return (need.patient == demand.admission.resident and
+                (grant.expires_at is None or datetime.combine(need.day, time.min, zone) < grant.expires_at))
 
-        return preview_recurring(
-            demand.need, demand.pattern, (s for s in windows if available(s)), authorize=authorized,
-            in_service=lambda need: _active_on(demand.admission, need.day, zone), existing=demand.prior,
-        )
+    pattern = Pattern(day, (day.weekday(),), count=1, min_days=demand.pattern.min_days)
+    prior = demand.prior + ((previous,) if previous else ())
+    row, = preview_recurring(
+        demand.need, pattern, candidates, authorize=authorized,
+        in_service=lambda need: _active_on(demand.admission, need.day, zone), existing=prior,
+    )
+    return row

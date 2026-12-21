@@ -31,7 +31,8 @@ class SeriesTests(TestCase):
         self.assertFalse(card["actions"] or card["choices"])
         preview = " ".join(card["lines"])
         self.assertEqual(preview.count("Mon Jan 04, Mon Jan 11, Mon Jan 18 · Fits approved capacity."), 2)
-        self.assertEqual(preview.count("Fri Jan 08, Fri Jan 15, Fri Jan 22 · On-demand coverage needs confirmation."), 2)
+        friday = "Fri Jan 08, Fri Jan 15, Fri Jan 22 · On-demand coverage needs confirmation."
+        self.assertEqual(preview.count(friday), 2)
         for private in ("N1-1", "N1-4", "demo-", "N2-"):
             self.assertNotIn(private, preview)
         self.ui.facility("N2")

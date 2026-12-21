@@ -9,6 +9,9 @@ import uuid
 from pathlib import Path
 from secrets import token_hex
 
+if not __debug__:
+    raise RuntimeError("The synthetic lab requires assertions. Disable optimized Python mode.")
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "deploy/test17"
 RUN = ROOT / ".venv/test17"

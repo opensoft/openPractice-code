@@ -1,4 +1,5 @@
 """Bound openChart adapter. No client-selected endpoint, operator or peer credentials."""
+from time import monotonic
 from uuid import uuid4
 
 from .ehr_admission import check
@@ -8,12 +9,13 @@ from .handoff_wire import LINK_PIN, PIN, STATUS, pack, unpack, validator
 from .registry.ehr_link import CONTRACT, PeerAccess, RevisionRejected
 
 
-def _request(cfg, action, body):
+def _request(cfg, action, body, *, timeout=None):
     nonce = uuid4().hex
     request = {"action": action, "body": body}
     try:
         packet = pack(cfg, "request", nonce, request)
-        raw = exchange(cfg, nonce, "1.0", packet, handoff=True)
+        options = {"timeout": timeout} if timeout is not None else {}
+        raw = exchange(cfg, nonce, "1.0", packet, handoff=True, **options)
         reply = unpack(cfg, "reply", nonce, raw)
         check(set(reply) == {"action", "body"} and reply["action"] == action)
         return nonce, reply["body"]
@@ -68,20 +70,40 @@ def peer(route):
     return ChartPeer(route)
 
 
+class StatusPreview:
+    """Share one short wait budget across the authorized visits on a single schedule."""
+
+    def __init__(self):
+        self.deadline = monotonic() + 3.0
+
+    def unsigned(self, encounter, subscriber):
+        if monotonic() >= self.deadline:
+            return False
+        try:
+            cfg = config("practice")
+            check(cfg.get("documentation_status_pin") == PIN)
+            uid = link_for(cfg, encounter)
+            item = cfg["links"][uid]
+            check(item["subscriber"] == subscriber and item["billing_access"] == "active")
+            from .ehr_admission import pair_id
+            import frappe
+            check(not frappe.db.sql("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (pair_id(cfg), uid)))
+            body = dict(contract=STATUS, contract_version="1.0", tenant=cfg["tenant"], practice=cfg["practice"],
+                        chart=cfg["chart"], patient=item["patient"], link=uid, encounter=encounter)
+            remaining = self.deadline - monotonic()
+            if remaining < 0.05:
+                return False
+            timeout = (remaining / 3, remaining * 2 / 3)
+            nonce, answer = _request(cfg, "status", dict(body, pin=PIN), timeout=timeout)
+            return validator().is_valid(answer) and answer == dict(body, request=nonce, status="unsigned")
+        except TimeoutError:
+            # A slow peer must not impose a fresh wait for every remaining row.
+            self.deadline = 0.0
+            return False
+        except Exception:
+            return False
+
+
 def unsigned(encounter, subscriber):
-    """Only positive evidence can change the existing neutral hold."""
-    try:
-        cfg = config("practice")
-        check(cfg.get("documentation_status_pin") == PIN)
-        uid = link_for(cfg, encounter)
-        item = cfg["links"][uid]
-        check(item["subscriber"] == subscriber and item["billing_access"] == "active")
-        from .ehr_admission import pair_id
-        import frappe
-        check(not frappe.db.sql("SELECT 1 FROM ehr_revoked WHERE pair=%s AND uid=%s", (pair_id(cfg), uid)))
-        body = dict(contract=STATUS, contract_version="1.0", tenant=cfg["tenant"], practice=cfg["practice"],
-                    chart=cfg["chart"], patient=item["patient"], link=uid, encounter=encounter)
-        nonce, answer = _request(cfg, "status", dict(body, pin=PIN))
-        return validator().is_valid(answer) and answer == dict(body, request=nonce, status="unsigned")
-    except Exception:
-        return False
+    """Only a matching positive status can change the neutral filing clock."""
+    return StatusPreview().unsigned(encounter, subscriber)

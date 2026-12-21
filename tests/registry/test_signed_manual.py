@@ -326,6 +326,29 @@ class SignedSessionTests(TestCase):
                 signed_visits.mapped_encounter(source, SUB, h.visit.day, ("clinic", "office", "patient"))
         self.check.assert_not_called()
 
+    def test_slow_chart_cannot_restart_a_full_timeout_for_every_visit(self):
+        from open_practice import ehr_handoff
+        from open_practice.handoff_wire import LINK_PIN, PIN
+
+        h = self.h
+        h.site.conf["ehr_exchange"].update(documentation_status_pin=PIN, handoff_enabled=True,
+                                            patient_link_pin=LINK_PIN, link_key=token_bytes(32).hex())
+        rows = []
+        for i in range(20):
+            ref, source = f"delay-{i}", f"appointment-{i}"
+            self.link["encounters"].append(ref)
+            self.link["billing_visits"][ref] = dict(self.visit, appointment_id=source)
+            rows.append(dict(stage="wrapped", mode="in-person", day=h.visit.day, time=h.visit.slot,
+                             appointment_id=source, patient_id="patient"))
+        h.site.db.sql.return_value = []
+        with patch.object(ehr_handoff, "exchange", side_effect=TimeoutError) as peer:
+            documentation.sessions._apply_billing_status(rows, "clinic", "office")
+        self.assertEqual(peer.call_count, 1)
+        self.assertLessEqual(sum(peer.call_args.kwargs["timeout"]), 3)
+        self.assertTrue(all(r["billing_check_required"] and not r["ready_for_billing"] for r in rows))
+        self.assertTrue(all("filing_clock" in r and "documentation_hold" not in r for r in rows))
+        self.check.assert_not_called()
+
     def test_large_listing_batches_revocations_and_preserves_ambiguity(self):
         h = self.h
         other_uid = str(uuid4())

@@ -477,6 +477,7 @@ def _apply_billing_status(sessions, practice, office):
         row.update(can_prepare_mock_billing=True, billing_case_id=case.name)
 
     held = charge_reconciliation.preview_holds(practice, (entry[3] for entry in pending))
+    preview = None
     for row, case, reason, check in pending:
         if check in held:
             row.update(ready_for_billing=False, billing_check_required=True)
@@ -487,8 +488,10 @@ def _apply_billing_status(sessions, practice, office):
             deadlines = frappe.conf.get("open_practice_test_filing_deadlines")
             due = deadlines.get(row["appointment_id"]) if isinstance(deadlines, dict) else None
             clock = filing_clock(due)
-            from open_practice.ehr_handoff import unsigned
-            if unsigned(check[2], links[row["patient_id"]]):
+            if preview is None:
+                from open_practice.ehr_handoff import StatusPreview
+                preview = StatusPreview()
+            if preview.unsigned(check[2], links[row["patient_id"]]):
                 row.update(documentation_hold=dict(clock, status="unsigned"), billing_case_id=None)
                 continue
             row["filing_clock"] = clock

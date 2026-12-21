@@ -43,3 +43,30 @@ class DocumentationStatus(TestCase):
         self.cfg["links"]["link"]["billing_access"] = "active"
         self.cfg.pop("documentation_status_pin")
         self.assertFalse(self.read(self.result))
+
+    def test_status_deadline_is_shared_across_slow_successes_and_resets_per_listing(self):
+        time = [100.0]
+        with patch.object(handoff, "monotonic", side_effect=lambda: time[0]), patch.object(
+                handoff, "config", return_value=self.cfg), patch.dict(
+                sys.modules, frappe=SimpleNamespace(db=SimpleNamespace(sql=lambda *_: []))), patch.object(
+                handoff, "_request", return_value=("1" * 32, self.result)) as request:
+            preview = handoff.StatusPreview()
+            self.assertTrue(preview.unsigned("visit", "payer-ref"))
+            time[0] += 2.5
+            self.assertTrue(preview.unsigned("visit", "payer-ref"))
+            self.assertLessEqual(sum(request.call_args.kwargs["timeout"]), 0.5)
+            time[0] += 0.5
+            self.assertFalse(preview.unsigned("visit", "payer-ref"))
+            self.assertEqual(request.call_count, 2)
+            self.assertTrue(handoff.StatusPreview().unsigned("visit", "payer-ref"))
+
+    def test_short_wait_only_changes_the_preview_request(self):
+        reply = {"action": "status", "body": {}}
+        with patch.object(handoff, "pack", return_value=b"synthetic"), patch.object(
+                handoff, "exchange", return_value=b"response") as transport, patch.object(
+                handoff, "unpack", return_value=reply):
+            handoff._request({}, "status", {}, timeout=(0.25, 0.5))
+            self.assertEqual(transport.call_args.kwargs, {"handoff": True, "timeout": (0.25, 0.5)})
+            reply["action"] = "lookup"
+            handoff._request({}, "lookup", {})
+            self.assertEqual(transport.call_args.kwargs, {"handoff": True})

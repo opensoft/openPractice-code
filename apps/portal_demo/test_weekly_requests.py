@@ -109,6 +109,34 @@ class WeeklyRequestTests(TestCase):
         self.assertEqual(len(RosterForm(self.practice, session, "N1").weekly), 3)
         self.assertEqual(len(self.form().weekly), 3)
 
+    def test_hidden_dates_still_block_duplicate_one_off_requests(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="short", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=1))
+        form = RosterForm(self.practice, session, "N1")
+        self.assertFalse(form.weekly)
+        self.assertFalse(form.available)
+        with self.assertRaises(Held):
+            form.apply(self.ui, ["N1-2"], save=False)
+        with self.assertRaises(Held):
+            self.practice.requests.submit(session, form.selection, ("N1-2",))
+        self.assertFalse(self.practice.requests.current(session, form.selection).requests)
+        self.assertEqual(len(self.form().weekly), 9)
+
+    def test_weekly_submission_cannot_duplicate_an_existing_one_off(self):
+        self.form().apply(self.ui, [], save=True)
+        form = self.form()
+        form.apply(self.ui, ["N1-3"], save=False)
+        queue = self.practice.requests
+        args = self.ui.session, form.selection
+        draft = queue.save_draft(*args, ("N1-2", "N1-3"), revision=queue.draft(*args).revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-2": 15, "N1-3": 15})
+        self.assertFalse(self.form().weekly)
+
     def test_another_store_with_the_same_role_cannot_access_the_review_queue(self):
         self.form().apply(self.ui, self.refs, save=False, weekday=4)
         with TemporaryDirectory() as folder:

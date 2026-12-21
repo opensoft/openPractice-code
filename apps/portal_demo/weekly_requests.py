@@ -51,6 +51,16 @@ class DemoRequests(FacilityRequests):
                 )
             """)
 
+    @staticmethod
+    def _save(db, period, need, actor, grant, created):
+        # Check inside the one-off write transaction, including dates hidden from this coordinator.
+        existing = db.execute("SELECT day,minutes FROM weekly_requests WHERE practice=? AND organization=? "
+                              "AND site=? AND resident=? AND admission=?",
+                              (period.practice, period.organization, period.site, period.resident,
+                               period.start.isoformat()))
+        require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in existing))
+        FacilityRequests._save(db, period, need, actor, grant, created)
+
     def submit_weekly(self, session, selection, draft, weekday, expected):
         """Consume one reviewed draft, or leave the entire selection untouched."""
         grant = self._grant(session, selection)
@@ -78,15 +88,18 @@ class DemoRequests(FacilityRequests):
                 raise DraftConflict(current)
             self._check(session, selection, grant, periods)
             for ref, period in periods.items():
+                key = (*scope, ref, period.start.isoformat())
                 existing = db.execute("SELECT 1 FROM weekly_requests WHERE practice=? AND organization=? AND site=? "
-                                      "AND resident=? AND admission=?", (*scope, ref, period.start.isoformat()))
+                                      "AND resident=? AND admission=? UNION ALL SELECT 1 FROM facility_requests "
+                                      "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?",
+                                      key + key)
                 require(existing.fetchone() is None)
             db.executemany("INSERT INTO weekly_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)", entries)
             self._write_draft(db, grant, session._actor, [])
             session.require(selection, "coordinate")
             self._check(session, selection, grant, periods)
 
-    def _pending(self, scope, periods, expires=None):
+    def _pending(self, scope, periods):
         with closing(sqlite3.connect(self.database)) as db:
             rows = db.execute("SELECT resident,admission,day,minutes FROM weekly_requests "
                               "WHERE practice=? AND organization=? AND site=? ORDER BY day,resident", scope)
@@ -94,18 +107,20 @@ class DemoRequests(FacilityRequests):
             for ref, admission, value, minutes in rows:
                 period = periods.get(ref)
                 day = date.fromisoformat(value)
-                if period and period.start.isoformat() == admission and _covered(period, day, minutes, expires):
+                if period and period.start.isoformat() == admission and _covered(period, day, minutes):
                     result.append(Occurrence(ref, day, minutes))
             return tuple(result)
 
-    def weekly(self, session, selection):
+    def weekly_state(self, session, selection):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
         periods = self._periods(grant, self.roster.residents(session, selection))
-        rows = self._pending((grant.practice, grant.subject, grant.site), periods, grant.expires_at)
+        rows = self._pending((grant.practice, grant.subject, grant.site), periods)
+        visible = tuple(row for row in rows
+                        if _covered(periods[row.resident], row.day, row.minutes, grant.expires_at))
         self._check(session, selection, grant, periods)
         session.require(selection, "coordinate")
-        return rows
+        return visible, {row.resident for row in rows}
 
     def for_review(self, planner, practice, rosters, names):
         require(planner.practice.requests is self and planner.check("schedule") and planner.check("review"))

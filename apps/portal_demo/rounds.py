@@ -184,8 +184,7 @@ class RosterForm:
         self.queue = practice.requests
         self.rows = roster_view(practice, session, site, selection=self.selection)
         self.draft = self.queue.draft(session, self.selection)
-        self.weekly = self.queue.weekly(session, self.selection)
-        requested = {row.resident for row in self.weekly}
+        self.weekly, requested = self.queue.weekly_state(session, self.selection)
         self.available = tuple(ref for ref, _, waiting in self.rows if not waiting and ref not in requested)
         self.minutes = sum(m for ref, m, waiting in self.rows if not waiting and ref in self.draft.residents)
         self.review = self.draft.needs_review or not set(self.draft.residents) <= set(self.available)

@@ -119,6 +119,14 @@ class RebalanceReview:
         self._latest: dict[date, tuple[WeekInputs, str | None]] = {}
         self._proposals: dict[str, Proposal] = {}
         self._events: list[ReviewEvent] = []
+        self._decision_store = None
+
+    def bind_decisions(self, store):
+        """Attach the host decision journal before the first proposal."""
+        with self._lock:
+            if self._proposals or self._decision_store is not None:
+                raise ValueError("Attach one decision journal to a fresh board.")
+            self._decision_store = store
 
     @property
     def practice(self):
@@ -130,6 +138,8 @@ class RebalanceReview:
             raise PermissionError("Current practice staff access is required.")
 
     def _record(self, proposal: Proposal, actor: str, action: str, observed: WeekInputs | None) -> Proposal:
+        if self._decision_store is not None:
+            proposal = self._decision_store.reconcile(proposal)
         self._proposals[proposal.id] = proposal
         self._events.append(ReviewEvent(self._practice, proposal.id, proposal.week,
                                         proposal.revision, actor, action, proposal.status,
@@ -161,6 +171,9 @@ class RebalanceReview:
             self._check(actor)
             previous = self._previous(actor, week, current)
             if previous is not None:
+                if self._decision_store is not None and previous.status == "pending":
+                    previous = self._decision_store.reconcile(previous)
+                    self._proposals[previous.id] = previous
                 return previous
             proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare(),
                                 timing_revision=current.timing_revision)

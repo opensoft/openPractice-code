@@ -85,6 +85,42 @@ class RebalanceReviewTests(TestCase):
         with self.assertRaises(ValueError):
             ReviewInbox(self.path, fresh).target(STAFF, enabled=True).run(self.monday)
 
+    def test_worker_with_stale_calendar_cannot_decide_after_another_delivery(self):
+        inbox = self.create_inbox()
+        job = inbox.target(STAFF, enabled=True)
+        job.run(self.monday)
+        old = self.inputs
+        other = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=lambda *_: old)
+        ReviewInbox(self.path, other)
+        prior = other.propose(STAFF, MONDAY)
+        self.inputs = replace(self.inputs, revision=2)
+        job.run(self.monday)
+        with self.assertRaises(ValueError):
+            other.review(REVIEWER, prior.id, "approve")
+        self.assertEqual(inbox.notice(STAFF, MONDAY).key.calendar_revision, 2)
+
+    def test_closed_revision_stays_closed_for_existing_worker_and_restart(self):
+        inbox = self.create_inbox()
+        for revision, decision in enumerate(("decline", "approve"), 1):
+            self.inputs = replace(self.inputs, revision=revision)
+            inbox.target(STAFF, enabled=True).run(self.monday)
+            notice = inbox.notice(REVIEWER, MONDAY)
+            worker = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+            concurrent = ReviewInbox(self.path, worker)
+            other = worker.propose(STAFF, MONDAY)
+            proposal = self.board.propose(STAFF, MONDAY)
+            closed = self.board.review(REVIEWER, proposal.id, decision)
+            with self.assertRaises(ValueError):
+                worker.review(REVIEWER, other.id, "approve")
+            fresh = RebalanceReview(PRACTICE, authorize=lambda a, p: (a, p) in self.staff, read=self.read)
+            restarted = ReviewInbox(self.path, fresh)
+            for host, board in ((concurrent, worker), (restarted, fresh)):
+                self.assertIsNone(host.notice(REVIEWER, MONDAY))
+                with self.assertRaises(ValueError):
+                    host.notice(REVIEWER, MONDAY, acknowledge=notice.key)
+                host.target(STAFF, enabled=True).run(self.monday)
+                self.assertEqual(board.propose(STAFF, MONDAY).status, closed.status)
+
     def test_inbox_hides_closed_reviews_and_other_practices(self):
         inbox = self.create_inbox()
         inbox.target(STAFF, enabled=True).run(self.monday)

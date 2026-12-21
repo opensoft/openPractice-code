@@ -74,12 +74,25 @@ class DatedCapacityTests(TestCase):
         with self.assertRaises(PermissionError):
             capacity_lines(self.planner, data)
 
+    def test_discharge_at_contact_end_does_not_require_a_full_morning(self):
+        self.submit("N2")
+        scope = PRACTICE, "group-N2", "N2"
+        periods = self.site.roster.active_periods(*scope, ("N2-3", "N2-4"))
+        for ref, minute in (("N2-3", 35), ("N2-4", 50)):
+            period = periods[ref]
+            at = period.start + timedelta(days=7, hours=1, minutes=minute)
+            self.site.roster.discharge(ref, period, at=at)
+        lines = capacity_lines(self.planner, self.planner.snapshot())
+        self.assertIn("3 requested · 3 fit · 0 pending", lines[2])
+        self.assertIn("Dated visits that fit · N2-3, N2-4, N2-2", lines[2])
+
     def test_early_discharge_and_late_roster_change(self):
         self.submit("N2")
         scope = PRACTICE, "group-N2", "N2"
         period = self.site.roster.active_periods(*scope, ("N2-3",))["N2-3"]
-        self.site.roster.discharge("short", period, at=period.start + timedelta(days=7, hours=2))
+        self.site.roster.discharge("short", period, at=period.start + timedelta(days=7, hours=1, minutes=34))
         lines = capacity_lines(self.planner, self.planner.snapshot())
+        self.assertIn("3 requested · 2 fit · 1 pending", lines[2])
         self.assertIn("Check service dates · N2-3", lines[2])
         original = self.site.forecast
 

@@ -32,7 +32,7 @@ The demo uses local offer rows and the owner's transaction boundary. It does not
 
 ### Compare dated visits across sites
 
-Request three Mondays at several facilities, then open **Plan rounds** and **Capacity by requested date**. Each date uses one provider and a single morning block across up to three stops. The first Monday protects the existing Monday workload. Later Mondays assume that the same provider and travel estimates are available with no other commitments. The preview uses current visit forecasts and leaves the saved requests intact. Friday requests remain pending until coverage is confirmed.
+Request three Mondays at several facilities, then open **Plan rounds** and **Capacity by requested date**. Each date uses one provider and a single morning block across up to three stops. The first Monday protects the existing Monday workload. Later Mondays assume that the same provider and travel estimates are available with no other commitments. The preview uses current visit forecasts, checks each dated visit can finish before or at discharge and leaves the saved requests intact. Friday requests remain pending until coverage is confirmed.
 
 ### Compare staffing and shared equipment
 

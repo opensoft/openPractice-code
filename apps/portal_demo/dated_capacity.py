@@ -16,7 +16,36 @@ NOTE = ("Preview only. One 180-minute Monday block covers up to three facilities
         "Friday needs confirmation. No time is reserved.")
 
 
-def route_for_day(data, day, visits):
+def _late_contact(plan, data, minutes, deadlines):
+    """Check the end of each contact, allowing return travel after discharge."""
+    origin = data.first.start
+    elapsed = 0
+    for stop in plan.stops:
+        elapsed += data.travel[origin, stop.site] + data.overhead[stop.site]
+        for index, ref in enumerate(stop.scheduled):
+            if index:
+                elapsed += data.first.transition
+            elapsed += minutes[ref]
+            if ref in deadlines and elapsed > deadlines[ref]:
+                return ref
+        origin = stop.site
+    return None
+
+
+def _respect_departures(plan, data, requests, deadlines, required):
+    # Refit this order after each missed cutoff. The released time can fit a later visit.
+    minutes = {v.id: v.minutes for v in requests}
+    while late := _late_contact(plan, data, minutes, deadlines):
+        requests = tuple(replace(v, minutes=None) if v.id == late else v for v in requests)
+        block = replace(data.first, eligible_sites=frozenset(plan.order))
+        plan = simulate(block, requests, data.travel, data.overhead,
+                        required=plan.order, baseline=plan.order).baseline
+        if any(not stop.scheduled and stop.site not in required for stop in plan.stops):
+            return None
+    return plan
+
+
+def route_for_day(data, day, visits, deadlines=None):
     """Compare candidate groups of up to three stops without duplicating the provider's time."""
     block = data.first
     required = data.baseline[0] if day == WEEK else ()
@@ -25,25 +54,31 @@ def route_for_day(data, day, visits):
         return None
     optional = sorted({v.site for v in visits if v.site in data.overhead and v.site in block.eligible_sites}
                       - set(required))
+    deadlines = deadlines or {}
+    requests = prior + tuple(sorted(visits, key=lambda v: deadlines.get(v.id, block.minutes)))
     plans = []
     for subset in combinations(optional, min(len(optional), 3 - len(required))):
         candidate = replace(block, eligible_sites=frozenset((*required, *subset)))
-        result = simulate(candidate, prior + tuple(visits), data.travel, data.overhead, required=required)
+        result = simulate(candidate, requests, data.travel, data.overhead, required=required)
         for plan in result.alternatives + (result.best,):
+            if plan and deadlines:
+                plan = _respect_departures(plan, data, requests, deadlines, required)
             if plan and all(v.id in plan.scheduled for v in prior):
                 plans.append(plan)
     return min(plans, key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order), default=None)
 
 
-def _describe(data, day, visits, restricted):
-    total = len(visits) + len(restricted)
+def _describe(data, day, visits, deadlines):
+    total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
     if day.weekday() != 0:
         return f"{label} · All pending on-demand confirmation."
-    plan = route_for_day(data, day, visits)
+    plan = route_for_day(data, day, visits, deadlines)
     if not plan:
         return f"{label} · All pending. Check travel, eligibility, service dates and available minutes."
-    fitted = [v.id for v in visits if v.id in plan.scheduled]
+    requested = {v.id for v in visits}
+    fitted = [ref for ref in plan.scheduled if ref in requested]
+    restricted = [ref for ref in deadlines if ref not in fitted]
     route = " → ".join(SITES[stop.site] for stop in plan.stops)
     summary = (f"{label} · {len(fitted)} fit · {total - len(fitted)} pending. {route}. "
                f"{plan.patient_minutes} patient minutes, {plan.drive_minutes} driving, "
@@ -68,15 +103,13 @@ def capacity_lines(planner, data):
         for visit in planner.practice.forecast(site, residents):
             estimates[site, visit.id] = visit
     by_day = defaultdict(list)
-    restricted = defaultdict(list)
+    deadlines = defaultdict(dict)
     for site, row, period in rows:
         start = datetime.combine(row.day, time(9), timezone.utc)
         end = start + timedelta(minutes=data.first.minutes)
         if period.end is not None and end > period.end:
-            restricted[row.day].append(row.resident)
-        else:
-            by_day[row.day].append(estimates[site, row.resident])
-    days = sorted(set(by_day) | set(restricted))
-    lines = [_describe(data, day, by_day[day], restricted[day]) for day in days]
+            deadlines[row.day][row.resident] = (period.end - start) // timedelta(minutes=1)
+        by_day[row.day].append(estimates[site, row.resident])
+    lines = [_describe(data, day, by_day[day], deadlines[day]) for day in sorted(by_day)]
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
     return [NOTE, *lines]

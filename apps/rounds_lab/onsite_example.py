@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from closeout_example import RoundCloseout
+from follow_up_example import request as request_follow_up
 from open_practice.round_queue import QueueVisit, Slot, preview
 from open_practice.rounds_session import Progress, RoundsSession, Visit
 
@@ -101,15 +102,16 @@ class OnSite:
         self._actions.clear()
         return self._work(ready)
 
-    def action(self, work, verb, visit=None):
+    def action(self, work, verb, visit=None, proposal=None):
         token = "onsite-" + uuid4().hex
-        self._actions[token] = self.day.lab.selection, work, verb, visit.reference if visit else None
+        self._actions[token] = self.day.lab.selection, work, verb, visit, proposal
         return token
 
     def act(self, token, fields):
         if token not in self._actions:
             raise PermissionError
-        selection, work, verb, ref = self._actions[token]
+        selection, work, verb, visit, proposal = self._actions[token]
+        ref = visit.reference if visit else None
         self._actions.clear()
         ready = self.day.readiness.statuses(self.day.reviewed_run().visits)
         if selection != self.day.lab.selection or work != self._work(ready):
@@ -120,6 +122,8 @@ class OnSite:
             self.closeout.remember(work, fields)
         if ref is None:
             self.closeout.act(verb, work, fields)
+        elif verb == "follow-up":
+            request_follow_up(self, work, visit, proposal)
         elif verb == "wrap":
             self.session.wrap(actor, ref)
         elif verb == "skip":

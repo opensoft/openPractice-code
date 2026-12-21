@@ -13,6 +13,7 @@ from open_practice.standing_book import StandingBook
 from open_practice.standing_capacity import Window, plan
 from cover_example import DayCover
 from published_example import OPERATOR, SITE
+from rebook_example import SPACING
 
 DAYS = {0: ("fixed", 180), 2: ("flexible", 120), 4: ("on-demand", 90)}
 
@@ -118,6 +119,8 @@ class StandingRounds:
         grant = self.lab.wednesday.facility_access()
         if actor != self.lab.actor or self._need(need.patient).minutes != need.minutes:
             return False
+        if self._near_follow_up(need.day, self.lab.schedule.demand(actor, SITE), need.patient):
+            return False
         visit = self._visit(need, admission, segment.provider, segment.start)
         period = self.lab.roster.require_resident(self.lab.session, self.lab.selection, need.patient)
         return (visit.within(period) and visit.start >= self.lab.now
@@ -141,18 +144,24 @@ class StandingRounds:
                 and window.start <= segment.start
                 and window.start + window.minutes == segment.start + segment.minutes)
 
+    @staticmethod
+    def _near_follow_up(day, requested, resident):
+        return any(n.patient == resident and n.day is not None and n.reference.startswith("follow-up-")
+                   and abs((n.day - day).days) < SPACING for n in requested)
+
     def _existing(self, resident):
         # An outstanding request may also be on the calendar. Retain the
         # committed time and flag changes on that date independently.
         prior = {}
         conflicts = set()
-        for need in self.lab.wednesday.existing() + self.lab.requests(SITE):
+        requested = self.lab.requests(SITE)
+        for need in self.lab.wednesday.existing() + requested:
             if need.patient != resident or need.reference != "checkup" or need.day is None:
                 continue
             first = prior.setdefault(need.day, need)
             if need.minutes not in (None, first.minutes) or need.provider not in (None, first.provider):
                 conflicts.add(need.day)
-        return tuple(prior.values()), conflicts
+        return tuple(prior.values()), conflicts, requested
 
     def occurrences(self):
         grant = self.lab.wednesday.facility_access()
@@ -160,7 +169,7 @@ class StandingRounds:
             raise PermissionError
         resident = self.lab.resident
         period = self.lab.roster.require_resident(self.lab.session, self.lab.selection, resident)
-        existing, conflicts = self._existing(resident)
+        existing, conflicts, requested = self._existing(resident)
         windows = self._windows()
         remaining = {s.day: s for s in self.book.remaining if self._current(s, windows)}
         booked = {v.start.date(): v for v in self.visits("checkup")
@@ -183,8 +192,14 @@ class StandingRounds:
             in_service=lambda n: allowed(n, period.end), skip=self.lab.skipped, existing=existing)
         if not self.lab.roster.is_current(period) or self.lab.wednesday.facility_access() != grant:
             raise PermissionError
-        return tuple(replace(r, status="pending", reason="Request details need review.")
-                     if r.need.day in conflicts and r.status == "existing" else r for r in rows)
+        return tuple(self._review_occurrence(row, conflicts, requested, resident) for row in rows)
+
+    def _review_occurrence(self, row, conflicts, requested, resident):
+        if row.status == "available" and self._near_follow_up(row.need.day, requested, resident):
+            return replace(row, status="pending", reason="Dated request needs review.", segment=None)
+        if row.status == "existing" and row.need.day in conflicts:
+            return replace(row, status="pending", reason="Request details need review.")
+        return row
 
     def _proposal(self):
         period = self.lab.roster.require_resident(self.lab.session, self.lab.selection, self.lab.resident)

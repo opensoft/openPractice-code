@@ -1,6 +1,6 @@
-"""Read-only alternatives for one returned visit in a synthetic standing book.
+"""Read-only alternatives for a missed or completed visit in a synthetic standing book.
 
-The adapter verifies the return, supplies the site's full booking history and
+The adapter verifies the outcome, supplies the site's full booking history and
 only active, published windows, and checks service, grants and coverage again
 at confirmation. This preview neither frees the original nor reserves a slot.
 """
@@ -86,3 +86,22 @@ def options(
         if not _too_close(window.day, None, existing, min_days):
             choices.append(window)
     return tuple(sorted(choices, key=lambda window: window.day))
+
+
+def follow_up_options(
+    original: Reservation, remaining: tuple[Segment, ...], bookings: tuple[Reservation, ...], *,
+    requested: tuple[Need, ...] = (), min_days: int = 1,
+) -> tuple[Segment, ...]:
+    """Find a full repeat visit with the clinician who saw this resident.
+
+    The adapter supplies the seen booking and current demand. Only dated
+    requests for this resident constrain spacing, regardless of visit type.
+    """
+    if type(requested) is not tuple or any(type(need) is not Need for need in requested):
+        raise ValueError("Supply a tuple of current visit requests.")
+    choices = options(original, remaining, bookings, min_days=min_days)
+    pending = sorted({need.day for need in requested
+                      if need.patient == original.need.patient and need.day is not None})
+    # The completed visit counts toward spacing as well as the other bookings.
+    return tuple(window for window in choices if window.provider == original.provider
+                 and not _too_close(window.day, original.need.day, pending, min_days))

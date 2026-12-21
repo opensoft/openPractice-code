@@ -3,6 +3,7 @@ from collections import Counter
 
 from components import button, grid, line, panel, title
 from day_example import STAFF_DAY
+from follow_up_example import controls as follow_up_controls
 from rebook_example import OUTCOMES
 
 READINESS = {True: "Ready", False: "Unavailable", None: "Not reported"}
@@ -75,7 +76,9 @@ def _worklist(day, run, ready, statuses, clock):
         return ""
     desk = day.onsite
     closeout = "" if work.active else desk.closeout.render(work, statuses)
-    if desk.closeout.pending or desk.closeout.closed:
+    if desk.closeout.closed:
+        return closeout + follow_up_controls(desk, work) if day.reviewed_run() == desk.run else closeout
+    if desk.closeout.pending:
         return closeout
     content = ("<h3>Dr. Lee’s worklist</h3><p>Simulate each visit at the time shown. "
                "The original bookings stay in place.</p>")

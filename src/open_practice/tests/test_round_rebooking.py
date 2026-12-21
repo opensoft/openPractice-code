@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from open_practice.group_scheduling import Need, Segment
 from open_practice.recurring_rounds import Pattern, preview_recurring
-from open_practice.round_rebooking import options
+from open_practice.round_rebooking import follow_up_options, options
 from open_practice.standing_book import Reservation, StandingBook
 
 
@@ -110,3 +110,41 @@ class RebookingTests(TestCase):
         for minimum in (True, 0, -1, 1.5):
             with self.subTest(minimum=minimum), self.assertRaises(ValueError):
                 options(SOURCE, (FLEX,), (SOURCE,), min_days=minimum)
+
+
+class FollowUpTests(TestCase):
+    def test_seen_visit_requires_the_actual_clinician_and_full_duration_in_date_order(self):
+        exact = replace(FLEX, minutes=15)
+        later = replace(DEMAND, provider="kim", day=NEXT)
+        short = replace(FLEX, day=WED + timedelta(days=1), minutes=14)
+        pending = replace(FLEX, day=FRI + timedelta(days=1), confirmed=False)
+        windows = (later, DEMAND, short, pending, exact)
+        choices = follow_up_options(SOURCE, windows, (SOURCE,))
+        self.assertEqual(choices, (exact, later))
+        self.assertIs(choices[0], exact)
+        self.assertIs(choices[1], later)
+        self.assertEqual(options(SOURCE, windows, (SOURCE,)), (exact, DEMAND, later))
+
+    def test_spacing_includes_seen_visit_and_both_sides_of_other_bookings(self):
+        windows = tuple(replace(FLEX, day=MON + timedelta(days=i)) for i in range(8))
+        other = replace(SOURCE, need=replace(SOURCE.need, day=FRI, reference="review"))
+        bookings = (other, SOURCE)
+        self.assertEqual(follow_up_options(SOURCE, windows, bookings, min_days=2),
+                         (windows[2], windows[6], windows[7]))
+        self.assertEqual(follow_up_options(SOURCE, windows, bookings, min_days=4), ())
+
+    def test_dated_requests_protect_spacing_without_blocking_other_residents(self):
+        dates = tuple(replace(FLEX, day=MON + timedelta(days=i)) for i in range(7))
+        requests = (Need("A1", "review", day=FRI), Need("A2", "review", day=WED),
+                    Need("A1", "undated", 30))
+        choices = follow_up_options(SOURCE, dates, (SOURCE,), requested=requests, min_days=2)
+        self.assertEqual(choices, (dates[2], dates[6]))
+
+    def test_reject_invalid_demand_missing_original_and_invalid_spacing(self):
+        for requests in (None, [SOURCE.need], (SOURCE,), (None,)):
+            with self.subTest(requests=requests), self.assertRaises(ValueError):
+                follow_up_options(SOURCE, (FLEX,), (SOURCE,), requested=requests)
+        with self.assertRaises(ValueError):
+            follow_up_options(SOURCE, (FLEX,), ())
+        with self.assertRaises(ValueError):
+            follow_up_options(SOURCE, (FLEX,), (SOURCE,), min_days=True)

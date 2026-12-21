@@ -72,6 +72,19 @@ class StandingBook:
         with self._lock:
             return self._windows(), tuple(self._bookings.values())
 
+    def queue_if_current(
+        self, snapshot: tuple[tuple[Segment, ...], tuple[Reservation, ...]], enqueue: Callable[[], Need],
+    ) -> Need:
+        """Keep the reviewed capacity and commitments fixed while adding demand.
+
+        Use the same book-before-demand lock order as confirmation. The trusted
+        queue callback must not call back into this book or reserve a slot.
+        """
+        with self._lock:
+            if snapshot != (self._windows(), tuple(self._bookings.values())):
+                raise PermissionError("Standing visits changed. Review the next round again.")
+            return enqueue()
+
     def _windows(self) -> tuple[Segment, ...]:
         return tuple(self._remaining[day] for day in sorted(self._remaining))
 

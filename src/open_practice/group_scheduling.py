@@ -507,6 +507,53 @@ class GroupSchedule:
             self._needs.update(staged)
             return self._visible(actor, site)
 
+    def request_follow_up(
+        self, actor: str, site: str, need: Need, *, service_start: datetime, authorize: Callable[[], bool],
+        min_days: int = 1, current: Callable[[], bool] | None = None,
+    ) -> Need:
+        """Request one dated visit without reserving a calendar slot.
+
+        The trusted adapter supplies the source reference and clinician check.
+        For a timed visit, current must verify both clinician authority and the
+        entire interval in the active admission. Callbacks must not re-enter.
+        """
+        _references(actor, site)
+        if type(min_days) is not int or min_days < 1:
+            raise ValueError("Choose positive whole days for visit spacing.")
+        if type(need) is not Need or need.day is None or need.minutes is None:
+            raise ValueError("A follow-up requires a date and a known visit duration.")
+        if self._service_start is None or not isinstance(service_start, datetime):
+            raise PermissionError("An active service period is required for a follow-up.")
+        scope = site, service_start, need.patient
+        key = (*scope, need.reference, need.day)
+        staged = {key: need}
+        with self._lock:
+            self._check_demand(actor, site, staged)
+            if not callable(authorize) or authorize() is not True:
+                raise PermissionError("Clinician access is required for a follow-up.")
+            # The clinician lookup may outlive either the admission or scheduling grant.
+            self._check_demand(actor, site, staged)
+            existing = self._needs.get(key)
+            if existing != need:
+                self._check_spacing(scope, need, min_days)
+            # A timed adapter supplies a combined final check instead of repeating
+            # the clinician lookup. No start-only roster read may follow it.
+            if current is None and authorize() is not True:
+                raise PermissionError("Review the clinician and resident service period.")
+            self._check_demand(actor, site, staged)
+            if current is not None and current() is not True:
+                raise PermissionError("Review the proposed visit and current service period.")
+            return self._needs.setdefault(key, need)
+
+    def _check_spacing(self, scope, need: Need, min_days: int) -> None:
+        for identity, prior in self._needs.items():
+            if identity[:3] != scope:
+                continue
+            if prior.reference == need.reference:
+                raise ValueError("This visit already has a follow-up request.")
+            if prior.day is not None and abs((prior.day - need.day).days) < min_days:
+                raise ValueError("Another dated request is too close to this visit.")
+
     def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment]) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 

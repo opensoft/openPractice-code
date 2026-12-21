@@ -19,10 +19,11 @@ from .roster import FacilityRoster
 
 _STALE = "Refresh the confirmed visit list."
 _EDITABLE = ("waiting", "skipped")
+_OUTCOMES = ("seen", "queued", "rebooked", "held")
 
 
 def _public_progress(value: str) -> str:
-    if type(value) is not str or value not in (*_EDITABLE, "in_contact", "seen", "wrapped", "queued"):
+    if type(value) is not str or value not in (*_EDITABLE, "in_contact", "wrapped", *_OUTCOMES):
         raise PermissionError(_STALE)
     return "seen" if value == "wrapped" else value
 
@@ -109,7 +110,7 @@ class VisitReadiness:
         refresh, prior, progress = self._visible(session, selection)
         with self._lock:
             self._recheck(session, selection, refresh, prior, progress)
-            return {visit: stage for visit, stage in progress.items() if stage in ("seen", "queued")}
+            return {visit: stage for visit, stage in progress.items() if stage in _OUTCOMES}
 
     def set_ready(self, session: PortalSession, selection: str, token: str, ready: bool) -> None:
         if type(ready) is not bool or type(token) is not str:

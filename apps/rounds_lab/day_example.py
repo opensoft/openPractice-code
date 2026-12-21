@@ -9,6 +9,7 @@ from open_practice.round_arrival import forecast
 from open_practice.round_dispatch import RoundDispatch
 from cover_example import OPTIONS
 from onsite_example import OnSite, minute
+from rebook_example import Rebooking
 from published_example import SITE
 
 STAFF_DAY = "round-departures"
@@ -37,6 +38,7 @@ class RoundDay:
         self.clinician = clinician
         self.onsite = None
         self.readiness = VisitReadiness(lab.store, lab.roster, self._visits, progress=self.progress)
+        self.rebooking = Rebooking(self)
         self.dispatch = RoundDispatch(self.rounds.practice, SITE, authorize=self.authorized)
         self._review = None
         self._actions = {}
@@ -84,7 +86,8 @@ class RoundDay:
                 yield Run(slot, outbound[slot.provider], assigned)
 
     def progress(self, visit):
-        return self.onsite.progress(visit) if self.onsite else "waiting"
+        status = self.onsite.progress(visit) if self.onsite else "waiting"
+        return self.rebooking.outcome(visit) if status == "queued" else status
 
     def authorized(self, actor, practice, site, segment):
         # The dispatch log calls this under its lock. Only read the booking plan.
@@ -119,6 +122,7 @@ class RoundDay:
         grant = self._access(staff)
         if not self.can_open(grant) or self._access(staff) != grant:
             raise PermissionError
+        self.rebooking.cancel()
         self.lab.page = STAFF_DAY if staff else SITE_DAY
 
     def board(self, staff):
@@ -178,14 +182,25 @@ class RoundDay:
         staff = self.lab.page == STAFF_DAY
         grant = self._access(staff)
         if action == "back":
+            self.rebooking.cancel()
             self.lab.page = "standing" if staff else "calendar"
-        elif staff and self.onsite and action.startswith("onsite-"):
+        elif not staff:
+            self._facility_action(action, grant)
+        elif self.onsite and action.startswith("onsite-"):
             if grant != self.clinician or not self._review:
                 raise PermissionError
             self.onsite.act(action, fields)
-        elif staff and action in self._actions:
+        elif action in self._actions:
             self._record_trip(grant, action)
-        elif not staff and action.startswith(("ready-", "unavailable-")) and self.can_open(grant):
+        else:
+            raise PermissionError
+
+    def _facility_action(self, action, grant):
+        if not self.can_open(grant):
+            raise PermissionError
+        if action.startswith("rebook-"):
+            self.rebooking.act(action, grant)
+        elif action.startswith(("ready-", "unavailable-")):
             verb, _, token = action.partition("-")
             self.readiness.set_ready(self.lab.session, self.lab.selection, token, verb == "ready")
         else:

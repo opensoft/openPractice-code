@@ -1,4 +1,5 @@
 from datetime import timedelta
+import json
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -23,6 +24,10 @@ class MoveWeeklyTests(TestCase):
 
     def form(self):
         return RosterForm(self.site, self.ui.session, "N1")
+
+    def labels(self):
+        sections = json.loads(self.ui.render())["sections"]
+        return {action["label"] for section in sections for action in section["actions"]}
 
     def test_one_move_survives_restart_and_preserves_siblings(self):
         prior = demand(self.site)
@@ -66,6 +71,9 @@ class MoveWeeklyTests(TestCase):
         with self.assertRaises(Held):
             self.ui.move_request(form, row)
         self.assertIn(row, self.form().weekly)
+        page = self.labels()
+        self.assertNotIn(row.move_label(), page)
+        self.assertIn(row.withdrawal_label(), page)
 
     def test_destination_conflict_preserves_both_pending_records(self):
         form = self.form()
@@ -77,6 +85,7 @@ class MoveWeeklyTests(TestCase):
         with self.assertRaises(Held):
             self.ui.move_request(form, row)
         self.assertEqual(len(self.form().weekly), 7)
+        self.assertNotIn(row.move_label(), self.labels())
         with self.site.connection() as db:
             self.assertFalse(db.execute("SELECT 1 FROM weekly_request_moves").fetchone())
 

@@ -1,7 +1,7 @@
 """Dated demand for review in the synthetic host. No provider time is reserved."""
 
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from secrets import token_urlsafe
 import sqlite3
@@ -33,6 +33,7 @@ class Occurrence:
     day: date
     minutes: int
     revision: str = field(repr=False)
+    can_move: bool = field(default=False, repr=False, compare=False)
 
     def alternate(self):
         require(self.day.weekday() in (0, 4))
@@ -207,7 +208,16 @@ class DemoRequests(FacilityRequests):
         session.require(selection, "coordinate")
         periods = self._periods(grant, self.roster.residents(session, selection))
         rows = self._pending((grant.practice, grant.subject, grant.site), periods)
-        visible = tuple(row for row in rows
+        existing = {(row.resident, row.day) for row in rows}
+        now = self.roster._clock()
+
+        def can_move(row):
+            target = row.alternate()
+            return ((row.resident, target) not in existing
+                    and datetime.combine(min(row.day, target), time(9), timezone.utc) >= now
+                    and _covered(periods[row.resident], target, row.minutes, grant.expires_at))
+
+        visible = tuple(replace(row, can_move=can_move(row)) for row in rows
                         if _covered(periods[row.resident], row.day, row.minutes, grant.expires_at))
         self._check(session, selection, grant, periods)
         session.require(selection, "coordinate")

@@ -20,6 +20,19 @@ def _fingerprint(value):
     return sha256(json.dumps(value, sort_keys=True, default=datetime.isoformat).encode()).hexdigest()
 
 
+@dataclass(frozen=True, repr=False)
+class ReturnTrip:
+    """Host-verified destination and measured drive on the round's local date."""
+    destination: str
+    period: str
+    departed: int
+    arrived: int
+
+    def __post_init__(self):
+        _references(self.destination, self.period)
+        _interval(self.departed, self.arrived)
+
+
 @dataclass(frozen=True)
 class RoundEvents:
     practice: str
@@ -42,18 +55,19 @@ class RoundEvents:
             raise ValueError("Review ambiguous or missing local times.")
         return start.astimezone(timezone.utc)
 
-    def _sample(self, occurrence, key, start, end, *, plan=None):
+    def _sample(self, occurrence, key, start, end, *, plan=None, leg=None):
         _interval(start, end)
         actual = self._instant(start), self._instant(end)
         if actual[1] - actual[0] != timedelta(minutes=end - start):
             raise ValueError("Review a clock change during the measurement.")
-        ref = _fingerprint([occurrence, key[0], plan.reference if plan else None])
+        ref = _fingerprint([occurrence, leg or key[0], plan.reference if plan else None])
         return Observation(ref, key, *actual, provider=self.segment.provider, approved=True,
                            planned_start=self._instant(plan.start) if plan else None,
                            planned_end=self._instant(plan.end) if plan else None)
 
-    def record(self, store, actor, dispatch, session, *, bookings, contacts, visit_types, setup):
-        """Record one approved closeout atomically, including measured setup only."""
+    def record(self, store, actor, dispatch, session, *, bookings, contacts, visit_types, setup,
+               return_trip: ReturnTrip | None = None):
+        """Record one approved closeout. Leave gaps and any unmeasured return unallocated."""
         store._check(actor, self.practice, "record")
         store._check(actor, self.practice, "approve")
         scope = actor, self.practice, self.site, self.segment
@@ -85,6 +99,14 @@ class RoundEvents:
                 raise ValueError("Review contact beyond the service or access deadline.")
             key = ("contact", residents[contact.reference], visit_types[contact.reference])
             samples.append(self._sample(occurrence, key, contact.start, contact.end, plan=plans[contact.reference]))
+
+        if return_trip is not None:
+            finished = contacts[-1].end if contacts else setup[1]
+            if (type(return_trip) is not ReturnTrip or return_trip.destination == self.site
+                    or return_trip.departed < finished):
+                raise ValueError("Supply a distinct destination and a return after the last measured work.")
+            key = ("travel", self.site, return_trip.destination, return_trip.period)
+            samples.append(self._sample(occurrence, key, return_trip.departed, return_trip.arrived, leg="return"))
 
         def recheck():
             if sources() != (trip, visits):

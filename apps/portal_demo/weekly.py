@@ -62,19 +62,19 @@ def planner_page(ui, planner):
     elif history:
         content += '<p role="status">Requests or estimates changed. Run Rebalance to see a current comparison.</p>'
     content += ('<h2>Review prior rounds</h2><p>Confirm three fictional closeouts at a site to learn its '
-                'visit, inbound drive and setup times. Each prior round included all four residents. '
-                'Unmeasured return travel keeps its original estimate.</p><div class="grid">')
+                'visit, setup and drive times in each direction. Each prior round included all four residents.</p><div class="grid">')
     for site, name in SITES.items():
         index = planner.recorded(site)
         contact = next(v.minutes for v in data.visits if v.site == site)
         content += (f'<section><small>{index} of 3 reviewed</small><h3>{name}</h3>'
                     f'<b>Forecast · {contact} min per resident</b>'
-                    f'<p>{data.travel["office", site]} min drive in · {data.overhead[site]} min setup</p>')
+                    f'<p>{data.travel["office", site]} min drive in · {data.overhead[site]} min setup · '
+                    f'{data.travel[site, "office"]} min drive back</p>')
         if index < len(TRIPS):
-            drive, setup, minutes = TRIPS[index]
+            drive, setup, minutes, back = TRIPS[index]
             day = date_of(site, index).strftime("%b %-d")
             content += (f'<article>Actuals · {day}, 2026<div>{minutes} min each · {drive} min drive in · '
-                        f'{setup} min setup</div></article>')
+                        f'{setup} min setup · {back} min drive back</div></article>')
             content += ui.button("Confirm " + name + " closeout", lambda s=site, i=index: record(s, i), "light")
         else:
             content += '<small>Forecast updated from history</small>'

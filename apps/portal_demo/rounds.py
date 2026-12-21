@@ -8,7 +8,7 @@ from open_practice.group_scheduling import Segment
 from open_practice.rebalance import RebalanceReview, WeekInputs
 from open_practice.reviewed_timings import ReviewedTimings
 from open_practice.round_dispatch import RoundDispatch
-from open_practice.round_events import RoundEvents, WeeklyRebalance
+from open_practice.round_events import ReturnTrip, RoundEvents, WeeklyRebalance
 from open_practice.round_queue import QueueVisit, Slot
 from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rounds_simulator import Block, Visit
@@ -18,7 +18,7 @@ from practice import NOW, PRACTICE, ROSTERS, SITES, require, select_role, select
 STAFF = "planner"
 PROVIDER = "Dr. Choi"
 WEEK = NOW.date()
-TRIPS = ((12, 8, 22), (13, 9, 23), (11, 7, 21))
+TRIPS = ((12, 8, 22, 18), (13, 9, 23, 19), (11, 7, 21, 17))
 
 
 def request(practice, session, site, refs):
@@ -87,7 +87,7 @@ class Planner:
 
     def closeout(self, site, index):
         require(0 <= index < len(TRIPS) and index == self.recorded(site))
-        drive, setup, minutes = TRIPS[index]
+        drive, setup, minutes, back = TRIPS[index]
         segment = Segment(date_of(site, index), PROVIDER, 60, confirmed=True, start=540)
         stream = RoundEvents(PRACTICE, site, segment, "UTC", "office", "morning")
         residents = ROSTERS[site]
@@ -112,7 +112,9 @@ class Planner:
             contacts.append(Slot(ref, 540+i*minutes, 540+(i+1)*minutes))
             types[ref] = "follow-up"
         work.close(STAFF, owner="team", missed={})
+        depart = contacts[-1].end + 5  # The gap before departure is not a drive measurement.
         return stream.record(self.store, STAFF, trip, work, bookings=tuple(bookings),
+                             return_trip=ReturnTrip("office", "morning", depart, depart + back),
                              contacts=tuple(contacts), visit_types=types, setup=(540-setup, 540))
 
     def history(self):

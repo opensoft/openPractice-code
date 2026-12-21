@@ -91,7 +91,10 @@ class FacilityRequests:
             raise ValueError("Select distinct residents.")
         _references(*residents)
         periods = self._periods(grant, residents)
-        needs = tuple(self.resolve(period) for period in periods.values())
+        needs = []
+        for resident, period in periods.items():
+            self._check(session, selection, grant, {resident: period})
+            needs.append(self.resolve(period))
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
@@ -108,10 +111,15 @@ class FacilityRequests:
         periods = self._periods(grant, residents)
         scope = grant.practice, grant.subject, grant.site
         with closing(sqlite3.connect(self.database)) as db:
-            rows = db.execute("SELECT id,resident,admission,reference,minutes FROM facility_requests "
-                              "WHERE practice=? AND organization=? AND site=? ORDER BY rowid", scope)
+            db.execute("BEGIN")
+            rows = []
+            # Each lookup uses the unique index through admission. Sort only active
+            # requests, preserving submission order even for a reordered roster.
+            for resident, period in periods.items():
+                rows.extend(db.execute("SELECT rowid,id,resident,reference,minutes FROM facility_requests "
+                                       "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?",
+                                       (*scope, resident, period.start.isoformat())))
             requests = tuple(Request(ref, Need(patient, series, minutes))
-                             for ref, patient, start, series, minutes in rows
-                             if patient in periods and periods[patient].start.isoformat() == start)
+                             for _, ref, patient, series, minutes in sorted(rows))
         self._check(session, selection, grant, periods)
         return Demand(requests)

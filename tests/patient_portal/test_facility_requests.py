@@ -81,6 +81,28 @@ class FacilityRequestsTests(TestCase):
             self.queue.submit(*self.shift, self.people)
         self.assertFalse(self.queue.current(*self.shift).requests)
 
+    def test_discharge_in_first_lookup_stops_before_reading_second_resident(self):
+        seen = []
+
+        def lookup(period):
+            seen.append(period.resident)
+            self.now += timedelta(hours=1)
+            self.roster.discharge("leave", self.periods[1], at=self.now)
+            return Need(period.resident, "review", 15)
+
+        self.queue.resolve = lookup
+        with self.assertRaises(PermissionError):
+            self.queue.submit(*self.shift, self.people)
+        self.assertEqual(seen, ["one"])
+        self.assertEqual(self.queue.current(*self.shift).requests, ())
+
+    def test_submission_order_survives_roster_order_and_discharge(self):
+        self.queue.submit(*self.shift, self.people[::-1])
+        self.now += timedelta(hours=1)
+        self.roster.discharge("leave", self.periods[1], at=self.now)
+        rows = self.open_queue().current(*self.shift).requests
+        self.assertEqual([row.need.patient for row in rows], ["three", "one"])
+
     def test_existing_request_minutes_feed_recurring_preview(self):
         self.queue.submit(*self.shift, self.people)
         day = self.now.date()

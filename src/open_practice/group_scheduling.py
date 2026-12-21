@@ -445,6 +445,26 @@ class GroupSchedule:
                 raise PermissionError("Cannot read this appointment.")
             return visit
 
+    def patient_appointments(self, actor: str, site: str, patient: str,
+                             references: Iterable[str]) -> tuple[Appointment, ...]:
+        """Read one patient's referenced visits together, including moves and cancellations."""
+        if isinstance(references, str):
+            raise ValueError("Provide a collection of appointment references.")
+        refs = tuple(references)
+        _references(actor, site, patient, *refs)
+        if len(set(refs)) != len(refs):
+            raise ValueError("Select each appointment once.")
+        with self._lock:
+            if self._authorize(actor, site, patient) is not True:
+                raise PermissionError("Cannot read these appointments.")
+            visits = []
+            for reference in refs:
+                visit = self._appointments.get(reference)
+                if visit is None or (visit.site, visit.patient) != (site, patient):
+                    raise PermissionError("Cannot read these appointments.")
+                visits.append(visit)
+            return tuple(visits)
+
     def cancel(self, actor: str, reference: str) -> Appointment:
         """Release only this individual slot and preserve the original visit."""
         _references(actor, reference)

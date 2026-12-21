@@ -1,6 +1,7 @@
 """Local exercise only. All people, access decisions and costs are fictional."""
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from itertools import pairwise
 from uuid import uuid4
 
 from billing_example import can_view_finance
@@ -267,7 +268,11 @@ class Lab:
         return tuple(n for n in self.requests(site) if n.day is None and n.provider is None)
 
     def routes(self, *, learned=None):
-        self.access("staff")
+        return self.route_preview(learned=learned)[0]
+
+    def route_preview(self, *, learned=None):
+        selection = self.selection
+        grant = self.access("staff")
         if learned is None:
             learned = self.use_history
         forecasts = self.estimates if learned else {}
@@ -287,8 +292,14 @@ class Lab:
         if forecasts:
             travel["home", "A"] = forecasts["drive"].minutes
             setup["A"] = forecasts["setup"].minutes
-        return sim.simulate(block, visits, travel, setup,
-                            required=tuple(SITES), baseline=("C", "B", "A"))
+        result = sim.simulate(block, visits, travel, setup,
+                              required=tuple(SITES), baseline=("C", "B", "A"))
+        if self.selection != selection or self.access("staff") != grant:
+            raise PermissionError
+        if result.best is None:
+            return result, ()
+        points = (block.start, *result.best.order, block.end)
+        return result, tuple((a, b, travel[a, b]) for a, b in pairwise(points))
 
     def open_account(self, role, site=None, tool=None):
         candidates = (g for g in self.session.my_accounts()
@@ -438,6 +449,8 @@ class Lab:
             self.page = "add"
         elif action == "family":
             self.open_account("patient")
+        elif action.startswith("next-"):
+            self._open_next_visit(action.removeprefix("next-"))
         elif action == "planner":
             self.open_account("staff")
         elif action in STAFF_TOOLS:
@@ -448,6 +461,14 @@ class Lab:
             self.open_account("facility", action[5:])
         else:
             raise PermissionError
+
+    def _open_next_visit(self, person):
+        for grant in self.session.my_accounts():
+            if grant.practice == PRACTICE and grant.subject == person and self.clinic.can_view(grant):
+                self.selection = self.session.switch(grant.id)
+                self.page = "next-visit"
+                return
+        raise PermissionError
 
     def _intake(self, action, fields):
         if self.page == "add" and action == "register":
@@ -568,6 +589,7 @@ class Lab:
             try:
                 self.booked = self.schedule.confirm(self.actor, reviewed, uuid4().hex)
                 self.booking_grants = self.preview
+                self.clinic.remember(self.booked, self.booking_grants)
             except ValueError:
                 self.options = ()
                 self.page = "family"

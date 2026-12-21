@@ -144,6 +144,16 @@ After confirming a family visit, switch to **Plan rounds** or **Willow Court** w
 
 This shortcut shows only the most recently confirmed group in the current exercise. It omits cancelled appointments and requires the original scheduling grants to remain active. A new grant does not restore the earlier confirmation. Signing out clears the exercise.
 
+## Check one person’s next appointment
+
+In **My Accounts**, choose **Next visit for Nia**. Before booking, check the empty state. Book Nia for January 4 and move her to the following Monday. Then book a sibling separately. Return to Nia’s next visit to see her new clinic time, even though the sibling has the latest booking.
+
+The clinic lists appointments booked in this exercise under the same active patient grant. It requires both view and scheduling permission. The fixture uses UTC. Appointments whose start time has passed and cancelled visits drop out. No other family member’s appointments appear here.
+
+## Inspect the drive between stops
+
+In **Plan rounds**, check the four drives from home to Willow Court, Oak Terrace, Pine House and back to the office. They take 10, 10, 10 and 15 minutes. Under **Compare estimates**, choose **Use reviewed times**. The first leg now takes 15 minutes and the total rises to 50. Changing either endpoint recomputes the route. The staff preview uses generic endpoint labels and shows no residential address.
+
 ## Prepare a family visit and review access
 
 - In **My Accounts**, open **Caregiver access**. The sample reviewer can compare two independently verified representatives for one child. The first has scheduling permission for one day and the second can view balances for two days. Prepare the first caregiver’s summary, revoke scheduling access or advance one day, then check the summary. The other caregiver keeps their separate permission. The example clock is isolated.

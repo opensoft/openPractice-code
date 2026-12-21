@@ -123,6 +123,20 @@ class VisitReadinessTests(TestCase):
         with self.assertRaises(PermissionError):
             self.update(entry, True)
 
+    def test_rebooked_and_held_are_terminal_outcomes_without_readiness_edits(self):
+        for terminal in ("rebooked", "held"):
+            stage = "waiting"
+            self.service = VisitReadiness(self.store, self.roster, self.read, progress=lambda _: stage)
+            earlier, = self.entries()
+            stage = terminal
+            with self.assertRaises(PermissionError):
+                self.update(earlier, True)
+            current, = self.entries()
+            self.assertEqual(current.progress, terminal)
+            self.assertIsNone(current.token)
+            self.assertIsNone(current.ready)
+            self.assertEqual(self.service.outcomes(self.session, self.selection), {self.visit: terminal})
+
     def test_outcomes_reject_changed_confirmation_and_selection_during_progress(self):
         def progress(visit):
             change()

@@ -274,6 +274,35 @@ class FamilyTests(TestCase):
             "parent", "west", (FAMILY[2],), earliest=590, latest=610, step=10,
         ), ())
 
+    def test_patient_snapshot_requires_one_patient_site_and_current_permission(self):
+        _, booked = self.booked_family()
+        read = self.schedule.patient_appointments
+        first, second = booked[0].reference, booked[1].reference
+        self.assertEqual(read("parent", "office", "mother", [first]), (booked[0],))
+        for refs in ([first, second], ["missing"]):
+            with self.assertRaises(PermissionError):
+                read("parent", "office", "mother", refs)
+        with self.assertRaises(PermissionError):
+            read("parent", "west", "child2", [booked[2].reference])
+        for refs in (first, [first, first], [""]):
+            with self.assertRaises(ValueError):
+                read("parent", "office", "mother", refs)
+        self.grants.remove(("parent", "office", "mother"))
+        with self.assertRaises(PermissionError):
+            read("parent", "office", "mother", [first])
+
+    def test_snapshot_includes_cancellation_while_collecting_references(self):
+        early, = self.schedule.confirm("parent", self.choices(FAMILY[:1])[0], "early")
+        late, = self.schedule.confirm("parent", self.choices(FAMILY[:1])[0], "late")
+
+        def selected():
+            yield early.reference
+            self.schedule.cancel("parent", early.reference)
+            yield late.reference
+
+        visits = self.schedule.patient_appointments("parent", "office", "mother", selected())
+        self.assertEqual(visits, (replace(early, cancelled=True), late))
+
     def test_cancellation_is_independent_and_retry_does_not_restore_it(self):
         block, = self.choices()
         visits = self.schedule.confirm("parent", block, "book")

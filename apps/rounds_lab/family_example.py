@@ -51,11 +51,10 @@ class Clinic:
         grant = lab.access("patient", "view")
         if not self.can_view(grant):
             raise PermissionError
+        visits = lab.schedule.patient_appointments(
+            lab.actor, CLINIC, grant.subject, self._references.get(grant, ()))
         upcoming = []
-        for reference in self._references.get(grant, ()):
-            visit = lab.schedule.current_appointment(lab.actor, reference)
-            if visit.patient != grant.subject or visit.site != CLINIC:
-                raise PermissionError
+        for visit in visits:
             start = datetime.combine(visit.day, time.min, timezone.utc) + timedelta(minutes=visit.start)
             if not visit.cancelled and start >= lab.now:
                 upcoming.append(visit)

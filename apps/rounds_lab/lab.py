@@ -271,7 +271,8 @@ class Lab:
         return self.route_preview(learned=learned)[0]
 
     def route_preview(self, *, learned=None):
-        self.access("staff")
+        selection = self.selection
+        grant = self.access("staff")
         if learned is None:
             learned = self.use_history
         forecasts = self.estimates if learned else {}
@@ -293,6 +294,8 @@ class Lab:
             setup["A"] = forecasts["setup"].minutes
         result = sim.simulate(block, visits, travel, setup,
                               required=tuple(SITES), baseline=("C", "B", "A"))
+        if self.selection != selection or self.access("staff") != grant:
+            raise PermissionError
         if result.best is None:
             return result, ()
         points = (block.start, *result.best.order, block.end)

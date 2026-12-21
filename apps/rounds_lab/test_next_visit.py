@@ -4,7 +4,7 @@ from itertools import product
 from unittest import TestCase
 from unittest.mock import patch
 
-from lab import Lab, NEXT_DAY, PRACTICE, SITES, TRAVEL
+from lab import Lab, NEXT_DAY, PRACTICE, SITES, TRAVEL, sim
 from open_practice.patient_portal.accounts import Member
 from test_family_clinic import AFTERNOON, FAMILY, FIRST
 from views import document
@@ -90,14 +90,14 @@ class NextVisitTests(TestCase):
         self.book(["nia"])
         self.switch(NEXT_NIA)
         old = self.lab.access("patient")
-        read = self.lab.schedule.current_appointment
+        read = self.lab.schedule.patient_appointments
 
-        def withdraw(actor, reference):
-            result = read(actor, reference)
+        def withdraw(*args):
+            result = read(*args)
             self.lab.store.revoke(old.id)
             return result
 
-        with patch.object(self.lab.schedule, "current_appointment", withdraw), self.assertRaises(PermissionError):
+        with patch.object(self.lab.schedule, "patient_appointments", withdraw), self.assertRaises(PermissionError):
             self.page()
         self.act("accounts")
         self.assertNotIn(NIA_BUTTON, self.page())
@@ -108,6 +108,20 @@ class NextVisitTests(TestCase):
         self.act(NEXT_NIA)
         self.assertIn(EMPTY, self.page())
 
+    def test_cancellation_before_calendar_snapshot_shows_the_later_visit(self):
+        self.act("review")
+        early, = self.book(["nia"])
+        self.book(["nia"], **AFTERNOON)
+        self.switch(NEXT_NIA)
+        read = self.lab.schedule.patient_appointments
+
+        def cancel_before_read(*args):
+            self.lab.schedule.cancel(self.lab.actor, early.reference)
+            return read(*args)
+
+        with patch.object(self.lab.schedule, "patient_appointments", cancel_before_read):
+            self.assertIn("Dr. Lee", self.page())
+
     def test_both_patient_permissions_are_required(self):
         for ref, ops in (("nia", {"schedule"}), ("eli", {"view"})):
             self.lab.store.approve_patient(self.lab.pending[ref], ref, evidence=ref, operations=ops)
@@ -116,6 +130,33 @@ class NextVisitTests(TestCase):
         for action in (NEXT_NIA, "next-eli", "next-maya", "next-A1"):
             with self.assertRaises(PermissionError):
                 self.act(action)
+
+    def test_switch_during_calculation_withholds_the_route(self):
+        self.switch("planner")
+        simulate = sim.simulate
+
+        def change_role(*args, **kwargs):
+            result = simulate(*args, **kwargs)
+            self.switch(WILLOW)
+            return result
+
+        with patch.object(sim, "simulate", change_role), self.assertRaises(PermissionError):
+            self.lab.route_preview()
+
+    def test_withdrawal_during_calculation_withholds_even_an_infeasible_route(self):
+        self.switch("planner")
+        self.lab.minutes = 30
+        grant = self.lab.access("staff")
+        simulate = sim.simulate
+
+        def withdraw(*args, **kwargs):
+            result = simulate(*args, **kwargs)
+            self.assertIsNone(result.best)
+            self.lab.store.revoke(grant.id)
+            return result
+
+        with patch.object(sim, "simulate", withdraw), self.assertRaises(PermissionError):
+            self.lab.route_preview()
 
     def test_directed_drives_reconcile_with_accepted_estimates_and_trip_totals(self):
         self.switch("planner")

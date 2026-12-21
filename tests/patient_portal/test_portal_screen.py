@@ -227,6 +227,88 @@ class PortalScreenTests(TestCase):
             self.assertEqual([labels[ref] for ref, _ in pending], ["<Parent>", "A", "B", "C"])
             self.assertEqual([member.relationship for _, member in pending], ["self"] + ["dependent"] * 3)
 
+    def pending_family(self):
+        from synthetic_site import STAFF
+
+        web = self.editor()
+        for op in ("review_intake", "review_representation"):
+            self.registry.change("INSERT INTO grants VALUES(?, 'A','west',?)", STAFF, op)
+        page = self.family_post(web, "family_review")
+        for label in ("<First>", "Second"):
+            page = self.family_post(web, "family_add", label=label, relationship="dependent",
+                                    revision=self.revision(page))
+        submission = self.revision(page)
+        page = self.family_post(web, "family_register", revision=submission)
+        tokens = re.findall(r'name="revision" value="([0-9a-f]+)"', page.body)
+        self.assertEqual(len(tokens), 2)
+        self.assertIn("&lt;First&gt;", page.body)
+        self.assertNotIn("<First>", page.body)
+        with self.registry.command() as api:
+            receipts = [ref for ref, _ in self.access.pending(api, STAFF)]
+        for receipt in receipts:
+            self.assertNotIn(receipt, page.body)
+        return web, submission, tokens, receipts
+
+    def test_withdraw_individual_pending_registration_after_restart(self):
+        from open_practice.patient_portal.household_editor import review_labels
+        from synthetic_site import ALICE, BOB, STAFF, Site
+
+        web, submission, tokens, receipts = self.pending_family()
+        self.registry = Site(self.registry.path.parent, reopen=True)
+        self.context.identity = BOB
+        self.assertNotIn("Pending registrations", self.family_post(web, "home").body)
+        self.assertEqual(self.family_post(web, "family_withdraw", revision=tokens[0]).status, 403)
+        self.context.identity = ALICE
+        for fields in ({"csrf_token": ""}, {"guard": "other"}, {"patient": "a"}):
+            self.assertEqual(self.family_post(web, "family_withdraw", revision=tokens[0], **fields).status, 403)
+        for _ in range(2):
+            page = self.family_post(web, "family_withdraw", revision=tokens[0])
+            self.assertIn("Registration withdrawn.", page.body)
+            self.assertNotIn("&lt;First&gt;", page.body)
+            self.assertIn("Second", page.body)
+        replay = self.family_post(web, "family_register", revision=submission)
+        self.assertIn("No new request was created.", replay.body)
+        self.assertNotIn("&lt;First&gt;", replay.body)
+        self.assertIn("Second", replay.body)
+        with self.registry.command() as api:
+            self.assertEqual(review_labels(self.access, api, STAFF), {receipts[1]: "Second"})
+            self.assertEqual([ref for ref, _ in self.access.pending(api, STAFF)], receipts[1:])
+            self.assertEqual(api.sql("SELECT count(*) FROM audit WHERE outcome='withdrawn'").fetchone()[0], 1)
+            with self.assertRaises(Held):
+                self.access.match(api, STAFF, receipts[0], "a", evidence="old")
+        self.family_post(web, "family_withdraw", revision=tokens[1])
+        replay = self.family_post(web, "family_register", revision=submission)
+        self.assertIn("No new request was created.", replay.body)
+        self.assertNotIn("Pending registrations", replay.body)
+        self.assertEqual(self.registry.count("family_intake"), 2)
+
+    def test_pending_status_is_neutral_and_withdrawal_excludes_approval(self):
+        from synthetic_site import STAFF, START
+
+        web, _, tokens, receipts = self.pending_family()
+        before = self.family_post(web, "home").body
+        with self.registry.command() as api:
+            self.access.match(api, STAFF, receipts[0], "a", evidence="match")
+        self.assertEqual(self.family_post(web, "home").body, before)
+        self.assertNotIn("Alice Test", before)
+        self.assertEqual(self.family_post(web, "family_withdraw", revision=tokens[0]).status, 200)
+        with self.registry.command() as api, self.assertRaises(Held):
+            self.access.approve(api, STAFF, receipts[0], evidence="late", expires=START + 60, scheduling=True)
+        self.assertEqual(self.registry.count("family_access"), 0)
+
+    def test_stale_withdrawal_cannot_revoke_an_approved_registration(self):
+        from synthetic_site import STAFF, START
+
+        web, _, tokens, receipts = self.pending_family()
+        with self.registry.command() as api:
+            self.access.match(api, STAFF, receipts[0], "a", evidence="match")
+            self.access.approve(api, STAFF, receipts[0], evidence="grant", expires=START + 60, scheduling=True)
+        self.assertEqual(self.family_post(web, "family_withdraw", revision=tokens[0]).status, 403)
+        page = self.family_post(web, "home")
+        self.assertIn("Alice Test", page.body)
+        self.assertNotIn("&lt;First&gt;", page.body)
+        self.assertIn("Second", page.body)
+
     def test_editor_guards_cross_account_and_stale_edits(self):
         from synthetic_site import ALICE, BOB
 
@@ -344,7 +426,8 @@ class PortalScreenTests(TestCase):
         logout, controller = self.post_sign_out()
         web = self.load()
         self.binding(web, "patient")
-        controller.return_value.logout_link = '<a href="https://id.example.test/logout">Finish signing out of Keycloak</a>'
+        controller.return_value.logout_link = (
+            '<a href="https://id.example.test/logout">Finish signing out of Keycloak</a>')
         result = web.screen()
         logout.assert_called_once_with()
         self.assertEqual(result.status, 200)
@@ -356,8 +439,8 @@ class PortalScreenTests(TestCase):
         self.assertIn(controller.return_value.logout_link, result.body)
         self.assertNotIn("Open my record", result.body)
         self.assertNotIn("form-proof", result.body)
-        result.delete_cookie.assert_called_once_with(web.COOKIE, path="/", secure=True, httponly=True,
-                                                    samesite="Strict")
+        result.delete_cookie.assert_called_once_with(
+            web.COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
         self.save.assert_not_called()
         self.owner.record_response.assert_not_called()
 

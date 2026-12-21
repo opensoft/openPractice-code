@@ -46,6 +46,7 @@ class Practice:
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 self.seed(db)
             require(db.execute("PRAGMA user_version").fetchone()[0] == 1)
+            ACCESS.install(db)  # Apply additive intake columns to previously saved rehearsals.
         self.accounts = PortalAccounts(clock=lambda: NOW)
         self.roster = FacilityRoster(clock=lambda: NOW)
         self.booking = FamilyBooking(self.accounts, PRACTICE, OFFICE)
@@ -78,7 +79,6 @@ class Practice:
 
     def seed(self, db):
         db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
-        ACCESS.install(db)
         FamilyBooking.install(db)
         db.execute("CREATE TABLE logins (id TEXT PRIMARY KEY)")
         db.execute("INSERT INTO logins VALUES ('maya')")

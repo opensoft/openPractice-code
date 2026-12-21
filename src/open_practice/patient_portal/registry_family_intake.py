@@ -36,7 +36,10 @@ class RegistryIntake:
             )
         """)
         # Existing isolated sites only accepted registration requests.
-        if "purpose" not in {r[1] for r in db.execute("PRAGMA table_info(family_intake)")}:
+        columns = {r[1] for r in db.execute("PRAGMA table_info(family_intake)")}
+        if "withdrawn" not in columns:
+            db.execute("ALTER TABLE family_intake ADD COLUMN withdrawn INTEGER")
+        if "purpose" not in columns:
             db.execute("ALTER TABLE family_intake ADD COLUMN purpose TEXT NOT NULL DEFAULT 'register'")
         db.execute("CREATE INDEX IF NOT EXISTS family_intake_pending "
                    "ON family_intake(practice,office,submitted,submission,position) WHERE patient IS NULL")
@@ -81,7 +84,7 @@ class RegistryIntake:
         self._reviewer(api, staff)
         require(purpose in ("register", "link"))
         rows = api.sql("SELECT receipt,form FROM family_intake WHERE practice=? AND office=? "
-                       "AND patient IS NULL AND purpose=? ORDER BY submitted,submission,position",
+                       "AND patient IS NULL AND withdrawn IS NULL AND purpose=? ORDER BY submitted,submission,position",
                        self.practice, self.office, purpose)
         result = []
         for row in rows:
@@ -97,7 +100,7 @@ class RegistryIntake:
         _references(evidence)
         person = api.patient(patient)
         require((person["practice"], person["office"]) == (self.practice, self.office))
-        row = api.one("SELECT * FROM family_intake WHERE practice=? AND office=? AND receipt=?",
+        row = api.one("SELECT * FROM family_intake WHERE practice=? AND office=? AND receipt=? AND withdrawn IS NULL",
                       self.practice, self.office, receipt)
         proof = digest(evidence)
         require(proof != row["submission"])

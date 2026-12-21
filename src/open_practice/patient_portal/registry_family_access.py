@@ -78,7 +78,7 @@ class FamilyAccess(RegistryIntake):
         _references(receipt, evidence)
         require(type(scheduling) is bool and type(expires) is int and api.now < expires <= 253402300799)
         row = api.one("SELECT * FROM family_intake WHERE receipt=? AND practice=? AND office=? "
-                      "AND reviewed<=? AND receipt NOT IN (SELECT receipt FROM retired_matches)",
+                      "AND withdrawn IS NULL AND reviewed<=? AND receipt NOT IN (SELECT receipt FROM retired_matches)",
                       receipt, self.practice, self.office, api.now)
         person = api.patient(row["patient"])
         require((person["practice"], person["office"]) == (self.practice, self.office))

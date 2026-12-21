@@ -5,6 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from open_practice.group_scheduling import Segment
+from open_practice.round_dispatch import RoundDispatch
+from open_practice.round_events import RoundEvents, WeeklyRebalance
+from open_practice.round_queue import QueueVisit, Slot
+from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rebalance import RebalanceReview, WeekInputs
 from open_practice.reviewed_timings import ReviewedTimings
 from open_practice.rounds_simulator import Block, Visit
@@ -42,6 +47,88 @@ class ReviewedTimingTests(TestCase):
     def read(self, practice="practice", week=MONDAY):
         return self.store.week("planner", practice, week, self.inputs,
                                contacts={"v1": CONTACT}, period="morning")
+
+    def closed(self, day=0, *, authorize=lambda *args: True):
+        segment = Segment(START.date() + timedelta(days=day), "provider", 45, confirmed=True, start=570)
+        stream = RoundEvents("practice", "north", segment, "America/Denver", "office", "morning")
+        dispatch = RoundDispatch("practice", "north", authorize=authorize)
+        dispatch.depart("planner", segment, 540)
+        dispatch.arrive("planner", segment, 550)
+        visits = (RoundVisit("first", "resident"), RoundVisit("second", "missed"))
+        session = RoundsSession("practice", "north", visits, segment=segment, authorize=lambda *args: True)
+        session.start("planner", "first")
+        session.end("planner", "first")
+        session.skip("planner", "second")
+        session.close("planner", owner="team", missed={"second": "unavailable"})
+        inputs = dict(bookings=(QueueVisit("first", 570, 590, "seen", True),
+                                QueueVisit("second", 590, 610, "queued", False)),
+                      contacts=(Slot("first", 571, 597),), visit_types={"first": "follow-up"}, setup=(552, 561))
+        return stream, dispatch, session, inputs
+
+    def test_closed_provider_rounds_feed_weekly_review(self):
+        for day in range(3):
+            stream, dispatch, session, inputs = self.closed(day)
+            for _ in range(2):
+                summary = stream.record(self.store, "planner", dispatch, session, **inputs)
+                self.assertEqual((summary.contact_minutes, summary.returned_minutes), (26, 20))
+        self.store = self.open_store()
+        current = self.read()
+        self.assertEqual(current.timing_revision, 9)
+        self.assertEqual(current.visits[0].minutes, 26)
+        self.assertEqual(current.travel["office", "north"], 10)
+        self.assertEqual(current.travel["north", "office"], 15)
+        self.assertEqual(current.overhead["north"], 9)
+        board = RebalanceReview("practice", authorize=lambda a, p: (a, p) in self.allowed, read=self.read)
+        monday = datetime(2027, 1, 4, tzinfo=timezone.utc)
+        self.assertIsNone(WeeklyRebalance(board).tick("planner", monday))
+        job = WeeklyRebalance(board, enabled=True)
+        self.assertIsNone(job.tick("planner", monday - timedelta(minutes=1)))
+        proposal = job.tick("planner", monday)
+        self.assertEqual((proposal.trigger, proposal.status, proposal.timing_revision), ("weekly", "pending", 9))
+        self.assertEqual(job.tick("planner", monday), proposal)
+        self.assertEqual(board.propose("planner", MONDAY), proposal)
+        self.assertEqual(len(board.history("planner")), 1)
+        self.allowed.clear()
+        with self.assertRaises(PermissionError):
+            job.tick("planner", monday)
+
+    def test_changed_contact_cannot_rewrite_closeout(self):
+        stream, dispatch, session, inputs = self.closed()
+        stream.record(self.store, "planner", dispatch, session, **inputs)
+        inputs["contacts"] = (Slot("first", 571, 598),)
+        with self.assertRaises(ValueError):
+            stream.record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 3)
+
+    def test_no_partial_write_on_lost_dispatch_access(self):
+        calls = iter([True] * 5 + [False])
+        stream, dispatch, session, inputs = self.closed(authorize=lambda *args: next(calls))
+        with self.assertRaises(PermissionError):
+            stream.record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 0)
+        stream, dispatch, session, inputs = self.closed()
+        inputs["setup"] = (551, 561)
+        stream.record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 3)
+
+    def test_only_measured_and_matching_intervals_qualify(self):
+        stream, dispatch, session, inputs = self.closed()
+        for changes in [dict(setup=(549, 551)), dict(setup=(550, 572)), dict(contacts=()),
+                        dict(visit_types={"second": "standard"}), dict(bookings=inputs["bookings"][:1])]:
+            with self.assertRaises(ValueError):
+                stream.record(self.store, "planner", dispatch, session, **{**inputs, **changes})
+        with self.assertRaises(PermissionError):
+            replace(stream, site="south").record(self.store, "planner", dispatch, session, **inputs)
+        with self.assertRaises(PermissionError):
+            replace(stream, practice="other").record(self.store, "planner", dispatch, session, **inputs)
+        self.assertEqual(self.read().timing_revision, 0)
+
+    def test_clocks_with_missing_or_repeated_minutes_require_review(self):
+        stream, *_ = self.closed()
+        for day, minute in [(date(2027, 3, 14), 150), (date(2027, 11, 7), 90)]:
+            changed = replace(stream, segment=replace(stream.segment, day=day))
+            with self.assertRaises(ValueError):
+                changed._instant(minute)
 
     def test_restart_and_directional_routes_contact_and_setup(self):
         for i, (key, minutes) in enumerate([(CONTACT, 26), (DRIVE, 10), (SETUP, 9)]):

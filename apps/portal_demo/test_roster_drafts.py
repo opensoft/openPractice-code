@@ -97,6 +97,26 @@ class DraftTests(TestCase):
         self.assertNotIn("N1-2", demand(self.site))
         self.assertEqual(display(self.day)[1], {"N1-4"})
 
+    def test_review_changed_minutes_before_submitting_a_saved_or_direct_request(self):
+        actions, _ = display(self.day)
+        self.day.act(actions["Save draft"], ["N1-2"])
+        old, _ = display(self.day)
+        other = roster(self.site, "N2")
+        direct, _ = display(other)
+        planner = Planner(self.site, self.site.login("maya"))
+        for site in ("N1", "N2"):
+            for i in range(3):
+                planner.closeout(site, i)
+        self.day.act(old["Submit saved draft"], ["N1-2"])
+        other.act(direct["Add to rounds"], ["N2-2"])
+        for ui in (self.day, other):
+            self.assertIn("Estimates changed", ui.message)
+        self.assertEqual(len(demand(self.site)), 4)
+        actions, checked = display(self.day)
+        self.assertEqual(checked, {"N1-2"})
+        self.day.act(actions["Submit saved draft"], ["N1-2"])
+        self.assertIn("N1-2", demand(self.site))
+
     def test_learned_minutes_reach_the_persistent_request(self):
         planner = Planner(self.site, self.site.login("maya"))
         for i in range(3):

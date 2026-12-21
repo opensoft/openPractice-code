@@ -5,6 +5,7 @@ from datetime import timedelta
 import json
 
 from open_practice.group_scheduling import Segment
+from open_practice.patient_portal.facility_requests import DurationChanged
 from open_practice.rebalance import RebalanceReview, WeekInputs
 from open_practice.reviewed_timings import ReviewedTimings
 from open_practice.round_dispatch import RoundDispatch
@@ -208,11 +209,16 @@ class RosterForm:
             ui.message = "Draft saved for the next shift." if people else "Draft cleared."
             return
         require(people and not self.review)
-        if self.draft.residents:
-            if set(people) != set(self.draft.residents):
-                ui.message = "Save the changed selection before submitting."
-                return
-            self.queue.submit_draft(*args, revision=self.draft.revision)
-        else:
-            self.queue.submit(*args, people, empty_revision=self.draft.revision)
+        if self.draft.residents and set(people) != set(self.draft.residents):
+            ui.message = "Save the changed selection before submitting."
+            return
+        expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}
+        try:
+            if self.draft.residents:
+                self.queue.submit_draft(*args, revision=self.draft.revision, expected_minutes=expected)
+            else:
+                self.queue.submit(*args, people, empty_revision=self.draft.revision, expected_minutes=expected)
+        except DurationChanged:
+            ui.message = "Estimates changed. Review the current minutes before submitting."
+            return
         ui.message = "The practice can now see the selected residents in its rounds demand."

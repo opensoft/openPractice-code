@@ -121,20 +121,35 @@ class Practice:
         actor = IDP.actor(self.principal(who))
         with self.connection() as db:
             return {json.loads(r["form"])["ref"]: r for r in db.execute(
-                "SELECT i.form,i.receipt,i.patient,a.id FROM family_intake i "
-                "LEFT JOIN family_access a ON i.receipt=a.receipt WHERE i.actor=?", (actor,))}
+                "SELECT i.form,i.receipt,i.patient,a.id,i.actor FROM family_intake i "
+                "LEFT JOIN family_access a ON i.receipt=a.receipt WHERE i.actor=? AND i.practice=? "
+                "AND i.office=? AND i.purpose='register' AND i.withdrawn IS NULL", (actor, PRACTICE, OFFICE))}
+
+    def pending(self, who):
+        return {ref: row["receipt"] for ref, row in self.intake(who).items() if row["id"] is None}
 
     def available(self, who):
         current = self.intake(who)
         return [n.lower() for n in FAMILIES[who] if n.lower() not in current]
 
-    def register(self, who, session, refs):
+    def registration_revision(self, who):
+        actor = IDP.actor(self.principal(who))
+        with self.connection() as db:
+            return db.execute("SELECT count(*) FROM family_intake WHERE actor=? AND practice=? AND office=? "
+                              "AND withdrawn IS NOT NULL", (actor, PRACTICE, OFFICE)).fetchone()[0]
+
+    def register(self, who, session, refs, *, expected=None):
         refs = selected(refs, self.available(who))
         members = [Member(ref, "self" if ref == who else "dependent") for ref in refs]
         forms = family_forms(members, defaults=Answers(contact="contact-" + who, confirmed=True))
-        session.register_family(PRACTICE, "family-" + "-".join(refs), forms)
+        actor = IDP.actor(self.principal(who))
+        require(session._actor == actor)
+        # Submitting again after withdrawal is a fresh request, never a replay.
+        prior = self.registration_revision(who)
+        require(expected is None or expected == prior)
+        session.register_family(PRACTICE, f"family-{prior}-" + "-".join(refs), forms)
 
-    def simulate_review(self, who, stage, refs):
+    def simulate_review(self, who, stage, refs, *, expected=None):
         # Separate synthetic registry and representation staff. The portal identity
         # never supplies an actor, patient ID, grant, receipt or evidence string.
         rows = self.intake(who)
@@ -143,10 +158,16 @@ class Practice:
         with self.command() as api:
             for ref in selected(refs, pending):
                 receipt = rows[ref]["receipt"]
+                require(expected is None or expected.get(ref) == receipt)
                 if stage == "match":
-                    api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
-                            ref, PRACTICE, OFFICE, NAMES[ref])
-                    ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + ref)
+                    # Reuse a fixture only when this household previously withdrew its matching intake.
+                    previous = api.sql("SELECT 1 FROM family_intake WHERE actor=? AND practice=? AND office=? "
+                                       "AND patient=? AND withdrawn IS NOT NULL AND purpose='register'",
+                                       rows[ref]["actor"], PRACTICE, OFFICE, ref).fetchone()
+                    if not previous:
+                        api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
+                                ref, PRACTICE, OFFICE, NAMES[ref])
+                    ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + receipt)
                 else:
                     require(stage == "approve")
                     ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,

@@ -432,6 +432,33 @@ class DeskBooking(TestCase):
             self.schedule.verify(self.patient, self.visit)
         self.db.appointment.assert_called_once_with("thread")
 
+    def test_family_chain_uses_desk_capacity_lifecycle_and_publication_identity(self):
+        from open_practice.group_scheduling import Visit
+        from open_practice.patient_portal.registry_family_booking import _chains
+
+        self.schedule.publications["other"] = self.schedule.publications["s"]
+        first = dict(self.offer, revision=1)
+        later = dict(first, id="other", starts=first["ends"], ends=first["ends"] + 900)
+        portal = Mock(spec=Portal, schedule=self.schedule)
+        portal._published.return_value = [first, later]
+        portal._booking_choices_for.side_effect = lambda p, v: Portal._booking_choices_for(portal, p, v)
+        people = ("alice", "bob")
+        inputs = (portal, tuple(Visit(p, 15) for p in people), [dict(self.patient, id=p) for p in people],
+                  [SimpleNamespace(subject=p, id="grant-" + p) for p in people], 10)
+        result, = _chains(*inputs)
+        self.assertEqual([c.slot for c in result.choices], ["s", "other"])
+        self.api.db.get_values.return_value = [self.row]
+        self.assertEqual(_chains(*inputs), ())
+        self.api.db.get_values.return_value = []
+        self.activity.side_effect = lambda practice, patient, *a, **k: patient == "alice"
+        self.assertEqual(_chains(*inputs), ())
+        self.activity.side_effect = None
+        self.schedule.publications["other"] = owner.Publication("second", "clinic", "in-person")
+        self.providers.side_effect = lambda practice, selected="person": [
+            {"provider_id": selected, "label": "Example Clinician", "raw_label": "Example Clinician"}]
+        self.assertEqual(len(portal._booking_choices_for(self.patient, ())[""]), 2)
+        self.assertEqual(_chains(*inputs), ())
+
     def test_capacity_list_batches_days_and_rechecks_under_write_lock(self):
         self.schedule.publications["other"] = self.schedule.publications["s"]
         later = dict(self.offer, id="other", starts=self.offer["starts"] + 900, ends=self.offer["ends"] + 900)

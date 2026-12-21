@@ -533,7 +533,10 @@ class Portal:
 
     def booking_choices(self, epoch, visits):
         """Project new bookings and all eligible moves together. Never reuse this read for a write."""
-        p = self.bound(epoch)
+        return self._booking_choices_for(self.bound(epoch), visits)
+
+    def _booking_choices_for(self, p, visits):
+        """Internal projection for an already authorized, current registry patient."""
         targets = {"": None}
         for visit in visits:
             if (visit["eligible"] and visit["state"] == "confirmed" and visit["enabled"]

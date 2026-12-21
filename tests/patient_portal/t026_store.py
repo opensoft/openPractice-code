@@ -27,6 +27,9 @@ CREATE TABLE t026_clinicians(practice VARCHAR(150), clinician VARCHAR(150), enab
  designated BIGINT, PRIMARY KEY(practice,clinician));
 CREATE TABLE t026_commands(patient VARCHAR(150), nonce VARCHAR(150), action TEXT, outcome VARCHAR(150),
  visit VARCHAR(150), PRIMARY KEY(patient,nonce));
+CREATE TABLE t026_family_bookings(practice VARCHAR(150) NOT NULL, actor VARCHAR(64) NOT NULL,
+ request VARCHAR(64) NOT NULL, intent VARCHAR(64) NOT NULL, group_id VARCHAR(150) NOT NULL UNIQUE,
+ visits TEXT NOT NULL, PRIMARY KEY(practice,actor,request));
 CREATE TABLE t026_history(visit VARCHAR(150), prior_slot VARCHAR(150), next_slot VARCHAR(150), at BIGINT);
 CREATE TABLE t026_cancellations(visit VARCHAR(150) PRIMARY KEY, actor VARCHAR(150), at BIGINT,
  reason VARCHAR(150), disposition VARCHAR(150));
@@ -233,7 +236,7 @@ class Connection:
             if self.execute("SELECT 1 FROM acknowledgments WHERE visit=? AND version=?", args[:2]).fetchone():
                 return Result((), 0)
             statement = "INSERT INTO acknowledgments VALUES(?,?,?,?)"
-        sql, count = re.subn(r"\b(FROM|JOIN|INTO|UPDATE) ([a-z]+)\b", table, statement)
+        sql, count = re.subn(r"\b(FROM|JOIN|INTO|UPDATE) ([a-z_]+)\b", table, statement)
         if not count or sql.count("?") != len(args):
             raise ValueError("Unexpected fixture SQL")
         # Use the current state under the practice lock, including requests

@@ -1,0 +1,81 @@
+"""Check the compiled Flutter web client with an ephemeral synthetic practice."""
+
+from argparse import ArgumentParser
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+from playwright.sync_api import expect, sync_playwright
+
+from server import serve
+
+HOME = "My Accounts"
+MAYA = "Sign in as Maya"
+WILLOW = "Willow Court"
+PLAN = "Plan rounds"
+
+
+def click(page, label):
+    button = page.get_by_role("button", name=label, exact=True).first
+    expect(button).to_be_visible(timeout=30000)
+    button.click()
+
+
+def verify(page, url):
+    page.goto(url)
+    click(page, MAYA)
+    click(page, "Add Login")
+    click(page, "Register selected")
+    click(page, "Simulate registry match")
+    click(page, "Simulate practice approval")
+    click(page, "Schedule family")
+    click(page, "Find appointments")
+    click(page, "Confirm appointments")
+    expect(page.get_by_role("heading", name="Confirmed appointments")).to_be_visible()
+    click(page, WILLOW)
+    page.get_by_role("checkbox", name="Resident N1-2").click()
+    click(page, "Add to rounds")
+    expect(page.get_by_role("heading", name="Requested · 30 patient minutes")).to_be_visible()
+    click(page, HOME)
+    click(page, PLAN)
+    expect(page.get_by_role("heading", name="5 requests · 75 patient minutes")).to_be_visible()
+    for i in range(3):
+        click(page, "Confirm Willow Court closeout")
+        expect(page.get_by_text(f"{i + 1} of 3 reviewed", exact=False).first).to_be_visible()
+    expect(page.get_by_role("heading", name="5 requests · 89 patient minutes")).to_be_visible()
+    click(page, "Rebalance week")
+    click(page, "Approve proposal")
+    expect(page.get_by_role("heading", name="Weekly proposal · Approved")).to_be_visible()
+    click(page, "Sign out")
+    click(page, MAYA)
+    expect(page.get_by_role("heading", name="Confirmed appointments")).to_be_visible()
+    click(page, PLAN)
+    expect(page.get_by_role("heading", name="Weekly proposal · Approved")).to_be_visible()
+
+
+def run(browser, build, width):
+    with TemporaryDirectory() as folder, serve(folder, port=0, web=build) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        page = browser.new_page(viewport={"width": width, "height": 850})
+        try:
+            verify(page, f"http://127.0.0.1:{server.server_port}/flutter/")
+            print(f"PASS Flutter {width} · registration, booking, facility and weekly review", flush=True)
+        finally:
+            page.close()
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--chromium")
+    args = parser.parse_args()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=args.chromium)
+        try:
+            for width in (1280, 390):
+                run(browser, args.build, width)
+        finally:
+            browser.close()

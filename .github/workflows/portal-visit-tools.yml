@@ -164,5 +164,12 @@ jobs:
           "$python" -m playwright install --with-deps chromium firefox
           "$python" tests/patient_portal/browser_visit_tools.py apps/patient_portal/build/web
           "$python" apps/rounds_lab/browser_check.py
+      - name: Verify the connected Flutter portal with disposable synthetic records
+        run: |
+          (
+            cd apps/patient_portal
+            "$RUNNER_TEMP/flutter/bin/flutter" build web --release --no-pub --no-wasm-dry-run --no-web-resources-cdn --base-href /flutter/ --target lib/main.dart
+          )
+          "$RUNNER_TEMP/portal-browser/bin/python" apps/portal_demo/flutter_check.py apps/patient_portal/build/web
       - name: Test patient and guest journeys with keyboard and touch in Chromium and Firefox
         run: '"$RUNNER_TEMP/portal-browser/bin/python" tests/patient_portal/browser_acceptance.py'

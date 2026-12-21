@@ -1,0 +1,197 @@
+"""A single-use view contract for the local Flutter web client.
+
+Return display text, synthetic checkboxes and opaque action handles. All identity,
+scope, provider, slot, measurement and proposal decisions stay with the host.
+"""
+
+import json
+from secrets import token_urlsafe
+
+from portal import PortalUI, SCHEDULE_FAMILY, stamp
+from practice import NAMES, SITES, duration, schedulable
+from rounds import Planner, TRIPS, date_of, roster_view, signature
+
+
+def section(heading, lines=(), actions=(), choices=()):
+    return dict(heading=heading, lines=list(lines), actions=list(actions), choices=list(choices))
+
+
+def option(ref, label, checked=True):
+    return dict(ref=ref, label=label, checked=checked)
+
+
+def itinerary(offer):
+    start = offer.starts
+    for choice in offer.choices:
+        yield f"{stamp(start)} · {NAMES[choice.patient]}"
+        start += duration(choice.patient)*60
+
+
+def route_lines(before, plan):
+    yield "Current · " + " to ".join(SITES[s] for s in before.order)
+    for stop in plan.stops:
+        yield f"{SITES[stop.site]} · {stop.patient_minutes} min · {', '.join(stop.scheduled)}"
+    yield f"{plan.drive_minutes} min driving · {plan.overhead_minutes} setup · {plan.buffer_minutes} buffer"
+    yield f"{plan.remaining_minutes} minutes free"
+    if plan.pending:
+        yield "Still waiting · " + ", ".join(plan.pending)
+
+
+class FlutterPortal(PortalUI):
+    def action(self, label, command):
+        key = token_urlsafe(24)
+        self.actions[key] = command
+        return dict(label=label, key=key)
+
+    def tap(self, label, callback):
+        return self.action(label, lambda _: callback())
+
+    def jump(self, label, screen):
+        return self.tap(label, lambda: self.navigate(screen))
+
+    def render(self):
+        self.actions.clear()
+        heading, sections = self.screen()
+        nav = []
+        if self.session:
+            nav = [self.jump("My Accounts", self.accounts), self.tap("Sign out", self.sign_out)]
+        doc = dict(version=1, heading=heading, sections=sections, navigation=nav, message=self.message)
+        self.message = ""
+        return json.dumps(doc)
+
+    def login_page(self):
+        sections = [section("Maya", ["Family, facility and practice access"],
+                            [self.tap("Sign in as Maya", lambda: self.sign_in("maya"))])]
+        if self.db.registered("lea"):
+            sections.append(section("Lea", ["Family access only"],
+                                    [self.tap("Sign in as Lea", lambda: self.sign_in("lea"))]))
+        else:
+            sections.append(section("New here?", ["Register a separate family without an invitation."],
+                                    [self.jump("Register", self.verify)]))
+        return "Welcome to your portal", sections
+
+    def verify(self):
+        def verify_login():
+            self.db.verify()
+            self.navigate(self.login_page, "Lea’s fictional login is ready. Sign in to add patients.")
+        return "Register", [section("Create Lea’s login", ["Email verification is simulated."],
+                                    [self.tap("Simulate email verification", verify_login),
+                                     self.jump("Back to login", self.login_page)])]
+
+    def accounts(self):
+        patients = schedulable(self.session)
+        pending = sum(r["id"] is None for r in self.db.intake(self.who).values())
+        actions = [self.tap(NAMES[ref], lambda r=ref: self.family(r)) for ref in patients]
+        if patients:
+            actions.append(self.tap(SCHEDULE_FAMILY, self.family))
+        actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
+        sections = [section(f"{NAMES[self.who]}’s family",
+                            [f"{len(patients)} connected patients · {pending} awaiting review"], actions)]
+        grants = self.session.my_accounts()
+        if any(g.kind == "staff" for g in grants):
+            sections.append(section("Staff · Cedar Grove", ["Review visit history and plan rounds."],
+                                    [self.jump("Plan rounds", self.planner)]))
+        sites = [g.site for g in grants if g.kind == "facility"]
+        if sites:
+            sections.append(section("Facility rosters", actions=[
+                self.tap(SITES[s], lambda site=s: self.facility(site)) for s in sites]))
+        return "My Accounts", sections + self.booked()
+
+    def booked(self):
+        visits = self.db.appointments(self.session)
+        if not visits:
+            return []
+        return [section("Confirmed appointments", [
+            f"{NAMES[v['patient']]} · {v['clinician']} · {stamp(v['starts'], True)}–{stamp(v['ends'])} UTC"
+            for v in visits])]
+
+    def intake(self):
+        entries = self.db.intake(self.who)
+        sections = []
+        for stage, heading, label in (
+                ("match", "Awaiting registry match", "Simulate registry match"),
+                ("approve", "Awaiting representation review", "Simulate practice approval")):
+            refs = [r for r, row in entries.items() if row["id"] is None
+                    and (row["patient"] is None) == (stage == "match")]
+            if refs:
+                sections.append(section(heading, ["Act as a separate fictional practice reviewer."],
+                                        [self.action(label, lambda selected, st=stage: self.review(st, selected))],
+                                        [option(r, NAMES[r]) for r in refs]))
+        available = self.db.available(self.who)
+        if available:
+            sections.append(section("New patients", ["Use the household’s fictional contact for this selection."],
+                                    [self.action("Register selected", self.register)],
+                                    [option(r, NAMES[r] + (" · Self" if r == self.who else " · Child"))
+                                     for r in available]))
+        if schedulable(self.session):
+            sections.append(section("Approved patients", actions=[self.tap(SCHEDULE_FAMILY, self.family)]))
+        return "Register family", sections
+
+    def calendar(self):
+        choices = [option(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
+                   for r in schedulable(self.session)]
+        sections = [section("One day, one provider", ["All times in UTC. Availability is rechecked at confirmation."],
+                            [self.action("Find appointments", self.find)], choices)]
+        for offer in self.offers:
+            label = f"{stamp(offer.starts, True)}–{stamp(offer.ends)}"
+            submit = self.tap("Confirm appointments", lambda o=offer, k=token_urlsafe(24): self.confirm(o, k))
+            sections.append(section(label, [f"{offer.clinician} · {offer.location}", *itinerary(offer)], [submit]))
+        return SCHEDULE_FAMILY, sections + self.booked()
+
+    def roster(self):
+        rows = roster_view(self.db, self.session, self.site)
+        available = [option(r, f"Resident {r} · {m} min", False) for r, m, waiting in rows if not waiting]
+        total = sum(m for _, m, waiting in rows if waiting)
+        sections = []
+        if available:
+            sections.append(section("Available residents", ["Request visits without choosing a date or provider."],
+                                    [self.action("Add to rounds", self.request)], available))
+        sections.append(section(f"Requested · {total} patient minutes",
+                                [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
+        return SITES[self.site], sections
+
+    def planner(self):
+        planner = Planner(self.db, self.session)
+        data = planner.snapshot()
+        key = signature(data)
+        history = planner.history()
+        current = next((r for r in history if (r["calendar"], r["timings"]) == key), None)
+        total = sum(v.minutes for v in data.visits)
+        lines = ["Dr. Choi · Jan 4, 2027 · 180 min Monday and 120 min Wednesday"]
+        for site, name in SITES.items():
+            visits = [v for v in data.visits if v.site == site]
+            lines.append(f"{name} · {sum(v.minutes for v in visits)} min · " + ", ".join(v.id for v in visits))
+        if history and not current:
+            lines.append("Demand or estimates changed. Run Rebalance again.")
+        sections = [section(f"{len(data.visits)} requests · {total} patient minutes", lines,
+                            [self.tap("Rebalance week", lambda: planner.compare(key))])]
+        if current:
+            sections += self.proposal(planner, data, current["status"])
+        sections += [self.history_card(planner, data, site) for site in SITES]
+        return "Plan rounds", sections
+
+    def proposal(self, planner, data, status):
+        result, key = data.compare(), signature(data)
+        cards = [section(day, route_lines(before, after)) for day, before, after in
+                 zip(("Monday", "Wednesday"), result.baseline, result.proposal)]
+        choices = []
+        if status == "pending":
+            choices = [self.tap("Approve proposal", lambda: planner.compare(key, "approve")),
+                       self.tap("Decline", lambda: planner.compare(key, "decline"))]
+        cards.append(section(f"Weekly proposal · {status.title()}",
+                             [f"{result.saved_minutes} minutes of driving saved",
+                              "Review records a preference. Confirmed calendars stay unchanged."], choices))
+        return cards
+
+    def history_card(self, planner, data, site):
+        index = planner.recorded(site)
+        visit = next(v for v in data.visits if v.site == site)
+        name = SITES[site]
+        lines = [f"{index} of 3 reviewed · {visit.minutes} min per resident",
+                 f"{data.travel['office', site]} min drive in · {data.overhead[site]} min setup"]
+        actions = []
+        if index < len(TRIPS):
+            drive, setup, minutes = TRIPS[index]
+            lines.append(f"Prior round · {date_of(site, index)} · {minutes} min each · {drive} drive · {setup} setup")
+            actions.append(self.tap(f"Confirm {name} closeout", lambda: planner.closeout(site, index)))
+        return section(name + " · Prior rounds", lines, actions)

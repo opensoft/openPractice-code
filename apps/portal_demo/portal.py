@@ -33,6 +33,7 @@ def panel(content):
 class PortalUI:
     def __init__(self, practice):
         self.db = practice
+        self.flutter_available = False
         self.who = self.session = None
         self.actions = {}
         self.offers = ()
@@ -230,9 +231,9 @@ class PortalUI:
     def render(self):
         self.actions.clear()
         body = self.screen()
-        nav = ""
+        nav = '<a href="/flutter/">Flutter portal</a>' if self.flutter_available else ""
         if self.session:
-            nav = self.button("My Accounts", lambda: self.navigate(self.accounts), "text")
+            nav += self.button("My Accounts", lambda: self.navigate(self.accounts), "text")
             nav += self.button("Sign out", self.sign_out, "text")
         message = f'<div role="status">{escape(self.message)}</div>' if self.message else ""
         self.message = ""

@@ -36,10 +36,9 @@ def demand(practice, sites=tuple(SITES)):
         for site in sites:
             org = "group-" + site
             periods = practice.roster.active_periods(PRACTICE, org, site, ROSTERS[site])
-            saved = set(db.execute("SELECT resident,admission FROM facility_requests "
-                                   "WHERE practice=? AND organization=? AND site=?",
-                                   (PRACTICE, org, site)).fetchall())
-            requested = {(r[0], r[1]) for r in saved}
+            saved = db.execute("SELECT resident,admission FROM facility_requests "
+                               "WHERE practice=? AND organization=? AND site=?", (PRACTICE, org, site))
+            requested = {tuple(row) for row in saved}
             for ref, period in periods.items():
                 if period is None:
                     continue
@@ -163,17 +162,11 @@ def roster_view(practice, session, site, *, selection=None):
     grant = session.require(selection, "coordinate")
     require((grant.practice, grant.subject, grant.site) == (PRACTICE, "group-" + site, site))
     residents = practice.roster.residents(session, selection)
-    store = ReviewedTimings(practice.path, PRACTICE, authorize=lambda a, p, op: (
-        a == STAFF and p == PRACTICE and op == "forecast"))
-    visits = tuple(Visit(r, site, 15) for r in residents)
-    block = Block(PROVIDER, 180, "office", "office", frozenset((site,)))
-    data = WeekInputs(block, block, visits, {}, {}, ((site,), ()), revision=1)
-    forecast = store.week(STAFF, PRACTICE, WEEK, data, period="morning",
-                          contacts={r: ("contact", r, "follow-up") for r in residents})
+    visits = practice.forecast(site, residents)
     active = demand(practice, (site,))
     for resident in residents:
         practice.roster.require_resident(session, selection, resident)
-    return [(v.id, v.minutes, v.id in active) for v in forecast.visits]
+    return [(v.id, v.minutes, v.id in active) for v in visits]
 
 
 class RosterForm:
@@ -221,5 +214,5 @@ class RosterForm:
                 return
             self.queue.submit_draft(*args, revision=self.draft.revision)
         else:
-            self.queue.submit(*args, people)
+            self.queue.submit(*args, people, empty_revision=self.draft.revision)
         ui.message = "The practice can now see the selected residents in its rounds demand."

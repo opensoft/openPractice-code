@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from html import escape
 from secrets import token_urlsafe
 
-from practice import FAMILIES, NAMES, SITES, duration, require, schedulable
+from practice import NAMES, SITES, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
 
@@ -227,6 +227,8 @@ class PortalUI:
             content += panel(f'<h2>Available residents</h2><p>{escape(form.instructions())}</p>'
                              f'<form method="post" action="/">{fields}<div class="buttons">'
                              + "".join(buttons) + '</div></form>')
+        if form.draft.residents or form.review:
+            content += self.button("Clear draft", lambda: form.apply(self, (), save=True), "light")
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'
                                '<p>Pending practice scheduling</p>')
 

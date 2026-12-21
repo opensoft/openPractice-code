@@ -148,6 +148,10 @@ class FlutterPortal(PortalUI):
         if available or form.review:
             actions = [self.action(label, command) for label, command in form.choices(self)]
             sections.append(section("Available residents", [form.instructions()], actions, available))
+        if form.draft.residents or form.review:
+            # Flutter disables selection actions when no boxes are checked.
+            clear = self.tap("Clear draft", lambda: form.apply(self, (), save=True))
+            sections.append(section("Shared draft", actions=[clear]))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections

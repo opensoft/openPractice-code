@@ -2,9 +2,10 @@ import json
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from open_practice.patient_portal.facility_requests import DraftConflict
 from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
-from practice import Practice
+from practice import Practice, select_role
 from rounds import Planner, RosterForm, demand, signature
 
 
@@ -65,10 +66,51 @@ class DraftTests(TestCase):
         other.act(actions["Submit saved draft"], ["N1-3"])
         self.assertIn("Save the changed", other.message)
         self.assertEqual(len(demand(self.site)), 4)
-        clear, checked = display(other)
+        _, checked = display(other)
         self.assertEqual(checked, {"N1-2"})
-        other.act(clear["Save draft"], [])
+        sections = json.loads(other.render())["sections"]
+        clear = next(a for s in sections if not s["choices"] for a in s["actions"] if a["label"] == "Clear draft")
+        other.act(clear["key"], [])
         self.assertFalse(display(self.day)[1])
+
+    def test_direct_request_invalidates_stale_editor(self):
+        other = roster(self.site)
+        stale, _ = display(other)
+        current, _ = display(self.day)
+        self.day.act(current["Add to rounds"], ["N1-2"])
+        other.act(stale["Save draft"], ["N1-2"])
+        self.assertIn("latest selection", other.message)
+        self.assertFalse(display(other)[1])
+
+    def test_direct_request_rechecks_selection_after_duration_lookup(self):
+        other = roster(self.site)
+        actions, _ = display(other)
+        old, _ = display(self.day)
+
+        def lookup(period):
+            other.act(actions["Save draft"], ["N1-4"])
+            return self.site._need(period)
+
+        self.site.requests.resolve = lookup
+        with self.assertRaises(DraftConflict):
+            self.day.act(old["Add to rounds"], ["N1-2"])
+        self.assertNotIn("N1-2", demand(self.site))
+        self.assertEqual(display(self.day)[1], {"N1-4"})
+
+    def test_learned_minutes_reach_the_persistent_request(self):
+        planner = Planner(self.site, self.site.login("maya"))
+        for i in range(3):
+            planner.closeout("N1", i, include_return=True)
+        actions, _ = display(self.day)
+        self.day.act(actions["Save draft"], ["N1-2"])
+        self.assertIn("Shared draft · 22 patient minutes", str(json.loads(self.day.render())))
+        actions, _ = display(self.day)
+        self.day.act(actions["Submit saved draft"], ["N1-2"])
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        selection = select_role(session, "facility", "N1")
+        self.assertEqual(restored.requests.current(session, selection).known_minutes, 22)
+        self.assertEqual(next(v.minutes for v in planner.snapshot().visits if v.id == "N1-2"), 22)
 
     def test_invalid_refs_and_logged_out_session(self):
         form = RosterForm(self.site, self.day.session, "N1")

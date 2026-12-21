@@ -1,4 +1,6 @@
 """Role-specific views of one synthetic round day."""
+from collections import Counter
+
 from components import button, grid, line, panel, title
 from day_example import STAFF_DAY
 
@@ -23,10 +25,17 @@ def _staff_trip(day, run, trip, estimate, clock):
     return content
 
 
-def _patient(visit, start, ready, token, clock):
+def _patient(visit, start, ready, token, status, clock):
     booked = f"{visit.start:%H:%M}"
-    content = line(f"Resident {visit.resident} · {booked}", READINESS[ready])
-    if start > visit.start.hour * 60 + visit.start.minute:
+    label = f"Resident {visit.resident} · {booked}"
+    if status == "in_contact":
+        return line(label, "In progress")
+    if status == "seen":
+        return line(label, "Seen")
+    content = line(label, READINESS[ready])
+    if status == "skipped":
+        content += line("Visit", "Return requested" if ready else "Skipped for now")
+    if start is not None and start > visit.start.hour * 60 + visit.start.minute:
         content += line("Expected start", clock(start))
     if token:
         if ready is not True:
@@ -36,25 +45,70 @@ def _patient(visit, start, ready, token, clock):
     return content
 
 
+def _actions(desk, work, clock):
+    if work.active:
+        visit, = (v for v in work.visits if v.reference == work.active.reference)
+        return button(f"End {visit.resident} at {clock(work.active.end)}", desk.action(work, "end", visit))
+    counts = Counter(v.resident for v in work.visits)
+    actions = ""
+    for visit in work.visits:
+        if work.next_slot and work.next_slot.reference == visit.reference:
+            verb = "Return to" if visit.status == "skipped" else "Start"
+            actions += button(f"{verb} {visit.resident} at {clock(work.next_slot.start)}",
+                              desk.action(work, "start", visit))
+        elif visit.status == "waiting" and not visit.ready:
+            label = f"Skip {visit.resident} for now"
+            if counts[visit.resident] > 1:
+                label += f" · {desk.bookings[visit.reference].start:%H:%M}"
+            actions += button(label, desk.action(work, "skip", visit), "secondary")
+    return actions
+
+
+def _worklist(day, run, ready, clock):
+    work = day.worklist(run, ready)
+    if not work:
+        return ""
+    desk = day.onsite
+    content = ("<h3>Dr. Lee’s worklist</h3><p>Simulate each visit at the time shown. "
+               "The original bookings stay in place.</p>")
+    for ref in work.review:
+        booked = desk.bookings[ref]
+        content += line(f"{booked.resident} · {booked.start:%H:%M}", "Check service and access window")
+    if work.overrun:
+        content += line("Ready visits beyond capacity", f"{work.overrun} min · Review needed")
+    content += _actions(desk, work, clock)
+    if not (work.next_slot or work.active or work.overrun or work.review):
+        content += ("<p>All visits seen. Documentation and billing holds remain open.</p>"
+                    if all(v.status == "seen" for v in work.visits) else "<p>Waiting for readiness.</p>")
+    return content
+
+
+def _arrival(trip, estimate, clock):
+    if trip and trip.arrived is not None:
+        return line("On site", clock(trip.arrived))
+    return line("En route" if trip else "Expected arrival",
+                f"{clock(estimate.earliest)} – {clock(estimate.latest)}")
+
+
 def progress(lab, clock):
     day = lab.round_day
     staff = lab.page == STAFF_DAY
-    rows, ready, tokens = day.board(staff)
+    rows, ready, tokens, statuses = day.board(staff)
     intro = ("Report each trip separately. Review delays before changing any appointment." if staff else
              "Update readiness for each visit. Arrival estimates do not change appointment times.")
     cards = ""
     for run, trip in rows:
         estimate = run.estimate(trip)
-        if trip and trip.arrived is not None:
-            body = line("On site", clock(trip.arrived))
-        else:
-            body = line("En route" if trip else "Expected arrival",
-                        f"{clock(estimate.earliest)} – {clock(estimate.latest)}")
+        body = _arrival(trip, estimate, clock)
         if staff:
             body += _staff_trip(day, run, trip, estimate, clock)
         body += "<h3>Scheduled visits</h3>"
+        onsite = day.onsite is not None and day.onsite.run.segment == run.segment
         for visit, start in zip(run.visits, estimate.starts, strict=True):
-            body += _patient(visit, start, ready[visit], tokens.get(visit), clock)
+            body += _patient(visit, None if onsite else start, ready[visit],
+                             tokens.get(visit), statuses[visit], clock)
+        if staff and onsite:
+            body += _worklist(day, run, ready, clock)
         cards += panel(run.segment.provider, body)
     return (title("Willow Court · Monday, January 11", "Round progress", intro)
             + grid(cards) + button("Back to standing rounds" if staff else "Back to calendar", "back", "secondary"))

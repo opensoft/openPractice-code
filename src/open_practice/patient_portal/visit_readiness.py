@@ -1,6 +1,7 @@
 """Synthetic availability for a trusted list of confirmed facility visits.
 
-The adapter supplies the confirmed day and independently authorizes staff.
+The adapter supplies the confirmed day, serializes readiness and round changes,
+and independently authorizes staff.
 No readiness change alters a booking, starts a visit or grants chart access.
 """
 
@@ -17,13 +18,21 @@ from .roster import FacilityRoster
 
 
 _STALE = "Refresh the confirmed visit list."
+_EDITABLE = ("waiting", "skipped")
+
+
+def _public_progress(value: str) -> str:
+    if type(value) is not str or value not in (*_EDITABLE, "in_contact", "seen", "wrapped", "queued"):
+        raise PermissionError(_STALE)
+    return "seen" if value == "wrapped" else value
 
 
 @dataclass(frozen=True, slots=True)
 class Entry:
     visit: CalendarVisit
     ready: bool | None
-    token: str
+    token: str | None
+    progress: str = "waiting"
 
 
 @dataclass(slots=True)
@@ -31,19 +40,24 @@ class _State:
     """Each new answer replaces this object, retiring every prior editor's token."""
 
     ready: bool | None = None
+    progress: str = "waiting"
     editors: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
 
     def entry(self, visit, session, selection):
+        if self.progress not in _EDITABLE:
+            return Entry(visit, self.ready, None, self.progress)
         editor = self.editors.get(session)
         if editor is None or editor[0] != selection:
             editor = self.editors[session] = (selection, uuid4().hex)
-        return Entry(visit, self.ready, editor[1])
+        return Entry(visit, self.ready, editor[1], self.progress)
 
 
 class VisitReadiness:
     def __init__(self, store: PortalAccounts, roster: FacilityRoster,
-                 read: Callable[[], Iterable[CalendarVisit]]):
+                 read: Callable[[], Iterable[CalendarVisit]], *,
+                 progress: Callable[[CalendarVisit], str] | None = None):
         self._store, self._roster, self._read = store, roster, read
+        self._progress = progress
         self._lock = Lock()
         self._states: dict[CalendarVisit, _State] = defaultdict(_State)
         self._refreshes: WeakKeyDictionary[PortalSession, object] = WeakKeyDictionary()
@@ -56,38 +70,50 @@ class VisitReadiness:
         with self._lock:
             self._refreshes[session] = refresh
             prior = dict(self._states)
-        rows = FacilityCalendar(self._store, self._roster, self._read).entries(session, selection)
+        calendar = FacilityCalendar(self._store, self._roster, self._read)
+        rows = calendar.entries(session, selection)
         if len(set(rows)) != len(rows):
             raise ValueError("A confirmed appointment must be identifiable uniquely.")
-        return refresh, prior, rows
+        if self._progress is None:
+            return refresh, prior, dict.fromkeys(rows, "waiting")
+        # The round may itself read statuses(). Never hold either lock here.
+        progress = {v: _public_progress(self._progress(v)) for v in rows}
+        if rows != calendar.entries(session, selection):
+            raise PermissionError(_STALE)
+        return refresh, prior, progress
 
-    def _recheck(self, session, selection, refresh, prior, rows):
+    def _recheck(self, session, selection, refresh, prior, progress):
         if self._refreshes.get(session) is not refresh:
             raise PermissionError(_STALE)
         grant = session.require(selection, "coordinate")
         scope = grant.practice, grant.subject, grant.site
         # An older read must not erase another coordinator's more recent answer.
-        for visit in prior.keys() - set(rows):
+        for visit in prior.keys() - progress.keys():
             if ((visit.practice, visit.organization, visit.site) == scope
                     and self._states.get(visit) is prior[visit]):
                 del self._states[visit]
+        for visit, current in progress.items():
+            state = self._states[visit]
+            if current != state.progress:
+                state.editors.clear()
+                state.progress = current
 
     def entries(self, session: PortalSession, selection: str) -> tuple[Entry, ...]:
-        refresh, prior, rows = self._visible(session, selection)
+        refresh, prior, progress = self._visible(session, selection)
         with self._lock:
-            self._recheck(session, selection, refresh, prior, rows)
-            return tuple(self._states[v].entry(v, session, selection) for v in rows)
+            self._recheck(session, selection, refresh, prior, progress)
+            return tuple(self._states[v].entry(v, session, selection) for v in progress)
 
     def set_ready(self, session: PortalSession, selection: str, token: str, ready: bool) -> None:
         if type(ready) is not bool or type(token) is not str:
             raise ValueError("Supply an edit token and an explicit availability flag.")
-        refresh, prior, rows = self._visible(session, selection)
+        refresh, prior, progress = self._visible(session, selection)
         with self._lock:
-            self._recheck(session, selection, refresh, prior, rows)
-            for visit in rows:
-                state = self._states.get(visit)
-                if state and state.editors.get(session) == (selection, token):
-                    self._states[visit] = _State(ready)
+            self._recheck(session, selection, refresh, prior, progress)
+            for visit, current in progress.items():
+                state = self._states[visit]
+                if current in _EDITABLE and state.editors.get(session) == (selection, token):
+                    self._states[visit] = _State(ready, current)
                     return
             raise PermissionError(_STALE)
 

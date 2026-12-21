@@ -354,6 +354,9 @@ def exercises(lab):
             if count:
                 message += f'<h3>{count} request{"s" if count != 1 else ""} held for review</h3>'
             action = ""
+        elif lab.transfer_is_busy():
+            message = "Finish the current visit in Monday progress before simulating this transfer."
+            action = ""
         else:
             message = ("Move Resident A4 from Willow Court to Oak Terrace. "
                        "Existing requests stay with the practice for review.")

@@ -8,15 +8,12 @@ from open_practice.patient_portal.visit_readiness import VisitReadiness
 from open_practice.round_arrival import forecast
 from open_practice.round_dispatch import RoundDispatch
 from cover_example import OPTIONS
+from onsite_example import OnSite, minute
 from published_example import SITE
 
 STAFF_DAY = "round-departures"
 SITE_DAY = "round-arrivals"
 OPEN_DAY = "monday-progress"
-
-
-def _minute(instant):
-    return instant.hour * 60 + instant.minute
 
 
 @dataclass(frozen=True)
@@ -26,18 +23,21 @@ class Run:
     visits: tuple[CalendarVisit, ...]
 
     def estimate(self, trip):
-        times = tuple((_minute(v.start), _minute(v.end)) for v in self.visits)
+        times = tuple((minute(v.start), minute(v.end)) for v in self.visits)
         return forecast(self.segment, times, outbound=self.outbound,
                         departed=trip.departed if trip else None,
                         arrived=trip.arrived if trip else None)
 
 
 class RoundDay:
-    def __init__(self, lab):
+    def __init__(self, lab, clinician):
         self.lab = lab
         self.rounds = lab.standing
-        self.readiness = VisitReadiness(lab.store, lab.roster, self._visits)
-        self.dispatch = RoundDispatch(self.rounds.practice, SITE, authorize=self._authorized)
+        # This one staff grant is assigned to Dr. Lee, never a substitute.
+        self.clinician = clinician
+        self.onsite = None
+        self.readiness = VisitReadiness(lab.store, lab.roster, self._visits, progress=self.progress)
+        self.dispatch = RoundDispatch(self.rounds.practice, SITE, authorize=self.authorized)
         self._review = None
         self._actions = {}
         self.started = False
@@ -83,7 +83,10 @@ class RoundDay:
             if assigned:
                 yield Run(slot, outbound[slot.provider], assigned)
 
-    def _authorized(self, actor, practice, site, segment):
+    def progress(self, visit):
+        return self.onsite.progress(visit) if self.onsite else "waiting"
+
+    def authorized(self, actor, practice, site, segment):
         # The dispatch log calls this under its lock. Only read the booking plan.
         if not self._review or (practice, site) != (self.rounds.practice, SITE):
             return False
@@ -121,10 +124,12 @@ class RoundDay:
         tokens = {}
         if staff:
             ready = self.readiness.statuses(v for run in runs for v in run.visits)
+            statuses = {visit: self.progress(visit) for visit in ready}
         else:
             entries = self.readiness.entries(self.lab.session, selection)
             ready = {e.visit: e.ready for e in entries}
             tokens = {e.visit: e.token for e in entries}
+            statuses = {e.visit: e.progress for e in entries}
             if set(tokens) != {v for r in runs for v in r.visits}:
                 raise PermissionError
         rows = tuple((r, self.dispatch.get(r.segment)) for r in runs)
@@ -132,26 +137,44 @@ class RoundDay:
             raise PermissionError
         if staff:
             self._review = grant, selection, runs
-        return rows, ready, tokens
+        return rows, ready, tokens, statuses
+
+    def reviewed_run(self):
+        run, = self._review[2]
+        return run
+
+    def worklist(self, run, ready):
+        if not self.onsite or not self.onsite.covers(run) or self._access(True) != self.clinician:
+            return None
+        return self.onsite.review(ready)
 
     def report_action(self, event, run, minute):
         token = "report-" + uuid4().hex
         self._actions[token] = event, run.segment, minute
         return token
 
+    def _record_trip(self, grant, action):
+        event, segment, reported = self._actions.pop(action)
+        record = self.dispatch.depart if event == "depart" else self.dispatch.arrive
+        trip = record(grant.id, segment, reported)
+        if trip.arrived is not None and segment.provider == self.rounds.provider:
+            self.onsite = OnSite(self, self.reviewed_run(), trip)
+        # The walkthrough serializes actions per form. Booking checks can
+        # read this flag without taking the dispatch lock inside the book.
+        self.started = True
+        self._actions.clear()
+
     def act(self, action):
         staff = self.lab.page == STAFF_DAY
         grant = self._access(staff)
         if action == "back":
             self.lab.page = "standing" if staff else "calendar"
+        elif staff and self.onsite and action.startswith("onsite-"):
+            if grant != self.clinician or not self._review:
+                raise PermissionError
+            self.onsite.act(action)
         elif staff and action in self._actions:
-            event, segment, minute = self._actions.pop(action)
-            record = self.dispatch.depart if event == "depart" else self.dispatch.arrive
-            record(grant.id, segment, minute)
-            # The walkthrough serializes actions per form. Booking checks can
-            # read this flag without taking the dispatch lock inside the book.
-            self.started = True
-            self._actions.clear()
+            self._record_trip(grant, action)
         elif not staff and action.startswith(("ready-", "unavailable-")) and self.can_open(grant):
             verb, _, token = action.partition("-")
             self.readiness.set_ready(self.lab.session, self.lab.selection, token, verb == "ready")

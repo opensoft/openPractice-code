@@ -173,23 +173,28 @@ class Lab:
             self.schedule.add_to_rounds("prior-shift", site, [
                 self.need(resident) for resident in ROSTERS[site][:count]
             ])
-        self.store.add_login(ACTOR, PRACTICE, "staff", "employee",
-                             evidence="fixture-assignment", operations={"schedule", "review",
-                                 "manage_coverage", "conduct_rounds", "manage_relationships", "manage_billing"})
+        clinician = self.store.add_login(
+            ACTOR, PRACTICE, "staff", "employee", evidence="fixture-assignment",
+            operations={"schedule", "review", "manage_coverage", "conduct_rounds",
+                        "manage_relationships", "manage_billing"})
         self.operations = Operations(self, PRACTICE, NOW)
         self.prep = Preparation(self, PRACTICE)
         self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
         self.relief = FridayRound(self, PRACTICE, DAY + timedelta(days=4))
         self.standing = StandingRounds(self, PRACTICE, LEE, NEXT_DAY, CADENCES)
-        self.round_day = RoundDay(self)
+        self.round_day = RoundDay(self, clinician)
 
     @staticmethod
     def original_period(site, resident):
         return ServicePeriod(PRACTICE, "operator-" + site, site, resident, NOW - timedelta(days=30))
 
+    def transfer_is_busy(self):
+        desk = self.round_day.onsite
+        return bool(desk and desk.active and desk.bookings[desk.active.reference].resident == "A4")
+
     def simulate_transfer(self):
         self.access("staff", "review")
-        if self.transferred:
+        if self.transferred or self.transfer_is_busy():
             raise ValueError
         held = tuple(r for r in self.requests("A") if r.patient == "A4")
         self.roster.transfer("transfer-A4", self.original_period("A", "A4"),

@@ -184,6 +184,68 @@ class PortalScreenTests(TestCase):
         self.request.form.to_dict.return_value = data
         return web.screen()
 
+    def editor(self):
+        from dataclasses import replace
+        from open_practice.patient_portal.household_editor import install
+
+        web = self.household()
+        with self.registry.connection() as db:
+            install(db)
+        host = self.host.screen_controller
+        host.return_value = replace(host.return_value, family=replace(host.return_value.family, load_draft=None))
+        return web
+
+    def revision(self, result):
+        self.assertEqual(result.status, 200)
+        return re.search(r'name="revision" value="([A-Za-z0-9_-]+)"', result.body)[1]
+
+    def test_build_household_without_invitation_and_resume_after_restart(self):
+        from open_practice.patient_portal.household_editor import review_labels
+        from synthetic_site import STAFF, Site
+
+        web = self.editor()
+        page = self.family_post(web, "family_review")
+        for i, label in enumerate(["<Parent>", "A", "B", "C"]):
+            page = self.family_post(web, "family_add", label=label, relationship="dependent" if i else "self",
+                                    revision=self.revision(page))
+        self.assertIn("&lt;Parent&gt;", page.body)
+        self.assertNotIn('value="self"', page.body)
+        token = self.revision(page)
+        self.registry = Site(self.registry.path.parent, reopen=True)
+        self.assertEqual(self.revision(self.family_post(web, "family_review")), token)
+        for _ in range(2):
+            self.assertIn("Registration submitted", self.family_post(web, "family_register", revision=token).body)
+        for table in ("family_access", "invites", "access", "household_drafts"):
+            self.assertEqual(self.registry.count(table), 0)
+        self.assertEqual(self.registry.count("family_intake"), 4)
+        self.registry.change("INSERT INTO grants VALUES(?, 'A','west','review_intake')", STAFF)
+        with self.registry.command() as api:
+            with self.assertRaises(Held):
+                review_labels(self.access, api, "lead")
+            labels = review_labels(self.access, api, STAFF)
+            pending = self.access.pending(api, STAFF)
+            self.assertEqual([labels[ref] for ref, _ in pending], ["<Parent>", "A", "B", "C"])
+            self.assertEqual([member.relationship for _, member in pending], ["self"] + ["dependent"] * 3)
+
+    def test_editor_guards_cross_account_and_stale_edits(self):
+        from synthetic_site import ALICE, BOB
+
+        web = self.editor()
+        token = self.revision(self.family_post(web, "family_review"))
+        fields = dict(label="Test", revision=token, relationship="self")
+        self.context.identity = BOB
+        self.assertEqual(self.family_post(web, "family_add", **fields).status, 403)
+        self.context.identity = ALICE
+        added = self.family_post(web, "family_add", **fields)
+        self.assertEqual(self.family_post(web, "family_add", **fields).status, 403)
+        fields["revision"] = self.revision(added)
+        self.assertEqual(self.family_post(web, "family_add", **fields).status, 403)
+        removed = self.family_post(web, "family_undo", revision=fields["revision"])
+        self.assertNotIn("Submit registration", removed.body)
+        self.assertNotEqual(self.revision(removed), token)
+        self.assertEqual(self.family_post(web, "family_register", revision=fields["revision"]).status, 403)
+        self.assertEqual(self.registry.count("family_intake"), 0)
+
     def test_household_review_before_submission_and_independent_access(self):
         from synthetic_site import STAFF, START
 

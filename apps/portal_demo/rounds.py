@@ -43,8 +43,7 @@ def demand(practice, sites=tuple(SITES)):
             for ref, period in periods.items():
                 if period is None:
                     continue
-                if (ref, period.start.isoformat()) in requested or (
-                        period.start == NOW and db.execute("SELECT 1 FROM demand WHERE resident=?", (ref,)).fetchone()):
+                if (ref, period.start.isoformat()) in requested or practice.requests.seeded(db, period):
                     active.add(ref)
     return active
 

@@ -99,7 +99,7 @@ class Practice:
             for resident in residents:
                 self.roster.admit("admit-" + resident, ServicePeriod(PRACTICE, org, site, resident, NOW))
 
-        self.requests = DemoRequests(self.path, self.accounts, self.roster, resolve=self._need)
+        self.requests = DemoRequests(self.path, self.accounts, self.roster, resolve=self._need, initial=NOW)
 
     def forecast(self, site, residents):
         """Use the same reviewed contact history for roster display and submitted minutes."""

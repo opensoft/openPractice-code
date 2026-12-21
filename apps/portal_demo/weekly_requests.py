@@ -38,8 +38,9 @@ class Occurrence:
 
 
 class DemoRequests(FacilityRequests):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, initial, **kwargs):
         super().__init__(*args, **kwargs)
+        self.initial = initial
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS weekly_requests(
@@ -50,6 +51,11 @@ class DemoRequests(FacilityRequests):
                     PRIMARY KEY(practice,organization,site,resident,admission,day)
                 )
             """)
+
+    def seeded(self, db, period):
+        """Only the original demo admission owns an undated request from the seed table."""
+        return period.start == self.initial and db.execute(
+            "SELECT 1 FROM demand WHERE resident=?", (period.resident,)).fetchone() is not None
 
     @staticmethod
     def _save(db, period, need, actor, grant, created):
@@ -93,7 +99,7 @@ class DemoRequests(FacilityRequests):
                                       "AND resident=? AND admission=? UNION ALL SELECT 1 FROM facility_requests "
                                       "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?",
                                       key + key)
-                require(existing.fetchone() is None)
+                require(existing.fetchone() is None and not self.seeded(db, period))
             db.executemany("INSERT INTO weekly_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)", entries)
             self._write_draft(db, grant, session._actor, [])
             session.require(selection, "coordinate")

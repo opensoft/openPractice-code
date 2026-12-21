@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from open_practice.patient_portal.facility_requests import DraftConflict
+from open_practice.patient_portal.roster import ServicePeriod
 from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
@@ -125,6 +126,28 @@ class WeeklyRequestTests(TestCase):
             self.practice.requests.submit(session, form.selection, ("N1-2",))
         self.assertFalse(self.practice.requests.current(session, form.selection).requests)
         self.assertEqual(len(self.form().weekly), 9)
+
+    def test_initial_demand_blocks_a_series_only_for_its_original_admission(self):
+        queue = self.practice.requests
+        form = self.form()
+        args = self.ui.session, form.selection
+        draft = queue.save_draft(*args, ("N1-1",), revision=form.draft.revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-1": 15})
+        self.assertEqual(queue.draft(*args), draft)
+        self.assertFalse(queue.weekly_state(*args)[0])
+
+        roster = self.practice.roster
+        scope = PRACTICE, "group-N1", "N1"
+        original = roster.active_periods(*scope, ("N1-1",))["N1-1"]
+        roster.discharge("ended", original, at=NOW + timedelta(hours=2))
+        later = NOW + timedelta(days=1)
+        roster.admit("returned", ServicePeriod(*scope, "N1-1", later))
+        roster._clock = lambda: later
+        self.assertNotIn("N1-1", demand(self.practice))
+        fresh = queue.save_draft(*args, ("N1-1",), revision=queue.draft(*args).revision)
+        queue.submit_weekly(*args, fresh, 0, {"N1-1": 15})
+        self.assertEqual(len(queue.weekly_state(*args)[0]), 3)
 
     def test_weekly_submission_cannot_duplicate_an_existing_one_off(self):
         self.form().apply(self.ui, [], save=True)

@@ -60,10 +60,11 @@ class ReviewedTimingTests(TestCase):
         sample = self.sample(1)
         with ThreadPoolExecutor(2) as pool:
             list(pool.map(lambda _: self.store.record("planner", sample), range(2)))
-        version = self.read().revision
+        version = self.read().timing_revision
+        self.assertEqual(version, 1)
         with self.assertRaises(ValueError):
             self.store.record("planner", self.sample(1, minutes=42))
-        self.assertEqual(self.read().revision, version)
+        self.assertEqual(self.read().timing_revision, version)
         self.store.record("planner", self.sample(2))
         self.assertEqual(self.read().visits[0].minutes, 20)
 
@@ -89,7 +90,7 @@ class ReviewedTimingTests(TestCase):
         with self.assertRaises(PermissionError):
             recorder.record("recorder", self.sample(0))
         recorder.record("recorder", replace(self.sample(0), approved=False))
-        self.assertEqual(self.read().revision, self.inputs.revision)
+        self.assertEqual(self.read().timing_revision, 0)
 
     def test_authority_and_practice_are_rechecked(self):
         with self.assertRaises(PermissionError):
@@ -100,10 +101,50 @@ class ReviewedTimingTests(TestCase):
         with self.assertRaises(PermissionError):
             self.store.record("planner", self.sample(0))
 
+    def test_contact_ending_at_week_start_belongs_to_the_previous_week(self):
+        for i in range(2):
+            self.store.record("planner", self.sample(i))
+        cutoff = datetime(2027, 1, 4, tzinfo=timezone.utc)
+        self.store.record("planner", Observation("sunday", CONTACT, cutoff - timedelta(minutes=26), cutoff,
+                                                 approved=True, provider="provider"))
+        self.assertEqual(self.read().visits[0].minutes, 26)
+
+    def test_new_calendar_cannot_mask_a_timing_rollback(self):
+        current = replace(self.inputs, timing_revision=1)
+        board = RebalanceReview("practice", authorize=lambda a, p: (a, p) in self.allowed,
+                                read=lambda practice, day: current)
+        first = board.propose("planner", MONDAY)
+        current = replace(self.inputs, revision=2)
+        with self.assertRaisesRegex(ValueError, "older revision"):
+            board.propose("planner", MONDAY)
+        with self.assertRaisesRegex(ValueError, "older revision"):
+            board.review("planner", first.id, "approve")
+        current = replace(current, timing_revision=1)
+        self.assertEqual(board.review("planner", first.id, "approve").status, "stale")
+
+    def test_new_history_cannot_mask_an_older_calendar(self):
+        board = RebalanceReview("practice", authorize=lambda a, p: (a, p) in self.allowed, read=self.read)
+        self.inputs = replace(self.inputs, revision=2)
+        first = board.propose("planner", MONDAY)
+        before = board.audit("planner")
+        self.inputs = replace(self.inputs, revision=1)
+        for i in range(2):
+            self.store.record("planner", self.sample(i))
+            with self.assertRaisesRegex(ValueError, "older revision"):
+                board.review("planner", first.id, "approve")
+            with self.assertRaisesRegex(ValueError, "older revision"):
+                board.propose("planner", MONDAY)
+            self.assertEqual(board.audit("planner"), before)
+        self.inputs = replace(self.inputs, revision=2)
+        self.assertEqual(board.review("planner", first.id, "approve").status, "stale")
+
     def test_new_history_invalidates_review_even_before_learning_threshold(self):
         board = RebalanceReview("practice", authorize=lambda a, p: (a, p) in self.allowed, read=self.read)
         first = board.propose("planner", MONDAY, trigger="weekly")
         self.assertEqual(board.propose("planner", MONDAY), first)
         self.store.record("planner", self.sample(0))
         self.assertEqual(board.review("planner", first.id, "approve").status, "stale")
-        self.assertGreater(board.propose("planner", MONDAY).revision, first.revision)
+        event = board.audit("planner")[-1]
+        self.assertEqual((event.revision, event.observed_revision), (1, 1))
+        self.assertEqual((event.timing_revision, event.observed_timing_revision), (0, 1))
+        self.assertGreater(board.propose("planner", MONDAY).timing_revision, first.timing_revision)

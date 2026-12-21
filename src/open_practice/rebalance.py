@@ -28,7 +28,10 @@ def _sites(values) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class WeekInputs:
-    """Advance revision after bookings, callouts, policy or timing changes.
+    """Advance the calendar and timing revisions independently.
+
+    The calendar owner covers bookings, callouts, cohorts and policy changes.
+    The timing owner advances timing_revision for newly recorded observations.
 
     Protected sites stay in their assigned block. Account for time-locked
     appointments separately before supplying flexible capacity and visits.
@@ -43,15 +46,24 @@ class WeekInputs:
     _: KW_ONLY
     revision: int
     protected: tuple[str, ...] = ()
+    timing_revision: int = 0
 
     def __post_init__(self):
         if type(self.revision) is not int or self.revision < 1:
             raise ValueError("Expected a positive revision.")
+        if type(self.timing_revision) is not int or self.timing_revision < 0:
+            raise ValueError("Expected a nonnegative timing revision.")
         object.__setattr__(self, "visits", tuple(self.visits))
         object.__setattr__(self, "baseline", tuple(_sites(order) for order in self.baseline))
         object.__setattr__(self, "protected", _sites(self.protected))
         object.__setattr__(self, "travel", MappingProxyType(dict(self.travel)))
         object.__setattr__(self, "overhead", MappingProxyType(dict(self.overhead)))
+
+    def advanced_from(self, prior: "WeekInputs") -> bool:
+        """Reject a rollback of either source before recording any review decision."""
+        if self.revision < prior.revision or self.timing_revision < prior.timing_revision:
+            raise ValueError("The practice returned an older revision.")
+        return self.revision > prior.revision or self.timing_revision > prior.timing_revision
 
     def compare(self) -> Rebalance:
         return rebalance_pair(self.first, self.second, self.visits, self.travel,
@@ -68,6 +80,7 @@ class Proposal:
     result: Rebalance
     status: str = "pending"
     reviewer: str | None = None
+    timing_revision: int = 0
 
     def closed(self, status: str, reviewer: str | None = None) -> "Proposal":
         """Retain the original comparison and record its final disposition."""
@@ -84,6 +97,8 @@ class ReviewEvent:
     action: str
     status: str
     observed_revision: int | None
+    timing_revision: int = 0
+    observed_timing_revision: int | None = None
 
 
 class RebalanceReview:
@@ -110,23 +125,24 @@ class RebalanceReview:
         if self._authorize(actor, self._practice) is not True:
             raise PermissionError("Current practice staff access is required.")
 
-    def _record(self, proposal: Proposal, actor: str, action: str, revision: int | None) -> Proposal:
+    def _record(self, proposal: Proposal, actor: str, action: str, observed: WeekInputs | None) -> Proposal:
         self._proposals[proposal.id] = proposal
         self._events.append(ReviewEvent(self._practice, proposal.id, proposal.week,
-                                        proposal.revision, actor, action, proposal.status, revision))
+                                        proposal.revision, actor, action, proposal.status,
+                                        observed.revision if observed else None, proposal.timing_revision,
+                                        observed.timing_revision if observed else None))
         return proposal
 
     def _previous(self, actor: str, week: date, current: WeekInputs) -> Proposal | None:
         if week in self._latest:
             previous, ref = self._latest[week]
-            if current.revision < previous.revision:
-                raise ValueError("The practice returned an older revision.")
+            advanced = current.advanced_from(previous)
             if current == previous:
                 return self._proposals.get(ref) if ref else None
             if ref and self._proposals[ref].status == "pending":
                 stale = self._proposals[ref].closed("stale")
-                self._record(stale, actor, "supersede", current.revision)
-            if current.revision == previous.revision:
+                self._record(stale, actor, "supersede", current)
+            if not advanced:
                 raise ValueError("Changed inputs require a newer revision.")
         self._latest[week] = current, None
         return None
@@ -142,9 +158,10 @@ class RebalanceReview:
             previous = self._previous(actor, week, current)
             if previous is not None:
                 return previous
-            proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare())
+            proposal = Proposal(uuid4().hex, week, current.revision, trigger, actor, current.compare(),
+                                timing_revision=current.timing_revision)
             self._latest[week] = current, proposal.id
-            return self._record(proposal, actor, trigger, current.revision)
+            return self._record(proposal, actor, trigger, current)
 
     def review(self, actor: str, proposal_id: str, decision: str) -> Proposal:
         with self._lock:
@@ -160,13 +177,11 @@ class RebalanceReview:
             snapshot, _ = self._latest[proposal.week]
             current = self._read(self._practice, proposal.week)
             self._check(actor)
-            if current.revision < snapshot.revision:
-                raise ValueError("The practice returned an older revision.")
-            if current.revision > snapshot.revision:
+            if current.advanced_from(snapshot):
                 self._latest[proposal.week] = current, None
             status = "approved" if current == snapshot else "stale"
             reviewed = proposal.closed(status, actor)
-            return self._record(reviewed, actor, decision, current.revision)
+            return self._record(reviewed, actor, decision, current)
 
     def history(self, actor: str) -> tuple[Proposal, ...]:
         with self._lock:

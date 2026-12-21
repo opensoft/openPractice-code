@@ -7,7 +7,7 @@ automatic calendar writes, compensation decisions or scheduled job.
 
 from contextlib import closing
 from dataclasses import asdict, replace
-from datetime import date, datetime
+from datetime import date, datetime, time, timezone
 import json
 import sqlite3
 
@@ -69,6 +69,7 @@ class ReviewedTimings:
     def _snapshot(self, week):
         # This isolated profile uses UTC weeks. Keep the revision inclusive
         # of excluded rows so that a changed feed invalidates old proposals.
+        cutoff = datetime.combine(week, time.min, tzinfo=timezone.utc)
         records = {}
         count = 0
         with closing(self._connect()) as db:
@@ -77,11 +78,11 @@ class ReviewedTimings:
             for (body,) in rows:
                 count += 1
                 sample = _decode(body)
-                if sample.start is None or sample.start.date() >= week:
+                if sample.start is None or sample.start >= cutoff:
                     continue
                 # A spanning interval can conflict with Sunday observations
                 # but is not a completed sample for this forecast.
-                if sample.end is not None and sample.end.date() >= week:
+                if sample.end is not None and sample.end > cutoff:
                     sample = replace(sample, approved=False)
                 records[sample.id] = sample
         groups, _ = _group_samples(records)
@@ -111,7 +112,5 @@ class ReviewedTimings:
         overhead = {site: learned_minutes(groups.get(("setup", site), ()), minutes)
                     for site, minutes in calendar.overhead.items()}
         self._check(actor, practice, "forecast")
-        # Both revisions are monotone. The calendar owner also advances its
-        # revision on policy, period, cohort and protected-capacity changes.
         return replace(calendar, visits=tuple(visits), travel=travel, overhead=overhead,
-                       revision=calendar.revision + count)
+                       timing_revision=count)

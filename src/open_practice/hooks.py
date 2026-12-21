@@ -59,5 +59,5 @@ scheduler_events = {
         "open_practice.registry.ehr_calendar.publish_due",
         "open_practice.registry.ehr_charge_intake.assess_due",
         "open_practice.registry.ehr_correction_site.escalate_due",
-    ]}
+    ], "15 12 * * *": ["open_practice.rebalance_scheduler.scheduled_review"]}
 }

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'filing_clock.dart';
+import 'patients/portal_invitation.dart';
 import 'patients/record.dart';
 import 'registry_api.dart';
 import 'reviews/coverage_reviews.dart';
@@ -54,6 +55,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   final time = TextEditingController(text: '09:00');
   List<Record> contexts = [];
   List<Record> matches = [];
+  final _invitationRefresh = <String, int>{};
   List<Record> guarantors = [];
   List<Record> identityPicks = [];
   String? identityNotice;
@@ -111,6 +113,7 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
   }
 
   void _clearSearch() {
+    _invitationRefresh.clear();
     matches = [];
     guarantors = [];
     issuedEvidence = null;
@@ -316,17 +319,18 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
           api: widget.api,
           office: office,
           onPatientChanged: _invalidatePatient,
+          onRecordClosed: (patientId) => _refreshInvitation(office, patientId),
           onAccessLost: () => _recordAccessLost(source),
         ),
       ),
     );
   }
 
-  void _openPatientRecord() {
+  Future<void> _openPatientRecord() async {
     final office = scope!;
     final practiceId = office['practice_id'] as String;
     final patientId = selected!['patient_id'] as String;
-    Navigator.of(context).push(
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (source) => PatientRecord(
           api: widget.api,
@@ -363,6 +367,18 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
         ),
       ),
     );
+    _refreshInvitation(office, patientId);
+  }
+
+  void _refreshInvitation(Record office, String patientId) {
+    if (mounted &&
+        widget.api.portalInvitations &&
+        identical(scope, office) &&
+        _hasCandidates) {
+      setState(() {
+        _invitationRefresh.update(patientId, (n) => n + 1, ifAbsent: () => 1);
+      });
+    }
   }
 
   Record get _scopeArgs => {
@@ -1021,7 +1037,9 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
                   ),
                 ),
               if (busy)
-                const LinearProgressIndicator(semanticsLabel: 'Working'),
+                const LinearProgressIndicator(semanticsLabel: 'Working')
+              else
+                const SizedBox.shrink(),
               if (accessLost)
                 TextButton(
                   onPressed: widget.goHome,
@@ -1167,21 +1185,50 @@ class _RegistryWorkspaceState extends State<RegistryWorkspace> {
     );
   }
 
-  Widget _patientMatch(Record patient, {bool linked = false}) => ListTile(
-    contentPadding: EdgeInsets.zero,
-    title: Text(patientName(patient)),
-    subtitle: Text(
-      linked
-          ? identityRoleLabel(patient)
-          : patient['active'] == false
-          ? 'Inactive'
-          : 'Select patient',
-    ),
-    onTap: busy ? null : () => _operate(() => _select(patient)),
-    trailing: patient['identity_selection'] is String
-        ? _identityPickButton(patient, 'patient')
-        : null,
-  );
+  Widget _patientMatch(Record patient, {bool linked = false}) {
+    final tile = ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(patientName(patient)),
+      subtitle: Text(
+        linked
+            ? identityRoleLabel(patient)
+            : patient['active'] == false
+            ? 'Inactive'
+            : 'Select patient',
+      ),
+      onTap: busy ? null : () => _operate(() => _select(patient)),
+      trailing: patient['identity_selection'] is String
+          ? _identityPickButton(patient, 'patient')
+          : null,
+    );
+    if (!widget.api.portalInvitations ||
+        scope?['can_read'] != true ||
+        patient['active'] == false ||
+        patient['patient_id'] is! String ||
+        scope?['office_id'] is! String)
+      return tile;
+    return Column(
+      key: ValueKey((
+        scope!['practice_id'],
+        scope!['office_id'],
+        patient['patient_id'],
+      )),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(container: true, child: tile),
+        PortalInvitation(
+          key: ValueKey(_invitationRefresh[patient['patient_id']] ?? 0),
+          api: widget.api,
+          practice: scope!['practice_id'] as String,
+          office: scope!['office_id'] as String,
+          patient: patient['patient_id'] as String,
+          name: patientName(patient),
+          enabled: !busy,
+          onAccessLost: _endSession,
+        ),
+      ],
+    );
+  }
 
   Widget _identityPickButton(Record candidate, String role) {
     final selected = identityPicks.any(

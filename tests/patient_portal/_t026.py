@@ -1,0 +1,349 @@
+"""Private T026 bench endpoint. Only copied to the temporary acceptance container."""
+
+from dataclasses import asdict
+import json
+from pathlib import Path
+import time
+
+from cryptography.fernet import Fernet
+import frappe
+
+import installed_recovery as fixture
+import t026_store
+from open_practice.patient_portal import registry_invitations, web
+from open_practice.patient_portal.web import COOKIE, PATH, TTL, practice_phones
+from open_practice.patient_portal.registry_email import RegistryContacts
+from open_practice.patient_portal.staff import StaffInvitations
+from open_practice.patient_portal.registry_sessions import Publication, RegistrySchedule
+from open_practice.registry.frappe_context import resolve_staff_actor
+from open_practice.patient_portal.views import Context, Screen
+from open_practice.patient_portal.identity import Keycloak
+from open_practice.patient_portal.workflows import Held, Portal, digest, opaque, require
+from open_practice.registry import audit, patients
+from open_practice.registry.api import v1
+from open_practice.registry.context import RegistryAccessDenied
+
+ORIGIN = "https://127.0.0.1:8443"
+PATIENT = "synthetic.portal@registry.test"
+SHARED = "synthetic.household@registry.test"
+KEY = Path("/tmp/t026-fixture.key")
+FAULT = Path("/tmp/t026-interruption")
+# The private bench maps fixture sessions. No external login runs here.
+IDP = Keycloak("https://identity.test/realms/test", "synthetic-portal")
+
+
+def cipher():
+    t026_store.check_site()
+    return Fernet(KEY.read_bytes())
+
+
+def retain(medium, destination, value):
+    """The local inbox accepts delivery in the issuing transaction."""
+    if medium == "assisted":
+        require(destination == fixture.STAFF and frappe.session.user == fixture.bench.REGISTRAR)
+        # The owner has staged the invitation in this transaction. Bind one
+        # private handoff to its reference, never to a global waiting slot.
+        rows = frappe.db.sql(
+            "SELECT id FROM t026_invites WHERE actor=%s AND assisted=1 AND state='sent' AND secret=%s FOR UPDATE",
+            (destination, digest(value)),
+        )
+        require(len(rows) == 1)
+        frappe.db.sql("INSERT INTO t026_handoff (invitation, sealed) VALUES (%s, %s)",
+                      (rows[0][0], cipher().encrypt(value.encode()).decode()))
+        return
+    expected = {"email": fixture.EMAIL, "visit": fixture.EMAIL, "payment": fixture.SMS}
+    require(medium in expected and destination == expected[medium])
+    use_mail = frappe.conf.get("t026_invitation_inbox") == "mailpit"
+    if use_mail:
+        import t026_mail
+
+    # An account-free payment text stays in the sealed synthetic inbox.
+    payload = t026_mail.guest_message(medium, value) if use_mail and medium == "payment" else value
+    body = cipher().encrypt(json.dumps([medium, payload]).encode()).decode()
+    frappe.db.sql("INSERT INTO t026_inbox (channel, payload) VALUES (%s, %s)", (medium, body))
+    # The private controller can interrupt a partial write before acceptance.
+    if medium == "email" and FAULT.exists() and FAULT.read_text() == "delivery-timeout":
+        FAULT.unlink()
+        raise TimeoutError()
+    if use_mail and medium in ("email", "visit"):
+        t026_mail.on_commit(destination, value, medium)
+
+
+class WebConnection(t026_store.Connection):
+    def commit(self):
+        # Only the external test controller can schedule a one-shot interruption.
+        fault = FAULT.read_text() if FAULT.exists() else None
+        if fault:
+            FAULT.unlink()
+        if fault == "before":
+            raise InterruptedError()
+        super().commit()
+        if fault == "after":
+            raise InterruptedError()
+
+
+def schedule(db):
+    clinic = Publication(fixture.bench.RENDERER, "clinic", "in-person")
+    return RegistrySchedule(db, {key: clinic for key in ("s", "next", "move", "noon", "later")})
+
+
+def prepared(actor, action, subjects):
+    t026_store.check_site()
+    audit.record_portal_response(actor, practice_id=fixture.A, office_id=fixture.OFF,
+                                 action=action, subjects=subjects)
+
+
+class WebPortal(Portal):
+    # Each screen request owns a new instance. Several reads can build one page.
+    verification = None
+    disclosure = None
+    download = None
+
+    def roster(self, actor, *, patient=None):
+        rows = super().roster(actor, patient=patient)
+        staff = fixture.actor()
+        require(actor == staff.roster_id)
+        if rows:
+            self.disclosure = (staff, "staff_list", [row["id"] for row in rows])
+        return rows
+
+    def bound(self, epoch):
+        person = super().bound(epoch)
+        viewer = audit.PortalViewer(person["practice"], person["office"], digest("activation:" + epoch), "activation")
+        self.disclosure = (viewer, "record", [person["id"]])
+        return person
+
+    def _grant(self, secret, purpose):
+        person, link, resource = super()._grant(secret, purpose)
+        # The link reference is independent of the guest's secret.
+        require(link["purpose"] in ("visit", "payment"))
+        viewer = audit.PortalViewer(person["practice"], person["office"], link["id"], link["purpose"])
+        self.disclosure = (viewer, "guest_" + link["purpose"], [person["id"]])
+        return person, link, resource
+
+    def audit(self, actor, patient, action, outcome):
+        super().audit(actor, patient, action, outcome)
+        if actor == "patient" and action in ("document", "calendar"):
+            self.download = {("document", "Statement"): "statement", ("document", "Receipt"): "receipt",
+                             ("calendar", "download"): "calendar"}[action, outcome]
+
+    def record_response(self, result):
+        require(isinstance(result, tuple) == bool(self.download))
+        if self.disclosure:
+            actor, action, subjects = self.disclosure
+            prepared(actor, self.download or action, subjects)
+        else:
+            require(not self.download)
+
+    def staff(self, actor, patient, capability):
+        person = super().staff(actor, patient, capability)
+        if capability == "schedule":
+            try:
+                grant = resolve_staff_actor(
+                    frappe.session.user, practice_id=person["practice"], office_id=person["office"],
+                    capability="session.schedule", for_update=True,
+                )
+            except RegistryAccessDenied:
+                raise Held() from None
+            require(grant.roster_id == actor)
+        return person
+
+    def patient(self, key, *, portal=True):
+        person = super().patient(key, portal=portal)
+        try:
+            live = patients.get_patient(fixture.A, key)
+        except (patients.PatientNotFound, TimeoutError, ConnectionError):
+            # Let both staff paths retire the attempt before the registry recovers.
+            raise Held() from None
+        require(live["active"] and live["patient_id"] == key and live["practice_id"] == person["practice"] == fixture.A
+                and live["office_id"] == person["office"] == fixture.OFF)
+        return person
+
+
+class FormScreen(web.FormScreen):
+    def patient(self, op, data):
+        if frappe.conf.get("t026_keycloak") == 1:
+            return super().patient(op, data)
+        # The older local password rehearsal is available only to this fixture.
+        return Screen.patient(self, op, data)
+
+    def staff_tasks(self, key):
+        # The detail screen renders one authorized row from the same roster.
+        actor, action, rows = self.owner.disclosure
+        require(action == "staff_list" and key in rows)
+        self.owner.disclosure = (actor, "staff_detail", [key])
+        return super().staff_tasks(key)
+
+
+def portal_time():
+    # Only the private test controller can advance the portal business clock.
+    rows = frappe.db.sql("SELECT frozen FROM t026_clock")
+    return rows[0][0] if rows else int(time.time())
+
+
+def facility_screen(api, identity):
+    """Read only synthetic aliases through the installed site's current roster grant."""
+    from datetime import datetime, timezone
+    from html import escape
+
+    from open_practice.patient_portal.accounts import PortalAccounts
+    from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
+
+    actor = api.keycloak.actor(identity)
+    practice, office, site = fixture.A, fixture.OFF, "t026-alf"
+    require(api.sql("SELECT 1 FROM practices WHERE id=? AND enabled=1 FOR UPDATE", practice).fetchone())
+    membership = api.sql(
+        "SELECT actor FROM grants WHERE actor=? AND practice=? AND office=? AND capability=? FOR UPDATE",
+        actor, practice, office, "roster:" + site,
+    ).fetchone()
+    require(membership)
+    label = frappe.db.get_value("Registry Session Location", {"name": site, "office": office},
+                                "alf_label", for_update=True)
+    require(label)
+    accounts = PortalAccounts()
+    grant = accounts.add_login(membership["actor"], practice, "facility", "provider-a",
+                               site=site, evidence="fixture-review", operations={"roster"})
+    session = api.keycloak.accounts(accounts, identity)
+    require(session.my_accounts() == (grant,))
+    selection = session.switch(grant.id)
+
+    # The synthetic service periods are independent of the caller and of the registry patients.
+    roster = FacilityRoster()
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    for resident, scope, organization, location in (
+        ("north", fixture.A, "provider-a", "t026-alf"),
+        ("south", fixture.A, "provider-a", "south-alf"),
+        ("other", fixture.A, "provider-b", "t026-alf"),
+        ("external", fixture.B, "provider-a", "t026-alf"),
+    ):
+        roster.admit(resident, ServicePeriod(scope, organization, location, resident, start))
+    residents = roster.residents(session, selection)
+    viewer = audit.PortalViewer(practice, office, digest("membership:" + actor), "membership")
+    prepared(viewer, "facility_roster", list(residents))
+    rows = "".join(f"<li>Synthetic {escape(resident.title())}</li>" for resident in residents)
+    body = f"<h2>{escape(label)} roster</h2><ul>{rows}</ul>"
+    return Screen(None, Context("guest"), "", **practice_phones()).page(body)
+
+
+def scope(api, *, fields=None):
+    user = frappe.session.user
+    principal = None
+    if user != "Guest" and frappe.conf.get("t026_keycloak") == 1:
+        from t026_host import portal_site
+
+        principal = portal_site.principal(user)
+        if portal_site.portal_user(user):
+            api.keycloak = portal_site.login().provider
+        if user == portal_site.FACILITY:
+            require(frappe.request.method == "GET" and not fields)
+            return Context("facility", identity=principal)
+    if user == fixture.bench.REGISTRAR:
+        try:
+            staff = fixture.actor()
+        except (RegistryAccessDenied, TimeoutError, ConnectionError):
+            action = (fields or {}).get("op")
+            if action in ("confirm", "dispatch"):
+                stop_withdrawn_attempt(api, action, fields=fields)
+            raise RegistryAccessDenied() from None
+        require(staff.roster_id == fixture.STAFF)
+        return Context("staff", actor=staff.roster_id)
+    if user in (PATIENT, SHARED):
+        if principal is not None:
+            return Context("patient", identity=principal)
+        # Distinct authenticated subjects, even when both receive the same email.
+        subject = "test-person" if user == PATIENT else "second-person"
+        return Context("patient", identity=IDP._verified_subject(subject))
+    if user == "Guest":
+        return Context("guest")
+
+    # A separate verifier may have patient read without any delivery authority.
+    def current_reader():
+        return resolve_staff_actor(user, practice_id=fixture.A, office_id=fixture.OFF,
+                                   capability="patient.read", for_update=True)
+
+    reader = current_reader()
+    api.verification = registry_invitations.RegistryVerification(api, reader, current_reader, prepared)
+    return Context("verifier", actor=reader.roster_id)
+
+
+def restore(context, token):
+    if token:
+        record = frappe.db.sql("SELECT body FROM t026_views WHERE handle=%s AND expires>%s FOR UPDATE",
+                               (digest(token), int(time.time())))
+        if record:
+            state = json.loads(cipher().decrypt(record[0][0].encode(), ttl=TTL))
+            if state["user"] == frappe.session.user and state["role"] == context.role:
+                for name in ("epoch", "guest", "kind", "generation", "signed_in"):
+                    setattr(context, name, state[name])
+                return token, state["guard"]
+    require(frappe.request.method == "GET")
+    return opaque(), opaque()
+
+
+def save(context, token, guard):
+    state = asdict(context)
+    state.pop("identity")
+    state.pop("actor")
+    state.update(user=frappe.session.user, guard=guard)
+    payload = cipher().encrypt(json.dumps(state).encode()).decode()
+    frappe.db.sql(
+        "INSERT INTO t026_views VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE "
+        "body=VALUES(body),expires=VALUES(expires)", (digest(token), payload, int(time.time()) + TTL),
+    )
+
+
+def portal_command():
+    db = WebConnection(fixture.A)
+    owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
+                             v1._practice_day, v1._handle_key())
+    return WebPortal(db, portal_time, retain, registry_email=owner, schedule=schedule(db), keycloak=IDP).command()
+
+
+def screen_controller():
+    t026_store.check_site()
+    return web.PortalScreen(ORIGIN, portal_command, scope, restore, save, facility_screen, FormScreen)
+
+
+class RegistryInvitationConnection(t026_store.Connection):
+    def commit(self):
+        # The registry response owns the single transaction and audit anchor.
+        pass
+
+
+def stop_withdrawn_attempt(api, action, *, fields):
+    """A withdrawn communication grant permits no disclosure or delivery."""
+    # Resolve the current office reader again before retiring their own attempt.
+    staff = resolve_staff_actor(frappe.session.user, practice_id=fixture.A, office_id=fixture.OFF,
+                                capability="patient.read", for_update=True)
+    require((staff.roster_id, staff.role, staff.practice_id, staff.office_id)
+            == (fixture.STAFF, fixture.bench.ROLE, fixture.A, fixture.OFF))
+    # A denied screen request has not reached Screen.handle's guard yet.
+    require(frappe.request.method == "POST" and fields.get("key"))
+    _, guard = restore(Context("staff", actor=staff.roster_id), frappe.request.cookies.get(COOKIE))
+    require(fields["guard"] == guard)
+    patient = api.one("SELECT patient FROM invites WHERE id=? AND actor=?",
+                      fields["key"], staff.roster_id)["patient"]
+    key, _, revision = registry_invitations.invitation_state(api, staff.roster_id, patient)
+    require(key == fields["key"])
+    api.staff(staff.roster_id, patient, "invite")
+    registry_invitations.stop_unavailable_invitation(api, staff, patient, action, revision)
+    # The only write so far is the terminal stop and its audit trigger. Anchor
+    # it before both entry points roll back the rejected request.
+    audit.commit_and_anchor(fixture.A)
+
+
+def invitation_controller():
+    def principal():
+        if frappe.conf.get("t026_keycloak") == 1:
+            from t026_host import portal_site
+
+            return portal_site.principal(frappe.session.user)
+        # Only the disposable bench can substitute its local test identity.
+        return IDP._verified_subject(frappe.session.user)
+
+    def open_portal():
+        owner = RegistryContacts(frappe.session.user, fixture.authority, patients.get_patient,
+                                 v1._practice_day, v1._handle_key())
+        return WebPortal(RegistryInvitationConnection(fixture.A), portal_time, retain, registry_email=owner)
+
+    return StaffInvitations(ORIGIN, fixture.A, fixture.OFF, principal, open_portal)

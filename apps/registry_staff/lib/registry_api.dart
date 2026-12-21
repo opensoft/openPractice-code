@@ -36,6 +36,8 @@ class RegistryApi {
   final http.Client _client;
   final String _csrf;
   final Duration timeout;
+  final Uri? _invitationRoute;
+  bool get portalInvitations => _invitationRoute != null;
 
   // A fresh sign-in creates a new client. Once access is lost, even an
   // earlier request that succeeds must not restore this session's data.
@@ -55,7 +57,20 @@ class RegistryApi {
     this._client,
     this._csrf, {
     this.timeout = const Duration(seconds: 20),
-  });
+    String portalInvitationMethod = const String.fromEnvironment(
+      'OPENPRACTICE_PORTAL_INVITATION_METHOD',
+    ),
+  }) : _invitationRoute = _portalRoute(portalInvitationMethod);
+
+  // Only a build-selected Frappe method on the current site can receive
+  // invitation requests. The site still authorizes each action separately.
+  static Uri? _portalRoute(String method) {
+    final valid = RegExp(
+      r'^open_practice\.(?:[a-z_][a-z0-9_]*\.)+invitation_v1$',
+    );
+    if (!valid.hasMatch(method)) return null;
+    return Uri(path: '/api/method/$method');
+  }
 
   // A response may arrive after the patient route has closed. Only this
   // signed-in client may resume the original request for that patient.
@@ -187,10 +202,54 @@ class RegistryApi {
     }
   }
 
+  // A record route can close while a write is still running. A replacement
+  // view must read after that write, without delaying unrelated patients.
+  final _invitationWrites = <(String, String, String), Completer<void>>{};
+
+  Future<Record> invitation(Record request) async {
+    final scope = (
+      request['practice_id'] as String,
+      request['office_id'] as String,
+      request['patient_id'] as String,
+    );
+    while (_invitationWrites.containsKey(scope)) {
+      if (_ended) throw _accessEnded;
+      await _invitationWrites[scope]!.future.timeout(
+        timeout,
+        onTimeout: () => throw const RegistryFailure(
+          'The invitation is still pending. Refresh its status again.',
+        ),
+      );
+    }
+    if (request['action'] == 'status') {
+      return call('portal_invitation', request);
+    }
+    final done = Completer<void>();
+    _invitationWrites[scope] = done;
+    unawaited(
+      done.future.then<void>((_) {
+        _invitationWrites.remove(scope);
+      }),
+    );
+    try {
+      return await _call('portal_invitation', request, invitationWrite: done);
+    } finally {
+      // Validation or a synchronous client failure can precede the POST.
+      if (!done.isCompleted) done.complete();
+    }
+  }
+
   Future<Map<String, dynamic>> call(
     String operation,
     Map<String, dynamic> request, {
     String? idempotencyKey,
+  }) => _call(operation, request, idempotencyKey: idempotencyKey);
+
+  Future<Record> _call(
+    String operation,
+    Record request, {
+    String? idempotencyKey,
+    Completer<void>? invitationWrite,
   }) async {
     if (!RegExp(r'^[a-z_]+$').hasMatch(operation)) {
       throw ArgumentError('Invalid registry operation.');
@@ -202,12 +261,18 @@ class RegistryApi {
         accessLost: true,
       );
     }
+    final route = operation == 'portal_invitation'
+        ? _invitationRoute
+        : Uri(path: '/api/method/open_practice.registry.api.v1.$operation');
+    if (route == null) {
+      throw const RegistryFailure('Portal invitations are unavailable.');
+    }
     final http.Response response;
     var timedOut = false;
     try {
-      response = await _client
+      final pending = _client
           .post(
-            Uri(path: '/api/method/open_practice.registry.api.v1.$operation'),
+            route,
             headers: {
               'content-type': 'application/json',
               'x-frappe-csrf-token': _csrf,
@@ -226,8 +291,14 @@ class RegistryApi {
               }
             }
             return reply;
-          })
-          .timeout(timeout);
+          });
+      // A UI timeout does not cancel the POST. Keep this patient's next
+      // read behind the transport, including a late denial or client error.
+      // The caller handles the error. Waiters need only the settlement.
+      invitationWrite?.complete(
+        pending.then<void>((_) {}, onError: (Object _) {}),
+      );
+      response = await pending.timeout(timeout);
     } on TimeoutException {
       timedOut = true;
       if (_ended) throw _accessEnded;

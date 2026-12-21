@@ -150,17 +150,38 @@ def choose_destination(role, channel, instructions, ordinary, *, day, home_addre
     return next(iter(choices.values())) if len(choices) == 1 else None
 
 
-def _delivery_policies(practice, party, role, day):
-    """Keep a recipient's instructions local and inherit only applicable flags."""
-    instructions, _ = project(practice, party, day)
+def _delivery_policies(practice, party, role, day, *, version_channel=None, portal_history=None, history_channel=None):
+    """Keep historical delivery revisions separate from current audit subjects."""
+    def current(subject, *, linked=False):
+        if portal_history is None:
+            return project(practice, subject, day)[0]
+        rows, history = project(practice, subject, day, include_history=True)
+        # A same-day lift can supersede the restriction between two portal
+        # requests. Only include ended versions for the delivery channel.
+        for item in history:
+            if (item["effective_on"] <= day and not is_current(item, day)
+                    and relevant(item, linked=linked, channel=history_channel)):
+                portal_history.append(item["version_id"])
+        return rows
+
+    def relevant(row, *, linked=False, channel=version_channel):
+        if channel is None:
+            return True
+        policy = row["values"]
+        restrictions = policy["restrictions"]
+        return (PROHIBITIONS.get(channel) in restrictions or "alternate_channel_only" in restrictions
+                or (not linked and CHANNELS[channel] in policy["alternate_channels"]))
+
+    instructions = current(party)
     flags = set()
-    subjects = [row["version_id"] for row in instructions]
+    subjects = [row["version_id"] for row in instructions if relevant(row)]
     for linked in sorted(same_person.protected_members(practice, party) - {party}):
-        linked_instructions, _ = project(practice, linked, day)
+        linked_instructions = current(linked, linked=True)
         for row in linked_instructions:
             if _applies_to_role(row["values"], role, day):
                 flags.update(row["values"]["restrictions"])
-                subjects.append(row["version_id"])
+                if relevant(row, linked=True):
+                    subjects.append(row["version_id"])
     return [row["values"] for row in instructions], flags, subjects
 
 
@@ -170,7 +191,7 @@ def export_restriction_codes(practice, party, role, day):
     return sorted(codes)
 
 
-def _role_contacts(patient, party, assignment, channel, day):
+def _role_contacts(patient, party, assignment, channel, day, *, portal_history=None):
     import frappe
     from . import guarantors, patients
 
@@ -182,7 +203,15 @@ def _role_contacts(patient, party, assignment, channel, day):
     if len(roles) > 1:
         return [], home, subjects
     if roles and (party == patient["party_id"] or kind == "postal_address"):
-        view = contacts.project({"practice_id": practice, "patient_id": roles[0]}, as_of=day)
+        recipient = {"practice_id": practice, "patient_id": roles[0]}
+        if portal_history is None:
+            view = contacts.project(recipient, as_of=day)
+        else:
+            view = contacts.project(recipient, as_of=day, include_history=True)
+            portal_history.extend(
+                item["version_id"] for item in view.get("history", ())
+                if item["fact_kind"] == kind and item["effective_on"] <= day and not is_current(item, day)
+            )
         relevant = view[contacts.PROJECTIONS[kind]]
         subjects.extend(row["version_id"] for row in relevant)
         if kind == "postal_address":
@@ -221,15 +250,20 @@ def owner_notice_destination(practice, party, day):
     return None, None
 
 
-def _evaluate(patient, role, channel, day):
+def _evaluate(patient, role, channel, day, *, channel_versions=False, portal_history=None):
     from . import guarantors
 
     practice, patient_id = patient["practice_id"], patient["patient_id"]
     assignment = guarantors.effective(patient, guarantors.timeline(patient), day) if role == "guarantor" else None
     party = assignment["party_id"] if assignment else patient["party_id"]
     relationship = assignment.get("version_id") if assignment else None
-    policies, flags, policy_subjects = _delivery_policies(practice, party, role, day)
-    ordinary, home, contact_subjects = _role_contacts(patient, party, assignment, channel, day)
+    policies, flags, policy_subjects = _delivery_policies(
+        practice, party, role, day, version_channel=channel if channel_versions else None,
+        portal_history=portal_history, history_channel=channel,
+    )
+    ordinary, home, contact_subjects = _role_contacts(
+        patient, party, assignment, channel, day, portal_history=portal_history,
+    )
     destination = choose_destination(
         role, channel, policies, ordinary, day=day, home_addresses=home, inherited_restrictions=flags,
     )
@@ -239,12 +273,72 @@ def _evaluate(patient, role, channel, day):
     return party, relationship, destination, subjects
 
 
+def _portal_versions(subjects, history):
+    # Preserve bindings on unchanged records. Ended revisions cannot stand in
+    # for current subjects or add historical records to a delivery audit.
+    return sorted(subjects) + [("ended", version) for version in sorted(history)]
+
+
+def guest_contact_binding(patient, *, channel, contact_ref, day, tokens, expected=None):
+    """A scoped guest check can compare permission without receiving contact details."""
+    if channel not in ("email", "text_message") or not patient["active"]:
+        return None
+    history = []
+    _, _, destination, subjects = _evaluate(
+        patient, "patient", channel, day, channel_versions=True, portal_history=history,
+    )
+    if not destination or (expected is not None and destination != expected):
+        return None
+    return tokens.fingerprint("portal-guest-contact", [
+        patient["practice_id"], patient["office_id"], patient["patient_id"], channel,
+        contact_ref, destination, _portal_versions(subjects, history),
+    ])
+
+
 def _review_digest(tokens, work_id, party, relationship, channel, destination):
     return tokens.fingerprint("contact-hold-reviewed", [work_id, party, relationship, channel, destination])
 
 
 def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, tokens):
     """Resolve a current destination or keep review work with the named requester."""
+    result, _ = _resolve(
+        patient, actor, role=role, channel=channel, contact_ref=contact_ref, day=day,
+        request_id=request_id, tokens=tokens,
+    )
+    return result
+
+
+def resolve_invitation_email(patient, actor, *, contact_ref, day, request_id, tokens):
+    """Bind the portal's decision to the exact permitted email and current owner versions."""
+    history = []
+    result, subjects = _resolve(
+        patient, actor, role="patient", channel="email", contact_ref=contact_ref, day=day,
+        request_id=request_id, tokens=tokens, portal_history=history,
+    )
+    if result["status"] != "permitted" or result["channel"] != "email":
+        return None
+    address = result["destination"]["address"]
+    return address, _invitation_binding(patient, actor.roster_id, contact_ref, address, subjects, history, tokens)
+
+
+def _invitation_binding(patient, issuer, ref, address, subjects, history, tokens):
+    return tokens.fingerprint("portal-invitation-email", [
+        patient["practice_id"], patient["office_id"], patient["patient_id"],
+        issuer, ref, address, _portal_versions(subjects, history),
+    ])
+
+
+def invitation_binding(patient, *, issuer, contact_ref, day, tokens):
+    """Recheck the issuing decision without sending mail or creating staff work."""
+    history = []
+    _, _, destination, subjects = _evaluate(patient, "patient", "email", day, portal_history=history)
+    if not destination:
+        return None
+    return _invitation_binding(patient, issuer, contact_ref, destination["address"],
+                               list(dict.fromkeys(subjects)), history, tokens)
+
+
+def _resolve(patient, actor, *, role, channel, contact_ref, day, request_id, tokens, portal_history=None):
     import frappe
     from . import audit, protective_effects
 
@@ -267,7 +361,9 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
         raise ApiFault(409, "idempotency_conflict")
 
     use_channel = prior.reviewed_channel if prior and prior.state == "Reviewed" else channel
-    party, relationship, destination, subjects = _evaluate(patient, role, use_channel, day)
+    party, relationship, destination, subjects = _evaluate(
+        patient, role, use_channel, day, portal_history=portal_history,
+    )
     reopened = False
     if prior and prior.state == "Reviewed":
         current = destination and _review_digest(tokens, work_id, party, relationship, use_channel, destination)
@@ -297,7 +393,7 @@ def resolve(patient, actor, *, role, channel, contact_ref, day, request_id, toke
             actor, action="read_patient", request_id=request_id, subjects=subjects,
             reason_code="contact_delivery", after={"role": role, "channel": use_channel, "status": result["status"]},
         )
-    return result
+    return result, subjects
 
 
 def review_hold(patient, actor, *, work_id, channel, day, request_id, tokens):

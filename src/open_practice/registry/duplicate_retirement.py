@@ -61,7 +61,7 @@ def _patients(actor, action):
 
 
 def _has_future_booking(practice, patient, local_now):
-    scope = {"registry_practice": practice, "registry_patient": patient}
+    scope = {"registry_practice": practice, "registry_patient": patient, "stage": ["!=", "cancelled"]}
     today = local_now.date().isoformat()
     if frappe.db.get_values(desk.APPOINTMENT, {**scope, "day": [">", today]}, "name", limit=1, for_update=True):
         return True

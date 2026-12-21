@@ -192,11 +192,14 @@ class StandingRounds:
             in_service=lambda n: allowed(n, period.end), skip=self.lab.skipped, existing=existing)
         if not self.lab.roster.is_current(period) or self.lab.wednesday.facility_access() != grant:
             raise PermissionError
-        rows = (replace(r, status="pending", reason="Dated request needs review.", segment=None)
-                if r.status == "available" and self._near_follow_up(r.need.day, requested, resident)
-                else r for r in rows)
-        return tuple(replace(r, status="pending", reason="Request details need review.")
-                     if r.need.day in conflicts and r.status == "existing" else r for r in rows)
+        return tuple(self._review_occurrence(row, conflicts, requested, resident) for row in rows)
+
+    def _review_occurrence(self, row, conflicts, requested, resident):
+        if row.status == "available" and self._near_follow_up(row.need.day, requested, resident):
+            return replace(row, status="pending", reason="Dated request needs review.", segment=None)
+        if row.status == "existing" and row.need.day in conflicts:
+            return replace(row, status="pending", reason="Request details need review.")
+        return row
 
     def _proposal(self):
         period = self.lab.roster.require_resident(self.lab.session, self.lab.selection, self.lab.resident)

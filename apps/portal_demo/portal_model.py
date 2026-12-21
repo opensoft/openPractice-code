@@ -134,8 +134,10 @@ class FlutterPortal(PortalUI):
     def calendar(self):
         choices = [option(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
                    for r in schedulable(self.session)]
-        sections = [section("One day, one provider", ["All times in UTC. Availability is rechecked at confirmation."],
-                            [self.action("Find appointments", self.find)], choices)]
+        actions = [self.action(label, command) for label, command in self.searches()]
+        sections = [section("One day, one provider", [
+            self.filters.summary(), "All times in UTC. Choose a day or provider to search again.",
+            "Availability is rechecked at confirmation."], actions, choices)]
         for offer in self.offers:
             label = f"{stamp(offer.starts, True)}–{stamp(offer.ends)}"
             submit = self.tap("Confirm appointments", lambda o=offer, k=token_urlsafe(24): self.confirm(o, k))

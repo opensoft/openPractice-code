@@ -1,7 +1,8 @@
 """One local synthetic practice. No credentials, email delivery or real identities."""
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -15,7 +16,7 @@ from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms
 from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.registry_family_access import FamilyAccess
-from open_practice.patient_portal.registry_family_booking import FamilyBooking
+from open_practice.patient_portal.registry_family_booking import FamilyBooking, SearchWindow
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 from open_practice.patient_portal.workflows import Portal, SCHEMA, require
 
@@ -28,6 +29,38 @@ FAMILIES = {"maya": ("Maya", "Nia", "Eli", "Theo"), "lea": ("Lea", "Jo", "Finn",
 NAMES = {n.lower(): n for family in FAMILIES.values() for n in family}
 SITES = {"N1": "Willow Court", "N2": "Oak Terrace", "S1": "Pine House", "S2": "River Grove"}
 ROSTERS = {site: tuple(f"{site}-{i}" for i in range(1, 5)) for site in SITES}
+
+
+CLINIC_HOURS = {"Dr. Aspen": 9, "Dr. Lake": 14}
+DAYS = tuple(NOW.replace(day=day, hour=0) for day in (5, 6, 7, 8))
+
+
+@dataclass(frozen=True)
+class FamilyFilter:
+    """Only the host's published demo days and providers can become search criteria."""
+    day: datetime | None = None
+    provider: str | None = None
+
+    def __post_init__(self):
+        require(self.day in (None, *DAYS) and self.provider in (None, *CLINIC_HOURS))
+
+    def window(self):
+        start = self.day or DAYS[0]
+        end = (self.day or DAYS[-1]) + timedelta(days=1)
+        return SearchWindow(int(start.timestamp()), int(end.timestamp()), provider=self.provider)
+
+    def summary(self):
+        day = self.day.strftime("%a, %b %-d") if self.day else "Any day"
+        return f"{day} · {self.provider or 'Any provider'}"
+
+    def choices(self):
+        yield "Find appointments", self
+        for name in (*CLINIC_HOURS, None):
+            if name != self.provider:
+                yield name or "Any provider", replace(self, provider=name)
+        for day in (*DAYS, None):
+            if day != self.day:
+                yield day.strftime("%a, %b %-d") if day else "Any day", replace(self, day=day)
 
 
 def duration(ref):
@@ -114,10 +147,10 @@ class Practice:
         for actor, right in [("registry", "review_intake"), ("reviewer", "review_representation")]:
             db.execute("INSERT INTO grants VALUES(?,?,?,?)", (actor, PRACTICE, OFFICE, right))
         # Each published block has a 30-minute adult slot and three child slots.
-        for provider, hour in [("Dr. Aspen", 9), ("Dr. Lake", 14)]:
+        for provider, hour in CLINIC_HOURS.items():
             db.execute("INSERT INTO clinicians VALUES (?,?,1,1,1)", (PRACTICE, provider))
-            for day in (5, 6, 7, 8):
-                start = int(NOW.replace(day=day, hour=hour).timestamp())
+            for day in DAYS:
+                start = int(day.replace(hour=hour).timestamp())
                 for minutes in (30, 20, 20, 20):
                     end = start + minutes * 60
                     db.execute("INSERT INTO slots VALUES (?,?,?,?,?,?,?,'UTC',1,0,?,'Demo',1)",
@@ -196,12 +229,14 @@ class Practice:
                     ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,
                                    scheduling=True, expires=clock() + 86400 * 60)
 
-    def search(self, who, session, refs):
+    def search(self, who, session, refs, *, filters=FamilyFilter()):
+        require(type(filters) is FamilyFilter)
         patients = schedulable(session)
         refs = selected(refs, patients)
         active = session.switch(patients[refs[0]].id)
         visits = tuple(Visit(ref, duration(ref)) for ref in refs)
-        offers = self.booking.search(self.command, self.principal(who), session, active, visits)
+        offers = self.booking.search(self.command, self.principal(who), session, active, visits,
+                                     window=filters.window())
         return active, offers
 
     def appointments(self, session):

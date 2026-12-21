@@ -56,6 +56,13 @@ def exercise(browser, url):
     click(family, "Withdraw registration for Nia")
     see(family, "Registration withdrawn.")
     register(family)
+    click(family, "Dr. Lake")
+    click(family, "Thu, Jan 7")
+    see(family, "Thu, Jan 7 · Dr. Lake")
+    see(family, "14:00–15:30")
+    assert family.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 1
+    click(family, "Any provider")
+    click(family, "Any day")
     click(family, FIND_APPOINTMENTS)
     see(family, "09:00–10:30")
     click(other, "Register")

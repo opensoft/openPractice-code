@@ -72,6 +72,20 @@ class DatedCapacityTests(TestCase):
         self.assertEqual(len(self.planner.weekly_requests()), 36)
         self.assertFalse(self.planner.history())
 
+    def test_overloaded_primary_keeps_its_work_and_does_not_hide_independent_shift(self):
+        for site in ("N1", "S1"):
+            self.ui.facility(site)
+            RosterForm(self.site, self.ui.session, site).apply(self.ui, list(ROSTERS[site][1:]), save=False)
+        before = demand(self.site)
+        self.submit("N2")
+        data = self.planner.snapshot()
+        lines = capacity_lines(self.planner, data)
+        self.assertIn("No feasible primary route", lines[1])
+        self.assertIn("Dr. Vale could cover 3 more", lines[1])
+        self.assertIn("85 free", lines[1])
+        self.assertEqual(before, demand(self.site))
+        self.assertEqual(len(self.planner.weekly_requests()), 9)
+
     def test_second_route_respects_discharge_and_missing_return(self):
         data = self.planner.snapshot()
         first = route_for_day(data, WEEK, [])

@@ -80,9 +80,9 @@ def route_for_day(data, day, visits, deadlines=None):
 
 def overflow_route(data, day, visits, primary, deadlines):
     """Keep the first route fixed and use an independent block for unscheduled visits."""
-    if day.weekday() != 0 or not primary:
+    if day.weekday() != 0:
         return None
-    remaining = [v for v in visits if v.id not in primary.scheduled]
+    remaining = [v for v in visits if not primary or v.id not in primary.scheduled]
     if not remaining:
         return None
     sites = available_sites(SECOND, day)
@@ -92,7 +92,7 @@ def overflow_route(data, day, visits, primary, deadlines):
 
 
 def _overflow_summary(data, day, visits, primary, deadlines):
-    remaining = [v.id for v in visits if v.id not in primary.scheduled]
+    remaining = [v.id for v in visits if not primary or v.id not in primary.scheduled]
     if not remaining:
         return " No second shift needed for these requests."
     extra = overflow_route(data, day, visits, primary, deadlines)
@@ -105,7 +105,7 @@ def _overflow_summary(data, day, visits, primary, deadlines):
             f"Second shift · {extra.patient_minutes} patient minutes, {extra.drive_minutes} driving, "
             f"{extra.overhead_minutes} setup and transitions, {extra.buffer_minutes} buffer, "
             f"{extra.remaining_minutes} free.")
-    return text + (" Still pending · " + ", ".join(pending) + "." if pending else " All requests would fit.")
+    return text + (" Still pending · " + ", ".join(pending) + "." if pending else " All dated requests would fit.")
 
 
 def _describe(data, day, visits, deadlines):
@@ -115,7 +115,9 @@ def _describe(data, day, visits, deadlines):
         return f"{label} · All pending on-demand confirmation."
     plan = route_for_day(data, day, visits, deadlines)
     if not plan:
-        return f"{label} · All pending. Check travel, eligibility, service dates and available minutes."
+        warning = (f"{label} · No feasible primary route. Check existing work, travel, eligibility and service dates. "
+                   "The second shift covers dated requests only.")
+        return warning + _overflow_summary(data, day, visits, None, deadlines)
     requested = {v.id for v in visits}
     fitted = [ref for ref in plan.scheduled if ref in requested]
     restricted = [ref for ref in deadlines if ref not in fitted]

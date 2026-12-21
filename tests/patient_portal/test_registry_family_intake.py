@@ -89,6 +89,6 @@ class RegistryIntakeTests(TestCase):
     def test_proof_cannot_be_reused_or_be_the_receipt(self):
         first, second, *_ = self.submit()
         self.review(first, "a", "proof")
-        for evidence in ("proof", second, first):
+        for evidence in ("proof", second, first, "original"):
             with self.assertRaises(Held):
                 self.review(second, "b", evidence)

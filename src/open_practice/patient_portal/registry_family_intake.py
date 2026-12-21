@@ -35,6 +35,8 @@ class RegistryIntake:
                 UNIQUE(practice,proof)
             )
         """)
+        db.execute("CREATE INDEX IF NOT EXISTS family_intake_pending "
+                   "ON family_intake(practice,office,submitted,submission,position) WHERE patient IS NULL")
 
     def _enabled(self, api):
         api.one("SELECT 1 FROM practices WHERE id=? AND enabled=1", self.practice)
@@ -75,8 +77,9 @@ class RegistryIntake:
         result = []
         for row in rows:
             form = json.loads(row["form"])
-            result.append((row["receipt"], FamilyForm(form["ref"], form["relationship"],
-                                                       Answers(**form["defaults"]), Answers(**form["override"]))))
+            member = FamilyForm(form["ref"], form["relationship"],
+                                Answers(**form["defaults"]), Answers(**form["override"]))
+            result.append((row["receipt"], member))
         return tuple(result)
 
     def match(self, api, staff, receipt, patient, *, evidence):
@@ -88,6 +91,7 @@ class RegistryIntake:
         row = api.one("SELECT * FROM family_intake WHERE practice=? AND office=? AND receipt=?",
                       self.practice, self.office, receipt)
         proof = digest(evidence)
+        require(proof != row["submission"])
         if row["patient"] is not None:
             require((patient, proof, staff) == (row["patient"], row["proof"], row["reviewer"]))
             return

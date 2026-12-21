@@ -1,6 +1,7 @@
 """Transactional family reservations against the patient portal's calendar."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -52,6 +53,11 @@ class FamilyBookingTests(TestCase):
         result = self.book()
         self.assertEqual(len(set(result)), 4)
         self.site = Site(self.path, reopen=True)
+        self.session.logout()
+        self.session = IDP.accounts(self.accounts, ALICE)
+        with self.assertRaises(PermissionError):
+            self.book()
+        self.selection = self.session.switch(self.grants[0].id)
         self.assertEqual(self.book(), result)
         self.assertEqual(self.site.count("visits"), 5)  # Includes one historical visit.
         with self.site.command() as api:
@@ -95,9 +101,36 @@ class FamilyBookingTests(TestCase):
             self.book()
         self.assertEqual(self.site.count("history"), 0)
 
+    def test_revocation_at_commit_hides_response_without_reversing_appointments(self):
+        @contextmanager
+        def revoke_at_commit():
+            with self.site.command() as api:
+                yield api
+            self.accounts.revoke(self.grants[-1].id)
+
+        with self.assertRaises(PermissionError):
+            self.booking.confirm(revoke_at_commit, ALICE, self.session, self.selection, "original", tuple(self.choices))
+        self.assertEqual(self.site.count("history"), 4)
+        self.assertEqual(self.site.count("family_bookings"), 1)
+
+    def test_cancelled_appointment_never_reconfirms(self):
+        result = self.book()
+        self.site.change("UPDATE visits SET state='cancelled' WHERE id=?", result[-1])
+        with self.assertRaises(Held):
+            self.book()
+        self.assertEqual(self.site.count("history"), 4)
+
+    def test_slot_revision_checked_before_writing(self):
+        self.site.change("UPDATE slots SET revision=2 WHERE id='slot-child3'")
+        with self.assertRaises(SlotTaken):
+            self.book()
+        self.assertEqual(self.site.count("history"), 0)
+
     def test_gap_and_different_clinician_with_current_slot_revision_are_refused(self):
         for edit in ("starts=starts+60", "clinician='Dr Lake'", "location='East'"):
             with self.subTest(edit=edit):
+                self.site.change("UPDATE slots SET starts=ends-1200,clinician='Dr Aspen',location='West clinic' "
+                                 "WHERE id='slot-child3'")
                 self.site.change("UPDATE slots SET " + edit + " WHERE id='slot-child3'")
                 with self.site.command() as api:
                     rev = api.one("SELECT revision FROM slots WHERE id='slot-child3'")["revision"]

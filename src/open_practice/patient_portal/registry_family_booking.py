@@ -12,7 +12,7 @@ import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .accounts import PortalSession, _references
-from .workflows import Held, SlotTaken, digest, opaque, require
+from .workflows import Held, SlotTaken, current_reservation, digest, opaque, require
 
 
 @dataclass(frozen=True, repr=False)
@@ -63,14 +63,13 @@ class FamilyBooking:
             )
         """)
 
-    def _authorize(self, api, principal, session, selection, choices):
-        actor = api.identity_key(principal)
+    def _authorize(self, actor, session, selection, choices):
         require(isinstance(session, PortalSession) and session._store is self.accounts and session._actor == actor)
         current = session.require(selection, "schedule")
         require(current.kind == "patient" and current.practice == self.practice)
         grants = session.require_patients(self.practice, [c.patient for c in choices], "schedule", selection=selection)
         require(all(g.id == c.grant for g, c in zip(grants, choices)))
-        return actor
+        return current.id
 
     def _patients(self, api, choices):
         patients = [api.patient(c.patient) for c in choices]
@@ -102,10 +101,11 @@ class FamilyBooking:
         _references(key, selection)
         require(type(choices) is tuple and choices and all(type(c) is Choice for c in choices))
         require(len({c.patient for c in choices}) == len(choices))
-        intent = json.dumps([self.office, selection, [asdict(c) for c in choices]], sort_keys=True)
-        fingerprint = sha256(intent.encode()).hexdigest()
         with command() as api:
-            actor = self._authorize(api, principal, session, selection, choices)
+            actor = api.identity_key(principal)
+            selected = self._authorize(actor, session, selection, choices)
+            intent = json.dumps([self.office, selected, [asdict(c) for c in choices]], sort_keys=True)
+            fingerprint = sha256(intent.encode()).hexdigest()
             patients = self._patients(api, choices)
             scope = self.practice, actor, digest(key)
             receipt = api.sql("SELECT intent,visits FROM family_bookings "
@@ -117,5 +117,11 @@ class FamilyBooking:
             else:
                 require(receipt["intent"] == fingerprint)
                 visits = tuple(json.loads(receipt["visits"]))
-            self._authorize(api, principal, session, selection, choices)
+                require(len(visits) == len(choices))
+                for choice, thread in zip(choices, visits):
+                    visit = api._visit(choice.patient, thread)
+                    require(current_reservation(visit, choice.slot, 1, choice.revision))
+            self._authorize(actor, session, selection, choices)
+        # A late withdrawal suppresses delivery without undoing a completed transaction.
+        self._authorize(actor, session, selection, choices)
         return visits

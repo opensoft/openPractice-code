@@ -33,15 +33,24 @@ class StandingRounds:
         self.review = SeriesReview(lab.store, lab.roster, clock=lambda: lab.now)
         self.saved = None
 
-    def schedule(self, only=None):
+    def reserved(self, only=None):
+        """Protect full planned trips, including travel, even before a site books."""
+        return tuple(self._blocks(only))
+
+    def _blocks(self, only):
         dates = {day for pattern in self.patterns.values() for day in pattern.dates()
                  if only is None or day == only}
-        windows, drives = [], []
         for day in sorted(dates):
             mode, minutes = DAYS[day.weekday()]
             block = Block(self.provider, minutes, "office", "office", frozenset({SITE}), buffer=10)
             confirmed = day != self.start + timedelta(days=4)
-            windows.append(Window(day, mode, Candidate(block, 540, confirmed)))
+            yield Window(day, mode, Candidate(block, 540, confirmed))
+
+    def schedule(self, only=None):
+        windows = self.reserved(only)
+        drives = []
+        for window in windows:
+            day = window.day
             drives.extend((Drive("office", SITE, day, 540, 720, 25),
                            Drive(SITE, "office", day, 540, 720, 20)))
         credentials = (Credential(self.practice, SITE, "rounds", self.provider, self.start),)

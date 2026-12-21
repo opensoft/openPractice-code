@@ -4,6 +4,7 @@ from components import button, check, dropdown, grid, line, metric, panel, selec
 from day_example import SITE_DAY, STAFF_DAY
 from day_views import progress
 from estimate_example import duration_review
+from family_example import visit_types
 from lab import ACTOR, CADENCES, DATED, DAY, FAMILY, PRACTICE, SCENARIOS, SITES, dated_team, sim, team_example
 from operations import STAFF_TOOLS, can_coordinate
 from operations_views import provider, readiness, relationships, territories
@@ -164,25 +165,50 @@ def review(lab):
 
 def family(lab):
     lab.access("patient")
-    people = "".join(check("person", p, patient_name(p), f"{FAMILY[p][1]} min", True)
-                     for p in lab.patients())
+    patients = {p: patient_name(p) for p in lab.patients()}
+    people = ""
+    saved = {v.patient: v.visit_type for v in lab.clinic.saved.visits}
+    for ref, name in patients.items():
+        short, minutes = FAMILY[ref]
+        people += check("person", ref, name, "", not saved or ref in saved)
+        people += dropdown("visit-" + ref, f"Visit for {short}", visit_types(minutes), saved.get(ref))
     return (title("Patients", "Schedule family",
-                  "Choose who needs a visit. We’ll look for consecutive times with the same provider.")
-            + f'<section>{people}{button("Find appointments", "find")}</section>')
+                  "Choose who needs a visit at the clinic. Everyone you select will see the same provider back to back.")
+            + grid(panel("Who needs care?", people) + panel("When and with whom?", lab.clinic.preferences(patients)))
+            + button("Find appointments", "find"))
+
+
+def _times(blocks):
+    by_session = {}
+    for index, block in enumerate(blocks):
+        by_session.setdefault((block.day, block.provider), []).append((index, block))
+    sections = ""
+    for (day, provider), entries in by_session.items():
+        heading = f"{provider} · {day:%A, %B %d}"
+        choices = ""
+        for index, block in entries:
+            label = f"{time(block.start)} – {time(block.end)}"
+            if len(by_session) > 1:
+                label += f" · {provider} · {day:%b %d}"
+            choices += button(label, f"book-{index}", "secondary")
+        sections += panel(heading, f'<div class="slots">{choices}</div>')
+    return sections
 
 
 def options(lab):
-    if not lab.options:
-        return title("Patients", "No complete block", "No appointments were booked. Try a smaller group.")
-    first = lab.options[0]
+    blocks = lab.options if lab.moving else lab.search.options(lab.session, lab.selection)
+    revise = "" if lab.moving else button("Change search", "change-search", "secondary")
+    if not blocks:
+        return title("Patients", "No complete block",
+                     "No appointments were booked. Try a different time, provider or group.") + revise
+    first = blocks[0]
     lab.check_preview(first.visits)
-    choices = "".join(button(f"{time(b.start)} – {time(b.end)}", f"book-{i}", "secondary")
-                      for i, b in enumerate(lab.options))
+    order = "".join(line(f"{i}. {patient_name(v.patient)}", f"{v.visit_type.capitalize()} · {v.minutes} min")
+                    for i, v in enumerate(first.visits, 1))
     instruction = ("Choose a new time for the selected visits. The others will stay in place."
                    if lab.moving else "Select a time to confirm this entire group on the sample calendar.")
     return (title("Family appointments", f"{first.end-first.start} min together", instruction)
-            + f'<section><h2>{first.provider} · {first.day:%A, %B %d}</h2>'
-            + f'<div class="slots">{choices}</div></section>')
+            + panel("Visit order", order + revise) + _times(blocks))
 
 
 def confirmed(lab):
@@ -204,10 +230,12 @@ def confirmed(lab):
         rows += ('<p class="note">Select the visits you want to move to next Monday. '
                  'The current times stay reserved until you confirm a replacement.</p>'
                  + button("Move selected visits", "move"))
+    # Loading readiness for later visits may outlive an earlier member's grant.
+    lab.check_preview(bookings)
     count = len(bookings)
     return (title("Family appointments", f"{count} appointment{'s' if count != 1 else ''} confirmed",
                   "These visits are on the sample calendar only.")
-            + f'<section><h2>Dr. Rivera</h2>{rows}</section>'
+            + panel(bookings[0].provider, rows)
             + button("Prepare for visits", "prepare"))
 
 

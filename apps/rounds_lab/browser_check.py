@@ -16,6 +16,8 @@ ADD_LOGIN = "Add Login"
 SIGN_IN = "Sign in"
 SCHEDULE_FAMILY = "Schedule family"
 FIND_APPOINTMENTS = "Find appointments"
+REGISTER = "Register selected"
+CONFIRMED = "4 appointments confirmed"
 UPDATE_PREVIEW = "Update preview"
 APPROVE_ACCESS = "Simulate practice approval"
 BACK = "Back to route"
@@ -33,6 +35,38 @@ RECURRING = "Recurring rounds"
 MONDAY = "Monday progress"
 
 
+def family_preferences(page, click, visible, fits):
+    """A clinic search never reveals why the selected clinician is busy."""
+    click("Login")
+    click(SIGN_IN)
+    click(ADD_LOGIN)
+    click(REGISTER)
+    click(APPROVE_ACCESS)
+    click(SCHEDULE_FAMILY)
+    page.get_by_label("Visit for Nia").select_option("extended")
+    page.get_by_label("Who goes first?").select_option("nia")
+    page.get_by_label("Appointment day").select_option("next")
+    page.get_by_role("combobox", name="Provider", exact=True).select_option("lee")
+    period = page.get_by_label("Time of day")
+    period.select_option("morning")
+    fits()
+    click(FIND_APPOINTMENTS)
+    visible("No complete block")
+    expect(page.get_by_text(WILLOW, exact=False)).to_have_count(0)
+    click("Change search")
+    expect(period).to_have_value("morning")
+    period.select_option("afternoon")
+    click(FIND_APPOINTMENTS)
+    visible("100 min together")
+    visible("1. Nia Lane")
+    visible("Dr. Lee · Monday, January 11")
+    fits()
+    click("12:00 PM – 1:40 PM")
+    visible(CONFIRMED)
+    visible("Mon Jan 11 · 12:00 PM – 12:30 PM")
+    fits()
+
+
 def exercise(page, url):
     page.set_default_timeout(5000)
     page.goto(url)
@@ -46,6 +80,8 @@ def exercise(page, url):
     def fits():
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
+    family_preferences(page, click, visible, fits)
+    page.goto(url)
     fits()
     click("Login")
     click(SIGN_IN)
@@ -53,7 +89,7 @@ def exercise(page, url):
     click(ADD_LOGIN)
     page.get_by_label("Reuse household details").check()
     page.get_by_label("Separate contact for a selected person").select_option("eli")
-    click("Register selected")
+    click(REGISTER)
     visible("Awaiting review")
     visible("Pending · Separate contact · Shared guarantor")
     page.get_by_label("Keep pending").select_option("eli")
@@ -70,7 +106,7 @@ def exercise(page, url):
     click(FIND_APPOINTMENTS)
     visible("90 min together")
     click("9:00 AM – 10:30 AM")
-    visible("4 appointments confirmed")
+    visible(CONFIRMED)
     click("Prepare for visits")
     page.get_by_role("checkbox", name="Maya Lane").check()
     page.get_by_role("checkbox", name=NIA_NAME).check()
@@ -90,7 +126,7 @@ def exercise(page, url):
     click("Move selected visits")
     visible("40 min together")
     click("9:00 AM – 9:40 AM")
-    visible("4 appointments confirmed")
+    visible(CONFIRMED)
     expect(page.get_by_text("Mon Jan 11", exact=False)).to_have_count(2)
     fits()
     click(MY_ACCOUNTS)
@@ -284,7 +320,7 @@ def exercise(page, url):
         assert label not in page.locator("main").inner_text()
     click(ADD_LOGIN)
     page.get_by_role("checkbox", name="Maya Lane").uncheck()
-    click("Register selected")
+    click(REGISTER)
     click(APPROVE_ACCESS)
     click(SCHEDULE_FAMILY)
     click(FIND_APPOINTMENTS)

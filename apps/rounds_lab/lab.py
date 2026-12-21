@@ -9,6 +9,7 @@ from day_example import OPEN_DAY, SITE_DAY, STAFF_DAY, RoundDay
 from operations import STAFF_TOOLS, Operations, can_coordinate
 from planning import forecast_duration, forecast_examples, split_requests
 from pricing_example import MARGINS
+from family_example import Clinic
 from friday_example import FridayRound
 from published_example import WednesdayRound
 from standing_example import StandingRounds
@@ -22,6 +23,7 @@ from open_practice.rounds_eligibility import Credential, Equipment, assess
 from open_practice.recurring_rounds import Pattern, preview_recurring
 from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms, review_family
+from open_practice.patient_portal.family_search import FamilySearch
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
 
 PRACTICE = "Cedar Grove"
@@ -152,12 +154,14 @@ class Lab:
         self.options = ()
         self.minutes, self.margin = 180, 25
         self.start, self.end = "home", "office"
+        self.standing = StandingRounds(self, PRACTICE, LEE, NEXT_DAY, CADENCES)
+        self.clinic = Clinic(DAY, NEXT_DAY, self.standing)
+        self.search = FamilySearch(self.store, PRACTICE)
         self.schedule = groups.GroupSchedule(
             PRACTICE, authorize=self.authorized,
             service_start=lambda site, resident: self.roster.service_start(
                 PRACTICE, "operator-" + site, site, resident),
-            windows=lambda: [groups.Window(day, "clinic", "Dr. Rivera", 540, 720)
-                             for day in (DAY, NEXT_DAY)],
+            windows=self.clinic.windows,
         )
         # A previous shift has already requested seven visits at three sites.
         for site, count in zip(SITES, (3, 2, 2)):
@@ -181,7 +185,6 @@ class Lab:
         self.prep = Preparation(self, PRACTICE)
         self.wednesday = WednesdayRound(self, PRACTICE, CHOI, DAY + timedelta(days=2))
         self.relief = FridayRound(self, PRACTICE, DAY + timedelta(days=4))
-        self.standing = StandingRounds(self, PRACTICE, LEE, NEXT_DAY, CADENCES)
         self.round_day = RoundDay(self, clinician)
 
     @staticmethod
@@ -228,7 +231,7 @@ class Lab:
             if grant.practice != PRACTICE:
                 return False
             if site == "clinic":
-                return grant.kind == "patient" and patient in self.patients()
+                return grant.kind == "patient" and self._can_book(patient)
             if grant.kind == "staff":
                 return self.roster.serves(PRACTICE, "operator-" + site, site, patient)
             if grant.kind != "facility" or grant.site != site:
@@ -237,6 +240,10 @@ class Lab:
             return True
         except PermissionError:
             return False
+
+    def _can_book(self, patient):
+        current, = self.session.require_patients(PRACTICE, (patient,), "schedule", selection=self.selection)
+        return self.page != "options" or current in self.preview
 
     def requests(self, site):
         grant = self.session.require(self.selection, "schedule")
@@ -322,6 +329,8 @@ class Lab:
             self.session.logout()
             self.__init__()
         elif action == "accounts":
+            self.search.cancel()
+            self.clinic.reset()
             self.page, self.selection, self.options = "accounts", None, ()
         elif self.page == "accounts":
             self._choose_account(action)
@@ -488,20 +497,27 @@ class Lab:
             refs = selected(fields.get("person"), self.patients())
             self.preview = self.session.require_patients(PRACTICE, refs, "schedule",
                                                          selection=self.selection)
-            visits = [groups.Visit(p, FAMILY[p][1]) for p in refs]
+            blocks = self.clinic.search(self, refs, FAMILY, fields)
+            self.search.prepare(self.session, self.selection, blocks)
             self.moving = False
-            self.options = self.schedule.family_options(self.actor, "clinic", visits, day=DAY)
+            self.options = blocks
             self.page = "options"
+        elif self.page == "options" and action == "change-search" and not self.moving:
+            self.access("patient")
+            self.search.cancel()
+            self.options = ()
+            self.page = "family"
         elif self.page == "confirmed" and action == "prepare":
             self.visible_bookings()
             self.prep.selected = ()
             self.page = "prepare"
         elif self.page == "confirmed" and action == "move":
-            available = {a.patient: a.reference for a in self.visible_bookings()
+            available = {a.patient: a for a in self.visible_bookings()
                          if a.day == DAY and self.prep.status(a) != "checked_in"}
             patients = selected(fields.get("person"), available)
             self.options = self.schedule.move_options(
-                self.actor, [available[p] for p in patients], day=NEXT_DAY)
+                self.actor, [available[p].reference for p in patients], day=NEXT_DAY,
+                provider=available[patients[0]].provider)
             self.moving = True
             self.page = "options" if self.options else "confirmed"
         elif self.page == "options" and action.startswith("book-"):
@@ -515,12 +531,23 @@ class Lab:
         block = self.options[index]
         self.check_preview(block.visits)
         if isinstance(block, groups.MoveBlock):
-            with self.prep.coord.guard_move(block.originals):
-                result = self.schedule.confirm(self.actor, block, uuid4().hex)
-                moved = {a.reference: a for a in result}
-                self.booked = tuple(moved.get(a.reference, a) for a in self.booked)
+            try:
+                with self.prep.coord.guard_move(block.originals):
+                    result = self.schedule.confirm(self.actor, block, uuid4().hex)
+            except (PermissionError, ValueError):
+                self.options = ()
+                self.page = "confirmed"
+                raise
+            moved = {a.reference: a for a in result}
+            self.booked = tuple(moved.get(a.reference, a) for a in self.booked)
         else:
-            self.booked = self.schedule.confirm(self.actor, block, uuid4().hex)
+            reviewed = self.search.take(self.session, self.selection, index)
+            try:
+                self.booked = self.schedule.confirm(self.actor, reviewed, uuid4().hex)
+            except ValueError:
+                self.options = ()
+                self.page = "family"
+                raise
         self.moving = False
         self.page = "confirmed"
 

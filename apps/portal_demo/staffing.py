@@ -38,6 +38,7 @@ def compare(data, site, *, leave=()):
                              after=inbound + block.buffer, transition=block.transition,
                              confirmed=name != RELIEF) for name in (PROVIDER, SECOND, RELIEF))
     needs = tuple(Need(v.id, v.minutes) for v in data.visits if v.site == site)
+    leave = tuple(leave)
     permissions = _credentials(site)
     return tuple(assess(PRACTICE, site, day, SERVICE, roster, needs, permissions,
                         leave=leave, cap=limit).preview for limit in (1, 2))

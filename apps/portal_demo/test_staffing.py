@@ -44,6 +44,8 @@ class StaffingTests(TestCase):
         wednesday = compare(data, "N2", leave=((SECOND, WEDNESDAY),))[1]
         self.assertEqual((wednesday.eligible, wednesday.available), (2, 1))
         self.assertNotIn(SECOND, wednesday.capacity)
+        on_leave = iter(((SECOND, WEDNESDAY),))
+        self.assertEqual(compare(data, "N2", leave=on_leave)[1], wednesday)
         self.assertEqual(compare(data, "S2")[1].eligible, 1)
 
     def test_staff_selection_required_for_delivery(self):

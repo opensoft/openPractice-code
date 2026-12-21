@@ -177,9 +177,10 @@ class Practice:
         actor = IDP.actor(self.principal(who))
         with self.connection() as db:
             return {json.loads(r["form"])["ref"]: r for r in db.execute(
-                "SELECT i.form,i.receipt,i.patient,a.id,i.actor FROM family_intake i "
+                "SELECT i.form,i.receipt,i.patient,a.id,i.actor,a.revoked,a.closed_by FROM family_intake i "
                 "LEFT JOIN family_access a ON i.receipt=a.receipt WHERE i.actor=? AND i.practice=? "
-                "AND i.office=? AND i.purpose='register' AND i.withdrawn IS NULL", (actor, PRACTICE, OFFICE))}
+                "AND i.office=? AND i.purpose='register' AND i.withdrawn IS NULL ORDER BY i.rowid",
+                (actor, PRACTICE, OFFICE))}
 
     def pending(self, who):
         return {ref: row["receipt"] for ref, row in self.intake(who).items() if row["id"] is None}
@@ -187,6 +188,29 @@ class Practice:
     def available(self, who):
         current = self.intake(who)
         return [n.lower() for n in FAMILIES[who] if n.lower() not in current]
+
+    def renewable(self, who):
+        # Use only this login's own latest submitted forms. A registry retirement
+        # or a pending review cannot start this synthetic renewal path.
+        household = {name.lower() for name in FAMILIES[who]}
+        return {ref: row["id"] for ref, row in self.intake(who).items()
+                if ref in household
+                and row["revoked"] is not None and row["closed_by"] == "reviewer"}
+
+    def request_review(self, who, session, ref, previous, revision):
+        """Request a fresh match and representation decision without restoring the old grant."""
+        require(session._store is self.accounts)
+        principal = self.principal(who)
+        with self.command() as api, self.accounts._lock:
+            session._check_session()
+            actor = api.identity_key(principal)
+            require(actor == session._actor and previous and self.renewable(who).get(ref) == previous)
+            require(self.registration_revision(who) == revision)
+            member = Member(ref, "self" if ref == who else "dependent")
+            forms = family_forms([member], defaults=Answers(contact="contact-" + who, confirmed=True))
+            key = f"recheck-{previous}-{revision}"
+            ACCESS.submit(api, principal, key, forms)
+            api.audit(actor, None, "registration", "requested_review")
 
     def registration_revision(self, who):
         actor = IDP.actor(self.principal(who))
@@ -216,17 +240,19 @@ class Practice:
                 receipt = rows[ref]["receipt"]
                 require(expected is None or expected.get(ref) == receipt)
                 if stage == "match":
-                    # Reuse a fixture only when this household previously withdrew its matching intake.
-                    previous = api.sql("SELECT 1 FROM family_intake WHERE actor=? AND practice=? AND office=? "
-                                       "AND patient=? AND withdrawn IS NOT NULL AND purpose='register'",
-                                       rows[ref]["actor"], PRACTICE, OFFICE, ref).fetchone()
+                    # Match the original fixture only after this login's withdrawal or reviewed revocation.
+                    previous = api.sql(
+                        "SELECT 1 FROM family_intake i LEFT JOIN family_access a ON a.receipt=i.receipt "
+                        "WHERE i.actor=? AND i.practice=? AND i.office=? AND i.patient=? AND i.purpose='register' "
+                        "AND (i.withdrawn IS NOT NULL OR (a.revoked IS NOT NULL AND a.closed_by='reviewer'))",
+                        rows[ref]["actor"], PRACTICE, OFFICE, ref).fetchone()
                     if not previous:
                         api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
                                 ref, PRACTICE, OFFICE, NAMES[ref])
                     ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + receipt)
                 else:
                     require(stage in ("approve", "view"))
-                    ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + ref,
+                    ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + receipt,
                                    scheduling=stage == "approve", expires=clock() + 86400 * 60)
 
     def simulate_revocation(self, who, session, grant):

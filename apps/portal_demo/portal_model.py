@@ -90,7 +90,7 @@ class FlutterPortal(PortalUI):
         actions = [self.tap(NAMES[ref], lambda r=ref: self.family(r)) for ref in patients]
         if patients:
             actions.append(self.tap(SCHEDULE_FAMILY, self.family))
-        if pending or self.db.available(self.who):
+        if pending or self.db.available(self.who) or self.db.renewable(self.who):
             actions.append(self.jump("Review registrations" if pending else "Add Login", self.intake))
         for ref, receipt in outstanding.items():
             actions.append(self.tap("Withdraw registration for " + NAMES[ref], lambda r=receipt: self.withdraw(r)))
@@ -142,6 +142,9 @@ class FlutterPortal(PortalUI):
                                     [self.action("Register selected", self.registration_action())],
                                     [option(r, NAMES[r] + (" · Self" if r == self.who else " · Child"))
                                      for r in available]))
+        renewals = [self.tap(label, command) for label, command in self.renewal_actions()]
+        if renewals:
+            sections.append(section("Previous registrations", actions=renewals))
         if schedulable(self.session):
             sections.append(section("Approved patients", actions=[self.tap(SCHEDULE_FAMILY, self.family)]))
         if not sections:

@@ -141,7 +141,7 @@ class PortalUI:
             family += self.button(SCHEDULE_FAMILY, lambda: self.family())
         if connected(grants):
             family += self.button(ACCESS_REVIEW, lambda: self.navigate(self.access_review), "light")
-        if outstanding or self.db.available(self.who):
+        if outstanding or self.db.available(self.who) or self.db.renewable(self.who):
             family += self.button("Review registrations" if outstanding else "Add Login",
                                   lambda: self.navigate(self.intake), "light" if patients else "")
         work = ""
@@ -208,14 +208,27 @@ class PortalUI:
                              for r in available)
             content += panel('<h2>New patients</h2><p>Use the household’s fictional contact for everyone selected.</p>'
                              + self.form("Register selected", self.registration_action(), fields))
+        renewals = list(self.renewal_actions())
+        if renewals:
+            content += panel("<h2>Previous registrations</h2>" + "".join(
+                self.button(label, command, "light") for label, command in renewals))
         patients = schedulable(self.session)
         if patients:
             names = ", ".join(NAMES[r] for r in patients)
             content += panel(f'<h2>Scheduling available</h2><p>{names}</p>'
                              + self.button(SCHEDULE_FAMILY, lambda: self.family()))
-        elif not available and not self.db.pending(self.who):
+        elif not available and not renewals and not self.db.pending(self.who):
             content += panel("<h2>Registration complete</h2><p>Review access for each person in My Accounts.</p>")
         return content
+
+    def renewal_actions(self):
+        revision = self.db.registration_revision(self.who)
+        for ref, previous in self.db.renewable(self.who).items():
+            def request(r=ref, old=previous):
+                self.db.request_review(self.who, self.session, r, old, revision)
+                self.message = "New review requested. Access stays off until the practice approves."
+
+            yield "Request new review for " + NAMES[ref], request
 
     def registration_action(self):
         revision = self.db.registration_revision(self.who)

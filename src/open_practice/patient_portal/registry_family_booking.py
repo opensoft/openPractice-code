@@ -97,7 +97,11 @@ class FamilyBooking:
         return group, tuple(visits)
 
     def confirm(self, command, principal, session, selection, key, choices):
-        """Open a single owner transaction. No partial result escapes on failure."""
+        """Commit as a group, then check delivery using a fresh owner transaction.
+
+        The host supplies a reusable command factory. A delivery failure never
+        reverses the group. Reconcile with the original request key on retry.
+        """
         _references(key, selection)
         require(type(choices) is tuple and choices and all(type(c) is Choice for c in choices))
         require(len({c.patient for c in choices}) == len(choices))
@@ -117,11 +121,17 @@ class FamilyBooking:
             else:
                 require(receipt["intent"] == fingerprint)
                 visits = tuple(json.loads(receipt["visits"]))
-                require(len(visits) == len(choices))
-                for choice, thread in zip(choices, visits):
-                    visit = api._visit(choice.patient, thread)
-                    require(current_reservation(visit, choice.slot, 1, choice.revision))
             self._authorize(actor, session, selection, choices)
-        # A late withdrawal suppresses delivery without undoing a completed transaction.
+
+        # Both first delivery and replay must use current registry scope. A
+        # transfer can invalidate a visit without changing the session grants.
+        with command() as api:
+            require(api.identity_key(principal) == actor)
+            self._authorize(actor, session, selection, choices)
+            self._patients(api, choices)
+            require(len(visits) == len(choices))
+            for choice, thread in zip(choices, visits):
+                visit = api._visit(choice.patient, thread)
+                require(current_reservation(visit, choice.slot, 1, choice.revision))
         self._authorize(actor, session, selection, choices)
         return visits

@@ -113,6 +113,35 @@ class FamilyBookingTests(TestCase):
         self.assertEqual(self.site.count("history"), 4)
         self.assertEqual(self.site.count("family_bookings"), 1)
 
+    def test_transfer_at_commit_hides_all_references_without_reversing_visits(self):
+        @contextmanager
+        def transfer_at_commit():
+            with self.site.command() as api:
+                yield api
+            self.site.change("UPDATE people SET office='east' WHERE id='child3'")
+
+        with self.assertRaises(Held):
+            self.booking.confirm(transfer_at_commit, ALICE, self.session, self.selection,
+                                 "original", tuple(self.choices))
+        self.assertEqual(self.site.count("history"), 4)
+        self.assertEqual(self.site.count("family_bookings"), 1)
+        with self.assertRaises(Held):
+            self.book()
+
+    def test_cancel_at_replay_commit_withholds_stale_group(self):
+        visits = self.book()
+
+        @contextmanager
+        def cancel_after_receipt():
+            with self.site.command() as api:
+                yield api
+            self.site.change("UPDATE visits SET state='cancelled' WHERE id=?", visits[1])
+
+        with self.assertRaises(Held):
+            self.booking.confirm(cancel_after_receipt, ALICE, self.session, self.selection,
+                                 "original", tuple(self.choices))
+        self.assertEqual(self.site.count("history"), 4)
+
     def test_cancelled_appointment_never_reconfirms(self):
         result = self.book()
         self.site.change("UPDATE visits SET state='cancelled' WHERE id=?", result[-1])

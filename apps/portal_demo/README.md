@@ -1,6 +1,6 @@
 # openPractice v0.3.0 local portal
 
-This opt-in UI runs the synthetic SQL portal and the reviewed rounds adapters together. It is separate from the Flutter client and the in-memory `apps/rounds_lab` examples. Use one local process on loopback with a private data directory. The logins, registry matches, independent representation reviews, clinic offers and prior rounds are fictional. Anyone with access to this demo can select these personas. Never use actual records, credentials or external delivery.
+This opt-in UI runs the synthetic SQL portal and the reviewed rounds adapters together. The HTML and Flutter web clients share the saved synthetic records. The in-memory `apps/rounds_lab` examples are separate. Use one local process on loopback with a private data directory. The logins, registry matches, independent representation reviews, clinic offers and prior rounds are fictional. Anyone with access to this demo can select these personas. Never use actual records, credentials or external delivery.
 
 ## Run locally
 
@@ -27,3 +27,24 @@ The demo uses local offer rows and the owner's transaction boundary. It does not
 ## Checks
 
 Run `PYTHONPATH=src python3 -B -m unittest discover -s apps/portal_demo`. The Playwright exercise requires Chromium at `/usr/bin/chromium` and **changes the demo data**. Use only a fresh, disposable instance. Set `DEMO` to its base URL. Run `python3 apps/portal_demo/browser_check.py exercise`, restart the host with the same data directory and run `python3 apps/portal_demo/browser_check.py persisted`.
+
+## Flutter web client
+
+Use the pinned SDK from `deploy/registry/runtime-lock.yml`. From the code root, build the portal and start **one** owner process for the data directory.
+
+```sh
+(
+  cd apps/patient_portal
+  flutter pub get --enforce-lockfile
+  flutter analyze --no-pub
+  flutter test --no-pub
+  flutter build web --release --no-web-resources-cdn --no-pub --base-href /flutter/ --target lib/main.dart
+)
+PYTHONPATH=src python3 -B apps/portal_demo/server.py --data "$data" --flutter-web apps/patient_portal/build/web
+```
+
+Open [the Flutter portal](http://127.0.0.1:8030/flutter/) or follow the link from the HTML portal. Use a trusted Flutter web build in its dedicated output directory. Without the switch, the Flutter files and JSON endpoint stay disabled. The existing visit tools fixture still uses `tool/browser_fixture.dart`.
+
+The two clients sign in separately. They share the same database, one-use command handling and scheduling services. Family approval, calendar offers and planner actions come from the local practice host. The browser only sends the action handle and selected synthetic member references. On an expired page reload before retrying. The Monday job runs on demand against the fictional clock.
+
+With Playwright and Chromium installed, run `PYTHONPATH=src python3 -B apps/portal_demo/flutter_check.py apps/patient_portal/build/web` to exercise both desktop and mobile layouts on temporary sites.

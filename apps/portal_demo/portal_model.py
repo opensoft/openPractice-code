@@ -148,8 +148,11 @@ class FlutterPortal(PortalUI):
         return "Register family", sections
 
     def calendar(self):
+        patients = self.calendar_patients()
+        if not patients:
+            return self.accounts()
         choices = [option(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
-                   for r in self.calendar_patients()]
+                   for r in patients]
         actions = [self.action(label, command) for label, command in self.searches()]
         sections = [section("One day, one provider", [
             self.filters.summary(), "All times in UTC. Choose a day or provider to search again.",

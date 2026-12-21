@@ -61,6 +61,24 @@ class AccessReviewTests(TestCase):
             browsers[0].confirm(old, "stale")
         self.assertFalse(self.site.appointments(self.ui.session))
 
+    def test_calendar_returns_to_accounts_when_only_view_access_remains(self):
+        browsers = [PortalUI(self.site), FlutterPortal(self.site)]
+        for browser in browsers:
+            browser.sign_in("maya")
+            browser.family()
+        browsers[0].find(["nia", "eli"])
+        self.ui.end_access(self.grants["eli"])
+        self.ui.end_access(self.grants["nia"])
+        for browser in browsers:
+            page = browser.render()
+            self.assertEqual(browser.screen, browser.accounts)
+            self.assertIn("No patients are available for scheduling", page)
+            self.assertIn("Theo", page)
+            self.assertNotIn("Confirm appointments", page)
+            for label, _ in browser.searches():
+                self.assertNotIn(label, page)
+            self.assertFalse(browser.offers)
+
     def test_bind_reviewer_simulation_to_active_relationship_and_practice(self):
         self.site.verify()
         grant = self.grants["theo"]

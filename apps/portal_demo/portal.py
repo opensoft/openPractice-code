@@ -266,7 +266,9 @@ class PortalUI:
 
     def calendar_patients(self):
         patients = schedulable(self.session)
-        if self.offers:
+        if not patients:
+            self.navigate(self.accounts, "Family access changed. No patients are available for scheduling.")
+        elif self.offers:
             # Another browser may have ended a relationship after the search.
             for offer in self.offers:
                 if any(c.patient not in patients or patients[c.patient].id != c.grant for c in offer.choices):
@@ -276,10 +278,13 @@ class PortalUI:
         return patients
 
     def calendar(self):
+        patients = self.calendar_patients()
+        if not patients:
+            return self.accounts()
         content = title("Family calendar", SCHEDULE_FAMILY,
                         "Find consecutive visits with one provider on the same day. Times are in UTC.")
         fields = "".join(checkbox(r, f"{NAMES[r]} · {duration(r)} min", self.focus is None or r in self.focus)
-                         for r in self.calendar_patients())
+                         for r in patients)
         buttons = self.choice_buttons(self.searches())
         content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
                          '<p>Choose a day or provider to search again for the selected family members.</p>'

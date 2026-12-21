@@ -52,6 +52,20 @@ class WithdrawalTests(TestCase):
         with restored.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM people WHERE id='nia'").fetchone()[0], 1)
 
+    def test_old_registration_form_cannot_recreate_a_withdrawn_request(self):
+        other = FlutterPortal(self.site)
+        other.sign_in("maya")
+        other.navigate(other.intake)
+        page = json.loads(other.render())
+        key = next(a["key"] for s in page["sections"] for a in s["actions"] if a["label"] == "Register selected")
+        self.ui.register(["theo"])
+        self.ui.withdraw(self.site.pending("maya")["theo"])
+        with self.assertRaises(Held):
+            other.act(key, ["theo"])
+        self.assertIn("theo", self.site.available("maya"))
+        other.registration_action()(["theo"])
+        self.assertIn("theo", self.site.pending("maya"))
+
     def test_stale_session_and_unrelated_family_cannot_withdraw(self):
         receipt = self.site.pending("maya")["nia"]
         self.site.verify()

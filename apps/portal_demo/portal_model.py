@@ -123,7 +123,7 @@ class FlutterPortal(PortalUI):
         available = self.db.available(self.who)
         if available:
             sections.append(section("New patients", ["Use the household’s fictional contact for this selection."],
-                                    [self.action("Register selected", self.register)],
+                                    [self.action("Register selected", self.registration_action())],
                                     [option(r, NAMES[r] + (" · Self" if r == self.who else " · Child"))
                                      for r in available]))
         if schedulable(self.session):

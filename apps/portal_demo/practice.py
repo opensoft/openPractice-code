@@ -132,16 +132,21 @@ class Practice:
         current = self.intake(who)
         return [n.lower() for n in FAMILIES[who] if n.lower() not in current]
 
-    def register(self, who, session, refs):
+    def registration_revision(self, who):
+        actor = IDP.actor(self.principal(who))
+        with self.connection() as db:
+            return db.execute("SELECT count(*) FROM family_intake WHERE actor=? AND practice=? AND office=? "
+                              "AND withdrawn IS NOT NULL", (actor, PRACTICE, OFFICE)).fetchone()[0]
+
+    def register(self, who, session, refs, *, expected=None):
         refs = selected(refs, self.available(who))
         members = [Member(ref, "self" if ref == who else "dependent") for ref in refs]
         forms = family_forms(members, defaults=Answers(contact="contact-" + who, confirmed=True))
         actor = IDP.actor(self.principal(who))
         require(session._actor == actor)
         # Submitting again after withdrawal is a fresh request, never a replay.
-        with self.connection() as db:
-            prior = db.execute("SELECT count(*) FROM family_intake WHERE actor=? AND practice=? AND office=? "
-                               "AND withdrawn IS NOT NULL", (actor, PRACTICE, OFFICE)).fetchone()[0]
+        prior = self.registration_revision(who)
+        require(expected is None or expected == prior)
         session.register_family(PRACTICE, f"family-{prior}-" + "-".join(refs), forms)
 
     def simulate_review(self, who, stage, refs, *, expected=None):

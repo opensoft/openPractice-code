@@ -126,7 +126,8 @@ class PortalUI:
         if facilities:
             work += panel('<small>Facilities</small><h2>Resident rosters</h2>' + "".join(
                 self.button(SITES[s], lambda site=s: self.facility(site), "link") for s in facilities))
-        return content + '<div class="grid"><div>' + panel(family) + self.visits() + '</div><div>' + work + '</div></div>'
+        return (content + '<div class="grid"><div>' + panel(family) + self.visits()
+                + '</div><div>' + work + '</div></div>')
 
     def withdraw(self, receipt):
         self.session.withdraw_registration(receipt)
@@ -155,7 +156,7 @@ class PortalUI:
             fields = "".join(checkbox(r, NAMES[r] + (" · Self" if r == self.who else " · Child"), True)
                              for r in available)
             content += panel('<h2>New patients</h2><p>Use the household’s fictional contact for everyone selected.</p>'
-                             + self.form("Register selected", self.register, fields))
+                             + self.form("Register selected", self.registration_action(), fields))
         patients = schedulable(self.session)
         if patients:
             names = ", ".join(NAMES[r] for r in patients)
@@ -163,8 +164,12 @@ class PortalUI:
                              + self.button(SCHEDULE_FAMILY, lambda: self.family()))
         return content
 
-    def register(self, refs):
-        self.db.register(self.who, self.session, refs)
+    def registration_action(self):
+        revision = self.db.registration_revision(self.who)
+        return lambda refs: self.register(refs, expected=revision)
+
+    def register(self, refs, *, expected=None):
+        self.db.register(self.who, self.session, refs, expected=expected)
         self.message = "Registration received. Practice review is still required."
 
     def review(self, stage, refs, expected):
@@ -203,7 +208,8 @@ class PortalUI:
                          for r in schedulable(self.session))
         content += panel(self.form("Find appointments", self.find, fields))
         if self.offers:
-            content += '<h2>Available blocks</h2><p>Choose one block. Availability is checked again when you confirm.</p>'
+            content += ('<h2>Available blocks</h2>'
+                        '<p>Choose one block. Availability is checked again when you confirm.</p>')
             content += '<div class="grid">'
             for offer in self.offers:
                 start = offer.starts
@@ -213,8 +219,8 @@ class PortalUI:
                     start += duration(choice.patient) * 60
                 detail = (f'<h3>{stamp(offer.starts, True)}–{stamp(offer.ends)}</h3>'
                           f'<b>{offer.clinician} · {offer.location}</b><p>{" · ".join(itinerary)}</p>')
-                content += panel(detail + self.button("Confirm appointments",
-                                                       lambda o=offer, key=token_urlsafe(24): self.confirm(o, key)))
+                content += panel(detail + self.button(
+                    "Confirm appointments", lambda o=offer, key=token_urlsafe(24): self.confirm(o, key)))
             content += '</div>'
         return content + self.visits()
 

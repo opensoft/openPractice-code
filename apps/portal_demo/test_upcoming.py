@@ -27,6 +27,98 @@ class UpcomingTests(TestCase):
         self.ui.find(refs, filters=FamilyFilter(day, provider))
         self.ui.confirm(self.ui.offers[0], "book-" + day.isoformat())
 
+    def click(self, prefix):
+        sections = json.loads(self.ui.render())["sections"]
+        action, = [a for section in sections for a in section["actions"] if a["label"].startswith(prefix)]
+        self.ui.act(action["key"], ["maya"])
+
+    def test_cancel_only_the_reviewed_child_visit_and_reopen_its_slot(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        before = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Cancel visit")
+        self.assertNotIn("Maya", self.ui.render())
+        self.click("Keep visit")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        self.click("Cancel visit")
+        self.click("Confirm cancellation")
+        self.assertIn("No upcoming confirmed appointments", self.ui.render())
+        restored = Practice(self.path)
+        user = FlutterPortal(restored)
+        user.sign_in("maya")
+        self.assertEqual(restored.appointments(user.session), before[:1])
+        user.family()
+        user.find(["eli"], filters=FamilyFilter(DAYS[0], "Dr. Aspen"))
+        self.assertEqual(user.offers[0].starts, before[1]["starts"])
+        with restored.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM history").fetchone()[0], 2)
+
+    def test_cancel_replay_requires_current_grant_and_records_only_one_outcome(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["eli"]
+        active = self.ui.session.switch(grant.id)
+        row, = self.site.upcoming(self.ui.session, active, grant)
+        args = "maya", self.ui.session, active, grant, row, "one-request"
+        for _ in range(2):
+            self.site.cancel_visit(*args)
+        with self.site.connection() as db:
+            event, = db.execute("SELECT actor,visit FROM cancellations")
+            self.assertEqual((event["actor"], event["visit"]), (self.ui.session._actor, row["thread"]))
+        self.site.simulate_revocation("maya", self.site.login("maya"), grant)
+        with self.assertRaises(PermissionError):
+            self.site.cancel_visit(*args)
+
+    def test_other_browser_cancels_before_refresh(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Cancel visit")
+        self.assertIn("Confirm cancellation", self.ui.render())
+        other = self.site.login("maya")
+        grant = schedulable(other)["eli"]
+        active = other.switch(grant.id)
+        row, = self.site.upcoming(other, active, grant)
+        self.site.cancel_visit("maya", other, active, grant, row, "other-browser")
+        refreshed = json.loads(self.ui.render())
+        self.assertEqual(refreshed["heading"], "Visits for Eli")
+        self.assertIn("This visit changed", refreshed["message"])
+        self.assertIn("No upcoming confirmed appointments", str(refreshed))
+        self.assertNotIn("Confirm cancellation", self.ui.render())
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cancellations").fetchone()[0], 1)
+
+    def test_recheck_access_and_revision_during_cancellation(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Cancel visit")
+        confirm = json.loads(self.ui.render())["sections"][0]["actions"][-1]["key"]
+        with self.site.connection() as db:
+            db.execute("UPDATE visits SET version=version+1 WHERE patient='eli'")
+        with self.assertRaises(Held):
+            self.ui.act(confirm, [])
+        refreshed = json.loads(self.ui.render())
+        self.assertEqual(refreshed["heading"], "Visits for Eli")
+        self.assertIn("This visit changed", refreshed["message"])
+        self.assertNotIn("Confirm cancellation", str(refreshed))
+        self.click("Cancel visit")
+        confirm = json.loads(self.ui.render())["sections"][0]["actions"][-1]["key"]
+        select_role(self.ui.session, "facility", "N1")
+        with self.assertRaises(PermissionError):
+            self.ui.act(confirm, [])
+        self.assertEqual(len(self.site.appointments(self.ui.session)), 2)
+
+    def test_review_required_or_closed_slot_cannot_be_cancelled(self):
+        self.book(["eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["eli"]
+        active = self.ui.session.switch(grant.id)
+        row, = self.site.upcoming(self.ui.session, active, grant)
+        for review, cutoff in ((1, row["cutoff"]), (0, 0)):
+            with self.site.connection() as db:
+                db.execute("UPDATE slots SET review=?,cutoff=? WHERE id=?", (review, cutoff, row["slot"]))
+            with self.assertRaises(Held):
+                self.site.cancel_visit("maya", self.ui.session, active, grant, row, "stale")
+            self.assertNotIn("Cancel visit", str(self.ui.patient_visits(active, grant)))
+        self.assertEqual(len(self.site.appointments(self.ui.session)), 1)
+
     def test_group_and_separate_bookings_have_one_next_visit_after_restart(self):
         self.book(["maya", "eli"], DAYS[2], "Dr. Lake")
         self.book(["eli"], DAYS[0], "Dr. Aspen")

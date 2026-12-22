@@ -46,9 +46,12 @@ class FamilyFilter:
 
     def __post_init__(self):
         require(self.period in (None, *PERIODS))
-        require(self.day in (None, *DAYS) and self.provider in (None, *CLINIC_HOURS))
+        require(self.provider in (None, *CLINIC_HOURS))
+        for endpoint in (self.day, self.through):
+            if endpoint is not None:
+                require(type(endpoint) is datetime and endpoint.tzinfo is timezone.utc and endpoint in DAYS)
         if self.through is not None:
-            require(self.day is not None and self.through in DAYS and self.through > self.day)
+            require(self.day is not None and self.through > self.day)
 
     def window(self):
         start = self.day or DAYS[0]

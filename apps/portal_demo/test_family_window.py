@@ -1,3 +1,4 @@
+from datetime import timedelta, timezone
 import json
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -51,6 +52,13 @@ class FamilyWindowTests(TestCase):
         self.ui.act(self.action("Any day"), self.members)
         self.assertEqual(self.ui.filters, FamilyFilter(provider="Dr. Lake"))
         self.assertEqual(len(self.ui.offers), 4)
+
+    def test_equivalent_instants_cannot_display_a_different_calendar_day(self):
+        west = timezone(-timedelta(hours=5))
+        with self.assertRaises(Held):
+            FamilyFilter(DAYS[0].astimezone(west), through=DAYS[1])
+        with self.assertRaises(Held):
+            FamilyFilter(DAYS[0], through=DAYS[1].astimezone(west))
 
     def test_range_requires_two_published_dates_in_order(self):
         for start, end in ((None, DAYS[1]), (DAYS[1], DAYS[0]), (DAYS[1], DAYS[1]),

@@ -30,6 +30,8 @@ def verify(page, url):
     expect(page.get_by_role("button", name="Simulate view-only approval", exact=True)).to_be_visible()
     click(page, "Simulate practice approval")
     click(page, "Schedule family")
+    click(page, "Afternoon")
+    expect(page.get_by_role("button", name="Confirm appointments", exact=True)).to_have_count(4)
     click(page, "Dr. Lake")
     click(page, "Thu, Jan 7")
     expect(page.get_by_role("button", name="Confirm appointments", exact=True)).to_have_count(1)

@@ -296,7 +296,9 @@ class PortalUI:
         patients = schedulable(self.session)
         require(all(c.patient in patients and patients[c.patient].id == c.grant for c in choices))
         order = [c.patient for c in choices]
+        require(len(set(refs)) == len(refs) and set(refs) <= set(patients))
         if set(order) != set(refs):
+            self.focus = set(refs)
             self.message = "Find appointments for the new selection before changing the order."
             self.visit_order = ()
             return

@@ -106,6 +106,11 @@ class FamilyWindowTests(TestCase):
         self.ui.find(refs)
         self.ui.act(self.action("Move Eli before Nia"), ["nia"])
         self.assertFalse(self.ui.offers)
+        checked = [c["ref"] for c in json.loads(self.ui.render())["sections"][0]["choices"] if c["checked"]]
+        self.assertEqual(checked, ["nia"])
+        self.ui.act(self.action("Find appointments"), checked)
+        self.assertTrue(self.ui.offers)
+        self.assertTrue(all([c.patient for c in offer.choices] == ["nia"] for offer in self.ui.offers))
         self.ui.find(refs)
         key = self.action("Move Eli before Nia")
         self.db.simulate_revocation("maya", self.db.login("maya"), schedulable(self.ui.session)["eli"])

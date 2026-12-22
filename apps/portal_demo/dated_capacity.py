@@ -344,6 +344,20 @@ def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
     return best.describe(active[0].day, len(visits), "requested")
 
 
+def _friday_priorities(keep, extra, limits, active):
+    yield keep
+    if not keep:
+        return
+    yield frozenset()
+    # A deadline sweep can let one extra displace a Friday visit at another
+    # site. Try each time-sensitive addition alongside the protected requests.
+    longest = max(shift.minutes for shift in active)
+    if len(extra) > 1:
+        for visit in extra:
+            if limits.get(visit.id, longest) < longest:
+                yield keep | {visit.id}
+
+
 def friday_option(data, day, coverage, remaining, booked, departures):
     """Refit a Wednesday shortfall against confirmed Friday office shifts only."""
     active = [s for s in coverage if s.day == day and s.minutes]
@@ -360,7 +374,7 @@ def friday_option(data, day, coverage, remaining, booked, departures):
               for v in visits if departures[v.id] is not None}
     # Try both deadline order and protecting Friday contacts first. A proposal
     # cannot use a second shift until it too has been confirmed for this date.
-    priorities = (keep, frozenset()) if keep else (keep,)
+    priorities = _friday_priorities(keep, extra, limits, active)
     options = (plan for priority in priorities
                for plan in _friday_plans(data, active, visits, limits, preferred=priority)
                if keep.isdisjoint(plan.pending))

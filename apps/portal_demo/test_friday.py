@@ -159,6 +159,18 @@ class FridayTests(TestCase):
         self.assertIn("for review · N2-3, N2-4.", preview(first, second))
         self.assertFalse(friday_option(data, self.day, [second], [Visit("S2-3", "S2", 15)], [], {"S2-3": None}))
 
+    def test_competing_cutoffs_do_not_hide_a_move_that_keeps_every_friday_visit(self):
+        booked = [Visit("N1-4", "N1", 15), Visit("N2-2", "N2", 15), Visit("N2-3", "N2", 15)]
+        extra = [Visit("N1-2", "N1", 15), Visit("N2-4", "N2", 15)]
+        start = NOW + timedelta(days=4, hours=1)
+        ends = {"N1-2": start + timedelta(minutes=35), "N1-4": start + timedelta(minutes=55),
+                "N2-4": start + timedelta(minutes=75), "N2-2": None, "N2-3": None}
+        shift = Coverage(self.day, 120)
+        preview = friday_option(self.planner.snapshot(), self.day, [shift], extra, booked, ends)
+        self.assertIn("for review · N1-2.", preview)
+        self.assertIn("All 3 Friday requests retained", preview)
+        self.assertIn("Still pending · N2-4.", preview)
+
     def test_wednesday_option_tracks_coverage_changes_and_leaves_requests_alone(self):
         self.ui.facility("N2")
         refs = ["N2-2", "N2-3", "N2-4"]

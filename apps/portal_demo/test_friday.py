@@ -11,6 +11,7 @@ from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
+from staffing import SECOND
 
 
 class FridayTests(TestCase):
@@ -34,6 +35,58 @@ class FridayTests(TestCase):
     def summary(self):
         return capacity_lines(self.planner, self.planner.snapshot())
 
+    def test_independent_routes_count_each_resident_once_and_survive_restart(self):
+        self.ui.facility("N2")
+        refs = ["N2-2", "N2-3", "N2-4"]
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N2")
+            form.apply(self.ui, refs, save=save, weekday=None if save else 4)
+        change(self.planner, Coverage(self.day), 120)
+        first = self.summary()
+        self.assertIn("4 fit · 2 pending", first[1])
+        change(self.planner, Coverage(self.day, provider=SECOND), 120)
+        restored = Practice(self.path)
+        self.planner = Planner(restored, restored.login("maya"))
+        both = self.summary()
+        self.assertEqual(first[2:], both[2:])
+        self.assertIn("6 requested · 6 fit · 0 pending", both[1])
+        self.assertEqual(both[1].count("minutes confirmed"), 2)
+        self.assertEqual(both[1].count("buffer"), 2)
+        for ref in refs + ["N1-2", "N1-3", "N1-4"]:
+            self.assertEqual(both[1].count(ref), 1)
+        change(self.planner, shifts(self.planner, SECOND)[self.day], 0)
+        self.assertEqual(self.summary(), first)
+        self.assertEqual(len(self.planner.weekly_requests()), 18)
+
+    def test_secondary_can_cover_alone_but_cannot_take_a_restricted_site(self):
+        self.ui.facility("S2")
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "S2")
+            form.apply(self.ui, ["S2-2"], save=save, weekday=None if save else 4)
+        original = Coverage(self.day, provider=SECOND)
+        change(self.planner, original, 120)
+        line = self.summary()[1]
+        self.assertIn("4 requested · 3 fit · 1 pending", line)
+        self.assertIn("Still pending · S2-2", line)
+        self.assertNotIn("River Grove", line)
+        self.assertEqual(shifts(self.planner)[self.day], Coverage(self.day))
+        with self.assertRaises(Held):
+            change(self.planner, original, 60)
+        self.ui.facility("N1")
+        for row in self.form().weekly:
+            if row.day == self.day:
+                self.ui.withdraw_request(self.form(), row)
+        current = shifts(self.planner, SECOND)[self.day]
+        with self.assertRaises(Held):
+            change(self.planner, current, 60)
+        self.assertNotIn("Confirm 60 min · Jan 08 · Dr. Vale", str(list(choices(self.planner))))
+        change(self.planner, current, 0)
+
+    def test_unlisted_clinician_is_rejected(self):
+        with self.assertRaises(Held):
+            change(self.planner, Coverage(self.day, provider="Unknown"), 120)
+        self.assertIn("All pending on-demand", self.summary()[1])
+
     def test_departure_after_friday_shift_does_not_displace_a_visit(self):
         self.ui.facility("N2")
         refs = ["N2-2", "N2-3", "N2-4"]
@@ -42,7 +95,7 @@ class FridayTests(TestCase):
             form.apply(self.ui, refs, save=save, weekday=None if save else 4)
         change(self.planner, Coverage(self.day), 120)
         before = self.summary()[1]
-        self.assertIn("Dated visits that fit · N1-2, N1-3, N1-4, N2-2.", before)
+        self.assertIn("N1-2, N1-3, N1-4, N2-2.", before)
         periods = self.site.roster.active_periods(PRACTICE, "group-N2", "N2", refs)
         self.site.roster.discharge("after", periods["N2-2"], at=NOW + timedelta(days=4, hours=3, minutes=30))
         self.assertEqual(self.summary()[1], before)
@@ -59,12 +112,12 @@ class FridayTests(TestCase):
         restored = Practice(self.path)
         self.planner = Planner(restored, restored.login("maya"))
         lines = self.summary()
-        self.assertIn("120 minutes confirmed · 3 fit · 0 pending", lines[1])
+        self.assertIn("3 fit · 0 pending. Dr. Choi · 120 minutes confirmed", lines[1])
         self.assertIn("45 patient minutes, 30 driving, 5 setup and transitions, 15 buffer, 25 free", lines[1])
         self.assertIn("All pending on-demand", lines[2])
         self.assertIn("All pending on-demand", lines[3])
         change(self.planner, shifts(self.planner)[self.day], 60)
-        self.assertIn("60 minutes confirmed · All pending", self.summary()[1])
+        self.assertIn("60 minutes confirmed · No visits fit.", self.summary()[1])
         change(self.planner, shifts(self.planner)[self.day], 0)
         self.assertIn("All pending on-demand", self.summary()[1])
         self.assertEqual(len(self.planner.weekly_requests()), 9)

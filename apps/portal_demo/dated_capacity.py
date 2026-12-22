@@ -1,4 +1,4 @@
-"""Staff-only, read-only projection of pending series against a shared Monday block."""
+"""Staff-only, read-only projection of pending series against shared Monday and Wednesday blocks."""
 
 from collections import defaultdict
 from dataclasses import replace
@@ -12,9 +12,9 @@ from staffing import SECOND, available_sites
 
 
 HEADING = "Capacity by requested date"
-NOTE = ("Preview only. One 180-minute Monday block covers up to three facilities. "
-        "Jan 4 keeps the current Monday workload first. Later Mondays assume an empty block. "
-        "The overflow comparison assumes a second 180-minute shift from the office, "
+NOTE = ("Preview only. Monday allows 180 minutes and Wednesday 120, each with up to three stops. "
+        "Jan 4 and Jan 6 keep their own existing work first. Later dates assume empty blocks. "
+        "The overflow comparison assumes a second shift of the same length from the office, "
         "the same travel and visit estimates, and no shared equipment or room constraints. "
         "Friday needs confirmation. No time is reserved.")
 
@@ -48,10 +48,20 @@ def _respect_departures(plan, data, requests, deadlines, required):
     return plan
 
 
+def _shift(data, day):
+    if day.weekday() == 2:
+        return replace(data, first=data.second, baseline=(data.baseline[1], ()), protected=())
+    return data
+
+
 def route_for_day(data, day, visits, deadlines=None):
+    return _fit_route(_shift(data, day), day, visits, deadlines)
+
+
+def _fit_route(data, day, visits, deadlines=None):
     """Compare candidate groups of up to three stops without duplicating the provider's time."""
     block = data.first
-    required = data.baseline[0] if day == WEEK else ()
+    required = data.baseline[0] if day in (WEEK, WEEK + timedelta(days=2)) else ()
     prior = tuple(v for v in data.visits if v.site in required)
     if not set(required) <= block.eligible_sites or any(s not in data.overhead for s in required):
         return None
@@ -80,29 +90,31 @@ def route_for_day(data, day, visits, deadlines=None):
 
 def overflow_route(data, day, visits, primary, deadlines):
     """Keep the first route fixed and use an independent block for unscheduled visits."""
-    if day.weekday() != 0:
+    if day.weekday() not in (0, 2):
         return None
     remaining = [v for v in visits if not primary or v.id not in primary.scheduled]
     if not remaining:
         return None
+    data = _shift(data, day)
     sites = available_sites(SECOND, day)
     block = replace(data.first, provider=SECOND, eligible_sites=sites, start="office", end="office")
     other = replace(data, first=block, baseline=((), data.baseline[1]), visits=(), protected=())
-    return route_for_day(other, day, remaining, deadlines)
+    return _fit_route(other, day, remaining, deadlines)
 
 
 def better_split(data, day, visits, deadlines, covered):
     """Compare site groups for the first shift, retaining its protected work."""
-    if day.weekday() != 0 or covered >= len(visits):
+    if day.weekday() not in (0, 2) or covered >= len(visits):
         return None
+    data = _shift(data, day)
     sites = sorted({v.site for v in visits} & data.first.eligible_sites)
-    required = set(data.baseline[0]) if day == WEEK else set()
+    required = set(data.baseline[0]) if day in (WEEK, WEEK + timedelta(days=2)) else set()
     candidates = []
     for size in range(1, min(3, len(sites)) + 1):
         for group in combinations(sites, size):
             if len(required.union(group)) > 3:
                 continue
-            first = route_for_day(data, day, [v for v in visits if v.site in group], deadlines)
+            first = _fit_route(data, day, [v for v in visits if v.site in group], deadlines)
             if not first:
                 continue
             second = overflow_route(data, day, visits, first, deadlines)
@@ -161,7 +173,9 @@ def _overflow_summary(data, day, visits, primary, deadlines):
 def _describe(data, day, visits, deadlines):
     total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
-    if day.weekday() != 0:
+    if day.weekday() == 2:
+        label += f" · {data.second.minutes}-minute block"
+    elif day.weekday() != 0:
         return f"{label} · All pending on-demand confirmation."
     plan = route_for_day(data, day, visits, deadlines)
     if not plan:

@@ -2,12 +2,12 @@
 
 from open_practice.group_scheduling import Need, Segment
 from open_practice.patient_portal.roster_series import RosterSeries, SeriesDemand, Supply
-from weekly_requests import weekly_pattern
+from weekly_requests import ROUND_DAYS, weekly_pattern
 from practice import NOW, require
 
 
 WEEKLY = "Weekly rounds preview"
-SUMMARY = ("Compare three Mondays with three on-demand Fridays for the saved draft. "
+SUMMARY = ("Compare three Mondays, Wednesdays or on-demand Fridays for the saved draft. "
            "Each example has 30 patient minutes after travel and setup. "
            "Submit saved draft requests one visit per resident. A weekly request sends all three dates "
            "for practice review, including those without capacity. No time is reserved.")
@@ -15,7 +15,7 @@ SUMMARY = ("Compare three Mondays with three on-demand Fridays for the saved dra
 
 def _alternative(form, weekday):
     pattern = weekly_pattern(NOW.date(), weekday)
-    flexible = weekday == 0
+    flexible = weekday in (0, 2)
 
     def read(grant, periods):
         # Each site has its own synthetic pool of remaining minutes, shared across residents.
@@ -42,7 +42,7 @@ def weekly_preview(form):
 
     check()
     lines = [SUMMARY]
-    for weekday in (0, 4):
+    for weekday in ROUND_DAYS:
         grouped = {}
         for row in _alternative(form, weekday):
             key = row.need.patient, row.need.minutes, row.reason

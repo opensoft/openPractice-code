@@ -140,6 +140,23 @@ class DatedCapacityTests(TestCase):
         self.assertIn("N1-3", wednesday_option(data, monday, [extra], booked, departures))
         self.assertFalse(wednesday_option(data, monday, [extra], [replace(booked[0], minutes=70)], departures))
 
+    def test_wednesday_protects_existing_contacts_before_comparing_routes(self):
+        data = self.planner.snapshot()
+        day = WEEK + timedelta(days=7)
+        booked = [Visit("S1-4", "S1", 15)]
+        extras = [Visit("N2-2", "N2", 15), Visit("N2-3", "N2", 15)]
+        option = wednesday_option(data, day, extras, booked, {v.id: None for v in booked + extras})
+        self.assertIn("for review · N2-2.", option)
+        self.assertIn("60 min driving · 5 min free", option)
+        self.assertIn("Pine House", option)
+        booked = extras
+        extras = [Visit(f"N1-{i}", "N1", 15) for i in range(2, 5)]
+        ends = {v.id: None for v in booked + extras}
+        option = wednesday_option(data, day, extras, booked, ends)
+        self.assertIn("for review · N1-2, N1-3.", option)
+        self.assertIn("Oak Terrace", option)
+        self.assertEqual(option, wednesday_option(data, day, extras[::-1], booked[::-1], ends))
+
     def test_independent_second_route_uses_only_eligible_overflow(self):
         for site in ROSTERS:
             self.submit(site)

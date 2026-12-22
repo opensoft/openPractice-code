@@ -62,7 +62,7 @@ def route_for_day(data, day, visits, deadlines=None):
     return _fit_route(_shift(data, day), day, visits, deadlines)
 
 
-def _fit_route(data, day, visits, deadlines=None):
+def _fit_route(data, day, visits, deadlines=None, *, keep=frozenset(), keep_first=False):
     """Compare candidate groups of up to three stops without duplicating the provider's time."""
     block = data.first
     required = data.baseline[0] if day in (WEEK, WEEK + timedelta(days=2)) else ()
@@ -77,7 +77,7 @@ def _fit_route(data, day, visits, deadlines=None):
     # deadlines, compare shorter contacts first so roster order cannot lower the count.
     def priority(visit):
         minutes = visit.minutes if visit.minutes is not None else block.minutes + 1
-        return deadlines.get(visit.id, block.minutes), minutes, visit.id
+        return keep_first and visit.id not in keep, deadlines.get(visit.id, block.minutes), minutes, visit.id
 
     requests = prior + tuple(sorted(visits, key=priority))
     plans = []
@@ -87,7 +87,7 @@ def _fit_route(data, day, visits, deadlines=None):
         for plan in result.alternatives + (result.best,):
             if plan and deadlines:
                 plan = _respect_departures(plan, data, requests, deadlines, required)
-            if plan and all(v.id in plan.scheduled for v in prior):
+            if plan and keep.issubset(plan.scheduled) and all(v.id in plan.scheduled for v in prior):
                 plans.append(plan)
     return min(plans, key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order), default=None)
 
@@ -220,10 +220,17 @@ def wednesday_option(data, monday, remaining, booked, departures):
     limits = {v.id: (departures[v.id] - start) // timedelta(minutes=1)
               for v in [*booked, *extra] if departures[v.id] is not None
               and departures[v.id] < start + timedelta(minutes=data.second.minutes)}
-    plan = route_for_day(data, day, [*booked, *extra], limits)
-    if not plan or not keep.issubset(plan.scheduled):
+    # Protect Wednesday before ranking. Also try deadline order when a new contact
+    # must finish early, retaining only routes that still include all existing work.
+    orders = (True, False) if limits and keep else (True,)
+    options = (_fit_route(_shift(data, day), day, [*booked, *extra], limits, keep=keep, keep_first=first)
+               for first in orders)
+    plan = min((p for p in options if p), default=None,
+               key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order))
+    if not plan:
         return ""
-    gained = [v.id for v in extra if v.id in plan.scheduled]
+    candidates = {v.id for v in extra}
+    gained = [ref for ref in plan.scheduled if ref in candidates]
     if not gained:
         return ""
     return (f" Separate office option · Move from Monday to {day:%a %b %d} for review · {', '.join(gained)}. "

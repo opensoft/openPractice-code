@@ -100,7 +100,7 @@ class UpcomingTests(TestCase):
         with patch.object(self.site, "_groups", wraps=self.site._groups) as lookup:
             self.assertEqual(self.ui.render().count("Move family together"), 2)
             lookup.assert_called_once()
-        for seconds in (0, 61):
+        for seconds in (None, 0, 61):
             with self.site.connection() as db:
                 db.execute("UPDATE slots SET ends=starts+? WHERE id=(SELECT s.id FROM visits v JOIN slots s "
                            "ON v.slot=s.id WHERE v.patient='eli' ORDER BY s.starts LIMIT 1)", (seconds,))

@@ -410,6 +410,8 @@ class Practice:
         if not any(g == grant and v["thread"] == anchor["thread"] and v["version"] == anchor["version"]
                    and v["id"] == anchor["slot"] and v["revision"] == anchor["revision"] for g, v in members):
             return ()
+        if any(type(v[k]) is not int for _, v in members for k in ("starts", "ends", "cutoff")):
+            return ()
         if any(v["state"] != "confirmed" or not self.cancellable(v) or v["ends"] <= v["starts"]
                or (v["ends"] - v["starts"]) % 60 for _, v in members):
             return ()

@@ -57,6 +57,21 @@ class WednesdayTests(TestCase):
             self.assertEqual(used + plan.remaining_minutes, 120)
         self.assertNotIn("S2", other.order)
 
+    def test_after_shift_discharge_does_not_change_wednesday_priority(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=2)
+        self.ui.facility("N1")
+        for save in (True, False):
+            RosterForm(self.site, self.ui.session, "N1").apply(
+                self.ui, list(ROSTERS["N1"][1:]), save=save, weekday=None if save else 2)
+        planner = Planner(self.site, self.site.login("maya"))
+        before = capacity_lines(planner, planner.snapshot())[2]
+        self.assertIn("Dated visits that fit · N1-2, N1-3, N1-4, N2-2.", before)
+        periods = self.site.roster.active_periods(PRACTICE, "group-N2", "N2", self.refs)
+        self.site.roster.discharge("after", periods["N2-2"], at=NOW + timedelta(days=9, hours=3, minutes=30))
+        self.assertEqual(capacity_lines(planner, planner.snapshot())[2], before)
+        self.site.roster.discharge("early", periods["N2-3"], at=NOW + timedelta(days=9, hours=1, minutes=34))
+        self.assertIn("Check service dates · N2-3", capacity_lines(planner, planner.snapshot())[2])
+
     def test_move_only_within_week_and_recheck_discharges(self):
         self.form().apply(self.ui, self.refs, save=False, weekday=0)
         row = self.form().weekly[0]

@@ -212,7 +212,8 @@ def capacity_lines(planner, data):
     deadlines = defaultdict(dict)
     for site, row, period in rows:
         start = datetime.combine(row.day, time(9), timezone.utc)
-        end = start + timedelta(minutes=data.first.minutes)
+        block = data.second if row.day.weekday() == 2 else data.first
+        end = start + timedelta(minutes=block.minutes)
         if period.end is not None and end > period.end:
             deadlines[row.day][row.resident] = (period.end - start) // timedelta(minutes=1)
         by_day[row.day].append(estimates[site, row.resident])

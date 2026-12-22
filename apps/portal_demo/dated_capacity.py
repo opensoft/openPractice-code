@@ -3,10 +3,10 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
-from itertools import combinations, permutations
+from itertools import combinations, permutations, product
 from typing import NamedTuple
 
-from friday import shifts
+from friday import OPTIONS, shifts
 from origins import dated_option, home_allowed, stop_times
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
@@ -343,6 +343,37 @@ def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
     return min(candidates, key=lambda option: option.rank)
 
 
+def _staffing_options(data, coverage, visits, deadlines, pending):
+    """Compare extensions of the published Friday shifts without displacing any visits that fit."""
+    durations = [(s.minutes, *(m for m in OPTIONS if m > s.minutes)) for s in coverage]
+    baseline = sum(s.minutes for s in coverage)
+    for minutes in product(*durations):
+        added = sum(minutes) - baseline
+        if not added:
+            continue
+        active = [replace(s, minutes=m) for s, m in zip(coverage, minutes) if m]
+        # Use the route that the same shifts would actually display after confirmation.
+        plan = _confirmed_friday(data, active, visits, deadlines)
+        if plan.pending < pending:
+            rank = (len(plan.pending), added, len(active), plan.driving, tuple(-m for m in minutes))
+            yield rank, active, plan
+
+
+def staffing_option(data, coverage, visits, deadlines, pending):
+    if not pending:
+        return ""
+    options = _staffing_options(data, coverage, visits, deadlines, pending)
+    best = min(options, key=lambda option: option[0], default=None)
+    if not best:
+        return " No additional visits fit the Friday shifts compared."
+    rank, active, plan = best
+    team = ", ".join(f"{s.provider} {s.minutes} min" for s in active)
+    fitted = len(visits) - len(plan.pending)
+    return (f" Friday staffing option · {team} · {rank[1]} extra provider minutes. "
+            f"{fitted} of {len(visits)} fit · {len(plan.pending)} pending · {plan.driving} minutes driving. "
+            "For review only. Coverage has not changed.")
+
+
 def _friday_priorities(keep, extra, limits, active):
     yield keep
     if not keep:
@@ -447,22 +478,24 @@ def capacity_lines(planner, data, *, include_weeks=False):
         week = totals[day - timedelta(days=day.weekday())]
         if active:
             friday = _confirmed_friday(data, active, visits, deadlines[day], compare_home=compare_home)
-            lines.append(friday.describe(day, len(visits), "requested"))
+            line = friday.describe(day, len(visits), "requested")
             pending = [v for v in visits if v.id in friday.pending]
             week.add(visits, pending, sum(s.minutes for s in active), friday.driving)
         else:
             plan = None if day.weekday() == 4 else route_for_day(data, day, visits, deadlines[day])
             line = _describe(data, day, visits, deadlines[day], plan, compare_home=compare_home)
-            remaining = [v for v in visits if not plan or v.id not in plan.scheduled]
+            pending = [v for v in visits if not plan or v.id not in plan.scheduled]
             minutes = {0: data.first.minutes, 2: data.second.minutes, 4: 0}
-            week.add(visits, remaining, minutes[day.weekday()], plan.drive_minutes if plan else 0)
+            week.add(visits, pending, minutes[day.weekday()], plan.drive_minutes if plan else 0)
             later = day + timedelta(days=2)
             if day.weekday() == 0:
-                line += wednesday_option(data, day, remaining, by_day.get(later, ()), departures)
+                line += wednesday_option(data, day, pending, by_day.get(later, ()), departures)
             elif day.weekday() == 2:
-                line += friday_option(data, later, coverage.get(later, ()), remaining,
+                line += friday_option(data, later, coverage.get(later, ()), pending,
                                       by_day.get(later, ()), departures)
-            lines.append(line)
+        if day in coverage and pending:
+            line += staffing_option(data, coverage[day], visits, deadlines[day], {v.id for v in pending})
+        lines.append(line)
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
     require(not compare_home or home_allowed(planner, data))

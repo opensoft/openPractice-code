@@ -246,6 +246,7 @@ def persisted(browser, url):
     see(page, "Capacity by requested date")
     # Two Oak Terrace dates plus Willow Court on Friday. The next week has just Oak Terrace.
     see(page, "Week of Jan 04 · 3 requested · 52 patient minutes")
+    see(page, "Friday staffing option · Dr. Choi 120 min · 120 extra provider minutes")
     see(page, "Week of Jan 11 · 2 requested · 30 patient minutes")
     see(page, "The overflow comparison assumes a second shift of the same length")
     see(page, "Fri Jan 08 · 1 requested · All pending on-demand confirmation.")

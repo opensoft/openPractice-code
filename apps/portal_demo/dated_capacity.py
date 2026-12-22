@@ -245,7 +245,7 @@ def _friday_route(data, shift, visits, deadlines):
     return route_for_day(replace(data, first=block), shift.day, visits, cutoffs)
 
 
-def _friday_order(data, active, visits, deadlines):
+def _friday_order(data, active, visits, deadlines, *, first_sites=None):
     remaining = list(visits)
     driving = 0
     lines = []
@@ -254,7 +254,10 @@ def _friday_order(data, active, visits, deadlines):
         if not remaining:
             lines.append(f"{label} · No remaining requests.")
             continue
-        plan = _friday_route(data, shift, remaining, deadlines)
+        candidates = remaining
+        if shift == active[0] and first_sites is not None:
+            candidates = [v for v in remaining if v.site in first_sites]
+        plan = _friday_route(data, shift, candidates, deadlines)
         if not plan:
             lines.append(f"{label} · No visits fit.")
             continue
@@ -273,8 +276,16 @@ def _friday_order(data, active, visits, deadlines):
 
 
 def _confirmed_friday(data, active, visits, deadlines):
-    # Only the time blocks are confirmed. Either clinician can take the first route.
-    candidates = (_friday_order(data, order, visits, deadlines) for order in permutations(active))
+    # Keep both unrestricted orders first so a tie preserves the original preview.
+    candidates = [_friday_order(data, order, visits, deadlines) for order in permutations(active)]
+    if len(active) == 2:
+        sites = sorted({visit.site for visit in visits})
+        # Try reserving a subset of sites for the first route. The second clinician
+        # can still pick up unfinished visits there, subject to their own eligibility.
+        for size in range(1, min(len(sites), 4)):
+            for group in combinations(sites, size):
+                for order in permutations(active):
+                    candidates.append(_friday_order(data, order, visits, deadlines, first_sites=group))
     return min(candidates, key=lambda option: option[0])[1]
 
 

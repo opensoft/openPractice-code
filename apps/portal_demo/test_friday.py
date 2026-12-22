@@ -65,6 +65,10 @@ class FridayTests(TestCase):
         self.assertIn("6 requested · 6 fit · 0 pending", both[1])
         self.assertEqual(both[1].count("minutes confirmed"), 2)
         self.assertEqual(both[1].count("buffer"), 2)
+        # Taking four visits first would make both clinicians drive to Oak Terrace.
+        self.assertEqual(both[1].count("30 driving"), 2)
+        self.assertIn("Willow Court · N1-2, N1-3, N1-4.", both[1])
+        self.assertIn("Oak Terrace · N2-2, N2-3, N2-4.", both[1])
         for ref in refs + ["N1-2", "N1-3", "N1-4"]:
             self.assertEqual(both[1].count(ref), 1)
         change(self.planner, shifts(self.planner, SECOND)[self.day], 0)

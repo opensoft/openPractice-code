@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import friday
 
-from dated_capacity import capacity_lines, friday_option
+from dated_capacity import FridayPlan, capacity_lines, friday_option, staffing_option
 from open_practice.rounds_simulator import Visit
 from friday import Coverage, DATES, change, choices, shifts
 from open_practice.patient_portal.workflows import Held
@@ -212,6 +212,44 @@ class FridayTests(TestCase):
         early = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-2",))["N1-2"]
         self.site.roster.discharge("early", early, at=NOW + timedelta(days=4, hours=1, minutes=34))
         self.assertIn("N1-2", self.summary()[1].split("Still pending · ")[1])
+
+    def test_staffing_option_is_a_preview_and_counts_only_confirmed_coverage_in_totals(self):
+        before = self.planner.weekly_requests()
+        data = self.planner.snapshot()
+        lines = capacity_lines(self.planner, data, include_weeks=True)
+        self.assertIn("3 pending (45 patient minutes). 0 provider minutes", lines[2])
+        self.assertIn("Friday staffing option · Dr. Choi 120 min · 120 extra provider minutes", lines[-1])
+        self.assertIn("3 of 3 fit · 0 pending · 30 minutes driving", lines[-1])
+        self.assertEqual(shifts(self.planner)[self.day], Coverage(self.day))
+        self.assertNotIn("Friday staffing option", self.ui.render())
+        change(self.planner, Coverage(self.day), 60)
+        self.assertIn("60 extra provider minutes", self.summary()[1])
+        change(self.planner, shifts(self.planner)[self.day], 120)
+        self.assertNotIn("Friday staffing option", self.summary()[1])
+        self.assertEqual(self.planner.weekly_requests(), before)
+
+    def test_reject_extension_when_the_default_route_would_drop_a_previously_fitted_visit(self):
+        current = [Coverage(self.day, 60)]
+        visits = [Visit(f"N1-{i}", "N1", 15) for i in (2, 3, 4)]
+        faster = FridayPlan(frozenset({"N1-2"}), 20, "faster")
+        slower = FridayPlan(frozenset({"N1-3"}), 30, "slower")
+        with patch("dated_capacity._friday_plans", return_value=[faster, slower]):
+            preview = staffing_option(self.planner.snapshot(), current, visits, {}, {"N1-3", "N1-4"})
+        self.assertIn("No additional visits", preview)
+
+    def test_staffing_preserves_fitted_visits_and_respects_eligibility_and_cutoffs(self):
+        data = self.planner.snapshot()
+        current = [Coverage(self.day, 120), Coverage(self.day, provider=SECOND)]
+        visits = [Visit(f"{site}-{i}", site, 15) for site in ("S2", "N1") for i in (2, 3, 4)]
+        pending = {"N1-2", "N1-3", "N1-4"}
+        line = staffing_option(data, current, visits, {}, pending)
+        self.assertIn("Dr. Choi 120 min, Dr. Vale 120 min · 120 extra provider minutes", line)
+        self.assertIn("6 of 6 fit · 0 pending", line)
+        self.assertIn("5 of 6 fit · 1 pending", staffing_option(data, current, visits, {"N1-2": 10}, pending))
+        self.assertIn("No additional visits", staffing_option(data, current, visits, {"S2-2": 10}, pending))
+        unconfirmed = [Coverage(self.day, provider=SECOND)]
+        unavailable = staffing_option(data, unconfirmed, visits[:3], {}, {"S2-2", "S2-3", "S2-4"})
+        self.assertIn("No additional visits", unavailable)
 
     def test_confirm_one_date_and_restore_then_withdraw(self):
         original = demand(self.site)

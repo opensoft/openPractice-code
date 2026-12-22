@@ -257,18 +257,46 @@ class PortalUI:
         selection = self.session.switch(grant.id)
         self.navigate(lambda: self.patient_visits(selection, grant))
 
+    @staticmethod
+    def visit_line(row):
+        times = f"{stamp(row['starts'], True)}–{stamp(row['ends'])} UTC"
+        return f"{times} · {row['clinician']} · {row['location']}"
+
     def visit_details(self, selection, grant):
         rows = self.db.upcoming(self.session, selection, grant)
         if not rows:
-            return [("Upcoming visits", "No upcoming confirmed appointments.")]
-        return [("Next visit" if i == 0 else "Later visit",
-                 f"{stamp(r['starts'], True)}–{stamp(r['ends'])} UTC · {r['clinician']} · {r['location']}")
-                for i, r in enumerate(rows)]
+            return [("Upcoming visits", "No upcoming confirmed appointments.", [])]
+        details = []
+        for i, row in enumerate(rows):
+            actions = []
+            if self.db.cancellable(row):
+                label = f"Cancel visit · {stamp(row['starts'], True)}"
+                actions.append((label, lambda r=row: self.navigate(lambda: self.cancel_review(selection, grant, r))))
+            details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
+        return details
+
+    def cancel_details(self, selection, grant, row):
+        require(row in self.db.upcoming(self.session, selection, grant) and self.db.cancellable(row))
+        key = token_urlsafe(24)
+
+        def confirm():
+            self.db.cancel_visit(self.who, self.session, selection, grant, row, key)
+            self.navigate(lambda: self.patient_visits(selection, grant), "Visit cancelled. Other visits are unchanged.")
+
+        return (f"Cancel this visit for {NAMES[grant.subject]}?", self.visit_line(row),
+                [("Keep visit", lambda: self.open_visits(grant)), ("Confirm cancellation", confirm)])
+
+    def visit_panel(self, label, line, actions):
+        buttons = "".join(self.button(name, command) for name, command in actions)
+        return panel(f"<h2>{escape(label)}</h2><p>{escape(line)}</p>{buttons}")
+
+    def cancel_review(self, selection, grant, row):
+        return self.visit_panel(*self.cancel_details(selection, grant, row))
 
     def patient_visits(self, selection, grant):
         details = self.visit_details(selection, grant)
         heading = title("My Accounts", "Visits for " + NAMES[grant.subject], "Confirmed appointments in UTC.")
-        return heading + "".join(panel(f"<h2>{label}</h2><p>{escape(line)}</p>") for label, line in details)
+        return heading + "".join(self.visit_panel(*detail) for detail in details)
 
     def visits(self):
         rows = self.db.appointments(self.session)

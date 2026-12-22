@@ -118,9 +118,15 @@ class FlutterPortal(PortalUI):
             sections.append(section(line, actions=[self.tap(label, command)]))
         return ACCESS_REVIEW, sections
 
+    def visit_panel(self, label, line, actions):
+        return section(label, [line], [self.tap(name, command) for name, command in actions])
+
+    def cancel_review(self, selection, grant, row):
+        return "Review cancellation", [self.visit_panel(*self.cancel_details(selection, grant, row))]
+
     def patient_visits(self, selection, grant):
         details = self.visit_details(selection, grant)
-        return "Visits for " + NAMES[grant.subject], [section(label, [line]) for label, line in details]
+        return "Visits for " + NAMES[grant.subject], [self.visit_panel(*detail) for detail in details]
 
     def booked(self):
         visits = self.db.appointments(self.session)

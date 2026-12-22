@@ -336,11 +336,42 @@ class Practice:
         require(session.require(selection, "schedule") == grant)
         with self.connection() as db:
             rows = db.execute(
-                "SELECT s.starts,s.ends,s.clinician,s.location FROM visits v JOIN slots s ON v.slot=s.id "
+                "SELECT v.id AS thread,v.version,v.eligible,s.id AS slot,s.revision,s.starts,s.ends,"
+                "s.clinician,s.location,s.review,s.cutoff,s.enabled FROM visits v JOIN slots s ON v.slot=s.id "
                 "WHERE v.patient=? AND v.state='confirmed' AND s.practice=? AND s.office=? "
                 "AND s.starts>=portal_now() ORDER BY s.starts,v.id", (grant.subject, PRACTICE, OFFICE)).fetchall()
         require(session.require(selection, "schedule") == grant)
         return rows
+
+    @staticmethod
+    def cancellable(row):
+        # Only future fixture appointments with no review requirement allow immediate cancellation.
+        return (row["eligible"] and row["enabled"] and row["review"] == 0
+                and row["starts"] > clock() and row["cutoff"] > clock())
+
+    def cancel_visit(self, who, session, selection, grant, row, key):
+        """Retire one reviewed fixture appointment using the owner's transaction and audit."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        patient, thread = grant.subject, row["thread"]
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor and session.require(selection, "schedule") == grant)
+            person = api.patient(patient)
+            require((person["practice"], person["office"]) == (PRACTICE, OFFICE))
+            intent = repr(("family-cancel", actor, grant.id, thread, row["version"], row["slot"], row["revision"]))
+            previous = api._retry(patient, key, intent)
+            visit = api._visit(patient, thread)
+            if previous:
+                require(previous == ("cancelled", thread) and visit["state"] == "cancelled")
+            else:
+                require(visit["state"] == "confirmed" and visit["id"] == row["slot"])
+                reviewed = ("version", "revision", "starts", "ends", "clinician", "location", "cutoff")
+                require(all(visit[k] == row[k] for k in reviewed))
+                require(self.cancellable(row) and self.cancellable(visit))
+                api._finish(patient, thread, actor, "requested")
+                api.sql("INSERT INTO commands VALUES(?,?,?,?,?)", patient, key, intent, "cancelled", thread)
+            require(session.require(selection, "schedule") == grant)
+        require(session.require(selection, "schedule") == grant)
 
     def appointments(self, session):
         require(session._store is self.accounts)

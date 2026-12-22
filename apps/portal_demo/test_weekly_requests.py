@@ -10,7 +10,7 @@ from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
 from series import weekly_preview
-from weekly_requests import PENDING, TWICE_WEEKLY
+from weekly_requests import PENDING, TWICE_WEEKLY, dated_totals
 
 
 class WeeklyRequestTests(TestCase):
@@ -27,6 +27,45 @@ class WeeklyRequestTests(TestCase):
 
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
+
+    def test_totals_track_moves_and_withdrawals_using_submitted_minutes(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0, every_weeks=4)
+        form = self.form()
+        self.ui.move_request(form, form.weekly[0], NOW.date() + timedelta(days=4))
+        updated = self.form()
+        self.ui.withdraw_request(updated, updated.weekly[-1])
+        expected = [
+            "Pending by date · 8 visits · 120 patient minutes at submission. No time is reserved.",
+            "Mon Jan 04 · 2 visits · 30 patient minutes",
+            "Fri Jan 08 · 1 visit · 15 patient minutes",
+            "Mon Feb 01 · 3 visits · 45 patient minutes",
+            "Mon Mar 01 · 2 visits · 30 patient minutes",
+        ]
+        planner = Planner(self.practice, self.practice.login("maya"))
+        for i in range(3):
+            planner.closeout("N1", i, include_return=True)
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        self.assertEqual(dated_totals(RosterForm(restored, session, "N1").weekly), expected)
+        self.assertFalse(dated_totals(RosterForm(restored, session, "N2").weekly))
+        sections = json.loads(self.ui.render())["sections"]
+        panel = next(section for section in sections if section["heading"] == PENDING)
+        self.assertEqual(panel["lines"][:len(expected)], expected)
+        self.assertFalse(restored.appointments(session))
+
+    def test_demand_totals_do_not_count_dates_hidden_by_expiry(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=1))
+        form = RosterForm(self.practice, session, "N1")
+        self.assertEqual(dated_totals(form.weekly), [
+            "Pending by date · 3 visits · 45 patient minutes at submission. No time is reserved.",
+            "Mon Jan 04 · 3 visits · 45 patient minutes",
+        ])
+        self.assertEqual(len(self.form().weekly), 9)
 
     def test_every_four_weeks_is_not_calendar_monthly_and_survives_restart(self):
         label = "Every 4 weeks · Mon Jan 04, Mon Feb 01, Mon Mar 01"

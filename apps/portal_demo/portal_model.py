@@ -15,7 +15,7 @@ from portal import ACCESS_NOTE, ACCESS_REVIEW, BILLING_STATUS, PortalUI, SCHEDUL
 from practice import NAMES, SITES, connected, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 from series import WEEKLY, weekly_preview
-from weekly_requests import PENDING
+from weekly_requests import PENDING, dated_totals
 
 
 def section(heading, lines=(), actions=(), choices=()):
@@ -197,7 +197,8 @@ class FlutterPortal(PortalUI):
             for row in form.weekly:
                 changes.extend(self.tap(label, move) for label, move in self.move_actions(form, row))
                 changes.append(self.tap(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r)))
-            sections.append(section(PENDING, [row.label() for row in form.weekly], changes))
+            pending = dated_totals(form.weekly) + [row.label() for row in form.weekly]
+            sections.append(section(PENDING, pending, changes))
         sections.append(section(f"Requested · {total} patient minutes",
                                 [f"Resident {r} · {m} min" for r, m, waiting in rows if waiting]))
         return SITES[self.site], sections

@@ -17,6 +17,26 @@ INTERVALS = (1, 4)
 TWICE_WEEKLY = "monday-wednesday"
 
 
+def dated_totals(visible):
+    """Summarize only the occurrences returned for this site and coordinator."""
+    if not visible:
+        return []
+    totals = {}
+    for row in visible:
+        visits, minutes = totals.get(row.day, (0, 0))
+        totals[row.day] = visits + 1, minutes + row.minutes
+
+    def summary(count, minutes):
+        visits = "1 visit" if count == 1 else f"{count} visits"
+        return f"{visits} · {minutes} patient minutes"
+
+    total = summary(len(visible), sum(row.minutes for row in visible))
+    lines = [f"Pending by date · {total} at submission. No time is reserved."]
+    for day, (visits, minutes) in sorted(totals.items()):
+        lines.append(f"{day:%a %b %d} · {summary(visits, minutes)}")
+    return lines
+
+
 def weekly_pattern(today, weekday, *, every_weeks=1):
     require(type(every_weeks) is int and every_weeks in INTERVALS)
     if weekday == TWICE_WEEKLY:

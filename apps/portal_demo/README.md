@@ -43,6 +43,8 @@ In **My Accounts**, choose **Visits for** a family member with scheduling permis
 
 On a facility roster select one or more available residents, then choose **Save draft**. Review the Monday, Wednesday and Friday examples. **Submit saved draft** sends one undated request per resident. To request a single visit on the first Monday, Wednesday or Friday, choose **Request only** with that date. Only that date needs to be within the admission and coordinator’s access period. Each request awaits review and can be moved or withdrawn independently. **Request 3 Mondays**, **Request 3 Wednesdays** and **Request 3 on-demand Fridays** send all three dates for each resident to practice review, including visits that exceed the example window.
 
+**Pending by date** sums the dated requests you can see at this facility. Each occurrence counts once. Moving or withdrawing a request updates the daily totals. These minutes use the estimates at submission. The practice may use newer estimates for planning. Undated visits stay in a separate total.
+
 **Every 4 weeks** lists three dates 28 days apart on the same weekday. The practice reviews each request separately. Friday coverage still requires confirmation for each date. Moving a single request within its week leaves the other dates unchanged.
 
 **Request Mondays and Wednesdays for 3 weeks** sends six dated requests per resident together. This option requires service and coordinator access on every date. The practice reviews any overflow. Moving or withdrawing one visit keeps the others in place.

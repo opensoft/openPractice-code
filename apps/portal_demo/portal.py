@@ -8,7 +8,7 @@ from practice import FamilyFilter, NAMES, SITES, connected, duration, require, s
 from rounds import Planner, RosterForm
 from weekly import planner_page
 from series import WEEKLY, weekly_preview
-from weekly_requests import PENDING
+from weekly_requests import PENDING, dated_totals
 
 
 BILLING_STATUS = "Billing is unavailable in this demo. Balances and payments are disabled."
@@ -421,7 +421,8 @@ class PortalUI:
         if lines:
             content += panel(f"<h2>{WEEKLY}</h2>" + "".join(f"<p>{escape(line)}</p>" for line in lines))
         if form.weekly:
-            content += panel(f"<h2>{PENDING}</h2>" + "".join(
+            totals = "".join(f"<p>{escape(line)}</p>" for line in dated_totals(form.weekly))
+            content += panel(f"<h2>{PENDING}</h2>{totals}" + "".join(
                 f"<p>{escape(row.label())}</p>"
                 + "".join(self.button(label, move, "light") for label, move in self.move_actions(form, row))
                 + self.button(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r), "light")

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
-from itertools import combinations
+from itertools import combinations, permutations
 
 from friday import shifts
 from open_practice.rounds_simulator import simulate
@@ -208,8 +208,9 @@ def _friday_route(data, shift, visits, deadlines):
     return route_for_day(replace(data, first=block), shift.day, visits, cutoffs)
 
 
-def _confirmed_friday(data, active, visits, deadlines):
+def _friday_order(data, active, visits, deadlines):
     remaining = list(visits)
+    driving = 0
     lines = []
     for shift in active:
         label = f"{shift.provider} · {shift.minutes} minutes confirmed"
@@ -220,6 +221,7 @@ def _confirmed_friday(data, active, visits, deadlines):
         if not plan:
             lines.append(f"{label} · No visits fit.")
             continue
+        driving += plan.drive_minutes
         stops = " → ".join(SITES[site] for site in plan.order)
         lines.append(f"{label} · {stops} · {', '.join(plan.scheduled)}. "
                      f"{plan.patient_minutes} patient minutes, {plan.drive_minutes} driving, "
@@ -229,8 +231,14 @@ def _confirmed_friday(data, active, visits, deadlines):
     if remaining:
         lines.append("Still pending · " + ", ".join(v.id for v in remaining) + ".")
     count = len(visits) - len(remaining)
-    return (f"{active[0].day:%a %b %d} · {len(visits)} requested · {count} fit · {len(remaining)} pending. "
-            + " ".join(lines))
+    summary = f"{active[0].day:%a %b %d} · {len(visits)} requested · {count} fit · {len(remaining)} pending."
+    return (len(remaining), driving), " ".join([summary, *lines])
+
+
+def _confirmed_friday(data, active, visits, deadlines):
+    # Only the time blocks are confirmed. Either clinician can take the first route.
+    candidates = (_friday_order(data, order, visits, deadlines) for order in permutations(active))
+    return min(candidates, key=lambda option: option[0])[1]
 
 
 def _coverage(planner):

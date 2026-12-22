@@ -58,6 +58,21 @@ class FridayTests(TestCase):
         self.assertEqual(self.summary(), first)
         self.assertEqual(len(self.planner.weekly_requests()), 18)
 
+    def test_send_second_clinician_to_willow_so_primary_can_cover_river_grove(self):
+        self.ui.facility("S2")
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "S2")
+            form.apply(self.ui, ["S2-2", "S2-3", "S2-4"], save=save, weekday=None if save else 4)
+        change(self.planner, Coverage(self.day), 120)
+        change(self.planner, Coverage(self.day, provider=SECOND), 120)
+        line = self.summary()[1]
+        self.assertIn("6 requested · 6 fit · 0 pending", line)
+        self.assertIn("Dr. Vale · 120 minutes confirmed · Willow Court · N1-2, N1-3, N1-4.", line)
+        self.assertIn("Dr. Choi · 120 minutes confirmed · River Grove · S2-2, S2-3, S2-4.", line)
+        self.assertEqual(line.count("25 free."), 2)
+        change(self.planner, shifts(self.planner, SECOND)[self.day], 60)
+        self.assertIn("6 requested · 3 fit · 3 pending", self.summary()[1])
+
     def test_secondary_can_cover_alone_but_cannot_take_a_restricted_site(self):
         self.ui.facility("S2")
         for save in (True, False):

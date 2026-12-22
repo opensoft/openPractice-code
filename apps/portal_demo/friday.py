@@ -14,7 +14,7 @@ OPTIONS = (60, 120)
 DATES = weekly_pattern(NOW.date(), 4).dates()
 NOTE = (f"Confirm {PROVIDER} and {SECOND} independently for eligible sites. "
         "Each starts at 09:00 UTC from the office and returns there. "
-        "The preview fits the first route before assigning remaining requests to the second. "
+        "Compare both clinician orders to cover more visits, then reduce driving. "
         "Changing coverage never books or cancels a visit.")
 
 

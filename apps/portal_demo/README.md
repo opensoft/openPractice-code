@@ -44,7 +44,7 @@ When dated visits remain, compare a second shift of the same length for Dr. Vale
 
 ### Confirm an on-demand Friday
 
-With a pending Friday request, open **Plan rounds** and find **On-demand Friday coverage**. Choose a 60- or 120-minute block for that date. Choose each clinician independently. Dr. Choi takes the first route. Dr. Vale can take remaining visits at eligible sites or cover a date alone. Dr. Vale cannot visit River Grove. Each block includes its own office round trip, setup, contacts, transitions and buffer. The comparison keeps the first route fixed and can leave requests pending. Other Fridays remain unconfirmed. Withdraw the block to return to zero usable time. Each change is recorded locally. No visit is booked or cancelled.
+With a pending Friday request, open **Plan rounds** and find **On-demand Friday coverage**. Choose a 60- or 120-minute block for that date. Choose each clinician independently. Dr. Choi and Dr. Vale can cover a date together or separately. Dr. Vale cannot visit River Grove. Each block includes its own office round trip, setup, contacts, transitions and buffer. The preview tries each clinician first and routes only remaining requests to the other. It favors more visits, then fewer driving minutes. Other assignments may be possible. Other Fridays remain unconfirmed. Withdraw the block to return to zero usable time. Each change is recorded locally. No visit is booked or cancelled.
 
 ### Compare staffing and shared equipment
 

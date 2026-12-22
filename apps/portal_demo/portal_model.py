@@ -167,7 +167,7 @@ class FlutterPortal(PortalUI):
                    for r in patients]
         actions = [self.action(label, command) for label, command in self.searches()]
         sections = [section("One day, one provider", [
-            self.filters.summary(), "Choose a day, time or provider. Morning ends at noon UTC.",
+            self.filters.summary(), "Choose a day, then use Through for a range. Morning ends at noon UTC.",
             "Availability is rechecked at confirmation."], actions, choices)]
         for offer in self.offers:
             label = f"{stamp(offer.starts, True)}–{stamp(offer.ends)}"

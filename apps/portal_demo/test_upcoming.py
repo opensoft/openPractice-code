@@ -108,6 +108,18 @@ class UpcomingTests(TestCase):
             self.assertEqual(page.count("Move family together"), 1)
             self.assertEqual(page.count("Cancel visit"), 2)
 
+    def test_unknown_cutoff_leaves_only_that_appointment_read_only(self):
+        for day in DAYS[:2]:
+            self.book(["maya", "eli"], day, "Dr. Aspen")
+        self.ui.open_visits(self.grants["maya"])
+        with self.site.connection() as db:
+            db.execute("UPDATE slots SET cutoff=NULL WHERE id=(SELECT s.id FROM visits v JOIN slots s "
+                       "ON v.slot=s.id WHERE v.patient='maya' ORDER BY s.starts LIMIT 1)")
+        first, later = json.loads(self.ui.render())["sections"]
+        self.assertFalse(first["actions"])
+        self.assertIn("Move family together", str(later["actions"]))
+        self.assertIn("Cancel visit", str(later["actions"]))
+
     def test_failed_second_write_keeps_both_original_visits_and_history(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         before = self.site.appointments(self.ui.session)

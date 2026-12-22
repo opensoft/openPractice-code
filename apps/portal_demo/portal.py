@@ -263,6 +263,8 @@ class PortalUI:
 
     @staticmethod
     def visit_line(row):
+        if type(row["starts"]) is not int or type(row["ends"]) is not int:
+            return "Visit time unavailable. Contact the practice."
         times = f"{stamp(row['starts'], True)}–{stamp(row['ends'])} UTC"
         return f"{times} · {row['clinician']} · {row['location']}"
 

@@ -347,6 +347,8 @@ class Practice:
     def cancellable(row):
         # Only future fixture appointments with no review requirement allow immediate cancellation.
         return (row["eligible"] and row["enabled"] and row["review"] == 0
+                and all(type(row[k]) is int for k in ("starts", "ends", "cutoff"))
+                and row["ends"] > row["starts"] and (row["ends"] - row["starts"]) % 60 == 0
                 and row["starts"] > clock() and row["cutoff"] > clock())
 
     def move_options(self, who, session, selection, grant, row, *, target=None, key=None):
@@ -410,10 +412,7 @@ class Practice:
         if not any(g == grant and v["thread"] == anchor["thread"] and v["version"] == anchor["version"]
                    and v["id"] == anchor["slot"] and v["revision"] == anchor["revision"] for g, v in members):
             return ()
-        if any(type(v[k]) is not int for _, v in members for k in ("starts", "ends", "cutoff")):
-            return ()
-        if any(v["state"] != "confirmed" or not self.cancellable(v) or v["ends"] <= v["starts"]
-               or (v["ends"] - v["starts"]) % 60 for _, v in members):
+        if any(v["state"] != "confirmed" or not self.cancellable(v) for _, v in members):
             return ()
         first = members[0][1]
         if any(v["practice"] != PRACTICE or v["office"] != OFFICE or _day(v) != _day(first)

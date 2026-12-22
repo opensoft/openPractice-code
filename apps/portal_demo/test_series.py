@@ -33,6 +33,7 @@ class SeriesTests(TestCase):
         self.assertEqual(preview.count("Mon Jan 04, Mon Jan 11, Mon Jan 18 · Fits approved capacity."), 2)
         friday = "Fri Jan 08, Fri Jan 15, Fri Jan 22 · On-demand coverage needs confirmation."
         self.assertEqual(preview.count(friday), 2)
+        self.assertIn("do not show actual staff coverage", preview)
         for private in ("N1-1", "N1-4", "demo-", "N2-"):
             self.assertNotIn(private, preview)
         self.ui.facility("N2")
@@ -46,10 +47,10 @@ class SeriesTests(TestCase):
             planner.closeout("N1", i)
         form = RosterForm(self.practice, self.ui.session, "N1")
         preview = " ".join(weekly_preview(form))
-        self.assertEqual(preview.count("Fits approved capacity."), 1)
-        self.assertEqual(preview.count("No eligible provider has enough time."), 1)
+        self.assertEqual(preview.count("Fits approved capacity."), 2)
+        self.assertEqual(preview.count("No eligible provider has enough time."), 2)
         self.assertEqual(preview.count("On-demand coverage needs confirmation."), 2)
-        self.assertEqual(preview.count("22 min"), 4)
+        self.assertEqual(preview.count("22 min"), 6)
         self.assertEqual(demand(self.practice), self.initial)
         form.apply(self.ui, ["N1-2", "N1-3"], save=False)
         self.assertNotIn(WEEKLY, self.ui.render())

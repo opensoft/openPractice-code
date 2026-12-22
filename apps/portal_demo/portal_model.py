@@ -193,8 +193,7 @@ class FlutterPortal(PortalUI):
         if form.weekly:
             changes = []
             for row in form.weekly:
-                if row.can_move:
-                    changes.append(self.tap(row.move_label(), lambda r=row: self.move_request(form, r)))
+                changes.extend(self.tap(label, move) for label, move in self.move_actions(form, row))
                 changes.append(self.tap(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r)))
             sections.append(section(PENDING, [row.label() for row in form.weekly], changes))
         sections.append(section(f"Requested · {total} patient minutes",

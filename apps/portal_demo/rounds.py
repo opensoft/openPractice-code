@@ -201,7 +201,8 @@ class RosterForm:
             label = "Submit saved draft" if self.draft.residents else "Add to rounds"
             actions.append((label, lambda refs: self.apply(ui, refs, save=False)))
             if self.draft.residents:
-                for day, caption in ((0, "Request 3 Mondays"), (4, "Request 3 on-demand Fridays")):
+                for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
+                                     (4, "Request 3 on-demand Fridays")):
                     actions.append((caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)))
         return actions
 

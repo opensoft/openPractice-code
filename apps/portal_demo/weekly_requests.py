@@ -12,10 +12,11 @@ from open_practice.recurring_rounds import Pattern
 
 
 PENDING = "Weekly requests awaiting review"
+ROUND_DAYS = (0, 2, 4)
 
 
 def weekly_pattern(today, weekday):
-    require(type(weekday) is int and weekday in (0, 4))
+    require(type(weekday) is int and weekday in ROUND_DAYS)
     return Pattern(today, (weekday,), count=3)
 
 
@@ -33,14 +34,19 @@ class Occurrence:
     day: date
     minutes: int
     revision: str = field(repr=False)
-    can_move: bool = field(default=False, repr=False, compare=False)
+    destinations: tuple[date, ...] = field(default=(), repr=False, compare=False)
+
+    def alternatives(self):
+        weekday = self.day.weekday()
+        require(weekday in ROUND_DAYS)
+        return tuple(self.day + timedelta(days=d - weekday) for d in ROUND_DAYS if d != weekday)
 
     def alternate(self):
-        require(self.day.weekday() in (0, 4))
-        return self.day + timedelta(days=4 if self.day.weekday() == 0 else -4)
+        # Retain the original Monday/Friday default for existing host callers.
+        return self.alternatives()[0 if self.day.weekday() == 4 else -1]
 
-    def move_label(self):
-        return f"Move {self.resident} · {self.day:%b %d} to {self.alternate():%b %d}"
+    def move_label(self, target=None):
+        return f"Move {self.resident} · {self.day:%b %d} to {target or self.alternate():%b %d}"
 
     def withdrawal_label(self):
         return f"Withdraw {self.resident} · {self.day:%b %d}"
@@ -86,14 +92,15 @@ class DemoRequests(FacilityRequests):
                 )
             """)
 
-    def move_weekly(self, session, selection, row):
+    def move_weekly(self, session, selection, row, target=None):
         """Move a pending request within its week, retaining the submission and an audit chain."""
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
         periods = self._periods(grant, (row.resident,))
         period = periods[row.resident]
         scope = grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat()
-        target = row.alternate()
+        target = row.alternate() if target is None else target
+        require(type(target) is date and target in row.alternatives())
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
@@ -211,13 +218,15 @@ class DemoRequests(FacilityRequests):
         existing = {(row.resident, row.day) for row in rows}
         now = self.roster._clock()
 
-        def can_move(row):
-            target = row.alternate()
+        def can_move(row, target):
             return ((row.resident, target) not in existing
                     and datetime.combine(min(row.day, target), time(9), timezone.utc) >= now
                     and _covered(periods[row.resident], target, row.minutes, grant.expires_at))
 
-        visible = tuple(replace(row, can_move=can_move(row)) for row in rows
+        def moves(row):
+            return tuple(day for day in row.alternatives() if can_move(row, day))
+
+        visible = tuple(replace(row, destinations=moves(row)) for row in rows
                         if _covered(periods[row.resident], row.day, row.minutes, grant.expires_at))
         self._check(session, selection, grant, periods)
         session.require(selection, "coordinate")

@@ -140,6 +140,19 @@ class DatedCapacityTests(TestCase):
         self.assertIn("N1-3", wednesday_option(data, monday, [extra], booked, departures))
         self.assertFalse(wednesday_option(data, monday, [extra], [replace(booked[0], minutes=70)], departures))
 
+    def test_wednesday_still_compares_when_the_monday_office_route_cannot_run(self):
+        self.submit("N2")
+        data = self.planner.snapshot()
+        monday = data.baseline[0]
+        contacts = tuple(replace(v, minutes=100 if v.site in monday else 5) for v in data.visits)
+        data = replace(data, visits=contacts)
+        with patch.object(self.planner, "snapshot", return_value=data):
+            line = capacity_lines(self.planner, data)[1]
+        self.assertIn("No feasible primary route from the office", line)
+        self.assertIn("Move from Monday to Wed Jan 06 for review · N2-2", line)
+        self.assertIn("River Grove", line.split("Move from Monday")[1])
+        self.assertEqual(len(self.planner.weekly_requests()), 9)
+
     def test_wednesday_protects_existing_contacts_before_comparing_routes(self):
         data = self.planner.snapshot()
         day = WEEK + timedelta(days=7)

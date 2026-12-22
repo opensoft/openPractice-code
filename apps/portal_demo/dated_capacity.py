@@ -361,8 +361,8 @@ def capacity_lines(planner, data):
         else:
             plan = None if day.weekday() == 4 else route_for_day(data, day, visits, deadlines[day])
             line = _describe(data, day, visits, deadlines[day], plan, compare_home=compare_home)
-            if day.weekday() == 0 and plan:
-                remaining = [v for v in visits if v.id not in plan.scheduled]
+            if day.weekday() == 0:
+                remaining = [v for v in visits if not plan or v.id not in plan.scheduled]
                 line += wednesday_option(data, day, remaining, by_day.get(day + timedelta(days=2), ()), departures)
             lines.append(line)
     require(coverage == _coverage(planner))

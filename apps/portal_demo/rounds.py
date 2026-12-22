@@ -267,8 +267,11 @@ class RosterForm:
             return
         require(not self.review)
         if self.draft.residents and set(people) != set(self.draft.residents):
-            ui.roster_edits = (ui.site, self.draft.revision, people)
-            ui.message = "Save the changed selection before submitting."
+            if weekday is not None or not people:
+                ui.roster_edits = (ui.site, self.draft.revision, people)
+                ui.message = "Save the changed selection before submitting."
+            else:
+                ui.message = "Saved draft restored. Reselect residents. Save the changed selection before submitting."
             return
         require(people)
         expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}

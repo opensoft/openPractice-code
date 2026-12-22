@@ -291,6 +291,14 @@ def persisted(browser, url):
     click(page, "Move visit · Tue, Jan 5 · 14:50")
     click(page, "Confirm move to Wed, Jan 6 · 09:30–09:50 UTC · Dr. Aspen · West clinic")
     see(page, "Visit moved. Other visits are unchanged.")
+    click(page, SIGN_OUT)
+    click(page, SIGN_IN_AS_MAYA)
+    click(page, "Visits for Maya")
+    page.get_by_role("button", name="Review family cancellation").click()
+    see(page, "Cancel all 4 visits?")
+    click(page, "Confirm family cancellation")
+    see(page, "Cancelled 4 family visits.")
+    see(page, "No upcoming confirmed appointments.")
     print("PASS new browser after restart, saved memberships, bookings, demand, times and proposal")
 
 

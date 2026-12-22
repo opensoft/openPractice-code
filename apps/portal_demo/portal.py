@@ -284,6 +284,9 @@ class PortalUI:
                 if members:
                     label = f"Move family together · {stamp(row['starts'], True)}"
                     actions.append((label, lambda a=args, m=members: self.navigate(lambda: self.family_review(a, m))))
+                    label = f"Review family cancellation · {stamp(row['starts'], True)}"
+                    actions.append((label, lambda a=args, m=members: self.navigate(
+                        lambda: self.family_cancel_review(a, m))))
                 label = f"Cancel visit · {stamp(row['starts'], True)}"
                 actions.append((label, lambda r=row: self.navigate(lambda: self.cancel_review(selection, grant, r))))
             details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
@@ -308,9 +311,30 @@ class PortalUI:
             label = (f"Move all {len(slots)} to {stamp(first['starts'], True)}–{stamp(slots[-1]['ends'])} UTC"
                      f" · {first['clinician']} · {first['location']}")
             actions.append((label, lambda s=slots, k=token_urlsafe(24): confirm(s, k)))
-        detail = " ".join(f"{NAMES[g.subject]} · {self.visit_line(row)}." for g, row in members)
+        detail = self.family_detail(members)
         note = "Keep this order at the new time." if choices else "No consecutive times available."
         return self.review_panel("Review family move", note, detail, actions)
+
+    def family_detail(self, members):
+        return " ".join(f"{NAMES[g.subject]} · {self.visit_line(row)}." for g, row in members)
+
+    def family_cancel_review(self, args, members):
+        _, _, selection, grant, anchor = args
+        current = self.db.family_groups(*args[:-1], (anchor,))
+        changed = "Family visits changed. Review current appointments."
+        if current.get(anchor["thread"]) != members:
+            self.navigate(lambda: self.patient_visits(selection, grant), changed)
+            return self.screen()
+        key = token_urlsafe(24)
+
+        def confirm():
+            done = self.db.cancel_family(*args, expected=members, key=key)
+            message = f"Cancelled {len(members)} family visits." if done else changed
+            self.navigate(lambda: self.patient_visits(selection, grant), message)
+
+        actions = [("Keep family visits", lambda: self.open_visits(grant)), ("Confirm family cancellation", confirm)]
+        return self.review_panel("Review family cancellation", f"Cancel all {len(members)} visits?",
+                                 self.family_detail(members), actions)
 
     def move_review(self, selection, grant, row):
         args = self.who, self.session, selection, grant, row

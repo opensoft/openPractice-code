@@ -38,16 +38,17 @@ def home_allowed(planner, data):
 def dated_option(data, office, fit):
     """Compare independent endpoints while retaining every visit in the office route."""
     travel = {**data.travel, **_HOME}
+    keep = set(office.scheduled) if office else set()
     options = []
     for start, end in product(_LABEL, repeat=2):
         if start == end == "office":
             continue
         block = replace(data.first, start=start, end=end)
         plan = fit(replace(data, first=block, travel=travel))
-        if not plan or not set(office.scheduled).issubset(plan.scheduled):
+        if not plan or not keep.issubset(plan.scheduled):
             continue
-        gained = len(plan.scheduled) - len(office.scheduled)
-        if gained or plan.drive_minutes < office.drive_minutes:
+        gained = len(plan.scheduled) - len(keep)
+        if gained or (office and plan.drive_minutes < office.drive_minutes):
             rank = -gained, plan.drive_minutes, (start, end).count("home")
             options.append((rank, start, end, plan))
     if not options:

@@ -62,6 +62,20 @@ class DatedCapacityTests(TestCase):
         self.assertIn("Check service dates · N1-2", line)
         self.assertIn("3 of 3 dated visits fit · 15 min driving", line)
 
+    def test_home_can_rescue_a_single_visit_when_the_office_route_misses_discharge(self):
+        self.ui.facility("N1")
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N1")
+            form.apply(self.ui, ["N1-2"], save=save, weekday=None if save else 0)
+        period = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ["N1-2"])["N1-2"]
+        self.site.roster.discharge("short", period, at=NOW + timedelta(days=7, hours=1, minutes=26))
+        data = self.planner.snapshot()
+        line = capacity_lines(self.planner, data)[2]
+        self.assertIn("No feasible primary route", line)
+        self.assertIn("1 of 1 dated visits fit · 15 min driving · 130 min free", line)
+        self.site.home_permissions.clear()
+        self.assertNotIn("Provider home", capacity_lines(self.planner, data)[2])
+
     def test_one_daily_budget_across_four_sites_and_current_monday_protected(self):
         initial = demand(self.site)
         for site in ROSTERS:

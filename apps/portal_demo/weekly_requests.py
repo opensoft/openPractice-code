@@ -291,17 +291,21 @@ class DemoRequests(FacilityRequests):
         grant = self._grant(session, selection)
         require(rows)
         ref = rows[0].resident
-        periods = self._periods(grant, (ref,))
         visible, _ = self.weekly_state(session, selection)
         if self.request_group(visible, rows[0], by_resident=True) != rows:
             return None, ()
+        periods = self._periods(grant, (ref,))
         period = periods[ref]
         need = self.resolve(period)
         require(need.patient == ref and need.reference == "follow-up")
         if not need.minutes:
             return None, ()
-        scope = grant.practice, grant.subject, grant.site
-        occupied = {row.day for row in self._pending(scope, periods)}
+        # Shorter estimates can fit dates that still have an older, now hidden request.
+        key = (grant.practice, grant.subject, grant.site, ref, period.start.isoformat())
+        with closing(sqlite3.connect(self.database)) as db:
+            stored = db.execute("SELECT day FROM weekly_requests WHERE practice=? AND organization=? "
+                                "AND site=? AND resident=? AND admission=?", key)
+            occupied = {date.fromisoformat(day) for day, in stored}
         now = self.roster._clock()
         dates = sorted(day for weekday in ROUND_DAYS for day in request_days(now.date(), weekday)
                        if day not in occupied and datetime.combine(day, time(9), timezone.utc) >= now

@@ -116,6 +116,8 @@ def verify(page, url):
     click(page, "Save draft")
     click(page, "Every 4 weeks · Fri Jan 08, Fri Feb 05, Fri Mar 05")
     expect(page.get_by_role("button", name="Withdraw N2-3 · Mar 05", exact=True)).to_be_visible()
+    expect(page.get_by_text("Pending by date · 9 visits · 135 patient minutes", exact=False)).to_be_visible()
+    expect(page.get_by_text("Fri Mar 05 · 1 visit · 15 patient minutes", exact=False)).to_be_visible()
     click(page, "Sign out")
     click(page, MAYA)
     expect(page.get_by_role("heading", name="Confirmed appointments")).to_be_visible()

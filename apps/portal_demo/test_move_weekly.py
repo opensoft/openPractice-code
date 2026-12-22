@@ -30,6 +30,58 @@ class MoveWeeklyTests(TestCase):
         sections = json.loads(self.ui.render())["sections"]
         return {action["label"] for section in sections for action in section["actions"]}
 
+    def test_review_and_move_one_resident_across_weeks_preserves_every_other_request(self):
+        def click(name):
+            sections = json.loads(self.ui.render())["sections"]
+            action, = [a for s in sections for a in s["actions"] if a["label"] == name]
+            self.ui.act(action["key"], ["N1-4"])
+
+        before = self.form().weekly
+        label = "Move 3 dates for N1-2 to Fridays"
+        click(label)
+        for text in ("Mon Jan 04 to Fri Jan 08", "Mon Jan 18 to Fri Jan 22", "Friday coverage needs confirmation"):
+            self.assertIn(text, self.ui.render())
+        click("Keep dates")
+        self.assertEqual(self.form().weekly, before)
+        click(label)
+        click("Confirm new dates")
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        rows = RosterForm(restored, session, "N1").weekly
+        self.assertEqual(tuple(r for r in rows if r.resident == "N1-3"), before[1::2])
+        moved = [r for r in rows if r.resident == "N1-2"]
+        self.assertEqual([(r.day.day, r.minutes) for r in moved], [(8, 15), (15, 15), (22, 15)])
+        self.assertFalse(restored.appointments(session))
+        with restored.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM weekly_request_moves").fetchone()[0], 3)
+
+    def test_resident_move_rechecks_exact_dates_and_does_not_merge_mixed_weekdays(self):
+        form = self.form()
+        group = form.weekly[::2]
+        targets = tuple(row.day + timedelta(days=2) for row in group)
+        args = self.ui.session, form.selection
+        with self.assertRaises(Held):
+            form.queue.move_resident(*args, group[:2], targets[:2])
+        with self.assertRaises(Held):
+            form.queue.move_resident(*args, group, (*targets[:2], group[2].alternate()))
+        form.queue.move_weekly(*args, group[1], group[1].alternate())
+        with self.assertRaises(Held):
+            form.queue.move_resident(*args, group, targets)
+        self.assertNotIn("Move 3 dates for N1-2 to Wednesdays", self.labels())
+        self.assertIn("Move 3 dates for N1-3 to Wednesdays", self.labels())
+
+    def test_resident_move_rolls_back_if_a_later_history_insert_is_skipped(self):
+        form = self.form()
+        group = form.weekly[::2]
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER skip_history BEFORE INSERT ON weekly_request_moves "
+                       "WHEN (SELECT count(*) FROM weekly_request_moves)=1 BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            form.queue.move_resident(self.ui.session, form.selection, group, tuple(r.alternate() for r in group))
+        self.assertEqual(self.form().weekly, form.weekly)
+        with self.site.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM weekly_request_moves").fetchone())
+
     def test_move_date_keeps_other_weeks_and_records_each_change(self):
         label = "Move 2 requests · Jan 04 to Jan 06"
         self.assertIn(label, self.labels())

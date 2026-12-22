@@ -143,22 +143,42 @@ class DemoRequests(FacilityRequests):
         require(len(rows) > 1)
         return self._move(session, selection, rows, target)
 
-    def _move(self, session, selection, rows, target):
+    @staticmethod
+    def resident_options(rows):
+        """Shift the same weekday in each week. Do not collapse multiple visits into one."""
+        if len(rows) < 2 or len({r.day.weekday() for r in rows}) != 1:
+            return
+        for alternative in rows[0].destinations:
+            offset = alternative - rows[0].day
+            targets = tuple(row.day + offset for row in rows)
+            if all(day in row.destinations for row, day in zip(rows, targets)):
+                yield targets
+
+    def move_resident(self, session, selection, rows, targets):
+        require(len(rows) > 1 and type(targets) is tuple and len(rows) == len(targets))
+        return self._move(session, selection, rows, targets, by_resident=True)
+
+    def _move(self, session, selection, rows, target, *, by_resident=False):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
-        periods = self._periods(grant, tuple(row.resident for row in rows))
-        require(type(target) is date and target in rows[0].alternatives())
+        periods = self._periods(grant, tuple(dict.fromkeys(row.resident for row in rows)))
+        targets = target if by_resident else (target,) * len(rows)
+        require(all(type(d) is date and d in row.alternatives() for row, d in zip(rows, targets)))
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
             if len(rows) > 1:
                 # The write lock protects this fresh read against additions and withdrawals.
                 visible, _ = self.weekly_state(session, selection)
-                current = tuple(row for row in visible if row.day == rows[0].day)
-                require(current == rows and all(target in row.destinations for row in current))
+                current = self.request_group(visible, rows[0], by_resident=by_resident)
+                require(current == rows)
+                if by_resident:
+                    require(targets in self.resident_options(current))
+                else:
+                    require(all(target in row.destinations for row in current))
             now = self.roster._clock()
-            for row in rows:
-                self._move_one(db, session._actor, grant, periods[row.resident], now, row, target)
+            for row, destination in zip(rows, targets):
+                self._move_one(db, session._actor, grant, periods[row.resident], now, row, destination)
             session.require(selection, "coordinate")
             self._check(session, selection, grant, periods)
         return target
@@ -176,9 +196,10 @@ class DemoRequests(FacilityRequests):
                              "AND minutes=? AND revision=?",
                              (target.isoformat(), revision, *scope, row.day.isoformat(), row.minutes, row.revision))
         require(changed.rowcount == 1)
-        db.execute("INSERT INTO weekly_request_moves VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (*scope, row.minutes, row.day.isoformat(), row.revision, target.isoformat(), revision,
-                    actor, grant.id, now.isoformat()))
+        recorded = db.execute("INSERT INTO weekly_request_moves VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                              (*scope, row.minutes, row.day.isoformat(), row.revision, target.isoformat(), revision,
+                               actor, grant.id, now.isoformat()))
+        require(recorded.rowcount == 1)
 
     def withdraw_weekly(self, session, selection, row):
         self._withdraw(session, selection, (row,))
@@ -193,7 +214,7 @@ class DemoRequests(FacilityRequests):
         self._withdraw(session, selection, rows, by_resident=True)
 
     @staticmethod
-    def withdrawal_group(visible, anchor, *, by_resident):
+    def request_group(visible, anchor, *, by_resident):
         if by_resident:
             return tuple(item for item in visible if item.resident == anchor.resident)
         return tuple(item for item in visible if item.day == anchor.day)
@@ -207,7 +228,7 @@ class DemoRequests(FacilityRequests):
             self._check(session, selection, grant, periods)
             if len(rows) > 1:
                 visible, _ = self.weekly_state(session, selection)
-                require(rows == self.withdrawal_group(visible, rows[0], by_resident=by_resident))
+                require(rows == self.request_group(visible, rows[0], by_resident=by_resident))
             actor = session._actor, grant.id, self.roster._clock().isoformat()
             for row in rows:
                 self._withdraw_one(db, actor, grant, periods[row.resident], row)

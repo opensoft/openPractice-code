@@ -205,15 +205,42 @@ class RosterForm:
                 actions.extend(self.dated_choices(ui))
         return actions
 
+    def checked(self, ui):
+        if ui.roster_edits and not self.review:
+            site, revision, refs = ui.roster_edits
+            if (site, revision) == (ui.site, self.draft.revision) and set(refs) <= set(self.available):
+                return refs
+        return self.draft.residents
+
+    def _date_view(self, ui, refs, later):
+        require(self.queue.draft(self.session, self.selection) == self.draft)
+        ui.roster_edits = None
+        if set(refs) != set(self.draft.residents):
+            ui.roster_edits = (ui.site, self.draft.revision, selected(refs, self.available) if refs else ())
+            ui.message = "Save the changed selection before choosing dates."
+            return
+        ui.later_draft = self.draft.revision if later else None
+
+    def _single(self, ui, day):
+        return (f"Request only {day:%a %b %d}",
+                lambda refs: self.apply(ui, refs, save=False, weekday=day.weekday(), single_date=day))
+
     def dated_choices(self, ui):
         minutes = {ref: length for ref, length, _ in self.rows}
         allowed = self.queue.request_dates(self.session, self.selection, self.draft, minutes)
+        later = sorted(day for day in allowed if day >= WEEK + timedelta(days=7))
+        if later and ui.later_draft == self.draft.revision:
+            yield "First week and repeat options", lambda refs: self._date_view(ui, refs, False)
+            for day in later:
+                yield self._single(ui, day)
+            return
+        if later:
+            yield "Choose a later date", lambda refs: self._date_view(ui, refs, True)
         for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
                              (4, "Request 3 on-demand Fridays")):
             dates = weekly_pattern(WEEK, day).dates()
             if dates[0] in allowed:
-                yield (f"Request only {dates[0]:%a %b %d}",
-                       lambda refs, t=dates[0]: self.apply(ui, refs, save=False, weekday=t.weekday(), single_date=t))
+                yield self._single(ui, dates[0])
             if allowed.issuperset(dates):
                 yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
             spaced = weekly_pattern(WEEK, day, every_weeks=4).dates()
@@ -233,14 +260,20 @@ class RosterForm:
             ui.message = "Another shift or the roster changed this draft. Review the latest selection."
             return
         people = selected(refs, self.available) if refs else ()
+        ui.roster_edits = None
         if save:
             self.queue.save_draft(*args, people, revision=self.draft.revision)
             ui.message = "Draft saved for the next shift." if people else "Draft cleared."
             return
-        require(people and not self.review)
+        require(not self.review)
         if self.draft.residents and set(people) != set(self.draft.residents):
-            ui.message = "Save the changed selection before submitting."
+            if weekday is not None or not people:
+                ui.roster_edits = (ui.site, self.draft.revision, people)
+                ui.message = "Save the changed selection before submitting."
+            else:
+                ui.message = "Saved draft restored. Reselect residents. Save the changed selection before submitting."
             return
+        require(people)
         expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}
         try:
             if weekday is not None:

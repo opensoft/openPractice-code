@@ -6,6 +6,7 @@ from unittest import TestCase
 from open_practice.patient_portal.facility_requests import DraftConflict
 from open_practice.patient_portal.roster import ServicePeriod
 from open_practice.patient_portal.workflows import Held
+from portal import PortalUI
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
@@ -170,6 +171,84 @@ class WeeklyRequestTests(TestCase):
         self.assertIn(self.refs[0], RosterForm(restored, ui.session, "N1").available)
         self.assertEqual(demand(restored), before)
         self.assertFalse(restored.appointments(restored.login("maya")))
+
+    def test_single_later_date_survives_restart_without_creating_a_series(self):
+        form = self.form()
+        dict(form.choices(self.ui))["Choose a later date"](self.refs)
+        later = dict(self.form().choices(self.ui))
+        self.assertNotIn("Request only Mon Jan 04", later)
+        self.assertIn("Request only Wed Jan 13", later)
+        self.assertIn("Request only Fri Mar 05", later)
+        later["First week and repeat options"](self.refs)
+        form = self.form()
+        self.assertNotIn("Request only Fri Mar 05", dict(form.choices(self.ui)))
+        dict(form.choices(self.ui))["Choose a later date"](self.refs)
+        dict(form.choices(self.ui))["Request only Fri Mar 05"](self.refs)
+        restored = Practice(self.path)
+        current = RosterForm(restored, restored.login("maya"), "N1")
+        self.assertEqual([(row.resident, row.day) for row in current.weekly],
+                         [(ref, NOW.date() + timedelta(days=60)) for ref in self.refs])
+        self.assertFalse(current.draft.residents)
+
+    def test_changed_selection_survives_date_navigation_without_saving(self):
+        for ui in (PortalUI(self.practice), self.ui):
+            ui.sign_in("maya")
+            ui.facility("N1")
+            form = RosterForm(self.practice, ui.session, "N1")
+            dict(form.choices(ui))["Choose a later date"](self.refs[:1])
+            page = ui.render()
+            if ui is self.ui:
+                choices = json.loads(page)["sections"][0]["choices"]
+                self.assertEqual([r["ref"] for r in choices if r["checked"]], self.refs[:1])
+            else:
+                self.assertIn('value="N1-2" checked', page)
+                self.assertNotIn('value="N1-3" checked', page)
+            self.assertEqual(self.form().draft, form.draft)
+        form = self.form()
+        form.apply(self.ui, form.checked(self.ui), save=True)
+        self.assertEqual(list(self.form().draft.residents), self.refs[:1])
+        self.assertFalse(self.form().weekly)
+
+    def test_empty_selection_stays_empty_on_repeated_date_submission(self):
+        ui = PortalUI(self.practice)
+        ui.sign_in("maya")
+        ui.facility("N1")
+        form = RosterForm(self.practice, ui.session, "N1")
+        dict(form.choices(ui))["Choose a later date"](self.refs)
+        for _ in range(2):
+            current = RosterForm(self.practice, ui.session, "N1")
+            dict(current.choices(ui))["Request only Mon Feb 01"]([])
+            self.assertNotIn('" checked>', ui.render())
+            self.assertEqual(self.form().draft, form.draft)
+            self.assertFalse(self.form().weekly)
+
+    def test_newer_shared_draft_supersedes_local_edits(self):
+        dict(self.form().choices(self.ui))["Choose a later date"](self.refs[:1])
+        other = FlutterPortal(self.practice)
+        other.sign_in("maya")
+        other.facility("N1")
+        RosterForm(self.practice, other.session, "N1").apply(other, self.refs[1:], save=True)
+        self.assertEqual(list(self.form().checked(self.ui)), self.refs[1:])
+
+    def test_later_dates_require_the_saved_selection_and_current_service(self):
+        form = self.form()
+        browse = dict(form.choices(self.ui))["Choose a later date"]
+        browse(self.refs[:1])
+        self.assertIn("Save the changed selection", self.ui.message)
+        self.assertNotIn("Request only Mon Feb 01", dict(form.choices(self.ui)))
+        browse(self.refs)
+        submit = dict(form.choices(self.ui))["Request only Mon Feb 01"]
+        for offset in (9, 21, 63):
+            with self.assertRaises(Held):
+                form.apply(self.ui, self.refs, save=False, weekday=0, single_date=NOW.date() + timedelta(days=offset))
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-4"]
+        self.practice.roster.discharge("early", period, at=NOW + timedelta(days=22))
+        with self.assertRaises(Held):
+            submit(self.refs)
+        fresh = self.form()
+        self.assertEqual(fresh.draft, form.draft)
+        self.assertFalse(fresh.weekly)
+        self.assertNotIn("Request only Mon Feb 01", dict(fresh.choices(self.ui)))
 
     def test_single_request_checks_its_own_date_and_preserves_draft_on_rejection(self):
         form = RosterForm(self.practice, self.practice.login("maya"), "N1")

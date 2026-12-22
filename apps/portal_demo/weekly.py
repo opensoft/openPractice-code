@@ -2,6 +2,8 @@
 
 from html import escape
 
+import friday
+
 from dated_capacity import HEADING as CAPACITY_HEADING, capacity_lines
 from origins import alternatives
 from weekly_requests import PENDING
@@ -59,6 +61,13 @@ def planner_page(ui, planner):
         content += (f"<section><h2>{CAPACITY_HEADING}</h2>"
                     + "".join(f"<article>{escape(line)}</article>" for line in capacity_lines(planner, data))
                     + END_PANEL)
+    options = list(friday.choices(planner))
+    if options:
+        content += f"<section><h2>{friday.HEADING}</h2><p>{escape(friday.NOTE)}</p>"
+        for label, commands in options:
+            content += f"<h3>{escape(label)}</h3>"
+            content += "".join(ui.button(name, action, "light") for name, action in commands)
+        content += END_PANEL
     if current:
         result = data.compare()
         content += (f'<section><small>Weekly proposal · {current["status"].title()}</small>'

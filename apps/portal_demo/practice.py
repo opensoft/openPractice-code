@@ -87,6 +87,13 @@ class Practice:
             db.execute("CREATE TABLE IF NOT EXISTS renewal_source("
                        "receipt TEXT PRIMARY KEY REFERENCES family_intake(receipt), "
                        "prior_grant TEXT NOT NULL REFERENCES family_access(id))")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS friday_coverage(
+                    revision INTEGER PRIMARY KEY AUTOINCREMENT, practice TEXT NOT NULL, provider TEXT NOT NULL,
+                    day TEXT NOT NULL, minutes INTEGER NOT NULL CHECK(minutes IN (0,60,120)),
+                    actor TEXT NOT NULL, created TEXT NOT NULL
+                )
+            """)
         self.accounts = PortalAccounts(clock=lambda: NOW)
         self.roster = FacilityRoster(clock=lambda: NOW)
         self.booking = FamilyBooking(self.accounts, PRACTICE, OFFICE)

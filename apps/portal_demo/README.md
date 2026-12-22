@@ -41,7 +41,7 @@ Choose **Find family follow-up** to look for another block on a later published 
 
 For a consecutive family booking made by this login, **Move family together** lets you review every person and choose another contiguous block at the same office. You need current scheduling access for everyone. Each appointment keeps its duration and order. If one time becomes unavailable, the whole family keeps its original appointments.
 
-Choose **Review family cancellation** to see everyone in an intact family booking and their appointment times. **Keep family visits** leaves the booking unchanged. **Confirm family cancellation** cancels that group together if all visits and permissions still match. To cancel only one appointment, choose **Cancel visit** instead.
+Choose **Review family cancellation** to see everyone in an intact family booking and their appointment times. **Keep family visits** leaves the booking unchanged. Choose **Keep** beside each person who should stay booked. **Include** puts them back in the cancellation. Check the count and each name before choosing **Confirm family cancellation**. Only the selected visits are cancelled, together, if the entire booking and all permissions still match.
 
 Choose **Move visit** for an eligible appointment. Review the original visit and the available times of the same length at that office. **Confirm move to** shows the replacement date, time, clinician and location. The original stays booked until the new time is secured. A change affects only the selected visit, even if you booked family members together.
 

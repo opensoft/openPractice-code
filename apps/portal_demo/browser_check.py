@@ -236,6 +236,7 @@ def persisted(browser, url):
     see(page, "Dr. Vale · 120 minutes confirmed · No remaining requests.")
     click(page, "Withdraw coverage · Jan 08 · Dr. Choi")
     see(page, "Dr. Vale · 120 minutes confirmed · Willow Court · N1-4.")
+    see(page, "Willow Court · 09:12–09:42 UTC · 1 visit · 22 patient minutes. Finish 10:00 UTC.")
     click(page, "Withdraw coverage · Jan 08 · Dr. Vale")
     see(page, "Fri Jan 08 · 1 requested · All pending on-demand confirmation.")
     click(page, SIGN_OUT)

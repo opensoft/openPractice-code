@@ -7,6 +7,7 @@ from unittest.mock import patch
 from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
+from origins import stop_times
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, ROSTERS, Practice, select_role
 from rounds import Planner, RosterForm, WEEK, demand
@@ -27,6 +28,17 @@ class DatedCapacityTests(TestCase):
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=True)
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=False, weekday=weekday)
 
+    def test_stop_windows_count_transitions_and_final_drive_but_leave_buffer(self):
+        data = self.planner.snapshot()
+        data = replace(data, first=replace(data.first, transition=3))
+        visits = [Visit("N1-2", "N1", 15), Visit("N1-3", "N1", 15), Visit("N2-2", "N2", 15)]
+        plan = route_for_day(data, WEEK + timedelta(days=7), visits)
+        self.assertEqual(plan.order, ("N1", "N2"))
+        self.assertEqual(stop_times(plan, data.travel),
+                         " Willow Court · 09:15–09:53 UTC · 2 visits · 30 patient minutes."
+                         " Oak Terrace · 09:58–10:18 UTC · 1 visit · 15 patient minutes. Finish 10:33 UTC.")
+        self.assertEqual(plan.remaining_minutes + plan.buffer_minutes, 180 - 93)
+
     def test_primary_home_comparison_uses_the_date_budget_and_leaves_the_plan_alone(self):
         self.submit("N1", weekday=2)
         data = self.planner.snapshot()
@@ -34,11 +46,14 @@ class DatedCapacityTests(TestCase):
         self.assertIn("Start from Provider home · Finish at Provider home", lines[2])
         self.assertIn("3 of 3 dated visits fit · 15 min driving · 40 min free", lines[2])
         self.assertIn("30 driving", lines[2])
+        self.assertIn("Willow Court · 09:15–10:05 UTC · 3 visits · 45 patient minutes. Finish 10:20 UTC.", lines[2])
+        self.assertIn("Willow Court · 09:06–09:56 UTC · 3 visits · 45 patient minutes. Finish 10:05 UTC.", lines[2])
         self.assertNotIn("Provider home", self.ui.render())
         self.assertFalse(self.planner.history())
         self.assertEqual(len(self.planner.weekly_requests()), 9)
         self.site.home_permissions.clear()
         self.assertNotIn("Provider home", str(capacity_lines(self.planner, data)))
+        self.assertNotIn("09:06", str(capacity_lines(self.planner, data)))
 
     def test_omit_unchanged_south_travel_and_recheck_permission_at_delivery(self):
         self.submit("S1")

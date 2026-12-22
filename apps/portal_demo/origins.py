@@ -5,6 +5,7 @@ from itertools import product
 
 from open_practice.rounds_simulator import simulate
 
+from practice import SITES
 from rounds import PROVIDER, STAFF
 
 
@@ -12,6 +13,30 @@ from rounds import PROVIDER, STAFF
 _HOME = {("home", "N1"): 6, ("N1", "home"): 9, ("home", "N2"): 8, ("N2", "home"): 7,
          ("home", "S1"): 36, ("S1", "home"): 34, ("home", "S2"): 32, ("S2", "home"): 35}
 _LABEL = {"office": "Practice office", "home": "Provider home"}
+
+
+def _clock(minutes):
+    hour, minute = divmod(minutes, 60)
+    return f"{hour:02}:{minute:02}"
+
+
+def stop_times(plan, travel, start="office", end="office"):
+    """Project the chosen route, leaving the reserve and unused time after arrival."""
+    cursor = 9 * 60
+    origin = start
+    lines = []
+    for stop in plan.stops:
+        arrival = cursor + travel[origin, stop.site]
+        cursor = arrival + stop.overhead_minutes + stop.patient_minutes
+        count = len(stop.scheduled)
+        visits = "1 visit" if count == 1 else f"{count} visits"
+        lines.append(f"{SITES[stop.site]} · {_clock(arrival)}–{_clock(cursor)} UTC · "
+                     f"{visits} · {stop.patient_minutes} patient minutes.")
+        origin = stop.site
+    if not lines:
+        return ""
+    lines.append(f"Finish {_clock(cursor + travel[origin, end])} UTC.")
+    return " " + " ".join(lines)
 
 
 def _compare(block, plan, data, travel):
@@ -54,7 +79,7 @@ def dated_option(data, office, fit):
     if not options:
         return None
     _, start, end, plan = min(options, key=lambda choice: choice[0])
-    return _LABEL[start], _LABEL[end], plan
+    return _LABEL[start], _LABEL[end], plan, stop_times(plan, travel, start, end)
 
 
 def alternatives(planner, data, result):

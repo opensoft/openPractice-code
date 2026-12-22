@@ -89,6 +89,7 @@ def verify(page, url):
     expect(page.get_by_text("No second shift needed", exact=False).first).to_be_visible()
     click(page, "Confirm 120 min · Jan 22 · Dr. Vale")
     expect(page.get_by_text("Dr. Vale · 120 minutes confirmed · Willow Court", exact=False).first).to_be_visible()
+    expect(page.get_by_text("Willow Court · 09:15–09:35 UTC · 1 visit", exact=False).first).to_be_visible()
     click(page, "Withdraw coverage · Jan 22 · Dr. Vale")
     click(page, "Confirm 120 min · Jan 22 · Dr. Choi")
     shift = page.get_by_role("heading", name="Fri Jan 22 · 120 minutes confirmed · Dr. Choi", exact=True)

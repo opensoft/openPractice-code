@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations
 
 from friday import shifts
-from origins import dated_option, home_allowed
+from origins import dated_option, home_allowed, stop_times
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
 from rounds import WEEK
@@ -18,7 +18,9 @@ NOTE = ("Preview only. Monday allows 180 minutes and Wednesday 120, each with up
         "Jan 4 and Jan 6 keep their own existing work first. Later dates assume empty blocks. "
         "The overflow comparison assumes a second shift of the same length from the office, "
         "the same travel and visit estimates, and no shared equipment or room constraints. "
-        "Friday needs confirmation. No time is reserved.")
+        "Friday needs confirmation. Estimated routes start at 09:00 UTC. Stop times include existing visits, "
+        "setup and transitions. Finish includes the final drive and excludes the reserved buffer. "
+        "No time is reserved.")
 
 
 def _late_contact(plan, data, minutes, deadlines):
@@ -144,7 +146,8 @@ def _flexible_summary(data, day, visits, deadlines, covered):
     for name, plan in ((data.first.provider, first), (SECOND, second)):
         stops = " → ".join(SITES[s] for s in plan.order)
         refs = ", ".join(r for r in plan.scheduled if r in requested) or "existing work only"
-        lines.append(f"{name} · {stops} · {refs} · {plan.drive_minutes} driving, {plan.remaining_minutes} free.")
+        lines.append(f"{name} · {stops} · {refs} · {plan.drive_minutes} driving, {plan.remaining_minutes} free."
+                     + stop_times(plan, data.travel))
     pending = sorted(requested.difference(first.scheduled, second.scheduled))
     if pending:
         lines.append("Remaining after this split · " + ", ".join(pending) + ".")
@@ -165,7 +168,7 @@ def _overflow_summary(data, day, visits, primary, deadlines):
     text = (f" {SECOND} could cover {len(extra.scheduled)} more · {stops} · {', '.join(extra.scheduled)}. "
             f"Second shift · {extra.patient_minutes} patient minutes, {extra.drive_minutes} driving, "
             f"{extra.overhead_minutes} setup and transitions, {extra.buffer_minutes} buffer, "
-            f"{extra.remaining_minutes} free.")
+            f"{extra.remaining_minutes} free." + stop_times(extra, data.travel))
     if not pending:
         return text + " All dated requests would fit."
     text += " Still pending · " + ", ".join(pending) + "."
@@ -177,14 +180,14 @@ def _travel_option(data, day, visits, deadlines, plan):
                           lambda shifted: _fit_route(shifted, day, visits, deadlines))
     if not option:
         return ""
-    start, end, candidate = option
+    start, end, candidate, timing = option
     stops = " → ".join(SITES[s] for s in candidate.order)
     fitted = sum(visit.id in candidate.scheduled for visit in visits)
     if not fitted:
         return ""
     return (f" Separate one-clinician option for {data.first.provider} · Start from {start} · Finish at {end} · "
             f"{stops} · {fitted} of {len(visits)} dated visits fit · "
-            f"{candidate.drive_minutes} min driving · {candidate.remaining_minutes} min free.")
+            f"{candidate.drive_minutes} min driving · {candidate.remaining_minutes} min free.{timing}")
 
 
 def _describe(data, day, visits, deadlines, *, compare_home=False):
@@ -207,7 +210,7 @@ def _describe(data, day, visits, deadlines, *, compare_home=False):
     summary = (f"{label} · {len(fitted)} fit · {total - len(fitted)} pending. {route}. "
                f"{plan.patient_minutes} patient minutes, {plan.drive_minutes} driving, "
                f"{plan.overhead_minutes} setup and transitions, {plan.buffer_minutes} buffer, "
-               f"{plan.remaining_minutes} free.")
+               f"{plan.remaining_minutes} free." + stop_times(plan, data.travel))
     if fitted:
         summary += " Dated visits that fit · " + ", ".join(fitted) + "."
     if restricted:
@@ -243,7 +246,7 @@ def _friday_order(data, active, visits, deadlines):
         lines.append(f"{label} · {stops} · {', '.join(plan.scheduled)}. "
                      f"{plan.patient_minutes} patient minutes, {plan.drive_minutes} driving, "
                      f"{plan.overhead_minutes} setup and transitions, {plan.buffer_minutes} buffer, "
-                     f"{plan.remaining_minutes} free.")
+                     f"{plan.remaining_minutes} free." + stop_times(plan, data.travel))
         remaining = [v for v in remaining if v.id not in plan.scheduled]
     if remaining:
         lines.append("Still pending · " + ", ".join(v.id for v in remaining) + ".")

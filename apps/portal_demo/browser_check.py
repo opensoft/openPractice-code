@@ -244,6 +244,7 @@ def persisted(browser, url):
     see(page, "6 requests · 111 patient minutes")
     see(page, "Willow Court · Fri Jan 08 · Resident N1-4 · 22 min · On-demand")
     see(page, "Capacity by requested date")
+    see(page, "Week of Jan 04 · 1 requested · 22 patient minutes · 0 fit · 1 pending (22 patient minutes)")
     see(page, "The overflow comparison assumes a second shift of the same length")
     see(page, "Fri Jan 08 · 1 requested · All pending on-demand confirmation.")
     click(page, "Confirm 120 min · Jan 08 · Dr. Choi")

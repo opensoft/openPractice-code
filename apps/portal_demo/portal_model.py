@@ -228,7 +228,7 @@ class FlutterPortal(PortalUI):
         requests = planner.weekly_requests()
         if requests:
             sections.append(section(PENDING, ["These dates await review outside the undated route plan.", *requests]))
-            sections.append(section(CAPACITY_HEADING, capacity_lines(planner, data)))
+            sections.append(section(CAPACITY_HEADING, capacity_lines(planner, data, include_weeks=True)))
         options = list(friday.choices(planner))
         if options:
             sections.append(section(friday.HEADING, [friday.NOTE]))

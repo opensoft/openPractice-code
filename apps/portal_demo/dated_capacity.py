@@ -1,7 +1,7 @@
 """Staff-only, read-only projection of pending series against shared Monday and Wednesday blocks."""
 
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations
 from typing import NamedTuple
@@ -340,8 +340,7 @@ def _friday_plans(data, active, visits, deadlines, *, compare_home=False, prefer
 
 def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
     candidates = _friday_plans(data, active, visits, deadlines, compare_home=compare_home)
-    best = min(candidates, key=lambda option: option.rank)
-    return best.describe(active[0].day, len(visits), "requested")
+    return min(candidates, key=lambda option: option.rank)
 
 
 def _friday_priorities(keep, extra, limits, active):
@@ -394,7 +393,30 @@ def _coverage(planner):
     return {day: (primary[day], second[day]) for day in primary}
 
 
-def capacity_lines(planner, data):
+@dataclass
+class WeekTotals:
+    requested: int = 0
+    minutes: int = 0
+    pending: int = 0
+    unmet: int = 0
+    shifts: int = 0
+    driving: int = 0
+
+    def add(self, visits, remaining, shifts, driving):
+        self.requested += len(visits)
+        self.minutes += sum(v.minutes for v in visits)
+        self.pending += len(remaining)
+        self.unmet += sum(v.minutes for v in remaining)
+        self.shifts += shifts
+        self.driving += driving
+
+    def describe(self, monday):
+        return (f"Week of {monday:%b %d} · {self.requested} requested · {self.minutes} patient minutes · "
+                f"{self.requested - self.pending} fit · {self.pending} pending ({self.unmet} patient minutes). "
+                f"{self.shifts} provider minutes on requested dates · {self.driving} driving.")
+
+
+def capacity_lines(planner, data, *, include_weeks=False):
     queue = planner.practice.requests
     rows = queue.review_rows(planner, PRACTICE, ROSTERS)
     if not rows:
@@ -418,15 +440,22 @@ def capacity_lines(planner, data):
         by_day[row.day].append(estimates[site, row.resident])
     coverage = _coverage(planner)
     compare_home = home_allowed(planner, data)
+    totals = defaultdict(WeekTotals)
     lines = []
     for day, visits in sorted(by_day.items()):
         active = [s for s in coverage.get(day, ()) if s.minutes]
+        week = totals[day - timedelta(days=day.weekday())]
         if active:
-            lines.append(_confirmed_friday(data, active, visits, deadlines[day], compare_home=compare_home))
+            friday = _confirmed_friday(data, active, visits, deadlines[day], compare_home=compare_home)
+            lines.append(friday.describe(day, len(visits), "requested"))
+            pending = [v for v in visits if v.id in friday.pending]
+            week.add(visits, pending, sum(s.minutes for s in active), friday.driving)
         else:
             plan = None if day.weekday() == 4 else route_for_day(data, day, visits, deadlines[day])
             line = _describe(data, day, visits, deadlines[day], plan, compare_home=compare_home)
             remaining = [v for v in visits if not plan or v.id not in plan.scheduled]
+            minutes = {0: data.first.minutes, 2: data.second.minutes, 4: 0}
+            week.add(visits, remaining, minutes[day.weekday()], plan.drive_minutes if plan else 0)
             later = day + timedelta(days=2)
             if day.weekday() == 0:
                 line += wednesday_option(data, day, remaining, by_day.get(later, ()), departures)
@@ -437,4 +466,9 @@ def capacity_lines(planner, data):
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
     require(not compare_home or home_allowed(planner, data))
+    if include_weeks:
+        summary = ["Weekly coverage counts dated requests once, using primary routes and confirmed Friday shifts. "
+                   "Driving includes existing work. Alternative routes and extra shifts are excluded."]
+        summary.extend(week.describe(day) for day, week in totals.items())
+        return [NOTE, *summary, *lines]
     return [NOTE, *lines]

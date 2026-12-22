@@ -297,6 +297,18 @@ class Practice:
                                      window=filters.window())
         return active, offers
 
+    def upcoming(self, session, selection, grant):
+        """Read one authorized patient's confirmed visits, including individual bookings."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        require(session.require(selection, "schedule") == grant)
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT s.starts,s.ends,s.clinician,s.location FROM visits v JOIN slots s ON v.slot=s.id "
+                "WHERE v.patient=? AND v.state='confirmed' AND s.practice=? AND s.office=? "
+                "AND s.starts>=portal_now() ORDER BY s.starts,v.id", (grant.subject, PRACTICE, OFFICE)).fetchall()
+        require(session.require(selection, "schedule") == grant)
+        return rows
+
     def appointments(self, session):
         require(session._store is self.accounts)
         patients = schedulable(session)

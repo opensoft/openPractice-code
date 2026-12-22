@@ -83,6 +83,7 @@ def verify(page, url):
     click(page, PLAN)
     expect(page.get_by_role("heading", name="5 requests · 75 patient minutes")).to_be_visible()
     expect(page.get_by_role("heading", name="Capacity by requested date", exact=True)).to_be_visible()
+    expect(page.get_by_text("Separate one-clinician option", exact=False).first).to_be_visible()
     expect(page.get_by_text("No second shift needed", exact=False).first).to_be_visible()
     click(page, "Confirm 120 min · Jan 22 · Dr. Vale")
     expect(page.get_by_text("Dr. Vale · 120 minutes confirmed · Willow Court", exact=False).first).to_be_visible()

@@ -6,12 +6,12 @@ from datetime import date
 from practice import NOW, PRACTICE, ROSTERS, require
 from rounds import PROVIDER
 from staffing import SECOND, available_sites
-from weekly_requests import weekly_pattern
+from weekly_requests import request_days
 
 
 HEADING = "On-demand Friday coverage"
 OPTIONS = (60, 120)
-DATES = weekly_pattern(NOW.date(), 4).dates()
+DATES = tuple(request_days(NOW.date(), 4))
 NOTE = (f"Confirm {PROVIDER} and {SECOND} independently for eligible sites. "
         "Each starts at 09:00 UTC from the office and returns there. "
         "Compare both clinician orders to cover more visits, then reduce driving. "

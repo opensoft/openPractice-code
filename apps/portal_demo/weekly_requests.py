@@ -13,14 +13,22 @@ from open_practice.recurring_rounds import Pattern
 
 PENDING = "Dated requests awaiting review"
 ROUND_DAYS = (0, 2, 4)
+INTERVALS = (1, 4)
 TWICE_WEEKLY = "monday-wednesday"
 
 
-def weekly_pattern(today, weekday):
+def weekly_pattern(today, weekday, *, every_weeks=1):
+    require(type(every_weeks) is int and every_weeks in INTERVALS)
     if weekday == TWICE_WEEKLY:
+        require(every_weeks == 1)
         return Pattern(today, (0, 2), count=6, min_days=2)
     require(type(weekday) is int and weekday in ROUND_DAYS)
-    return Pattern(today, (weekday,), count=3)
+    return Pattern(today, (weekday,), count=3, every_weeks=every_weeks)
+
+
+def request_days(today, weekday):
+    return sorted({day for interval in INTERVALS
+                   for day in weekly_pattern(today, weekday, every_weeks=interval).dates()})
 
 
 def _covered(period, day, minutes, expires=None):
@@ -191,13 +199,13 @@ class DemoRequests(FacilityRequests):
         session.require(selection, "coordinate")
         periods = self._periods(grant, draft.residents)
         now = self.roster._clock()
-        dates = {day for weekday in ROUND_DAYS for day in weekly_pattern(now.date(), weekday).dates()
+        dates = {day for weekday in ROUND_DAYS for day in request_days(now.date(), weekday)
                  if datetime.combine(day, time(9), timezone.utc) >= now
                  and all(_covered(period, day, minutes[ref], grant.expires_at) for ref, period in periods.items())}
         self._check(session, selection, grant, periods)
         return dates
 
-    def submit_weekly(self, session, selection, draft, weekday, expected, *, single_date=None):
+    def submit_weekly(self, session, selection, draft, weekday, expected, *, single_date=None, every_weeks=1):
         """Consume one reviewed draft, or leave the entire selection untouched."""
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
@@ -205,8 +213,9 @@ class DemoRequests(FacilityRequests):
         scope = grant.practice, grant.subject, grant.site
         periods = self._periods(grant, draft.residents)
         now = self.roster._clock()
-        dates = weekly_pattern(now.date(), weekday).dates()
+        dates = weekly_pattern(now.date(), weekday, every_weeks=every_weeks).dates()
         if single_date is not None:
+            require(every_weeks == 1)
             require(weekday != TWICE_WEEKLY and type(single_date) is date and single_date == dates[0])
             dates = (single_date,)
         require(datetime.combine(dates[0], time(9), timezone.utc) >= now)

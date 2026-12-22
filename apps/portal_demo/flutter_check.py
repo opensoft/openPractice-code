@@ -65,6 +65,8 @@ def verify(page, url):
     click(page, "Keep family visits")
     click(page, "Review family cancellation · Thu, Jan 7 · 14:50")
     expect(page.get_by_text("Cancel all 4 visits?", exact=True)).to_be_visible()
+    click(page, "Keep Eli's visit")
+    expect(page.get_by_text("Cancel 3 of 4 visits?", exact=True)).to_be_visible()
     click(page, "Keep family visits")
     click(page, "Cancel visit · Thu, Jan 7 · 14:50")
     click(page, "Keep visit")

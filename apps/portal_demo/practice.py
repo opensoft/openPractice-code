@@ -463,12 +463,17 @@ class Practice:
         require(session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants)
         return members, choices
 
-    def cancel_family(self, who, session, selection, grant, anchor, *, expected, key):
-        """Cancel exactly one reviewed household receipt, or keep the whole block."""
+    def cancel_family(self, who, session, selection, grant, anchor, *, expected, key, selected=None):
+        """Cancel the selected visits only if the complete booking still matches."""
         require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
         require(expected and any(g == grant and v["thread"] == anchor["thread"] for g, v in expected))
         subjects = [g.subject for g, _ in expected]
         grants = tuple(g for g, _ in expected)
+
+        if selected is None:
+            selected = subjects
+        chosen = tuple((g, v) for g, v in expected if g.subject in selected)
+        require(chosen and len(chosen) == len(selected) == len(set(selected)))
 
         def authorized():
             return session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants
@@ -478,20 +483,26 @@ class Practice:
             require(actor == session._actor and session.require(selection, "schedule") == grant)
             snapshot = tuple((g.id, g.subject, v["thread"], v["version"], v["id"], v["revision"])
                              for g, v in expected)
-            intent = repr(("cancel-family", actor, grant.id, snapshot))
+            command = ("cancel-family", actor, grant.id, snapshot)
+            if chosen != expected:
+                command += (tuple(g.subject for g, _ in chosen),)
+            intent = repr(command)
             previous = [api._retry(p, key, intent) for p in subjects]
             if not any(previous):
                 groups = self._groups(api, actor, session, selection, grant, (anchor,))
                 if groups.get(anchor["thread"]) != expected:
                     return False
-                for g, old in expected:
+                for g, old in chosen:
                     person = api.patient(g.subject)
                     require((person["practice"], person["office"]) == (PRACTICE, OFFICE))
                     api._finish(g.subject, old["thread"], actor, "requested")
                     api.sql("INSERT INTO commands VALUES(?,?,?,?,?)",
                             g.subject, key, intent, "cancelled", old["thread"])
+                for g, old in expected:
+                    if g.subject not in selected:
+                        require(api._visit(g.subject, old["thread"]) == old)
             require(authorized())
-            for g, old in expected:
+            for g, old in chosen:
                 require(api._retry(g.subject, key, intent) == ("cancelled", old["thread"]))
                 receipt = api.one("SELECT actor,reason,disposition FROM cancellations WHERE visit=?", old["thread"])
                 require(tuple(receipt) == (actor, "requested", "no_fee"))

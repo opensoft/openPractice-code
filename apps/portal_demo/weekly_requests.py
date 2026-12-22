@@ -1,8 +1,9 @@
 """Dated demand for review in the synthetic host. No provider time is reserved."""
 
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
+from secrets import token_urlsafe
 import sqlite3
 
 from open_practice.patient_portal.facility_requests import DraftConflict, DurationChanged, FacilityRequests
@@ -32,6 +33,14 @@ class Occurrence:
     day: date
     minutes: int
     revision: str = field(repr=False)
+    can_move: bool = field(default=False, repr=False, compare=False)
+
+    def alternate(self):
+        require(self.day.weekday() in (0, 4))
+        return self.day + timedelta(days=4 if self.day.weekday() == 0 else -4)
+
+    def move_label(self):
+        return f"Move {self.resident} · {self.day:%b %d} to {self.alternate():%b %d}"
 
     def withdrawal_label(self):
         return f"Withdraw {self.resident} · {self.day:%b %d}"
@@ -66,6 +75,45 @@ class DemoRequests(FacilityRequests):
                     PRIMARY KEY(practice,organization,site,resident,admission,day,revision)
                 )
             """)
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS weekly_request_moves(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    resident TEXT NOT NULL, admission TEXT NOT NULL, minutes INTEGER NOT NULL,
+                    original_day TEXT NOT NULL, original_revision TEXT NOT NULL, new_day TEXT NOT NULL,
+                    new_revision TEXT PRIMARY KEY, moved_by TEXT NOT NULL, grant_id TEXT NOT NULL,
+                    moved_at TEXT NOT NULL
+                )
+            """)
+
+    def move_weekly(self, session, selection, row):
+        """Move a pending request within its week, retaining the submission and an audit chain."""
+        grant = self._grant(session, selection)
+        session.require(selection, "coordinate")
+        periods = self._periods(grant, (row.resident,))
+        period = periods[row.resident]
+        scope = grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat()
+        target = row.alternate()
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check(session, selection, grant, periods)
+            now = self.roster._clock()
+            for day in (row.day, target):
+                require(datetime.combine(day, time(9), timezone.utc) >= now)
+                require(_covered(period, day, row.minutes, grant.expires_at))
+            revision = token_urlsafe(24)
+            # Never overwrite another pending request or accept a button from an earlier move.
+            changed = db.execute("UPDATE OR IGNORE weekly_requests SET day=?,revision=? WHERE practice=? "
+                                 "AND organization=? AND site=? AND resident=? AND admission=? AND day=? "
+                                 "AND minutes=? AND revision=?",
+                                 (target.isoformat(), revision, *scope, row.day.isoformat(), row.minutes, row.revision))
+            require(changed.rowcount == 1)
+            db.execute("INSERT INTO weekly_request_moves VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (*scope, row.minutes, row.day.isoformat(), row.revision, target.isoformat(), revision,
+                        session._actor, grant.id, now.isoformat()))
+            session.require(selection, "coordinate")
+            self._check(session, selection, grant, periods)
+        return target
 
     def withdraw_weekly(self, session, selection, row):
         """Move only the displayed pending occurrence to history in one transaction."""
@@ -160,7 +208,16 @@ class DemoRequests(FacilityRequests):
         session.require(selection, "coordinate")
         periods = self._periods(grant, self.roster.residents(session, selection))
         rows = self._pending((grant.practice, grant.subject, grant.site), periods)
-        visible = tuple(row for row in rows
+        existing = {(row.resident, row.day) for row in rows}
+        now = self.roster._clock()
+
+        def can_move(row):
+            target = row.alternate()
+            return ((row.resident, target) not in existing
+                    and datetime.combine(min(row.day, target), time(9), timezone.utc) >= now
+                    and _covered(periods[row.resident], target, row.minutes, grant.expires_at))
+
+        visible = tuple(replace(row, can_move=can_move(row)) for row in rows
                         if _covered(periods[row.resident], row.day, row.minutes, grant.expires_at))
         self._check(session, selection, grant, periods)
         session.require(selection, "coordinate")

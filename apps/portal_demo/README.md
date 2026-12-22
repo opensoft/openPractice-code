@@ -26,6 +26,8 @@ The app uses one SQLite file per directory. It preserves synthetic login registr
 
 On a facility roster select one or more available residents, then choose **Save draft**. Review the Monday and Friday examples. **Submit saved draft** requests a single visit for each resident. **Request 3 Mondays** and **Request 3 on-demand Fridays** send all three dates for each resident to practice review, including visits that exceed the example window.
 
+Choose **Move** to switch a pending visit between Monday and Friday in the same week. Only that resident and date change. Friday always needs practice confirmation. Neither option reserves a slot. The request retains its original submitted minutes and the practice can still compare current estimates.
+
 To remove one pending visit, choose **Withdraw** for that resident and date. The other visits stay in the queue. Withdrawing the last pending date makes the resident selectable again. The demo keeps the original request and withdrawal together in its local history.
 
 Sign in again to see the dated requests on the roster and in **Plan rounds**. These requests stay separate from undated demand in Rebalance. They do not reserve time or confirm Friday coverage.

@@ -310,6 +310,11 @@ class PortalUI:
         self.navigate(self.roster)
         self.site = site
 
+    def move_request(self, form, row):
+        day = form.queue.move_weekly(form.session, form.selection, row)
+        mode = "On-demand coverage needs confirmation." if day.weekday() == 4 else "Awaiting practice review."
+        self.message = f"Request moved to {day:%b %d} for {row.resident}. {mode} No time is reserved."
+
     def withdraw_request(self, form, row):
         form.queue.withdraw_weekly(form.session, form.selection, row)
         self.message = f"Request withdrawn for {row.resident} on {row.day:%b %d}. Other dates are unchanged."
@@ -335,6 +340,8 @@ class PortalUI:
         if form.weekly:
             content += panel(f"<h2>{PENDING}</h2>" + "".join(
                 f"<p>{escape(row.label())}</p>"
+                + (self.button(row.move_label(), lambda r=row: self.move_request(form, r), "light")
+                   if row.can_move else "")
                 + self.button(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r), "light")
                 for row in form.weekly))
         return content + panel(f'<h2>Requested · {minutes} patient minutes</h2>{queued}'

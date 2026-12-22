@@ -4,7 +4,7 @@ from unittest import TestCase
 
 from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
-from practice import DAYS, FamilyFilter, Practice
+from practice import DAYS, FamilyFilter, Practice, schedulable
 
 
 class FamilyWindowTests(TestCase):
@@ -83,6 +83,57 @@ class FamilyWindowTests(TestCase):
             self.assertEqual(len(self.ui.offers), int(minutes == 90))
         self.ui.find(self.members, filters=FamilyFilter(DAYS[0], period="Afternoon"))
         self.assertEqual([o.clinician for o in self.ui.offers], ["Dr. Lake"])
+
+    def test_reorder_preserves_filters_and_confirms_revalidated_block(self):
+        self.ui.act(self.action("Afternoon"), self.members)
+        self.ui.act(self.action("Fri, Jan 8"), self.members)
+        self.ui.act(self.action("Move Eli before Nia"), self.members)
+        self.assertEqual(self.ui.filters.summary(), "Fri, Jan 8 · Any provider · Afternoon UTC")
+        self.assertNotIn("Move Eli before Maya", self.ui.render())
+        self.ui.act(self.action("Find appointments"), self.members)
+        offer, = self.ui.offers
+        order = ["maya", "eli", "nia", "theo"]
+        self.assertEqual([c.patient for c in offer.choices], order)
+        self.assertFalse(self.db.appointments(self.ui.session))
+        self.ui.act(self.action("Confirm appointments"), [])
+        rows = self.db.appointments(self.ui.session)
+        self.assertEqual([r["patient"] for r in rows], order)
+        self.assertEqual(rows[-1]["ends"] - rows[0]["starts"], 90 * 60)
+        self.assertFalse(self.ui.visit_order)
+
+    def test_reorder_refuses_changed_members_and_stale_access(self):
+        refs = ["nia", "eli"]
+        self.ui.find(refs)
+        self.ui.act(self.action("Move Eli before Nia"), ["nia"])
+        self.assertFalse(self.ui.offers)
+        checked = [c["ref"] for c in json.loads(self.ui.render())["sections"][0]["choices"] if c["checked"]]
+        self.assertEqual(checked, ["nia"])
+        self.ui.act(self.action("Find appointments"), checked)
+        self.assertTrue(self.ui.offers)
+        self.assertTrue(all([c.patient for c in offer.choices] == ["nia"] for offer in self.ui.offers))
+        self.ui.find(refs)
+        key = self.action("Move Eli before Nia")
+        self.db.simulate_revocation("maya", self.db.login("maya"), schedulable(self.ui.session)["eli"])
+        with self.assertRaises(Held):
+            self.ui.act(key, refs)
+        self.assertFalse(self.ui.offers)
+        self.assertFalse(self.db.appointments(self.ui.session))
+
+    def test_reorder_rechecks_availability_and_cannot_add_a_relative(self):
+        refs = ["nia", "eli"]
+        self.ui.find(refs, filters=FamilyFilter(DAYS[0], "Dr. Aspen"))
+        key = self.action("Move Eli before Nia")
+        other = FlutterPortal(self.db)
+        other.sign_in("maya")
+        other.family()
+        other.find(self.members, filters=self.ui.filters)
+        other.confirm(other.offers[0], "competing-block")
+        self.ui.act(key, refs)
+        self.assertFalse(self.ui.offers)
+        self.assertIn("No consecutive visits fit", self.ui.message)
+        for order in (("eli", "eli"), ("eli", "maya"), ("nia", "eli", "theo")):
+            with self.assertRaises(Held):
+                self.db.search("maya", self.ui.session, refs, order=order)
 
     def test_invalid_choices_and_unrelated_patients_are_rejected(self):
         for fields in ({"period": "Tonight"}, {"provider": "other"}, {"day": DAYS[0].replace(day=9)}):

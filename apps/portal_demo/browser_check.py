@@ -264,6 +264,11 @@ def persisted(browser, url):
     see(page, "Jo · Dr. Lake")
     assert page.get_by_text("Dr. Lake").count() == 2
     click(page, "Visits for Jo")
+    click(page, "Move family together · Tue, Jan 5 · 14:30")
+    click(page, "Move all 2 to Thu, Jan 7 · 09:30–10:10 UTC · Dr. Aspen · West clinic")
+    see(page, "Moved 2 family visits together.")
+    click(page, "Move family together · Thu, Jan 7 · 09:30")
+    click(page, "Move all 2 to Tue, Jan 5 · 14:30–15:10 UTC · Dr. Lake · West clinic")
     click(page, "Cancel visit · Tue, Jan 5 · 14:30")
     see(page, "Cancel this visit for Jo?")
     second = browser.new_page()

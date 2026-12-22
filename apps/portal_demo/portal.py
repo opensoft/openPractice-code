@@ -276,10 +276,38 @@ class PortalUI:
             if self.db.cancellable(row):
                 move = f"Move visit · {stamp(row['starts'], True)}"
                 actions.append((move, lambda r=row: self.navigate(lambda: self.move_review(selection, grant, r))))
+                args = self.who, self.session, selection, grant, row
+                members, _ = self.db.family_move(*args)
+                if members:
+                    label = f"Move family together · {stamp(row['starts'], True)}"
+                    actions.append((label, lambda a=args, m=members: self.navigate(lambda: self.family_review(a, m))))
                 label = f"Cancel visit · {stamp(row['starts'], True)}"
                 actions.append((label, lambda r=row: self.navigate(lambda: self.cancel_review(selection, grant, r))))
             details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
         return details
+
+    def family_review(self, args, members):
+        _, _, selection, grant, _ = args
+        current, choices = self.db.family_move(*args, expected=members)
+        changed = "Family visits or available times changed. Review current appointments."
+        if not current:
+            self.navigate(lambda: self.patient_visits(selection, grant), changed)
+            return self.screen()
+
+        def confirm(slots, key):
+            moved, _ = self.db.family_move(*args, expected=members, target=slots, key=key)
+            message = f"Moved {len(moved)} family visits together." if moved else changed
+            self.navigate(lambda: self.patient_visits(selection, grant), message)
+
+        actions = [("Keep family visits", lambda: self.open_visits(grant))]
+        for slots in choices:
+            first = slots[0]
+            label = (f"Move all {len(slots)} to {stamp(first['starts'], True)}–{stamp(slots[-1]['ends'])} UTC"
+                     f" · {first['clinician']} · {first['location']}")
+            actions.append((label, lambda s=slots, k=token_urlsafe(24): confirm(s, k)))
+        detail = " ".join(f"{NAMES[g.subject]} · {self.visit_line(row)}." for g, row in members)
+        note = "Keep this order at the new time." if choices else "No consecutive times available."
+        return self.review_panel("Review family move", note, detail, actions)
 
     def move_review(self, selection, grant, row):
         args = self.who, self.session, selection, grant, row

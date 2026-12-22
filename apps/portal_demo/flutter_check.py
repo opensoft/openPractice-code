@@ -54,6 +54,8 @@ def verify(page, url):
     expect(page.get_by_role("heading", name="Confirmed appointments")).to_be_visible()
     click(page, "Visits for Nia")
     expect(page.get_by_role("heading", name="Next visit", exact=True)).to_be_visible()
+    click(page, "Move family together · Thu, Jan 7 · 14:50")
+    click(page, "Keep family visits")
     click(page, "Cancel visit · Thu, Jan 7 · 14:50")
     click(page, "Keep visit")
     click(page, "Cancel visit · Thu, Jan 7 · 14:50")

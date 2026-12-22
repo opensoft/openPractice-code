@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -31,6 +32,81 @@ class UpcomingTests(TestCase):
         sections = json.loads(self.ui.render())["sections"]
         action, = [a for section in sections for a in section["actions"] if a["label"].startswith(prefix)]
         self.ui.act(action["key"], ["maya"])
+
+    def test_family_move_is_one_transaction_and_keeps_appointment_identities(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        original = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Move family together")
+        page = self.ui.render()
+        self.assertIn("Maya", page)
+        self.assertIn("Eli", page)
+        self.assertNotIn("Nia", page)
+        self.click("Keep family visits")
+        self.assertEqual(self.site.appointments(self.ui.session), original)
+        self.click("Move family together")
+        self.click("Move all 2 to Wed, Jan 6 · 14:00")
+        self.assertIn("Moved 2 family visits together", self.ui.render())
+        restored = Practice(self.path)
+        current = restored.appointments(restored.login("maya"))
+        self.assertEqual([v["patient"] for v in current], ["maya", "eli"])
+        self.assertEqual(current[0]["ends"], current[1]["starts"])
+        self.assertTrue(all(v["clinician"] == "Dr. Lake" for v in current))
+        with restored.connection() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT count(*) FROM history GROUP BY visit")], [2, 2])
+            self.assertEqual(db.execute("SELECT count(*) FROM family_bookings").fetchone()[0], 1)
+
+    def test_family_move_rechecks_every_represented_patient_and_target(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["maya"]
+        selection = self.ui.session.switch(grant.id)
+        anchor, = self.site.upcoming(self.ui.session, selection, grant)
+        args = "maya", self.ui.session, selection, grant, anchor
+        members, _ = self.site.family_move(*args)
+        _, choices = self.site.family_move(*args, expected=members)
+        with self.site.connection() as db:
+            db.execute("UPDATE slots SET review=NULL WHERE id=?", (choices[0][1]["id"],))
+        before = self.site.appointments(self.ui.session)
+        moved, _ = self.site.family_move(*args, expected=members, target=choices[0], key="stale")
+        self.assertFalse(moved)
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        self.site.simulate_revocation("maya", self.site.login("maya"), self.grants["eli"])
+        moved, _ = self.site.family_move(*args, expected=members, target=choices[1], key="revoked")
+        self.assertFalse(moved)
+        self.ui.open_visits(grant)
+        self.assertNotIn("Move family together", self.ui.render())
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
+
+    def test_failed_second_write_keeps_both_original_visits_and_history(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        before = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Move family together")
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER reject_second BEFORE UPDATE ON visits "
+                       "WHEN OLD.patient='eli' BEGIN SELECT RAISE(ABORT, 'held'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.click("Move all 2 to Wed, Jan 6 · 14:00")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM visits WHERE version=1").fetchone()[0], 2)
+
+    def test_partial_group_cannot_be_moved_after_an_individual_change(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Move family together")
+        other = PortalUI(self.site)
+        other.sign_in("maya")
+        g = schedulable(other.session)["maya"]
+        active = other.session.switch(g.id)
+        row, = self.site.upcoming(other.session, active, g)
+        self.site.cancel_visit("maya", other.session, active, g, row, "cancel-other")
+        page = self.ui.render()
+        self.assertIn("Family visits or available times changed", page)
+        self.assertNotIn("Maya", page)
+        self.assertNotIn("Move family together", page)
 
     def test_move_preserves_family_and_visit_identity_and_reopens_original_time(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")

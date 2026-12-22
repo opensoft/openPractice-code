@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 import friday
 
-from dated_capacity import capacity_lines
+from dated_capacity import capacity_lines, friday_option
+from open_practice.rounds_simulator import Visit
 from friday import Coverage, DATES, change, choices, shifts
 from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
@@ -135,6 +136,61 @@ class FridayTests(TestCase):
         self.assertNotIn("Provider home", self.summary()[1])
         change(self.planner, Coverage(self.day), 120)
         self.assertNotIn("Provider home", self.summary()[1])
+
+    def test_wednesday_overflow_needs_confirmed_shifts_and_keeps_friday_residents(self):
+        data = self.planner.snapshot()
+        booked = [Visit(f"N1-{i}", "N1", 15) for i in range(2, 5)]
+        extra = [Visit(f"N2-{i}", "N2", 15) for i in range(2, 5)]
+        ends = {v.id: None for v in booked + extra}
+
+        def preview(*shifts):
+            return friday_option(data, self.day, shifts, [*extra, *booked], booked, ends)
+
+        first = Coverage(self.day, 120)
+        second = Coverage(self.day, 120, provider=SECOND)
+        self.assertFalse(preview(Coverage(self.day), Coverage(DATES[1], 120)))
+        self.assertFalse(preview(Coverage(self.day, 60)))
+        single = preview(first)
+        self.assertIn("for review · N2-2.", single)
+        self.assertIn("Still pending · N2-3, N2-4.", single)
+        self.assertEqual(single, friday_option(data, self.day, [first], extra[::-1], booked, ends))
+        both = preview(first, second)
+        self.assertIn("for review · N2-2, N2-3, N2-4.", both)
+        self.assertIn("All 3 Friday requests retained", both)
+        self.assertIn("6 considered · 6 fit · 0 pending", both)
+        ends["N2-2"] = NOW + timedelta(days=4, hours=1, minutes=25)
+        self.assertIn("for review · N2-3, N2-4.", preview(first, second))
+        self.assertFalse(friday_option(data, self.day, [second], [Visit("S2-3", "S2", 15)], [], {"S2-3": None}))
+
+    def test_competing_cutoffs_do_not_hide_a_move_that_keeps_every_friday_visit(self):
+        booked = [Visit("N1-4", "N1", 15), Visit("N2-2", "N2", 15), Visit("N2-3", "N2", 15)]
+        extra = [Visit("N1-2", "N1", 15), Visit("N2-4", "N2", 15)]
+        start = NOW + timedelta(days=4, hours=1)
+        ends = {"N1-2": start + timedelta(minutes=35), "N1-4": start + timedelta(minutes=55),
+                "N2-4": start + timedelta(minutes=75), "N2-2": None, "N2-3": None}
+        shift = Coverage(self.day, 120)
+        preview = friday_option(self.planner.snapshot(), self.day, [shift], extra, booked, ends)
+        self.assertIn("for review · N1-2.", preview)
+        self.assertIn("All 3 Friday requests retained", preview)
+        self.assertIn("Still pending · N2-4.", preview)
+        self.assertEqual(preview, friday_option(self.planner.snapshot(), self.day, [shift], extra[::-1], booked, ends))
+
+    def test_wednesday_option_tracks_coverage_changes_and_leaves_requests_alone(self):
+        self.ui.facility("N2")
+        refs = ["N2-2", "N2-3", "N2-4"]
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N2")
+            form.apply(self.ui, refs, save=save, weekday=None if save else 2)
+        before = self.planner.weekly_requests()
+        self.assertNotIn("Move from Wednesday", str(self.summary()))
+        change(self.planner, Coverage(self.day), 120)
+        change(self.planner, Coverage(self.day, provider=SECOND), 120)
+        self.assertIn("Move from Wednesday to Fri Jan 08 for review", self.summary()[1])
+        self.assertNotIn("Move from Wednesday", self.ui.render())
+        for provider in (SECOND, Coverage(self.day).provider):
+            change(self.planner, shifts(self.planner, provider)[self.day], 0)
+        self.assertNotIn("Move from Wednesday", str(self.summary()))
+        self.assertEqual(before, self.planner.weekly_requests())
 
     def test_unlisted_clinician_is_rejected(self):
         with self.assertRaises(Held):

@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations
+from typing import NamedTuple
 
 from friday import shifts
 from origins import dated_option, home_allowed, stop_times
@@ -62,7 +63,7 @@ def route_for_day(data, day, visits, deadlines=None):
     return _fit_route(_shift(data, day), day, visits, deadlines)
 
 
-def _fit_route(data, day, visits, deadlines=None, *, keep=frozenset(), keep_first=False):
+def _fit_route(data, day, visits, deadlines=None, *, keep=frozenset(), keep_first=False, preferred=frozenset()):
     """Compare candidate groups of up to three stops without duplicating the provider's time."""
     block = data.first
     required = data.baseline[0] if day in (WEEK, WEEK + timedelta(days=2)) else ()
@@ -77,7 +78,8 @@ def _fit_route(data, day, visits, deadlines=None, *, keep=frozenset(), keep_firs
     # deadlines, compare shorter contacts first so roster order cannot lower the count.
     def priority(visit):
         minutes = visit.minutes if visit.minutes is not None else block.minutes + 1
-        return keep_first and visit.id not in keep, deadlines.get(visit.id, block.minutes), minutes, visit.id
+        protected = keep if keep_first else preferred
+        return visit.id not in protected, deadlines.get(visit.id, block.minutes), minutes, visit.id
 
     requests = prior + tuple(sorted(visits, key=priority))
     plans = []
@@ -89,7 +91,8 @@ def _fit_route(data, day, visits, deadlines=None, *, keep=frozenset(), keep_firs
                 plan = _respect_departures(plan, data, requests, deadlines, required)
             if plan and keep.issubset(plan.scheduled) and all(v.id in plan.scheduled for v in prior):
                 plans.append(plan)
-    return min(plans, key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order), default=None)
+    return min(plans, default=None, key=lambda p: (
+        len(preferred.difference(p.scheduled)), len(p.pending), p.drive_minutes, p.overhead_minutes, p.order))
 
 
 def overflow_route(data, day, visits, primary, deadlines):
@@ -275,7 +278,21 @@ def _friday_inputs(data, shift, deadlines):
     return replace(data, first=block), cutoffs
 
 
-def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_home=False):
+class FridayPlan(NamedTuple):
+    pending: frozenset[str]
+    driving: int
+    detail: str
+
+    @property
+    def rank(self):
+        return len(self.pending), self.driving
+
+    def describe(self, day, total, label):
+        count = len(self.pending)
+        return f"{day:%a %b %d} · {total} {label} · {total - count} fit · {count} pending. {self.detail}"
+
+
+def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_home=False, preferred=frozenset()):
     remaining = list(visits)
     driving = 0
     comparison = ""
@@ -289,7 +306,7 @@ def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_
         if shift == active[0] and first_sites is not None:
             candidates = [v for v in remaining if v.site in first_sites]
         inputs, cutoffs = _friday_inputs(data, shift, deadlines)
-        plan = route_for_day(inputs, shift.day, candidates, cutoffs)
+        plan = _fit_route(inputs, shift.day, candidates, cutoffs, preferred=preferred)
         if compare_home and len(active) == 1 and shift.provider == data.first.provider:
             comparison = _travel_option(inputs, shift.day, candidates, cutoffs, plan)
         if not plan:
@@ -303,16 +320,14 @@ def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_
                      f"{plan.remaining_minutes} free." + stop_times(plan, data.travel))
         remaining = [v for v in remaining if v.id not in plan.scheduled]
     if remaining:
-        lines.append("Still pending · " + ", ".join(v.id for v in remaining) + ".")
-    count = len(visits) - len(remaining)
-    summary = f"{active[0].day:%a %b %d} · {len(visits)} requested · {count} fit · {len(remaining)} pending."
-    return (len(remaining), driving), " ".join([summary, *lines]) + comparison
+        lines.append("Still pending · " + ", ".join(sorted(v.id for v in remaining)) + ".")
+    return FridayPlan(frozenset(v.id for v in remaining), driving, " ".join(lines) + comparison)
 
 
-def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
+def _friday_plans(data, active, visits, deadlines, *, compare_home=False, preferred=frozenset()):
     # Keep both unrestricted orders first so a tie preserves the original preview.
-    candidates = [_friday_order(data, order, visits, deadlines, compare_home=compare_home)
-                  for order in permutations(active)]
+    for order in permutations(active):
+        yield _friday_order(data, order, visits, deadlines, compare_home=compare_home, preferred=preferred)
     if len(active) == 2:
         sites = sorted({visit.site for visit in visits})
         # Try reserving a subset of sites for the first route. The second clinician
@@ -320,8 +335,58 @@ def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
         for size in range(1, min(len(sites), 4)):
             for group in combinations(sites, size):
                 for order in permutations(active):
-                    candidates.append(_friday_order(data, order, visits, deadlines, first_sites=group))
-    return min(candidates, key=lambda option: option[0])[1]
+                    yield _friday_order(data, order, visits, deadlines, first_sites=group, preferred=preferred)
+
+
+def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
+    candidates = _friday_plans(data, active, visits, deadlines, compare_home=compare_home)
+    best = min(candidates, key=lambda option: option.rank)
+    return best.describe(active[0].day, len(visits), "requested")
+
+
+def _friday_priorities(keep, extra, limits, active):
+    yield keep
+    if not keep:
+        return
+    yield frozenset()
+    # A deadline sweep can let one extra displace a Friday visit at another
+    # site. Try each time-sensitive addition alongside the protected requests.
+    longest = max(shift.minutes for shift in active)
+    if len(extra) > 1:
+        urgent = (v.id for v in extra if limits.get(v.id, longest) < longest)
+        for ref in sorted(urgent, key=lambda ref: (limits[ref], ref)):
+            yield keep | {ref}
+
+
+def friday_option(data, day, coverage, remaining, booked, departures):
+    """Refit a Wednesday shortfall against confirmed Friday office shifts only."""
+    active = [s for s in coverage if s.day == day and s.minutes]
+    if not active or not remaining:
+        return ""
+    keep = frozenset(v.id for v in booked)
+    start = datetime.combine(day, time(9), timezone.utc)
+    extra = [v for v in remaining if v.id not in keep
+             and (departures[v.id] is None or departures[v.id] > start)]
+    if not extra:
+        return ""
+    visits = [*booked, *extra]
+    limits = {v.id: (departures[v.id] - start) // timedelta(minutes=1)
+              for v in visits if departures[v.id] is not None}
+    # Try both deadline order and protecting Friday contacts first. A proposal
+    # cannot use a second shift until it too has been confirmed for this date.
+    priorities = _friday_priorities(keep, extra, limits, active)
+    options = (plan for priority in priorities
+               for plan in _friday_plans(data, active, visits, limits, preferred=priority)
+               if keep.isdisjoint(plan.pending))
+    best = min(options, key=lambda option: option.rank, default=None)
+    if not best:
+        return ""
+    gained = sorted(v.id for v in extra if v.id not in best.pending)
+    if not gained:
+        return ""
+    proposal = best.describe(day, len(visits), "considered")
+    return (f" Separate office option · Move from Wednesday to {day:%a %b %d} for review · {', '.join(gained)}. "
+            f"All {len(keep)} Friday requests retained. No requests changed. Proposed route · {proposal}")
 
 
 def _coverage(planner):
@@ -361,9 +426,13 @@ def capacity_lines(planner, data):
         else:
             plan = None if day.weekday() == 4 else route_for_day(data, day, visits, deadlines[day])
             line = _describe(data, day, visits, deadlines[day], plan, compare_home=compare_home)
+            remaining = [v for v in visits if not plan or v.id not in plan.scheduled]
+            later = day + timedelta(days=2)
             if day.weekday() == 0:
-                remaining = [v for v in visits if not plan or v.id not in plan.scheduled]
-                line += wednesday_option(data, day, remaining, by_day.get(day + timedelta(days=2), ()), departures)
+                line += wednesday_option(data, day, remaining, by_day.get(later, ()), departures)
+            elif day.weekday() == 2:
+                line += friday_option(data, later, coverage.get(later, ()), remaining,
+                                      by_day.get(later, ()), departures)
             lines.append(line)
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))

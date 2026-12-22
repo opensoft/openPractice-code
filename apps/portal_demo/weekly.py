@@ -58,10 +58,13 @@ def planner_page(ui, planner):
     if requests:
         content += (f'<section><h2>{PENDING}</h2><p>These dates await review outside the undated route plan.</p>'
                     + "".join(f"<article>{escape(line)}</article>" for line in requests) + END_PANEL)
-        content += (f"<section><h2>{CAPACITY_HEADING}</h2>"
-                    + "".join(f"<article>{escape(line)}</article>"
-                              for line in capacity_lines(planner, data, include_weeks=True))
-                    + END_PANEL)
+        proposals = []
+        lines = capacity_lines(planner, data, include_weeks=True, proposals=proposals)
+        content += f"<section><h2>{CAPACITY_HEADING}</h2>"
+        content += "".join(f"<article>{escape(line)}</article>" for line in lines)
+        for proposal in proposals:
+            content += ui.button(proposal.label(), lambda p=proposal: p.confirm(planner))
+        content += END_PANEL
     options = list(friday.choices(planner))
     if options:
         content += f"<section><h2>{friday.HEADING}</h2><p>{escape(friday.NOTE)}</p>"

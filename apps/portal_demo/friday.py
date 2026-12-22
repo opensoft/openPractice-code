@@ -56,16 +56,32 @@ def _requested(planner, provider):
 
 def change(planner, expected, minutes):
     _authorize(planner)
-    require(type(expected) is Coverage and expected.day in DATES)
-    require(type(minutes) is int and minutes in (0, *OPTIONS) and minutes != expected.minutes)
     with planner.practice.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        require(_latest(db, expected.provider)[expected.day] == expected)
-        require(not minutes or expected.day in _requested(planner, expected.provider))
-        db.execute("INSERT INTO friday_coverage(practice,provider,day,minutes,actor,created) VALUES(?,?,?,?,?,?)",
-                   (PRACTICE, expected.provider, expected.day.isoformat(), minutes,
-                    planner.session._actor, NOW.isoformat()))
-        _authorize(planner)
+        record_shift(db, planner, expected, minutes)
+
+
+def record_shift(db, planner, expected, minutes):
+    """Append one decision within the caller's coverage transaction."""
+    _authorize(planner)
+    require(db.in_transaction and type(expected) is Coverage and expected.day in DATES)
+    require(type(minutes) is int and minutes in (0, *OPTIONS) and minutes != expected.minutes)
+    require(_latest(db, expected.provider)[expected.day] == expected)
+    require(not minutes or expected.day in _requested(planner, expected.provider))
+    saved = db.execute("INSERT INTO friday_coverage(practice,provider,day,minutes,actor,created) VALUES(?,?,?,?,?,?)",
+                       (PRACTICE, expected.provider, expected.day.isoformat(), minutes,
+                        planner.session._actor, NOW.isoformat()))
+    require(saved.rowcount == 1)
+    current = Coverage(expected.day, minutes, saved.lastrowid, expected.provider)
+    verify_coverage(db, planner, (current,))
+    return current
+
+
+def verify_coverage(db, planner, expected):
+    """Check the complete decision after the last provider write, before commit."""
+    for shift in expected:
+        require(_latest(db, shift.provider)[shift.day] == shift)
+    _authorize(planner)
 
 
 def choices(planner):

@@ -353,9 +353,9 @@ def _friday_priorities(keep, extra, limits, active):
     # site. Try each time-sensitive addition alongside the protected requests.
     longest = max(shift.minutes for shift in active)
     if len(extra) > 1:
-        for visit in extra:
-            if limits.get(visit.id, longest) < longest:
-                yield keep | {visit.id}
+        urgent = (v.id for v in extra if limits.get(v.id, longest) < longest)
+        for ref in sorted(urgent, key=lambda ref: (limits[ref], ref)):
+            yield keep | {ref}
 
 
 def friday_option(data, day, coverage, remaining, booked, departures):

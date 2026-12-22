@@ -170,6 +170,7 @@ class FridayTests(TestCase):
         self.assertIn("for review · N1-2.", preview)
         self.assertIn("All 3 Friday requests retained", preview)
         self.assertIn("Still pending · N2-4.", preview)
+        self.assertEqual(preview, friday_option(self.planner.snapshot(), self.day, [shift], extra[::-1], booked, ends))
 
     def test_wednesday_option_tracks_coverage_changes_and_leaves_requests_alone(self):
         self.ui.facility("N2")

@@ -28,6 +28,44 @@ class WeeklyRequestTests(TestCase):
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
 
+    def test_request_one_date_per_resident_then_move_one_after_restart(self):
+        before = demand(self.practice)
+        panel = json.loads(self.ui.render())["sections"][0]
+        key = next(a["key"] for a in panel["actions"] if a["label"] == "Request only Wed Jan 06")
+        self.ui.act(key, self.refs)
+        self.assertIn("Jan 06", self.ui.message)
+        restored = Practice(self.path)
+        ui = FlutterPortal(restored)
+        ui.sign_in("maya")
+        ui.facility("N1")
+        form = RosterForm(restored, ui.session, "N1")
+        self.assertFalse(form.draft.residents)
+        self.assertEqual([(r.resident, r.day.day) for r in form.weekly], [(ref, 6) for ref in self.refs])
+        self.assertEqual(sum(r.minutes for r in form.weekly), 45)
+        ui.move_request(form, form.weekly[0], NOW.date() + timedelta(days=4))
+        current = RosterForm(restored, ui.session, "N1")
+        self.assertEqual([r.day.day for r in current.weekly], [6, 6, 8])
+        ui.withdraw_request(current, current.weekly[-1])
+        self.assertIn(self.refs[0], RosterForm(restored, ui.session, "N1").available)
+        self.assertEqual(demand(restored), before)
+        self.assertFalse(restored.appointments(restored.login("maya")))
+
+    def test_single_request_checks_its_own_date_and_preserves_draft_on_rejection(self):
+        form = RosterForm(self.practice, self.practice.login("maya"), "N1")
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-3"]
+        self.practice.roster.discharge("leave", period, at=NOW + timedelta(days=3))
+        for offset in (1, 4, 7):
+            with self.assertRaises(Held):
+                form.apply(self.ui, self.refs, save=False, weekday=4, single_date=NOW.date() + timedelta(days=offset))
+        self.assertFalse(self.form().weekly)
+        current = self.form()
+        self.assertEqual(current.draft.residents, tuple(self.refs))
+        current.apply(self.ui, self.refs, save=False, weekday=2, single_date=NOW.date() + timedelta(days=2))
+        self.assertEqual(len(self.form().weekly), 3)
+        form.apply(self.ui, self.refs, save=False, weekday=0, single_date=NOW.date())
+        self.assertIn("latest selection", self.ui.message)
+        self.assertEqual([r.day.day for r in self.form().weekly], [6, 6, 6])
+
     def test_every_date_including_overflow_survives_restart_without_booking(self):
         before = demand(self.practice)
         panel = json.loads(self.ui.render())["sections"][0]

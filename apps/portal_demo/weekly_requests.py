@@ -11,7 +11,7 @@ from open_practice.patient_portal.workflows import require
 from open_practice.recurring_rounds import Pattern
 
 
-PENDING = "Weekly requests awaiting review"
+PENDING = "Dated requests awaiting review"
 ROUND_DAYS = (0, 2, 4)
 
 
@@ -160,7 +160,7 @@ class DemoRequests(FacilityRequests):
         require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in existing))
         FacilityRequests._save(db, period, need, actor, grant, created)
 
-    def submit_weekly(self, session, selection, draft, weekday, expected):
+    def submit_weekly(self, session, selection, draft, weekday, expected, *, single_date=None):
         """Consume one reviewed draft, or leave the entire selection untouched."""
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
@@ -169,6 +169,10 @@ class DemoRequests(FacilityRequests):
         periods = self._periods(grant, draft.residents)
         now = self.roster._clock()
         dates = weekly_pattern(now.date(), weekday).dates()
+        if single_date is not None:
+            require(type(single_date) is date and single_date == dates[0])
+            require(datetime.combine(single_date, time(9), timezone.utc) >= now)
+            dates = (single_date,)
         entries = []
         for ref, period in periods.items():
             self._check(session, selection, grant, periods)

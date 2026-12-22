@@ -14,6 +14,7 @@ from open_practice.round_queue import QueueVisit, Slot
 from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rounds_simulator import Block, Visit
 
+from weekly_requests import weekly_pattern
 from practice import NOW, PRACTICE, ROSTERS, SITES, require, select_role, selected
 
 STAFF = "planner"
@@ -203,10 +204,15 @@ class RosterForm:
             if self.draft.residents:
                 for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
                                      (4, "Request 3 on-demand Fridays")):
+                    target = weekly_pattern(WEEK, day).dates()[0]
+                    actions.append((f"Request only {target:%a %b %d}",
+                                    lambda refs, t=target: self.apply(
+                                        ui, refs, save=False, weekday=t.weekday(), single_date=t)))
                     actions.append((caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)))
         return actions
 
-    def apply(self, ui, refs, *, save, weekday=None):
+    def apply(self, ui, refs, *, save, weekday=None, single_date=None):
+        require(single_date is None or (weekday is not None and not save))
         args = self.session, self.selection
         self.session.require(self.selection, "coordinate")
         if self.queue.draft(*args).revision != self.draft.revision:
@@ -225,8 +231,9 @@ class RosterForm:
         try:
             if weekday is not None:
                 require(self.draft.residents and not save)
-                self.queue.submit_weekly(*args, self.draft, weekday, expected)
-                ui.message = "Weekly requests sent for practice review. No time is reserved."
+                self.queue.submit_weekly(*args, self.draft, weekday, expected, single_date=single_date)
+                label = "Weekly requests" if single_date is None else f"Requests for {single_date:%b %d}"
+                ui.message = f"{label} sent for practice review. No time is reserved."
                 return
             if self.draft.residents:
                 self.queue.submit_draft(*args, revision=self.draft.revision, expected_minutes=expected)

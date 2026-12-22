@@ -16,6 +16,21 @@ Open [the local portal](http://127.0.0.1:8030/). Save the printed directory and 
 
 The app uses one SQLite file per directory. It preserves synthetic login registration, intake, representation grants, confirmed visits, demand, reviewed measurements and proposal decisions. Temporary sessions and unconfirmed offers end on restart. The fixed provider, staff and facility assignments are reloaded from the fixtures. The synthetic clock is Monday, January 4, 2027 UTC.
 
+### Website reference
+
+Meds Rx is the first website exercising this journey locally. A test host can call
+`serve(directory, port=0, display_name="Meds Rx")` with a new private directory.
+The optional name is presentation only. The fixture keeps its original practice
+key, account checks and service assignments. Only use this host on loopback
+with fictional accounts.
+
+The website hands off through one Login link without account information.
+The portal handles registration, simulated verification, sign-in, My Accounts
+and logout. Billing appears inside My Accounts after sign-in. It reports
+unavailability in this exercise. No balance, account number, statement or
+payment action is available. A later billing integration must authorize each
+financial operation separately.
+
 ## Exercise the integrations
 
 In **My Accounts**, choose **Visits for** a family member with scheduling permission. The portal shows the next confirmed appointment and any later ones for that person alone. The fixture only grants appointment details through scheduling permission. View-only relationships do not include calendar details.

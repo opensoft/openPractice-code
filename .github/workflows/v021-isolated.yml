@@ -1,0 +1,178 @@
+name: Protected openPractice and openChart v0.2.1 checks
+run-name: Verify practice 59e1ef8 with chart 6e74514
+
+on:
+  push:
+    branches: ['review/v021-isolated-b819cdc-6e74514']
+
+permissions:
+  contents: read
+
+jobs:
+  paired-checks:
+    name: Verify paired pins, contracts, synthetic regressions and staff build
+    if: github.repository == 'opensoft/openPractice-code' && github.ref == 'refs/heads/review/v021-isolated-b819cdc-6e74514'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment:
+      name: openpractice-v021-isolated
+      deployment: false
+    env:
+      OPENSPEC_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
+      PYTHONOPTIMIZE: '0'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openChart
+          ref: 6e74514937466cf2381f7a18cfb648ce224dac4a
+          path: openChart
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openChart-code
+          ref: a3667fdc736ef2281867e19e603fca76f870cd16
+          path: openChart-code
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openChart-spec
+          ref: 781e40d303499f2fac8211ef29ae2b3e833e4c4c
+          path: openChart-spec
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openPractice
+          ref: 59e1ef8b2a375d8898e9ee9127f36b26c0e6e2bf
+          path: openPractice
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openPractice-code
+          ref: 64c15e1326b4030d652413a002bcef16732881e3
+          path: openPractice-code
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: opensoft/openPractice-spec
+          ref: c0844f0f2d70aa5689e86bfdd6b7a740c60a6cc5
+          path: openPractice-spec
+          persist-credentials: false
+      - name: Check six commits, four gitlinks, tree digests and native contract bytes
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import ast
+          import tomllib
+          import re
+          import subprocess
+          from pathlib import Path
+
+          pins = {'openChart': '6e74514937466cf2381f7a18cfb648ce224dac4a', 'openChart-code': 'a3667fdc736ef2281867e19e603fca76f870cd16', 'openChart-spec': '781e40d303499f2fac8211ef29ae2b3e833e4c4c', 'openPractice': '59e1ef8b2a375d8898e9ee9127f36b26c0e6e2bf', 'openPractice-code': '64c15e1326b4030d652413a002bcef16732881e3', 'openPractice-spec': 'c0844f0f2d70aa5689e86bfdd6b7a740c60a6cc5'}
+          contracts = {'openpractice-ehr-clinical-facts-1.0.schema.json': '9ae9648bd803f3bae6ee04fc0123409b741b8466a9a013f19d4dd91def07900d', 'openpractice-ehr-clinical-facts-2.0.schema.json': '716d24015cb1a25455241f54681435ee1b79bad0bc028c3438e1710b4317da73', 'openpractice-ehr-documentation-status-1.0.schema.json': '173ae7bdb56fca3a15e9a6bf4f5807417e8071158ac8ec0ef00301d2ac1cbe6d', 'openpractice-ehr-patient-link-1.0.schema.json': '82d87592de7101a5aa0ac4a4c926a4c5ebced906f48508ca4961685905f600a3'}
+
+          def check(ok, label):
+              if not ok:
+                  raise SystemExit("Mismatch in " + label)
+
+          def git(repo, *args):
+              return subprocess.check_output(["git", "-C", repo, *args])
+
+          for repo, commit in pins.items():
+              check(git(repo, "rev-parse", "HEAD").strip().decode() == commit, repo)
+          for assembly in ("openPractice", "openChart"):
+              for role in ("spec", "code"):
+                  repo = assembly + "-" + role
+                  sha = pins[repo]
+                  link = git(assembly, "ls-tree", "HEAD", role)
+                  check(link == f"160000 commit {sha}\t{role}\n".encode(), repo + " gitlink")
+                  record = Path(assembly, f"contracts/{role}-pin.yaml").read_text()
+                  entries = git(repo, "ls-tree", "-r", "-z", "HEAD").split(b"\0")
+                  digest = hashlib.sha256(b"".join(item+b"\n" for item in sorted(entries) if item)).hexdigest()
+                  for field, value in [("commit", sha), ("tree_sha256", digest)]:
+                      check(re.findall(r'(?m)^ *'+field+r': *"?([a-f0-9]+)"? *$', record) == [value], repo + " " + field)
+                  print(repo, sha, digest)
+          practice = Path("openPractice-code/src/open_practice")
+          chart = Path("openChart-code/open_chart")
+          metadata = tomllib.loads(Path("openPractice-code/pyproject.toml").read_text())
+          runtime = ast.parse((practice / "__init__.py").read_text()).body[0]
+          check(metadata["project"]["version"] == "0.2.1", "stable distribution version")
+          check(runtime.targets[0].id == "__version__" and ast.literal_eval(runtime.value) == "0.2.1", "stable runtime version")
+          check((practice / "handoff_wire.py").read_bytes() == (chart / "handoff_wire.py").read_bytes(), "wire format")
+          for name, expected in contracts.items():
+              dirs = [practice / "ehr_contracts", chart / "ehr_contracts",
+                      Path("openPractice-spec/openspec/changes/define-mvp-practice-foundation/contracts")]
+              if "documentation-status" in name:
+                  dirs.append(Path("openChart-spec/openspec/changes/define-openpractice-boundary/contracts"))
+              for path in dirs:
+                  check(hashlib.sha256((path / name).read_bytes()).hexdigest() == expected, str(path / name))
+              print(name, expected)
+          PY
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Validate the approved practice specifications
+        working-directory: openPractice-spec
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+      - name: Validate chart sources and synthetic round trip without a site
+        working-directory: openChart-code
+        run: |
+          python3.12 -m compileall -q open_chart
+          /usr/bin/python3 -c "import yaml" || sudo apt-get install -y --no-install-recommends python3-yaml
+          CONTRACTS_DIR="$GITHUB_WORKSPACE/openChart-spec/contracts" /usr/bin/python3 -B scripts/validate.py
+      - name: Check out the pinned EHR contract pair
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 748903bb7c7e9de4ca7edd5d827376daae8a0901
+          path: .ci/registry-spec
+          sparse-checkout: openspec/changes/define-mvp-practice-foundation/contracts
+          persist-credentials: false
+      - name: Check out the draft Thread contract for synthetic tests only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 1f9afb0fa6bdbf007f0c229294515012be8c52b5
+          path: .ci/registry-thread-draft
+          sparse-checkout: openspec/changes/define-revenue-cycle-core/contracts
+          persist-credentials: false
+      - name: Check out clinical-facts 2.0 for offline compatibility tests only
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: opensoft/openPractice-spec
+          ref: 8af7ede49fd2360e06f77b43fd52ec71b9b8b88e
+          path: .ci/registry-compatibility
+          sparse-checkout: openspec/changes/define-mvp-practice-foundation/contracts
+          persist-credentials: false
+      - name: Run portable unit checks
+        working-directory: openPractice-code
+        env:
+          RATIFIED_PATIENT_LINK_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-patient-link-1.0.schema.json
+          RATIFIED_CLINICAL_FACTS_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-spec/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-1.0.schema.json
+          TEST_CLINICAL_FACTS_V2_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-compatibility/openspec/changes/define-mvp-practice-foundation/contracts/openpractice-ehr-clinical-facts-2.0.schema.json
+          OPENPRACTICE_TEST_THREAD_SCHEMA: >-
+            ${{ github.workspace }}/.ci/registry-thread-draft/openspec/changes/define-revenue-cycle-core/contracts/openpractice-thread-1.0.schema.json
+        run: |
+          node --check deploy/test17/browser.cjs
+          node --test tests/registry/coverage_review.test.cjs
+          python3 -m venv "$RUNNER_TEMP/registry-tests"
+          "$RUNNER_TEMP/registry-tests/bin/python" -m pip install --only-binary=:all: --require-hashes -r deploy/practicelab/regression-requirements.txt
+          PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest discover -s tests/registry -v
+          PYTHONPATH=src "$RUNNER_TEMP/registry-tests/bin/python" -m unittest open_practice.tests.test_billing open_practice.tests.test_novitas_ack claimlab.test_x837p -v
+      - name: Build the staff app with the pinned Flutter SDK
+        working-directory: openPractice-code
+        run: |
+          version=$(awk '$1 == "version:" {gsub(/"/, "", $2); print $2}' deploy/registry/runtime-lock.yml)
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" remote add origin https://github.com/flutter/flutter.git
+          git -C "$sdk" fetch --depth=1 origin "refs/tags/$version:refs/tags/$version"
+          git -C "$sdk" checkout --detach "refs/tags/$version"
+          bash deploy/registry/build-staff-web.sh "$sdk"

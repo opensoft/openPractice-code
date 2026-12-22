@@ -13,7 +13,7 @@ from open_practice.recurring_rounds import Pattern
 
 PENDING = "Dated requests awaiting review"
 ROUND_DAYS = (0, 2, 4)
-INTERVALS = (1, 4)
+INTERVALS = (1, 2, 4)
 TWICE_WEEKLY = "monday-wednesday"
 
 

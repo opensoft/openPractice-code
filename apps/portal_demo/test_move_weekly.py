@@ -96,6 +96,49 @@ class MoveWeeklyTests(TestCase):
         self.assertNotIn("Move 2 requests · Jan 04 to Jan 08", labels)
         self.assertIn("Move 2 requests · Jan 04 to Jan 06", labels)
 
+    def test_date_withdrawal_needs_review_and_preserves_other_dates_on_restart(self):
+        before = self.form().weekly
+        label = "Review withdrawal · 2 requests · Jan 04"
+
+        def click(name):
+            sections = json.loads(self.ui.render())["sections"]
+            action, = [a for s in sections for a in s["actions"] if a["label"] == name]
+            self.ui.act(action["key"], ["N1-4"])
+
+        click(label)
+        self.assertIn("N1-2 (15 min), N1-3 (15 min)", self.ui.render())
+        click("Keep requests")
+        self.assertEqual(before, self.form().weekly)
+        click(label)
+        click("Confirm withdrawal")
+        restored = Practice(self.path)
+        self.assertEqual(RosterForm(restored, restored.login("maya"), "N1").weekly, before[2:])
+        with restored.connection() as db:
+            history = db.execute("SELECT resident,revision FROM withdrawn_weekly_requests")
+            self.assertCountEqual([tuple(item) for item in history], [(r.resident, r.revision) for r in before[:2]])
+
+    def test_new_request_invalidates_withdrawal_and_failed_delete_rolls_back(self):
+        form = self.form()
+        other = FlutterPortal(self.site)
+        other.sign_in("maya")
+        other.facility("N1")
+        for save in (True, False):
+            f = RosterForm(self.site, other.session, "N1")
+            f.apply(other, ["N1-4"], save=save, weekday=None if save else 0)
+        with self.assertRaises(Held):
+            form.queue.withdraw_date(form.session, form.selection, form.weekly[:2])
+        self.ui.withdraw_review(form, form.weekly[:2])
+        self.assertIn("Requests changed", self.ui.message)
+        current = self.form()
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER keep_one BEFORE DELETE ON weekly_requests "
+                       "WHEN OLD.resident='N1-3' BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            current.queue.withdraw_date(current.session, current.selection, current.weekly[:3])
+        self.assertEqual(current.weekly, self.form().weekly)
+        with self.site.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM withdrawn_weekly_requests").fetchone())
+
     def test_one_move_survives_restart_and_preserves_siblings(self):
         prior = demand(self.site)
         form = self.form()

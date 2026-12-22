@@ -457,10 +457,28 @@ class PortalUI:
         for day, group in groups.items():
             if len(group) < 2:
                 continue
+            label = f"Review withdrawal · {len(group)} requests · {day:%b %d}"
+            yield label, lambda rows=tuple(group): self.navigate(lambda: self.withdraw_review(form, rows))
             for target in group[0].destinations:
                 if all(target in row.destinations for row in group):
                     label = f"Move {len(group)} requests · {day:%b %d} to {target:%b %d}"
                     yield label, lambda rows=tuple(group), d=target: self.move_date(form, rows, d)
+
+    def withdraw_review(self, form, rows):
+        day = rows[0].day
+        current, _ = form.queue.weekly_state(form.session, form.selection)
+        if rows != tuple(row for row in current if row.day == day):
+            self.navigate(self.roster, "Requests changed. Review the current roster.")
+            return self.screen()
+
+        def confirm():
+            form.queue.withdraw_date(form.session, form.selection, rows)
+            self.navigate(self.roster, f"Withdrew {len(rows)} requests for {day:%b %d}. Other dates are unchanged.")
+
+        residents = ", ".join(f"{r.resident} ({r.minutes} min)" for r in rows)
+        actions = [("Keep requests", lambda: self.navigate(self.roster)), ("Confirm withdrawal", confirm)]
+        return self.review_panel("Review withdrawal", f"{SITES[self.site]} · {day:%a %b %d}",
+                                 "Withdraw pending requests for " + residents + "?", actions)
 
     def move_date(self, form, rows, target):
         form.queue.move_date(form.session, form.selection, rows, target)

@@ -8,11 +8,14 @@ from itertools import combinations
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
 from rounds import WEEK
+from staffing import SECOND, available_sites
 
 
 HEADING = "Capacity by requested date"
 NOTE = ("Preview only. One 180-minute Monday block covers up to three facilities. "
         "Jan 4 keeps the current Monday workload first. Later Mondays assume an empty block. "
+        "The overflow comparison assumes a second 180-minute shift from the office, "
+        "the same travel and visit estimates, and no shared equipment or room constraints. "
         "Friday needs confirmation. No time is reserved.")
 
 
@@ -75,6 +78,86 @@ def route_for_day(data, day, visits, deadlines=None):
     return min(plans, key=lambda p: (len(p.pending), p.drive_minutes, p.overhead_minutes, p.order), default=None)
 
 
+def overflow_route(data, day, visits, primary, deadlines):
+    """Keep the first route fixed and use an independent block for unscheduled visits."""
+    if day.weekday() != 0:
+        return None
+    remaining = [v for v in visits if not primary or v.id not in primary.scheduled]
+    if not remaining:
+        return None
+    sites = available_sites(SECOND, day)
+    block = replace(data.first, provider=SECOND, eligible_sites=sites, start="office", end="office")
+    other = replace(data, first=block, baseline=((), data.baseline[1]), visits=(), protected=())
+    return route_for_day(other, day, remaining, deadlines)
+
+
+def better_split(data, day, visits, deadlines, covered):
+    """Compare site groups for the first shift, retaining its protected work."""
+    if day.weekday() != 0 or covered >= len(visits):
+        return None
+    sites = sorted({v.site for v in visits} & data.first.eligible_sites)
+    required = set(data.baseline[0]) if day == WEEK else set()
+    candidates = []
+    for size in range(1, min(3, len(sites)) + 1):
+        for group in combinations(sites, size):
+            if len(required.union(group)) > 3:
+                continue
+            first = route_for_day(data, day, [v for v in visits if v.site in group], deadlines)
+            if not first:
+                continue
+            second = overflow_route(data, day, visits, first, deadlines)
+            if not second:
+                continue
+            scheduled = set(first.scheduled).union(second.scheduled)
+            count = sum(v.id in scheduled for v in visits)
+            if count > covered:
+                candidates.append((count, first, second))
+
+    def rank(item):
+        count, first, second = item
+        return -count, first.drive_minutes + second.drive_minutes, first.order, second.order
+
+    return min(candidates, key=rank, default=None)
+
+
+def _flexible_summary(data, day, visits, deadlines, covered):
+    comparison = better_split(data, day, visits, deadlines, covered)
+    if not comparison:
+        return ""
+    count, first, second = comparison
+    lines = [f"If routes can change · {count} of {len(visits)} dated visits fit."]
+    requested = {v.id for v in visits}
+    for name, plan in ((data.first.provider, first), (SECOND, second)):
+        stops = " → ".join(SITES[s] for s in plan.order)
+        refs = ", ".join(r for r in plan.scheduled if r in requested) or "existing work only"
+        lines.append(f"{name} · {stops} · {refs} · {plan.drive_minutes} driving, {plan.remaining_minutes} free.")
+    pending = sorted(requested.difference(first.scheduled, second.scheduled))
+    if pending:
+        lines.append("Remaining after this split · " + ", ".join(pending) + ".")
+    return " " + " ".join(lines)
+
+
+def _overflow_summary(data, day, visits, primary, deadlines):
+    remaining = [v.id for v in visits if not primary or v.id not in primary.scheduled]
+    if not remaining:
+        return " No second shift needed for these requests."
+    extra = overflow_route(data, day, visits, primary, deadlines)
+    if not extra:
+        return (f" No additional visits fit with {SECOND}. Check eligibility, service dates and travel. "
+                f"Still pending · {', '.join(remaining)}."
+                + _flexible_summary(data, day, visits, deadlines, len(visits) - len(remaining)))
+    stops = " → ".join(SITES[stop.site] for stop in extra.stops)
+    pending = [ref for ref in remaining if ref not in extra.scheduled]
+    text = (f" {SECOND} could cover {len(extra.scheduled)} more · {stops} · {', '.join(extra.scheduled)}. "
+            f"Second shift · {extra.patient_minutes} patient minutes, {extra.drive_minutes} driving, "
+            f"{extra.overhead_minutes} setup and transitions, {extra.buffer_minutes} buffer, "
+            f"{extra.remaining_minutes} free.")
+    if not pending:
+        return text + " All dated requests would fit."
+    text += " Still pending · " + ", ".join(pending) + "."
+    return text + _flexible_summary(data, day, visits, deadlines, len(visits) - len(pending))
+
+
 def _describe(data, day, visits, deadlines):
     total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
@@ -82,7 +165,9 @@ def _describe(data, day, visits, deadlines):
         return f"{label} · All pending on-demand confirmation."
     plan = route_for_day(data, day, visits, deadlines)
     if not plan:
-        return f"{label} · All pending. Check travel, eligibility, service dates and available minutes."
+        warning = (f"{label} · No feasible primary route. Check existing work, travel, eligibility and service dates. "
+                   "The second shift covers dated requests only.")
+        return warning + _overflow_summary(data, day, visits, None, deadlines)
     requested = {v.id for v in visits}
     fitted = [ref for ref in plan.scheduled if ref in requested]
     restricted = [ref for ref in deadlines if ref not in fitted]
@@ -95,7 +180,7 @@ def _describe(data, day, visits, deadlines):
         summary += " Dated visits that fit · " + ", ".join(fitted) + "."
     if restricted:
         summary += " Check service dates · " + ", ".join(restricted) + "."
-    return summary
+    return summary + _overflow_summary(data, day, visits, plan, deadlines)
 
 
 def capacity_lines(planner, data):

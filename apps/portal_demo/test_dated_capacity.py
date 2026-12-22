@@ -3,7 +3,7 @@ from datetime import timedelta
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from dated_capacity import capacity_lines, route_for_day
+from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
 from portal_model import FlutterPortal
@@ -50,6 +50,73 @@ class DatedCapacityTests(TestCase):
         self.assertEqual(demand(self.site), initial)
         self.assertFalse(self.planner.history())
         self.assertNotIn("Capacity by requested date", self.ui.render())
+
+    def test_independent_second_route_uses_only_eligible_overflow(self):
+        for site in ROSTERS:
+            self.submit(site)
+        data = self.planner.snapshot()
+        visits = [Visit(r, s, 15) for s, refs in ROSTERS.items() for r in refs[1:]]
+        for day in (WEEK, WEEK + timedelta(days=7)):
+            first = route_for_day(data, day, visits)
+            extra = overflow_route(data, day, visits, first, {})
+            self.assertFalse(set(first.scheduled) & set(extra.scheduled))
+            self.assertNotIn("S2", extra.order)
+            self.assertLessEqual(len(extra.order), 3)
+            self.assertTrue(set(extra.scheduled) <= {v.id for v in visits})
+            total = extra.drive_minutes + extra.overhead_minutes + extra.patient_minutes + extra.buffer_minutes
+            self.assertEqual(total + extra.remaining_minutes, 180)
+            self.assertGreaterEqual(extra.drive_minutes, 30)
+        lines = capacity_lines(self.planner, data)
+        self.assertIn("Dr. Vale could cover", lines[1])
+        self.assertIn("Still pending", lines[2])
+        self.assertEqual(len(self.planner.weekly_requests()), 36)
+        self.assertFalse(self.planner.history())
+
+    def test_flexible_site_split_keeps_coverage_at_restricted_site(self):
+        for site in ROSTERS:
+            self.submit(site)
+        data = self.planner.snapshot()
+        visits = [Visit(r, s, 15) for s, refs in ROSTERS.items() for r in refs[1:]]
+        day = WEEK + timedelta(days=7)
+        count, first, second = better_split(data, day, visits, {}, 9)
+        self.assertEqual(count, 12)
+        self.assertEqual(first.order, ("S1", "S2"))
+        self.assertEqual(second.order, ("N1", "N2"))
+        self.assertEqual(first.drive_minutes + second.drive_minutes, 70)
+        self.assertFalse(set(first.scheduled) & set(second.scheduled))
+        self.assertEqual(set(first.scheduled + second.scheduled), {v.id for v in visits})
+        self.assertIsNone(better_split(data, day, visits, {}, 12))
+        self.assertIsNone(better_split(data, day + timedelta(days=4), visits, {}, 0))
+        self.assertIsNone(better_split(data, day, visits, {"S2-2": 34}, 11))
+        self.assertIn("If routes can change · 12 of 12 dated visits fit.", capacity_lines(self.planner, data)[2])
+        _, current, other = better_split(data, WEEK, visits, {}, 0)
+        self.assertTrue({"N1-1", "S1-1"} <= set(current.scheduled))
+        self.assertFalse(set(current.scheduled) & set(other.scheduled))
+
+    def test_overloaded_primary_keeps_its_work_and_does_not_hide_independent_shift(self):
+        for site in ("N1", "S1"):
+            self.ui.facility(site)
+            RosterForm(self.site, self.ui.session, site).apply(self.ui, list(ROSTERS[site][1:]), save=False)
+        before = demand(self.site)
+        self.submit("N2")
+        data = self.planner.snapshot()
+        lines = capacity_lines(self.planner, data)
+        self.assertIn("No feasible primary route", lines[1])
+        self.assertIn("Dr. Vale could cover 3 more", lines[1])
+        self.assertIn("85 free", lines[1])
+        self.assertEqual(before, demand(self.site))
+        self.assertEqual(len(self.planner.weekly_requests()), 9)
+
+    def test_second_route_respects_discharge_and_missing_return(self):
+        data = self.planner.snapshot()
+        first = route_for_day(data, WEEK, [])
+        visit = Visit("N2-2", "N2", 15)
+        self.assertIsNone(overflow_route(data, WEEK, [visit], first, {"N2-2": 34}))
+        self.assertEqual(overflow_route(data, WEEK, [visit], first, {"N2-2": 35}).scheduled, ("N2-2",))
+        travel = {leg: m for leg, m in data.travel.items() if leg != ("N2", "office")}
+        self.assertIsNone(overflow_route(replace(data, travel=travel), WEEK, [visit], first, {}))
+        self.assertIsNone(overflow_route(data, WEEK, [Visit("S2-2", "S2", 15)], first, {}))
+        self.assertIsNone(overflow_route(data, WEEK + timedelta(days=4), [visit], first, {}))
 
     def test_equal_deadlines_are_independent_of_roster_order(self):
         for i in range(3):

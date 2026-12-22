@@ -135,34 +135,50 @@ class DemoRequests(FacilityRequests):
             """)
 
     def move_weekly(self, session, selection, row, target=None):
-        """Move a pending request within its week, retaining the submission and an audit chain."""
+        target = row.alternate() if target is None else target
+        return self._move(session, selection, (row,), target)
+
+    def move_date(self, session, selection, rows, target):
+        """Move exactly the displayed date group or keep every pending request intact."""
+        require(len(rows) > 1)
+        return self._move(session, selection, rows, target)
+
+    def _move(self, session, selection, rows, target):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
-        periods = self._periods(grant, (row.resident,))
-        period = periods[row.resident]
-        scope = grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat()
-        target = row.alternate() if target is None else target
-        require(type(target) is date and target in row.alternatives())
+        periods = self._periods(grant, tuple(row.resident for row in rows))
+        require(type(target) is date and target in rows[0].alternatives())
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
+            if len(rows) > 1:
+                # The write lock protects this fresh read against additions and withdrawals.
+                visible, _ = self.weekly_state(session, selection)
+                current = tuple(row for row in visible if row.day == rows[0].day)
+                require(current == rows and all(target in row.destinations for row in current))
             now = self.roster._clock()
-            for day in (row.day, target):
-                require(datetime.combine(day, time(9), timezone.utc) >= now)
-                require(_covered(period, day, row.minutes, grant.expires_at))
-            revision = token_urlsafe(24)
-            # Never overwrite another pending request or accept a button from an earlier move.
-            changed = db.execute("UPDATE OR IGNORE weekly_requests SET day=?,revision=? WHERE practice=? "
-                                 "AND organization=? AND site=? AND resident=? AND admission=? AND day=? "
-                                 "AND minutes=? AND revision=?",
-                                 (target.isoformat(), revision, *scope, row.day.isoformat(), row.minutes, row.revision))
-            require(changed.rowcount == 1)
-            db.execute("INSERT INTO weekly_request_moves VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (*scope, row.minutes, row.day.isoformat(), row.revision, target.isoformat(), revision,
-                        session._actor, grant.id, now.isoformat()))
+            for row in rows:
+                self._move_one(db, session._actor, grant, periods[row.resident], now, row, target)
             session.require(selection, "coordinate")
             self._check(session, selection, grant, periods)
         return target
+
+    @staticmethod
+    def _move_one(db, actor, grant, period, now, row, target):
+        scope = grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat()
+        for day in (row.day, target):
+            require(datetime.combine(day, time(9), timezone.utc) >= now)
+            require(_covered(period, day, row.minutes, grant.expires_at))
+        revision = token_urlsafe(24)
+        # Never overwrite another pending request or accept a button from an earlier move.
+        changed = db.execute("UPDATE OR IGNORE weekly_requests SET day=?,revision=? WHERE practice=? "
+                             "AND organization=? AND site=? AND resident=? AND admission=? AND day=? "
+                             "AND minutes=? AND revision=?",
+                             (target.isoformat(), revision, *scope, row.day.isoformat(), row.minutes, row.revision))
+        require(changed.rowcount == 1)
+        db.execute("INSERT INTO weekly_request_moves VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (*scope, row.minutes, row.day.isoformat(), row.revision, target.isoformat(), revision,
+                    actor, grant.id, now.isoformat()))
 
     def withdraw_weekly(self, session, selection, row):
         """Move only the displayed pending occurrence to history in one transaction."""

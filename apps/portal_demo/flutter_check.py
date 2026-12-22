@@ -128,6 +128,13 @@ def verify(page, url):
     expect(page.get_by_role("heading", name="Weekly proposal · Approved")).to_be_visible()
     click(page, HOME)
     click(page, "Oak Terrace")
+    for ref in ("N2-2", "N2-3"):
+        page.get_by_role("checkbox", name=f"Resident {ref}").click()
+    click(page, "Save draft")
+    click(page, "Request only Mon Jan 04")
+    click(page, "Move 2 requests · Jan 04 to Jan 06")
+    click(page, "Withdraw N2-2 · Jan 06")
+    click(page, "Withdraw N2-3 · Jan 06")
     page.get_by_role("checkbox", name="Resident N2-2").click()
     click(page, "Save draft")
     click(page, "Request Mondays and Wednesdays for 3 weeks")

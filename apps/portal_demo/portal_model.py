@@ -200,7 +200,7 @@ class FlutterPortal(PortalUI):
         if lines:
             sections.append(section(WEEKLY, lines))
         if form.weekly:
-            changes = []
+            changes = [self.tap(label, move) for label, move in self.date_actions(form)]
             for row in form.weekly:
                 changes.extend(self.tap(label, move) for label, move in self.move_actions(form, row))
                 changes.append(self.tap(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r)))

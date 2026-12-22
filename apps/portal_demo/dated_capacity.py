@@ -106,9 +106,21 @@ def overflow_route(data, day, visits, primary, deadlines):
     return _fit_route(other, day, remaining, deadlines)
 
 
-def better_split(data, day, visits, deadlines, covered):
-    """Compare site groups for the first shift, retaining its protected work."""
-    if day.weekday() not in (0, 2) or covered >= len(visits):
+def _driving(pair):
+    return sum(plan.drive_minutes for plan in pair)
+
+
+def _shorter_for_same_visits(baseline, candidate):
+    if not baseline or _driving(candidate) >= _driving(baseline):
+        return False
+    return {ref for route in baseline for ref in route.scheduled} == {
+        ref for route in candidate for ref in route.scheduled
+    }
+
+
+def better_split(data, day, visits, deadlines, covered, *, baseline=None):
+    """Prefer more visits, then less driving for exactly the same visits."""
+    if day.weekday() not in (0, 2) or (covered >= len(visits) and not baseline):
         return None
     data = _shift(data, day)
     sites = sorted({v.site for v in visits} & data.first.eligible_sites)
@@ -126,7 +138,7 @@ def better_split(data, day, visits, deadlines, covered):
                 continue
             scheduled = set(first.scheduled).union(second.scheduled)
             count = sum(v.id in scheduled for v in visits)
-            if count > covered:
+            if count > covered or (count == covered and _shorter_for_same_visits(baseline, (first, second))):
                 candidates.append((count, first, second))
 
     def rank(item):
@@ -136,12 +148,15 @@ def better_split(data, day, visits, deadlines, covered):
     return min(candidates, key=rank, default=None)
 
 
-def _flexible_summary(data, day, visits, deadlines, covered):
-    comparison = better_split(data, day, visits, deadlines, covered)
+def _flexible_summary(data, day, visits, deadlines, covered, *, baseline=None):
+    comparison = better_split(data, day, visits, deadlines, covered, baseline=baseline)
     if not comparison:
         return ""
     count, first, second = comparison
     lines = [f"If routes can change · {count} of {len(visits)} dated visits fit."]
+    if count == covered:
+        before, after = _driving(baseline), _driving((first, second))
+        lines.append(f"Same visits · {before - after} minutes less driving across both routes ({before} to {after}).")
     requested = {v.id for v in visits}
     for name, plan in ((data.first.provider, first), (SECOND, second)):
         stops = " → ".join(SITES[s] for s in plan.order)
@@ -169,10 +184,12 @@ def _overflow_summary(data, day, visits, primary, deadlines):
             f"Second shift · {extra.patient_minutes} patient minutes, {extra.drive_minutes} driving, "
             f"{extra.overhead_minutes} setup and transitions, {extra.buffer_minutes} buffer, "
             f"{extra.remaining_minutes} free." + stop_times(extra, data.travel))
-    if not pending:
-        return text + " All dated requests would fit."
-    text += " Still pending · " + ", ".join(pending) + "."
-    return text + _flexible_summary(data, day, visits, deadlines, len(visits) - len(pending))
+    if pending:
+        text += " Still pending · " + ", ".join(pending) + "."
+    else:
+        text += " All dated requests would fit."
+    baseline = (primary, extra) if primary else None
+    return text + _flexible_summary(data, day, visits, deadlines, len(visits) - len(pending), baseline=baseline)
 
 
 def _travel_option(data, day, visits, deadlines, plan):

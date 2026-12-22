@@ -137,6 +137,33 @@ class DatedCapacityTests(TestCase):
         self.assertEqual(len(self.planner.weekly_requests()), 36)
         self.assertFalse(self.planner.history())
 
+    def test_keep_all_six_visits_and_avoid_a_cross_town_trip(self):
+        for site in ("N1", "N2", "S1"):
+            self.ui.facility(site)
+            people = list(ROSTERS[site][1:3])
+            RosterForm(self.site, self.ui.session, site).apply(self.ui, people, save=True)
+            RosterForm(self.site, self.ui.session, site).apply(self.ui, people, save=False, weekday=0)
+        data = self.planner.snapshot()
+        line = capacity_lines(self.planner, data)[2]
+        self.assertIn("All dated requests would fit.", line)
+        self.assertIn("Same visits · 30 minutes less driving across both routes (95 to 65).", line)
+        self.assertIn("Willow Court → Oak Terrace", line)
+        self.assertEqual(len(self.planner.weekly_requests()), 18)
+        self.assertFalse(self.planner.history())
+        self.assertNotIn("less driving across both routes", self.ui.render())
+
+    def test_savings_must_retain_each_visit_and_improve_on_both_routes_combined(self):
+        data = self.planner.snapshot()
+        day = WEEK + timedelta(days=7)
+        visits = [Visit(f"{site}-{i}", site, 15) for site in ("N1", "N2", "S1") for i in (2, 3)]
+        first = route_for_day(data, day, visits)
+        second = overflow_route(data, day, visits, first, {})
+        _, a, b = better_split(data, day, visits, {}, 6, baseline=(first, second))
+        self.assertEqual(set(a.scheduled + b.scheduled), {v.id for v in visits})
+        self.assertIsNone(better_split(data, day, visits, {}, 6, baseline=(a, b)))
+        different = [*visits[:-1], Visit("S1-4", "S1", 15)]
+        self.assertIsNone(better_split(data, day, different, {}, 6, baseline=(first, second)))
+
     def test_flexible_site_split_keeps_coverage_at_restricted_site(self):
         for site in ROSTERS:
             self.submit(site)

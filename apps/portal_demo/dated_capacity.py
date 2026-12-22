@@ -320,7 +320,7 @@ def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_
                      f"{plan.remaining_minutes} free." + stop_times(plan, data.travel))
         remaining = [v for v in remaining if v.id not in plan.scheduled]
     if remaining:
-        lines.append("Still pending · " + ", ".join(v.id for v in remaining) + ".")
+        lines.append("Still pending · " + ", ".join(sorted(v.id for v in remaining)) + ".")
     return FridayPlan(frozenset(v.id for v in remaining), driving, " ".join(lines) + comparison)
 
 

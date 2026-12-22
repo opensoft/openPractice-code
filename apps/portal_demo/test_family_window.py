@@ -25,6 +25,60 @@ class FamilyWindowTests(TestCase):
         page = json.loads(self.ui.render())
         return next(a["key"] for section in page["sections"] for a in section["actions"] if a["label"] == label)
 
+    def test_expand_rechecks_the_whole_range_and_can_book_the_last_block(self):
+        refs = ["nia", "eli"]
+        for label in ("Wed, Jan 6", "Through Fri, Jan 8", "Move Eli before Nia"):
+            self.ui.act(self.action(label), refs)
+        self.assertEqual(len(self.ui.offers), 10)
+        self.ui.act(self.action("Show more appointments"), refs)
+        self.assertEqual(len(self.ui.offers), 12)
+        self.assertNotIn("Show more appointments", self.ui.render())
+        page = json.loads(self.ui.render())
+        keys = [a["key"] for s in page["sections"] for a in s["actions"] if a["label"] == "Confirm appointments"]
+        self.ui.act(keys[-1], [])
+        rows = self.db.appointments(self.ui.session)
+        self.assertEqual([r["patient"] for r in rows], ["eli", "nia"])
+        self.assertEqual(rows[0]["starts"], int(DAYS[-1].replace(hour=14, minute=50).timestamp()))
+        self.assertEqual(rows[0]["ends"], rows[1]["starts"])
+
+    def test_expand_reruns_availability_and_drops_taken_slots(self):
+        refs = ["nia"]
+        self.ui.find(refs)
+        key = self.action("Show more appointments")
+        self.db.verify()
+        other = FlutterPortal(self.db)
+        other.sign_in("lea")
+        family = ["lea", "jo", "finn", "liv"]
+        other.register(family)
+        for step in ("match", "approve"):
+            self.db.simulate_review("lea", step, family)
+        other.family()
+        other.find(family)
+        other.confirm(other.offers[0], "competing-block")
+        self.assertFalse(self.db.appointments(self.ui.session))
+        self.ui.act(key, refs)
+        self.assertEqual(len(self.ui.offers), 20)
+        self.assertEqual(self.ui.offers[0].clinician, "Dr. Lake")
+        self.ui.act(self.action("Show more appointments"), refs)
+        self.assertEqual(len(self.ui.offers), 21)
+        self.assertEqual(len({o.starts for o in self.ui.offers}), 21)
+        self.ui.act(self.action("Afternoon"), refs)
+        self.assertEqual(len(self.ui.offers), 10)
+
+    def test_expand_rejects_changed_selection_and_revocation(self):
+        refs = ["nia", "eli"]
+        self.ui.find(refs)
+        self.ui.act(self.action("Show more appointments"), ["nia"])
+        self.assertFalse(self.ui.offers)
+        self.assertEqual(self.ui.focus, {"nia"})
+        self.ui.find(refs)
+        key = self.action("Show more appointments")
+        self.db.simulate_revocation("maya", self.db.login("maya"), schedulable(self.ui.session)["eli"])
+        with self.assertRaises(Held):
+            self.ui.act(key, refs)
+        self.assertFalse(self.ui.offers)
+        self.assertFalse(self.db.appointments(self.ui.session))
+
     def test_inclusive_range_preserves_order_period_and_provider(self):
         for label in ("Afternoon", "Dr. Lake", "Wed, Jan 6", "Move Eli before Nia", "Through Fri, Jan 8"):
             self.ui.act(self.action(label), self.members)

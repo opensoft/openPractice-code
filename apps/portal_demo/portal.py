@@ -13,6 +13,7 @@ from weekly_requests import PENDING
 
 BILLING_STATUS = "Billing is unavailable in this demo. Balances and payments are disabled."
 SCHEDULE_FAMILY = "Schedule family"
+OFFER_BATCH = 10
 VIEW_ONLY = "Simulate view-only approval"
 ACCESS_REVIEW = "Review family access"
 ACCESS_NOTE = ("Demo only. Act as the practice reviewer to end one person’s access through this login. "
@@ -51,6 +52,7 @@ class PortalUI:
         self.who = self.session = None
         self.actions = {}
         self.offers = ()
+        self.has_more = False
         self.focus = None
         self.visit_order = ()
         self.message = ""
@@ -288,12 +290,15 @@ class PortalUI:
         if not self.offers:
             return
         choices = self.offers[0].choices
+        if self.has_more:
+            limit = len(self.offers) + OFFER_BATCH
+            yield "Show more appointments", lambda refs: self.more(refs, choices, limit)
         for index, (before, after) in enumerate(zip(choices, choices[1:])):
             if duration(before.patient) == duration(after.patient):
                 label = f"Move {NAMES[after.patient]} before {NAMES[before.patient]}"
                 yield label, lambda refs, i=index: self.reorder(refs, choices, i)
 
-    def reorder(self, refs, choices, index):
+    def _current_order(self, refs, choices):
         self.offers = ()
         patients = schedulable(self.session)
         require(all(c.patient in patients and patients[c.patient].id == c.grant for c in choices))
@@ -301,18 +306,31 @@ class PortalUI:
         require(len(set(refs)) == len(refs) and set(refs) <= set(patients))
         if set(order) != set(refs):
             self.focus = set(refs)
-            self.message = "Find appointments for the new selection before changing the order."
+            self.message = "Find appointments for the new selection first."
             self.visit_order = ()
             return
-        order[index], order[index + 1] = order[index + 1], order[index]
-        self.find(refs, order=tuple(order))
+        return order
 
-    def find(self, refs, *, filters=None, order=None):
+    def more(self, refs, choices, limit):
+        if self._current_order(refs, choices):
+            self.find(refs, limit=limit)
+
+    def reorder(self, refs, choices, index):
+        order = self._current_order(refs, choices)
+        if order:
+            order[index], order[index + 1] = order[index + 1], order[index]
+            self.find(refs, order=tuple(order))
+
+    def find(self, refs, *, filters=None, order=None, limit=OFFER_BATCH):
         filters = filters or self.filters
         self.offers = ()
         if order is None and self.visit_order and set(self.visit_order) == set(refs):
             order = self.visit_order
-        self.active, self.offers = self.db.search(self.who, self.session, refs, filters=filters, order=order)
+        # One extra result tells us when to offer another batch. Repeat the live search each time.
+        self.active, results = self.db.search(self.who, self.session, refs, filters=filters, order=order,
+                                              limit=min(limit + 1, 100))
+        self.offers = results[:limit]
+        self.has_more = len(results) > limit
         self.visit_order = order or ()
         self.focus = set(refs)
         self.filters = filters

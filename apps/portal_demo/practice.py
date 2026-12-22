@@ -317,7 +317,7 @@ class Practice:
             require(connected(session._accounts(NOW)).get(grant.subject) == grant)
             ACCESS.revoke(api, "reviewer", grant.id)
 
-    def search(self, who, session, refs, *, filters=FamilyFilter(), order=None):
+    def search(self, who, session, refs, *, filters=FamilyFilter(), order=None, limit=10):
         require(type(filters) is FamilyFilter)
         patients = schedulable(session)
         refs = selected(refs, patients)
@@ -327,7 +327,7 @@ class Practice:
         active = session.switch(patients[refs[0]].id)
         visits = tuple(Visit(ref, duration(ref)) for ref in refs)
         offers = self.booking.search(self.command, self.principal(who), session, active, visits,
-                                     window=filters.window())
+                                     window=filters.window(), limit=limit)
         return active, offers
 
     def upcoming(self, session, selection, grant):

@@ -315,22 +315,35 @@ class SiteLinkJournal:
             active.add(target_key)
         return active
 
-    def recovery_reference(self, patient_id, actor):
+    def recovery_reference(self, patient_id, actor, *, include_rejection=False):
         """Recover only a signed decision in the current pair, office and patient."""
         self._guard()
         row = self._latest_row(patient_id)
         _check(row is not None)
         _check(row.get("signer") == self._index("signer", asdict(actor))
-               and row["actor"] == actor.roster_id and row["state"] != "revision_rejected")
+               and row["actor"] == actor.roster_id)
+        _check(include_rejection or row["state"] != "revision_rejected")
         # Older approvals did not preserve the original comparison target.
         # Never substitute a caller-supplied or currently displayed chart.
         _check("subject" in row and (row["mode"] != "link_existing" or "ehr_patient" in row["subject"]))
         return row
 
-    def current_approval(self, approval, actor):
-        current = self.recovery_reference(approval["patient"], actor)
+    def current_approval(self, approval, actor, *, include_rejection=False):
+        current = self.recovery_reference(approval["patient"], actor, include_rejection=include_rejection)
         _check(current["link_id"] == approval["link_id"] and current["binding"] == approval["binding"])
         return current
+
+    def recover_rejection(self, approval, actor):
+        """A late proof cannot retire another request or replace a receipt."""
+        current = self.current_approval(approval, actor, include_rejection=True)
+        _check(current["mode"] == "link_existing" and current["message_id"] == approval["message_id"])
+        if current["state"] == "revoked":
+            return self.receipt(current["link_id"])
+        if current["state"] == "pending":
+            self.reject_revision(current["link_id"])
+        else:
+            _check(current["state"] == "revision_rejected")
+        return {"status": "revision_rejected"}
 
     def reconcile(self, approval, actor, reply, state, comparison):
         current = self.current_approval(approval, actor)

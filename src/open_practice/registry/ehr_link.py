@@ -189,6 +189,10 @@ class PatientLinks:
         patient_id = selection["patient_id"]
         target = selection.get("ehr_patient_id")
         if linked is None:
+            # Refuse a known out-of-scope creation before saving a durable approval.
+            allowed = getattr(self.peer, "can_create", None)
+            if not target and allowed is not None and not allowed(patient_id):
+                raise ApiFault(409, "action_held")
             chart = call_peer(self.peer.demographics, patient_id, target) if target else None
         else:
             lookup = getattr(self.peer, "linked_demographics", None)
@@ -307,15 +311,19 @@ class PatientLinks:
         self._verify_comparison(actor, ticket["selection"]["patient_id"])
         return snapshot, version, chart
 
+    @staticmethod
+    def _require_rejection(rejection, request, existing):
+        # A timeout, missing reply or generic 409 never proves a terminal
+        # no-write. Only an existing chart has a revision precondition.
+        if (not existing or rejection.link_id != request["link_id"]
+                or rejection.message_id != request["message_id"]):
+            raise EhrRefusal() from None
+
     def _exchange(self, sent, chart):
         try:
             return call_peer(self.peer.exchange, deepcopy(sent), if_match=chart["revision"] if chart else None)
         except RevisionRejected as rejection:
-            # A timeout, an uncorrelated error or an arbitrary 409 cannot clear
-            # the reservation. The adapter must guarantee a terminal no-write.
-            if (not chart or rejection.link_id != sent["link_id"]
-                    or rejection.message_id != sent["message_id"]):
-                raise EhrRefusal() from None
+            self._require_rejection(rejection, sent, chart is not None)
             self._admit(sent["subject"]["openpractice_patient"]["value"])
             with self.journal.transaction():
                 self.journal.reject_revision(sent["link_id"])
@@ -355,7 +363,7 @@ class PatientLinks:
 
     def _replay_result(self, approval):
         # Transport readback only. No replacement link.request, snapshot or new
-        # protocol message. The channel must replay the original link.result.
+        # protocol message. Replay only the original result or proved rejection.
         lookup = getattr(self.peer, "read_result", None)
         if not callable(lookup):
             raise EhrRefusal()
@@ -416,12 +424,24 @@ class PatientLinks:
             self._verify_retry(actor, patient_id)
             if self.journal.latest_attempt(self.route, patient_id) is None:
                 return {"status": "no_request"}
-            approval = self.journal.recovery_reference(patient_id, actor)
+            approval = self.journal.recovery_reference(patient_id, actor, include_rejection=True)
+            # Only a correlated terminal no-write can release selection after
+            # a lost rejection. Preserve the refusal and never send it again.
+            if approval["state"] == "revision_rejected":
+                return {"status": "revision_rejected"}
 
         reply = state = None
         if approval["state"] == "pending":
             self._before_replay(approval)
-            reply = deepcopy(self._replay_result(approval))
+            try:
+                result = self._replay_result(approval)
+            except RevisionRejected as rejection:
+                self._require_rejection(rejection, approval, approval["mode"] == "link_existing")
+                self._recovery_admission(actor, patient_id)
+                with self.journal.transaction():
+                    self._verify_retry(actor, patient_id)
+                    return self.journal.recover_rejection(approval, actor)
+            reply = deepcopy(result)
             self._recovery_admission(actor, patient_id)
             if reply is not None:
                 state = _correlated_result(validator, self.route, approval, approval["version"], reply)

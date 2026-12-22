@@ -6,6 +6,7 @@ import '../registry_api.dart';
 import '../reviews/duplicate_retirement.dart';
 import 'identity_label.dart';
 import 'ehr_corrections.dart';
+import 'ehr_link.dart';
 import 'lifecycle.dart';
 import 'portal_invitation.dart';
 import 'communication_editor.dart';
@@ -1633,6 +1634,24 @@ class _PatientRecordState extends State<PatientRecord> {
     ];
     return [
       _heading(patientName(patient)),
+      // Keep unresolved confirmations mounted but inaccessible in dated views.
+      if ((asOf != null && patient['office_id'] is String) ||
+          (_can('ehr_link') && patient['active'] == true))
+        Visibility(
+          key: const ValueKey('patient-ehr-link'),
+          visible: editable && asOf == null,
+          maintainState: true,
+          child: EhrLink(
+            api: widget.api,
+            allowCreate: _can('ehr_create'),
+            patientId: widget.patientId,
+            scope: (
+              practice: widget.practiceId,
+              office: patient['office_id'] as String,
+            ),
+            onAccessLost: endLinkSession,
+          ),
+        ),
       if (widget.api.portalInvitations &&
           asOf == null &&
           patient['active'] == true)

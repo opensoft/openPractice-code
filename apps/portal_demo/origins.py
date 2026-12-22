@@ -29,14 +29,37 @@ def _compare(block, plan, data, travel):
     return choices
 
 
+def home_allowed(planner, data):
+    return (planner.check("review") and planner.check("schedule")
+            and (STAFF, PROVIDER) in planner.practice.home_permissions
+            and data.first.provider == data.second.provider == PROVIDER)
+
+
+def dated_option(data, office, fit):
+    """Compare independent endpoints while retaining every visit in the office route."""
+    travel = {**data.travel, **_HOME}
+    keep = set(office.scheduled) if office else set()
+    options = []
+    for start, end in product(_LABEL, repeat=2):
+        if start == end == "office":
+            continue
+        block = replace(data.first, start=start, end=end)
+        plan = fit(replace(data, first=block, travel=travel))
+        if not plan or not keep.issubset(plan.scheduled):
+            continue
+        gained = len(plan.scheduled) - len(keep)
+        if gained or (office and plan.drive_minutes < office.drive_minutes):
+            rank = -gained, plan.drive_minutes, (start, end).count("home")
+            options.append((rank, start, end, plan))
+    if not options:
+        return None
+    _, start, end, plan = min(options, key=lambda choice: choice[0])
+    return _LABEL[start], _LABEL[end], plan
+
+
 def alternatives(planner, data, result):
     """Render transient staff-only choices separately from the decision being saved."""
-    def allowed():
-        return (planner.check("review") and planner.check("schedule")
-                and (STAFF, PROVIDER) in planner.practice.home_permissions
-                and data.first.provider == data.second.provider == PROVIDER)
-
-    if not allowed():
+    if not home_allowed(planner, data):
         return ()
     travel = {**data.travel, **_HOME}
     cards = []
@@ -50,4 +73,4 @@ def alternatives(planner, data, result):
                          f"{len(candidate.pending)} waiting · {candidate.remaining_minutes} min free")
         if len(choices) > 1:
             cards.append((day + " travel options", lines))
-    return tuple(cards) if allowed() else ()
+    return tuple(cards) if home_allowed(planner, data) else ()

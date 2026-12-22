@@ -2,12 +2,13 @@ from dataclasses import replace
 from datetime import timedelta
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
 from portal_model import FlutterPortal
-from practice import PRACTICE, ROSTERS, Practice, select_role
+from practice import NOW, PRACTICE, ROSTERS, Practice, select_role
 from rounds import Planner, RosterForm, WEEK, demand
 
 
@@ -25,6 +26,55 @@ class DatedCapacityTests(TestCase):
         self.ui.facility(site)
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=True)
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=False, weekday=weekday)
+
+    def test_primary_home_comparison_uses_the_date_budget_and_leaves_the_plan_alone(self):
+        self.submit("N1", weekday=2)
+        data = self.planner.snapshot()
+        lines = capacity_lines(self.planner, data)
+        self.assertIn("Start from Provider home · Finish at Provider home", lines[2])
+        self.assertIn("3 of 3 dated visits fit · 15 min driving · 40 min free", lines[2])
+        self.assertIn("30 driving", lines[2])
+        self.assertNotIn("Provider home", self.ui.render())
+        self.assertFalse(self.planner.history())
+        self.assertEqual(len(self.planner.weekly_requests()), 9)
+        self.site.home_permissions.clear()
+        self.assertNotIn("Provider home", str(capacity_lines(self.planner, data)))
+
+    def test_omit_unchanged_south_travel_and_recheck_permission_at_delivery(self):
+        self.submit("S1")
+        data = self.planner.snapshot()
+        self.assertNotIn("Provider home", capacity_lines(self.planner, data)[2])
+        self.submit("N1", weekday=2)
+        data = self.planner.snapshot()
+
+        def revoke(*_):
+            self.site.home_permissions.clear()
+            return None
+
+        with patch("dated_capacity.dated_option", side_effect=revoke), self.assertRaises(Held):
+            capacity_lines(self.planner, data)
+
+    def test_shorter_drive_can_meet_discharge_without_losing_an_office_visit(self):
+        self.submit("N1")
+        period = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ["N1-2"])["N1-2"]
+        self.site.roster.discharge("early", period, at=NOW + timedelta(days=7, hours=1, minutes=26))
+        line = capacity_lines(self.planner, self.planner.snapshot())[2]
+        self.assertIn("Check service dates · N1-2", line)
+        self.assertIn("3 of 3 dated visits fit · 15 min driving", line)
+
+    def test_home_can_rescue_a_single_visit_when_the_office_route_misses_discharge(self):
+        self.ui.facility("N1")
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N1")
+            form.apply(self.ui, ["N1-2"], save=save, weekday=None if save else 0)
+        period = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ["N1-2"])["N1-2"]
+        self.site.roster.discharge("short", period, at=NOW + timedelta(days=7, hours=1, minutes=26))
+        data = self.planner.snapshot()
+        line = capacity_lines(self.planner, data)[2]
+        self.assertIn("No feasible primary route", line)
+        self.assertIn("1 of 1 dated visits fit · 15 min driving · 130 min free", line)
+        self.site.home_permissions.clear()
+        self.assertNotIn("Provider home", capacity_lines(self.planner, data)[2])
 
     def test_one_daily_budget_across_four_sites_and_current_monday_protected(self):
         initial = demand(self.site)

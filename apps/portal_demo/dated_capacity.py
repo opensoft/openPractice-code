@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations
 
 from friday import shifts
+from origins import dated_option, home_allowed
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
 from rounds import WEEK
@@ -171,7 +172,22 @@ def _overflow_summary(data, day, visits, primary, deadlines):
     return text + _flexible_summary(data, day, visits, deadlines, len(visits) - len(pending))
 
 
-def _describe(data, day, visits, deadlines):
+def _travel_option(data, day, visits, deadlines, plan):
+    option = dated_option(_shift(data, day), plan,
+                          lambda shifted: _fit_route(shifted, day, visits, deadlines))
+    if not option:
+        return ""
+    start, end, candidate = option
+    stops = " → ".join(SITES[s] for s in candidate.order)
+    fitted = sum(visit.id in candidate.scheduled for visit in visits)
+    if not fitted:
+        return ""
+    return (f" Separate one-clinician option for {data.first.provider} · Start from {start} · Finish at {end} · "
+            f"{stops} · {fitted} of {len(visits)} dated visits fit · "
+            f"{candidate.drive_minutes} min driving · {candidate.remaining_minutes} min free.")
+
+
+def _describe(data, day, visits, deadlines, *, compare_home=False):
     total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
     if day.weekday() == 2:
@@ -179,10 +195,11 @@ def _describe(data, day, visits, deadlines):
     elif day.weekday() != 0:
         return f"{label} · All pending on-demand confirmation."
     plan = route_for_day(data, day, visits, deadlines)
+    comparison = _travel_option(data, day, visits, deadlines, plan) if compare_home else ""
     if not plan:
-        warning = (f"{label} · No feasible primary route. Check existing work, travel, eligibility and service dates. "
+        warning = (f"{label} · No feasible primary route from the office. Check travel and service dates. "
                    "The second shift covers dated requests only.")
-        return warning + _overflow_summary(data, day, visits, None, deadlines)
+        return warning + _overflow_summary(data, day, visits, None, deadlines) + comparison
     requested = {v.id for v in visits}
     fitted = [ref for ref in plan.scheduled if ref in requested]
     restricted = [ref for ref in deadlines if ref not in fitted]
@@ -195,7 +212,7 @@ def _describe(data, day, visits, deadlines):
         summary += " Dated visits that fit · " + ", ".join(fitted) + "."
     if restricted:
         summary += " Check service dates · " + ", ".join(restricted) + "."
-    return summary + _overflow_summary(data, day, visits, plan, deadlines)
+    return summary + _overflow_summary(data, day, visits, plan, deadlines) + comparison
 
 
 def _friday_route(data, shift, visits, deadlines):
@@ -267,13 +284,15 @@ def capacity_lines(planner, data):
             deadlines[row.day][row.resident] = (period.end - start) // timedelta(minutes=1)
         by_day[row.day].append(estimates[site, row.resident])
     coverage = _coverage(planner)
+    compare_home = home_allowed(planner, data)
     lines = []
     for day, visits in sorted(by_day.items()):
         active = [s for s in coverage.get(day, ()) if s.minutes]
         if active:
             lines.append(_confirmed_friday(data, active, visits, deadlines[day]))
         else:
-            lines.append(_describe(data, day, visits, deadlines[day]))
+            lines.append(_describe(data, day, visits, deadlines[day], compare_home=compare_home))
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
+    require(not compare_home or home_allowed(planner, data))
     return [NOTE, *lines]

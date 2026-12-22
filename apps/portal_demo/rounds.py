@@ -14,7 +14,7 @@ from open_practice.round_queue import QueueVisit, Slot
 from open_practice.rounds_session import RoundsSession, Visit as RoundVisit
 from open_practice.rounds_simulator import Block, Visit
 
-from weekly_requests import weekly_pattern
+from weekly_requests import TWICE_WEEKLY, weekly_pattern
 from practice import NOW, PRACTICE, ROSTERS, SITES, require, select_role, selected
 
 STAFF = "planner"
@@ -216,6 +216,9 @@ class RosterForm:
                        lambda refs, t=dates[0]: self.apply(ui, refs, save=False, weekday=t.weekday(), single_date=t))
             if allowed.issuperset(dates):
                 yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
+        if allowed.issuperset(weekly_pattern(WEEK, TWICE_WEEKLY).dates()):
+            yield ("Request Mondays and Wednesdays for 3 weeks",
+                   lambda refs: self.apply(ui, refs, save=False, weekday=TWICE_WEEKLY))
 
     def apply(self, ui, refs, *, save, weekday=None, single_date=None):
         require(single_date is None or (weekday is not None and not save))
@@ -239,6 +242,8 @@ class RosterForm:
                 require(self.draft.residents and not save)
                 self.queue.submit_weekly(*args, self.draft, weekday, expected, single_date=single_date)
                 label = "Weekly requests" if single_date is None else f"Requests for {single_date:%b %d}"
+                if weekday == TWICE_WEEKLY:
+                    label = f"{6 * len(people)} requests over three weeks"
                 ui.message = f"{label} sent for practice review. No time is reserved."
                 return
             if self.draft.residents:

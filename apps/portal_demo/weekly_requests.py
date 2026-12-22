@@ -13,9 +13,12 @@ from open_practice.recurring_rounds import Pattern
 
 PENDING = "Dated requests awaiting review"
 ROUND_DAYS = (0, 2, 4)
+TWICE_WEEKLY = "monday-wednesday"
 
 
 def weekly_pattern(today, weekday):
+    if weekday == TWICE_WEEKLY:
+        return Pattern(today, (0, 2), count=6, min_days=2)
     require(type(weekday) is int and weekday in ROUND_DAYS)
     return Pattern(today, (weekday,), count=3)
 
@@ -204,7 +207,7 @@ class DemoRequests(FacilityRequests):
         now = self.roster._clock()
         dates = weekly_pattern(now.date(), weekday).dates()
         if single_date is not None:
-            require(type(single_date) is date and single_date == dates[0])
+            require(weekday != TWICE_WEEKLY and type(single_date) is date and single_date == dates[0])
             dates = (single_date,)
         require(datetime.combine(dates[0], time(9), timezone.utc) >= now)
         entries = []

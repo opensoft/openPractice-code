@@ -16,9 +16,9 @@ from open_practice.patient_portal.accounts import Member, PortalAccounts
 from open_practice.patient_portal.family_intake import Answers, family_forms
 from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.registry_family_access import FamilyAccess
-from open_practice.patient_portal.registry_family_booking import FamilyBooking, SearchWindow
+from open_practice.patient_portal.registry_family_booking import FamilyBooking, SearchWindow, _chains, _day
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
-from open_practice.patient_portal.workflows import Portal, SCHEMA, require
+from open_practice.patient_portal.workflows import Held, Portal, SCHEMA, current_reservation, require
 
 NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
 PRACTICE = "Cedar Grove"
@@ -347,6 +347,8 @@ class Practice:
     def cancellable(row):
         # Only future fixture appointments with no review requirement allow immediate cancellation.
         return (row["eligible"] and row["enabled"] and row["review"] == 0
+                and all(type(row[k]) is int for k in ("starts", "ends", "cutoff"))
+                and row["ends"] > row["starts"] and (row["ends"] - row["starts"]) % 60 == 0
                 and row["starts"] > clock() and row["cutoff"] > clock())
 
     def move_options(self, who, session, selection, grant, row, *, target=None, key=None):
@@ -374,6 +376,92 @@ class Practice:
             require(session.require(selection, "schedule") == grant)
         require(session.require(selection, "schedule") == grant)
         return choices
+
+    def family_groups(self, who, session, selection, grant, rows):
+        """Read the actor's receipts once for the displayed visits. Recheck on each action."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor and session.require(selection, "schedule") == grant)
+            groups = self._groups(api, actor, session, selection, grant, rows)
+        require(session.require(selection, "schedule") == grant)
+        return groups
+
+    def _groups(self, api, actor, session, selection, grant, rows):
+        anchors = {r["thread"]: r for r in rows if self.cancellable(r)}
+        groups = {}
+        receipts = api.sql("SELECT visits FROM family_bookings WHERE practice=? AND actor=?", PRACTICE, actor)
+        for receipt in receipts:
+            threads = json.loads(receipt["visits"])
+            if len(threads) < 2:
+                continue
+            for thread in anchors.keys() & set(threads):
+                try:
+                    groups[thread] = self._booking_members(api, session, selection, grant, anchors[thread], threads)
+                except Held:
+                    # An invalid sibling slot must not prevent individual appointment management.
+                    require(session.require(selection, "schedule") == grant)
+        return groups
+
+    def _booking_members(self, api, session, selection, grant, anchor, threads):
+        subjects = [api.one("SELECT patient FROM visits WHERE id=?", key)["patient"] for key in threads]
+        if not set(subjects) <= schedulable(session).keys():
+            return ()
+        grants = session.require_patients(PRACTICE, subjects, "schedule", selection=selection)
+        members = tuple((g, api._visit(g.subject, key)) for g, key in zip(grants, threads))
+        if not any(g == grant and v["thread"] == anchor["thread"] and v["version"] == anchor["version"]
+                   and v["id"] == anchor["slot"] and v["revision"] == anchor["revision"] for g, v in members):
+            return ()
+        if any(v["state"] != "confirmed" or not self.cancellable(v) for _, v in members):
+            return ()
+        first = members[0][1]
+        if any(v["practice"] != PRACTICE or v["office"] != OFFICE or _day(v) != _day(first)
+               or v["clinician"] != first["clinician"] or v["location"] != first["location"]
+               for _, v in members):
+            return ()
+        if any(a["ends"] != b["starts"] for (_, a), (_, b) in zip(members, members[1:])):
+            return ()
+        return members
+
+    @staticmethod
+    def _replacements(api, members, patients):
+        visits = tuple(Visit(g.subject, (v["ends"] - v["starts"]) // 60) for g, v in members)
+        grants = tuple(g for g, _ in members)
+        for offer in _chains(api, visits, patients, grants, 100):
+            slots = tuple(api._published(p, choice.slot)[0] for p, choice in zip(patients, offer.choices))
+            if all(s["review"] == 0 and s["ends"] - s["starts"] == v["ends"] - v["starts"]
+                   for s, (_, v) in zip(slots, members)):
+                yield slots
+
+    def family_move(self, who, session, selection, grant, anchor, *, expected=None, target=None, key=None):
+        """Read the current group or move every reviewed visit in one owner transaction."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        require((target is None) == (key is None) and (target is None or expected))
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor and session.require(selection, "schedule") == grant)
+            groups = self._groups(api, actor, session, selection, grant, (anchor,))
+            members = groups.get(anchor["thread"])
+            if not members or (expected is not None and expected != members):
+                return (), ()
+            people = [api.patient(g.subject) for g, _ in members]
+            choices = () if expected is None else tuple(self._replacements(api, members, people))
+            if target is not None:
+                if target not in choices:
+                    return (), ()
+                for person, (_, old), new in zip(people, members, target):
+                    result = api._reserve(person, key, new["id"], old["thread"], old["version"],
+                                          actor, "", new["revision"])
+                    require(result == ("confirmed", old["thread"]))
+                # Check the full block before committing even if a write was silently ignored.
+                for (member, old), new in zip(members, target):
+                    moved = api._visit(member.subject, old["thread"])
+                    require(current_reservation(moved, new["id"], old["version"] + 1, new["revision"]))
+            subjects = [g.subject for g, _ in members]
+            grants = tuple(g for g, _ in members)
+            require(session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants)
+        require(session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants)
+        return members, choices
 
     def cancel_visit(self, who, session, selection, grant, row, key):
         """Retire one reviewed fixture appointment using the owner's transaction and audit."""

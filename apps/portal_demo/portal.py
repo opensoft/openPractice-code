@@ -59,6 +59,7 @@ class PortalUI:
         self.filters = FamilyFilter()
         self.screen = self.login_page
         self.site = "N1"
+        self.later_draft = None
 
     def form(self, label, callback, fields="", style=""):
         token = token_urlsafe(24)
@@ -85,6 +86,7 @@ class PortalUI:
         action(refs)
 
     def navigate(self, screen, message=""):
+        self.later_draft = None
         self.offers = ()
         self.focus = None
         self.visit_order = ()

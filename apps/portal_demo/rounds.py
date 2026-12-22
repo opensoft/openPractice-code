@@ -205,15 +205,33 @@ class RosterForm:
                 actions.extend(self.dated_choices(ui))
         return actions
 
+    def _date_view(self, ui, refs, later):
+        require(self.queue.draft(self.session, self.selection) == self.draft)
+        if set(refs) != set(self.draft.residents):
+            ui.message = "Save the changed selection before choosing dates."
+            return
+        ui.later_draft = self.draft.revision if later else None
+
+    def _single(self, ui, day):
+        return (f"Request only {day:%a %b %d}",
+                lambda refs: self.apply(ui, refs, save=False, weekday=day.weekday(), single_date=day))
+
     def dated_choices(self, ui):
         minutes = {ref: length for ref, length, _ in self.rows}
         allowed = self.queue.request_dates(self.session, self.selection, self.draft, minutes)
+        later = sorted(day for day in allowed if day >= WEEK + timedelta(days=7))
+        if later and ui.later_draft == self.draft.revision:
+            yield "First week and repeat options", lambda refs: self._date_view(ui, refs, False)
+            for day in later:
+                yield self._single(ui, day)
+            return
+        if later:
+            yield "Choose a later date", lambda refs: self._date_view(ui, refs, True)
         for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
                              (4, "Request 3 on-demand Fridays")):
             dates = weekly_pattern(WEEK, day).dates()
             if dates[0] in allowed:
-                yield (f"Request only {dates[0]:%a %b %d}",
-                       lambda refs, t=dates[0]: self.apply(ui, refs, save=False, weekday=t.weekday(), single_date=t))
+                yield self._single(ui, dates[0])
             if allowed.issuperset(dates):
                 yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
             spaced = weekly_pattern(WEEK, day, every_weeks=4).dates()

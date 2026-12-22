@@ -236,7 +236,8 @@ class DemoRequests(FacilityRequests):
         dates = weekly_pattern(now.date(), weekday, every_weeks=every_weeks).dates()
         if single_date is not None:
             require(every_weeks == 1)
-            require(weekday != TWICE_WEEKLY and type(single_date) is date and single_date == dates[0])
+            require(weekday != TWICE_WEEKLY and type(single_date) is date)
+            require(single_date in request_days(now.date(), weekday))
             dates = (single_date,)
         require(datetime.combine(dates[0], time(9), timezone.utc) >= now)
         entries = []

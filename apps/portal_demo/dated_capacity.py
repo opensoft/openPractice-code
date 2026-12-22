@@ -207,14 +207,37 @@ def _travel_option(data, day, visits, deadlines, plan):
             f"{candidate.drive_minutes} min driving · {candidate.remaining_minutes} min free.{timing}")
 
 
-def _describe(data, day, visits, deadlines, *, compare_home=False):
+def wednesday_option(data, monday, remaining, booked, departures):
+    """Compare one later office shift without displacing any Wednesday requests."""
+    day = monday + timedelta(days=2)
+    start = datetime.combine(day, time(9), timezone.utc)
+    keep = {v.id for v in booked}
+    eligible = data.second.eligible_sites & available_sites(data.second.provider, day)
+    extra = [v for v in remaining if v.id not in keep and v.site in eligible
+             and (departures[v.id] is None or departures[v.id] > start)]
+    if not extra or any(v.site not in eligible for v in booked):
+        return ""
+    limits = {v.id: (departures[v.id] - start) // timedelta(minutes=1)
+              for v in [*booked, *extra] if departures[v.id] is not None
+              and departures[v.id] < start + timedelta(minutes=data.second.minutes)}
+    plan = route_for_day(data, day, [*booked, *extra], limits)
+    if not plan or not keep.issubset(plan.scheduled):
+        return ""
+    gained = [v.id for v in extra if v.id in plan.scheduled]
+    if not gained:
+        return ""
+    return (f" Separate office option · Move from Monday to {day:%a %b %d} for review · {', '.join(gained)}. "
+            f"Wednesday keeps all {len(keep)} dated requests. {plan.drive_minutes} min driving · "
+            f"{plan.remaining_minutes} min free. No requests changed." + stop_times(plan, data.travel))
+
+
+def _describe(data, day, visits, deadlines, plan, *, compare_home=False):
     total = len(visits)
     label = f"{day:%a %b %d} · {total} requested"
     if day.weekday() == 2:
         label += f" · {data.second.minutes}-minute block"
     elif day.weekday() != 0:
         return f"{label} · All pending on-demand confirmation."
-    plan = route_for_day(data, day, visits, deadlines)
     comparison = _travel_option(data, day, visits, deadlines, plan) if compare_home else ""
     if not plan:
         warning = (f"{label} · No feasible primary route from the office. Check travel and service dates. "
@@ -311,6 +334,7 @@ def capacity_lines(planner, data):
         for visit in planner.practice.forecast(site, residents):
             estimates[site, visit.id] = visit
     by_day = defaultdict(list)
+    departures = {}
     deadlines = defaultdict(dict)
     for site, row, period in rows:
         start = datetime.combine(row.day, time(9), timezone.utc)
@@ -318,6 +342,7 @@ def capacity_lines(planner, data):
         end = start + timedelta(minutes=block.minutes)
         if period.end is not None and end > period.end:
             deadlines[row.day][row.resident] = (period.end - start) // timedelta(minutes=1)
+        departures[row.resident] = period.end
         by_day[row.day].append(estimates[site, row.resident])
     coverage = _coverage(planner)
     compare_home = home_allowed(planner, data)
@@ -327,7 +352,12 @@ def capacity_lines(planner, data):
         if active:
             lines.append(_confirmed_friday(data, active, visits, deadlines[day], compare_home=compare_home))
         else:
-            lines.append(_describe(data, day, visits, deadlines[day], compare_home=compare_home))
+            plan = None if day.weekday() == 4 else route_for_day(data, day, visits, deadlines[day])
+            line = _describe(data, day, visits, deadlines[day], plan, compare_home=compare_home)
+            if day.weekday() == 0 and plan:
+                remaining = [v for v in visits if v.id not in plan.scheduled]
+                line += wednesday_option(data, day, remaining, by_day.get(day + timedelta(days=2), ()), departures)
+            lines.append(line)
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
     require(not compare_home or home_allowed(planner, data))

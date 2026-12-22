@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day
+from dated_capacity import better_split, capacity_lines, overflow_route, route_for_day, wednesday_option
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
 from origins import stop_times
@@ -111,10 +111,34 @@ class DatedCapacityTests(TestCase):
         self.assertEqual(len(lines), 4)
         self.assertIn("12 requested · 4 fit · 8 pending", lines[1])
         self.assertIn("12 requested · 6 fit · 6 pending", lines[2])
+        self.assertIn("Move from Monday to Wed Jan 13 for review", lines[2])
+        self.assertNotIn("Move from Monday", self.ui.render())
+        staff = FlutterPortal(self.site)
+        staff.sign_in("maya")
+        staff.navigate(staff.planner)
+        self.assertIn("Move from Monday to Wed Jan 13 for review", staff.render())
         self.assertEqual(len(self.planner.weekly_requests()), 36)
         self.assertEqual(demand(self.site), initial)
         self.assertFalse(self.planner.history())
         self.assertNotIn("Capacity by requested date", self.ui.render())
+
+    def test_wednesday_preserves_requests_and_honors_travel_and_discharge(self):
+        data = self.planner.snapshot()
+        monday = WEEK + timedelta(days=7)
+        booked = [Visit("N1-2", "N1", 15)]
+        extra = Visit("N1-3", "N1", 15)
+        departures = {"N1-2": None, "N1-3": None}
+        option = wednesday_option(data, monday, [*booked, extra], booked, departures)
+        self.assertIn("Wed Jan 13 for review · N1-3.", option)
+        self.assertIn("30 min driving · 40 min free", option)
+        self.assertNotIn("N1-2", option)
+        self.assertFalse(wednesday_option(data, monday, booked, booked, departures))
+        self.assertFalse(wednesday_option(replace(data, travel={}), monday, [extra], booked, departures))
+        departures["N1-3"] = NOW + timedelta(days=9, hours=1, minutes=34)
+        self.assertFalse(wednesday_option(data, monday, [extra], booked, departures))
+        departures["N1-3"] += timedelta(minutes=1)
+        self.assertIn("N1-3", wednesday_option(data, monday, [extra], booked, departures))
+        self.assertFalse(wednesday_option(data, monday, [extra], [replace(booked[0], minutes=70)], departures))
 
     def test_independent_second_route_uses_only_eligible_overflow(self):
         for site in ROSTERS:

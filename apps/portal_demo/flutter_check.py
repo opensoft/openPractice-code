@@ -110,6 +110,7 @@ def verify(page, url):
     expect(page.get_by_text("Willow Court · 09:15–09:35 UTC · 1 visit", exact=False).first).to_be_visible()
     click(page, "Withdraw coverage · Jan 22 · Dr. Vale")
     click(page, "Confirm 120 min · Jan 22 · Dr. Choi")
+    expect(page.get_by_text("Willow Court · 09:06–09:26 UTC · 1 visit", exact=False).first).to_be_visible()
     shift = page.get_by_role("heading", name="Fri Jan 22 · 120 minutes confirmed · Dr. Choi", exact=True)
     expect(shift).to_be_visible()
     for i in range(3):

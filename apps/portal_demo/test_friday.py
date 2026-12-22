@@ -114,6 +114,28 @@ class FridayTests(TestCase):
         self.assertNotIn("Confirm 60 min · Jan 08 · Dr. Vale", str(list(choices(self.planner))))
         change(self.planner, current, 0)
 
+    def test_home_comparison_uses_only_the_confirmed_shift_and_keeps_office_counts(self):
+        self.assertNotIn("Provider home", str(self.summary()))
+        change(self.planner, Coverage(self.day), 60)
+        line = self.summary()[1]
+        self.assertIn("0 fit · 3 pending", line)
+        self.assertIn("Start from Provider home · Finish at Provider home", line)
+        self.assertIn("1 of 3 dated visits fit · 15 min driving · 10 min free", line)
+        self.assertIn("Finish 09:35 UTC", line)
+        self.assertEqual(len(self.planner.weekly_requests()), 9)
+        change(self.planner, shifts(self.planner)[self.day], 120)
+        self.assertIn("3 of 3 dated visits fit · 15 min driving · 40 min free", self.summary()[1])
+        with patch.dict("origins._HOME", {}, clear=True):
+            self.assertNotIn("Provider home", self.summary()[1])
+        self.site.home_permissions.clear()
+        self.assertNotIn("Provider home", self.summary()[1])
+
+    def test_no_private_comparison_for_relief_or_shared_friday(self):
+        change(self.planner, Coverage(self.day, provider=SECOND), 120)
+        self.assertNotIn("Provider home", self.summary()[1])
+        change(self.planner, Coverage(self.day), 120)
+        self.assertNotIn("Provider home", self.summary()[1])
+
     def test_unlisted_clinician_is_rejected(self):
         with self.assertRaises(Held):
             change(self.planner, Coverage(self.day, provider="Unknown"), 120)

@@ -249,6 +249,7 @@ def persisted(browser, url):
     click(page, "Confirm 120 min · Jan 08 · Dr. Choi")
     see(page, "Fri Jan 08 · 1 requested · 1 fit · 0 pending. Dr. Choi · 120 minutes confirmed")
     see(page, "Fri Jan 22 · 1 requested · All pending on-demand confirmation.")
+    see(page, "1 of 1 dated visits fit · 15 min driving")
     click(page, "Confirm 120 min · Jan 08 · Dr. Vale")
     see(page, "Dr. Vale · 120 minutes confirmed · No remaining requests.")
     click(page, "Withdraw coverage · Jan 08 · Dr. Choi")

@@ -235,19 +235,20 @@ def _describe(data, day, visits, deadlines, *, compare_home=False):
     return summary + _overflow_summary(data, day, visits, plan, deadlines) + comparison
 
 
-def _friday_route(data, shift, visits, deadlines):
+def _friday_inputs(data, shift, deadlines):
     sites = available_sites(shift.provider, shift.day)
     if shift.provider == data.first.provider:
         sites &= data.first.eligible_sites
     block = replace(data.first, provider=shift.provider, minutes=shift.minutes,
                     start="office", end="office", eligible_sites=sites)
     cutoffs = {ref: limit for ref, limit in deadlines.items() if limit < block.minutes}
-    return route_for_day(replace(data, first=block), shift.day, visits, cutoffs)
+    return replace(data, first=block), cutoffs
 
 
-def _friday_order(data, active, visits, deadlines, *, first_sites=None):
+def _friday_order(data, active, visits, deadlines, *, first_sites=None, compare_home=False):
     remaining = list(visits)
     driving = 0
+    comparison = ""
     lines = []
     for shift in active:
         label = f"{shift.provider} · {shift.minutes} minutes confirmed"
@@ -257,7 +258,10 @@ def _friday_order(data, active, visits, deadlines, *, first_sites=None):
         candidates = remaining
         if shift == active[0] and first_sites is not None:
             candidates = [v for v in remaining if v.site in first_sites]
-        plan = _friday_route(data, shift, candidates, deadlines)
+        inputs, cutoffs = _friday_inputs(data, shift, deadlines)
+        plan = route_for_day(inputs, shift.day, candidates, cutoffs)
+        if compare_home and len(active) == 1 and shift.provider == data.first.provider:
+            comparison = _travel_option(inputs, shift.day, candidates, cutoffs, plan)
         if not plan:
             lines.append(f"{label} · No visits fit.")
             continue
@@ -272,12 +276,13 @@ def _friday_order(data, active, visits, deadlines, *, first_sites=None):
         lines.append("Still pending · " + ", ".join(v.id for v in remaining) + ".")
     count = len(visits) - len(remaining)
     summary = f"{active[0].day:%a %b %d} · {len(visits)} requested · {count} fit · {len(remaining)} pending."
-    return (len(remaining), driving), " ".join([summary, *lines])
+    return (len(remaining), driving), " ".join([summary, *lines]) + comparison
 
 
-def _confirmed_friday(data, active, visits, deadlines):
+def _confirmed_friday(data, active, visits, deadlines, *, compare_home=False):
     # Keep both unrestricted orders first so a tie preserves the original preview.
-    candidates = [_friday_order(data, order, visits, deadlines) for order in permutations(active)]
+    candidates = [_friday_order(data, order, visits, deadlines, compare_home=compare_home)
+                  for order in permutations(active)]
     if len(active) == 2:
         sites = sorted({visit.site for visit in visits})
         # Try reserving a subset of sites for the first route. The second clinician
@@ -320,7 +325,7 @@ def capacity_lines(planner, data):
     for day, visits in sorted(by_day.items()):
         active = [s for s in coverage.get(day, ()) if s.minutes]
         if active:
-            lines.append(_confirmed_friday(data, active, visits, deadlines[day]))
+            lines.append(_confirmed_friday(data, active, visits, deadlines[day], compare_home=compare_home))
         else:
             lines.append(_describe(data, day, visits, deadlines[day], compare_home=compare_home))
     require(coverage == _coverage(planner))

@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations, product
 from typing import NamedTuple
 
-from friday import OPTIONS, record_shift, shifts
+from friday import OPTIONS, record_shift, shifts, verify_coverage
 from origins import dated_option, home_allowed, stop_times
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
@@ -378,11 +378,12 @@ class FridayProposal:
             current = []
             capacity_lines(planner, planner.snapshot(), proposals=current)
             require(self in current)
-            original = {shift.provider: shift for shift in self.coverage}
+            expected = {shift.provider: shift for shift in self.coverage}
             for shift in self.active:
-                previous = original[shift.provider]
+                previous = expected[shift.provider]
                 if shift.minutes != previous.minutes:
-                    record_shift(db, planner, previous, shift.minutes)
+                    expected[shift.provider] = record_shift(db, planner, previous, shift.minutes)
+            verify_coverage(db, planner, expected.values())
 
 
 def staffing_option(data, coverage, visits, deadlines, pending, *, proposals=None, demand=()):

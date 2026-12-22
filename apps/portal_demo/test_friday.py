@@ -96,6 +96,17 @@ class FridayTests(TestCase):
         self.assertEqual(shifts(self.planner)[self.day].minutes, 0)
         self.assertEqual(shifts(self.planner, SECOND)[self.day].minutes, 0)
 
+    def test_later_write_corrupting_first_shift_rolls_back_both(self):
+        choice = self.two_provider_suggestion()
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER alter_first AFTER INSERT ON friday_coverage "
+                       "WHEN NEW.provider='Dr. Vale' BEGIN "
+                       "UPDATE friday_coverage SET minutes=0 WHERE provider='Dr. Choi'; END")
+        with self.assertRaises(Held):
+            choice.confirm(self.planner)
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM friday_coverage").fetchone()[0], 0)
+
     def test_confirmation_rechecks_changed_coverage_and_requests(self):
         original = self.suggestion()
         change(self.planner, Coverage(self.day), 60)

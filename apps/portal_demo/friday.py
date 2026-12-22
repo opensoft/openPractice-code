@@ -72,8 +72,15 @@ def record_shift(db, planner, expected, minutes):
                        (PRACTICE, expected.provider, expected.day.isoformat(), minutes,
                         planner.session._actor, NOW.isoformat()))
     require(saved.rowcount == 1)
-    require(_latest(db, expected.provider)[expected.day] ==
-            Coverage(expected.day, minutes, saved.lastrowid, expected.provider))
+    current = Coverage(expected.day, minutes, saved.lastrowid, expected.provider)
+    verify_coverage(db, planner, (current,))
+    return current
+
+
+def verify_coverage(db, planner, expected):
+    """Check the complete decision after the last provider write, before commit."""
+    for shift in expected:
+        require(_latest(db, shift.provider)[shift.day] == shift)
     _authorize(planner)
 
 

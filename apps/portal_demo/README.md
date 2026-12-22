@@ -28,6 +28,8 @@ In **My Accounts**, choose **Visits for** a family member with scheduling permis
 
 On a facility roster select one or more available residents, then choose **Save draft**. Review the Monday, Wednesday and Friday examples. **Submit saved draft** sends one undated request per resident. To request a single visit on the first Monday, Wednesday or Friday, choose **Request only** with that date. Only that date needs to be within the admission and coordinator’s access period. Each request awaits review and can be moved or withdrawn independently. **Request 3 Mondays**, **Request 3 Wednesdays** and **Request 3 on-demand Fridays** send all three dates for each resident to practice review, including visits that exceed the example window.
 
+**Request Mondays and Wednesdays for 3 weeks** sends six dated requests per resident together. This option requires service and coordinator access on every date. The practice reviews any overflow. Moving or withdrawing one visit keeps the others in place.
+
 Choose **Move** to switch a pending visit between Monday, Wednesday and Friday in the same week. Only that resident and date change. Friday always needs practice confirmation. Neither option reserves a slot. The request retains its original submitted minutes and the practice can still compare current estimates.
 
 To remove one pending visit, choose **Withdraw** for that resident and date. The other visits stay in the queue. Withdrawing the last pending date makes the resident selectable again. The demo keeps the original request and withdrawal together in its local history.

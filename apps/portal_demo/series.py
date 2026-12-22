@@ -11,8 +11,8 @@ SUMMARY = ("Compare three Mondays, Wednesdays or on-demand Fridays for the saved
            "These examples use 30 patient minutes after travel and setup. "
            "They assume unconfirmed Fridays and do not show actual staff coverage. "
            "Choose Request only for one date or Submit saved draft for undated visits. "
-           "A weekly request sends all three dates "
-           "for practice review, including those without capacity. No time is reserved.")
+           "Choose one weekday for three dates or Monday and Wednesday for six dates per resident. "
+           "The practice reviews every requested date, including overflow. No time is reserved.")
 
 
 def _alternative(form, weekday):

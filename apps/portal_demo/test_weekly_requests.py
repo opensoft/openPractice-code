@@ -10,7 +10,7 @@ from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
 from series import weekly_preview
-from weekly_requests import PENDING
+from weekly_requests import PENDING, TWICE_WEEKLY
 
 
 class WeeklyRequestTests(TestCase):
@@ -27,6 +27,49 @@ class WeeklyRequestTests(TestCase):
 
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
+
+    def test_twice_weekly_includes_overflow_and_preserves_the_other_occurrences(self):
+        before = demand(self.practice)
+        dict(self.form().choices(self.ui))["Request Mondays and Wednesdays for 3 weeks"](self.refs)
+        self.assertIn("18 requests over three weeks", self.ui.message)
+        restored = Practice(self.path)
+        user = FlutterPortal(restored)
+        user.sign_in("maya")
+        user.facility("N1")
+        form = RosterForm(restored, user.session, "N1")
+        expected = {(ref, day) for ref in self.refs for day in (4, 6, 11, 13, 18, 20)}
+        self.assertEqual({(r.resident, r.day.day) for r in form.weekly}, expected)
+        self.assertEqual(len(form.weekly), 18)
+        self.assertEqual(sum(r.minutes for r in form.weekly), 270)
+        row = form.weekly[0]
+        friday = NOW.date() + timedelta(days=4)
+        self.assertEqual(row.destinations, (friday,))
+        with self.assertRaises(Held):
+            user.move_request(form, row, NOW.date() + timedelta(days=2))
+        user.move_request(form, row, friday)
+        next_form = RosterForm(restored, user.session, "N1")
+        moved = next(r for r in next_form.weekly if r.day == friday)
+        user.withdraw_request(next_form, moved)
+        remaining = RosterForm(restored, user.session, "N1").weekly
+        self.assertEqual({(r.resident, r.day.day) for r in remaining}, expected - {(row.resident, 4)})
+        self.assertEqual(demand(restored), before)
+        self.assertFalse(restored.appointments(user.session))
+
+    def test_final_wednesday_rechecked_for_every_resident_before_writing(self):
+        form = self.form()
+        choices = dict(form.choices(self.ui))
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-4"]
+        self.practice.roster.discharge("early", period, at=NOW + timedelta(days=15))
+        with self.assertRaises(Held):
+            choices["Request Mondays and Wednesdays for 3 weeks"](self.refs)
+        with self.assertRaises(Held):
+            form.apply(self.ui, self.refs, save=False, weekday=TWICE_WEEKLY, single_date=NOW.date())
+        current = self.form()
+        self.assertFalse(current.weekly)
+        self.assertEqual(current.draft, form.draft)
+        fresh = dict(current.choices(self.ui))
+        self.assertNotIn("Request Mondays and Wednesdays for 3 weeks", fresh)
+        self.assertIn("Request 3 Mondays", fresh)
 
     def test_request_one_date_per_resident_then_move_one_after_restart(self):
         before = demand(self.practice)

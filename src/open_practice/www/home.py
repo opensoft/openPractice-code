@@ -29,6 +29,14 @@ def get_context(context):
     context.csrf_token = escape(get_csrf_token(), quote=True)
     context.signed_in = user != "Guest"
     practice_access = bool(signup_origin() or configuration())
+    pilot = (frappe.conf.get("staff_sso_pilot") or {}).get("enabled")
+    if pilot:
+        from open_practice.staff_oidc import config
+        from open_practice.staff_sso import enabled as connected, launchable
+
+        config()
+        context.pilot = True
+        practice_access = True
     if not context.signed_in:
         context.can_start = practice_access
         return
@@ -43,6 +51,9 @@ def get_context(context):
     else:
         context.practice = context.practices[0] if context.practices else None
     context.account_name = frappe.get_cached_value("User", user, "full_name") or "Account"
+    if pilot:
+        context.connected_logins = connected()
+        context.can_launch = bool(context.practice and launchable(context.practice["name"]))
     context.can_setup = ADMIN_ROLE in roles
     context.my_practices = practice_access and bool(context.practices)
     context.session_desk = SCHEDULER_ROLE in roles

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <title>Connected Logins · openPractice</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <style>
+    body { margin:0; font: 1rem/1.55 system-ui,sans-serif; color:#153548; background:#f4f7fa }
+    main { max-width:33rem; margin:8vh auto; padding:clamp(1rem,5vw,2.5rem); border-radius:1rem; background:white }
+    button,a { color:#075f64; font:inherit; font-weight:600 }
+    button { padding:.55rem 1rem; border:1px solid #075f64; background:white; cursor:pointer; border-radius:.4rem; margin:.3rem .3rem .3rem 0 }
+    button.primary { color:white; background:#075f64 }
+    button:hover { box-shadow:0 0 0 2px #98d5d0 }
+    hr { margin:1.5rem 0; border:0; border-top:1px solid #dce3ea }
+  </style>
+</head>
+<body>
+<main>
+  <a href="/home">My Practice</a> / My Account
+  <h1>Connected Logins</h1>
+  {% if notice %}<p role="status">{{ notice | e }}</p>{% endif %}
+  {% if user == "Guest" %}
+    <form method="post" action="/api/method/open_practice.staff_sso.begin">
+      <input type="hidden" name="csrf_token" value="{{ csrf | e }}">
+      <button class="primary" name="action" value="home">Sign in at home</button>
+    </form>
+  {% else %}
+    <p>Signed in as <strong>{{ user | e }}</strong></p>
+    {% if attempt %}
+      <p>Connect the hospital login <strong>{{ partner | e }}</strong> to this account? Both sign-ins will open the same account with your current permissions.</p>
+      <form method="post" action="/api/method/open_practice.staff_sso.confirm">
+        <input type="hidden" name="csrf_token" value="{{ csrf | e }}">
+        <input type="hidden" name="attempt" value="{{ attempt | e }}">
+        <button class="primary" name="decision" value="connect">Confirm connection</button>
+        <button name="decision" value="cancel">Cancel</button>
+      </form>
+    {% elif not failed %}
+      <form method="post" action="/api/method/open_practice.staff_sso.begin">
+        <input type="hidden" name="csrf_token" value="{{ csrf | e }}">
+        {% if linked %}
+          <p>Your hospital login is connected. Disconnecting requires a working home login and signs you out of your practice and chart sites.</p>
+          <button name="action" value="unlink">Disconnect hospital</button>
+        {% else %}
+          <p>Verify your home login and your hospital login. You can review both accounts before you connect them.</p>
+          <button class="primary" name="action" value="link">Connect hospital</button>
+        {% endif %}
+      </form>
+    {% endif %}
+    <hr>
+    <form method="post" action="/api/method/open_practice.staff_sso.end">
+      <input type="hidden" name="csrf_token" value="{{ csrf | e }}">
+      <button name="scope" value="local">Sign out here</button>
+      <button name="scope" value="all">Sign out of practice and charts</button>
+    </form>
+    <p>Your hospital session stays separate.</p>
+  {% endif %}
+</main>
+</body>
+</html>

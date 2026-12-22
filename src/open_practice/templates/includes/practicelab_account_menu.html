@@ -9,6 +9,7 @@
   </summary>
   <section class="account-panel" aria-label="Account actions">
     <p class="account-identity">Signed in as <strong>{{ frappe.session.user | e }}</strong></p>
+    {% if connected_logins %}<a href="/connected-logins">Connected Logins</a>{% endif %}
     <button type="button" data-switch-account="true" disabled>Switch account</button>
     <button type="button" data-switch-account="false" disabled>Sign out</button>
     <output class="account-error" hidden></output>

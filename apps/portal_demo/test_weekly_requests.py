@@ -60,11 +60,28 @@ class WeeklyRequestTests(TestCase):
         self.assertFalse(self.form().weekly)
         current = self.form()
         self.assertEqual(current.draft.residents, tuple(self.refs))
+        commands = {name for name, _ in current.choices(self.ui)}
+        self.assertIn("Request only Mon Jan 04", commands)
+        self.assertIn("Request only Wed Jan 06", commands)
+        self.assertNotIn("Request only Fri Jan 08", commands)
+        self.assertFalse(any(name.startswith("Request 3") for name in commands))
         current.apply(self.ui, self.refs, save=False, weekday=2, single_date=NOW.date() + timedelta(days=2))
         self.assertEqual(len(self.form().weekly), 3)
         form.apply(self.ui, self.refs, save=False, weekday=0, single_date=NOW.date())
         self.assertIn("latest selection", self.ui.message)
         self.assertEqual([r.day.day for r in self.form().weekly], [6, 6, 6])
+
+    def test_expiry_limits_date_actions_without_requiring_provider_coverage(self):
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=4, hours=1, minutes=15))
+        form = RosterForm(self.practice, session, "N1")
+        commands = dict(form.choices(self.ui))
+        self.assertNotIn("Request 3 on-demand Fridays", commands)
+        commands["Request only Fri Jan 08"](self.refs)
+        self.assertEqual([r.day.day for r in self.form().weekly], [8, 8, 8])
 
     def test_every_date_including_overflow_survives_restart_without_booking(self):
         before = demand(self.practice)

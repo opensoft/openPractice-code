@@ -160,6 +160,18 @@ class DemoRequests(FacilityRequests):
         require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in existing))
         FacilityRequests._save(db, period, need, actor, grant, created)
 
+    def request_dates(self, session, selection, draft, minutes):
+        """Offer only dates in scope for every selected resident, independent of provider capacity."""
+        grant = self._grant(session, selection)
+        session.require(selection, "coordinate")
+        periods = self._periods(grant, draft.residents)
+        now = self.roster._clock()
+        dates = {day for weekday in ROUND_DAYS for day in weekly_pattern(now.date(), weekday).dates()
+                 if datetime.combine(day, time(9), timezone.utc) >= now
+                 and all(_covered(period, day, minutes[ref], grant.expires_at) for ref, period in periods.items())}
+        self._check(session, selection, grant, periods)
+        return dates
+
     def submit_weekly(self, session, selection, draft, weekday, expected, *, single_date=None):
         """Consume one reviewed draft, or leave the entire selection untouched."""
         grant = self._grant(session, selection)
@@ -171,8 +183,8 @@ class DemoRequests(FacilityRequests):
         dates = weekly_pattern(now.date(), weekday).dates()
         if single_date is not None:
             require(type(single_date) is date and single_date == dates[0])
-            require(datetime.combine(single_date, time(9), timezone.utc) >= now)
             dates = (single_date,)
+        require(datetime.combine(dates[0], time(9), timezone.utc) >= now)
         entries = []
         for ref, period in periods.items():
             self._check(session, selection, grant, periods)

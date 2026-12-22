@@ -202,14 +202,20 @@ class RosterForm:
             label = "Submit saved draft" if self.draft.residents else "Add to rounds"
             actions.append((label, lambda refs: self.apply(ui, refs, save=False)))
             if self.draft.residents:
-                for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
-                                     (4, "Request 3 on-demand Fridays")):
-                    target = weekly_pattern(WEEK, day).dates()[0]
-                    actions.append((f"Request only {target:%a %b %d}",
-                                    lambda refs, t=target: self.apply(
-                                        ui, refs, save=False, weekday=t.weekday(), single_date=t)))
-                    actions.append((caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)))
+                actions.extend(self.dated_choices(ui))
         return actions
+
+    def dated_choices(self, ui):
+        minutes = {ref: length for ref, length, _ in self.rows}
+        allowed = self.queue.request_dates(self.session, self.selection, self.draft, minutes)
+        for day, caption in ((0, "Request 3 Mondays"), (2, "Request 3 Wednesdays"),
+                             (4, "Request 3 on-demand Fridays")):
+            dates = weekly_pattern(WEEK, day).dates()
+            if dates[0] in allowed:
+                yield (f"Request only {dates[0]:%a %b %d}",
+                       lambda refs, t=dates[0]: self.apply(ui, refs, save=False, weekday=t.weekday(), single_date=t))
+            if allowed.issuperset(dates):
+                yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
 
     def apply(self, ui, refs, *, save, weekday=None, single_date=None):
         require(single_date is None or (weekday is not None and not save))

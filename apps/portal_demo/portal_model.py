@@ -11,7 +11,7 @@ import friday
 from dated_capacity import HEADING as CAPACITY_HEADING, capacity_lines
 from staffing import HEADING, staffing_lines
 from origins import alternatives
-from portal import ACCESS_NOTE, ACCESS_REVIEW, PortalUI, SCHEDULE_FAMILY, stamp, view_details
+from portal import ACCESS_NOTE, ACCESS_REVIEW, BILLING_STATUS, PortalUI, SCHEDULE_FAMILY, stamp, view_details
 from practice import NAMES, SITES, connected, duration, schedulable
 from rounds import Planner, RETURN_MINUTES, TRIPS, date_of, RosterForm, signature
 from series import WEEKLY, weekly_preview
@@ -74,7 +74,7 @@ class FlutterPortal(PortalUI):
         else:
             sections.append(section("New here?", ["Register a separate family without an invitation."],
                                     [self.jump("Register", self.verify)]))
-        return "Welcome to your portal", sections
+        return f"Welcome to {self.db.display_name}", sections
 
     def verify(self):
         def verify_login():
@@ -103,12 +103,13 @@ class FlutterPortal(PortalUI):
         status = f"{len(connected(grants))} connected patients · {pending} awaiting review"
         sections = [section(f"{NAMES[self.who]}’s family", [status, *view_details(grants)], actions)]
         if any(g.kind == "staff" for g in grants):
-            sections.append(section("Staff · Cedar Grove", ["Review visit history and plan rounds."],
+            sections.append(section(f"Staff · {self.db.display_name}", ["Review visit history and plan rounds."],
                                     [self.jump("Plan rounds", self.planner)]))
         sites = [g.site for g in grants if g.kind == "facility"]
         if sites:
             sections.append(section("Facility rosters", actions=[
                 self.tap(SITES[s], lambda site=s: self.facility(site)) for s in sites]))
+        sections.append(section("Billing", [BILLING_STATUS]))
         return "My Accounts", sections + self.booked()
 
     def access_review(self):

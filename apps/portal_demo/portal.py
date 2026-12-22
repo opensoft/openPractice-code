@@ -11,6 +11,7 @@ from series import WEEKLY, weekly_preview
 from weekly_requests import PENDING
 
 
+BILLING_STATUS = "Billing is unavailable in this demo. Balances and payments are disabled."
 SCHEDULE_FAMILY = "Schedule family"
 VIEW_ONLY = "Simulate view-only approval"
 ACCESS_REVIEW = "Review family access"
@@ -99,7 +100,7 @@ class PortalUI:
         self.navigate(self.login_page, "Signed out. Your synthetic records are saved.")
 
     def login_page(self):
-        welcome = title("Cedar Grove · January 2027", "Welcome to your portal",
+        welcome = title(f"{escape(self.db.display_name)} · January 2027", "Welcome to your portal",
                         "Choose a fictional login. No password or personal information is needed.")
         returning = ('<h2>Maya</h2><p>Register a family, coordinate facility visits and plan rounds '
                      'with one login.</p>' + self.button("Sign in as Maya", lambda: self.sign_in("maya")))
@@ -147,13 +148,14 @@ class PortalUI:
                                   lambda: self.navigate(self.intake), "light" if patients else "")
         work = ""
         if any(g.kind == "staff" for g in grants):
-            work += panel('<small>Staff · Cedar Grove</small><h2>Provider schedule</h2>'
+            work += panel(f'<small>Staff · {escape(self.db.display_name)}</small><h2>Provider schedule</h2>'
                           '<p>Review prior visits and plan Monday and Wednesday rounds.</p>'
                           + self.button("Plan rounds", lambda: self.navigate(self.planner)))
         facilities = [g.site for g in grants if g.kind == "facility"]
         if facilities:
             work += panel('<small>Facilities</small><h2>Resident rosters</h2>' + "".join(
                 self.button(SITES[s], lambda site=s: self.facility(site), "link") for s in facilities))
+        work += panel(f"<h2>Billing</h2><p>{BILLING_STATUS}</p>")
         return (content + '<div class="grid"><div>' + panel(family) + self.visits()
                 + '</div><div>' + work + '</div></div>')
 
@@ -395,8 +397,8 @@ class PortalUI:
         self.message = ""
         return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>openPractice · Persistent portal demo</title><link rel="stylesheet" href="/style.css">'
+                f'<title>{escape(self.db.display_name)} · openPractice</title><link rel="stylesheet" href="/style.css">'
                 '</head><body><header><nav><strong><i>+</i> openPractice</strong>' + nav + '</nav></header>'
                 '<main><div class="banner">v0.3.0 · Isolated demo · Synthetic data only · Changes are saved</div>'
-                + message + body + '</main><footer>Cedar Grove · Fictional dates and identities · '
+                + message + body + f'</main><footer>{escape(self.db.display_name)} · Fictional dates and identities · '
                 'No external messages or live bookings</footer></body></html>')

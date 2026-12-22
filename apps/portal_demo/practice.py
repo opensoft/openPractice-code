@@ -85,7 +85,10 @@ def clock():
 
 
 class Practice:
-    def __init__(self, directory):
+    def __init__(self, directory, *, display_name=PRACTICE):
+        # Display branding never changes the synthetic practice key, grants or records.
+        require(isinstance(display_name, str) and 0 < len(display_name.strip()) <= 60)
+        self.display_name = display_name.strip()
         self.path = Path(directory) / "practice.sqlite"
         with self.connection() as db:
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:

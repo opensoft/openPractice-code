@@ -16,7 +16,7 @@ from open_practice.patient_portal.workflows import Held, SlotTaken
 
 from portal import PortalUI
 from portal_model import FlutterPortal
-from practice import Practice
+from practice import PRACTICE, Practice
 
 CSS = Path(__file__).with_name("style.css").read_bytes()
 COOKIE = "openpractice_demo"
@@ -162,8 +162,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def serve(directory, host="127.0.0.1", port=8030, *, web=None):
-    practice = Practice(directory)
+def serve(directory, host="127.0.0.1", port=8030, *, web=None, display_name=PRACTICE):
+    practice = Practice(directory, display_name=display_name)
     assets = web_assets(web)
     server = ThreadingHTTPServer((host, port), Handler)
     server.assets = assets

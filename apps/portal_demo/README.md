@@ -40,6 +40,10 @@ Request three Mondays at several facilities, then open **Plan rounds** and **Cap
 
 When dated visits remain, compare a second Monday shift for Dr. Vale. The initial comparison keeps the first route fixed. The second route starts and ends at the office and covers only remaining visits at eligible sites. Dr. Vale does not serve River Grove in this example. The comparison assumes independent resources and reports unfilled requests. If a different grouping of sites covers more visits, **If routes can change** shows that alternative while protecting existing work. For example, request all 12 available residents on Mondays. On Jan 11, Dr. Choi can cover Pine House and River Grove while Dr. Vale covers Willow Court and Oak Terrace. The preview makes no reservations and does not search every possible assignment.
 
+### Confirm an on-demand Friday
+
+With a pending Friday request, open **Plan rounds** and find **On-demand Friday coverage**. Choose a 60- or 120-minute block for that date. The comparison includes one provider starting and ending at the office, travel, setup, patient visits and the buffer. Other Fridays remain unconfirmed. Withdraw the block to return to zero usable time. Each change is recorded locally. No visit is booked or cancelled.
+
 ### Compare staffing and shared equipment
 
 Open **Oak Terrace**, add all three available residents to rounds, and open **Plan rounds**. Confirm the three Oak Terrace closeouts. In the Wednesday example, a single clinician fits three of four visits. Two can cover all four. If every visit needs the same kit and it is available only from 09:30 to 10:30, just two fit. This comparison uses one site at a time and makes no reservations.

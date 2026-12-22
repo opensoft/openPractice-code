@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from itertools import combinations
 
+from friday import shifts
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
 from rounds import WEEK
@@ -183,6 +184,24 @@ def _describe(data, day, visits, deadlines):
     return summary + _overflow_summary(data, day, visits, plan, deadlines)
 
 
+def _friday(data, shift, visits, deadlines):
+    # The confirmed provider has one block across all sites. No relief shift is implied.
+    block = replace(data.first, minutes=shift.minutes,
+                    eligible_sites=available_sites(data.first.provider, shift.day) & data.first.eligible_sites)
+    plan = route_for_day(replace(data, first=block), shift.day, visits, deadlines)
+    label = f"{shift.day:%a %b %d} · {len(visits)} requested · {shift.minutes} minutes confirmed"
+    if not plan:
+        return f"{label} · All pending. Check travel, service dates and capacity."
+    route = " → ".join(SITES[stop.site] for stop in plan.stops)
+    text = (f"{label} · {len(plan.scheduled)} fit · {len(plan.pending)} pending. {route}. "
+            f"{plan.patient_minutes} patient minutes, {plan.drive_minutes} driving, "
+            f"{plan.overhead_minutes} setup and transitions, {plan.buffer_minutes} buffer, "
+            f"{plan.remaining_minutes} free. Dated visits that fit · {', '.join(plan.scheduled)}.")
+    if plan.pending:
+        text += " Still pending · " + ", ".join(plan.pending) + "."
+    return text
+
+
 def capacity_lines(planner, data):
     queue = planner.practice.requests
     rows = queue.review_rows(planner, PRACTICE, ROSTERS)
@@ -202,6 +221,13 @@ def capacity_lines(planner, data):
         if period.end is not None and end > period.end:
             deadlines[row.day][row.resident] = (period.end - start) // timedelta(minutes=1)
         by_day[row.day].append(estimates[site, row.resident])
-    lines = [_describe(data, day, by_day[day], deadlines[day]) for day in sorted(by_day)]
+    coverage = shifts(planner)
+    lines = []
+    for day, visits in sorted(by_day.items()):
+        if day in coverage and coverage[day].minutes:
+            lines.append(_friday(data, coverage[day], visits, deadlines[day]))
+        else:
+            lines.append(_describe(data, day, visits, deadlines[day]))
+    require(coverage == shifts(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))
     return [NOTE, *lines]

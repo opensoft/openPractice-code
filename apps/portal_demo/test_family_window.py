@@ -24,6 +24,40 @@ class FamilyWindowTests(TestCase):
         page = json.loads(self.ui.render())
         return next(a["key"] for section in page["sections"] for a in section["actions"] if a["label"] == label)
 
+    def test_inclusive_range_preserves_order_period_and_provider(self):
+        for label in ("Afternoon", "Dr. Lake", "Wed, Jan 6", "Move Eli before Nia", "Through Fri, Jan 8"):
+            self.ui.act(self.action(label), self.members)
+        self.assertEqual(self.ui.filters.summary(), "Wed, Jan 6 through Fri, Jan 8 · Dr. Lake · Afternoon UTC")
+        self.assertEqual([offer.starts for offer in self.ui.offers],
+                         [int(day.replace(hour=14).timestamp()) for day in DAYS[1:]])
+        for offer in self.ui.offers:
+            self.assertEqual([item.patient for item in offer.choices], ["maya", "eli", "nia", "theo"])
+        old = self.action("Confirm appointments")
+        self.ui.act(self.action("Through Thu, Jan 7"), self.members)
+        self.assertEqual(len(self.ui.offers), 2)
+        with self.assertRaises(Held):
+            self.ui.act(old, [])
+        self.assertFalse(self.db.appointments(self.ui.session))
+
+    def test_date_range_reset_and_empty_period_do_not_broaden_results(self):
+        for label in ("Wed, Jan 6", "Through Thu, Jan 7", "Dr. Lake", "Morning"):
+            self.ui.act(self.action(label), self.members)
+        self.assertFalse(self.ui.offers)
+        self.ui.act(self.action("Any time"), self.members)
+        self.assertEqual(len(self.ui.offers), 2)
+        self.ui.act(self.action("Wed, Jan 6"), self.members)
+        self.assertEqual(self.ui.filters, FamilyFilter(DAYS[1], "Dr. Lake"))
+        self.ui.act(self.action("Through Fri, Jan 8"), self.members)
+        self.ui.act(self.action("Any day"), self.members)
+        self.assertEqual(self.ui.filters, FamilyFilter(provider="Dr. Lake"))
+        self.assertEqual(len(self.ui.offers), 4)
+
+    def test_range_requires_two_published_dates_in_order(self):
+        for start, end in ((None, DAYS[1]), (DAYS[1], DAYS[0]), (DAYS[1], DAYS[1]),
+                           (DAYS[0], DAYS[0].replace(day=9)), (DAYS[0], "Friday")):
+            with self.assertRaises(Held):
+                FamilyFilter(start, through=end)
+
     def test_filter_before_limit_and_confirm_selected_children(self):
         children = ["nia", "theo"]
         self.ui.act(self.action("Dr. Lake"), children)

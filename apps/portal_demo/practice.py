@@ -42,19 +42,24 @@ class FamilyFilter:
     day: datetime | None = None
     provider: str | None = None
     period: str | None = None
+    through: datetime | None = None
 
     def __post_init__(self):
         require(self.period in (None, *PERIODS))
         require(self.day in (None, *DAYS) and self.provider in (None, *CLINIC_HOURS))
+        if self.through is not None:
+            require(self.day is not None and self.through in DAYS and self.through > self.day)
 
     def window(self):
         start = self.day or DAYS[0]
-        end = (self.day or DAYS[-1]) + timedelta(days=1)
+        end = (self.through or self.day or DAYS[-1]) + timedelta(days=1)
         return SearchWindow(int(start.timestamp()), int(end.timestamp()), provider=self.provider,
                             daily_utc_minutes=PERIODS.get(self.period))
 
     def summary(self):
         day = self.day.strftime("%a, %b %-d") if self.day else "Any day"
+        if self.through:
+            day += self.through.strftime(" through %a, %b %-d")
         label = f"{day} · {self.provider or 'Any provider'}"
         return f"{label} · {self.period} UTC" if self.period else label
 
@@ -67,8 +72,12 @@ class FamilyFilter:
             if name != self.provider:
                 yield name or "Any provider", replace(self, provider=name)
         for day in (*DAYS, None):
-            if day != self.day:
-                yield day.strftime("%a, %b %-d") if day else "Any day", replace(self, day=day)
+            if day != self.day or self.through:
+                yield day.strftime("%a, %b %-d") if day else "Any day", replace(self, day=day, through=None)
+        if self.day:
+            for end in DAYS:
+                if end > self.day and end != self.through:
+                    yield end.strftime("Through %a, %b %-d"), replace(self, through=end)
 
 
 def duration(ref):

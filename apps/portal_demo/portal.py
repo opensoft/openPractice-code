@@ -348,7 +348,7 @@ class PortalUI:
                          for r in patients)
         buttons = self.choice_buttons(self.searches())
         content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
-                         '<p>Choose a day, time or provider. Morning ends at noon UTC.</p>'
+                         '<p>Choose a day, then use Through for a range. Morning ends at noon UTC.</p>'
                          f'{buttons}</form>')
         if self.offers:
             content += ('<h2>Available blocks</h2>'

@@ -59,6 +59,10 @@ def exercise(browser, url):
     register(family)
     click(family, "Dr. Lake")
     click(family, "Thu, Jan 7")
+    click(family, "Through Fri, Jan 8")
+    see(family, "Thu, Jan 7 through Fri, Jan 8 · Dr. Lake")
+    assert family.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 2
+    click(family, "Thu, Jan 7")
     see(family, "Thu, Jan 7 · Dr. Lake")
     see(family, "14:00–15:30")
     assert family.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 1

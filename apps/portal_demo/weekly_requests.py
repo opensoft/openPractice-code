@@ -181,27 +181,40 @@ class DemoRequests(FacilityRequests):
                     actor, grant.id, now.isoformat()))
 
     def withdraw_weekly(self, session, selection, row):
-        """Move only the displayed pending occurrence to history in one transaction."""
+        self._withdraw(session, selection, (row,))
+
+    def withdraw_date(self, session, selection, rows):
+        require(len(rows) > 1)
+        self._withdraw(session, selection, rows)
+
+    def _withdraw(self, session, selection, rows):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
-        periods = self._periods(grant, (row.resident,))
-        period = periods[row.resident]
+        periods = self._periods(grant, tuple(row.resident for row in rows))
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check(session, selection, grant, periods)
+            if len(rows) > 1:
+                visible, _ = self.weekly_state(session, selection)
+                require(rows == tuple(item for item in visible if item.day == rows[0].day))
+            actor = session._actor, grant.id, self.roster._clock().isoformat()
+            for row in rows:
+                self._withdraw_one(db, actor, grant, periods[row.resident], row)
+            session.require(selection, "coordinate")
+            self._check(session, selection, grant, periods)
+
+    @staticmethod
+    def _withdraw_one(db, actor, grant, period, row):
         require(_covered(period, row.day, row.minutes, grant.expires_at))
         key = (grant.practice, grant.subject, grant.site, row.resident, period.start.isoformat(),
                row.day.isoformat(), row.minutes, row.revision)
         where = ("WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=? "
                  "AND day=? AND minutes=? AND revision=?")
-        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            self._check(session, selection, grant, periods)
-            actor = session._actor, grant.id, self.roster._clock().isoformat()
-            moved = db.execute("INSERT INTO withdrawn_weekly_requests "
-                               "SELECT practice,organization,site,resident,admission,day,minutes,revision,"
-                               "actor,grant_id,created,?,?,? FROM weekly_requests " + where, actor + key)
-            require(moved.rowcount == 1)
-            require(db.execute("DELETE FROM weekly_requests " + where, key).rowcount == 1)
-            session.require(selection, "coordinate")
-            self._check(session, selection, grant, periods)
+        moved = db.execute("INSERT INTO withdrawn_weekly_requests "
+                           "SELECT practice,organization,site,resident,admission,day,minutes,revision,"
+                           "actor,grant_id,created,?,?,? FROM weekly_requests " + where, actor + key)
+        require(moved.rowcount == 1)
+        require(db.execute("DELETE FROM weekly_requests " + where, key).rowcount == 1)
 
     def seeded(self, db, period):
         """Only the original demo admission owns an undated request from the seed table."""

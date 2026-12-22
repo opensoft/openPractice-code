@@ -81,6 +81,25 @@ class RenewalTests(TestCase):
         self.assertFalse(self.site.pending("maya"))
         self.assertFalse(self.site.renewable("maya"))
 
+    def test_reused_registry_id_after_submission_cannot_inherit_renewal(self):
+        self.ui.end_access(self.grant)
+        self.request()
+        restored = Practice(self.path)
+        with restored.connection() as db:
+            old = db.execute("SELECT * FROM people WHERE id='nia'").fetchone()
+            db.execute("DELETE FROM people WHERE id='nia'")
+            db.execute("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
+                       ("nia", old["practice"], old["office"], "Different fixture"))
+        with self.assertRaises(Held):
+            restored.simulate_review("maya", "match", ["nia"])
+        with self.assertRaises(Held):
+            restored.simulate_review("maya", "approve", ["nia"])
+        self.assertIsNone(restored.intake("maya")["nia"]["patient"])
+        self.assertNotIn("nia", schedulable(restored.login("maya")))
+        with restored.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM people WHERE id='nia'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM family_access WHERE patient='nia'").fetchone()[0], 1)
+
     def test_scope_and_stale_review_controls(self):
         with self.assertRaises(Held):
             self.request()

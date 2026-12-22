@@ -84,6 +84,9 @@ class Practice:
                 self.seed(db)
             require(db.execute("PRAGMA user_version").fetchone()[0] == 1)
             ACCESS.install(db)  # Apply additive intake columns to previously saved rehearsals.
+            db.execute("CREATE TABLE IF NOT EXISTS renewal_source("
+                       "receipt TEXT PRIMARY KEY REFERENCES family_intake(receipt), "
+                       "prior_grant TEXT NOT NULL REFERENCES family_access(id))")
         self.accounts = PortalAccounts(clock=lambda: NOW)
         self.roster = FacilityRoster(clock=lambda: NOW)
         self.booking = FamilyBooking(self.accounts, PRACTICE, OFFICE)
@@ -211,7 +214,8 @@ class Practice:
             member = Member(ref, "self" if ref == who else "dependent")
             forms = family_forms([member], defaults=Answers(contact="contact-" + who, confirmed=True))
             key = f"recheck-{previous}-{revision}"
-            ACCESS.submit(api, principal, key, forms)
+            receipt, = ACCESS.submit(api, principal, key, forms)
+            api.sql("INSERT INTO renewal_source VALUES(?,?)", receipt, previous)
             api.audit(actor, None, "registration", "requested_review")
 
     def registration_revision(self, who):
@@ -231,6 +235,32 @@ class Practice:
         require(expected is None or expected == prior)
         session.register_family(PRACTICE, f"family-{prior}-" + "-".join(refs), forms)
 
+    @staticmethod
+    def _match_fixture(api, actor, receipt, ref):
+        # Revalidate the original match under the same write lock as the new match.
+        source = api.sql("SELECT prior_grant FROM renewal_source WHERE receipt=?", receipt).fetchone()
+        if source:
+            api.one("SELECT 1 FROM family_access a JOIN family_intake i ON i.receipt=a.receipt "
+                    "WHERE a.id=? AND a.actor=? AND a.practice=? AND a.office=? AND a.patient=? "
+                    "AND a.revoked IS NOT NULL AND a.closed_by='reviewer' AND i.withdrawn IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM retired_matches r WHERE r.receipt=i.receipt)",
+                    source["prior_grant"], actor, PRACTICE, OFFICE, ref)
+        else:
+            # A normal registration may reuse this household's withdrawn match,
+            # never a retired match or a renewal missing its source grant.
+            scope = actor, PRACTICE, OFFICE, ref
+            require(not api.sql("SELECT 1 FROM family_access WHERE actor=? AND practice=? AND office=? "
+                                "AND patient=?", *scope).fetchone())
+            previous = api.sql("SELECT receipt FROM family_intake WHERE actor=? AND practice=? AND office=? "
+                               "AND patient=? AND withdrawn IS NOT NULL AND purpose='register' "
+                               "ORDER BY rowid DESC LIMIT 1", *scope).fetchone()
+            if previous:
+                require(not api.sql("SELECT 1 FROM retired_matches WHERE receipt=?", previous["receipt"]).fetchone())
+            else:
+                require(not api.sql("SELECT 1 FROM people WHERE id=?", ref).fetchone())
+                api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)", ref, PRACTICE, OFFICE, NAMES[ref])
+        ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + receipt)
+
     def simulate_review(self, who, stage, refs, *, expected=None):
         # Separate synthetic registry and representation staff. The portal identity
         # never supplies an actor, patient ID, grant, receipt or evidence string.
@@ -242,16 +272,7 @@ class Practice:
                 receipt = rows[ref]["receipt"]
                 require(expected is None or expected.get(ref) == receipt)
                 if stage == "match":
-                    # Match the original fixture only after this login's withdrawal or reviewed revocation.
-                    previous = api.sql(
-                        "SELECT 1 FROM family_intake i LEFT JOIN family_access a ON a.receipt=i.receipt "
-                        "WHERE i.actor=? AND i.practice=? AND i.office=? AND i.patient=? AND i.purpose='register' "
-                        "AND (i.withdrawn IS NOT NULL OR (a.revoked IS NOT NULL AND a.closed_by='reviewer'))",
-                        rows[ref]["actor"], PRACTICE, OFFICE, ref).fetchone()
-                    if not previous:
-                        api.sql("INSERT INTO people VALUES(?,?,?,?,1,NULL,NULL,1,1)",
-                                ref, PRACTICE, OFFICE, NAMES[ref])
-                    ACCESS.match(api, "registry", receipt, ref, evidence="synthetic-match-" + receipt)
+                    self._match_fixture(api, rows[ref]["actor"], receipt, ref)
                 else:
                     require(stage in ("approve", "view"))
                     ACCESS.approve(api, "reviewer", receipt, evidence="synthetic-review-" + receipt,

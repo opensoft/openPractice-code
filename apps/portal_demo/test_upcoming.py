@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,6 +11,8 @@ from portal_model import FlutterPortal
 from practice import DAYS, FamilyFilter, Practice, connected, schedulable, select_role
 
 
+# Raw page assertions include action keys. Use random hex here so keys cannot spell a patient's name.
+@patch("portal_model.token_urlsafe", token_hex)
 class UpcomingTests(TestCase):
     def setUp(self):
         folder = TemporaryDirectory()

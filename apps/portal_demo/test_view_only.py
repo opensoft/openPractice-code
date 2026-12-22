@@ -1,6 +1,8 @@
 import json
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from open_practice.patient_portal.workflows import Held
 from portal import PortalUI, VIEW_ONLY
@@ -75,6 +77,8 @@ class FamilyScopeTests(TestCase):
             self.assertIn("Registration complete", result)
             self.assertNotIn("Schedule family", result)
 
+    # Keep scanning the complete response without random keys spelling a name like "Nia".
+    @patch("portal_model.token_urlsafe", token_hex)
     def test_revocation_and_household_isolation(self):
         self.approve(VIEW_ONLY, ["nia"])
         self.ui.navigate(self.ui.accounts)

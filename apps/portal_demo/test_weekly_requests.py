@@ -28,6 +28,45 @@ class WeeklyRequestTests(TestCase):
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
 
+    def test_every_four_weeks_is_not_calendar_monthly_and_survives_restart(self):
+        label = "Every 4 weeks · Mon Jan 04, Mon Feb 01, Mon Mar 01"
+        before = demand(self.practice)
+        dict(self.form().choices(self.ui))[label](self.refs)
+        self.assertIn("9 requests at four-week intervals", self.ui.message)
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        form = RosterForm(restored, session, "N1")
+        expected = {(ref, NOW.date() + timedelta(days=d)) for ref in self.refs for d in (0, 28, 56)}
+        self.assertEqual({(r.resident, r.day) for r in form.weekly}, expected)
+        self.assertEqual(sum(r.minutes for r in form.weekly), 135)
+        self.assertEqual(len(Planner(restored, session).weekly_requests()), 9)
+        self.assertFalse(restored.appointments(session))
+        self.assertEqual(demand(restored), before)
+
+    def test_last_four_week_date_is_checked_for_each_resident_before_writing(self):
+        form = self.form()
+        label = "Every 4 weeks · Wed Jan 06, Wed Feb 03, Wed Mar 03"
+        submit = dict(form.choices(self.ui))[label]
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-4"]
+        self.practice.roster.discharge("early", period, at=NOW + timedelta(days=57))
+        with self.assertRaises(Held):
+            submit(self.refs)
+        current = self.form()
+        self.assertFalse(current.weekly)
+        self.assertEqual(current.draft, form.draft)
+        choices = dict(current.choices(self.ui))
+        self.assertNotIn(label, choices)
+        self.assertIn("Request 3 Wednesdays", choices)
+
+    def test_invalid_intervals_do_not_consume_the_draft(self):
+        form = self.form()
+        for options in (dict(every_weeks=2), dict(every_weeks=True), dict(every_weeks=4.0),
+                        dict(every_weeks=4, single_date=NOW.date()), dict(every_weeks=4, weekday=TWICE_WEEKLY)):
+            with self.assertRaises(Held):
+                form.apply(self.ui, self.refs, save=False, **{"weekday": 0, **options})
+        self.assertFalse(self.form().weekly)
+        self.assertEqual(self.form().draft, form.draft)
+
     def test_twice_weekly_includes_overflow_and_preserves_the_other_occurrences(self):
         before = demand(self.practice)
         dict(self.form().choices(self.ui))["Request Mondays and Wednesdays for 3 weeks"](self.refs)

@@ -216,12 +216,17 @@ class RosterForm:
                        lambda refs, t=dates[0]: self.apply(ui, refs, save=False, weekday=t.weekday(), single_date=t))
             if allowed.issuperset(dates):
                 yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
+            spaced = weekly_pattern(WEEK, day, every_weeks=4).dates()
+            if allowed.issuperset(spaced):
+                label = "Every 4 weeks · " + ", ".join(f"{d:%a %b %d}" for d in spaced)
+                yield label, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d, every_weeks=4)
         if allowed.issuperset(weekly_pattern(WEEK, TWICE_WEEKLY).dates()):
             yield ("Request Mondays and Wednesdays for 3 weeks",
                    lambda refs: self.apply(ui, refs, save=False, weekday=TWICE_WEEKLY))
 
-    def apply(self, ui, refs, *, save, weekday=None, single_date=None):
-        require(single_date is None or (weekday is not None and not save))
+    def apply(self, ui, refs, *, save, weekday=None, single_date=None, every_weeks=1):
+        require(type(every_weeks) is int)
+        require((single_date is None and every_weeks == 1) or (weekday is not None and not save))
         args = self.session, self.selection
         self.session.require(self.selection, "coordinate")
         if self.queue.draft(*args).revision != self.draft.revision:
@@ -240,10 +245,13 @@ class RosterForm:
         try:
             if weekday is not None:
                 require(self.draft.residents and not save)
-                self.queue.submit_weekly(*args, self.draft, weekday, expected, single_date=single_date)
+                self.queue.submit_weekly(*args, self.draft, weekday, expected,
+                                         single_date=single_date, every_weeks=every_weeks)
                 label = "Weekly requests" if single_date is None else f"Requests for {single_date:%b %d}"
                 if weekday == TWICE_WEEKLY:
                     label = f"{6 * len(people)} requests over three weeks"
+                elif every_weeks == 4:
+                    label = f"{3 * len(people)} requests at four-week intervals"
                 ui.message = f"{label} sent for practice review. No time is reserved."
                 return
             if self.draft.residents:

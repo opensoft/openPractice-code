@@ -35,6 +35,19 @@ class FridayTests(TestCase):
     def summary(self):
         return capacity_lines(self.planner, self.planner.snapshot())
 
+    def test_later_four_week_requests_can_receive_independent_coverage(self):
+        self.ui.facility("N2")
+        refs = ["N2-2"]
+        RosterForm(self.site, self.ui.session, "N2").apply(self.ui, refs, save=True)
+        form = RosterForm(self.site, self.ui.session, "N2")
+        dict(form.choices(self.ui))["Every 4 weeks · Fri Jan 08, Fri Feb 05, Fri Mar 05"](refs)
+        feb, mar = (r.day for r in RosterForm(self.site, self.ui.session, "N2").weekly[1:])
+        change(self.planner, Coverage(mar), 120)
+        self.assertEqual(shifts(self.planner)[feb].minutes, 0)
+        self.assertEqual(shifts(self.planner)[mar].minutes, 120)
+        self.assertIn("Fri Feb 05 · 1 requested · All pending on-demand", self.summary()[-2])
+        self.assertIn("Fri Mar 05 · 1 requested · 1 fit · 0 pending", self.summary()[-1])
+
     def test_independent_routes_count_each_resident_once_and_survive_restart(self):
         self.ui.facility("N2")
         refs = ["N2-2", "N2-3", "N2-4"]

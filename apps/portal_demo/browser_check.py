@@ -175,6 +175,7 @@ def exercise(browser, url):
     click(family, "Withdraw N1-4 · Jan 06")
     family.get_by_label("Resident N1-4").check()
     click(family, "Save draft")
+    see(family, "Every 4 weeks · Wed Jan 06, Wed Feb 03, Wed Mar 03")
     see(family, "Request Mondays and Wednesdays for 3 weeks")
     click(family, "Request 3 on-demand Fridays")
     see(family, "Dated requests awaiting review")

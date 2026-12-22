@@ -33,6 +33,7 @@ class SeriesTests(TestCase):
         self.assertEqual(preview.count("Mon Jan 04, Mon Jan 11, Mon Jan 18 · Fits approved capacity."), 2)
         friday = "Fri Jan 08, Fri Jan 15, Fri Jan 22 · On-demand coverage needs confirmation."
         self.assertEqual(preview.count(friday), 2)
+        self.assertIn("do not show actual staff coverage", preview)
         for private in ("N1-1", "N1-4", "demo-", "N2-"):
             self.assertNotIn(private, preview)
         self.ui.facility("N2")

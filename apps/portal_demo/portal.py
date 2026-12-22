@@ -329,8 +329,8 @@ class PortalUI:
 
     def move_request(self, form, row, target=None):
         day = form.queue.move_weekly(form.session, form.selection, row, target)
-        mode = "On-demand coverage needs confirmation." if day.weekday() == 4 else "Awaiting practice review."
-        self.message = f"Request moved to {day:%b %d} for {row.resident}. {mode} No time is reserved."
+        self.message = (f"Request moved to {day:%b %d} for {row.resident}. "
+                        "Awaiting practice review. No time is reserved.")
 
     def withdraw_request(self, form, row):
         form.queue.withdraw_weekly(form.session, form.selection, row)

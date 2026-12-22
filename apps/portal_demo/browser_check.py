@@ -154,7 +154,7 @@ def exercise(browser, url):
     click(family, "Move N1-4 · Jan 13 to Jan 11")
     see(family, "Request moved to Jan 11 for N1-4.")
     click(family, "Move N1-4 · Jan 11 to Jan 15")
-    see(family, "On-demand coverage needs confirmation.")
+    see(family, "Request moved to Jan 15 for N1-4. Awaiting practice review. No time is reserved.")
     click(family, "Withdraw N1-4 · Jan 15")
     see(family, "Request withdrawn for N1-4 on Jan 15.")
     assert "Fri Jan 15 · Resident N1-4" not in family.locator("body").inner_text()

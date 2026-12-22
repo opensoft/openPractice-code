@@ -34,7 +34,8 @@ class MoveWeeklyTests(TestCase):
         form = self.form()
         row = form.weekly[0]
         self.ui.move_request(form, row)
-        self.assertIn("On-demand coverage needs confirmation", self.ui.message)
+        self.assertIn("Awaiting practice review. No time is reserved.", self.ui.message)
+        self.assertNotIn("coverage", self.ui.message)
         restored = Practice(self.path)
         items = RosterForm(restored, restored.login("maya"), "N1").weekly
         self.assertEqual(set(form.weekly[1:]), {v for v in items if v.day != row.alternate()})

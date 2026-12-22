@@ -8,7 +8,8 @@ from practice import NOW, require
 
 WEEKLY = "Weekly rounds preview"
 SUMMARY = ("Compare three Mondays, Wednesdays or on-demand Fridays for the saved draft. "
-           "Each example has 30 patient minutes after travel and setup. "
+           "These examples use 30 patient minutes after travel and setup. "
+           "They assume unconfirmed Fridays and do not show actual staff coverage. "
            "Submit saved draft requests one visit per resident. A weekly request sends all three dates "
            "for practice review, including those without capacity. No time is reserved.")
 

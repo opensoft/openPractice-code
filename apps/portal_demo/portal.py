@@ -51,6 +51,7 @@ class PortalUI:
         self.actions = {}
         self.offers = ()
         self.focus = None
+        self.visit_order = ()
         self.message = ""
         self.filters = FamilyFilter()
         self.screen = self.login_page
@@ -83,6 +84,7 @@ class PortalUI:
     def navigate(self, screen, message=""):
         self.offers = ()
         self.focus = None
+        self.visit_order = ()
         self.screen = screen
         self.filters = FamilyFilter()
         self.message = message
@@ -281,10 +283,33 @@ class PortalUI:
         for label, filters in self.filters.choices():
             yield label, lambda refs, f=filters: self.find(refs, filters=f)
 
-    def find(self, refs, *, filters=None):
+        if not self.offers:
+            return
+        choices = self.offers[0].choices
+        for index, (before, after) in enumerate(zip(choices, choices[1:])):
+            if duration(before.patient) == duration(after.patient):
+                label = f"Move {NAMES[after.patient]} before {NAMES[before.patient]}"
+                yield label, lambda refs, i=index: self.reorder(refs, choices, i)
+
+    def reorder(self, refs, choices, index):
+        self.offers = ()
+        patients = schedulable(self.session)
+        require(all(c.patient in patients and patients[c.patient].id == c.grant for c in choices))
+        order = [c.patient for c in choices]
+        if set(order) != set(refs):
+            self.message = "Find appointments for the new selection before changing the order."
+            self.visit_order = ()
+            return
+        order[index], order[index + 1] = order[index + 1], order[index]
+        self.find(refs, order=tuple(order))
+
+    def find(self, refs, *, filters=None, order=None):
         filters = filters or self.filters
         self.offers = ()
-        self.active, self.offers = self.db.search(self.who, self.session, refs, filters=filters)
+        if order is None and self.visit_order and set(self.visit_order) == set(refs):
+            order = self.visit_order
+        self.active, self.offers = self.db.search(self.who, self.session, refs, filters=filters, order=order)
+        self.visit_order = order or ()
         self.focus = set(refs)
         self.filters = filters
         if not self.offers:
@@ -304,6 +329,7 @@ class PortalUI:
             for offer in self.offers:
                 if any(c.patient not in patients or patients[c.patient].id != c.grant for c in offer.choices):
                     self.offers = ()
+                    self.visit_order = ()
                     self.message = "Family access changed. Review the remaining patients before searching again."
                     break
         return patients

@@ -35,6 +35,8 @@ def verify(page, url):
     click(page, "Dr. Lake")
     click(page, "Thu, Jan 7")
     expect(page.get_by_role("button", name="Confirm appointments", exact=True)).to_have_count(1)
+    click(page, "Move Eli before Nia")
+    expect(page.get_by_text("14:30 · Eli", exact=False).first).to_be_visible()
     click(page, "Find appointments")
     click(page, "Confirm appointments")
     expect(page.get_by_role("heading", name="Confirmed appointments")).to_be_visible()

@@ -60,6 +60,21 @@ class UpcomingTests(TestCase):
         self.ui.find(["eli"], filters=FamilyFilter(DAYS[0], "Dr. Aspen"))
         self.assertEqual(self.ui.offers[0].starts, original["starts"])
 
+    def test_move_needs_an_explicit_no_review_target(self):
+        self.book(["eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["eli"]
+        before = self.site.appointments(self.ui.session)
+        args = "maya", self.ui.session, self.ui.session.switch(grant.id), grant
+        row, = self.site.upcoming(*args[1:])
+        target = self.site.move_options(*args, row)[0]
+        for flag in (None, 1):
+            with self.site.connection() as db:
+                db.execute("UPDATE slots SET review=? WHERE id=?", (flag, target["id"]))
+            choices = self.site.move_options(*args, row)
+            self.assertNotIn(target["id"], [s["id"] for s in choices])
+            self.assertIsNone(self.site.move_options(*args, row, target=target, key="review"))
+            self.assertEqual(self.site.appointments(self.ui.session), before)
+
     def test_changed_target_or_lost_grant_cannot_move_a_visit(self):
         self.book(["eli"], DAYS[0], "Dr. Aspen")
         grant = self.grants["eli"]

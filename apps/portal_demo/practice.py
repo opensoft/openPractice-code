@@ -363,7 +363,7 @@ class Practice:
             require((person["practice"], person["office"]) == (PRACTICE, OFFICE))
             visit = api._visit(grant.subject, row["thread"])
             options = api._booking_choices_for(person, (visit,)).get(row["thread"], ())
-            choices = tuple(s for s in options if not s["review"]
+            choices = tuple(s for s in options if s["review"] == 0
                             and s["ends"] - s["starts"] == row["ends"] - row["starts"])
             if target is not None:
                 if target not in choices:

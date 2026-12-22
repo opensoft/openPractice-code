@@ -9,7 +9,7 @@ from dated_capacity import capacity_lines
 from friday import Coverage, DATES, change, choices, shifts
 from open_practice.patient_portal.workflows import Held
 from portal_model import FlutterPortal
-from practice import Practice, select_role
+from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
 
 
@@ -33,6 +33,22 @@ class FridayTests(TestCase):
 
     def summary(self):
         return capacity_lines(self.planner, self.planner.snapshot())
+
+    def test_departure_after_friday_shift_does_not_displace_a_visit(self):
+        self.ui.facility("N2")
+        refs = ["N2-2", "N2-3", "N2-4"]
+        for save in (True, False):
+            form = RosterForm(self.site, self.ui.session, "N2")
+            form.apply(self.ui, refs, save=save, weekday=None if save else 4)
+        change(self.planner, Coverage(self.day), 120)
+        before = self.summary()[1]
+        self.assertIn("Dated visits that fit · N1-2, N1-3, N1-4, N2-2.", before)
+        periods = self.site.roster.active_periods(PRACTICE, "group-N2", "N2", refs)
+        self.site.roster.discharge("after", periods["N2-2"], at=NOW + timedelta(days=4, hours=3, minutes=30))
+        self.assertEqual(self.summary()[1], before)
+        early = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-2",))["N1-2"]
+        self.site.roster.discharge("early", early, at=NOW + timedelta(days=4, hours=1, minutes=34))
+        self.assertIn("N1-2", self.summary()[1].split("Still pending · ")[1])
 
     def test_confirm_one_date_and_restore_then_withdraw(self):
         original = demand(self.site)

@@ -188,7 +188,8 @@ def _friday(data, shift, visits, deadlines):
     # The confirmed provider has one block across all sites. No relief shift is implied.
     block = replace(data.first, minutes=shift.minutes,
                     eligible_sites=available_sites(data.first.provider, shift.day) & data.first.eligible_sites)
-    plan = route_for_day(replace(data, first=block), shift.day, visits, deadlines)
+    cutoffs = {ref: limit for ref, limit in deadlines.items() if limit < block.minutes}
+    plan = route_for_day(replace(data, first=block), shift.day, visits, cutoffs)
     label = f"{shift.day:%a %b %d} · {len(visits)} requested · {shift.minutes} minutes confirmed"
     if not plan:
         return f"{label} · All pending. Check travel, service dates and capacity."

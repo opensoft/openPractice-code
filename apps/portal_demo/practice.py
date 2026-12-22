@@ -31,6 +31,7 @@ SITES = {"N1": "Willow Court", "N2": "Oak Terrace", "S1": "Pine House", "S2": "R
 ROSTERS = {site: tuple(f"{site}-{i}" for i in range(1, 5)) for site in SITES}
 
 
+PERIODS = {"Morning": (0, 720), "Afternoon": (720, 1440)}
 CLINIC_HOURS = {"Dr. Aspen": 9, "Dr. Lake": 14}
 DAYS = tuple(NOW.replace(day=day, hour=0) for day in (5, 6, 7, 8))
 
@@ -40,21 +41,28 @@ class FamilyFilter:
     """Only the host's published demo days and providers can become search criteria."""
     day: datetime | None = None
     provider: str | None = None
+    period: str | None = None
 
     def __post_init__(self):
+        require(self.period in (None, *PERIODS))
         require(self.day in (None, *DAYS) and self.provider in (None, *CLINIC_HOURS))
 
     def window(self):
         start = self.day or DAYS[0]
         end = (self.day or DAYS[-1]) + timedelta(days=1)
-        return SearchWindow(int(start.timestamp()), int(end.timestamp()), provider=self.provider)
+        return SearchWindow(int(start.timestamp()), int(end.timestamp()), provider=self.provider,
+                            daily_utc_minutes=PERIODS.get(self.period))
 
     def summary(self):
         day = self.day.strftime("%a, %b %-d") if self.day else "Any day"
-        return f"{day} · {self.provider or 'Any provider'}"
+        label = f"{day} · {self.provider or 'Any provider'}"
+        return f"{label} · {self.period} UTC" if self.period else label
 
     def choices(self):
         yield "Find appointments", self
+        for period in (*PERIODS, None):
+            if period != self.period:
+                yield period or "Any time", replace(self, period=period)
         for name in (*CLINIC_HOURS, None):
             if name != self.provider:
                 yield name or "Any provider", replace(self, provider=name)

@@ -62,6 +62,13 @@ def exercise(browser, url):
     see(family, "Thu, Jan 7 · Dr. Lake")
     see(family, "14:00–15:30")
     assert family.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 1
+    click(family, "Morning")
+    see(family, "No consecutive visits fit.")
+    assert not family.get_by_role("button", name=CONFIRM_APPOINTMENTS).count()
+    click(family, "Afternoon")
+    see(family, "Thu, Jan 7 · Dr. Lake · Afternoon UTC")
+    see(family, "14:00–15:30")
+    click(family, "Any time")
     click(family, "Any provider")
     click(family, "Any day")
     click(family, FIND_APPOINTMENTS)

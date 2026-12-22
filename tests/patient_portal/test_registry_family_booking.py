@@ -94,6 +94,16 @@ class FamilyBookingTests(TestCase):
                        SearchWindow(start, end, "Dr Lake"), SearchWindow(start, end, location="East clinic")]:
             self.assertEqual(self.search(window=window), ())
 
+    def test_daily_utc_window_is_bounded_and_repeats_each_day(self):
+        for bad in ((-1, 1), (0, 1441), (720, 720), (2, 1), (False, 720), (0,), "morning"):
+            with self.assertRaises(Held):
+                SearchWindow(0, 86400, daily_utc_minutes=bad)
+        window = SearchWindow(0, 3 * 86400, daily_utc_minutes=(540, 720))
+        for day in (0, 86400, 172800):
+            for start, end, fits in ((540, 720, True), (539, 600, False), (700, 721, False)):
+                row = {"starts": day + 60 * start, "ends": day + 60 * end}
+                self.assertEqual(window.includes(row, ("A", "B")), fits)
+
     def test_transfer_before_search_response_withholds_whole_offer(self):
         @contextmanager
         def transfer_at_commit():

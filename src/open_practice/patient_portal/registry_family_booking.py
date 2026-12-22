@@ -68,12 +68,24 @@ class SearchWindow:
     end: int
     provider: str | None = None
     location: str | None = None
+    daily_utc_minutes: tuple[int, int] | None = None
 
     def __post_init__(self):
         require(type(self.start) is int and type(self.end) is int and self.start < self.end)
         _references(*(ref for ref in (self.provider, self.location) if ref is not None))
 
+        bounds = self.daily_utc_minutes
+        if bounds is not None:
+            require(type(bounds) is tuple and len(bounds) == 2 and all(type(v) is int for v in bounds))
+            require(0 <= bounds[0] < bounds[1] <= 1440)
+
     def includes(self, row, resource):
+        # Apply daily bounds to every slot before grouping and limiting offers.
+        if self.daily_utc_minutes is not None:
+            first, last = self.daily_utc_minutes
+            midnight = row["starts"] - row["starts"] % 86400
+            if row["starts"] < midnight + first * 60 or row["ends"] > midnight + last * 60:
+                return False
         return (self.start <= row["starts"] and row["ends"] <= self.end
                 and self.provider in (None, resource[0]) and self.location in (None, resource[1]))
 

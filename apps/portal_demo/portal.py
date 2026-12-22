@@ -288,7 +288,7 @@ class PortalUI:
         self.focus = set(refs)
         self.filters = filters
         if not self.offers:
-            self.message = "No consecutive visits fit. Try another day or provider."
+            self.message = "No consecutive visits fit. Try another day, time or provider."
 
     def confirm(self, offer, request_id):
         visits = self.db.booking.confirm(self.db.command, self.db.principal(self.who), self.session,
@@ -318,7 +318,7 @@ class PortalUI:
                          for r in patients)
         buttons = self.choice_buttons(self.searches())
         content += panel(f'<form method="post" action="/">{fields}<h2>{escape(self.filters.summary())}</h2>'
-                         '<p>Choose a day or provider to search again for the selected family members.</p>'
+                         '<p>Choose a day, time or provider. Morning ends at noon UTC.</p>'
                          f'{buttons}</form>')
         if self.offers:
             content += ('<h2>Available blocks</h2>'

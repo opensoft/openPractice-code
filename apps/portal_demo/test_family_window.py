@@ -58,8 +58,34 @@ class FamilyWindowTests(TestCase):
         self.ui.act(self.action("Any provider"), self.members)
         self.assertEqual([o.clinician for o in self.ui.offers], ["Dr. Lake"])
 
+    def test_period_filters_all_days_before_limit_without_dropping_the_selected_child(self):
+        self.ui.act(self.action("Afternoon"), ["nia"])
+        self.assertEqual(len(self.ui.offers), 10)
+        self.assertTrue(all(o.clinician == "Dr. Lake" for o in self.ui.offers))
+        self.assertEqual(self.ui.offers[-1].starts, int(DAYS[-1].replace(hour=14, minute=30).timestamp()))
+        self.ui.act(self.action("Fri, Jan 8"), ["nia"])
+        self.ui.act(self.action("Dr. Aspen"), ["nia"])
+        self.assertFalse(self.ui.offers)
+        self.assertEqual(self.ui.filters.summary(), "Fri, Jan 8 · Dr. Aspen · Afternoon UTC")
+        self.ui.act(self.action("Any time"), ["nia"])
+        self.assertEqual(len(self.ui.offers), 3)
+        self.assertTrue(all(o.clinician == "Dr. Aspen" for o in self.ui.offers))
+        self.assertEqual(self.ui.focus, {"nia"})
+
+    def test_whole_group_must_fit_before_noon(self):
+        # Start the morning block at 10:30, then shift it a minute later.
+        start = int(DAYS[0].replace(hour=9).timestamp())
+        for minutes in (90, 1):
+            with self.db.connection() as db:
+                db.execute("UPDATE slots SET starts=starts+?,ends=ends+? WHERE starts>=? AND starts<?",
+                           (minutes * 60, minutes * 60, start, start + 10800))
+            self.ui.find(self.members, filters=FamilyFilter(DAYS[0], period="Morning"))
+            self.assertEqual(len(self.ui.offers), int(minutes == 90))
+        self.ui.find(self.members, filters=FamilyFilter(DAYS[0], period="Afternoon"))
+        self.assertEqual([o.clinician for o in self.ui.offers], ["Dr. Lake"])
+
     def test_invalid_choices_and_unrelated_patients_are_rejected(self):
-        for fields in ({"provider": "other"}, {"day": DAYS[0].replace(day=9)}):
+        for fields in ({"period": "Tonight"}, {"provider": "other"}, {"day": DAYS[0].replace(day=9)}):
             with self.assertRaises(Held):
                 FamilyFilter(**fields)
         with self.assertRaises(Held):

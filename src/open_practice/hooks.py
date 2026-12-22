@@ -64,3 +64,5 @@ scheduler_events = {
         "15 12 * * *": ["open_practice.rebalance_scheduler.scheduled_review"],
     }
 }
+
+openpractice_patient_link_peer = ["open_practice.ehr_handoff.peer"]

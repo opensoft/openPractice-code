@@ -97,7 +97,7 @@ def _local_index(cfg):
     return result
 
 
-def listed_encounters(rows, subscribers, practice, office):
+def listed_encounters(rows, subscribers, practice, office, *, include_links=False):
     """One local snapshot for this authorized listing only. Never cache it across actions."""
     import frappe
 
@@ -120,7 +120,8 @@ def listed_encounters(rows, subscribers, practice, office):
         revoked = {uid for uid, in frappe.db.sql(
             f"SELECT uid FROM ehr_revoked WHERE pair=%s AND uid IN ({placeholders})", (pair_id(cfg), *keys),
         )}
-        return {source: ref for source, (uid, ref) in selected.items() if uid not in revoked}
+        return {source: (uid, ref) if include_links else ref
+                for source, (uid, ref) in selected.items() if uid not in revoked}
     except (ValueError, KeyError, TypeError, AttributeError):
         return {}
 

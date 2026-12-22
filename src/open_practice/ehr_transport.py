@@ -99,7 +99,7 @@ def response(packet):
     return b64encode(packet).decode("ascii")
 
 
-def exchange(cfg, uid, version, packet, *, patient_link=False):
+def exchange(cfg, uid, version, packet, *, patient_link=False, handoff=False, timeout=(3, 12)):
     import requests
 
     chart = cfg["role"] == "chart"
@@ -107,6 +107,9 @@ def exchange(cfg, uid, version, packet, *, patient_link=False):
     method = "open_practice.ehr_site.receive" if chart else "open_chart.ehr_site.read"
     if patient_link:
         method = ("open_practice" if chart else "open_chart") + ".ehr_links.receive"
+    if handoff:
+        check(not chart and not patient_link)
+        method = "open_chart.ehr_handoff.receive"
     origin = cfg["origin"]
     url = urlsplit(origin)
     local = (
@@ -121,12 +124,15 @@ def exchange(cfg, uid, version, packet, *, patient_link=False):
         headers["Host"] = target
     with requests.Session() as client:
         client.trust_env = False
-        result = client.post(
-            origin + "/api/method/" + method,
-            headers=headers,
-            timeout=(3, 12),
-            allow_redirects=False,
-            json={"wire": b64encode(packet).decode("ascii"), "uid": uid, "version": version},
-        )
+        try:
+            result = client.post(
+                origin + "/api/method/" + method,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+                json={"wire": b64encode(packet).decode("ascii"), "uid": uid, "version": version},
+            )
+        except requests.Timeout:
+            raise TimeoutError() from None
         check(result.status_code == 200, "peer_unavailable")
         return decode_wire(result.json()["message"])

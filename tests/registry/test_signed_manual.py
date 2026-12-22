@@ -326,6 +326,115 @@ class SignedSessionTests(TestCase):
                 signed_visits.mapped_encounter(source, SUB, h.visit.day, ("clinic", "office", "patient"))
         self.check.assert_not_called()
 
+    def test_status_requires_admitted_office_and_unrevoked_mapping(self):
+        from open_practice import ehr_handoff
+        from open_practice.handoff_wire import PIN
+
+        h = self.h
+        row = h.wrap()
+        cfg = h.site.conf["ehr_exchange"]
+        cfg.update(documentation_status_pin=PIN, handoff_enabled=True)
+        apply = documentation.sessions.apply_documentation_status
+        with patch.object(ehr_handoff, "_request") as send:
+            for setting in (None, ["other", "office"], ["clinic", "other"]):
+                if setting:
+                    cfg["handoff_office"] = setting
+                apply(h.scope, "clinic", row)
+                self.assertIn("filing_clock", row)
+                self.assertNotIn("documentation_hold", row)
+            cfg["handoff_office"] = ["clinic", "office"]
+            h.site.db.sql.return_value = [(self.uid,)]
+            apply(h.scope, "clinic", row)
+            self.assertIn("filing_clock", row)
+            send.assert_not_called()
+
+    def test_native_enrollment_is_scoped_to_one_office(self):
+        from open_practice import ehr_handoff
+        from open_practice.handoff_wire import PIN
+
+        h = self.h
+        h.wrap()
+        cfg = h.site.conf["ehr_exchange"]
+        cfg.update(documentation_status_pin=PIN, handoff_enabled=True)
+        with patch.object(ehr_handoff, "_request") as send:
+            for invalid in (None, [], ["clinic", ""], ["clinic", 12]):
+                cfg["handoff_office"] = invalid
+                with self.assertRaises(ApiFault):
+                    documentation.sessions.prepare_documentation_status(h.selected, "clinic")
+                self.assertIsNone(h.case)
+            cfg["handoff_office"] = ["clinic", "other"]
+            self.assertIsNone(documentation.sessions.prepare_documentation_status(h.selected, "clinic"))
+            self.check.return_value = REF, True
+            self.prepare()
+            self.assertEqual(h.case.charge_source, "Chart")
+            send.assert_not_called()
+
+    def test_native_unsigned_and_missing_status_block_even_manual_prepare(self):
+        from open_practice import ehr_handoff
+        from open_practice.handoff_wire import PIN
+
+        h = self.h
+        h.site.conf["ehr_exchange"].update(documentation_status_pin=PIN, handoff_enabled=True,
+                                            handoff_office=["clinic", "office"])
+        h.site.conf["open_practice_test_filing_deadlines"] = {h.source: "2000-01-01T00:00:00Z"}
+        row = h.wrap()
+        sessions = documentation.sessions
+
+        def status(cfg, action, body, **options):
+            self.assertEqual((action, body["pin"]), ("status", PIN))
+            return "1" * 32, dict({k: v for k, v in body.items() if k != "pin"}, request="1" * 32, status=state)
+
+        with patch.object(ehr_handoff, "_request", side_effect=status):
+            state = "unsigned"
+            sessions.apply_documentation_status(h.scope, "clinic", row)
+            self.assertEqual(row["documentation_hold"]["status"], "unsigned")
+            self.assertNotIn("can_prepare_mock_billing", row)
+            for state in ("unsigned", "unavailable", "withdrawn", "invalid"):
+                with self.assertRaises(ApiFault) as held:
+                    sessions.prepare_documentation_status(h.selected, "clinic")
+                self.assertEqual((held.exception.status, held.exception.code), (409, "action_held"))
+            with self.assertRaises(ApiFault):
+                self.prepare()
+            self.check.assert_not_called()
+            self.assertIsNone(h.case)
+            state = "final"
+            prepared = sessions.prepare_documentation_status(h.selected, "clinic")
+            self.assertFalse(h.site.db.get_value.call_args.kwargs["for_update"])
+            with self.assertRaises(ApiFault):
+                sessions.prepare_mock_billing(h.selected, "clinic", "drift", prepared=dict(prepared, day="other"))
+            self.assertIsNone(h.case)
+            self.check.return_value = REF, True
+            sessions.prepare_mock_billing(h.selected, "clinic", "fresh", prepared=prepared)
+            h.case.insert.assert_called_once()
+
+    def test_slow_chart_cannot_restart_a_full_timeout_for_every_visit(self):
+        from open_practice import ehr_handoff
+        from open_practice.handoff_wire import LINK_PIN, PIN
+
+        h = self.h
+        h.site.conf["ehr_exchange"].update(documentation_status_pin=PIN, handoff_enabled=True,
+                                            handoff_office=["clinic", "office"],
+                                            patient_link_pin=LINK_PIN, link_key=token_bytes(32).hex())
+        rows = []
+        for i in range(20):
+            ref, source = f"delay-{i}", f"appointment-{i}"
+            self.link["encounters"].append(ref)
+            self.link["billing_visits"][ref] = dict(self.visit, appointment_id=source)
+            rows.append(dict(stage="wrapped", mode="in-person", day=h.visit.day, time=h.visit.slot,
+                             appointment_id=source, patient_id="patient"))
+        h.site.db.sql.return_value = []
+        with patch.object(ehr_handoff, "exchange", side_effect=TimeoutError) as peer:
+            documentation.sessions._apply_billing_status(rows, "clinic", "office")
+            peer.assert_not_called()
+            queries = h.site.db.sql.call_count
+            documentation.sessions.apply_documentation_status(h.scope, "clinic", {"sessions": rows})
+            self.assertEqual(h.site.db.sql.call_count, queries + 1)
+        self.assertEqual(peer.call_count, 1)
+        self.assertLessEqual(sum(peer.call_args.kwargs["timeout"]), 3)
+        self.assertTrue(all(r["billing_check_required"] and not r["ready_for_billing"] for r in rows))
+        self.assertTrue(all("filing_clock" in r and "documentation_hold" not in r for r in rows))
+        self.check.assert_not_called()
+
     def test_large_listing_batches_revocations_and_preserves_ambiguity(self):
         h = self.h
         other_uid = str(uuid4())

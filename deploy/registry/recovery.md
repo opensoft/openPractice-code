@@ -66,6 +66,65 @@ Check that the entry disappears after refresh.
 Existing sessions keep their recorded roster reference. Visits recorded without a provider stay unassigned.
 Reconcile the approved roster after recovery before allowing new bookings.
 
+## Staff patient links
+
+Initial links are off by default. A clinician assignment, a matching name or
+a patient read grant cannot activate a link. The server requires an active
+patient and the same named staff member with both `patient.read` and
+`patient.ehr.link` in that office. Only a current patient view offers the
+action. Confirm a comparison explicitly. After an interrupted request use
+the latest request check before trying again.
+
+Before enabling an office, obtain bilateral approval and install an adapter
+for the approved peer. Its Frappe hook `openpractice_patient_link_peer`
+exports a dotted factory name. The factory receives a `LinkRoute` and
+returns a peer that authenticates access, reads demographics by reference,
+checks the displayed revision at exchange and can read back the original
+result by its references. It must support linked demographics for a fresh
+comparison after a changed record. For an existing chart, the adapter may
+raise `RevisionRejected` during exchange or result lookup only when the
+original link and message IDs identify a permanent no-write decision.
+A missing response, timeout or ordinary conflict leaves the request pending.
+After a verified rejection, compare again and confirm a fresh request.
+Never use the test peer on a serving site.
+
+The site operator selects that installed factory under
+`registry_ehr_links[practice_id][office_id]` with exactly three keys,
+`adapter`, `practice_issuer` and `ehr_issuer`. The issuers must match
+the site's `ehr_exchange` practice and chart. Use the existing site journal
+key and audit configuration. Keep the office entry absent until the peer
+supports first-link results and replay. A revocation acknowledgement cannot
+substitute for a link result. Linking alone never approves billing.
+
+### Native openChart handoff
+
+Use `open_practice.ehr_handoff.peer` for an admitted openChart pair. Both
+sites must opt in with `handoff_enabled` and agree on the practice, chart,
+`handoff_office` (practice and office IDs), and patient-link contract. The
+chart operator assigns allowed targets or creation permission for each
+synthetic subject. In the practice site's exchange settings, mirror only
+approved creation grants in `handoff_subjects` by opaque practice patient ID
+with `active` and `create` both set to JSON true. Without a matching grant
+the practice offers comparison only. Keep both sites synchronized and reload
+workers after changes. The chart integration user needs the
+`OC Patient Link Integration` role. Keep the clinical signer separate.
+Verify both sites' `documentation_status_pin` against the exact bytes of
+`openpractice-ehr-documentation-status-1.0.schema.json` before testing.
+
+Start with an unlinked registry patient. Compare the intended chart, then
+confirm as the same authorized staff member. Check the saved result after
+a lost reply. Reconcile the active link on both sites before mapping a
+subscriber, provider, patient and scheduled encounter. Do not infer those
+mappings from a name match.
+
+For a wrapped, mapped visit, start documentation in openChart and reload
+the schedule. An explicit unsigned response must hold preparation even if
+the filing deadline has passed. A missing or mismatched status gives no
+assurance of finality. Preparation requires a fresh matching final status
+before the practice lock, rechecks the same visit under lock and still
+checks the signed clinical facts for chart billing. After the clinician finalizes the chart, repeat preparation
+and verify one draft for the visit, with no automatic charge or claim.
+
 ## Record a staff-grant revocation
 
 An authorized site operator may deactivate an existing grant from offline Bench. Use the opaque grant reference and the named approver's active human roster reference in the same practice. Verify the approval through the practice's operating procedure before invoking the command. The journal stores the grant and roster references and a keyed scope commitment. A retry reconciles the existing event with the independent journal.

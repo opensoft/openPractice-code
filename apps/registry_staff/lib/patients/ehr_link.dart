@@ -4,18 +4,32 @@ import 'package:material_ui/material_ui.dart';
 
 import '../registry_api.dart';
 
-/// Isolated comparison surface until the live registry and EHR routes are approved.
+/// Compare a practice patient with a record from the office-approved EHR.
 class EhrLink extends StatefulWidget {
-  const EhrLink({super.key, required this.api, required this.patientId});
+  const EhrLink({
+    super.key,
+    required this.api,
+    required this.patientId,
+    this.scope,
+    this.allowCreate = true,
+    this.onAccessLost,
+  });
 
   final RegistryApi api;
+  final bool allowCreate;
   final String patientId;
+  final ({String practice, String office})? scope;
+  final VoidCallback? onAccessLost;
 
   @override
   State<EhrLink> createState() => _EhrLinkState();
 }
 
-class _EhrLinkState extends State<EhrLink> {
+class _EhrLinkState extends State<EhrLink> with AutomaticKeepAliveClientMixin {
+  // Scrolling the record must not discard an unresolved confirmation.
+  @override
+  bool get wantKeepAlive => true;
+
   final target = TextEditingController();
   Record? view;
   String? error;
@@ -57,9 +71,13 @@ class _EhrLinkState extends State<EhrLink> {
       access.cancel();
       _watchAccess();
     }
-    if (changed || widget.patientId != oldWidget.patientId) {
+    if (changed ||
+        widget.patientId != oldWidget.patientId ||
+        widget.scope != oldWidget.scope) {
       reset();
       target.clear();
+    } else if (!widget.allowCreate && view?['mode'] == 'create_new') {
+      reset(recovery: recovering);
     }
   }
 
@@ -130,7 +148,8 @@ class _EhrLinkState extends State<EhrLink> {
               text(record[key]) ||
               chart && record.containsKey(key) && record[key] == null,
         );
-    if (result['mode'] != mode ||
+    if ((mode == 'create_new' && !widget.allowCreate) ||
+        result['mode'] != mode ||
         !text(result['comparison']) ||
         !text(result['ehr_issuer']) ||
         !valid(result['practice']) ||
@@ -147,7 +166,14 @@ class _EhrLinkState extends State<EhrLink> {
     final stale =
         failure.code == 'refresh_search' || failure.code == 'not_found';
     if (stale || failure.code == 'action_held') {
-      reset(recovery: recovering || failure.code == 'action_held');
+      // An in-flight change may follow a successful write at the EHR.
+      // Check the journal before offering another initial comparison.
+      reset(
+        recovery:
+            recovering ||
+            operation == 'confirm_ehr_link' ||
+            failure.code == 'action_held',
+      );
     } else if (originalTicket != null) {
       // The registry itself may never have received the initial confirmation.
       // Keep only the signed ticket. No automatic send or new selection.
@@ -159,7 +185,7 @@ class _EhrLinkState extends State<EhrLink> {
     }
     if (stale) {
       error = recovering
-          ? 'The records changed. Check the latest request and compare again.'
+          ? 'The records changed. Check the latest request before you compare again.'
           : 'The comparison is no longer available. Check the ID and compare again.';
     } else {
       error = failure.message;
@@ -172,6 +198,8 @@ class _EhrLinkState extends State<EhrLink> {
     void Function(Record) receive,
   ) async {
     final api = widget.api;
+    final onAccessLost = widget.onAccessLost;
+    final scope = widget.scope;
     final retryOnLookupFailure = operation == 'reconcile_ehr_link' && canRetry;
     final attempt = ++generation;
     setState(() {
@@ -183,13 +211,20 @@ class _EhrLinkState extends State<EhrLink> {
       error = null;
     });
     try {
-      final result = await api.call(operation, body);
+      final result = await api.call(operation, {
+        ...body,
+        if (scope != null) ...{
+          'practice_id': scope.practice,
+          'office_id': scope.office,
+        },
+      });
       if (!mounted || generation != attempt) return;
       setState(() {
         busy = false;
         receive(result);
       });
     } on RegistryFailure catch (failure) {
+      if (failure.accessLost) onAccessLost?.call();
       if (!mounted || !identical(widget.api, api)) return;
       // A denied session also ends access after switching to another patient.
       if (failure.accessLost) {
@@ -208,7 +243,10 @@ class _EhrLinkState extends State<EhrLink> {
     if (busy || outcome != null) return;
     target.clear();
     _request('reconcile_ehr_link', {'patient_id': widget.patientId}, (receipt) {
-      if (receipt['status'] == 'no_request') {
+      if (receipt['status'] == 'revision_rejected') {
+        reset();
+        error = 'The chart changed before linking. Compare the records again.';
+      } else if (receipt['status'] == 'no_request') {
         reset();
         error = 'No saved request was found. Compare the records again.';
       } else {
@@ -264,6 +302,7 @@ class _EhrLinkState extends State<EhrLink> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final theme = Theme.of(context);
     final comparison = view;
     final existing = comparison?['mode'] != 'create_new';
@@ -304,10 +343,11 @@ class _EhrLinkState extends State<EhrLink> {
             onPressed: busy ? null : () => preview(),
             child: const Text('Compare records'),
           ),
-          TextButton(
-            onPressed: busy ? null : () => preview(create: true),
-            child: const Text('Create a new openChart patient'),
-          ),
+          if (widget.allowCreate)
+            TextButton(
+              onPressed: busy ? null : () => preview(create: true),
+              child: const Text('Create a new openChart patient'),
+            ),
         ] else if (comparison != null) ...[
           Text(
             recovering

@@ -289,11 +289,11 @@ def _session_event(row):
     }}
 
 
-def _visit(practice, office, appointment):
+def _visit(practice, office, appointment, *, for_update=True):
     row = frappe.db.get_value(
         desk.APPOINTMENT,
         {"name": appointment, "registry_practice": practice, "registry_office": office},
-        SESSION_FIELDS, as_dict=True, for_update=True,
+        SESSION_FIELDS, as_dict=True, for_update=for_update,
     )
     if not row:
         raise ApiFault(404, "not_found")
@@ -533,7 +533,7 @@ def _apply_billing_status(sessions, practice, office):
             continue
         if signed and not case:
             # Only mapped, authorized visits with an explicit check action reach this point.
-            # The signed protocol cannot distinguish unsigned from missing or unconfirmed facts.
+            # Use a separate, explicit status. Silence keeps the existing neutral clock.
             deadlines = frappe.conf.get("open_practice_test_filing_deadlines")
             due = deadlines.get(row["appointment_id"]) if isinstance(deadlines, dict) else None
             row["filing_clock"] = filing_clock(due)
@@ -550,7 +550,73 @@ def _can_read_patient(practice, office):
     return True
 
 
-def prepare_mock_billing(payload, practice, request_id):
+def _native_status(practice, office):
+    cfg = frappe.conf.get("ehr_exchange")
+    if not isinstance(cfg, dict) or not ("documentation_status_pin" in cfg or cfg.get("handoff_enabled") is True):
+        return False
+    # Another explicitly admitted office keeps its ordinary signed billing path.
+    # A malformed native route must never be taken as permission to bypass finality.
+    route = cfg.get("handoff_office")
+    if not isinstance(route, list) or len(route) != 2:
+        return True
+    try:
+        return [opaque_id(value) for value in route] == [practice, office]
+    except ApiFault:
+        return True
+
+
+def _statuses(practice, office, rows):
+    """Read only locally mapped visits, outside the practice write transaction."""
+    from open_practice.ehr_handoff import StatusPreview
+
+    if not _current_billing_setup():
+        return {}
+    for capability in (CAPABILITY, "patient.read"):
+        authorize_request(practice_id=practice, office_id=office, capability=capability, for_update=False)
+    subscribers = unique_subscribers(registry_mock_subscribers(practice))
+    candidates = [r for r in rows if r["patient_id"] in subscribers]
+    mapped = signed_visits.listed_encounters(candidates, subscribers, practice, office, include_links=True)
+    preview = StatusPreview(practice, office)
+    return {r["appointment_id"]: preview.read(*mapped[r["appointment_id"]], subscribers[r["patient_id"]])
+            for r in candidates if r["appointment_id"] in mapped}
+
+
+def apply_documentation_status(payload, practice, result):
+    """An optional status failure cannot turn an already committed booking into a failed write."""
+    try:
+        if not _native_status(practice, payload["office_id"]):
+            return
+        rows = [r for r in result.get("sessions", [result]) if "filing_clock" in r]
+        if not rows:
+            return
+        statuses = _statuses(practice, payload["office_id"], rows)
+        for row in rows:
+            if statuses.get(row["appointment_id"]) == "unsigned":
+                row["documentation_hold"] = dict(row.pop("filing_clock"), status="unsigned")
+                row.pop("can_prepare_mock_billing", None)
+    except Exception:
+        # Keep the neutral clock. The preparation endpoint obtains its own fresh evidence.
+        return
+
+
+def prepare_documentation_status(payload, practice):
+    """Only an exact final response can admit native preparation, including a manual draft."""
+    closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
+    office = opaque_id(payload["office_id"])
+    if not _native_status(practice, office) or not signed_visits.enabled(frappe.conf):
+        return None
+    if not desk.enabled():
+        raise ApiFault(403, "permission_denied")
+    authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=False)
+    visit = _visit(practice, office, opaque_id(payload["appointment_id"]), for_update=False)
+    row = _project(visit)
+    if (row["stage"] != "wrapped" or row["mode"] != "in-person"
+            or _statuses(practice, office, [row]).get(visit.name) != "final"):
+        raise ApiFault(409, "action_held")
+    return row
+
+
+def prepare_mock_billing(payload, practice, request_id, *, prepared=None):
     closed_fields(payload, SCOPE_FIELDS | {"appointment_id"})
     office, actor = _scope(payload, practice)
     if not _current_billing_setup():
@@ -561,6 +627,8 @@ def prepare_mock_billing(payload, practice, request_id):
     authorize_request(practice_id=practice, office_id=office, capability="patient.read", for_update=True)
     visit = _visit(practice, office, opaque_id(payload["appointment_id"]))
     _allows_activity(practice, office, visit.registry_patient, visit.day)
+    if _native_status(practice, office) and prepared != _project(visit):
+        raise ApiFault(409, "action_held")
     try:
         result = prepare_registry_mock_billing(visit.name, actor=actor, request_id=request_id)
         if isinstance(result, charge_reconciliation.BillingHold):

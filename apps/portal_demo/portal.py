@@ -557,6 +557,10 @@ class PortalUI:
                 label = f"Review {len(dates)} dates for {ref}"
                 yield label, lambda rows=tuple(dates): self.navigate(
                     lambda: self.withdraw_review(form, rows, by_resident=True))
+                for targets in form.queue.resident_options(dates):
+                    label = f"Move {len(dates)} dates for {ref} to {targets[0]:%A}s"
+                    yield label, lambda rows=tuple(dates), days=targets: self.navigate(
+                        lambda: self.resident_move_review(form, rows, days))
         for day, group in groups.items():
             if len(group) < 2:
                 continue
@@ -567,9 +571,26 @@ class PortalUI:
                     label = f"Move {len(group)} requests · {day:%b %d} to {target:%b %d}"
                     yield label, lambda rows=tuple(group), d=target: self.move_date(form, rows, d)
 
+    def resident_move_review(self, form, rows, targets):
+        visible, _ = form.queue.weekly_state(form.session, form.selection)
+        current = form.queue.request_group(visible, rows[0], by_resident=True)
+        if current != rows or targets not in form.queue.resident_options(current):
+            self.navigate(self.roster, "Requests changed. Review the current roster.")
+            return self.screen()
+
+        def confirm():
+            form.queue.move_resident(form.session, form.selection, rows, targets)
+            self.navigate(self.roster, f"Moved {len(rows)} requests for {rows[0].resident}. No time is reserved.")
+
+        label = f"{SITES[self.site]} · Resident {rows[0].resident}"
+        detail = " ".join(f"{r.day:%a %b %d} to {d:%a %b %d} ({r.minutes} min)." for r, d in zip(rows, targets))
+        note = " Practice review is required. No time is reserved."
+        actions = [("Keep dates", lambda: self.navigate(self.roster)), ("Confirm new dates", confirm)]
+        return self.review_panel("Review new dates", label, detail + note, actions)
+
     def withdraw_review(self, form, rows, *, by_resident=False):
         current, _ = form.queue.weekly_state(form.session, form.selection)
-        if rows != form.queue.withdrawal_group(current, rows[0], by_resident=by_resident):
+        if rows != form.queue.request_group(current, rows[0], by_resident=by_resident):
             self.navigate(self.roster, "Requests changed. Review the current roster.")
             return self.screen()
 

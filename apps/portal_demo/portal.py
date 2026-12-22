@@ -507,8 +507,15 @@ class PortalUI:
 
     def date_actions(self, form):
         groups = {}
+        residents = {}
         for row in form.weekly:
             groups.setdefault(row.day, []).append(row)
+            residents.setdefault(row.resident, []).append(row)
+        for ref, dates in residents.items():
+            if len(dates) > 1:
+                label = f"Review {len(dates)} dates for {ref}"
+                yield label, lambda rows=tuple(dates): self.navigate(
+                    lambda: self.withdraw_review(form, rows, by_resident=True))
         for day, group in groups.items():
             if len(group) < 2:
                 continue
@@ -519,21 +526,30 @@ class PortalUI:
                     label = f"Move {len(group)} requests · {day:%b %d} to {target:%b %d}"
                     yield label, lambda rows=tuple(group), d=target: self.move_date(form, rows, d)
 
-    def withdraw_review(self, form, rows):
-        day = rows[0].day
+    def withdraw_review(self, form, rows, *, by_resident=False):
         current, _ = form.queue.weekly_state(form.session, form.selection)
-        if rows != tuple(row for row in current if row.day == day):
+        if rows != form.queue.withdrawal_group(current, rows[0], by_resident=by_resident):
             self.navigate(self.roster, "Requests changed. Review the current roster.")
             return self.screen()
 
-        def confirm():
-            form.queue.withdraw_date(form.session, form.selection, rows)
-            self.navigate(self.roster, f"Withdrew {len(rows)} requests for {day:%b %d}. Other dates are unchanged.")
+        if by_resident:
+            withdraw = form.queue.withdraw_resident
+            subject = "Resident " + rows[0].resident
+            detail = ", ".join(f"{r.day:%a %b %d} ({r.minutes} min)" for r in rows)
+            message = f"Withdrew {len(rows)} requests for {subject}. Other residents are unchanged."
+        else:
+            withdraw = form.queue.withdraw_date
+            subject = f"{rows[0].day:%a %b %d}"
+            detail = ", ".join(f"{r.resident} ({r.minutes} min)" for r in rows)
+            message = f"Withdrew {len(rows)} requests for {rows[0].day:%b %d}. Other dates are unchanged."
 
-        residents = ", ".join(f"{r.resident} ({r.minutes} min)" for r in rows)
+        def confirm():
+            withdraw(form.session, form.selection, rows)
+            self.navigate(self.roster, message)
+
         actions = [("Keep requests", lambda: self.navigate(self.roster)), ("Confirm withdrawal", confirm)]
-        return self.review_panel("Review withdrawal", f"{SITES[self.site]} · {day:%a %b %d}",
-                                 "Withdraw pending requests for " + residents + "?", actions)
+        return self.review_panel("Review withdrawal", f"{SITES[self.site]} · {subject}",
+                                 "Withdraw pending requests for " + detail + "?", actions)
 
     def move_date(self, form, rows, target):
         form.queue.move_date(form.session, form.selection, rows, target)

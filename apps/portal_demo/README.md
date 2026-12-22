@@ -55,6 +55,8 @@ On a facility roster select one or more available residents, then choose **Save 
 
 **Request Mondays and Wednesdays for 3 weeks** sends six dated requests per resident together. This option requires service and coordinator access on every date. The practice reviews any overflow. Moving or withdrawing one visit keeps the others in place.
 
+To withdraw several pending dates for one resident, choose **Review 3 dates** (or the count shown). Check the dates and minutes visible to your current facility login, then keep or withdraw those requests together. Other residents, dates outside your permission and booked visits are unchanged.
+
 For multiple pending requests on one date, choose **Review withdrawal**. Check the facility, date and list of residents. **Keep requests** leaves them in the queue. **Confirm withdrawal** archives all the displayed requests together. Other dates, appointments and provider coverage remain unchanged.
 
 When two or more requests share a date, **Move 2 requests** (or the displayed count) moves that date’s visible group together. Only dates available to every member appear. If another shift changes that group before you submit, review the refreshed list and try again. The practice still needs to confirm Friday coverage.

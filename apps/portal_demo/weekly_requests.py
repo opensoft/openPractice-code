@@ -187,16 +187,27 @@ class DemoRequests(FacilityRequests):
         require(len(rows) > 1)
         self._withdraw(session, selection, rows)
 
-    def _withdraw(self, session, selection, rows):
+    def withdraw_resident(self, session, selection, rows):
+        """Archive the reviewed dates for this resident within the selected coordinator's scope."""
+        require(len(rows) > 1)
+        self._withdraw(session, selection, rows, by_resident=True)
+
+    @staticmethod
+    def withdrawal_group(visible, anchor, *, by_resident):
+        if by_resident:
+            return tuple(item for item in visible if item.resident == anchor.resident)
+        return tuple(item for item in visible if item.day == anchor.day)
+
+    def _withdraw(self, session, selection, rows, *, by_resident=False):
         grant = self._grant(session, selection)
         session.require(selection, "coordinate")
-        periods = self._periods(grant, tuple(row.resident for row in rows))
+        periods = self._periods(grant, tuple(dict.fromkeys(row.resident for row in rows)))
         with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._check(session, selection, grant, periods)
             if len(rows) > 1:
                 visible, _ = self.weekly_state(session, selection)
-                require(rows == tuple(item for item in visible if item.day == rows[0].day))
+                require(rows == self.withdrawal_group(visible, rows[0], by_resident=by_resident))
             actor = session._actor, grant.id, self.roster._clock().isoformat()
             for row in rows:
                 self._withdraw_one(db, actor, grant, periods[row.resident], row)

@@ -463,6 +463,44 @@ class Practice:
         require(session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants)
         return members, choices
 
+    def cancel_family(self, who, session, selection, grant, anchor, *, expected, key):
+        """Cancel exactly one reviewed household receipt, or keep the whole block."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        require(expected and any(g == grant and v["thread"] == anchor["thread"] for g, v in expected))
+        subjects = [g.subject for g, _ in expected]
+        grants = tuple(g for g, _ in expected)
+
+        def authorized():
+            return session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants
+
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor and session.require(selection, "schedule") == grant)
+            snapshot = tuple((g.id, g.subject, v["thread"], v["version"], v["id"], v["revision"])
+                             for g, v in expected)
+            intent = repr(("cancel-family", actor, grant.id, snapshot))
+            previous = [api._retry(p, key, intent) for p in subjects]
+            if not any(previous):
+                groups = self._groups(api, actor, session, selection, grant, (anchor,))
+                if groups.get(anchor["thread"]) != expected:
+                    return False
+                for g, old in expected:
+                    person = api.patient(g.subject)
+                    require((person["practice"], person["office"]) == (PRACTICE, OFFICE))
+                    api._finish(g.subject, old["thread"], actor, "requested")
+                    api.sql("INSERT INTO commands VALUES(?,?,?,?,?)",
+                            g.subject, key, intent, "cancelled", old["thread"])
+            require(authorized())
+            for g, old in expected:
+                require(api._retry(g.subject, key, intent) == ("cancelled", old["thread"]))
+                receipt = api.one("SELECT actor,reason,disposition FROM cancellations WHERE visit=?", old["thread"])
+                require(tuple(receipt) == (actor, "requested", "no_fee"))
+                visit = api._visit(g.subject, old["thread"])
+                require(visit["state"] == "cancelled" and visit["id"] == old["id"]
+                        and visit["version"] == old["version"] + 1)
+        require(authorized())
+        return True
+
     def cancel_visit(self, who, session, selection, grant, row, key):
         """Retire one reviewed fixture appointment using the owner's transaction and audit."""
         require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)

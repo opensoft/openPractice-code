@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,6 +11,8 @@ from portal_model import FlutterPortal
 from practice import DAYS, FamilyFilter, Practice, connected, schedulable, select_role
 
 
+# Raw page assertions include action keys. Use random hex here so keys cannot spell a patient's name.
+@patch("portal_model.token_urlsafe", token_hex)
 class UpcomingTests(TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
@@ -33,6 +36,72 @@ class UpcomingTests(TestCase):
         sections = json.loads(self.ui.render())["sections"]
         action, = [a for section in sections for a in section["actions"] if a["label"].startswith(prefix)]
         self.ui.act(action["key"], ["maya"])
+
+    def family_snapshot(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["maya"]
+        selection = self.ui.session.switch(grant.id)
+        anchor, = self.site.upcoming(self.ui.session, selection, grant)
+        args = "maya", self.ui.session, selection, grant, anchor
+        members, _ = self.site.family_move(*args)
+        return args, members
+
+    def test_review_cancel_whole_booking_keeps_separate_visit_after_restart(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.book(["maya"], DAYS[1], "Dr. Lake")
+        before = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Review family cancellation")
+        review = self.ui.render()
+        self.assertIn("Cancel all 2 visits?", review)
+        self.assertIn("Maya", review)
+        self.assertIn("Eli", review)
+        self.assertNotIn("Nia", review)
+        self.click("Keep family visits")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        self.click("Review family cancellation")
+        self.click("Confirm family cancellation")
+        self.assertIn("Cancelled 2 family visits.", self.ui.render())
+        restored = Practice(self.path)
+        self.assertEqual(restored.appointments(restored.login("maya")), before[-1:])
+
+    def test_family_cancel_retry_is_bound_to_all_members_and_permissions(self):
+        args, members = self.family_snapshot()
+        for _ in range(2):
+            self.assertTrue(self.site.cancel_family(*args, expected=members, key="cancel-all"))
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cancellations").fetchone()[0], 2)
+        with self.assertRaises(Held):
+            self.site.cancel_family(*args, expected=members[:1], key="cancel-all")
+        self.site.simulate_revocation("maya", self.site.login("maya"), self.grants["eli"])
+        with self.assertRaises(PermissionError):
+            self.site.cancel_family(*args, expected=members, key="cancel-all")
+
+    def test_group_cancel_after_individual_change_leaves_sibling_alone(self):
+        args, members = self.family_snapshot()
+        self.site.cancel_visit(*args, key="one")
+        self.assertFalse(self.site.cancel_family(*args, expected=members, key="all"))
+        self.assertEqual([r["patient"] for r in self.site.appointments(self.ui.session)], ["eli"])
+
+    def test_family_cancellation_rechecks_permission_before_writing(self):
+        args, members = self.family_snapshot()
+        self.site.simulate_revocation("maya", self.site.login("maya"), self.grants["eli"])
+        self.assertFalse(self.site.cancel_family(*args, expected=members, key="all"))
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM visits WHERE state='confirmed'").fetchone()[0], 2)
+
+    def test_skipped_cancellation_rolls_back_visits_receipts_and_commands(self):
+        args, members = self.family_snapshot()
+        before = self.site.appointments(self.ui.session)
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER skip_cancel BEFORE UPDATE ON visits "
+                       "WHEN OLD.patient='eli' BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            self.site.cancel_family(*args, expected=members, key="cancel-all")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM cancellations").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM commands WHERE nonce='cancel-all'").fetchone()[0], 0)
 
     def test_family_move_is_one_transaction_and_keeps_appointment_identities(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")

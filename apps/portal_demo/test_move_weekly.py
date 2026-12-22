@@ -49,8 +49,9 @@ class MoveWeeklyTests(TestCase):
         self.assertFalse(RosterForm(restored, session, "N2").weekly)
         self.assertFalse(restored.appointments(session))
         with restored.connection() as db:
-            revisions = db.execute("SELECT original_revision,new_revision FROM weekly_request_moves")
-            self.assertEqual(dict(revisions), {a.revision: b.revision for a, b in zip(before.weekly[:2], current)})
+            revisions = db.execute("SELECT resident,original_revision,new_revision FROM weekly_request_moves")
+            self.assertCountEqual([tuple(row) for row in revisions],
+                                  [(a.resident, a.revision, b.revision) for a, b in zip(before.weekly[:2], current)])
 
     def test_concurrent_addition_or_withdrawal_rejects_the_entire_displayed_group(self):
         form = self.form()

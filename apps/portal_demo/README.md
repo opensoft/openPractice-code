@@ -35,6 +35,8 @@ financial operation separately.
 
 In **My Accounts**, choose **Visits for** a family member with scheduling permission. The portal shows the next confirmed appointment and any later ones for that person alone. The fixture only grants appointment details through scheduling permission. View-only relationships do not include calendar details. For an eligible visit before its cutoff, choose **Cancel visit** and review the person, time, clinician and location. **Keep visit** leaves it in place. **Confirm cancellation** releases only that appointment. Visits requiring staff review have no immediate cancellation action.
 
+Choose **Find family follow-up** to look for another block on a later published day with the same provider. The search starts with the same people in visit order, even when you open it from a child’s appointment. Adjust the selection or filters as needed. **Confirm appointments** adds new visits and leaves the original booking intact.
+
 For a consecutive family booking made by this login, **Move family together** lets you review every person and choose another contiguous block at the same office. You need current scheduling access for everyone. Each appointment keeps its duration and order. If one time becomes unavailable, the whole family keeps its original appointments.
 
 Choose **Review family cancellation** to see everyone in an intact family booking and their appointment times. **Keep family visits** leaves the booking unchanged. **Confirm family cancellation** cancels that group together if all visits and permissions still match. To cancel only one appointment, choose **Cancel visit** instead.

@@ -46,6 +46,46 @@ class UpcomingTests(TestCase):
         members, _ = self.site.family_move(*args)
         return args, members
 
+    def test_follow_up_keeps_order_and_original_visits_until_and_after_confirmation(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        original = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Find family follow-up")
+        self.assertIn("Your existing visits stay booked", self.ui.render())
+        self.assertEqual(self.ui.filters, FamilyFilter(DAYS[1], "Dr. Aspen", through=DAYS[-1]))
+        self.assertEqual(self.ui.focus, {"maya", "eli"})
+        self.assertTrue(self.ui.offers)
+        for offer in self.ui.offers:
+            self.assertEqual([c.patient for c in offer.choices], ["maya", "eli"])
+            self.assertEqual(offer.clinician, "Dr. Aspen")
+            self.assertGreaterEqual(offer.starts, DAYS[1].timestamp())
+        self.assertEqual(self.site.appointments(self.ui.session), original)
+        self.ui.confirm(self.ui.offers[-1], "follow-up")
+        restored = Practice(self.path)
+        visits = restored.appointments(restored.login("maya"))
+        self.assertEqual(visits[:2], original)
+        self.assertEqual([r["patient"] for r in visits[2:]], ["maya", "eli"])
+        self.assertEqual(visits[2]["ends"], visits[3]["starts"])
+
+    def test_follow_up_revalidates_the_original_group_before_search(self):
+        args, members = self.family_snapshot()
+        filters = self.ui.follow_up_window(args[-1])
+        self.site.simulate_revocation("maya", self.site.login("maya"), self.grants["eli"])
+        self.ui.follow_up(args, members, filters)
+        self.assertFalse(self.ui.offers)
+        self.assertIn("Family visits changed", self.ui.render())
+
+    def test_follow_up_uses_the_last_day_once_and_never_wraps_to_earlier_days(self):
+        self.book(["maya", "eli"], DAYS[-2], "Dr. Lake")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Find family follow-up")
+        self.assertEqual(self.ui.filters, FamilyFilter(DAYS[-1], "Dr. Lake"))
+        self.ui.confirm(self.ui.offers[0], "last")
+        self.ui.open_visits(self.grants["eli"])
+        page = self.ui.render()
+        self.assertEqual(page.count("Find family follow-up"), 1)
+        self.assertIn("Later visit", page)
+
     def test_review_cancel_whole_booking_keeps_separate_visit_after_restart(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         self.book(["maya"], DAYS[1], "Dr. Lake")

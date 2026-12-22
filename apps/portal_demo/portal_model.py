@@ -121,8 +121,8 @@ class FlutterPortal(PortalUI):
     def visit_panel(self, label, line, actions):
         return section(label, [line], [self.tap(name, command) for name, command in actions])
 
-    def cancel_review(self, selection, grant, row):
-        return "Review cancellation", [self.visit_panel(*self.cancel_details(selection, grant, row))]
+    def cancel_panel(self, label, line, actions):
+        return "Review cancellation", [self.visit_panel(label, line, actions)]
 
     def patient_visits(self, selection, grant):
         details = self.visit_details(selection, grant)

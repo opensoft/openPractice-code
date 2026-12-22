@@ -68,6 +68,24 @@ class UpcomingTests(TestCase):
         with self.assertRaises(PermissionError):
             self.site.cancel_visit(*args)
 
+    def test_other_browser_cancels_before_refresh(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Cancel visit")
+        self.assertIn("Confirm cancellation", self.ui.render())
+        other = self.site.login("maya")
+        grant = schedulable(other)["eli"]
+        active = other.switch(grant.id)
+        row, = self.site.upcoming(other, active, grant)
+        self.site.cancel_visit("maya", other, active, grant, row, "other-browser")
+        refreshed = json.loads(self.ui.render())
+        self.assertEqual(refreshed["heading"], "Visits for Eli")
+        self.assertIn("This visit changed", refreshed["message"])
+        self.assertIn("No upcoming confirmed appointments", str(refreshed))
+        self.assertNotIn("Confirm cancellation", self.ui.render())
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cancellations").fetchone()[0], 1)
+
     def test_recheck_access_and_revision_during_cancellation(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         self.ui.open_visits(self.grants["eli"])
@@ -77,7 +95,10 @@ class UpcomingTests(TestCase):
             db.execute("UPDATE visits SET version=version+1 WHERE patient='eli'")
         with self.assertRaises(Held):
             self.ui.act(confirm, [])
-        self.ui.open_visits(self.grants["eli"])
+        refreshed = json.loads(self.ui.render())
+        self.assertEqual(refreshed["heading"], "Visits for Eli")
+        self.assertIn("This visit changed", refreshed["message"])
+        self.assertNotIn("Confirm cancellation", str(refreshed))
         self.click("Cancel visit")
         confirm = json.loads(self.ui.render())["sections"][0]["actions"][-1]["key"]
         select_role(self.ui.session, "facility", "N1")

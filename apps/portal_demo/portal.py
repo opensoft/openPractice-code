@@ -275,23 +275,27 @@ class PortalUI:
             details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
         return details
 
-    def cancel_details(self, selection, grant, row):
-        require(row in self.db.upcoming(self.session, selection, grant) and self.db.cancellable(row))
+    def cancel_review(self, selection, grant, row):
+        current = self.db.upcoming(self.session, selection, grant)
+        if row not in current or not self.db.cancellable(row):
+            self.navigate(lambda: self.patient_visits(selection, grant),
+                          "This visit changed. Review the current appointments.")
+            return self.screen()
         key = token_urlsafe(24)
 
         def confirm():
             self.db.cancel_visit(self.who, self.session, selection, grant, row, key)
             self.navigate(lambda: self.patient_visits(selection, grant), "Visit cancelled. Other visits are unchanged.")
 
-        return (f"Cancel this visit for {NAMES[grant.subject]}?", self.visit_line(row),
-                [("Keep visit", lambda: self.open_visits(grant)), ("Confirm cancellation", confirm)])
+        actions = [("Keep visit", lambda: self.open_visits(grant)), ("Confirm cancellation", confirm)]
+        return self.cancel_panel(f"Cancel this visit for {NAMES[grant.subject]}?", self.visit_line(row), actions)
 
     def visit_panel(self, label, line, actions):
         buttons = "".join(self.button(name, command) for name, command in actions)
         return panel(f"<h2>{escape(label)}</h2><p>{escape(line)}</p>{buttons}")
 
-    def cancel_review(self, selection, grant, row):
-        return self.visit_panel(*self.cancel_details(selection, grant, row))
+    def cancel_panel(self, label, line, actions):
+        return self.visit_panel(label, line, actions)
 
     def patient_visits(self, selection, grant):
         details = self.visit_details(selection, grant)

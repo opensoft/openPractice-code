@@ -88,6 +88,8 @@ class FlutterPortal(PortalUI):
         outstanding = self.db.pending(self.who)
         pending = len(outstanding)
         actions = [self.tap(NAMES[ref], lambda r=ref: self.family(r)) for ref in patients]
+        actions.extend(self.tap("Visits for " + NAMES[ref], lambda g=grant: self.open_visits(g))
+                       for ref, grant in patients.items())
         if patients:
             actions.append(self.tap(SCHEDULE_FAMILY, self.family))
         if pending or self.db.available(self.who) or self.db.renewable(self.who):
@@ -113,6 +115,10 @@ class FlutterPortal(PortalUI):
         for line, label, command in self.access_rows():
             sections.append(section(line, actions=[self.tap(label, command)]))
         return ACCESS_REVIEW, sections
+
+    def patient_visits(self, selection, grant):
+        details = self.visit_details(selection, grant)
+        return "Visits for " + NAMES[grant.subject], [section(label, [line]) for label, line in details]
 
     def booked(self):
         visits = self.db.appointments(self.session)

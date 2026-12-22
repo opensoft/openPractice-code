@@ -137,6 +137,7 @@ class PortalUI:
         for ref in patients:
             label = NAMES[ref] + (" · Self" if ref == self.who else " · Dependent")
             family += self.button(label, lambda r=ref: self.family(r), "link")
+            family += self.button("Visits for " + NAMES[ref], lambda g=patients[ref]: self.open_visits(g), "light")
         if patients:
             family += self.button(SCHEDULE_FAMILY, lambda: self.family())
         if connected(grants):
@@ -245,6 +246,23 @@ class PortalUI:
             "approve": "Scheduling approved for the selected family members.",
             "view": "View only approved. See My Accounts for access details.",
         }[stage]
+
+    def open_visits(self, grant):
+        selection = self.session.switch(grant.id)
+        self.navigate(lambda: self.patient_visits(selection, grant))
+
+    def visit_details(self, selection, grant):
+        rows = self.db.upcoming(self.session, selection, grant)
+        if not rows:
+            return [("Upcoming visits", "No upcoming confirmed appointments.")]
+        return [("Next visit" if i == 0 else "Later visit",
+                 f"{stamp(r['starts'], True)}–{stamp(r['ends'])} UTC · {r['clinician']} · {r['location']}")
+                for i, r in enumerate(rows)]
+
+    def patient_visits(self, selection, grant):
+        details = self.visit_details(selection, grant)
+        heading = title("My Accounts", "Visits for " + NAMES[grant.subject], "Confirmed appointments in UTC.")
+        return heading + "".join(panel(f"<h2>{label}</h2><p>{escape(line)}</p>") for label, line in details)
 
     def visits(self):
         rows = self.db.appointments(self.session)

@@ -78,6 +78,20 @@ class UpcomingTests(TestCase):
         with self.site.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
 
+    def test_ineligible_sibling_slot_keeps_individual_visit_available(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        for office, zone in (("Other", "UTC"), ("West", "Bad/Zone")):
+            with self.site.connection() as db:
+                db.execute("UPDATE slots SET office=?,zone=? WHERE id=(SELECT slot FROM visits WHERE patient='maya')",
+                           (office, zone))
+            page = self.ui.render()
+            self.assertIn("Visits for Eli", page)
+            self.assertIn("Move visit", page)
+            self.assertIn("Cancel visit", page)
+            self.assertNotIn("Move family together", page)
+            self.assertNotIn("Maya", page)
+
     def test_failed_second_write_keeps_both_original_visits_and_history(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         before = self.site.appointments(self.ui.session)

@@ -18,7 +18,7 @@ from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.registry_family_access import FamilyAccess
 from open_practice.patient_portal.registry_family_booking import FamilyBooking, SearchWindow, _chains, _day
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
-from open_practice.patient_portal.workflows import Portal, SCHEMA, require
+from open_practice.patient_portal.workflows import Held, Portal, SCHEMA, require
 
 NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
 PRACTICE = "Cedar Grove"
@@ -418,7 +418,12 @@ class Practice:
         with self.command() as api:
             actor = api.identity_key(self.principal(who))
             require(actor == session._actor and session.require(selection, "schedule") == grant)
-            members = self._booking_members(api, actor, session, selection, grant, anchor)
+            try:
+                members = self._booking_members(api, actor, session, selection, grant, anchor)
+            except Held:
+                # A sibling transfer or invalid slot can invalidate only the optional group.
+                require(session.require(selection, "schedule") == grant)
+                return (), ()
             if not members or (expected is not None and expected != members):
                 return (), ()
             people = [api.patient(g.subject) for g, _ in members]

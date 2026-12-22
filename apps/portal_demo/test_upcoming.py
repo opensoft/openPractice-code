@@ -2,6 +2,7 @@ import json
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from open_practice.patient_portal.workflows import Held
 from portal import PortalUI
@@ -92,6 +93,21 @@ class UpcomingTests(TestCase):
             self.assertNotIn("Move family together", page)
             self.assertNotIn("Maya", page)
 
+    def test_one_group_lookup_per_page_and_invalid_length_hides_only_affected_group(self):
+        for day in DAYS[:2]:
+            self.book(["maya", "eli"], day, "Dr. Aspen")
+        self.ui.open_visits(self.grants["maya"])
+        with patch.object(self.site, "_groups", wraps=self.site._groups) as lookup:
+            self.assertEqual(self.ui.render().count("Move family together"), 2)
+            lookup.assert_called_once()
+        for seconds in (0, 61):
+            with self.site.connection() as db:
+                db.execute("UPDATE slots SET ends=starts+? WHERE id=(SELECT s.id FROM visits v JOIN slots s "
+                           "ON v.slot=s.id WHERE v.patient='eli' ORDER BY s.starts LIMIT 1)", (seconds,))
+            page = self.ui.render()
+            self.assertEqual(page.count("Move family together"), 1)
+            self.assertEqual(page.count("Cancel visit"), 2)
+
     def test_failed_second_write_keeps_both_original_visits_and_history(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         before = self.site.appointments(self.ui.session)
@@ -104,6 +120,23 @@ class UpcomingTests(TestCase):
             self.click("Move all 2 to Wed, Jan 6 · 14:00")
         self.assertEqual(self.site.appointments(self.ui.session), before)
         with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM visits WHERE version=1").fetchone()[0], 2)
+
+    def test_skipped_second_write_rolls_back_both_visits_and_history(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        before = self.site.appointments(self.ui.session)
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Move family together")
+        with self.site.connection() as db:
+            commands = list(db.execute("SELECT * FROM commands ORDER BY patient,nonce"))
+            db.execute("CREATE TRIGGER skip_second BEFORE UPDATE ON visits "
+                       "WHEN OLD.patient='eli' BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            self.click("Move all 2 to Wed, Jan 6 · 14:00")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        with self.site.connection() as db:
+            self.assertEqual(list(db.execute("SELECT * FROM commands ORDER BY patient,nonce")), commands)
             self.assertEqual(db.execute("SELECT count(*) FROM history").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM visits WHERE version=1").fetchone()[0], 2)
 

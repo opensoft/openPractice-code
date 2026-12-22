@@ -18,7 +18,7 @@ from open_practice.patient_portal.identity import Keycloak
 from open_practice.patient_portal.registry_family_access import FamilyAccess
 from open_practice.patient_portal.registry_family_booking import FamilyBooking, SearchWindow, _chains, _day
 from open_practice.patient_portal.roster import FacilityRoster, ServicePeriod
-from open_practice.patient_portal.workflows import Held, Portal, SCHEMA, require
+from open_practice.patient_portal.workflows import Held, Portal, SCHEMA, current_reservation, require
 
 NOW = datetime(2027, 1, 4, 8, tzinfo=timezone.utc)
 PRACTICE = "Cedar Grove"
@@ -375,13 +375,33 @@ class Practice:
         require(session.require(selection, "schedule") == grant)
         return choices
 
-    def _booking_members(self, api, actor, session, selection, grant, anchor):
-        """Find the selected appointment's actual booking, never infer family from adjacent times."""
+    def family_groups(self, who, session, selection, grant, rows):
+        """Read the actor's receipts once for the displayed visits. Recheck on each action."""
+        require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor and session.require(selection, "schedule") == grant)
+            groups = self._groups(api, actor, session, selection, grant, rows)
+        require(session.require(selection, "schedule") == grant)
+        return groups
+
+    def _groups(self, api, actor, session, selection, grant, rows):
+        anchors = {r["thread"]: r for r in rows if self.cancellable(r)}
+        groups = {}
         receipts = api.sql("SELECT visits FROM family_bookings WHERE practice=? AND actor=?", PRACTICE, actor)
-        groups = (json.loads(r["visits"]) for r in receipts)
-        threads = next((ids for ids in groups if anchor["thread"] in ids), ())
-        if len(threads) < 2:
-            return ()
+        for receipt in receipts:
+            threads = json.loads(receipt["visits"])
+            if len(threads) < 2:
+                continue
+            for thread in anchors.keys() & set(threads):
+                try:
+                    groups[thread] = self._booking_members(api, session, selection, grant, anchors[thread], threads)
+                except Held:
+                    # An invalid sibling slot must not prevent individual appointment management.
+                    require(session.require(selection, "schedule") == grant)
+        return groups
+
+    def _booking_members(self, api, session, selection, grant, anchor, threads):
         subjects = [api.one("SELECT patient FROM visits WHERE id=?", key)["patient"] for key in threads]
         if not set(subjects) <= schedulable(session).keys():
             return ()
@@ -390,7 +410,8 @@ class Practice:
         if not any(g == grant and v["thread"] == anchor["thread"] and v["version"] == anchor["version"]
                    and v["id"] == anchor["slot"] and v["revision"] == anchor["revision"] for g, v in members):
             return ()
-        if any(v["state"] != "confirmed" or not self.cancellable(v) for _, v in members):
+        if any(v["state"] != "confirmed" or not self.cancellable(v) or v["ends"] <= v["starts"]
+               or (v["ends"] - v["starts"]) % 60 for _, v in members):
             return ()
         first = members[0][1]
         if any(v["practice"] != PRACTICE or v["office"] != OFFICE or _day(v) != _day(first)
@@ -418,12 +439,8 @@ class Practice:
         with self.command() as api:
             actor = api.identity_key(self.principal(who))
             require(actor == session._actor and session.require(selection, "schedule") == grant)
-            try:
-                members = self._booking_members(api, actor, session, selection, grant, anchor)
-            except Held:
-                # A sibling transfer or invalid slot can invalidate only the optional group.
-                require(session.require(selection, "schedule") == grant)
-                return (), ()
+            groups = self._groups(api, actor, session, selection, grant, (anchor,))
+            members = groups.get(anchor["thread"])
             if not members or (expected is not None and expected != members):
                 return (), ()
             people = [api.patient(g.subject) for g, _ in members]
@@ -435,6 +452,10 @@ class Practice:
                     result = api._reserve(person, key, new["id"], old["thread"], old["version"],
                                           actor, "", new["revision"])
                     require(result == ("confirmed", old["thread"]))
+                # Check the full block before committing even if a write was silently ignored.
+                for (member, old), new in zip(members, target):
+                    moved = api._visit(member.subject, old["thread"])
+                    require(current_reservation(moved, new["id"], old["version"] + 1, new["revision"]))
             subjects = [g.subject for g, _ in members]
             grants = tuple(g for g, _ in members)
             require(session.require_patients(PRACTICE, subjects, "schedule", selection=selection) == grants)

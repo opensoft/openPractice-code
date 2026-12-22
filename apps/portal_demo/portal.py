@@ -271,13 +271,14 @@ class PortalUI:
         if not rows:
             return [("Upcoming visits", "No upcoming confirmed appointments.", [])]
         details = []
+        groups = self.db.family_groups(self.who, self.session, selection, grant, rows)
         for i, row in enumerate(rows):
             actions = []
             if self.db.cancellable(row):
                 move = f"Move visit · {stamp(row['starts'], True)}"
                 actions.append((move, lambda r=row: self.navigate(lambda: self.move_review(selection, grant, r))))
                 args = self.who, self.session, selection, grant, row
-                members, _ = self.db.family_move(*args)
+                members = groups.get(row["thread"])
                 if members:
                     label = f"Move family together · {stamp(row['starts'], True)}"
                     actions.append((label, lambda a=args, m=members: self.navigate(lambda: self.family_review(a, m))))

@@ -59,6 +59,7 @@ class PortalUI:
         self.filters = FamilyFilter()
         self.screen = self.login_page
         self.site = "N1"
+        self.roster_edits = None
         self.later_draft = None
 
     def form(self, label, callback, fields="", style=""):
@@ -87,6 +88,7 @@ class PortalUI:
 
     def navigate(self, screen, message=""):
         self.later_draft = None
+        self.roster_edits = None
         self.offers = ()
         self.focus = None
         self.visit_order = ()
@@ -411,7 +413,8 @@ class PortalUI:
         content = title("Facility · Resident roster", SITES[self.site],
                         "Request visits without choosing a date or provider. The practice will review capacity.")
         queued = "".join(f'<article>Resident {r} · {m} min</article>' for r, m, waiting in rows if waiting)
-        fields = "".join(checkbox(r, f"Resident {r} · {m} min", r in form.draft.residents)
+        checked = form.checked(self)
+        fields = "".join(checkbox(r, f"Resident {r} · {m} min", r in checked)
                          for r, m, _ in rows if r in form.available)
         if fields or form.review:
             buttons = self.choice_buttons(form.choices(self))

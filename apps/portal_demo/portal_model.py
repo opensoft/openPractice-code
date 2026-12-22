@@ -178,7 +178,8 @@ class FlutterPortal(PortalUI):
     def roster(self):
         form = RosterForm(self.db, self.session, self.site)
         rows = form.rows
-        available = [option(r, f"Resident {r} · {m} min", r in form.draft.residents)
+        checked = form.checked(self)
+        available = [option(r, f"Resident {r} · {m} min", r in checked)
                      for r, m, _ in rows if r in form.available]
         total = sum(m for _, m, waiting in rows if waiting)
         sections = []

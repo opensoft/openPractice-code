@@ -6,6 +6,7 @@ from unittest import TestCase
 from open_practice.patient_portal.facility_requests import DraftConflict
 from open_practice.patient_portal.roster import ServicePeriod
 from open_practice.patient_portal.workflows import Held
+from portal import PortalUI
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
@@ -188,6 +189,33 @@ class WeeklyRequestTests(TestCase):
         self.assertEqual([(row.resident, row.day) for row in current.weekly],
                          [(ref, NOW.date() + timedelta(days=60)) for ref in self.refs])
         self.assertFalse(current.draft.residents)
+
+    def test_changed_selection_survives_date_navigation_without_saving(self):
+        for ui in (PortalUI(self.practice), self.ui):
+            ui.sign_in("maya")
+            ui.facility("N1")
+            form = RosterForm(self.practice, ui.session, "N1")
+            dict(form.choices(ui))["Choose a later date"](self.refs[:1])
+            page = ui.render()
+            if ui is self.ui:
+                choices = json.loads(page)["sections"][0]["choices"]
+                self.assertEqual([r["ref"] for r in choices if r["checked"]], self.refs[:1])
+            else:
+                self.assertIn('value="N1-2" checked', page)
+                self.assertNotIn('value="N1-3" checked', page)
+            self.assertEqual(self.form().draft, form.draft)
+        form = self.form()
+        form.apply(self.ui, form.checked(self.ui), save=True)
+        self.assertEqual(list(self.form().draft.residents), self.refs[:1])
+        self.assertFalse(self.form().weekly)
+
+    def test_newer_shared_draft_supersedes_local_edits(self):
+        dict(self.form().choices(self.ui))["Choose a later date"](self.refs[:1])
+        other = FlutterPortal(self.practice)
+        other.sign_in("maya")
+        other.facility("N1")
+        RosterForm(self.practice, other.session, "N1").apply(other, self.refs[1:], save=True)
+        self.assertEqual(list(self.form().checked(self.ui)), self.refs[1:])
 
     def test_later_dates_require_the_saved_selection_and_current_service(self):
         form = self.form()

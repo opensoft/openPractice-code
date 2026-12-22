@@ -205,9 +205,18 @@ class RosterForm:
                 actions.extend(self.dated_choices(ui))
         return actions
 
+    def checked(self, ui):
+        if ui.roster_edits and not self.review:
+            site, revision, refs = ui.roster_edits
+            if (site, revision) == (ui.site, self.draft.revision) and set(refs) <= set(self.available):
+                return refs
+        return self.draft.residents
+
     def _date_view(self, ui, refs, later):
         require(self.queue.draft(self.session, self.selection) == self.draft)
+        ui.roster_edits = None
         if set(refs) != set(self.draft.residents):
+            ui.roster_edits = (ui.site, self.draft.revision, selected(refs, self.available) if refs else ())
             ui.message = "Save the changed selection before choosing dates."
             return
         ui.later_draft = self.draft.revision if later else None
@@ -251,12 +260,14 @@ class RosterForm:
             ui.message = "Another shift or the roster changed this draft. Review the latest selection."
             return
         people = selected(refs, self.available) if refs else ()
+        ui.roster_edits = None
         if save:
             self.queue.save_draft(*args, people, revision=self.draft.revision)
             ui.message = "Draft saved for the next shift." if people else "Draft cleared."
             return
         require(people and not self.review)
         if self.draft.residents and set(people) != set(self.draft.residents):
+            ui.roster_edits = (ui.site, self.draft.revision, people)
             ui.message = "Save the changed selection before submitting."
             return
         expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}

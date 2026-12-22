@@ -71,6 +71,40 @@ class WeeklyRequestTests(TestCase):
         self.assertIn("latest selection", self.ui.message)
         self.assertEqual([r.day.day for r in self.form().weekly], [6, 6, 6])
 
+    def test_shortened_admission_allows_replacement_without_reviving_original_after_restart(self):
+        ref = "N1-3"
+        self.form().apply(self.ui, [ref], save=True)
+        dict(self.form().choices(self.ui))["Request only Fri Jan 08"]([ref])
+        original, = self.form().weekly
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", [ref])[ref]
+        self.practice.roster.discharge("leave", period, at=NOW + timedelta(days=3))
+        self.form().apply(self.ui, [ref], save=True)
+        dict(self.form().choices(self.ui))["Request only Wed Jan 06"]([ref])
+        restored = Practice(self.path)
+        current, = RosterForm(restored, restored.login("maya"), "N1").weekly
+        self.assertEqual((current.resident, current.day.day), (ref, 6))
+        with restored.connection() as db:
+            row, = db.execute("SELECT * FROM superseded_weekly_requests")
+            self.assertEqual((row["day"], row["revision"]), (original.day.isoformat(), original.revision))
+            self.assertTrue(row["superseded_by"] and row["superseded_at"])
+
+    def test_expired_coordinator_visibility_cannot_supersede_in_service_requests(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=1))
+        form = RosterForm(self.practice, session, "N1")
+        args = session, form.selection
+        queue = self.practice.requests
+        draft = queue.save_draft(*args, ("N1-2",), revision=form.draft.revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-2": 15}, single_date=NOW.date())
+        with self.practice.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM superseded_weekly_requests").fetchone())
+        self.assertEqual(len(self.form().weekly), 9)
+
     def test_expiry_limits_date_actions_without_requiring_provider_coverage(self):
         self.practice.verify()
         session = self.practice.login("lea")

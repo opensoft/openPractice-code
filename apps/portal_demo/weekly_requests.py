@@ -72,6 +72,17 @@ class DemoRequests(FacilityRequests):
             """)
 
             db.execute("""
+                CREATE TABLE IF NOT EXISTS superseded_weekly_requests(
+                    practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
+                    resident TEXT NOT NULL, admission TEXT NOT NULL, day TEXT NOT NULL,
+                    minutes INTEGER NOT NULL, revision TEXT NOT NULL, actor TEXT NOT NULL,
+                    grant_id TEXT NOT NULL, created TEXT NOT NULL, service_end TEXT NOT NULL,
+                    superseded_by TEXT NOT NULL, replacement_grant TEXT NOT NULL, superseded_at TEXT NOT NULL,
+                    PRIMARY KEY(practice,organization,site,resident,admission,day,revision)
+                )
+            """)
+
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS withdrawn_weekly_requests(
                     practice TEXT NOT NULL, organization TEXT NOT NULL, site TEXT NOT NULL,
                     resident TEXT NOT NULL, admission TEXT NOT NULL, day TEXT NOT NULL,
@@ -151,13 +162,24 @@ class DemoRequests(FacilityRequests):
             "SELECT 1 FROM demand WHERE resident=?", (period.resident,)).fetchone() is not None
 
     @staticmethod
+    def _supersede_outside_service(db, period, actor, grant, created):
+        """Keep invalidated dates as history in the replacement's write transaction."""
+        key = (period.practice, period.organization, period.site, period.resident, period.start.isoformat())
+        where = "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?"
+        rows = db.execute("SELECT day,minutes FROM weekly_requests " + where, key).fetchall()
+        if not rows:
+            return
+        # A valid request hidden by the coordinator's own expiry still blocks duplicates.
+        require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in rows))
+        require(period.end is not None)
+        db.execute("INSERT INTO superseded_weekly_requests "
+                   "SELECT practice,organization,site,resident,admission,day,minutes,revision,actor,grant_id,created,"
+                   "?,?,?,? FROM weekly_requests " + where, (period.end.isoformat(), actor, grant.id, created, *key))
+        require(db.execute("DELETE FROM weekly_requests " + where, key).rowcount == len(rows))
+
+    @staticmethod
     def _save(db, period, need, actor, grant, created):
-        # Check inside the one-off write transaction, including dates hidden from this coordinator.
-        existing = db.execute("SELECT day,minutes FROM weekly_requests WHERE practice=? AND organization=? "
-                              "AND site=? AND resident=? AND admission=?",
-                              (period.practice, period.organization, period.site, period.resident,
-                               period.start.isoformat()))
-        require(not any(_covered(period, date.fromisoformat(day), minutes) for day, minutes in existing))
+        DemoRequests._supersede_outside_service(db, period, actor, grant, created)
         FacilityRequests._save(db, period, need, actor, grant, created)
 
     def request_dates(self, session, selection, draft, minutes):
@@ -204,11 +226,10 @@ class DemoRequests(FacilityRequests):
             self._check(session, selection, grant, periods)
             for ref, period in periods.items():
                 key = (*scope, ref, period.start.isoformat())
-                existing = db.execute("SELECT 1 FROM weekly_requests WHERE practice=? AND organization=? AND site=? "
-                                      "AND resident=? AND admission=? UNION ALL SELECT 1 FROM facility_requests "
-                                      "WHERE practice=? AND organization=? AND site=? AND resident=? AND admission=?",
-                                      key + key)
+                existing = db.execute("SELECT 1 FROM facility_requests WHERE practice=? AND organization=? "
+                                      "AND site=? AND resident=? AND admission=?", key)
                 require(existing.fetchone() is None and not self.seeded(db, period))
+                self._supersede_outside_service(db, period, session._actor, grant, now.isoformat())
             db.executemany("INSERT INTO weekly_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)", entries)
             self._write_draft(db, grant, session._actor, [])
             session.require(selection, "coordinate")

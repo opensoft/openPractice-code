@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from html import escape
 from secrets import token_urlsafe
 
-from practice import FamilyFilter, NAMES, SITES, connected, duration, require, schedulable
+from practice import CLINIC_HOURS, DAYS, FamilyFilter, NAMES, SITES, connected, duration, require, schedulable
 from rounds import Planner, RosterForm
 from weekly import planner_page
 from series import WEEKLY, weekly_preview
@@ -282,6 +282,10 @@ class PortalUI:
                 args = self.who, self.session, selection, grant, row
                 members = groups.get(row["thread"])
                 if members:
+                    follow_up = self.follow_up_window(row)
+                    if follow_up:
+                        label = f"Find family follow-up · {stamp(row['starts'], True)}"
+                        actions.append((label, lambda a=args, m=members, f=follow_up: self.follow_up(a, m, f)))
                     label = f"Move family together · {stamp(row['starts'], True)}"
                     actions.append((label, lambda a=args, m=members: self.navigate(lambda: self.family_review(a, m))))
                     label = f"Review family cancellation · {stamp(row['starts'], True)}"
@@ -291,6 +295,25 @@ class PortalUI:
                 actions.append((label, lambda r=row: self.navigate(lambda: self.cancel_review(selection, grant, r))))
             details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
         return details
+
+    @staticmethod
+    def follow_up_window(row):
+        later = [day for day in DAYS if day.timestamp() >= row["ends"]]
+        if later and row["clinician"] in CLINIC_HOURS:
+            return FamilyFilter(later[0], row["clinician"], through=later[-1] if len(later) > 1 else None)
+
+    def follow_up(self, args, members, filters):
+        _, _, selection, grant, anchor = args
+        current = self.db.family_groups(*args[:-1], (anchor,))
+        if current.get(anchor["thread"]) != members:
+            self.navigate(lambda: self.patient_visits(selection, grant),
+                          "Family visits changed. Review current appointments.")
+            return
+        order = tuple(g.subject for g, _ in members)
+        self.family()
+        self.find(order, filters=filters, order=order)
+        if self.offers:
+            self.message = "Review new appointments for the same family. Your existing visits stay booked."
 
     def family_review(self, args, members):
         _, _, selection, grant, _ = args

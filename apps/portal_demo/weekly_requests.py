@@ -286,6 +286,53 @@ class DemoRequests(FacilityRequests):
         self._check(session, selection, grant, periods)
         return dates
 
+    def additional_dates(self, session, selection, rows):
+        """Offer one more date for this admission, excluding all pending dates."""
+        grant = self._grant(session, selection)
+        require(rows)
+        ref = rows[0].resident
+        periods = self._periods(grant, (ref,))
+        visible, _ = self.weekly_state(session, selection)
+        if self.request_group(visible, rows[0], by_resident=True) != rows:
+            return None, ()
+        period = periods[ref]
+        need = self.resolve(period)
+        require(need.patient == ref and need.reference == "follow-up")
+        if not need.minutes:
+            return None, ()
+        scope = grant.practice, grant.subject, grant.site
+        occupied = {row.day for row in self._pending(scope, periods)}
+        now = self.roster._clock()
+        dates = sorted(day for weekday in ROUND_DAYS for day in request_days(now.date(), weekday)
+                       if day not in occupied and datetime.combine(day, time(9), timezone.utc) >= now
+                       and _covered(period, day, need.minutes, grant.expires_at))
+        session.require(selection, "coordinate")
+        self._check(session, selection, grant, periods)
+        return need.minutes, tuple(dates)
+
+    def add_date(self, session, selection, rows, target, minutes):
+        """Append one reviewed request without moving prior dates or consuming a shared draft."""
+        grant = self._grant(session, selection)
+        require(rows and type(target) is date and type(minutes) is int and minutes > 0)
+        ref = rows[0].resident
+        periods = self._periods(grant, (ref,))
+        with closing(sqlite3.connect(self.database, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current, choices = self.additional_dates(session, selection, rows)
+            require(minutes == current and target in choices)
+            period = periods[ref]
+            key = (grant.practice, grant.subject, grant.site, ref, period.start.isoformat())
+            undated = db.execute("SELECT 1 FROM facility_requests WHERE practice=? AND organization=? "
+                                 "AND site=? AND resident=? AND admission=?", key)
+            require(undated.fetchone() is None and not self.seeded(db, period))
+            now = self.roster._clock()
+            require(datetime.combine(target, time(9), timezone.utc) >= now)
+            entry = (*key, target.isoformat(), minutes, token_urlsafe(24), session._actor, grant.id, now.isoformat())
+            result = db.execute("INSERT OR IGNORE INTO weekly_requests VALUES(?,?,?,?,?,?,?,?,?,?,?)", entry)
+            require(result.rowcount == 1)
+            session.require(selection, "coordinate")
+            self._check(session, selection, grant, periods)
+
     def submit_weekly(self, session, selection, draft, weekday, expected, *, single_date=None, every_weeks=1):
         """Consume one reviewed draft, or leave the entire selection untouched."""
         grant = self._grant(session, selection)

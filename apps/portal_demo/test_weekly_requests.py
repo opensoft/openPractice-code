@@ -63,6 +63,59 @@ class WeeklyRequestTests(TestCase):
         with restored.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM withdrawn_weekly_requests").fetchone()[0], 3)
 
+    def test_add_one_date_preserves_originals_and_survives_restart(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        before = self.form().weekly
+
+        def click(text):
+            page = json.loads(self.ui.render())
+            item, = [a for s in page["sections"] for a in s["actions"] if a["label"] == text]
+            self.ui.act(item["key"], [])
+
+        click("Add a date for N1-3")
+        self.assertNotIn("Request Mon Jan 11 for N1-3", self.ui.render())
+        self.assertIn("additional patient minutes", self.ui.render())
+        click("Request Fri Jan 08 for N1-3")
+        restored = Practice(self.path)
+        current = RosterForm(restored, restored.login("maya"), "N1").weekly
+        added, = (row for row in current if row not in before)
+        self.assertEqual((added.resident, added.day.day), ("N1-3", 8))
+        self.assertEqual(tuple(row for row in current if row != added), before)
+
+    def test_add_date_rechecks_estimate_and_full_visible_series(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        form = self.form()
+        rows = tuple(row for row in form.weekly if row.resident == "N1-3")
+        args = form.session, form.selection, rows
+        minutes, dates = form.queue.additional_dates(*args)
+        for group, day, length in ((rows[:1], dates[0], minutes), (rows, dates[0], minutes + 1),
+                                   (rows, rows[0].day, minutes)):
+            with self.assertRaises(Held):
+                form.queue.add_date(form.session, form.selection, group, day, length)
+        form.queue.add_date(*args, dates[0], minutes)
+        for day in dates[:2]:
+            with self.assertRaises(Held):
+                form.queue.add_date(*args, day, minutes)
+        self.assertEqual(len(self.form().weekly), 10)
+
+    def test_add_date_needs_fresh_estimate_and_same_site(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        form = self.form()
+        rows = tuple(row for row in form.weekly if row.resident == "N1-4")
+        args = form.session, form.selection, rows
+        minutes, dates = form.queue.additional_dates(*args)
+        planner = Planner(self.practice, self.practice.login("maya"))
+        for i in range(3):
+            planner.closeout("N1", i)
+        with self.assertRaises(Held):
+            form.queue.add_date(*args, dates[0], minutes)
+        current, _ = form.queue.additional_dates(*args)
+        self.assertNotEqual(current, minutes)
+        select_role(self.ui.session, "facility", "N2")
+        with self.assertRaises(PermissionError):
+            form.queue.add_date(*args, dates[0], current)
+        self.assertEqual(self.form().weekly, form.weekly)
+
     def test_coordinator_can_withdraw_only_dates_visible_to_their_login(self):
         self.form().apply(self.ui, self.refs, save=False, weekday=0)
         self.practice.verify()
@@ -73,6 +126,13 @@ class WeeklyRequestTests(TestCase):
         form = RosterForm(self.practice, session, "N1")
         full = tuple(row for row in self.form().weekly if row.resident == "N1-3")
         visible = tuple(row for row in form.weekly if row.resident == "N1-3")
+        args = form.session, form.selection, visible
+        minutes, choices = form.queue.additional_dates(*args)
+        self.assertTrue(choices)
+        late = full[-1].day + timedelta(days=2)
+        self.assertNotIn(late, choices)
+        with self.assertRaises(Held):
+            form.queue.add_date(*args, late, minutes)
         self.assertEqual(visible, full[:2])
         with self.assertRaises(Held):
             form.queue.withdraw_resident(session, form.selection, full)

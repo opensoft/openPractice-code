@@ -553,6 +553,8 @@ class PortalUI:
             groups.setdefault(row.day, []).append(row)
             residents.setdefault(row.resident, []).append(row)
         for ref, dates in residents.items():
+            yield f"Add a date for {ref}", lambda rows=tuple(dates): self.navigate(
+                lambda: self.additional_date_review(form, rows))
             if len(dates) > 1:
                 label = f"Review {len(dates)} dates for {ref}"
                 yield label, lambda rows=tuple(dates): self.navigate(
@@ -570,6 +572,24 @@ class PortalUI:
                 if all(target in row.destinations for row in group):
                     label = f"Move {len(group)} requests · {day:%b %d} to {target:%b %d}"
                     yield label, lambda rows=tuple(group), d=target: self.move_date(form, rows, d)
+
+    def additional_date_review(self, form, rows):
+        ref = rows[0].resident
+        minutes, dates = form.queue.additional_dates(form.session, form.selection, rows)
+        if not dates:
+            self.navigate(self.roster, "No additional dates available. Review the current roster.")
+            return self.screen()
+
+        def submit(day):
+            form.queue.add_date(form.session, form.selection, rows, day, minutes)
+            self.navigate(self.roster, f"Requested {day:%b %d} for {ref}. No time is reserved.")
+
+        actions = [("Keep current requests", lambda: self.navigate(self.roster))]
+        actions.extend((f"Request {day:%a %b %d} for {ref}", lambda d=day: submit(d)) for day in dates)
+        label = f"{SITES[self.site]} · Resident {ref} · {minutes} additional patient minutes"
+        existing = ", ".join(f"{row.day:%a %b %d}" for row in rows)
+        detail = f"Keep {existing} and request one more date. Practice review is required. No time is reserved."
+        return self.review_panel("Request another date", label, detail, actions)
 
     def resident_move_review(self, form, rows, targets):
         visible, _ = form.queue.weekly_state(form.session, form.selection)

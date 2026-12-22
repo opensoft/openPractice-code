@@ -95,6 +95,10 @@ def exercise(browser, url):
     register(other)
     other.get_by_label("Lea · 30 min").uncheck()
     other.get_by_label("Finn · 20 min").uncheck()
+    click(other, FIND_APPOINTMENTS)
+    assert other.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 10
+    click(other, "Show more appointments")
+    assert other.get_by_role("button", name=CONFIRM_APPOINTMENTS).count() == 16
     click(other, "Dr. Aspen")
     click(other, "Tue, Jan 5")
     click(family, CONFIRM_APPOINTMENTS)

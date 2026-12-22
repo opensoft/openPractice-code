@@ -1,7 +1,9 @@
 import json
 from datetime import timedelta
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from open_practice.patient_portal.facility_requests import DraftConflict
 from open_practice.patient_portal.roster import ServicePeriod
@@ -28,6 +30,81 @@ class WeeklyRequestTests(TestCase):
 
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
+
+    # Include the complete response in isolation checks without a random key matching a resident ID.
+    @patch("portal_model.token_urlsafe", token_hex)
+    def test_resident_review_lists_exact_dates_and_keeps_other_residents_after_restart(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=2, every_weeks=2)
+        form = self.form()
+        label = "Review 3 dates for N1-3"
+        html = PortalUI(self.practice)
+        html.sign_in("maya")
+        html.facility("N1")
+        self.assertIn(label, html.render())
+
+        def click(text):
+            page = json.loads(self.ui.render())
+            item, = [a for s in page["sections"] for a in s["actions"] if a["label"] == text]
+            self.ui.act(item["key"], [])
+
+        click(label)
+        page = self.ui.render()
+        for value in ("Resident N1-3", "Wed Jan 06", "Wed Jan 20", "Wed Feb 03"):
+            self.assertIn(value, page)
+        self.assertNotIn("N1-2", page)
+        click("Keep requests")
+        self.assertEqual(self.form().weekly, form.weekly)
+        click(label)
+        click("Confirm withdrawal")
+        restored = Practice(self.path)
+        current = RosterForm(restored, restored.login("maya"), "N1")
+        self.assertEqual(current.weekly, tuple(r for r in form.weekly if r.resident != "N1-3"))
+        self.assertIn("N1-3", current.available)
+        with restored.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM withdrawn_weekly_requests").fetchone()[0], 3)
+
+    def test_coordinator_can_withdraw_only_dates_visible_to_their_login(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=9))
+        form = RosterForm(self.practice, session, "N1")
+        full = tuple(row for row in self.form().weekly if row.resident == "N1-3")
+        visible = tuple(row for row in form.weekly if row.resident == "N1-3")
+        self.assertEqual(visible, full[:2])
+        with self.assertRaises(Held):
+            form.queue.withdraw_resident(session, form.selection, full)
+        form.queue.withdraw_resident(session, form.selection, visible)
+        after = self.form()
+        self.assertEqual(tuple(r for r in after.weekly if r.resident == "N1-3"), full[2:])
+        self.assertNotIn("N1-3", after.available)
+
+    def test_resident_withdrawal_rejects_subset_mixed_and_moved_rows(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        form = self.form()
+        group = tuple(r for r in form.weekly if r.resident == "N1-2")
+        for invalid in (group[:2], form.weekly[:3], group[::-1]):
+            with self.assertRaises(Held):
+                form.queue.withdraw_resident(form.session, form.selection, invalid)
+        self.ui.move_request(form, group[1], group[1].alternate())
+        with self.assertRaises(Held):
+            form.queue.withdraw_resident(form.session, form.selection, group)
+        self.assertEqual(len(self.form().weekly), 9)
+
+    def test_resident_withdrawal_rolls_back_when_a_later_archive_is_skipped(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=0)
+        form = self.form()
+        group = tuple(r for r in form.weekly if r.resident == "N1-2")
+        with self.practice.connection() as db:
+            db.execute("CREATE TRIGGER skip_archive BEFORE INSERT ON withdrawn_weekly_requests "
+                       "WHEN NEW.day='2027-01-11' BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            form.queue.withdraw_resident(form.session, form.selection, group)
+        self.assertEqual(self.form().weekly, form.weekly)
+        with self.practice.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM withdrawn_weekly_requests").fetchone())
 
     def test_totals_track_moves_and_withdrawals_using_submitted_minutes(self):
         self.form().apply(self.ui, self.refs, save=False, weekday=0, every_weeks=4)

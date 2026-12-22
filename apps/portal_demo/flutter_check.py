@@ -106,8 +106,9 @@ def verify(page, url):
     page.get_by_role("checkbox", name="Resident N1-3").click()
     click(page, "Save draft")
     click(page, "Every 2 weeks · Wed Jan 06, Wed Jan 20, Wed Feb 03")
-    for day in ("Jan 06", "Jan 20", "Feb 03"):
-        click(page, f"Withdraw N1-3 · {day}")
+    click(page, "Review 3 dates for N1-3")
+    expect(page.get_by_text("Wed Feb 03", exact=False).first).to_be_visible()
+    click(page, "Confirm withdrawal")
     page.get_by_role("checkbox", name="Resident N1-3").click()
     click(page, "Save draft")
     click(page, "Request 3 Mondays")

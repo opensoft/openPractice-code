@@ -8,6 +8,8 @@ from dated_capacity import better_split, capacity_lines, overflow_route, route_f
 from open_practice.patient_portal.workflows import Held
 from open_practice.rounds_simulator import Visit
 from origins import stop_times
+from friday import Coverage, change
+from staffing import SECOND
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, ROSTERS, Practice, select_role
 from rounds import Planner, RosterForm, WEEK, demand
@@ -27,6 +29,49 @@ class DatedCapacityTests(TestCase):
         self.ui.facility(site)
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=True)
         RosterForm(self.site, self.ui.session, site).apply(self.ui, refs, save=False, weekday=weekday)
+
+    def test_weekly_totals_count_only_requested_days_and_confirmed_shifts(self):
+        self.submit("N1", weekday=2)
+        self.submit("N2", weekday=4)
+
+        def summary():
+            lines = capacity_lines(self.planner, self.planner.snapshot(), include_weeks=True)
+            return [line for line in lines if line.startswith("Week of")]
+
+        weeks = summary()
+        self.assertEqual(len(weeks), 3)
+        self.assertEqual(weeks[1], "Week of Jan 11 · 6 requested · 90 patient minutes · 3 fit · 3 pending "
+                         "(45 patient minutes). 120 provider minutes on requested dates · 30 driving.")
+        friday = WEEK + timedelta(days=11)
+        change(self.planner, Coverage(friday), 120)
+        updated = summary()
+        self.assertIn("6 fit · 0 pending (0 patient minutes). 240 provider minutes", updated[1])
+        self.assertEqual(updated[::2], weeks[::2])
+        change(self.planner, Coverage(friday, provider=SECOND), 60)
+        self.assertIn("6 fit · 0 pending (0 patient minutes). 300 provider minutes", summary()[1])
+        self.assertNotIn("Weekly coverage", self.ui.render())
+        self.assertFalse(self.planner.history())
+
+    def test_weekly_unmet_minutes_use_updated_visit_estimates(self):
+        self.submit("N2", weekday=4)
+        for index in range(3):
+            self.planner.closeout("N2", index, include_return=True)
+        lines = capacity_lines(self.planner, self.planner.snapshot(), include_weeks=True)
+        self.assertIn("3 pending (66 patient minutes). 0 provider minutes", lines[2])
+        self.assertTrue(all("15 min" in row for row in self.planner.weekly_requests()))
+
+    def test_weekly_shortfall_excludes_hypothetical_overflow_and_later_dates(self):
+        for site in ROSTERS:
+            self.submit(site)
+        staff = FlutterPortal(self.site)
+        staff.sign_in("maya")
+        staff.navigate(staff.planner)
+        page = staff.render()
+        self.assertIn("Weekly coverage", page)
+        self.assertIn("Week of Jan 11", page)
+        self.assertIn("6 pending (90 patient minutes)", page)
+        self.assertIn("180 provider minutes on requested dates", page)
+        self.assertIn("Move from Monday", page)
 
     def test_stop_windows_count_transitions_and_final_drive_but_leave_buffer(self):
         data = self.planner.snapshot()

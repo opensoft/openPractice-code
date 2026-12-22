@@ -79,6 +79,46 @@ class FamilyWindowTests(TestCase):
         self.assertFalse(self.ui.offers)
         self.assertFalse(self.db.appointments(self.ui.session))
 
+    def test_next_day_skips_partial_availability_and_preserves_order(self):
+        for label in ("Afternoon", "Dr. Lake", "Tue, Jan 5", "Move Eli before Nia"):
+            self.ui.act(self.action(label), self.members)
+        with self.db.connection() as db:
+            start = int(DAYS[1].replace(hour=14, minute=30).timestamp())
+            self.assertEqual(db.execute("UPDATE slots SET enabled=0 WHERE starts=?", (start,)).rowcount, 1)
+        self.ui.act(self.action("Find next available day"), self.members)
+        self.assertEqual(self.ui.filters, FamilyFilter(DAYS[2], "Dr. Lake", "Afternoon"))
+        offer, = self.ui.offers
+        self.assertEqual([c.patient for c in offer.choices], ["maya", "eli", "nia", "theo"])
+        self.assertNotIn("No consecutive visits fit", self.ui.render())
+        self.assertFalse(self.db.appointments(self.ui.session))
+        self.ui.act(self.action("Confirm appointments"), [])
+        self.assertEqual(len(self.db.appointments(self.ui.session)), 4)
+
+    def test_next_day_starts_after_the_range_and_preserves_a_child_subset(self):
+        refs = ["eli", "theo"]
+        self.ui.find(refs, filters=FamilyFilter(DAYS[0], through=DAYS[2]))
+        self.ui.act(self.action("Find next available day"), refs)
+        self.assertEqual(self.ui.filters, FamilyFilter(DAYS[-1]))
+        self.assertTrue(self.ui.offers)
+        for offer in self.ui.offers:
+            self.assertEqual({c.patient for c in offer.choices}, set(refs))
+        self.assertNotIn("Find next available day", self.ui.render())
+
+    def test_next_day_does_not_relax_filters_or_retain_offers_after_access_loss(self):
+        filters = FamilyFilter(DAYS[0], "Dr. Lake", "Morning")
+        self.ui.find(self.members, filters=filters)
+        self.ui.act(self.action("Find next available day"), self.members)
+        self.assertFalse(self.ui.offers)
+        self.assertEqual(self.ui.filters, filters)
+        self.assertIn("No later published day", self.ui.render())
+        self.ui.act(self.action("Any time"), self.members)
+        key = self.action("Find next available day")
+        self.db.simulate_revocation("maya", self.db.login("maya"), schedulable(self.ui.session)["eli"])
+        with self.assertRaises(Held):
+            self.ui.act(key, self.members)
+        self.assertFalse(self.ui.offers)
+        self.assertFalse(self.db.appointments(self.ui.session))
+
     def test_inclusive_range_preserves_order_period_and_provider(self):
         for label in ("Afternoon", "Dr. Lake", "Wed, Jan 6", "Move Eli before Nia", "Through Fri, Jan 8"):
             self.ui.act(self.action(label), self.members)

@@ -1,5 +1,6 @@
 """Server-rendered portal. Single-use forms retain all trusted choices on the host."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from html import escape
 from secrets import token_urlsafe
@@ -426,6 +427,9 @@ class PortalUI:
         for label, filters in self.filters.choices():
             yield label, lambda refs, f=filters: self.find(refs, filters=f)
 
+        last = self.filters.through or self.filters.day
+        if last and last < DAYS[-1]:
+            yield "Find next available day", self.next_family_day
         if not self.offers:
             return
         choices = self.offers[0].choices
@@ -436,6 +440,20 @@ class PortalUI:
             if duration(before.patient) == duration(after.patient):
                 label = f"Move {NAMES[after.patient]} before {NAMES[before.patient]}"
                 yield label, lambda refs, i=index: self.reorder(refs, choices, i)
+
+    def next_family_day(self, refs):
+        """Search strictly after the current date or range. Never split the selected family."""
+        original = self.filters
+        last = original.through or original.day
+        require(last and last < DAYS[-1])
+        for day in DAYS:
+            if day > last:
+                self.find(refs, filters=replace(original, day=day, through=None))
+                if self.offers:
+                    self.message = "Next available day for your selection. Review the times before confirming."
+                    return
+        self.filters = original
+        self.message = "No later published day fits your selection. Try another time or provider."
 
     def _current_order(self, refs, choices):
         self.offers = ()

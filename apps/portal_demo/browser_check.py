@@ -250,7 +250,7 @@ def persisted(browser, url):
     see(page, "Week of Jan 11 · 2 requested · 30 patient minutes")
     see(page, "The overflow comparison assumes a second shift of the same length")
     see(page, "Fri Jan 08 · 1 requested · All pending on-demand confirmation.")
-    click(page, "Confirm 120 min · Jan 08 · Dr. Choi")
+    click(page, "Confirm suggested shifts · Jan 08 · Dr. Choi 120 min")
     see(page, "Fri Jan 08 · 1 requested · 1 fit · 0 pending. Dr. Choi · 120 minutes confirmed")
     see(page, "Fri Jan 22 · 1 requested · All pending on-demand confirmation.")
     friday = page.locator("article").filter(has_text="Fri Jan 08 · 1 requested")

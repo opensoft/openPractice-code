@@ -1,4 +1,4 @@
-"""Staff-only, read-only projection of pending series against shared Monday and Wednesday blocks."""
+"""Staff projections of dated requests and explicit confirmation of Friday coverage."""
 
 from collections import defaultdict
 from dataclasses import dataclass, replace
@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta, timezone
 from itertools import combinations, permutations, product
 from typing import NamedTuple
 
-from friday import OPTIONS, shifts
+from friday import OPTIONS, record_shift, shifts
 from origins import dated_option, home_allowed, stop_times
 from open_practice.rounds_simulator import simulate
 from practice import PRACTICE, ROSTERS, SITES, require
@@ -359,7 +359,33 @@ def _staffing_options(data, coverage, visits, deadlines, pending):
             yield rank, active, plan
 
 
-def staffing_option(data, coverage, visits, deadlines, pending):
+@dataclass(frozen=True)
+class FridayProposal:
+    coverage: tuple
+    active: tuple
+    demand: tuple
+    visits: tuple
+    plan: FridayPlan
+
+    def label(self):
+        team = ", ".join(f"{s.provider} {s.minutes} min" for s in self.active)
+        return f"Confirm suggested shifts · {self.active[0].day:%b %d} · {team}"
+
+    def confirm(self, planner):
+        """Recompute under the write lock, then append only the changed provider shifts."""
+        with planner.practice.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = []
+            capacity_lines(planner, planner.snapshot(), proposals=current)
+            require(self in current)
+            original = {shift.provider: shift for shift in self.coverage}
+            for shift in self.active:
+                previous = original[shift.provider]
+                if shift.minutes != previous.minutes:
+                    record_shift(db, planner, previous, shift.minutes)
+
+
+def staffing_option(data, coverage, visits, deadlines, pending, *, proposals=None, demand=()):
     if not pending:
         return ""
     options = _staffing_options(data, coverage, visits, deadlines, pending)
@@ -367,6 +393,8 @@ def staffing_option(data, coverage, visits, deadlines, pending):
     if not best:
         return " No additional visits fit the Friday shifts compared."
     rank, active, plan = best
+    if proposals is not None:
+        proposals.append(FridayProposal(tuple(coverage), tuple(active), demand, tuple(visits), plan))
     team = ", ".join(f"{s.provider} {s.minutes} min" for s in active)
     fitted = len(visits) - len(plan.pending)
     return (f" Friday staffing option · {team} · {rank[1]} extra provider minutes. "
@@ -447,7 +475,7 @@ class WeekTotals:
                 f"{self.shifts} provider minutes on requested dates · {self.driving} driving.")
 
 
-def capacity_lines(planner, data, *, include_weeks=False):
+def capacity_lines(planner, data, *, include_weeks=False, proposals=None):
     queue = planner.practice.requests
     rows = queue.review_rows(planner, PRACTICE, ROSTERS)
     if not rows:
@@ -494,7 +522,9 @@ def capacity_lines(planner, data, *, include_weeks=False):
                 line += friday_option(data, later, coverage.get(later, ()), pending,
                                       by_day.get(later, ()), departures)
         if day in coverage and pending:
-            line += staffing_option(data, coverage[day], visits, deadlines[day], {v.id for v in pending})
+            demand = tuple(entry for entry in rows if entry[1].day == day)
+            line += staffing_option(data, coverage[day], visits, deadlines[day], {v.id for v in pending},
+                                    proposals=proposals, demand=demand)
         lines.append(line)
     require(coverage == _coverage(planner))
     require(data == planner.snapshot() and rows == queue.review_rows(planner, PRACTICE, ROSTERS))

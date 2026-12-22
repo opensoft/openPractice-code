@@ -566,9 +566,9 @@ class PortalUI:
 
         label = f"{SITES[self.site]} · Resident {rows[0].resident}"
         detail = " ".join(f"{r.day:%a %b %d} to {d:%a %b %d} ({r.minutes} min)." for r, d in zip(rows, targets))
-        note = " Friday coverage needs confirmation." if targets[0].weekday() == 4 else ""
+        note = " Practice review is required. No time is reserved."
         actions = [("Keep dates", lambda: self.navigate(self.roster)), ("Confirm new dates", confirm)]
-        return self.review_panel("Review new dates", label, detail + note + " No time is reserved.", actions)
+        return self.review_panel("Review new dates", label, detail + note, actions)
 
     def withdraw_review(self, form, rows, *, by_resident=False):
         current, _ = form.queue.weekly_state(form.session, form.selection)

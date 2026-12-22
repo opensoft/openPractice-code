@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from open_practice.patient_portal.workflows import Held
+from friday import Coverage, change, shifts
 from portal import PortalUI
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
@@ -39,7 +40,7 @@ class MoveWeeklyTests(TestCase):
         before = self.form().weekly
         label = "Move 3 dates for N1-2 to Fridays"
         click(label)
-        for text in ("Mon Jan 04 to Fri Jan 08", "Mon Jan 18 to Fri Jan 22", "Friday coverage needs confirmation"):
+        for text in ("Mon Jan 04 to Fri Jan 08", "Mon Jan 18 to Fri Jan 22", "Practice review is required"):
             self.assertIn(text, self.ui.render())
         click("Keep dates")
         self.assertEqual(self.form().weekly, before)
@@ -54,6 +55,22 @@ class MoveWeeklyTests(TestCase):
         self.assertFalse(restored.appointments(session))
         with restored.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM weekly_request_moves").fetchone()[0], 3)
+
+    def test_review_does_not_expose_or_misstate_confirmed_friday_coverage(self):
+        for save in (True, False):
+            self.form().apply(self.ui, ["N1-4"], save=save, weekday=None if save else 4)
+        planner = Planner(self.site, self.site.login("maya"))
+        days = [row.day for row in self.form().weekly if row.resident == "N1-4"]
+        self.assertEqual(len(days), 3)
+        for day in days:
+            change(planner, Coverage(day), 120)
+        self.assertTrue(all(shifts(planner)[day].minutes == 120 for day in days))
+        form = self.form()
+        dict(self.ui.date_actions(form))["Move 3 dates for N1-2 to Fridays"]()
+        review = self.ui.render()
+        self.assertNotIn("Friday coverage needs confirmation", review)
+        self.assertNotIn("Dr. Choi", review)
+        self.assertIn("Practice review is required. No time is reserved.", review)
 
     def test_resident_move_rechecks_exact_dates_and_does_not_merge_mixed_weekdays(self):
         form = self.form()

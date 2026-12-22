@@ -1,7 +1,9 @@
 import json
 from datetime import timedelta
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from open_practice.patient_portal.facility_requests import DraftConflict
 from open_practice.patient_portal.roster import ServicePeriod
@@ -29,6 +31,8 @@ class WeeklyRequestTests(TestCase):
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
 
+    # Include the complete response in isolation checks without a random key matching a resident ID.
+    @patch("portal_model.token_urlsafe", token_hex)
     def test_resident_review_lists_exact_dates_and_keeps_other_residents_after_restart(self):
         self.form().apply(self.ui, self.refs, save=False, weekday=2, every_weeks=2)
         form = self.form()

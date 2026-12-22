@@ -209,6 +209,19 @@ class WeeklyRequestTests(TestCase):
         self.assertEqual(list(self.form().draft.residents), self.refs[:1])
         self.assertFalse(self.form().weekly)
 
+    def test_empty_selection_stays_empty_on_repeated_date_submission(self):
+        ui = PortalUI(self.practice)
+        ui.sign_in("maya")
+        ui.facility("N1")
+        form = RosterForm(self.practice, ui.session, "N1")
+        dict(form.choices(ui))["Choose a later date"](self.refs)
+        for _ in range(2):
+            current = RosterForm(self.practice, ui.session, "N1")
+            dict(current.choices(ui))["Request only Mon Feb 01"]([])
+            self.assertNotIn('" checked>', ui.render())
+            self.assertEqual(self.form().draft, form.draft)
+            self.assertFalse(self.form().weekly)
+
     def test_newer_shared_draft_supersedes_local_edits(self):
         dict(self.form().choices(self.ui))["Choose a later date"](self.refs[:1])
         other = FlutterPortal(self.practice)

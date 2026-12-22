@@ -265,11 +265,12 @@ class RosterForm:
             self.queue.save_draft(*args, people, revision=self.draft.revision)
             ui.message = "Draft saved for the next shift." if people else "Draft cleared."
             return
-        require(people and not self.review)
+        require(not self.review)
         if self.draft.residents and set(people) != set(self.draft.residents):
             ui.roster_edits = (ui.site, self.draft.revision, people)
             ui.message = "Save the changed selection before submitting."
             return
+        require(people)
         expected = {ref: minutes for ref, minutes, _ in self.rows if ref in people}
         try:
             if weekday is not None:

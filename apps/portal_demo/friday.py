@@ -14,7 +14,7 @@ OPTIONS = (60, 120)
 DATES = tuple(request_days(NOW.date(), 4))
 NOTE = (f"Confirm {PROVIDER} and {SECOND} independently for eligible sites. "
         "Each starts at 09:00 UTC from the office and returns there. "
-        "Compare both clinician orders to cover more visits, then reduce driving. "
+        "Compare both clinician orders and site groupings to cover more visits, then reduce driving. "
         "Changing coverage never books or cancels a visit.")
 
 

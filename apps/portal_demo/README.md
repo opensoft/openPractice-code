@@ -69,7 +69,7 @@ For Monday and Wednesday requests, authorized staff can compare Dr. Choi’s off
 
 ### Confirm an on-demand Friday
 
-With a pending Friday request, open **Plan rounds** and find **On-demand Friday coverage**. Choose a 60- or 120-minute block for that date. Choose each clinician independently. Dr. Choi and Dr. Vale can cover a date together or separately. Dr. Vale cannot visit River Grove. Each block includes its own office round trip, setup, contacts, transitions and buffer. The preview tries each clinician first and routes only remaining requests to the other. It favors more visits, then fewer driving minutes. Other assignments may be possible. Other Fridays remain unconfirmed. Withdraw the block to return to zero usable time. Each change is recorded locally. No visit is booked or cancelled.
+With a pending Friday request, open **Plan rounds** and find **On-demand Friday coverage**. Choose a 60- or 120-minute block for that date. Choose each clinician independently. Dr. Choi and Dr. Vale can cover a date together or separately. Dr. Vale cannot visit River Grove. Each block includes its own office round trip, setup, contacts, transitions and buffer. The preview tries each clinician first and compares different groups of facilities for that clinician. The other clinician can pick up any remaining eligible visits. For three visits each at Willow Court and Oak Terrace with two 120-minute shifts, sending one clinician to each site saves five driving minutes. It favors more visits, then fewer driving minutes. Other assignments may be possible. Other Fridays remain unconfirmed. Withdraw the block to return to zero usable time. Each change is recorded locally. No visit is booked or cancelled.
 
 ### Compare staffing and shared equipment
 

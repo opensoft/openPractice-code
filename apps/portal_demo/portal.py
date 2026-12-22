@@ -274,10 +274,34 @@ class PortalUI:
         for i, row in enumerate(rows):
             actions = []
             if self.db.cancellable(row):
+                move = f"Move visit · {stamp(row['starts'], True)}"
+                actions.append((move, lambda r=row: self.navigate(lambda: self.move_review(selection, grant, r))))
                 label = f"Cancel visit · {stamp(row['starts'], True)}"
                 actions.append((label, lambda r=row: self.navigate(lambda: self.cancel_review(selection, grant, r))))
             details.append(("Next visit" if i == 0 else "Later visit", self.visit_line(row), actions))
         return details
+
+    def move_review(self, selection, grant, row):
+        args = self.who, self.session, selection, grant, row
+        choices = self.db.move_options(*args)
+        if choices is None:
+            self.navigate(lambda: self.patient_visits(selection, grant),
+                          "This visit changed. Review the current appointments.")
+            return self.screen()
+
+        def confirm(target, key):
+            result = self.db.move_options(*args, target=target, key=key)
+            message = ("Time or visit changed. Review the current appointments." if result is None else
+                       "Visit moved. Other visits are unchanged.")
+            self.navigate(lambda: self.patient_visits(selection, grant), message)
+
+        actions = [("Keep visit", lambda: self.open_visits(grant))]
+        for slot in choices:
+            label = "Confirm move to " + self.visit_line(slot)
+            actions.append((label, lambda s=slot, k=token_urlsafe(24): confirm(s, k)))
+        note = "Your visit stays booked until you confirm." if choices else "No other times. Your visit stays booked."
+        return self.review_panel("Review move", f"Move this visit for {NAMES[grant.subject]}?",
+                                 self.visit_line(row) + ". " + note, actions)
 
     def cancel_review(self, selection, grant, row):
         current = self.db.upcoming(self.session, selection, grant)
@@ -292,14 +316,15 @@ class PortalUI:
             self.navigate(lambda: self.patient_visits(selection, grant), "Visit cancelled. Other visits are unchanged.")
 
         actions = [("Keep visit", lambda: self.open_visits(grant)), ("Confirm cancellation", confirm)]
-        return self.cancel_panel(f"Cancel this visit for {NAMES[grant.subject]}?", self.visit_line(row), actions)
+        return self.review_panel("Review cancellation", f"Cancel this visit for {NAMES[grant.subject]}?",
+                                 self.visit_line(row), actions)
 
     def visit_panel(self, label, line, actions):
         buttons = "".join(self.button(name, command) for name, command in actions)
         return panel(f"<h2>{escape(label)}</h2><p>{escape(line)}</p>{buttons}")
 
-    def cancel_panel(self, label, line, actions):
-        return self.visit_panel(label, line, actions)
+    def review_panel(self, heading, label, line, actions):
+        return title("My Accounts", heading, "") + self.visit_panel(label, line, actions)
 
     def patient_visits(self, selection, grant):
         details = self.visit_details(selection, grant)

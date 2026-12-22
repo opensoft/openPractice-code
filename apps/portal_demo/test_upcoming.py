@@ -32,6 +32,69 @@ class UpcomingTests(TestCase):
         action, = [a for section in sections for a in section["actions"] if a["label"].startswith(prefix)]
         self.ui.act(action["key"], ["maya"])
 
+    def test_move_preserves_family_and_visit_identity_and_reopens_original_time(self):
+        self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
+        before = self.site.appointments(self.ui.session)
+        grant = self.grants["eli"]
+        original, = self.site.upcoming(self.ui.session, self.ui.session.switch(grant.id), grant)
+        self.ui.open_visits(grant)
+        self.click("Move visit")
+        page = self.ui.render()
+        self.assertNotIn("Maya", page)
+        self.assertNotIn(original["thread"], page)
+        self.assertNotIn("Confirm move to Wed, Jan 6 · 09:00", page)
+        self.click("Keep visit")
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        self.click("Move visit")
+        self.click("Confirm move to Wed, Jan 6 · 14:30")
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        grant = connected(session.my_accounts())["eli"]
+        moved, = restored.upcoming(session, session.switch(grant.id), grant)
+        self.assertEqual((moved["thread"], moved["version"]), (original["thread"], original["version"] + 1))
+        self.assertEqual(moved["clinician"], "Dr. Lake")
+        self.assertEqual(restored.appointments(session)[:1], before[:1])
+        with restored.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM history").fetchone()[0], 3)
+        self.ui.family()
+        self.ui.find(["eli"], filters=FamilyFilter(DAYS[0], "Dr. Aspen"))
+        self.assertEqual(self.ui.offers[0].starts, original["starts"])
+
+    def test_changed_target_or_lost_grant_cannot_move_a_visit(self):
+        self.book(["eli"], DAYS[0], "Dr. Aspen")
+        grant = self.grants["eli"]
+        before = self.site.appointments(self.ui.session)
+        args = "maya", self.ui.session, self.ui.session.switch(grant.id), grant
+        row, = self.site.upcoming(*args[1:])
+        target = self.site.move_options(*args, row)[0]
+        with self.site.connection() as db:
+            db.execute("UPDATE slots SET revision=revision+1 WHERE id=?", (target["id"],))
+        self.assertIsNone(self.site.move_options(*args, row, target=target, key="changed"))
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        target = self.site.move_options(*args, row)[0]
+        self.site.simulate_revocation("maya", self.site.login("maya"), grant)
+        with self.assertRaises(PermissionError):
+            self.site.move_options(*args, row, target=target, key="revoked")
+        with self.site.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM history").fetchone()[0], 1)
+
+    def test_move_race_returns_to_current_visit_without_losing_booking(self):
+        self.book(["eli"], DAYS[0], "Dr. Aspen")
+        self.ui.open_visits(self.grants["eli"])
+        self.click("Move visit")
+        actions = json.loads(self.ui.render())["sections"][0]["actions"]
+        key = next(a["key"] for a in actions if a["label"].startswith("Confirm move to Wed, Jan 6 · 09:30"))
+        other = FlutterPortal(self.site)
+        other.sign_in("maya")
+        other.family()
+        other.find(["eli"], filters=FamilyFilter(DAYS[1], "Dr. Aspen"))
+        other.confirm(other.offers[0], "race")
+        before = self.site.appointments(self.ui.session)
+        self.ui.act(key, [])
+        self.assertIn("Time or visit changed", self.ui.render())
+        self.assertEqual(self.site.appointments(self.ui.session), before)
+        self.assertEqual(len(before), 2)
+
     def test_cancel_only_the_reviewed_child_visit_and_reopen_its_slot(self):
         self.book(["maya", "eli"], DAYS[0], "Dr. Aspen")
         before = self.site.appointments(self.ui.session)

@@ -243,10 +243,12 @@ class RosterForm:
                 yield self._single(ui, dates[0])
             if allowed.issuperset(dates):
                 yield caption, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d)
-            spaced = weekly_pattern(WEEK, day, every_weeks=4).dates()
-            if allowed.issuperset(spaced):
-                label = "Every 4 weeks · " + ", ".join(f"{d:%a %b %d}" for d in spaced)
-                yield label, lambda refs, d=day: self.apply(ui, refs, save=False, weekday=d, every_weeks=4)
+            for interval in (2, 4):
+                spaced = weekly_pattern(WEEK, day, every_weeks=interval).dates()
+                if allowed.issuperset(spaced):
+                    label = f"Every {interval} weeks · " + ", ".join(f"{d:%a %b %d}" for d in spaced)
+                    yield label, lambda refs, d=day, n=interval: self.apply(
+                        ui, refs, save=False, weekday=d, every_weeks=n)
         if allowed.issuperset(weekly_pattern(WEEK, TWICE_WEEKLY).dates()):
             yield ("Request Mondays and Wednesdays for 3 weeks",
                    lambda refs: self.apply(ui, refs, save=False, weekday=TWICE_WEEKLY))
@@ -283,8 +285,9 @@ class RosterForm:
                 label = "Weekly requests" if single_date is None else f"Requests for {single_date:%b %d}"
                 if weekday == TWICE_WEEKLY:
                     label = f"{6 * len(people)} requests over three weeks"
-                elif every_weeks == 4:
-                    label = f"{3 * len(people)} requests at four-week intervals"
+                elif every_weeks in (2, 4):
+                    spacing = "two" if every_weeks == 2 else "four"
+                    label = f"{3 * len(people)} requests at {spacing}-week intervals"
                 ui.message = f"{label} sent for practice review. No time is reserved."
                 return
             if self.draft.residents:

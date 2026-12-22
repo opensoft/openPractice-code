@@ -98,9 +98,43 @@ class WeeklyRequestTests(TestCase):
         self.assertNotIn(label, choices)
         self.assertIn("Request 3 Wednesdays", choices)
 
+    def test_fortnightly_friday_requests_survive_restart_and_keep_individual_dates(self):
+        label = "Every 2 weeks · Fri Jan 08, Fri Jan 22, Fri Feb 05"
+        form = self.form()
+        choices = dict(form.choices(self.ui))
+        self.assertIn("Every 2 weeks · Mon Jan 04, Mon Jan 18, Mon Feb 01", choices)
+        self.assertIn("Every 2 weeks · Wed Jan 06, Wed Jan 20, Wed Feb 03", choices)
+        choices[label](self.refs)
+        self.assertIn("9 requests at two-week intervals", self.ui.message)
+        restored = Practice(self.path)
+        ui = FlutterPortal(restored)
+        ui.sign_in("maya")
+        ui.facility("N1")
+        current = RosterForm(restored, ui.session, "N1")
+        expected = {(ref, NOW.date() + timedelta(days=d)) for ref in self.refs for d in (4, 18, 32)}
+        self.assertEqual({(r.resident, r.day) for r in current.weekly}, expected)
+        self.assertTrue(all("On-demand" in r.label() for r in current.weekly))
+        ui.withdraw_request(current, current.weekly[3])
+        remaining = RosterForm(restored, ui.session, "N1").weekly
+        self.assertEqual(remaining, current.weekly[:3] + current.weekly[4:])
+        self.assertFalse(restored.appointments(ui.session))
+
+    def test_fortnightly_last_date_lost_before_submission_preserves_all_residents(self):
+        label = "Every 2 weeks · Wed Jan 06, Wed Jan 20, Wed Feb 03"
+        form = self.form()
+        submit = dict(form.choices(self.ui))[label]
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-4"]
+        self.practice.roster.discharge("transfer", period, at=NOW + timedelta(days=29))
+        with self.assertRaises(Held):
+            submit(self.refs)
+        current = self.form()
+        self.assertFalse(current.weekly)
+        self.assertEqual(form.draft, current.draft)
+        self.assertNotIn(label, dict(current.choices(self.ui)))
+
     def test_invalid_intervals_do_not_consume_the_draft(self):
         form = self.form()
-        for options in (dict(every_weeks=2), dict(every_weeks=True), dict(every_weeks=4.0),
+        for options in (dict(every_weeks=3), dict(every_weeks=True), dict(every_weeks=4.0),
                         dict(every_weeks=4, single_date=NOW.date()), dict(every_weeks=4, weekday=TWICE_WEEKLY)):
             with self.assertRaises(Held):
                 form.apply(self.ui, self.refs, save=False, **{"weekday": 0, **options})

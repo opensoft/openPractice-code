@@ -279,6 +279,10 @@ def persisted(browser, url):
     click(page, MY_ACCOUNTS)
     see(page, "Liv · Dr. Lake")
     assert "Jo · Dr. Lake" not in page.locator("body").inner_text()
+    click(page, "Visits for Liv")
+    click(page, "Move visit · Tue, Jan 5 · 14:50")
+    click(page, "Confirm move to Wed, Jan 6 · 09:30–09:50 UTC · Dr. Aspen · West clinic")
+    see(page, "Visit moved. Other visits are unchanged.")
     print("PASS new browser after restart, saved memberships, bookings, demand, times and proposal")
 
 

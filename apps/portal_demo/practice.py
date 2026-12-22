@@ -349,6 +349,32 @@ class Practice:
         return (row["eligible"] and row["enabled"] and row["review"] == 0
                 and row["starts"] > clock() and row["cutoff"] > clock())
 
+    def move_options(self, who, session, selection, grant, row, *, target=None, key=None):
+        """Preview, or atomically accept, an exact replacement for this one appointment."""
+        require((target is None) == (key is None))
+        with self.command() as api:
+            actor = api.identity_key(self.principal(who))
+            require(actor == session._actor)
+            # The owner holds the writer lock before the source and targets are read.
+            current = self.upcoming(session, selection, grant)
+            if row not in current or not self.cancellable(row):
+                return None
+            person = api.patient(grant.subject)
+            require((person["practice"], person["office"]) == (PRACTICE, OFFICE))
+            visit = api._visit(grant.subject, row["thread"])
+            options = api._booking_choices_for(person, (visit,)).get(row["thread"], ())
+            choices = tuple(s for s in options if s["review"] == 0
+                            and s["ends"] - s["starts"] == row["ends"] - row["starts"])
+            if target is not None:
+                if target not in choices:
+                    return None
+                result = api._reserve(person, key, target["id"], row["thread"], row["version"],
+                                      actor, "", target["revision"])
+                require(result == ("confirmed", row["thread"]))
+            require(session.require(selection, "schedule") == grant)
+        require(session.require(selection, "schedule") == grant)
+        return choices
+
     def cancel_visit(self, who, session, selection, grant, row, key):
         """Retire one reviewed fixture appointment using the owner's transaction and audit."""
         require(session._store is self.accounts and grant.kind == "patient" and grant.practice == PRACTICE)

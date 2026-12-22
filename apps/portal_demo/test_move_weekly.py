@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from open_practice.patient_portal.workflows import Held
+from portal import PortalUI
 from portal_model import FlutterPortal
 from practice import NOW, PRACTICE, Practice, select_role
 from rounds import Planner, RosterForm, demand
@@ -28,6 +29,71 @@ class MoveWeeklyTests(TestCase):
     def labels(self):
         sections = json.loads(self.ui.render())["sections"]
         return {action["label"] for section in sections for action in section["actions"]}
+
+    def test_move_date_keeps_other_weeks_and_records_each_change(self):
+        label = "Move 2 requests · Jan 04 to Jan 06"
+        self.assertIn(label, self.labels())
+        html = PortalUI(self.site)
+        html.sign_in("maya")
+        html.facility("N1")
+        self.assertIn(label, html.render())
+        before = self.form()
+        dict(self.ui.date_actions(before))[label]()
+        self.assertIn("No time is reserved", self.ui.message)
+        restored = Practice(self.path)
+        session = restored.login("maya")
+        current = RosterForm(restored, session, "N1").weekly
+        self.assertEqual(current[2:], before.weekly[2:])
+        self.assertEqual([(row.resident, row.day.day, row.minutes) for row in current[:2]],
+                         [("N1-2", 6, 15), ("N1-3", 6, 15)])
+        self.assertFalse(RosterForm(restored, session, "N2").weekly)
+        self.assertFalse(restored.appointments(session))
+        with restored.connection() as db:
+            revisions = db.execute("SELECT original_revision,new_revision FROM weekly_request_moves")
+            self.assertEqual(dict(revisions), {a.revision: b.revision for a, b in zip(before.weekly[:2], current)})
+
+    def test_concurrent_addition_or_withdrawal_rejects_the_entire_displayed_group(self):
+        form = self.form()
+        move = dict(self.ui.date_actions(form))["Move 2 requests · Jan 04 to Jan 08"]
+        other = FlutterPortal(self.site)
+        other.sign_in("maya")
+        other.facility("N1")
+        for save in (True, False):
+            current = RosterForm(self.site, other.session, "N1")
+            current.apply(other, ["N1-4"], save=save, weekday=None if save else 0)
+        with self.assertRaises(Held):
+            move()
+        current = self.form()
+        self.assertEqual(len(current.weekly), 9)
+        move = dict(self.ui.date_actions(current))["Move 3 requests · Jan 04 to Jan 08"]
+        other_form = RosterForm(self.site, other.session, "N1")
+        other.withdraw_request(other_form, other_form.weekly[2])
+        with self.assertRaises(Held):
+            move()
+        self.assertEqual(self.form().weekly[:2], form.weekly[:2])
+
+    def test_failure_on_second_request_rolls_back_first_request_and_history(self):
+        form = self.form()
+        with self.site.connection() as db:
+            db.execute("CREATE TRIGGER hold_last BEFORE UPDATE ON weekly_requests "
+                       "WHEN OLD.resident='N1-3' BEGIN SELECT RAISE(IGNORE); END")
+        with self.assertRaises(Held):
+            dict(self.ui.date_actions(form))["Move 2 requests · Jan 04 to Jan 06"]()
+        self.assertEqual(form.weekly, self.form().weekly)
+        with self.site.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM weekly_request_moves").fetchone())
+
+    def test_date_group_needs_a_common_destination_and_current_site(self):
+        form = self.form()
+        move = dict(self.ui.date_actions(form))["Move 2 requests · Jan 04 to Jan 08"]
+        select_role(self.ui.session, "facility", "N2")
+        with self.assertRaises(PermissionError):
+            move()
+        period = self.site.roster.active_periods(PRACTICE, "group-N1", "N1", ("N1-3",))["N1-3"]
+        self.site.roster.discharge("left", period, at=NOW + timedelta(days=3))
+        labels = self.labels()
+        self.assertNotIn("Move 2 requests · Jan 04 to Jan 08", labels)
+        self.assertIn("Move 2 requests · Jan 04 to Jan 06", labels)
 
     def test_one_move_survives_restart_and_preserves_siblings(self):
         prior = demand(self.site)

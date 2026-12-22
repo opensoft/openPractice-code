@@ -425,6 +425,23 @@ class PortalUI:
         self.navigate(self.roster)
         self.site = site
 
+    def date_actions(self, form):
+        groups = {}
+        for row in form.weekly:
+            groups.setdefault(row.day, []).append(row)
+        for day, group in groups.items():
+            if len(group) < 2:
+                continue
+            for target in group[0].destinations:
+                if all(target in row.destinations for row in group):
+                    label = f"Move {len(group)} requests · {day:%b %d} to {target:%b %d}"
+                    yield label, lambda rows=tuple(group), d=target: self.move_date(form, rows, d)
+
+    def move_date(self, form, rows, target):
+        form.queue.move_date(form.session, form.selection, rows, target)
+        self.message = (f"Moved {len(rows)} requests to {target:%b %d}. "
+                        "Awaiting practice review. No time is reserved.")
+
     def move_actions(self, form, row):
         for target in row.destinations:
             yield row.move_label(target), lambda d=target: self.move_request(form, row, d)
@@ -459,7 +476,8 @@ class PortalUI:
             content += panel(f"<h2>{WEEKLY}</h2>" + "".join(f"<p>{escape(line)}</p>" for line in lines))
         if form.weekly:
             totals = "".join(f"<p>{escape(line)}</p>" for line in dated_totals(form.weekly))
-            content += panel(f"<h2>{PENDING}</h2>{totals}" + "".join(
+            moves = "".join(self.button(label, move, "light") for label, move in self.date_actions(form))
+            content += panel(f"<h2>{PENDING}</h2>{totals}{moves}" + "".join(
                 f"<p>{escape(row.label())}</p>"
                 + "".join(self.button(label, move, "light") for label, move in self.move_actions(form, row))
                 + self.button(row.withdrawal_label(), lambda r=row: self.withdraw_request(form, r), "light")

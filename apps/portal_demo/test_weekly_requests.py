@@ -28,6 +28,95 @@ class WeeklyRequestTests(TestCase):
     def form(self):
         return RosterForm(self.practice, self.ui.session, "N1")
 
+    def test_request_one_date_per_resident_then_move_one_after_restart(self):
+        before = demand(self.practice)
+        panel = json.loads(self.ui.render())["sections"][0]
+        key = next(a["key"] for a in panel["actions"] if a["label"] == "Request only Wed Jan 06")
+        self.ui.act(key, self.refs)
+        self.assertIn("Jan 06", self.ui.message)
+        restored = Practice(self.path)
+        ui = FlutterPortal(restored)
+        ui.sign_in("maya")
+        ui.facility("N1")
+        form = RosterForm(restored, ui.session, "N1")
+        self.assertFalse(form.draft.residents)
+        self.assertEqual([(r.resident, r.day.day) for r in form.weekly], [(ref, 6) for ref in self.refs])
+        self.assertEqual(sum(r.minutes for r in form.weekly), 45)
+        ui.move_request(form, form.weekly[0], NOW.date() + timedelta(days=4))
+        current = RosterForm(restored, ui.session, "N1")
+        self.assertEqual([r.day.day for r in current.weekly], [6, 6, 8])
+        ui.withdraw_request(current, current.weekly[-1])
+        self.assertIn(self.refs[0], RosterForm(restored, ui.session, "N1").available)
+        self.assertEqual(demand(restored), before)
+        self.assertFalse(restored.appointments(restored.login("maya")))
+
+    def test_single_request_checks_its_own_date_and_preserves_draft_on_rejection(self):
+        form = RosterForm(self.practice, self.practice.login("maya"), "N1")
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", self.refs)["N1-3"]
+        self.practice.roster.discharge("leave", period, at=NOW + timedelta(days=3))
+        for offset in (1, 4, 7):
+            with self.assertRaises(Held):
+                form.apply(self.ui, self.refs, save=False, weekday=4, single_date=NOW.date() + timedelta(days=offset))
+        self.assertFalse(self.form().weekly)
+        current = self.form()
+        self.assertEqual(current.draft.residents, tuple(self.refs))
+        commands = {name for name, _ in current.choices(self.ui)}
+        self.assertIn("Request only Mon Jan 04", commands)
+        self.assertIn("Request only Wed Jan 06", commands)
+        self.assertNotIn("Request only Fri Jan 08", commands)
+        self.assertFalse(any(name.startswith("Request 3") for name in commands))
+        current.apply(self.ui, self.refs, save=False, weekday=2, single_date=NOW.date() + timedelta(days=2))
+        self.assertEqual(len(self.form().weekly), 3)
+        form.apply(self.ui, self.refs, save=False, weekday=0, single_date=NOW.date())
+        self.assertIn("latest selection", self.ui.message)
+        self.assertEqual([r.day.day for r in self.form().weekly], [6, 6, 6])
+
+    def test_shortened_admission_allows_replacement_without_reviving_original_after_restart(self):
+        ref = "N1-3"
+        self.form().apply(self.ui, [ref], save=True)
+        dict(self.form().choices(self.ui))["Request only Fri Jan 08"]([ref])
+        original, = self.form().weekly
+        period = self.practice.roster.active_periods(PRACTICE, "group-N1", "N1", [ref])[ref]
+        self.practice.roster.discharge("leave", period, at=NOW + timedelta(days=3))
+        self.form().apply(self.ui, [ref], save=True)
+        dict(self.form().choices(self.ui))["Request only Wed Jan 06"]([ref])
+        restored = Practice(self.path)
+        current, = RosterForm(restored, restored.login("maya"), "N1").weekly
+        self.assertEqual((current.resident, current.day.day), (ref, 6))
+        with restored.connection() as db:
+            row, = db.execute("SELECT * FROM superseded_weekly_requests")
+            self.assertEqual((row["day"], row["revision"]), (original.day.isoformat(), original.revision))
+            self.assertTrue(row["superseded_by"] and row["superseded_at"])
+
+    def test_expired_coordinator_visibility_cannot_supersede_in_service_requests(self):
+        self.form().apply(self.ui, self.refs, save=False, weekday=4)
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=1))
+        form = RosterForm(self.practice, session, "N1")
+        args = session, form.selection
+        queue = self.practice.requests
+        draft = queue.save_draft(*args, ("N1-2",), revision=form.draft.revision)
+        with self.assertRaises(Held):
+            queue.submit_weekly(*args, draft, 0, {"N1-2": 15}, single_date=NOW.date())
+        with self.practice.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM superseded_weekly_requests").fetchone())
+        self.assertEqual(len(self.form().weekly), 9)
+
+    def test_expiry_limits_date_actions_without_requiring_provider_coverage(self):
+        self.practice.verify()
+        session = self.practice.login("lea")
+        self.practice.accounts.add_login(session._actor, PRACTICE, "facility", "group-N1", site="N1",
+                                         evidence="shift", operations=("roster", "coordinate", "schedule"),
+                                         expires_at=NOW + timedelta(days=4, hours=1, minutes=15))
+        form = RosterForm(self.practice, session, "N1")
+        commands = dict(form.choices(self.ui))
+        self.assertNotIn("Request 3 on-demand Fridays", commands)
+        commands["Request only Fri Jan 08"](self.refs)
+        self.assertEqual([r.day.day for r in self.form().weekly], [8, 8, 8])
+
     def test_every_date_including_overflow_survives_restart_without_booking(self):
         before = demand(self.practice)
         panel = json.loads(self.ui.render())["sections"][0]

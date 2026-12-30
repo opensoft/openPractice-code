@@ -152,6 +152,34 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertIn("Spec change after v1.1.0", text)
         self.assertIn("Release 1.2.0", text)
 
+    def test_previous_uses_release_precedence(self):
+        code = self.root / "code"
+        for tag in ("v1.2.0-rc.1", "v1.2.0", "v1.3.0-rc.1", "v1.3.0"):
+            run(code, "commit", "-q", "--allow-empty", "-m", tag)
+            run(code, "tag", tag)
+
+        def previous(tag):
+            buf = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stdout(buf):
+                rs.main(["previous", tag, "--code-repo", str(code)])
+            return buf.getvalue().strip()
+
+        self.assertEqual(previous("v1.3.0-rc.1"), "v1.2.0")  # not v1.2.0-rc.1
+        self.assertEqual(previous("v1.3.0"), "v1.2.0")       # stable skips rc
+        self.assertEqual(previous("v1.2.0"), "")
+
+    def test_notes_read_the_manifest_named_in_sha256sums(self):
+        out = Path(self.tmp.name) / "dist"
+        rs.build(self.root, self.assembly, out, self.code)
+        (out / "openPractice-0000000-source-manifest.json").write_text(
+            '{"assembly": "0", "code": "0", "spec": "0", "source_version": "stale"}')
+        notes = Path(self.tmp.name) / "notes.md"
+        rs.main(["notes", "v1.2.0-rc.1", "--assembly-repo", str(self.root),
+                 "--assets", str(out), "-o", str(notes)])
+        self.assertIn(self.assembly[:7], notes.read_text())
+        self.assertNotIn("stale", notes.read_text())
+
     def test_refuses_wrong_code_commit(self):
         with self.assertRaises(rs.Refusal):
             rs.build(self.root, self.assembly, Path(self.tmp.name) / "out", self.spec)

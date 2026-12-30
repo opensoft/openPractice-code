@@ -24,6 +24,7 @@ Both reproduce the published assets byte for byte.
 Standard library only.
 
     release_source.py version-check <tag> --code-repo DIR --code COMMIT
+    release_source.py previous <tag> [--code-repo DIR] [--code COMMIT]
     release_source.py find-assembly --assembly-repo DIR --code COMMIT [--ref origin/main]
     release_source.py build --assembly-repo DIR --assembly COMMIT [--expect-code COMMIT]
                             [--layout 1|2] [--profile NAME] -o OUT
@@ -90,6 +91,39 @@ def package_version(code_repo: Path, commit: str) -> str:
     if not m:
         raise Refusal(f"no [project] version in pyproject.toml at {commit[:12]}")
     return m[1]
+
+
+def version_key(tag: str) -> tuple:
+    """Release precedence: 1.2.0-rc.1 < 1.2.0 < 1.3.0-alpha.1 < 1.3.0-beta.1 < 1.3.0-rc.1."""
+    m = TAG.match(tag)
+    rank = {"alpha": 0, "beta": 1, "rc": 2}
+    pre = (rank[m[4]], int(m[5])) if m[4] else (3, 0)
+    return (int(m[1]), int(m[2]), int(m[3])) + pre
+
+
+def cmd_previous(a) -> int:
+    """The release a tag's notes compare with: the highest release tag reachable
+    from the tagged commit's parent and lower than the tag. A stable release skips
+    pre-releases, so its notes cover everything since the last stable release."""
+    repo = Path(a.code_repo)
+    tag_to_pep440(a.tag)
+    commit = full_sha(repo, a.code or f"refs/tags/{a.tag}")
+    parents = git(repo, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+    if not parents:
+        return 0
+    stable = TAG.match(a.tag)[4] is None
+    best = None
+    for t in git(repo, "tag", "--list", "v*", "--merged", parents[0]).splitlines():
+        m = TAG.match(t)
+        if not m or t == a.tag or (stable and m[4]):
+            continue
+        if version_key(t) >= version_key(a.tag):
+            continue
+        if best is None or version_key(t) > version_key(best):
+            best = t
+    if best:
+        print(best)
+    return 0
 
 
 def cmd_version_check(a) -> int:
@@ -314,7 +348,13 @@ def summary(m: dict) -> dict:
 def cmd_notes(a) -> int:
     repo = Path(a.assembly_repo)
     assets = Path(a.assets)
-    manifest = json.loads(next(assets.glob("*-source-manifest.json")).read_text())
+    listed = [line.split(None, 1)[1] for line in
+              (assets / "SHA256SUMS").read_text().splitlines() if line.strip()]
+    manifests = [n for n in listed if n.endswith("-source-manifest.json")]
+    if len(manifests) != 1:
+        raise Refusal(f"{assets}/SHA256SUMS must list exactly one source manifest, "
+                      f"found {len(manifests)}")
+    manifest = json.loads((assets / manifests[0]).read_text())
     c = summary(manifest)
     gh = "https://github.com"
     lines = [
@@ -381,6 +421,11 @@ def main(argv=None) -> int:
     v.add_argument("--code-repo", default=".")
     v.add_argument("--code", default="HEAD")
     v.set_defaults(func=cmd_version_check)
+    pv = sub.add_parser("previous")
+    pv.add_argument("tag")
+    pv.add_argument("--code-repo", default=".")
+    pv.add_argument("--code", help="the tagged commit (default: the tag)")
+    pv.set_defaults(func=cmd_previous)
     f = sub.add_parser("find-assembly")
     f.add_argument("--assembly-repo", required=True)
     f.add_argument("--code", required=True)

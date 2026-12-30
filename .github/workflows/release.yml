@@ -107,11 +107,9 @@ jobs:
       - name: Draft notes
         run: |
           set -euo pipefail
-          # Previous release: the highest vX.Y.Z[-pre] tag before this one. A
-          # stable release is compared with the previous stable release.
-          PREV=$(git tag --list 'v*' --merged "$CODE^" --sort=-v:refname \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)\.[0-9]+)?$' \
-            | { case "$TAG" in *-*) cat ;; *) grep -v -- - || true ;; esac; } | head -n1 || true)
+          # Previous release, by release precedence (Git's version sort puts
+          # v1.2.0-rc.1 above v1.2.0). A stable release skips pre-releases.
+          PREV=$(python3 scripts/release_source.py previous "$TAG" --code "$CODE")
           args=()
           [ -n "$PREV" ] && args=(--previous "$PREV" --code-repo .)
           python3 scripts/release_source.py notes "$TAG" --assembly-repo "$ROOT" --assets dist \

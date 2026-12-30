@@ -22,6 +22,9 @@ These checks alone do not authorize deployment or publication.
 
 ## Repository layout
 
+Releases are `vX.Y.Z[-rc.N]` tags on this repository. Each ships a
+reproducible source archive of the whole Triad; see [RELEASING.md](RELEASING.md).
+
 The **code leg** of the `openpractice` project: the implementation and its
 tests. The requirements it implements live in
 [`opensoft/openPractice-spec`](https://github.com/opensoft/openPractice-spec).

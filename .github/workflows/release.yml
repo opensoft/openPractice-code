@@ -1,0 +1,147 @@
+name: Release source
+
+# Builds the openPractice source release for a tag vX.Y.Z[-rc.N] on this
+# repository and attaches it to a DRAFT GitHub release. Publishing stays a
+# human act: review the notes and press Publish. See RELEASING.md.
+#
+# The archive covers the whole Triad: the assembly root (opensoft/openPractice)
+# at the first commit on its main that pins the tagged code commit, plus the
+# code and spec legs at the commits that assembly commit pins. Built by
+# scripts/release_source.py, byte-for-byte reproducible.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag on this repository, e.g. v0.3.0
+        required: true
+      assembly:
+        description: Assembly root commit to bundle (default — first commit on its main pinning the tag)
+        required: false
+        default: ''
+      layout:
+        description: '2 = files under openPractice-<sha>/ (v0.3.0 and later), 1 = flat (v0.2.0)'
+        required: false
+        default: '2'
+      profile:
+        description: Manifest profile (layout 2)
+        required: false
+        default: synthetic-portal
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      ASSEMBLY_INPUT: ${{ inputs.assembly }}
+      LAYOUT: ${{ inputs.layout || '2' }}
+      PROFILE: ${{ inputs.profile || 'synthetic-portal' }}
+      ROOT: ${{ github.workspace }}/assembly
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.x'
+
+      - name: Tag is on main and matches the package version
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin "+refs/heads/main:refs/remotes/origin/main"
+          CODE=$(git rev-parse "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$CODE" origin/main \
+            || { echo "::error::$TAG ($CODE) is not on main. Tag a merged commit."; exit 1; }
+          python3 scripts/release_source.py version-check "$TAG" --code "$CODE"
+          echo "CODE=$CODE" >> "$GITHUB_ENV"
+
+      # The assembly root and both legs are public; no credential is needed.
+      - name: Fetch the assembly root and legs
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/opensoft/openPractice.git "$ROOT"
+          git -C "$ROOT" submodule update --init --quiet
+          git -C "$ROOT/code" fetch --quiet --tags origin "+refs/heads/*:refs/remotes/origin/*"
+          git -C "$ROOT/spec" fetch --quiet origin "+refs/heads/*:refs/remotes/origin/*"
+
+      - name: Choose the assembly commit
+        run: |
+          set -euo pipefail
+          if [ -n "$ASSEMBLY_INPUT" ]; then
+            ASSEMBLY=$(git -C "$ROOT" rev-parse --verify "$ASSEMBLY_INPUT^{commit}")
+          else
+            ASSEMBLY=$(python3 scripts/release_source.py find-assembly --assembly-repo "$ROOT" --code "$CODE")
+          fi
+          for leg in code spec; do
+            git -C "$ROOT/$leg" fetch --quiet origin "$(git -C "$ROOT" ls-tree "$ASSEMBLY" "$leg" | awk '{print $3}')" || true
+          done
+          echo "ASSEMBLY=$ASSEMBLY" >> "$GITHUB_ENV"
+          echo "assembly $ASSEMBLY pins code $CODE"
+
+      - name: Build the source assets
+        run: |
+          set -euo pipefail
+          python3 scripts/release_source.py build --assembly-repo "$ROOT" --assembly "$ASSEMBLY" \
+            --expect-code "$CODE" --layout "$LAYOUT" --profile "$PROFILE" -o dist
+          ls -l dist
+
+      - name: Draft notes
+        run: |
+          set -euo pipefail
+          # Previous release: the highest vX.Y.Z[-pre] tag before this one. A
+          # stable release is compared with the previous stable release.
+          PREV=$(git tag --list 'v*' --merged "$CODE^" --sort=-v:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-(rc|alpha|beta)\.[0-9]+)?$' \
+            | { case "$TAG" in *-*) cat ;; *) grep -v -- - || true ;; esac; } | head -n1 || true)
+          args=()
+          [ -n "$PREV" ] && args=(--previous "$PREV" --code-repo .)
+          python3 scripts/release_source.py notes "$TAG" --assembly-repo "$ROOT" --assets dist \
+            "${args[@]}" -o notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Never touches a PUBLISHED release's assets: it only checks that they
+      # match this build. A draft gets the fresh assets; its notes are kept if
+      # someone has already written them.
+      - name: Attach to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if state=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [ "$state" = "false" ]; then
+              gh release download "$TAG" --pattern SHA256SUMS --dir published
+              if cmp -s published/SHA256SUMS dist/SHA256SUMS; then
+                echo "$TAG is published and its assets match this build."
+                exit 0
+              fi
+              echo "::error::$TAG is already published with different assets. Published releases are never modified; cut a new version."
+              diff published/SHA256SUMS dist/SHA256SUMS || true
+              exit 1
+            fi
+            gh release upload "$TAG" dist/* --clobber
+            body=$(gh release view "$TAG" --json body --jq '.body')
+            [ -n "$body" ] || gh release edit "$TAG" --notes-file notes.md
+            echo "Updated the assets of draft release $TAG."
+          else
+            pre=()
+            case "$TAG" in *-*) pre=(--prerelease) ;; esac
+            gh release create "$TAG" dist/* --draft --verify-tag "${pre[@]}" \
+              --title "openPractice $TAG" --notes-file notes.md
+            echo "Created draft release $TAG. Review the notes, then publish it."
+          fi

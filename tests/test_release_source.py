@@ -115,6 +115,43 @@ class ReleaseSourceTests(unittest.TestCase):
         with self.assertRaises(rs.Refusal):
             self.build("out")
 
+    def test_gzip_header_is_fixed(self):
+        data = b"openPractice" * 100
+        out = rs.gzip_bytes(data)
+        self.assertEqual(out[:10], bytes.fromhex("1f8b08000000000002ff"))
+        import gzip
+        self.assertEqual(gzip.decompress(out), data)
+
+    def test_notes_compare_spec_from_the_previous_release_assembly(self):
+        """A spec-only pin bump after a release must still appear in the next notes."""
+        run(self.root / "code", "tag", "v1.1.0")
+
+        def bump(role, files, msg):
+            leg = self.root / role
+            for name, data in files.items():
+                (leg / name).write_text(data)
+            run(leg, "commit", "-q", "-am", msg)
+            sha = run(leg, "rev-parse", "HEAD")
+            digest = rs.tree_digest(leg, sha)
+            (self.root / "contracts" / f"{role}-pin.yaml").write_text(
+                f'commit: "{sha}"\ndigests:\n  tree_sha256: "{digest}"\n')
+            run(self.root, "add", role, "contracts")
+            run(self.root, "commit", "-q", "-m", f"pin {role}")
+            return sha
+
+        bump("spec", {"README.md": "spec v2\n"}, "Spec change after v1.1.0")
+        bump("code", {"pyproject.toml": '[project]\nversion = "1.2.0"\n'}, "Release 1.2.0")
+        self.assembly = run(self.root, "rev-parse", "HEAD")
+        self.code = run(self.root / "code", "rev-parse", "HEAD")
+        out = Path(self.tmp.name) / "assets"
+        rs.build(self.root, self.assembly, out, self.code)
+        notes = Path(self.tmp.name) / "notes.md"
+        rs.main(["notes", "v1.2.0", "--assembly-repo", str(self.root), "--assets", str(out),
+                 "--previous", "v1.1.0", "--code-repo", str(self.root / "code"), "-o", str(notes)])
+        text = notes.read_text()
+        self.assertIn("Spec change after v1.1.0", text)
+        self.assertIn("Release 1.2.0", text)
+
     def test_refuses_wrong_code_commit(self):
         with self.assertRaises(rs.Refusal):
             rs.build(self.root, self.assembly, Path(self.tmp.name) / "out", self.spec)

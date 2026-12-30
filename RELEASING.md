@@ -45,6 +45,10 @@ Run **Release source** manually (`workflow_dispatch`) with these inputs:
 - `assembly`: a specific assembly commit, if the default isn't the one you qualified;
 - `layout` and `profile`: see below.
 
+To check a release cut before this workflow existed, give its exact inputs.
+For example, v0.2.0 needs `assembly` `4c2aa19` and `layout` `1`. The run uses
+the tooling from the branch you start it on, so older tags work.
+
 The run never changes a published release. For one it compares the built
 `SHA256SUMS` with the published file and fails if they differ. For a draft it
 replaces the assets and keeps any notes already written.
@@ -65,6 +69,10 @@ Two layouts:
   `profile`, `root` and `version`.
 - **Layout 1** (v0.2.0-rc.1, v0.2.0): the archive is flat. The manifest has
   `entries`, `source_version` and per-role `trees` and `tree_sha256`.
+
+The gzip header is written by the script, not by Python: name empty, mtime 0,
+XFL 2, OS 255. The result is the same on Python 3.11 through 3.13. The
+workflow pins Python 3.13.
 
 The build is reproducible: anyone can rebuild and compare.
 

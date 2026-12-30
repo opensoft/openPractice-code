@@ -37,7 +37,6 @@ Exit codes: 0 ok, 1 usage, 2 refusal.
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import io
 import json
@@ -45,6 +44,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import zlib
 from pathlib import Path
 
 PROJECT = "openPractice"
@@ -174,6 +174,20 @@ def leg_entries(repo: Path, commit: str, role: str, prefix: str) -> list[dict]:
              "_data": blobs[oid]} for mode, oid, path in rows]
 
 
+def gzip_bytes(data: bytes) -> bytes:
+    """gzip level 9 with a fixed header: no name, mtime 0, XFL 2, OS 255.
+
+    `gzip.compress` writes OS 3 on Python 3.11-3.12 and OS 255 on 3.13+, so the
+    header is written here rather than left to the interpreter. The deflate
+    stream comes from zlib at level 9 with the default memLevel and window.
+    """
+    comp = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS, 8, zlib.Z_DEFAULT_STRATEGY)
+    body = comp.compress(data) + comp.flush()
+    trailer = (zlib.crc32(data) & 0xFFFFFFFF).to_bytes(4, "little") + \
+        (len(data) & 0xFFFFFFFF).to_bytes(4, "little")
+    return b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" + body + trailer
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -223,7 +237,7 @@ def build(assembly_repo: Path, assembly: str, out: Path, expect_code: str | None
             info.uname = info.gname = ""
             tar.addfile(info, io.BytesIO(e["_data"]))
     tar_bytes = tar_buf.getvalue()
-    archive = gzip.compress(tar_bytes, compresslevel=9, mtime=0)
+    archive = gzip_bytes(tar_bytes)
 
     names = {k: f"{PROJECT}-{short}-source{s}" for k, s in
              (("archive", ".tar.gz"), ("manifest", "-manifest.json"), ("files", "-files.sha256"))}
@@ -334,7 +348,10 @@ def cmd_notes(a) -> int:
         prev_assembly = None
         try:
             prev_code = full_sha(code_repo, a.previous)
-            for rev in git(repo, "rev-list", "--first-parent", c["assembly"]).splitlines():
+            # Oldest first, as find-assembly chooses: the assembly the previous
+            # release was built from, not a later one that kept its code pin.
+            for rev in git(repo, "rev-list", "--first-parent", "--reverse",
+                           c["assembly"]).splitlines():
                 if gitlink(repo, rev, "code") == prev_code:
                     prev_assembly = rev
                     break

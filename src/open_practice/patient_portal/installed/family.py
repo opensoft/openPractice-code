@@ -1,5 +1,6 @@
 """Independent registration decisions and all-or-none Session Desk reservations."""
 
+import json
 from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -9,6 +10,7 @@ import frappe
 from ... import frappe_session_desk as desk
 from ...registry import audit, lifecycle, sessions
 from ...registry.api import v1
+from ...session_desk import _event
 from .api import section
 from .store import fingerprint
 
@@ -123,6 +125,149 @@ def decisions(v, command, data):
     return v.render("Registration review", sections or [section("No pending registrations")])
 
 
+def _viewer(v, row):
+    return audit.PortalViewer(
+        v.db.practice, v.policy["office"], fingerprint([v.user, row["evidence"]]), "activation"
+    )
+
+
+def _scope(v, row, booking):
+    return dict(
+        name=booking["name"],
+        registry_practice=v.db.practice,
+        registry_patient=row["patient"],
+        registry_office=v.policy["office"],
+    )
+
+
+def _cancel_key(v, row, booking, appt):
+    if "cancel" not in row["rights"] or not desk.enabled() or not sessions.shared_schedule(v.db.practice):
+        return None
+    minutes = booking["minutes"]
+    if (
+        str(appt.day) != v.policy["day"]
+        or appt.registry_provider != v.policy["provider"]
+        or appt.location != v.policy["clinic"]
+        or appt.mode != "in-person"
+        or appt.visit_type != desk.STANDARD_VISIT
+        or appt.roster != "[]"
+        or not appt.slot
+        or desk.local_booking_minute(appt.slot) != appt.slot
+        or type(minutes) is not int
+        or not 15 <= minutes <= 60
+        or v.db.get("duration", booking["name"]) != minutes
+    ):
+        return None
+    start = sessions._elapsed_start(
+        datetime.fromisoformat(str(appt.day)).date(), sessions._minute(appt.slot), ZoneInfo(v.zone)
+    )
+    if not start or start.timestamp() <= v.db.now:
+        return None
+    if start.timestamp() + minutes * 60 > min(v.account["expires"], row["expires"]):
+        return None
+    return fingerprint([_scope(v, row, booking), start.timestamp(), minutes, str(appt.modified), appt.events])
+
+
+def _calendar(v):
+    appointments, cancellable = [], {}
+    fields = (
+        "stage",
+        "day",
+        "slot",
+        "registry_provider",
+        "location",
+        "mode",
+        "visit_type",
+        "modified",
+        "events",
+        "roster",
+    )
+    for row in people(v, "visits").values():
+        for booking in v.db.get("visits", row["patient"], []):
+            appt = frappe.db.get_value(
+                desk.APPOINTMENT, _scope(v, row, booking), fields, as_dict=True, for_update=True
+            )
+            if appt and appt.stage == "scheduled":
+                line = f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
+                appointments.append((line, row))
+                key = _cancel_key(v, row, booking, appt)
+                if key:
+                    cancellable[key] = (line, row, booking, appt.events)
+    return appointments, cancellable
+
+
+def _record_calendar(v, items):
+    # Only subjects actually shown in the prepared response are calendar reads.
+    for row in {row["patient"]: row for _, row, *_ in items}.values():
+        audit.record_portal_response(
+            _viewer(v, row),
+            practice_id=v.db.practice,
+            office_id=v.policy["office"],
+            action="calendar",
+            subjects=[row["patient"]],
+        )
+
+
+def _cancel(v, selected):
+    # The practice and all reviewed Desk rows remain locked until the transport commits.
+    pending = []
+    for _, row, booking, history in selected:
+        events = json.loads(history or "[]")
+        if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
+            raise frappe.PermissionError
+        if events[-1].get("stage") != "scheduled":
+            raise frappe.PermissionError
+        events.append({**_event("cancelled"), "recorded_by": v.user, "reason": "requested"})
+        pending.append((row, booking, json.dumps(events)))
+    for row, booking, events in pending:
+        frappe.db.set_value(desk.APPOINTMENT, booking["name"], {"stage": "cancelled", "events": events})
+        audit.record_event(
+            _viewer(v, row),
+            action="cancel_session",
+            request_id=uuid4().hex,
+            subjects=[row["patient"], booking["name"]],
+            before={"stage": "scheduled"},
+            after={"stage": "cancelled"},
+        )
+    for row, booking, events in pending:
+        saved = frappe.db.get_value(
+            desk.APPOINTMENT, _scope(v, row, booking), ("stage", "events"), as_dict=True, for_update=True
+        )
+        if not saved or saved.stage != "cancelled" or saved.events != events:
+            raise frappe.PermissionError
+    v.db.revise()
+
+
+def changes(v, command, data):
+    _, choices = _calendar(v)
+    if command == "cancel_pick" and choices:
+        _record_calendar(v, choices.values())
+        options, boxes = v.select(((key, item[0]) for key, item in choices.items()), checked=False)
+        actions = [v.button("Review cancellation", "cancel_review", options=options)]
+        return v.render("Choose visits to cancel", [section("Select appointments", [v.zone], actions, boxes)])
+    keys = v.selections if command == "cancel_review" else data
+    if not keys or len(set(keys)) != len(keys) or not set(keys) <= choices.keys():
+        v.message = "Select current appointments to cancel. No visits changed."
+        return home(v)
+    selected = [choices[key] for key in keys]
+    if command == "cancel_review":
+        _record_calendar(v, selected)
+        actions = [
+            v.button("Keep appointments", "home"),
+            v.button("Confirm cancellation", "cancel_confirm", keys),
+        ]
+        lines = [item[0] for item in selected]
+        return v.render(
+            "Review selected visits", [section(f"Cancel these visits? · {v.zone}", lines, actions)]
+        )
+    if command != "cancel_confirm":
+        raise frappe.PermissionError
+    _cancel(v, selected)
+    count = len(selected)
+    v.message = "Cancelled 1 appointment." if count == 1 else f"Cancelled {count} appointments."
+    return home(v)
+
+
 def home(v):
     grants = people(v, "view")
     actions = [v.button("Add Login", "intake")] if v.account["forms"] else []
@@ -148,40 +293,11 @@ def home(v):
     ]
     if tasks:
         sections.append(section("Practice", actions=tasks))
-    appointments = []
-    for row in people(v, "visits").values():
-        visible = False
-        for booking in v.db.get("visits", row["patient"], []):
-            appt = frappe.db.get_value(
-                desk.APPOINTMENT,
-                {
-                    "name": booking["name"],
-                    "registry_practice": v.db.practice,
-                    "registry_patient": row["patient"],
-                    "registry_office": v.policy["office"],
-                },
-                ("stage", "day", "slot"),
-                as_dict=True,
-                for_update=True,
-            )
-            if appt and appt.stage == "scheduled":
-                visible = True
-                appointments.append(
-                    f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
-                )
-        if visible:
-            viewer = audit.PortalViewer(
-                v.db.practice, v.policy["office"], fingerprint([v.user, row["evidence"]]), "activation"
-            )
-            audit.record_portal_response(
-                viewer,
-                practice_id=v.db.practice,
-                office_id=v.policy["office"],
-                action="calendar",
-                subjects=[row["patient"]],
-            )
+    appointments, cancellable = _calendar(v)
     if appointments:
-        sections.append(section("Confirmed appointments", appointments))
+        _record_calendar(v, appointments)
+        actions = [v.button("Choose visits to cancel", "cancel_pick")] if cancellable else []
+        sections.append(section("Confirmed appointments", [line for line, _ in appointments], actions))
     if v.account["forms"] and not grants:
         sections[0]["lines"].append("Choose Add Login to submit household registrations for review.")
     return v.render("My Accounts", sections)

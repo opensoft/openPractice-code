@@ -91,7 +91,7 @@ def setup():
                     until=expiry,
                     evidence="Synthetic evidence " + name + str(i),
                     minutes=20 if i else 30,
-                    rights=["view", "schedule", "visits"],
+                    rights=["view", "schedule", "visits", "cancel"],
                 )
         allowed = {"Maya": "AB", "Lea": "", "Practice": "ABC", "Shift": "A"}[name]
         db.put(

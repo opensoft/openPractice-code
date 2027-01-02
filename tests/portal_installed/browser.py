@@ -1,6 +1,7 @@
 """Playwright check of the loopback fixture. Supply disposable logins on stdin only."""
 
 import json
+import re
 import sys
 
 from playwright.sync_api import expect, sync_playwright
@@ -62,15 +63,53 @@ def first_run(family, staff, shift):
     heading(staff, "Shared draft")
     click(staff, "Add to rounds")
     heading(staff, "Awaiting review")
+    click(staff, "My Accounts")
+    click(staff, "Pine Lodge")
+    for resident in ("C1", "C2"):
+        staff.get_by_role("checkbox", name="Resident " + resident).click()
+    click(staff, "Request three weekly rounds")
+    heading(staff, "Awaiting review")
+    expect(staff.get_by_text("6 requests · 90 minutes").first).to_be_visible()
 
 
-def verify(browser, creds, fresh):
+def review_changes(family, shift, staff):
+    click(family, "Choose visits to cancel")
+    heading(family, "Select appointments")
+    family.get_by_role("checkbox", name="Alex · ").click()
+    click(family, "Review cancellation")
+    heading(family, "Review selected visits")
+    expect(family.get_by_text("Alex · ").first).to_be_visible()
+    expect(family.get_by_text("Sam · ")).to_have_count(0)
+    click(family, "Keep appointments")
+    heading(family, "Confirmed appointments")
+    expect(family.get_by_text("Alex · ").first).to_be_visible()
+
+    click(shift, "Review dates for Resident A1")
+    heading(shift, "Review request dates")
+    shift.get_by_role("button", name=re.compile("^Choose date · ")).first.click()
+    expect(shift.get_by_role("button", name="Confirm request date")).to_be_visible(timeout=15000)
+    click(shift, "Keep current requests")
+    heading(shift, "Awaiting review")
+    expect(shift.get_by_text("Resident A1 · Any date").first).to_be_visible()
+
+    click(staff, "Review Friday coverage · Pine Lodge")
+    heading(staff, "Review Friday coverage")
+    expect(staff.get_by_text("0 pending after confirmation").first).to_be_visible()
+    expect(staff.get_by_text("85 patient minutes").first).to_be_visible()
+    expect(staff.get_by_role("button", name="Confirm Friday coverage · Pine Lodge")).to_be_visible()
+    click(staff, "Keep current coverage")
+    heading(staff, "Rounds demand")
+    expect(staff.get_by_role("button", name="Review Friday coverage · Pine Lodge")).to_be_visible()
+    print("PASS review and back out of a family cancellation, a resident date and Friday coverage")
+
+
+def verify(browser, creds, mode):
     family = login(browser, creds, "Maya", 390)
     staff = login(browser, creds, "Staff")
     shift = login(browser, creds, "Shift")
     expect(shift.get_by_role("button", name="Maple House")).to_have_count(0)
     expect(family.get_by_role("button", name="Review registrations")).to_have_count(0)
-    if fresh:
+    if mode == "--fresh":
         first_run(family, staff, shift)
     family.reload()
     heading(family, "Confirmed appointments")
@@ -85,6 +124,8 @@ def verify(browser, creds, fresh):
     heading(staff, "Rounds demand")
     expect(staff.get_by_text("145 patient minutes").first).to_be_visible()
     expect(staff.get_by_text("Preview only. No visit is booked.").first).to_be_visible()
+    if mode in ("--fresh", "--review"):
+        review_changes(family, shift, staff)
     for page in (shift, staff, family):
         click(page, "Sign out")
         heading(page, "Welcome to your portal")
@@ -92,13 +133,15 @@ def verify(browser, creds, fresh):
 
 
 def main():
-    if sys.argv[1:] not in ([], ["--fresh"]):
-        raise SystemExit("Use --fresh once on an empty fixture, or no arguments to verify saved results.")
+    if sys.argv[1:] not in ([], ["--fresh"], ["--review"]):
+        raise SystemExit(
+            "Use --fresh on an empty fixture, --review on the walkthrough, or no arguments to verify."
+        )
     creds = json.load(sys.stdin)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path="/usr/bin/chromium", headless=True)
         try:
-            verify(browser, creds, bool(sys.argv[1:]))
+            verify(browser, creds, sys.argv[1] if sys.argv[1:] else None)
         finally:
             browser.close()
 

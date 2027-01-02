@@ -12,6 +12,12 @@ Use the loopback HTTPS portal at `/flutter/`. Choose **Login** and open the loca
 4. Sign in as **Shift**, open **Willow Court**, select the three residents and save for the next shift. Maya or Staff can open the same roster and select **Add to rounds**. No date or provider is required. An existing undated request and a weekly series cannot be combined for one admission.
 5. Staff can select two residents at **Pine Lodge** and request three weekly rounds. **Plan rounds** shows demand and available shifts. Confirm one Friday's coverage to see two requests fit and four stay pending. This confirms availability only. Rounds visits are previews. The 180-minute Monday includes 30 minutes of travel and five of setup, leaving 145 minutes for patients.
 
+### Review changes before saving
+
+- Under **Confirmed appointments**, select **Choose visits to cancel**. Choose one or more appointments and review the exact patients and times. **Keep appointments** exits without canceling. The separate `cancel` permission is explicit in both synthetic households. Existing sites retain their original grants until a new permission is explicitly authorized.
+- From Willow Court's **Awaiting review** list, select **Review dates for Resident A1**. Choose a date for an undated request. After confirmation, return to the same resident to move that request or add another date. A date is a request for practice review and does not reserve a visit.
+- Under **Plan rounds**, choose **Review Friday coverage · Pine Lodge**. The proposal shows the fewest additional Fridays that accommodate the most outstanding requests without displacing a visit that already fits. Check the dates, time zone, travel, setup and remaining demand. Coverage is confirmed together after rechecking the current calendar. Individual dates are also available.
+
 ## Prepare a local fixture
 
 Use the isolated Frappe 16 environment and service pins described in [the registry deployment guide](../../deploy/registry/README.md) and [the registry runner](../../deploy/registry/run-bench-tests.sh). Keep the encrypted MariaDB connection, private Redis, audit key and anchor private to this new site. Use the current code checkout in the image. Mount this checkout's tests read-only at `/project/tests`. Copy `tests/registry/bench_acceptance.py` to `/tmp/registry_bench_acceptance.py` in the application container. Do not attach the hosted QA runner.
@@ -73,7 +79,18 @@ Run [browser.py](browser.py) in the isolated Playwright image with Chromium at `
 
 ```sh
 python /check/browser.py --fresh < /private/portal-access.json
+python /check/browser.py --review < /private/portal-access.json
 python /check/browser.py < /private/portal-access.json
 ```
 
-The first run creates records and confirms appointments. Run it once on an empty fixture. The second command verifies the saved state and signs out. The synthetic regression suite and the eleven release cases remain separate checks. This installation does not certify a release, external identity enrollment, clinical data exchange, multi-provider routing, reimbursement, or production readiness.
+The first run creates records, confirms appointments and submits Pine Lodge requests. Run it once on an empty fixture. The second command repeats the three review screens and backs out of each decision. It requires the unchanged family appointments, an undated A1 and outstanding Pine Lodge demand. The last command runs the original saved-state check.
+
+To exercise all three final decisions while preserving the walkthrough, run the following in the disposable application container from the bench's `sites` directory immediately after the fresh browser exercise.
+
+```sh
+PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/changes.py
+```
+
+This command uses local test actors in a transaction that refuses commits. It cancels two appointments, replays the command, chooses, moves and adds dates, then accepts the proposed Fridays. It rolls back and compares the saved appointments, request lists, coverage and calendar revision. The browser test separately verifies authentication. Run before the fixture's first shift and before editing its records.
+
+The synthetic regression suite and the eleven release cases remain separate checks. This installation does not certify a release, external identity enrollment, clinical data exchange, multi-provider routing, reimbursement, or production readiness.

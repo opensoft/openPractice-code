@@ -73,29 +73,29 @@ def add_requests(v, site, members, command):
     if any((ref, members[ref]["start"], command != "standing") in existing for ref in v.selections):
         v.message = "A selected resident already has a different request. No requests were added."
         return False
+    # A resident may already have one or two of the weekly dates. Preserve
+    # each original estimate and fill only missing occurrences for this admission.
+    occupied = {(r["resident"], r["admission"], r.get("day")) for r in requests.values()}
     before = len(requests)
     days = dates(v.policy, site) if command == "standing" else (None,)
     for ref in v.selections:
         member = members[ref]
-        if (ref, member["start"], command == "standing") in existing:
-            continue
         for day in days:
+            when = day.isoformat() if day else None
+            if (ref, member["start"], when) in occupied:
+                continue
             if day:
                 start, _ = interval(v, site, day)
                 if start <= v.db.now or not request_allowed(v, site, day, member, member["minutes"]):
                     raise frappe.PermissionError
-            when = day.isoformat() if day else None
             key = fingerprint([site, ref, member["start"], when or "request", v.policy["week"]])
-            requests.setdefault(
-                key,
-                dict(
-                    resident=ref,
-                    admission=member["start"],
-                    minutes=member["minutes"],
-                    day=when,
-                    submitted=v.db.now,
-                    by=v.user,
-                ),
+            requests[key] = dict(
+                resident=ref,
+                admission=member["start"],
+                minutes=member["minutes"],
+                day=when,
+                submitted=v.db.now,
+                by=v.user,
             )
     if len(requests) != before:
         v.db.put("needs", site, requests)
@@ -104,11 +104,29 @@ def add_requests(v, site, members, command):
     return True
 
 
+def _roster(v, site):
+    if (
+        site not in v.policy["sites"]
+        or min(v.account["expires"], v.account["sites"].get(site, 0)) <= v.db.now
+    ):
+        raise frappe.PermissionError
+    return active(v.db, v.policy, site)
+
+
+def _audit_roster(v, site, members):
+    viewer = audit.PortalViewer(v.db.practice, v.policy["office"], fingerprint([v.user, site]), "membership")
+    audit.record_portal_response(
+        viewer,
+        practice_id=v.db.practice,
+        office_id=v.policy["office"],
+        action="facility_roster",
+        subjects=[site, *members],
+    )
+
+
 def facility(v, command, data):
     site = data["site"] if isinstance(data, dict) else data
-    if site not in v.policy["sites"] or v.account["sites"].get(site, 0) <= v.db.now:
-        raise frappe.PermissionError
-    members = active(v.db, v.policy, site)
+    members = _roster(v, site)
     draft = v.db.get("draft", site, dict(revision=0, entries={}))
     saved = {
         ref for ref, start in draft["entries"].items() if ref in members and members[ref]["start"] == start
@@ -148,14 +166,7 @@ def facility(v, command, data):
             ("Request three weekly rounds", "standing"),
         )
     ]
-    viewer = audit.PortalViewer(v.db.practice, v.policy["office"], fingerprint([v.user, site]), "membership")
-    audit.record_portal_response(
-        viewer,
-        practice_id=v.db.practice,
-        office_id=v.policy["office"],
-        action="facility_roster",
-        subjects=[site, *members],
-    )
+    _audit_roster(v, site, members)
     lines = [
         f"{len(requests)} requests · {sum(r['minutes'] for r in requests.values())} minutes",
         "Add to rounds leaves the date and provider to the practice.",
@@ -169,8 +180,91 @@ def facility(v, command, data):
             f"{members[r['resident']]['label']} · {r.get('day') or 'Any date'} · {r['minutes']} min"
             for r in requests.values()
         ]
-        sections.append(section("Awaiting review", sorted(pending)))
+        review = [
+            v.button("Review dates for " + members[ref]["label"], "resident_dates", dict(site=site, ref=ref))
+            for ref in sorted({r["resident"] for r in requests.values()})
+        ]
+        sections.append(section("Awaiting review", sorted(pending), review))
     return v.render(v.policy["sites"][site]["label"], sections)
+
+
+def _date_options(v, site, member, rows, occupied):
+    """A move preserves submitted minutes. An additional request uses today's estimate."""
+    options = {}
+    for day in dates(v.policy, site):
+        when = day.isoformat()
+        if when in occupied or interval(v, site, day)[0] <= v.db.now:
+            continue
+        for key, row in rows.items():
+            old = row.get("day")
+            if old and interval(v, site, date.fromisoformat(old))[0] <= v.db.now:
+                continue
+            if request_allowed(v, site, day, member, row["minutes"]):
+                label = f"Move {old} to {when}" if old else f"Choose date · {when}"
+                options[label] = (key, when, row["minutes"])
+        if None not in occupied and request_allowed(v, site, day, member, member["minutes"]):
+            options[f"Add date · {when}"] = (None, when, member["minutes"])
+    return options
+
+
+def _save_date(v, site, ref, member, change):
+    source, when, minutes = change
+    requests = v.db.get("needs", site, {})
+    key = fingerprint([site, ref, member["start"], when, v.policy["week"]])
+    if key in requests:
+        raise frappe.PermissionError
+    prior = requests.pop(source) if source else None
+    updated = dict(
+        resident=ref,
+        admission=member["start"],
+        day=when,
+        minutes=minutes,
+        submitted=v.db.now,
+        by=v.user,
+        revision=fingerprint(v.key),
+    )
+    requests[key] = updated
+    v.db.put("request_change", v.key, dict(site=site, before=prior, after=updated))
+    v.db.put("needs", site, requests)
+    v.db.revise()
+    v.message = f"Requested {when} for {member['label']}. No time is reserved."
+
+
+def request_change(v, command, data):
+    """Rebuild the choices under the practice lock for each review and confirmation."""
+    site, ref = data["site"], data["ref"]
+    members = _roster(v, site)
+    rows = {k: r for k, r in visible_requests(v, site, members).items() if r["resident"] == ref}
+    if not rows:
+        raise frappe.PermissionError
+    member = members[ref]
+    # An occupied date still blocks duplicates even if the submitting shift cannot see it.
+    existing = {k: r for k, r in current(v, site).items() if r["resident"] == ref}
+    occupied = {r.get("day") for r in existing.values()}
+    options = _date_options(v, site, member, rows, occupied)
+    revision = fingerprint([member, existing, rows])
+    actions = [v.button("Keep current requests", "site", site)]
+    lines = sorted(f"{r.get('day') or 'Any date'} · {r['minutes']} min" for r in rows.values())
+    if command == "resident_dates":
+        for label in options:
+            context = dict(site=site, ref=ref, revision=revision, label=label)
+            actions.append(v.button(label, "resident_review", context))
+        if not options:
+            lines.append("No other dates available.")
+    else:
+        label = data.get("label")
+        if data.get("revision") != revision or label not in options:
+            raise frappe.PermissionError
+        if command == "resident_confirm":
+            _save_date(v, site, ref, member, options[label])
+            return facility(v, "site", site)
+        if command != "resident_review":
+            raise frappe.PermissionError
+        lines.append(f"{label} · {options[label][2]} min. Practice review is required. No time is reserved.")
+        actions.append(v.button("Confirm request date", "resident_confirm", data))
+    _audit_roster(v, site, [ref])
+    heading = v.policy["sites"][site]["label"] + " · " + member["label"]
+    return v.render("Review request dates", [section(heading, lines, actions)])
 
 
 def segment(day, window, confirmed):
@@ -233,31 +327,149 @@ def confirm(v, data):
 
 
 def site_windows(v, site, lines, actions):
-    windows = []
+    windows, optional, state = [], [], []
     (window,) = v.policy["sites"][site]["capacity"]
     for day in dates(v.policy, site):
-        if not availability(v, site, day, window):
+        saved = v.db.get("coverage", [site, day.isoformat()])
+        available = availability(v, site, day, window)
+        state.append([day.isoformat(), available, saved])
+        if not available:
             lines.append(f"{day} · No available shift.")
             continue
-        saved = v.db.get("coverage", [site, day.isoformat()], {})
-        confirmed = window["confirmed"] or saved.get("window") == window
-        slot = segment(day, window, confirmed)
+        confirmed = window["confirmed"] or (saved or {}).get("window") == window
         if window["mode"] == "on-demand" and not confirmed:
+            if saved is not None:
+                lines.append(f"{day} · Coverage changed. Review the shift.")
+                continue
             lines.append(f"{day} · On demand, awaiting coverage.")
-            actions.append(
-                v.button(
-                    f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}",
-                    "cover",
-                    dict(site=site, day=day.isoformat(), proposal=proposal(v, site, day)),
+            if day.weekday() == 4:
+                optional.append(segment(day, window, True))
+            if actions is not None:
+                actions.append(
+                    v.button(
+                        f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}",
+                        "cover",
+                        dict(site=site, day=day.isoformat(), proposal=proposal(v, site, day)),
+                    )
                 )
-            )
             continue
+        slot = segment(day, window, confirmed)
         windows.append(slot)
-        lines.append(
-            f"{day} · {window['minutes']} min shift · {window['outbound'] + window['inbound']} driving · "
-            f"{window['setup']} setup · {slot.minutes} patient minutes"
+        lines.append(shift_line(day, window, slot.minutes))
+    return windows, optional, state
+
+
+def shift_line(day, window, usable):
+    return (
+        f"{day} · {window['minutes']} min shift · {window['outbound'] + window['inbound']} driving · "
+        f"{window['setup']} setup · {usable} patient minutes"
+    )
+
+
+def useful_fridays(allocate, windows, optional, baseline):
+    """Compare at most seven subsets of the three Fridays. Never displace a fitting visit."""
+    from itertools import combinations
+
+    best, extra = baseline, ()
+    for count in range(1, len(optional) + 1):
+        for shifts in combinations(optional, count):
+            result = allocate([*windows, *shifts])
+            if len(result.pending) < len(best.pending) and set(result.pending) < set(baseline.pending):
+                best, extra = result, shifts
+    return extra, best
+
+
+def site_plan(v, site, requests, lines, actions):
+    members = active(v.db, v.policy, site)
+    planner = GroupSchedule(
+        v.db.practice,
+        authorize=lambda a, s, r: a == v.user and s == site and r in members,
+        windows=lambda: (),
+    )
+    needs = [
+        Need(
+            item["resident"],
+            key,
+            item["minutes"],
+            day=date.fromisoformat(item["day"]) if item.get("day") else None,
         )
-    return windows
+        for key, item in requests.items()
+    ]
+    planner.add_to_rounds(v.user, site, needs)
+    demand = f"{len(needs)} requests · {sum(n.minutes for n in needs)} minutes"
+    lines.append(demand)
+    windows, optional, state = site_windows(v, site, lines, actions)
+    zone = ZoneInfo(v.zone)
+
+    def admitted(need, slot, first, last):
+        start = sessions._elapsed_start(slot.day, first, zone)
+        end = sessions._elapsed_start(slot.day, last, zone)
+        member = members[need.patient]
+        return bool(
+            start and end and member["start"] <= start.timestamp() and end.timestamp() <= member["until"]
+        )
+
+    def allocate(slots):
+        return planner.plan_rounds(v.user, site, slots, eligible=admitted)
+
+    baseline = allocate(windows)
+    lines += [f"{members[n.patient]['label']} · {s.day} · {s.mode}" for n, s in baseline.assigned]
+    lines.append(f"{len(baseline.pending)} pending")
+    lines.append("Preview only. No visit is booked.")
+    if not baseline.pending or not optional:
+        return None, []
+    shifts, result = useful_fridays(allocate, windows, optional, baseline)
+    if not shifts:
+        return None, []
+    (window,) = v.policy["sites"][site]["capacity"]
+    days = [s.day.isoformat() for s in shifts]
+    revision = v.db.get("counter", "calendar", 0)
+    assigned = [(n.reference, s.day.isoformat()) for n, s in result.assigned]
+    signature = fingerprint(
+        [v.db.practice, v.user, v.zone, site, window, members, requests, state, revision, assigned]
+    )
+    hour, minute = divmod(window["start"], 60)
+    details = [
+        demand,
+        f"{len(baseline.pending)} pending now · {len(result.pending)} pending after confirmation",
+        f"Each shift starts at {hour:02d}:{minute:02d} · {v.zone}",
+    ]
+    for shift in shifts:
+        visits = [n for n, s in result.assigned if s == shift]
+        details.append(shift_line(shift.day, window, shift.minutes))
+        details.append(f"{len(visits)} visits fit · {sum(n.minutes for n in visits)} patient minutes needed")
+    details.append("Confirm coverage only. Visits still need practice review.")
+    return dict(site=site, days=days, proposal=signature), details
+
+
+def team(v, command, data):
+    """Review or accept one complete set of site shifts under the portal's practice lock."""
+    v.staff("plan")
+    site = data["site"]
+    if site not in v.policy["sites"] or command not in ("team_review", "team_confirm"):
+        raise frappe.PermissionError
+    location = v.policy["sites"][site]
+    label = location["label"]
+    expected, lines = site_plan(v, site, current(v, site), [], None)
+    if not expected or data != expected:
+        raise frappe.PermissionError
+    if command == "team_review":
+        actions = [
+            v.button("Keep current coverage", "plan"),
+            v.button(f"Confirm Friday coverage · {label}", "team_confirm", expected),
+        ]
+        return v.render("Review Friday coverage", [section(label, lines, actions)])
+
+    # No writes until every date has been revalidated. The request owns the commit.
+    (window,) = location["capacity"]
+    saved = dict(window=window, actor=v.user, at=v.db.now)
+    for day in expected["days"]:
+        v.db.put("coverage", [site, day], saved)
+    if any(v.db.get("coverage", [site, day]) != saved for day in expected["days"]):
+        raise frappe.PermissionError
+    v.db.revise()
+    v.message = f"Friday coverage confirmed for {label}. No visits were booked."
+    return plan(v)
 
 
 def plan(v):
@@ -267,38 +479,9 @@ def plan(v):
         requests = current(v, site)
         if not requests:
             continue
-        eligible = active(v.db, v.policy, site)
-        planner = GroupSchedule(
-            v.db.practice,
-            authorize=lambda a, s, r: a == v.user and s == site and r in eligible,
-            windows=lambda: (),
-        )
-        needs = [
-            Need(
-                item["resident"],
-                key,
-                item["minutes"],
-                day=date.fromisoformat(item["day"]) if item.get("day") else None,
-            )
-            for key, item in requests.items()
-        ]
-        planner.add_to_rounds(v.user, site, needs)
-        lines = [f"{len(needs)} requests · {sum(n.minutes for n in needs)} minutes"]
-        actions = []
-        windows = site_windows(v, site, lines, actions)
-
-        def admitted(need, segment, first, last):
-            zone = ZoneInfo(v.zone)
-            start = sessions._elapsed_start(segment.day, first, zone)
-            end = sessions._elapsed_start(segment.day, last, zone)
-            member = eligible[need.patient]
-            return bool(
-                start and end and member["start"] <= start.timestamp() and end.timestamp() <= member["until"]
-            )
-
-        result = planner.plan_rounds(v.user, site, windows, eligible=admitted)
-        lines += [f"{eligible[n.patient]['label']} · {s.day} · {s.mode}" for n, s in result.assigned]
-        lines.append(f"{len(result.pending)} pending")
-        lines.append("Preview only. No visit is booked.")
+        lines, actions = [], []
+        option, _ = site_plan(v, site, requests, lines, actions)
+        if option:
+            actions.append(v.button(f"Review Friday coverage · {location['label']}", "team_review", option))
         sections.append(section(location["label"], lines, actions))
     return v.render("Rounds demand", sections or [section("No current requests")])

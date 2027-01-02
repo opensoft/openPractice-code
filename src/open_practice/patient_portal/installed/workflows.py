@@ -14,6 +14,12 @@ def dispatch(view, command, data):
         return family.decisions(view, command, data)
     if command in {"family", "find", "confirm"}:
         return family.schedule(view, command, data)
+    if command in {"cancel_pick", "cancel_review", "cancel_confirm"}:
+        return family.changes(view, command, data)
+    if command in {"resident_dates", "resident_review", "resident_confirm"}:
+        return rounds.request_change(view, command, data)
+    if command in {"team_review", "team_confirm"}:
+        return rounds.team(view, command, data)
     if command in {"site", "draft", "request", "standing", "clear"}:
         return rounds.facility(view, command, data)
     if command == "cover":

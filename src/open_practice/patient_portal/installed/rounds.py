@@ -1,4 +1,4 @@
-"""Roster demand and non-booking capacity previews in the isolated practice."""
+"""Roster demand, coverage and reviewable rounds in the isolated practice."""
 
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -21,11 +21,13 @@ def active(db, policy, site):
 
 def current(v, site):
     valid = active(v.db, v.policy, site)
+    booked = v.db.get("bookings", site, {})
     today = datetime.fromtimestamp(v.db.now, ZoneInfo(v.zone)).date().isoformat()
     return {
         key: item
         for key, item in v.db.get("needs", site, {}).items()
-        if item["resident"] in valid
+        if key not in booked
+        and item["resident"] in valid
         and valid[item["resident"]]["start"] == item["admission"]
         and (not item.get("day") or item["day"] >= today)
     }
@@ -73,6 +75,22 @@ def _request_key(v, site, ref, member, when):
     return fingerprint([site, ref, member["start"], when or "request", v.policy["week"]])
 
 
+def _occupied_requests(v, requests, booked):
+    # Retain the original request as history. Its assigned date stays occupied.
+    # After an undated visit ends, allow a new request for the same admission.
+    occupied = {(r["resident"], r["admission"], r["day"]) for r in booked.values()}
+    for key, row in requests.items():
+        visit = booked.get(key)
+        if visit and not row.get("day"):
+            start = sessions._elapsed_start(
+                date.fromisoformat(visit["day"]), sessions._minute(visit["slot"]), ZoneInfo(v.zone)
+            )
+            if start and start.timestamp() + visit["minutes"] * 60 <= v.db.now:
+                continue
+        occupied.add((row["resident"], row["admission"], row.get("day")))
+    return occupied
+
+
 def add_requests(v, site, members, command):
     if not v.selections:
         raise frappe.PermissionError
@@ -91,7 +109,8 @@ def add_requests(v, site, members, command):
             return False
     # A resident may already have one or two of the weekly dates. Preserve
     # each original estimate and fill only missing occurrences for this admission.
-    occupied = {(r["resident"], r["admission"], r.get("day")) for r in requests.values()}
+    booked = v.db.get("bookings", site, {})
+    occupied = _occupied_requests(v, requests, booked)
     before = len(requests)
     for ref in v.selections:
         member = members[ref]
@@ -102,6 +121,11 @@ def add_requests(v, site, members, command):
             if day and not request_allowed(v, site, day, member, member["minutes"]):
                 raise frappe.PermissionError
             key = _request_key(v, site, ref, member, when)
+            if key in booked:
+                # A follow-up must never replace a fulfilled occurrence or its receipt.
+                key = fingerprint([key, sorted(booked)])
+            if key in requests or key in booked:
+                raise frappe.PermissionError
             requests[key] = dict(
                 resident=ref,
                 admission=member["start"],
@@ -213,6 +237,10 @@ def facility(v, command, data):
             for ref in sorted({r["resident"] for r in requests.values()})
         ]
         sections.append(section("Awaiting review", sorted(pending), review))
+    if v.db.get("bookings", site, {}):
+        from . import confirmations
+
+        confirmations.append_visits(v, site, members, sections)
     return v.render(v.policy["sites"][site]["label"], sections)
 
 
@@ -269,6 +297,11 @@ def request_change(v, command, data):
     # An occupied date still blocks duplicates even if the submitting shift cannot see it.
     existing = {k: r for k, r in current(v, site).items() if r["resident"] == ref}
     occupied = {r.get("day") for r in existing.values()}
+    occupied.update(
+        r["day"]
+        for r in v.db.get("bookings", site, {}).values()
+        if r["resident"] == ref and r["admission"] == member["start"]
+    )
     options = _date_options(v, site, member, rows, occupied)
     revision = fingerprint([member, existing, rows])
     actions = [v.button("Keep current requests", "site", site)]
@@ -511,5 +544,9 @@ def plan(v):
         option, _ = site_plan(v, site, requests, lines, actions)
         if option:
             actions.append(v.button(f"Review Friday coverage · {location['label']}", "team_review", option))
+        if location.get("location"):
+            from . import booking
+
+            booking.offer(v, site, requests, actions)
         sections.append(section(location["label"], lines, actions))
     return v.render("Rounds demand", sections or [section("No current requests")])

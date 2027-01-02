@@ -84,6 +84,16 @@ def review_changes(family, shift, staff):
     heading(family, "Confirmed appointments")
     expect(family.get_by_text("Alex · ").first).to_be_visible()
 
+    click(family, "Choose visits to move")
+    heading(family, "Select appointments")
+    for name in ("Alex", "Jo"):
+        family.get_by_role("checkbox", name=name + " · ").click()
+    click(family, "Review new times")
+    heading(family, "Review replacement appointments")
+    expect(family.get_by_role("button", name="Confirm move")).to_be_visible()
+    click(family, "Keep appointments")
+    heading(family, "Confirmed appointments")
+
     click(shift, "Review dates for Resident A1")
     heading(shift, "Review request dates")
     shift.get_by_role("button", name=re.compile("^Choose date · ")).first.click()
@@ -100,7 +110,13 @@ def review_changes(family, shift, staff):
     click(staff, "Keep current coverage")
     heading(staff, "Rounds demand")
     expect(staff.get_by_role("button", name="Review Friday coverage · Pine Lodge")).to_be_visible()
-    print("PASS review and back out of a family cancellation, a resident date and Friday coverage")
+    click(staff, "Review visits · Willow Court")
+    heading(staff, "Review rounds visits")
+    expect(staff.get_by_text("13:20 · Resident ").first).to_be_visible()
+    expect(staff.get_by_role("button", name="Confirm visits · Willow Court")).to_be_visible()
+    click(staff, "Keep requests")
+    heading(staff, "Rounds demand")
+    print("PASS review and back out of cancellation, move, resident date, Friday coverage and rounds visits")
 
 
 def verify(browser, creds, mode):

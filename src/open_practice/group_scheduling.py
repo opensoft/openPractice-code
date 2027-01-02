@@ -575,11 +575,14 @@ class GroupSchedule:
                 raise ValueError("Another dated request is too close to this visit.")
 
     def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment], *,
-                    eligible: Callable[[Need, Segment, int, int], bool] | None = None) -> RoundsPlan:
+                    eligible: Callable[[Need, Segment, int, int], bool] | None = None,
+                    retry_after_advance: bool = False) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
         minutes as its current approved limit. On-demand time needs confirmation.
+        When eligibility includes time conflicts, opt in to reconsidering a
+        rejected patient only after another assignment advances the cursor.
         """
         capacity = _rounds_capacity(segments)
         demand = self.demand(actor, site)
@@ -600,6 +603,8 @@ class GroupSchedule:
                     continue
                 end = cursor + need.minutes
                 if eligible is not None and not eligible(need, segment, cursor, end):
+                    if retry_after_advance:
+                        deferred.append(need)
                     continue
                 busy = resident_slots.setdefault((segment.day, need.patient), [])
                 if any(cursor < prior_end and end > prior_start for prior_start, prior_end in busy):
@@ -609,7 +614,7 @@ class GroupSchedule:
                 del pending[need]
                 busy.append((cursor, end))
                 cursor = end
-                # Only a resident conflict can clear as the start time advances.
+                # A resident conflict may clear as the start time advances.
                 candidates.extendleft(reversed(deferred))
                 deferred.clear()
         return RoundsPlan(tuple(assigned), tuple(pending))

@@ -56,6 +56,42 @@ def load_durations(db, practice, grouped):
     return True
 
 
+def reserve_shift(v, site, day, window):
+    """The reviewed shift includes travel, setup, visits and return to base."""
+    key = [window["provider"], day]
+    start = window["start"]
+    end = start + window["minutes"]
+    blocks = v.db.get("round_shifts", key, [])
+    if not 0 <= start < end <= 1440 or any(start < row["end"] and end > row["start"] for row in blocks):
+        raise frappe.PermissionError
+    blocks.append(dict(site=site, start=start, end=end))
+    v.db.put("round_shifts", key, blocks)
+    if v.db.get("round_shifts", key) != blocks:
+        raise frappe.PermissionError
+
+
+def shift_blocks(practice, provider, days, snapshot):
+    """Read each locked provider calendar once per search, even with the UI switched off."""
+    key = ("round_shifts", practice, provider, *days)
+    if snapshot is not None and key in snapshot:
+        return snapshot[key]
+    blocks = []
+    refs = {fingerprint([provider, day]): day for day in days}
+    records = frappe.db.sql(
+        """SELECT ref, value FROM openpractice_portal_records
+        WHERE practice=%s AND kind='round_shifts' AND ref IN %s FOR UPDATE""",
+        (practice, tuple(refs)),
+    )
+    for ref, value in records:
+        for row in json.loads(value):
+            if not 0 <= row["start"] < row["end"] <= 1440:
+                raise frappe.PermissionError
+            blocks.append((refs[ref], row["start"], row["end"]))
+    if snapshot is not None:
+        snapshot[key] = blocks
+    return blocks
+
+
 class Store:
     def __init__(self):
         self.practice = site()

@@ -440,6 +440,10 @@ def site_windows(v, site, lines, actions, *, snapshot=None):
         if window["mode"] != "fixed" or not window["confirmed"]:
             return [], [], []
         return _team_capacity(v, site, window, lines, snapshot if snapshot is not None else {})
+    return _single_capacity(v, site, window, lines, actions, snapshot)
+
+
+def _single_capacity(v, site, window, lines, actions, snapshot):
     windows, optional, state = [], [], []
     for day in dates(v.policy, site):
         saved = v.db.get("coverage", [site, day.isoformat()])

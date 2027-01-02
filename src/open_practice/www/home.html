@@ -65,6 +65,8 @@
           {% endif %}
           {% if signed_in %}
             {% include "templates/includes/practicelab_account_menu.html" %}
+          {% elif pilot %}
+            <a class="dashboard-signin" href="/connected-logins">Sign in at home</a>
           {% elif can_start %}
             <a class="dashboard-signin" href="/start">Sign in or sign up</a>
           {% endif %}
@@ -83,6 +85,12 @@
               <a class="dashboard-hero-action" href="/new-practice">Practice setup <span aria-hidden="true">↗</span></a>
             {% elif my_practices and practice.role == "Provider" %}
               <a class="dashboard-hero-action" href="/my-practices?practice={{ practice.name | urlencode }}">Open practice <span aria-hidden="true">↗</span></a>
+            {% endif %}
+            {% if can_launch %}
+              <form method="post" action="/api/method/open_practice.staff_sso.launch">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button class="dashboard-signin" name="practice" value="{{ practice.name | e }}">Open openChart</button>
+              </form>
             {% endif %}
           </section>
 
@@ -131,7 +139,9 @@
             {% else %}
               <h1>Welcome to openPractice</h1>
               <p>Sign in to your practice or set up a new one.</p>
-              {% if can_start %}
+              {% if pilot %}
+                <a class="primary-action" href="/connected-logins">Sign in at home</a>
+              {% elif can_start %}
                 <a class="primary-action" href="/start">Start now <span aria-hidden="true">→</span></a>
               {% else %}
                 <a class="primary-action" href="/login?redirect-to=%2F">Sign in</a>

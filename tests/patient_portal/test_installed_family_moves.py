@@ -160,6 +160,56 @@ class FamilyMoves(TestCase):
         self.assertIn("No later", self.review("Maya", "Jo")["message"])
         self.save.assert_not_called()
 
+    def test_unavailable_patient_is_hidden_without_blocking_other_family_members(self):
+        review = self.review("Maya", "Jo")
+
+        def activity(practice, patient, day, **kwargs):
+            if patient == "Jo":
+                raise family.patients.PatientNotFound
+            return True
+
+        self.site.activity.side_effect = activity
+        after = self.click(review, "Confirm move")
+        lines = [line for section in after["sections"] for line in section["lines"]]
+        self.assertFalse(any(line.startswith("Jo") for line in lines))
+        self.assertTrue(any(line.startswith("Maya") for line in lines))
+        self.assertEqual(self.review("Maya")["heading"], "Review replacement appointments")
+        self.save.assert_not_called()
+        self.api.db.set_value.assert_not_called()
+
+    def test_role_unavailable_on_replacement_days_keeps_both_originals(self):
+        review = self.review("Maya", "Jo")
+
+        def activity(practice, patient, day, **kwargs):
+            if patient == "Jo" and day in (self.first, self.last):
+                raise family.patients.PatientNotFound
+            return True
+
+        self.site.activity.side_effect = activity
+        after = self.click(review, "Confirm move")
+        self.assertIn("No later", after["message"])
+        self.save.assert_not_called()
+        self.api.db.set_value.assert_not_called()
+
+    def test_two_distinct_visits_for_one_patient_move_together_without_overlap(self):
+        second = deepcopy(self.rows["group-Jo"])
+        second.name, second.slot = "group-later", "10:30"
+        self.rows[second.name] = second
+        self.db.put("duration", second.name, 30)
+        visits = self.db.get("visits", "Jo") + [dict(name=second.name, minutes=30)]
+        self.db.put("visits", "Jo", visits)
+        review = self.review("Jo", "Jo")
+        result = self.click(review, "Confirm move")
+        self.assertEqual(result["message"], "Moved 2 appointments.")
+        moved = [self.rows[self.db.get("replacement", visit["name"])] for visit in visits]
+        self.assertEqual(
+            [(r.registry_patient, r.day, r.slot) for r in moved],
+            [("Jo", self.first, "09:00"), ("Jo", self.first, "09:20")],
+        )
+        self.assertTrue(all(self.rows[visit["name"]].stage == "cancelled" for visit in visits))
+        self.assertEqual(self.rows["group-Maya"].stage, "scheduled")
+        self.assertEqual(len(self.db.get("visits", "Jo")), 4)
+
     def test_missing_second_replacement_raises_without_retiring_originals(self):
         review = self.review("Maya", "Jo")
 

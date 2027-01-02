@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from copy import deepcopy
+from datetime import datetime, timezone
 from importlib import import_module
 from types import SimpleNamespace
 from unittest import TestCase
@@ -214,6 +215,22 @@ class RoundBookings(TestCase):
             self.refused(data)
         self.db.revise()
         self.refused(data)
+
+    def test_account_and_site_scope_must_last_through_each_visit(self):
+        self.cover(self.days[0])
+        _, data = self.review()
+        cutoff = int(datetime.fromisoformat(self.days[0] + "T13:40").replace(tzinfo=timezone.utc).timestamp())
+        for mapping, field in ((self.view.account, "expires"), (self.view.account["sites"], "W")):
+            with patch.dict(mapping, {field: cutoff}):
+                self.refused(data)
+                page, _ = self.review()
+                self.assertIn("1 to book · 5 still pending", page["lines"])
+                self.assertTrue(any("Resident A" in line for line in page["lines"]))
+                mapping[field] = cutoff - 60 * 6
+                self.assertEqual(self.offers(), [])
+        self.view.account["sites"].clear()
+        self.assertEqual(self.offers(), [])
+        self.save.assert_not_called()
 
     def test_ineligible_patient_stays_pending_and_cannot_silently_change_a_reviewed_set(self):
         self.cover(self.days[0])

@@ -85,6 +85,7 @@ def _allocate(v, site, requests, members, windows, booked):
         ],
     )
     zone = ZoneInfo(v.zone)
+    authorized_until = min(v.account["expires"], v.account["sites"].get(site, 0))
     snapshot, candidates, activity = {}, {}, {}
     occupied = {(item["patient"], item["day"]) for item in booked.values()}
 
@@ -101,7 +102,7 @@ def _allocate(v, site, requests, members, windows, booked):
             or end - start != timedelta(minutes=need.minutes)
             or start.timestamp() <= v.db.now
             or start.timestamp() < member["start"]
-            or end.timestamp() > member["until"]
+            or end.timestamp() > min(member["until"], authorized_until)
         ):
             return False
         day = shift.day.isoformat()

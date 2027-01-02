@@ -8,11 +8,19 @@ from zoneinfo import ZoneInfo
 import frappe
 
 from ... import frappe_session_desk as desk
-from ...registry import audit, lifecycle, sessions
+from ...registry import audit, lifecycle, patients, sessions
 from ...registry.api import v1
 from ...session_desk import _event
 from .api import section
 from .store import fingerprint
+
+
+def _active_patient(v, patient, day):
+    try:
+        return lifecycle.allows_activity(v.db.practice, patient, day, office=v.policy["office"])
+    except patients.PatientNotFound:
+        # A retired role must not prevent access to other members of the household.
+        return False
 
 
 def people(view, operation):
@@ -22,9 +30,7 @@ def people(view, operation):
         for ref, row in records.items()
         if row["expires"] > view.db.now
         and operation in row["rights"]
-        and lifecycle.allows_activity(
-            view.db.practice, row["patient"], view.policy["day"], office=view.policy["office"]
-        )
+        and _active_patient(view, row["patient"], view.policy["day"])
     }
 
 
@@ -194,9 +200,7 @@ def _scheduled_visits(v):
             )
             if not appt or appt.stage != "scheduled":
                 continue
-            if lifecycle.allows_activity(
-                v.db.practice, row["patient"], str(appt.day), office=v.policy["office"]
-            ):
+            if _active_patient(v, row["patient"], str(appt.day)):
                 yield row, booking, appt
 
 
@@ -489,16 +493,14 @@ def _replacement(v, selected):
         (row["patient"], booking["minutes"], row["evidence"], row["expires"])
         for _, row, booking, _ in selected
     ]
-    if len({patient for patient, *_ in visits}) != len(visits):
+    # A patient may have two distinct appointments. Each source can be replaced only once.
+    if len({booking["name"] for _, _, booking, _ in selected}) != len(selected):
         return None
     last = max(str(appt.day) for _, _, _, appt in selected)
     for day in _published(v):
         if day <= last or datetime.fromisoformat(day).weekday() != 0:
             continue
-        if not all(
-            lifecycle.allows_activity(v.db.practice, patient, day, office=v.policy["office"])
-            for patient, *_ in visits
-        ):
+        if not all(_active_patient(v, patient, day) for patient, *_ in visits):
             continue
         items = candidate(v, visits, day=day)
         if items:

@@ -225,6 +225,7 @@ class Installed(TestCase):
 
         self.frappe.local.site = "registry.localhost"
         db = self.frappe.db
+        db.get_tables.return_value = []
         row = Row(
             name="group-" + "a" * 32,
             stage="scheduled",
@@ -255,6 +256,7 @@ class Installed(TestCase):
         api = self.frappe
         api.local.site = "registry.localhost"
         api.conf = {"open_practice_portal_schedule": "practice"}
+        api.db.get_tables.return_value = []
         rows = [
             Row(
                 name=f"group-{i}",
@@ -280,6 +282,153 @@ class Installed(TestCase):
                 self.assertEqual(api.db.sql.call_count, attempt)
             api.db.sql.return_value = []
             self.assertIsNone(family.sessions._capacity_rows(api.db, "practice", ["2029-12-31"]))
+
+    def test_locked_shift_blocks_travel_and_slack_even_if_portal_is_off(self):
+        api = self.frappe
+        api.local.site = "registry.localhost"
+        api.conf = {}
+        api.db.get_tables.return_value = ["openpractice_portal_records"]
+        api.db.get_values.return_value = []
+        day = self.v.policy["day"]
+        ref = store.fingerprint(["person", day])
+        api.db.sql.side_effect = lambda sql, args: (
+            [(ref, '[{"start":780,"end":960}]')] if ref in args[1] else []
+        )
+        snapshot = {}
+
+        def free(slot, provider="person", when=day):
+            booking = dict(
+                registry_practice="practice",
+                registry_patient="other",
+                registry_provider=provider,
+                day=when,
+                slot=slot,
+            )
+            return family.sessions.capacity_available(
+                api.db, booking, zone="UTC", snapshot=snapshot, staff=True, override=True
+            )
+
+        with patch.dict("sys.modules", {store.__name__: store}):
+            self.assertTrue(free("12:45"))
+            for slot in ("12:46", "13:00", "15:00", "15:59"):
+                self.assertFalse(free(slot))
+            self.assertTrue(free("16:00"))
+            api.db.sql.assert_called_once()
+            self.assertIn("FOR UPDATE", api.db.sql.call_args.args[0])
+            self.assertTrue(free("13:00", provider="second"))
+            self.assertTrue(free("13:00", when="2030-01-07"))
+
+    def test_registry_writer_respects_shift_after_both_portal_switches_are_removed(self):
+        api, sessions = self.frappe, family.sessions
+        api.local.site = "registry.localhost"
+        api.conf = {}
+        api.db.get_tables.return_value = ["openpractice_portal_records"]
+        api.db.get_value.return_value = "UTC"
+        day = self.v.policy["day"]
+        api.db.sql.return_value = [(store.fingerprint(["person", day]), '[{"start":780,"end":960}]')]
+        payload = dict(
+            practice_id="practice",
+            office_id="office",
+            patient_id="patient",
+            provider_id="person",
+            day=day,
+            time="13:00",
+            mode="in-person",
+            location_id="clinic",
+        )
+        with (
+            patch.dict("sys.modules", {store.__name__: store}),
+            patch.object(sessions, "_scope", return_value=("office", Mock())),
+            patch.object(sessions, "_location_rows", return_value=[SimpleNamespace(location_id="clinic")]),
+            patch.object(sessions, "_allows_activity"),
+            patch.object(sessions, "_clinicians", return_value=[{}]),
+            patch.object(sessions, "_booking_receipt", return_value=("receipt", "digest", None)) as receipt,
+            patch.object(family.desk, "save_session_booking", side_effect=RuntimeError("existing")) as save,
+        ):
+            with self.assertRaises(sessions.ApiFault) as blocked:
+                sessions.book_session(payload, "practice", "attempt")
+            self.assertEqual(blocked.exception.status, 409)
+            save.assert_not_called()
+            receipt.return_value = ("receipt", "digest", "original")
+            with self.assertRaisesRegex(RuntimeError, "existing"):
+                sessions.book_session(payload, "practice", "retry")
+            self.assertEqual(save.call_args.kwargs["replay_of"], "original")
+
+    def test_offer_list_reuses_shift_read_but_writer_reloads(self):
+        api = self.frappe
+        api.local.site = "registry.localhost"
+        api.conf = {"open_practice_flutter_portal": "practice"}
+        api.db.get_values.return_value = []
+        api.db.sql.return_value = []
+        schedule = registry_sessions.RegistrySchedule(Mock(), {})
+        day = self.v.policy["day"]
+        offers = [dict(id=slot, zone="UTC") for slot in ("13:00", "13:15")]
+
+        def proposed(patient, offer, **kwargs):
+            return dict(
+                registry_practice="practice",
+                registry_patient="patient",
+                registry_provider="person",
+                day=day,
+                slot=offer["id"],
+            )
+
+        with (
+            patch.dict("sys.modules", {store.__name__: store}),
+            patch.object(registry_sessions, "frappe", api),
+            patch.object(schedule, "_eligible", side_effect=proposed),
+            patch.object(schedule, "_display", return_value="Dr"),
+        ):
+            self.assertEqual(len(schedule.choices({}, offers, {"": None})[""]), 2)
+            api.db.sql.assert_called_once()
+            api.db.sql.return_value = [(store.fingerprint(["person", day]), '[{"start":780,"end":960}]')]
+            with self.assertRaises(registry_sessions.SlotTaken):
+                schedule.available({}, offers[0], None, override=False)
+            self.assertEqual(api.db.sql.call_count, 2)
+
+    def test_shift_overlap_fails_without_overwriting_existing_blocks(self):
+        day = self.v.policy["day"]
+        store.reserve_shift(self.v, "A", day, self.window)
+        for start in (740, 820, 950, 1390):
+            with self.assertRaises(PermissionError):
+                store.reserve_shift(self.v, "B", day, dict(self.window, start=start))
+        store.reserve_shift(self.v, "B", day, dict(self.window, start=960))
+        self.assertEqual(
+            self.db.get("round_shifts", ["person", day]),
+            [dict(site="A", start=780, end=960), dict(site="B", start=960, end=1140)],
+        )
+
+    def test_assigned_undated_occurrence_blocks_only_its_own_week(self):
+        self.submit("request")
+        ((key, original),) = self.db.get("needs", "A").items()
+        day = self.v.policy["day"]
+        self.db.put("bookings", "A", {key: dict(original, day=day, slot="13:20")})
+        self.assertFalse(rounds.current(self.v, "A"))
+        self.assertTrue(self.submit("standing"))
+        rows = rounds.current(self.v, "A")
+        self.assertEqual({row["day"] for row in rows.values()}, {"2030-01-07", "2030-01-14"})
+        self.assertEqual(self.db.get("needs", "A")[key], original)
+        self.v.button.side_effect = lambda label, *args: label
+        with patch.object(rounds, "_audit_roster"):
+            options = rounds.request_change(self.v, "resident_dates", dict(site="A", ref="resident"))
+        self.assertFalse(any(day in action for section in options for action in section["actions"]))
+
+    def test_undated_follow_up_after_a_booked_visit_preserves_its_history_and_receipt(self):
+        self.submit("request")
+        ((key, original),) = self.db.get("needs", "A").items()
+        booked = {key: dict(original, day=self.v.policy["day"], slot="13:20")}
+        self.db.put("bookings", "A", booked)
+        self.db.now = int(datetime(2029, 12, 31, 13, 34, tzinfo=timezone.utc).timestamp())
+        self.submit("request")
+        self.assertFalse(rounds.current(self.v, "A"))
+        self.db.now += 60
+        self.submit("request")
+        self.submit("request")
+        ((follow_up, item),) = rounds.current(self.v, "A").items()
+        self.assertNotEqual(follow_up, key)
+        self.assertEqual(item["submitted"], self.db.now)
+        self.assertEqual(self.db.get("needs", "A"), {key: original, follow_up: item})
+        self.assertEqual(self.db.get("bookings", "A"), booked)
 
     def submit(self, kind):
         return rounds.add_requests(self.v, "A", self.members, kind)

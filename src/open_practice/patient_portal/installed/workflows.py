@@ -2,7 +2,7 @@
 
 import frappe
 
-from . import family, rounds
+from . import booking, confirmations, family, rounds
 
 
 def dispatch(view, command, data):
@@ -16,6 +16,12 @@ def dispatch(view, command, data):
         return family.schedule(view, command, data)
     if command in {"cancel_pick", "cancel_review", "cancel_confirm"}:
         return family.changes(view, command, data)
+    if command in {"move_pick", "move_review", "move_confirm"}:
+        return family.move(view, command, data)
+    if command in {"book_review", "book_confirm"}:
+        return booking.handle(view, command, data)
+    if command in {"ack_review", "ack_confirm"}:
+        return confirmations.handle(view, command, data)
     if command in {"resident_dates", "resident_review", "resident_confirm"}:
         return rounds.request_change(view, command, data)
     if command in {"team_review", "team_confirm"}:

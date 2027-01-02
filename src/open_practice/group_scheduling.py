@@ -575,11 +575,14 @@ class GroupSchedule:
                 raise ValueError("Another dated request is too close to this visit.")
 
     def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment], *,
-                    eligible: Callable[[Need, Segment, int, int], bool] | None = None) -> RoundsPlan:
+                    eligible: Callable[[Need, Segment, int, int], bool] | None = None,
+                    retry_busy: Callable[[Need], bool] | None = None) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
         minutes as its current approved limit. On-demand time needs confirmation.
+        retry_busy identifies transient patient conflicts. Try other residents
+        first, then search remaining patient minutes without consuming travel.
         """
         capacity = _rounds_capacity(segments)
         demand = self.demand(actor, site)
@@ -592,7 +595,12 @@ class GroupSchedule:
             stop = segment.start + segment.minutes
             candidates = deque(pending)
             deferred = []
-            while candidates and cursor < stop:
+            while cursor < stop and (candidates or (retry_busy is not None and deferred)):
+                if not candidates:
+                    # No one fits right now. The end of this segment bounds every retry.
+                    cursor += 1
+                    candidates.extend(deferred)
+                    deferred.clear()
                 need = candidates.popleft()
                 if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
@@ -600,6 +608,8 @@ class GroupSchedule:
                     continue
                 end = cursor + need.minutes
                 if eligible is not None and not eligible(need, segment, cursor, end):
+                    if retry_busy is not None and retry_busy(need):
+                        deferred.append(need)
                     continue
                 busy = resident_slots.setdefault((segment.day, need.patient), [])
                 if any(cursor < prior_end and end > prior_start for prior_start, prior_end in busy):
@@ -609,7 +619,7 @@ class GroupSchedule:
                 del pending[need]
                 busy.append((cursor, end))
                 cursor = end
-                # Only a resident conflict can clear as the start time advances.
+                # A resident conflict may clear as the start time advances.
                 candidates.extendleft(reversed(deferred))
                 deferred.clear()
         return RoundsPlan(tuple(assigned), tuple(pending))

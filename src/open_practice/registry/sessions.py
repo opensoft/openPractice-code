@@ -694,6 +694,8 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
         days.append((day - timedelta(days=1)).isoformat())
     if start + booking.get("portal_minutes", 15) > 1440 and day < date.max:
         days.append((day + timedelta(days=1)).isoformat())
+    if _rounds_conflict(booking, day, start, zone=zone, snapshot=snapshot):
+        return set()
     # Only a single locked search may reuse rows. Confirmation starts a fresh search.
     key = (booking["registry_practice"], *days)
     if snapshot is not None and key in snapshot:
@@ -713,6 +715,47 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
             if not allowed:
                 break
     return allowed
+
+
+def _has_rounds_calendar(practice, snapshot):
+    if getattr(getattr(frappe, "local", None), "site", None) != "registry.localhost":
+        return False
+    if frappe.conf.get("open_practice_flutter_portal") == practice:
+        return True
+    # Plain registry acceptance sites have no portal storage. Check once per list.
+    table = "openpractice_portal_records"
+    cache = snapshot if snapshot is not None else {}
+    if table not in cache:
+        cache[table] = table in frappe.db.get_tables(cached=False)
+    return cache[table]
+
+
+def _rounds_conflict(booking, day, start, *, zone=None, snapshot=None):
+    """A reserved development shift survives disabling either portal switch."""
+    practice = booking["registry_practice"]
+    if not _has_rounds_calendar(practice, snapshot):
+        return False
+    from ..patient_portal.installed.store import shift_blocks
+
+    minutes = booking.get("portal_minutes", 15)
+    days = [day.isoformat()]
+    if start + minutes > 1440 and day < date.max:
+        days.append((day + timedelta(days=1)).isoformat())
+    blocks = shift_blocks(practice, booking["registry_provider"], days, snapshot)
+    if not blocks:
+        return False
+    if zone is None:
+        zone = ZoneInfo(frappe.db.get_value("Registry Practice", practice, "time_zone", for_update=True))
+    instant = _elapsed_start(day, start, zone)
+    if instant is None:
+        return True
+    finish = instant + timedelta(minutes=minutes)
+    for when, first, last in blocks:
+        start_at = _elapsed_start(date.fromisoformat(when), first, zone)
+        end_at = _elapsed_start(date.fromisoformat(when), last, zone)
+        if not start_at or not end_at or (instant < end_at and finish > start_at):
+            return True
+    return False
 
 
 def _capacity_rows(db, practice, days):
@@ -795,6 +838,8 @@ def book_session(payload, practice, request_id):
         # A fresh request after cancellation needs a new occurrence. Stale
         # retries still have to identify the saved occurrence via replay_of.
         reference = "visit-" + sha256(receipt.encode()).hexdigest()
+    elif replay_of is None and _rounds_conflict(booking, date.fromisoformat(day), _minute(slot)):
+        raise ApiFault(409, "session_conflict")
     try:
         reference = desk.save_session_booking(reference, booking, replay_of=replay_of)
     except TransitionConflict:

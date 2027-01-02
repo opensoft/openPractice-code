@@ -10,13 +10,21 @@ Use the loopback HTTPS portal at `/flutter/`. Choose **Login** and open the loca
 2. Sign in as **Staff** and select **Review registrations**. Approve each person separately after checking the synthetic information. A possible registry match stays pending for identity review.
 3. Select **My Accounts** in Maya's browser. Select **Schedule family**, choose family members and select **Find appointments**. Review the same-day consecutive times before confirming. Reload to see the saved Session Desk records. **Lea** has a separate household.
 4. Sign in as **Shift**, open **Willow Court**, select the three residents and save for the next shift. Maya or Staff can open the same roster and select **Add to rounds**. No date or provider is required. An existing undated request and a weekly series cannot be combined for one admission.
-5. Staff can select two residents at **Pine Lodge** and request three weekly rounds. **Plan rounds** shows demand and available shifts. Confirm one Friday's coverage to see two requests fit and four stay pending. This confirms availability only. Rounds visits are previews. The 180-minute Monday includes 30 minutes of travel and five of setup, leaving 145 minutes for patients.
+5. Staff can select two residents at **Pine Lodge** and request three weekly rounds. **Plan rounds** shows demand and available shifts. Confirm one Friday's coverage to see two requests fit and four stay pending. This confirms availability only. Booking visits requires another review and confirmation. The 180-minute Monday includes 30 minutes of travel and five of setup, leaving 145 minutes for patients.
 
 ### Review changes before saving
 
 - Under **Confirmed appointments**, select **Choose visits to cancel**. Choose one or more appointments and review the exact patients and times. **Keep appointments** exits without canceling. The separate `cancel` permission is explicit in both synthetic households. Existing sites retain their original grants until a new permission is explicitly authorized.
 - From Willow Court's **Awaiting review** list, select **Review dates for Resident A1**. Choose a date for an undated request. After confirmation, return to the same resident to move that request or add another date. A date is a request for practice review and does not reserve a visit.
 - Under **Plan rounds**, choose **Review Friday coverage · Pine Lodge**. The proposal shows the fewest additional Fridays that accommodate the most outstanding requests without displacing a visit that already fits. Check the dates, time zone, travel, setup and remaining demand. Coverage is confirmed together after rechecking the current calendar. Individual dates are also available.
+
+### Move, book and acknowledge
+
+- As **Maya**, select **Choose visits to move**. Pick Alex and Jo and select **Review new times**. The first available consecutive block on the following two Mondays is offered for the same provider. Confirming replaces only the selected appointments and retains their history. **Keep appointments** leaves the schedule unchanged.
+- As **Staff**, open **Plan rounds** and select **Review visits · Willow Court**. Check the provider, local times, residents and pending count. **Confirm visits** saves an individual Session Desk appointment for each fitting request. The full shift, including travel, setup and any unused time, then blocks other bookings for that provider. Outstanding requests stay in the queue. There is one clinician and a dedicated shift per site in this fixture.
+- As **Shift**, reopen **Willow Court**. Under **Upcoming visits**, select the visits to acknowledge and review the names and times. Confirming records receipt for the facility. **Maya** can see the acknowledgment on that roster. It does not change any appointment.
+
+Run the saved-state checks below before confirming any of these changes. The roster starts showing upcoming visits after staff books them.
 
 ## Prepare a local fixture
 
@@ -47,7 +55,11 @@ cd sites
 export PYTHONPATH=/tmp
 ../env/bin/python /project/tests/portal_installed/seed.py
 ../env/bin/python /project/tests/portal_installed/access.py
+../env/bin/python /project/tests/portal_installed/enroll.py --check
+../env/bin/python /project/tests/portal_installed/enroll.py
 ```
+
+The last two commands also upgrade the original disposable walkthrough with cancellation rights and no pending registrations. Run only those two commands for that upgrade. They rehearse and then save seven synthetic registry residents, three contracted local ALFs, later Mondays, explicit household move rights and acknowledgment permissions on existing fixture rosters. Repeat enrollment leaves the records unchanged.
 
 The four random passwords are in `/home/frappe/portal-access.json`, mode 0600. Keep this file outside the source tree and logs. This replaces only the four synthetic fixture credentials. The seed uses next Monday for family scheduling and three weeks of rounds. Use a new disposable site for a new calendar.
 
@@ -83,14 +95,15 @@ python /check/browser.py --review < /private/portal-access.json
 python /check/browser.py < /private/portal-access.json
 ```
 
-The first run creates records, confirms appointments and submits Pine Lodge requests. Run it once on an empty fixture. The second command repeats the three review screens and backs out of each decision. It requires the unchanged family appointments, an undated A1 and outstanding Pine Lodge demand. The last command runs the original saved-state check.
+The first run creates records, confirms appointments and submits Pine Lodge requests. Run it once on an empty fixture. The second command repeats the five review screens and backs out of each decision. It requires the unchanged family appointments, an undated A1 and outstanding Pine Lodge demand. The last command runs the original saved-state check.
 
-To exercise all three final decisions while preserving the walkthrough, run the following in the disposable application container from the bench's `sites` directory immediately after the fresh browser exercise.
+To exercise the final decisions while preserving the walkthrough, run the following in the disposable application container from the bench's `sites` directory immediately after the fresh browser exercise.
 
 ```sh
 PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/changes.py
+PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/appointments.py
 ```
 
-This command uses local test actors in a transaction that refuses commits. It cancels two appointments, replays the command, chooses, moves and adds dates, then accepts the proposed Fridays. It rolls back and compares the saved appointments, request lists, coverage and calendar revision. The browser test separately verifies authentication. Run before the fixture's first shift and before editing its records.
+Both commands use local test actors in transactions that refuse commits. The first cancels two appointments, replays the command, chooses, moves and adds dates, then accepts the proposed Fridays. It rolls back and compares the saved appointments, request lists, coverage and calendar revision. The second moves two family appointments, books three residents, verifies protected provider time, acknowledges two visits across shifts, checks replay and compares the original Desk and portal records after rollback. The browser test separately verifies authentication. Run before the fixture's first shift and before editing its records.
 
 The synthetic regression suite and the eleven release cases remain separate checks. This installation does not certify a release, external identity enrollment, clinical data exchange, multi-provider routing, reimbursement, or production readiness.

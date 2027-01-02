@@ -336,6 +336,7 @@ class RegistryStaffingTest(TestCase):
         self.site.conf["open_practice_registry_openhr"] = {"practice": self.config}
         self.site.get_site_config.return_value = self.site.conf
         self.site.local.site = "registry.localhost"
+        self.site.db.get_tables.return_value = []  # This acceptance site has no portal enrollment.
 
         def lookup(doctype, key, *_args, **_kw):
             if doctype == sessions.desk.APPOINTMENT:

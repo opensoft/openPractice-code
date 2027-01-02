@@ -8,11 +8,19 @@ from zoneinfo import ZoneInfo
 import frappe
 
 from ... import frappe_session_desk as desk
-from ...registry import audit, lifecycle, sessions
+from ...registry import audit, lifecycle, patients, sessions
 from ...registry.api import v1
 from ...session_desk import _event
 from .api import section
 from .store import fingerprint
+
+
+def _active_patient(v, patient, day):
+    try:
+        return lifecycle.allows_activity(v.db.practice, patient, day, office=v.policy["office"])
+    except patients.PatientNotFound:
+        # A retired role must not prevent access to other members of the household.
+        return False
 
 
 def people(view, operation):
@@ -22,9 +30,7 @@ def people(view, operation):
         for ref, row in records.items()
         if row["expires"] > view.db.now
         and operation in row["rights"]
-        and lifecycle.allows_activity(
-            view.db.practice, row["patient"], view.policy["day"], office=view.policy["office"]
-        )
+        and _active_patient(view, row["patient"], view.policy["day"])
     }
 
 
@@ -140,12 +146,16 @@ def _scope(v, row, booking):
     )
 
 
-def _cancel_key(v, row, booking, appt):
-    if "cancel" not in row["rights"] or not desk.enabled() or not sessions.shared_schedule(v.db.practice):
+def _published(v):
+    return sorted(set(v.policy.get("move_days", ())))
+
+
+def _change_key(v, row, booking, appt):
+    if not desk.enabled() or not sessions.shared_schedule(v.db.practice):
         return None
     minutes = booking["minutes"]
     if (
-        str(appt.day) != v.policy["day"]
+        str(appt.day) not in (v.policy["day"], *_published(v))
         or appt.registry_provider != v.policy["provider"]
         or appt.location != v.policy["clinic"]
         or appt.mode != "in-person"
@@ -168,8 +178,7 @@ def _cancel_key(v, row, booking, appt):
     return fingerprint([_scope(v, row, booking), start.timestamp(), minutes, str(appt.modified), appt.events])
 
 
-def _calendar(v):
-    appointments, cancellable = [], {}
+def _scheduled_visits(v):
     fields = (
         "stage",
         "day",
@@ -182,18 +191,39 @@ def _calendar(v):
         "events",
         "roster",
     )
-    for row in people(v, "visits").values():
+    for row in v.db.get("grant", v.user, {}).values():
+        if "visits" not in row["rights"] or row["expires"] <= v.db.now:
+            continue
         for booking in v.db.get("visits", row["patient"], []):
             appt = frappe.db.get_value(
                 desk.APPOINTMENT, _scope(v, row, booking), fields, as_dict=True, for_update=True
             )
-            if appt and appt.stage == "scheduled":
-                line = f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
-                appointments.append((line, row))
-                key = _cancel_key(v, row, booking, appt)
-                if key:
-                    cancellable[key] = (line, row, booking, appt.events)
-    return appointments, cancellable
+            if not appt or appt.stage != "scheduled":
+                continue
+            if _active_patient(v, row["patient"], str(appt.day)):
+                yield row, booking, appt
+
+
+def _calendar(v):
+    appointments, cancellable, movable = [], {}, {}
+    for row, booking, appt in _scheduled_visits(v):
+        line = f"{row['label']} · {appt.day} {appt.slot} · {booking['minutes']} min · {appt.stage}"
+        appointments.append((line, row))
+        rights = row["rights"]
+        can_move = (
+            "move" in rights and "schedule" in rights and any(day > str(appt.day) for day in _published(v))
+        )
+        if "cancel" not in rights and not can_move:
+            continue
+        key = _change_key(v, row, booking, appt)
+        if not key:
+            continue
+        entry = (line, row, booking, appt)
+        if "cancel" in rights:
+            cancellable[key] = entry
+        if can_move:
+            movable[key] = entry
+    return appointments, cancellable, movable
 
 
 def _record_calendar(v, items):
@@ -208,24 +238,30 @@ def _record_calendar(v, items):
         )
 
 
-def _cancel(v, selected):
+def _retirement_events(v, appt, reason):
+    events = json.loads(appt.events or "[]")
+    if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
+        raise frappe.PermissionError
+    if events[-1].get("stage") != "scheduled":
+        raise frappe.PermissionError
+    events.append({**_event("cancelled"), "recorded_by": v.user, "reason": reason})
+    return json.dumps(events)
+
+
+def _retire(v, selected, replacements=None):
     # The practice and all reviewed Desk rows remain locked until the transport commits.
-    pending = []
-    for _, row, booking, history in selected:
-        events = json.loads(history or "[]")
-        if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
-            raise frappe.PermissionError
-        if events[-1].get("stage") != "scheduled":
-            raise frappe.PermissionError
-        events.append({**_event("cancelled"), "recorded_by": v.user, "reason": "requested"})
-        pending.append((row, booking, json.dumps(events)))
+    reason = "moved" if replacements else "requested"
+    pending = [(row, booking, _retirement_events(v, appt, reason)) for _, row, booking, appt in selected]
     for row, booking, events in pending:
         frappe.db.set_value(desk.APPOINTMENT, booking["name"], {"stage": "cancelled", "events": events})
+        subjects = [row["patient"], booking["name"]]
+        if replacements:
+            subjects.append(replacements[booking["name"]])
         audit.record_event(
             _viewer(v, row),
-            action="cancel_session",
+            action="move_session" if replacements else "cancel_session",
             request_id=uuid4().hex,
-            subjects=[row["patient"], booking["name"]],
+            subjects=subjects,
             before={"stage": "scheduled"},
             after={"stage": "cancelled"},
         )
@@ -239,7 +275,7 @@ def _cancel(v, selected):
 
 
 def changes(v, command, data):
-    _, choices = _calendar(v)
+    _, choices, _ = _calendar(v)
     if command == "cancel_pick" and choices:
         _record_calendar(v, choices.values())
         options, boxes = v.select(((key, item[0]) for key, item in choices.items()), checked=False)
@@ -262,7 +298,7 @@ def changes(v, command, data):
         )
     if command != "cancel_confirm":
         raise frappe.PermissionError
-    _cancel(v, selected)
+    _retire(v, selected)
     count = len(selected)
     v.message = "Cancelled 1 appointment." if count == 1 else f"Cancelled {count} appointments."
     return home(v)
@@ -275,7 +311,10 @@ def home(v):
         actions.append(v.button("Schedule family", "family"))
     sections = []
     if actions or grants:
-        sections.append(section("Family", [row["label"] for row in grants.values()], actions))
+        names = [row["label"] for row in grants.values()]
+        if v.account["forms"] and not names:
+            names.append("Choose Add Login to submit household registrations for review.")
+        sections.append(section("Family", names, actions))
     sites = [
         v.button(v.policy["sites"][s]["label"], "site", s)
         for s, until in v.account["sites"].items()
@@ -293,13 +332,13 @@ def home(v):
     ]
     if tasks:
         sections.append(section("Practice", actions=tasks))
-    appointments, cancellable = _calendar(v)
+    appointments, cancellable, movable = _calendar(v)
     if appointments:
         _record_calendar(v, appointments)
         actions = [v.button("Choose visits to cancel", "cancel_pick")] if cancellable else []
+        if movable:
+            actions.append(v.button("Choose visits to move", "move_pick"))
         sections.append(section("Confirmed appointments", [line for line, _ in appointments], actions))
-    if v.account["forms"] and not grants:
-        sections[0]["lines"].append("Choose Add Login to submit household registrations for review.")
     return v.render("My Accounts", sections)
 
 
@@ -317,7 +356,7 @@ def terms(v, refs):
     ]
 
 
-def candidate(v, visits):
+def candidate(v, visits, *, day=None):
     p = v.policy
     office = p["office"]
     if (
@@ -333,17 +372,17 @@ def candidate(v, visits):
     total = sum(minutes for _, minutes, _, _ in visits)
     snapshot = {}
     for start in range(p["start"], min(p["end"], 1440) - total + 1, 5):
-        items = block(v, visits, start, snapshot)
+        items = block(v, visits, start, snapshot, day=day)
         if items:
             return items
     return None
 
 
-def block(v, visits, cursor, snapshot):
+def block(v, visits, cursor, snapshot, *, day=None):
     p = v.policy
     office = p["office"]
     items = []
-    day = datetime.fromisoformat(p["day"]).date()
+    day = datetime.fromisoformat(day or p["day"]).date()
     zone = ZoneInfo(v.zone)
     for patient, minutes, _, expires in visits:
         start = sessions._elapsed_start(day, cursor, zone)
@@ -363,7 +402,7 @@ def block(v, visits, cursor, snapshot):
             registry_provider=p["provider"],
             location=p["clinic"],
             mode="in-person",
-            day=p["day"],
+            day=day.isoformat(),
             slot=clock(cursor),
             roster="[]",
             visit_type=desk.STANDARD_VISIT,
@@ -375,6 +414,29 @@ def block(v, visits, cursor, snapshot):
         items.append(item)
         cursor += minutes
     return items
+
+
+def _save_visits(v, items, visits):
+    references = []
+    for item, (patient, minutes, evidence, _) in zip(items, visits):
+        reference = "group-" + uuid4().hex
+        if desk.save_session_booking(reference, item) != reference:
+            raise frappe.PermissionError
+        v.db.put("duration", reference, minutes)
+        prior = v.db.get("visits", patient, [])
+        v.db.put("visits", patient, prior + [dict(name=reference, minutes=minutes)])
+        viewer = audit.PortalViewer(
+            v.db.practice, v.policy["office"], fingerprint([v.user, evidence]), "activation"
+        )
+        audit.record_event(
+            viewer,
+            action="book_session",
+            request_id=uuid4().hex,
+            subjects=[patient, reference],
+            after=dict(minutes=minutes, day=item["day"], slot=item["slot"]),
+        )
+        references.append(reference)
+    return references
 
 
 def schedule(v, command, data):
@@ -420,23 +482,79 @@ def schedule(v, command, data):
         )
     if len({patient for patient, *_ in visits}) != len(visits):
         raise frappe.PermissionError
-    for item, (patient, minutes, evidence, _) in zip(items, visits):
-        reference = "group-" + uuid4().hex
-        if desk.save_session_booking(reference, item) != reference:
-            raise frappe.PermissionError
-        v.db.put("duration", reference, minutes)
-        prior = v.db.get("visits", patient, [])
-        v.db.put("visits", patient, prior + [dict(name=reference, minutes=minutes)])
-        viewer = audit.PortalViewer(
-            v.db.practice, v.policy["office"], fingerprint([v.user, evidence]), "activation"
-        )
-        audit.record_event(
-            viewer,
-            action="book_session",
-            request_id=uuid4().hex,
-            subjects=[patient, reference],
-            after=dict(minutes=minutes, day=item["day"], slot=item["slot"]),
-        )
+    _save_visits(v, items, visits)
     v.db.revise()
     v.message = f"{len(items)} appointments confirmed together."
+    return home(v)
+
+
+def _replacement(v, selected):
+    visits = [
+        (row["patient"], booking["minutes"], row["evidence"], row["expires"])
+        for _, row, booking, _ in selected
+    ]
+    # A patient may have two distinct appointments. Each source can be replaced only once.
+    if len({booking["name"] for _, _, booking, _ in selected}) != len(selected):
+        return None
+    last = max(str(appt.day) for _, _, _, appt in selected)
+    for day in _published(v):
+        if day <= last or datetime.fromisoformat(day).weekday() != 0:
+            continue
+        if not all(_active_patient(v, patient, day) for patient, *_ in visits):
+            continue
+        items = candidate(v, visits, day=day)
+        if items:
+            return visits, items
+    return None
+
+
+def move(v, command, data):
+    _, _, choices = _calendar(v)
+    if command == "move_pick" and choices:
+        _record_calendar(v, choices.values())
+        options, boxes = v.select(((key, item[0]) for key, item in choices.items()), checked=False)
+        actions = [v.button("Review new times", "move_review", options=options)]
+        return v.render("Choose visits to move", [section("Select appointments", [v.zone], actions, boxes)])
+
+    keys = v.selections if command == "move_review" else (data or {}).get("keys")
+    if not keys or len(set(keys)) != len(keys) or not set(keys) <= choices.keys():
+        v.message = "Select current appointments to move. No visits changed."
+        return home(v)
+    selected = [choices[key] for key in keys]
+    proposal = _replacement(v, selected)
+    if not proposal:
+        v.message = "No later consecutive times are available. No visits changed."
+        return home(v)
+    visits, items = proposal
+    signature = fingerprint([v.zone, keys, visits, items])
+    if command == "move_review":
+        _record_calendar(v, selected)
+        lines = [
+            f"{row['label']} · {old.day} {old.slot} to {new['day']} {new['slot']} · {booking['minutes']} min"
+            for (_, row, booking, old), new in zip(selected, items)
+        ]
+        lines.append("Your current appointments stay in place until you confirm.")
+        actions = [
+            v.button("Keep appointments", "home"),
+            v.button("Confirm move", "move_confirm", {"keys": keys, "signature": signature}),
+        ]
+        return v.render(
+            "Review replacement appointments", [section(f"Same clinician · {v.zone}", lines, actions)]
+        )
+    if command != "move_confirm" or signature != data["signature"]:
+        v.message = "Those times have changed. No visits moved."
+        return home(v)
+
+    # Keep every original scheduled until the entire replacement block is saved.
+    # The portal owns one locked Desk transaction, including history and audit.
+    references = _save_visits(v, items, visits)
+    replacements = {}
+    for (_, row, booking, _), reference, item in zip(selected, references, items):
+        filters = dict(item, name=reference)
+        if frappe.db.get_value(desk.APPOINTMENT, filters, "stage", for_update=True) != "scheduled":
+            raise frappe.PermissionError
+        replacements[booking["name"]] = reference
+        v.db.put("replacement", booking["name"], reference)
+    _retire(v, selected, replacements)
+    v.message = "Moved 1 appointment." if len(items) == 1 else f"Moved {len(items)} appointments."
     return home(v)

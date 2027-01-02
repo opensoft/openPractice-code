@@ -5,6 +5,7 @@ import os
 from secrets import token_hex
 
 import frappe
+import frappe.sessions
 import registry_bench_acceptance as fixture
 from werkzeug.wrappers import Request
 
@@ -29,10 +30,11 @@ def begin(user):
     return dispatch(View(), "home", None)
 
 
-def choose(screen, label, choices=()):
+def choose(screen, label, choices=(), *, heading=None):
     actions = [a for s in screen["sections"] for a in s["actions"]] + screen["navigation"]
     (key,) = [a["key"] for a in actions if a["label"] == label]
-    refs = [c["ref"] for s in screen["sections"] for c in s["choices"] if c["label"].startswith(choices)]
+    groups = [s for s in screen["sections"] if heading is None or s["heading"] == heading]
+    refs = [c["ref"] for s in groups for c in s["choices"] if c["label"].startswith(choices)]
     assert len(refs) == len(choices)
     frappe.local.request = Request.from_values(
         method="POST",

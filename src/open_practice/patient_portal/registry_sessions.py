@@ -314,13 +314,16 @@ class RegistrySchedule:
         prior = {thread: (self._listed.get(thread) or self.db.appointment(thread)) if thread else None
                  for thread in targets}
         choices = {thread: [] for thread in targets}
+        snapshot = {}
         for offer in offers:
             try:
                 booking = self._eligible(patient, offer, batch=batch)
             except Held:
                 continue
             displayed = dict(offer, clinician=self._display(booking, offer))
-            allowed = sessions.available_sources(batch, booking, prior.values(), zone=offer["zone"])
+            allowed = sessions.available_sources(
+                batch, booking, prior.values(), zone=offer["zone"], snapshot=snapshot,
+            )
             for thread, previous in targets.items():
                 if previous != offer["id"] and prior[thread] in allowed:
                     choices[thread].append(displayed)

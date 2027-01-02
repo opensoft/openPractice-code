@@ -1,6 +1,6 @@
 # Installed v0.3.0 portal walkthrough
 
-This is an opt-in, synthetic development site for the three portal workflows. Use a fresh disposable registry instance with no external integrations. Keep it isolated from real patient, billing, identity, calendar and QA services. The accounts, evidence, rosters, one provider and availability are fixtures. The registry, Session Desk, permissions, Frappe cookies, database and audit anchor are real components of this local installation.
+This is an opt-in, synthetic development site for the three portal workflows. Use a fresh disposable registry instance with no external integrations. Keep it isolated from real patient, billing, identity, calendar and QA services. The accounts, evidence, rosters, clinicians and availability are fixtures. The registry, Session Desk, permissions, Frappe cookies, database and audit anchor are real components of this local installation.
 
 ## Try the installed site
 
@@ -20,9 +20,15 @@ Use the loopback HTTPS portal at `/flutter/`. Choose **Login** and open the loca
 
 ### Move, book and acknowledge
 
-- As **Maya**, select **Choose visits to move**. Pick Alex and Jo and select **Review new times**. The first available consecutive block on the following two Mondays is offered for the same provider. Confirming replaces only the selected appointments and retains their history. **Keep appointments** leaves the schedule unchanged.
-- As **Staff**, open **Plan rounds** and select **Review visits · Willow Court**. Check the provider, local times, residents and pending count. **Confirm visits** saves an individual Session Desk appointment for each fitting request. The full shift, including travel, setup and any unused time, then blocks other bookings for that provider. Outstanding requests stay in the queue. There is one clinician and a dedicated shift per site in this fixture.
+- As **Maya**, select **Choose visits to move**. Pick Alex and Jo and select **Review new times**. The earliest consecutive block on each of the two later Mondays is offered with the same provider. Under **Other available times**, choose the date and review the exact slots before confirming. New family bookings also offer alternate dates if the first day fills up. Confirming replaces only the selected appointments and retains their history. **Keep appointments** leaves the schedule unchanged.
+- As **Staff**, open **Plan rounds** and select **Review visits · Willow Court**. Check the provider, local times, residents and pending count. **Confirm visits** saves an individual Session Desk appointment for each fitting request. The full shift, including travel, setup and any unused time, then blocks other bookings for that provider. Outstanding requests stay in the queue. The original three facilities each have one assigned clinician. Cedar Grove has two.
 - As **Shift**, reopen **Willow Court**. Under **Upcoming visits**, select the visits to acknowledge and review the names and times. Confirming records receipt for the facility. **Maya** can see the acknowledgment on that roster. It does not change any appointment.
+
+### Book a published shift or use a team
+
+- As **Shift**, open **Willow Court**. Under **Published rounds**, review the published Monday. Check the patients, times and any remaining requests. Confirming books the visible requests that fit and reserves the entire shift. Choose **Back to roster** to leave it unchanged. This permission is specific to Shift at Willow Court. Maya can continue to submit requests. A confirmation from either the facility or practice invalidates a competing review.
+- As **Staff**, open **Plan rounds** and select **Review visits · Cedar Grove**. Five residents need Tuesday visits. Each of two synthetic clinicians has 65 minutes, including 30 minutes of travel and five for setup. Two 15-minute visits fit per clinician, at 13:20 and 13:35. Check the two assignments at each time and the one pending request before booking. Keep the requests to leave the schedule unchanged.
+- The team uses first-fit scheduling on confirmed fixed windows. Each clinician's calendar and registry eligibility are checked independently. Direct facility booking is limited to explicitly published single-clinician shifts. Staff handle parallel visits. The fixture supplies travel estimates and eligible assignments. It does not compute routes or verify external credentials.
 
 Run the saved-state checks below before confirming any of these changes. The roster starts showing upcoming visits after staff books them.
 
@@ -57,9 +63,13 @@ export PYTHONPATH=/tmp
 ../env/bin/python /project/tests/portal_installed/access.py
 ../env/bin/python /project/tests/portal_installed/enroll.py --check
 ../env/bin/python /project/tests/portal_installed/enroll.py
+../env/bin/python /project/tests/portal_installed/capacity.py --check
+../env/bin/python /project/tests/portal_installed/capacity.py
 ```
 
-The last two commands also upgrade the original disposable walkthrough with cancellation rights and no pending registrations. Run only those two commands for that upgrade. They rehearse and then save seven synthetic registry residents, three contracted local ALFs, later Mondays, explicit household move rights and acknowledgment permissions on existing fixture rosters. Repeat enrollment leaves the records unchanged.
+To upgrade an existing fixture that has cancellation rights and no pending registrations, start with the two enrollment commands. They rehearse and then save seven synthetic registry residents, three contracted local ALFs, later Mondays, explicit household move rights and acknowledgment permissions on existing fixture rosters. Repeat enrollment leaves the records unchanged.
+
+The two capacity commands work on an enrolled fixture before its first Monday. They rehearse and then add a Willow Court publication for Shift, one synthetic clinician without a portal login, the contracted Cedar Grove roster and five Tuesday requests. Existing registrations, visits, requests and coverage remain in place. Repeat setup makes no additional changes.
 
 The four random passwords are in `/home/frappe/portal-access.json`, mode 0600. Keep this file outside the source tree and logs. This replaces only the four synthetic fixture credentials. The seed uses next Monday for family scheduling and three weeks of rounds. Use a new disposable site for a new calendar.
 
@@ -95,15 +105,16 @@ python /check/browser.py --review < /private/portal-access.json
 python /check/browser.py < /private/portal-access.json
 ```
 
-The first run creates records, confirms appointments and submits Pine Lodge requests. Run it once on an empty fixture. The second command repeats the five review screens and backs out of each decision. It requires the unchanged family appointments, an undated A1 and outstanding Pine Lodge demand. The last command runs the original saved-state check.
+The first run creates records, confirms appointments and submits Pine Lodge requests. Run it once on an empty fixture. The second command checks the review screens, including alternate dates, fixed publication and the two-clinician plan, and backs out of each decision. It requires the unchanged family appointments, an undated A1 and outstanding Pine Lodge demand. The last command runs the original saved-state check.
 
 To exercise the final decisions while preserving the walkthrough, run the following in the disposable application container from the bench's `sites` directory immediately after the fresh browser exercise.
 
 ```sh
 PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/changes.py
 PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/appointments.py
+PYTHONPATH=/tmp ../env/bin/python -B /project/tests/portal_installed/team.py
 ```
 
-Both commands use local test actors in transactions that refuse commits. The first cancels two appointments, replays the command, chooses, moves and adds dates, then accepts the proposed Fridays. It rolls back and compares the saved appointments, request lists, coverage and calendar revision. The second moves two family appointments, books three residents, verifies protected provider time, acknowledges two visits across shifts, checks replay and compares the original Desk and portal records after rollback. The browser test separately verifies authentication. Run before the fixture's first shift and before editing its records.
+All three commands use local test actors in transactions that refuse commits. The first cancels two appointments, replays the command, chooses, moves and adds dates, then accepts the proposed Fridays. It rolls back and compares the saved appointments, request lists, coverage and calendar revision. The second moves two family appointments, books three residents, verifies protected provider time, acknowledges two visits across shifts, checks replay and compares the original Desk and portal records after rollback. The third checks alternate dates, a competing fixed-shift confirmation, simultaneous provider reservations and pending overflow. The browser test separately verifies authentication. Run before the fixture's first shift and before editing its records.
 
 The synthetic regression suite and the eleven release cases remain separate checks. This installation does not certify a release, external identity enrollment, clinical data exchange, multi-provider routing, reimbursement, or production readiness.

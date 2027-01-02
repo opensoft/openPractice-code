@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · openPractice</title>
+<style>
+*{box-sizing:border-box}body{background:#f1f6f7;color:#193840;margin:0;font:1rem/1.55 system-ui,sans-serif}
+main{margin:8vh auto;padding:clamp(1.25rem,6vw,2.5rem);max-width:27rem;background:#fff;border:1px solid #d4e4e7;border-radius:1rem}
+b{color:#00685d}h1{font-size:1.8rem;margin:.7rem 0}p{margin:.25rem 0 1.3rem}label{display:block;font-weight:600}
+input,button{font:inherit;width:100%;border-radius:.5rem;border:1px solid #799198;padding:.72rem;margin:.25rem 0 1rem}
+button{background:#00685d;color:white;font-weight:650;border:0;cursor:pointer}button:disabled{opacity:.65}
+[role=alert]{color:#952e20}a{color:#005954}
+</style>
+<main>
+<b>openPractice</b>
+<h1>Sign in to your portal</h1>
+<p>This local practice uses fictional accounts. Use the email and password supplied for your role.</p>
+<form method="post">
+<label>Email<input type="email" name="usr" autocomplete="username" required></label>
+<label>Password<input type="password" name="pwd" autocomplete="current-password" required></label>
+<button>Sign in</button>
+<p role="alert"></p>
+</form>
+<a href="/flutter/">Back to the portal</a>
+</main>
+<script>
+const form = document.querySelector("form");
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    const result = await fetch("/api/method/login", {
+      method: "POST", body: new URLSearchParams(new FormData(form)),
+      credentials: "same-origin", cache: "no-store"
+    });
+    if (!result.ok || !(await result.json()).message) throw Error();
+    location.replace("/flutter/");
+  } catch {
+    form.querySelector("[role=alert]").textContent = "Unable to sign in. Check your details and try again.";
+    button.disabled = false;
+  } finally {
+    form.elements.pwd.value = "";
+  }
+});
+</script>
+</html>

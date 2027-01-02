@@ -60,6 +60,17 @@ class DeskBooking(TestCase):
                           **self.schedule._booking(self.patient, self.offer))
         self.visit = dict(self.offer, thread="thread", state="confirmed", eligible=1)
 
+    def test_shared_capacity_respects_both_visit_lengths_and_touching_endpoints(self):
+        for existing, proposed, slot, free in (
+            (30, 15, "09:20", False), (30, 15, "09:30", True),
+            (15, 30, "08:40", False), (15, 30, "08:30", True),
+            (15, 180, "06:05", False), (15, 180, "06:00", True),
+        ):
+            with self.subTest(existing=existing, proposed=proposed, slot=slot):
+                self.api.db.get_values.return_value = [Record(self.row, portal_minutes=existing)]
+                candidate = dict(self.row, registry_patient="other", slot=slot, portal_minutes=proposed)
+                self.assertEqual(owner.sessions.capacity_available(self.api.db, candidate), free)
+
     def check(self, **changes):
         self.schedule.available(self.patient, {**self.offer, **changes}, "", override=False)
 

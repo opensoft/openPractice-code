@@ -671,12 +671,13 @@ def _elapsed_start(day, minute, zone):
     return local.astimezone(timezone.utc)
 
 
-def capacity_available(db, booking, *, previous=None, override=False, staff=False, zone=None):
+def capacity_available(db, booking, *, previous=None, override=False, staff=False, zone=None, snapshot=None):
     """Both writers hold the practice lock. Read the current winner after waiting."""
-    return bool(available_sources(db, booking, (previous,), override=override, staff=staff, zone=zone))
+    return bool(available_sources(db, booking, (previous,), override=override, staff=staff, zone=zone,
+                                  snapshot=snapshot))
 
 
-def available_sources(db, booking, sources, *, override=False, staff=False, zone=None):
+def available_sources(db, booking, sources, *, override=False, staff=False, zone=None, snapshot=None):
     """Return the source appointments that can move here. None represents a new booking."""
     allowed = set(sources)
     day = date.fromisoformat(booking["day"])
@@ -691,11 +692,16 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
         days.append((day - timedelta(days=1)).isoformat())
     if start > 1425 and day < date.max:
         days.append((day + timedelta(days=1)).isoformat())
-    rows = db.get_values(
-        desk.APPOINTMENT, {"registry_practice": booking["registry_practice"], "day": ["in", days]},
-        ("name", "registry_office", "registry_provider", "registry_patient", "location", "mode", "day", "slot", "stage"),
-        as_dict=True, for_update=True,
-    )
+    # Only a single locked search may reuse rows. Confirmation starts a fresh search.
+    key = (booking["registry_practice"], *days)
+    if snapshot is not None and key in snapshot:
+        rows = snapshot[key]
+    else:
+        rows = _capacity_rows(db, booking["registry_practice"], days)
+        if snapshot is not None:
+            snapshot[key] = rows
+    if rows is None:
+        return set()
     for row in rows:
         if row.stage == "cancelled" or (len(allowed) == 1 and row.name in allowed):
             continue
@@ -705,6 +711,25 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
             if not allowed:
                 break
     return allowed
+
+
+def _capacity_rows(db, practice, days):
+    rows = db.get_values(
+        desk.APPOINTMENT, {"registry_practice": practice, "day": ["in", days]},
+        ("name", "registry_office", "registry_provider", "registry_patient", "location", "mode", "day", "slot", "stage"),
+        as_dict=True, for_update=True,
+    )
+    # The rehearsal stores lengths independently of the portal entry switch.
+    # Existing registry appointments retain their length when the UI is disabled.
+    if getattr(getattr(frappe, "local", None), "site", None) == "registry.localhost":
+        grouped = [row for row in rows if row.stage != "cancelled" and row.registry_patient
+                   and row.name.startswith("group-")]
+        if grouped:
+            from ..patient_portal.installed.store import load_durations
+            # A list projection supplies only get_values. SQL belongs to the locked connection.
+            if not load_durations(frappe.db, practice, grouped):
+                return None
+    return rows
 
 
 def _blocks_capacity(row, booking, instant, zone, *, override, staff):
@@ -718,7 +743,7 @@ def _blocks_capacity(row, booking, instant, zone, *, override, staff):
     if other is None:
         return True
     offset = (other - instant).total_seconds()
-    if abs(offset) >= 15 * 60:
+    if offset >= booking.get("portal_minutes", 15) * 60 or offset <= -row.get("portal_minutes", 15) * 60:
         return False
     if staff and same_patient and offset == 0 and all(
         row[key] == booking[key] for key in ("registry_office", "location", "mode")

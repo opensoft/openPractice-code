@@ -1647,7 +1647,7 @@ def staff_contexts(request=None):
 
 def prevent_cache(request, response):
     if response is not None and (
-        request.path.rstrip("/") == "/registry-staff"
+        request.path.rstrip("/") in ("/registry-staff", "/api/method/open_practice.patient_portal.installed.api.page")
         or request.path.rsplit("/", 1)[-1].startswith("open_practice.registry.api.v1.")
         or request.path.rstrip("/").endswith(".compare_submitted_diagnoses")
         or getattr(frappe.flags, "submitted_diagnosis_read", False)

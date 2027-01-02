@@ -574,7 +574,8 @@ class GroupSchedule:
             if prior.day is not None and abs((prior.day - need.day).days) < min_days:
                 raise ValueError("Another dated request is too close to this visit.")
 
-    def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment]) -> RoundsPlan:
+    def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment], *,
+                    eligible: Callable[[Need, Segment], bool] | None = None) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
@@ -595,7 +596,8 @@ class GroupSchedule:
                 need = candidates.popleft()
                 if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
-                        or need.provider not in (None, segment.provider)):
+                        or need.provider not in (None, segment.provider)
+                        or (eligible is not None and not eligible(need, segment))):
                     continue
                 end = cursor + need.minutes
                 busy = resident_slots.setdefault((segment.day, need.patient), [])

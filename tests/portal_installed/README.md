@@ -1,0 +1,79 @@
+# Installed v0.3.0 portal walkthrough
+
+This is an opt-in, synthetic development site for the three portal workflows. Use a fresh disposable registry instance with no external integrations. Keep it isolated from real patient, billing, identity, calendar and QA services. The accounts, evidence, rosters, one provider and availability are fixtures. The registry, Session Desk, permissions, Frappe cookies, database and audit anchor are real components of this local installation.
+
+## Try the installed site
+
+Use the loopback HTTPS portal at `/flutter/`. Choose **Login** and open the local operator's private credentials file. Use a different browser profile for staff. Navigation refreshes the current account, and confirming a choice checks the original scope. After an expired page, reload and check the saved results.
+
+1. Sign in as **Maya**, select **Add Login**, and submit the four prefilled household registrations. No invitations are needed. No scheduling access is granted by submission.
+2. Sign in as **Staff** and select **Review registrations**. Approve each person separately after checking the synthetic information. A possible registry match stays pending for identity review.
+3. Select **My Accounts** in Maya's browser. Select **Schedule family**, choose family members and select **Find appointments**. Review the same-day consecutive times before confirming. Reload to see the saved Session Desk records. **Lea** has a separate household.
+4. Sign in as **Shift**, open **Willow Court**, select the three residents and save for the next shift. Maya or Staff can open the same roster and select **Add to rounds**. No date or provider is required. An existing undated request and a weekly series cannot be combined for one admission.
+5. Staff can select two residents at **Pine Lodge** and request three weekly rounds. **Plan rounds** shows demand and available shifts. Confirm one Friday's coverage to see two requests fit and four stay pending. This confirms availability only. Rounds visits are previews. The 180-minute Monday includes 30 minutes of travel and five of setup, leaving 145 minutes for patients.
+
+## Prepare a local fixture
+
+Use the isolated Frappe 16 environment and service pins described in [the registry deployment guide](../../deploy/registry/README.md) and [the registry runner](../../deploy/registry/run-bench-tests.sh). Keep the encrypted MariaDB connection, private Redis, audit key and anchor private to this new site. Use the current code checkout in the image. Mount this checkout's tests read-only at `/project/tests`. Copy `tests/registry/bench_acceptance.py` to `/tmp/registry_bench_acceptance.py` in the application container. Do not attach the hosted QA runner.
+
+Start with the registry runner's disposable site creation environment and secrets, before its HTTP checks. The following commands run as the Frappe user from the bench directory in the application container. Stop on the first error. Run once on an empty installation.
+
+```sh
+set -eu
+umask 077
+site=registry.localhost
+fixture() { (cd sites && ../env/bin/python /tmp/registry_bench_acceptance.py "$@" --site "$site"); }
+fixture create-site
+bench --site "$site" set-config -p open_practice_practicelab 1
+bench --site "$site" install-app open_practice
+bench --site "$site" set-config -p registry_bench_acceptance 1
+mkdir -m 700 /home/frappe/registry-audit-anchor
+fixture configure-audit --anchor-dir /home/frappe/registry-audit-anchor
+bench use "$site"
+fixture seed --sites-path "$PWD/sites" --idle-expiry 00:15
+bench --site "$site" execute open_practice.patches.bind_registry_practices.execute
+bench --site "$site" migrate --skip-search-index
+fixture setup-binding --sites-path "$PWD/sites"
+practice=$(env/bin/python -c 'import json; print(json.load(open("/tmp/registry-bound-scope.json"))["practice_id"])')
+bench --site "$site" set-config open_practice_portal_schedule "$practice"
+bench --site "$site" set-config open_practice_flutter_portal "$practice"
+cd sites
+export PYTHONPATH=/tmp
+../env/bin/python /project/tests/portal_installed/seed.py
+../env/bin/python /project/tests/portal_installed/access.py
+```
+
+The four random passwords are in `/home/frappe/portal-access.json`, mode 0600. Keep this file outside the source tree and logs. This replaces only the four synthetic fixture credentials. The seed uses next Monday for family scheduling and three weeks of rounds. Use a new disposable site for a new calendar.
+
+## Serve the client
+
+From the code checkout, use Flutter 3.50.1 with the cached dependencies and a private, empty output directory in `PORTAL_WEB`. The normal demo build stays on its original transport.
+
+```sh
+set -eu
+mkdir -p "${PORTAL_WEB:?}/flutter"
+cp tests/portal_installed/login.html "$PORTAL_WEB/"
+(cd apps/patient_portal &&
+ flutter pub get --offline --enforce-lockfile &&
+ flutter build web --no-pub --release --no-web-resources-cdn --base-href /flutter/ --dart-define=OPENPRACTICE_FRAPPE=true)
+cp -R apps/patient_portal/build/web/. "$PORTAL_WEB/flutter/"
+```
+
+Run the application under the network alias `application`. From its bench `sites` directory, substitute the private proxy address in `PROXY_IP`. Trust only that proxy.
+
+```sh
+../env/bin/gunicorn --workers 2 --forwarded-allow-ips "${PROXY_IP:?}" --bind 0.0.0.0:8012 frappe.app:application
+```
+
+Mount [nginx.conf](nginx.conf) at `/etc/nginx/nginx.conf`, the output at `/tmp/portal-web`, and the local certificate and key at `/run/registry-tls/server.crt` and `/run/registry-tls/server.key` in the proxy. Mount them read-only. Use a certificate for 127.0.0.1. Publish only the proxy, for example `127.0.0.1:19443:9443`. Leave the database, application and cache private. Never trust a local development CA system-wide for this test.
+
+## Check the installation
+
+Run [browser.py](browser.py) in the isolated Playwright image with Chromium at `/usr/bin/chromium`, sharing only the proxy's network namespace. Mount this directory at `/check`. Pipe the private JSON file on standard input. The check accepts the self-signed certificate only inside the local browser context and restricts requests to the fixed loopback origin.
+
+```sh
+python /check/browser.py --fresh < /private/portal-access.json
+python /check/browser.py < /private/portal-access.json
+```
+
+The first run creates records and confirms appointments. Run it once on an empty fixture. The second command verifies the saved state and signs out. The synthetic regression suite and the eleven release cases remain separate checks. This installation does not certify a release, external identity enrollment, clinical data exchange, multi-provider routing, reimbursement, or production readiness.

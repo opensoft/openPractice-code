@@ -597,12 +597,16 @@ def move(v, command, data):
         current = section(f"Same clinician · {v.zone}", lines, actions)
         return v.render("Review replacement appointments", [current, *alternatives])
 
+    return _confirm_move(v, selected, visits, items)
+
+
+def _confirm_move(v, selected, visits, items):
     # Keep every original scheduled until the entire replacement block is saved.
     # The portal owns one locked Desk transaction, including history and audit.
     references = _save_visits(v, items, visits)
     replacements = {}
     for (_, row, booking, _), reference, item in zip(selected, references, items):
-        filters = dict(item, name=reference)
+        filters = {**item, "name": reference}
         if frappe.db.get_value(desk.APPOINTMENT, filters, "stage", for_update=True) != "scheduled":
             raise frappe.PermissionError
         replacements[booking["name"]] = reference

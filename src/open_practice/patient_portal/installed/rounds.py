@@ -351,7 +351,7 @@ def segment(day, window, confirmed):
     )
 
 
-def availability(v, site, day, window, *, snapshot=None):
+def availability(v, day, window, *, snapshot=None):
     # The development profile assigns a distinct weekday to each facility.
     start = datetime.combine(day, time(), ZoneInfo(v.zone)) + timedelta(minutes=window["start"])
     if start.timestamp() <= v.db.now:
@@ -387,7 +387,7 @@ def confirm(v, data):
         or proposal(v, site, day) != data["proposal"]
         or not current(v, site)
         or v.db.get("coverage", key)
-        or not availability(v, site, day, window)
+        or not availability(v, day, window)
     ):
         raise frappe.PermissionError
     v.db.put("coverage", key, dict(window=window, actor=v.user, at=v.db.now))
@@ -420,37 +420,38 @@ def _team_capacity(v, site, window, lines, snapshot):
     return windows, [], state
 
 
+def _offer_coverage(v, site, day, window, saved, lines, actions):
+    """Offer individual coverage and indicate whether the Friday planner may use it."""
+    if saved is not None:
+        lines.append(f"{day} · Coverage changed. Review the shift.")
+        return False
+    lines.append(f"{day} · On demand, awaiting coverage.")
+    if actions is not None:
+        label = f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}"
+        data = {"site": site, "day": day.isoformat(), "proposal": proposal(v, site, day)}
+        actions.append(v.button(label, "cover", data))
+    return day.weekday() == 4
+
+
 def site_windows(v, site, lines, actions, *, snapshot=None):
-    windows, optional, state = [], [], []
     facility = v.policy["sites"][site]
     (window,) = facility["capacity"]
     if facility.get("additional_providers"):
         if window["mode"] != "fixed" or not window["confirmed"]:
             return [], [], []
         return _team_capacity(v, site, window, lines, snapshot if snapshot is not None else {})
+    windows, optional, state = [], [], []
     for day in dates(v.policy, site):
         saved = v.db.get("coverage", [site, day.isoformat()])
-        available = availability(v, site, day, window, snapshot=snapshot)
+        available = availability(v, day, window, snapshot=snapshot)
         state.append([day.isoformat(), available, saved])
         if not available:
             lines.append(f"{day} · No available shift.")
             continue
         confirmed = window["confirmed"] or (saved or {}).get("window") == window
         if window["mode"] == "on-demand" and not confirmed:
-            if saved is not None:
-                lines.append(f"{day} · Coverage changed. Review the shift.")
-                continue
-            lines.append(f"{day} · On demand, awaiting coverage.")
-            if day.weekday() == 4:
+            if _offer_coverage(v, site, day, window, saved, lines, actions):
                 optional.append(segment(day, window, True))
-            if actions is not None:
-                actions.append(
-                    v.button(
-                        f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}",
-                        "cover",
-                        dict(site=site, day=day.isoformat(), proposal=proposal(v, site, day)),
-                    )
-                )
             continue
         slot = segment(day, window, confirmed)
         windows.append(slot)

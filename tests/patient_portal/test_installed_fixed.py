@@ -133,7 +133,7 @@ class FixedShift(TestCase):
             return "private-link" if fields == "alf_key" else self.contract
         self.assertEqual(table, booking.desk.APPOINTMENT)
         row = self.rows[filters["name"]]
-        self.assertTrue(filters.items() <= row.items())
+        self.assertLessEqual(filters.items(), row.items())
         return SimpleNamespace(**row)
 
     def shifts(self, query, params):

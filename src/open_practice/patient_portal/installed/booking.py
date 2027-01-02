@@ -60,7 +60,7 @@ def team_windows(v, site, day, window, *, snapshot=None):
         provider
         for provider in dict.fromkeys(providers)
         if provider in distinct
-        and rounds.availability(v, site, day, {**window, "provider": provider}, snapshot=snapshot)
+        and rounds.availability(v, day, {**window, "provider": provider}, snapshot=snapshot)
     ]
 
 

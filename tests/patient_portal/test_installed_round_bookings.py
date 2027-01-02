@@ -120,6 +120,7 @@ class RoundBookings(TestCase):
             patch.object(booking.desk, "save_session_booking", side_effect=lambda key, row: key)
         )
         self.event = stack.enter_context(patch.object(booking.audit, "record_event"))
+        self.render_plan = booking.rounds.plan
         self.plan = stack.enter_context(patch.object(booking.rounds, "plan"))
 
     def cover(self, *days):
@@ -271,7 +272,52 @@ class RoundBookings(TestCase):
         self.refused(data)
         self.assertTrue(self.api.db.get_values.call_args.kwargs["for_update"])
 
-    def test_patient_conflict_retried_only_after_the_next_resident_advances_the_clock(self):
+    def test_wait_for_one_resident_only_within_the_usable_interval(self):
+        self.window["minutes"] = 70
+        self.cover(self.days[0])
+        needs = self.db.get("needs", "W")
+        self.db.put("needs", "W", {k: n for k, n in needs.items() if n["resident"] == "A"})
+
+        class Row(dict):
+            __getattr__ = dict.__getitem__
+
+        other = Row(
+            name="existing",
+            day=self.days[0],
+            slot="13:20",
+            stage="scheduled",
+            registry_patient="patient-A",
+            registry_provider="other",
+        )
+        self.api.db.get_values.side_effect = lambda table, filters, *args, **kw: (
+            [other] if self.days[0] in filters["day"][1] else []
+        )
+        page, data = self.review()
+        self.assertIn(f"{self.days[0]} · 13:35 · Resident A · 20 min", page["lines"])
+        # One more minute of conflict would intrude on return travel.
+        other["slot"] = "13:21"
+        self.refused(data)
+        self.assertFalse(self.offers())
+        other["slot"] = "13:20"
+        booking.handle(self.view, "book_confirm", data)
+        self.assertEqual(self.save.call_args.args[1]["slot"], "13:35")
+
+    def test_one_shift_read_for_plan_then_fresh_reads_for_review_and_confirm(self):
+        self.cover(self.days[0])
+        with (
+            patch.object(booking.rounds, "site_windows", wraps=booking.rounds.site_windows) as read,
+            patch.dict("sys.modules", {booking.__name__: booking}),
+        ):
+            sections = self.render_plan(self.view)
+            self.assertEqual(read.call_count, 1)
+            (offer,) = [a for a in sections[0]["actions"] if a["command"] == "book_review"]
+            booking.handle(self.view, "book_review", offer["data"])
+            self.assertEqual(read.call_count, 2)
+            booking.handle(self.view, "book_confirm", offer["data"])
+            self.assertEqual(read.call_count, 3)
+
+    def test_prefer_another_resident_to_leaving_a_gap(self):
+        self.window["minutes"] = 110
         self.cover(self.days[0])
 
         class Row(dict):

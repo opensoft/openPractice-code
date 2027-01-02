@@ -445,7 +445,7 @@ def useful_fridays(allocate, windows, optional, baseline):
     return extra, best
 
 
-def site_plan(v, site, requests, lines, actions):
+def site_plan(v, site, requests, lines, actions, *, preview=None):
     members = active(v.db, v.policy, site)
     planner = GroupSchedule(
         v.db.practice,
@@ -463,8 +463,8 @@ def site_plan(v, site, requests, lines, actions):
     ]
     planner.add_to_rounds(v.user, site, needs)
     demand = f"{len(needs)} requests · {sum(n.minutes for n in needs)} minutes"
-    lines.append(demand)
-    windows, optional, state = site_windows(v, site, lines, actions)
+    lines.insert(0, demand)
+    windows, optional, state = preview if preview is not None else site_windows(v, site, lines, actions)
     zone = ZoneInfo(v.zone)
 
     def admitted(need, slot, first, last):
@@ -546,12 +546,13 @@ def plan(v):
         if not requests:
             continue
         lines, actions = [], []
-        option, _ = site_plan(v, site, requests, lines, actions)
+        preview = site_windows(v, site, lines, actions)
+        option, _ = site_plan(v, site, requests, lines, actions, preview=preview)
         if option:
             actions.append(v.button(f"Review Friday coverage · {location['label']}", "team_review", option))
         if location.get("location"):
             from . import booking
 
-            booking.offer(v, site, requests, actions)
+            booking.offer(v, site, requests, actions, preview=preview)
         sections.append(section(location["label"], lines, actions))
     return v.render("Rounds demand", sections or [section("No current requests")])

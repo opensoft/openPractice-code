@@ -576,13 +576,13 @@ class GroupSchedule:
 
     def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment], *,
                     eligible: Callable[[Need, Segment, int, int], bool] | None = None,
-                    retry_after_advance: bool = False) -> RoundsPlan:
+                    retry_busy: Callable[[Need], bool] | None = None) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
         minutes as its current approved limit. On-demand time needs confirmation.
-        When eligibility includes time conflicts, opt in to reconsidering a
-        rejected patient only after another assignment advances the cursor.
+        retry_busy identifies transient patient conflicts. Try other residents
+        first, then search remaining patient minutes without consuming travel.
         """
         capacity = _rounds_capacity(segments)
         demand = self.demand(actor, site)
@@ -595,7 +595,12 @@ class GroupSchedule:
             stop = segment.start + segment.minutes
             candidates = deque(pending)
             deferred = []
-            while candidates and cursor < stop:
+            while cursor < stop and (candidates or (retry_busy is not None and deferred)):
+                if not candidates:
+                    # No one fits right now. The end of this segment bounds every retry.
+                    cursor += 1
+                    candidates.extend(deferred)
+                    deferred.clear()
                 need = candidates.popleft()
                 if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
@@ -603,7 +608,7 @@ class GroupSchedule:
                     continue
                 end = cursor + need.minutes
                 if eligible is not None and not eligible(need, segment, cursor, end):
-                    if retry_after_advance:
+                    if retry_busy is not None and retry_busy(need):
                         deferred.append(need)
                     continue
                 busy = resident_slots.setdefault((segment.day, need.patient), [])

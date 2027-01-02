@@ -89,7 +89,10 @@ def _allocate(v, site, requests, members, windows, booked):
     snapshot, candidates, activity = {}, {}, {}
     occupied = {(item["patient"], item["day"]) for item in booked.values()}
 
+    busy = set()
+
     def eligible(need, shift, first, last):
+        busy.discard(need.reference)
         member = members[need.patient]
         patient = member.get("patient")
         start = sessions._elapsed_start(shift.day, first, zone)
@@ -122,16 +125,19 @@ def _allocate(v, site, requests, members, windows, booked):
         }
         booking = {**_appointment(v, item), "portal_minutes": need.minutes}
         if not sessions.capacity_available(frappe.db, booking, zone=v.zone, snapshot=snapshot):
+            busy.add(need.reference)
             return False
         occupied.add((patient, day))
         candidates[need.reference] = item
         return True
 
-    result = planner.plan_rounds(v.user, site, windows, eligible=eligible, retry_after_advance=True)
+    result = planner.plan_rounds(
+        v.user, site, windows, eligible=eligible, retry_busy=lambda need: need.reference in busy
+    )
     return {need.reference: candidates[need.reference] for need, _ in result.assigned}
 
 
-def proposal(v, site, requests):
+def proposal(v, site, requests, *, preview=None):
     """Recompute the precise reviewed set. A new call never reuses a capacity snapshot."""
     facility = v.policy["sites"][site]
     if (
@@ -157,7 +163,7 @@ def proposal(v, site, requests):
         for r in requests.values()
     ):
         return None
-    windows, _, state = rounds.site_windows(v, site, [], None)
+    windows, _, state = preview if preview is not None else rounds.site_windows(v, site, [], None)
     assigned = _allocate(v, site, requests, members, windows, booked)
     if not assigned:
         return None
@@ -185,9 +191,9 @@ def proposal(v, site, requests):
     return digest, lines, assigned
 
 
-def offer(v, site, requests, actions):
+def offer(v, site, requests, actions, *, preview=None):
     """Called from the authorized practice plan. No button for unlinked facilities."""
-    result = proposal(v, site, requests)
+    result = proposal(v, site, requests, preview=preview)
     if result:
         label = v.policy["sites"][site]["label"]
         actions.append(

@@ -575,7 +575,7 @@ class GroupSchedule:
                 raise ValueError("Another dated request is too close to this visit.")
 
     def plan_rounds(self, actor: str, site: str, segments: Iterable[Segment], *,
-                    eligible: Callable[[Need, Segment], bool] | None = None) -> RoundsPlan:
+                    eligible: Callable[[Need, Segment, int, int], bool] | None = None) -> RoundsPlan:
         """Preview first-fit allocation of visible demand into prequalified capacity.
 
         Keep the queue unchanged. Treat each fixed or flexible segment's supplied
@@ -596,10 +596,11 @@ class GroupSchedule:
                 need = candidates.popleft()
                 if (need.minutes is None or cursor + need.minutes > stop
                         or need.day not in (None, segment.day)
-                        or need.provider not in (None, segment.provider)
-                        or (eligible is not None and not eligible(need, segment))):
+                        or need.provider not in (None, segment.provider)):
                     continue
                 end = cursor + need.minutes
+                if eligible is not None and not eligible(need, segment, cursor, end):
+                    continue
                 busy = resident_slots.setdefault((segment.day, need.patient), [])
                 if any(cursor < prior_end and end > prior_start for prior_start, prior_end in busy):
                     deferred.append(need)

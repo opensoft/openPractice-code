@@ -688,9 +688,11 @@ def available_sources(db, booking, sources, *, override=False, staff=False, zone
     if instant is None or not allowed:
         return set()
     days = [day.isoformat()]
-    if start < 14 and day > date.min:
+    # A prior family visit may last up to an hour. The proposed interval
+    # can also be a longer, uninterrupted coverage window.
+    if start < 59 and day > date.min:
         days.append((day - timedelta(days=1)).isoformat())
-    if start > 1425 and day < date.max:
+    if start + booking.get("portal_minutes", 15) > 1440 and day < date.max:
         days.append((day + timedelta(days=1)).isoformat())
     # Only a single locked search may reuse rows. Confirmation starts a fresh search.
     key = (booking["registry_practice"], *days)

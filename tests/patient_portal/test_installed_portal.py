@@ -131,6 +131,44 @@ class Installed(TestCase):
         with self.assertRaises(PermissionError):
             view.consume(key, ["forged"])
 
+    def test_approval_retry_after_a_new_patient_grant_does_not_register_twice(self):
+        form = dict(
+            label="Child",
+            name="Synthetic",
+            relationship="child",
+            dob="2015-01-01",
+            until=self.until,
+            evidence="test",
+            rights=["view"],
+            minutes=20,
+        )
+        self.db.put("account", "parent", dict(expires=self.until, forms={"child": form}))
+        self.db.put("account", "a", dict(self.v.account, staff=["review"]))
+        self.db.put("intake", "pending", {"ticket": dict(owner="parent", ref="child", form=form)})
+        self.db.put("policy", "active", self.v.policy)
+        self.db.log = Mock()
+        self.frappe.session = SimpleNamespace(user="a", sid="session")
+        self.frappe.db.get_value.side_effect = lambda table, *a, **k: {
+            "Registry Office": "office",
+            "Registry Practice": "UTC",
+            "User": 1,
+        }[table]
+        with (
+            patch.object(transport, "Store", return_value=self.db),
+            patch.object(transport.View, "staff"),
+            patch.object(family.v1, "_search", return_value=dict(items=[], match_check="token")),
+            patch.object(family.v1, "_register", return_value=dict(patient_id="new")) as register,
+        ):
+            screen = family.decisions(transport.View(), "review", None)
+            key = screen["sections"][0]["actions"][0]["key"]
+            self.frappe.request.headers = {"Idempotency-Key": key}
+            view = transport.View()
+            family.decisions(view, *view.consume(key, []))
+            self.assertEqual(self.db.get("grant", "parent")["child"]["patient"], "new")
+            self.assertEqual(transport.View().consume(key, []), ("home", None))
+            register.assert_called_once()
+            self.db.log.assert_called_once()
+
     def test_receipt_rejects_a_changed_selection(self):
         view = object.__new__(transport.View)
         view.db, view.session, view.epoch = self.db, "session", "new"
@@ -147,9 +185,22 @@ class Installed(TestCase):
             patient="child", rights=["view", "visits"], label="Child", evidence="proof", expires=self.until
         )
         self.db.put("visits", "child", [dict(name="visit", minutes=30)])
-        self.frappe.db.get_value.return_value = SimpleNamespace(
-            stage="scheduled", day="2029-12-31", slot="09:00"
-        )
+
+        def lookup(table, filters, fields, **options):
+            self.assertEqual(table, family.desk.APPOINTMENT)
+            self.assertEqual(
+                filters,
+                dict(
+                    name="visit",
+                    registry_practice="practice",
+                    registry_patient="child",
+                    registry_office="office",
+                ),
+            )
+            self.assertTrue(options["for_update"])
+            return SimpleNamespace(stage="scheduled", day="2029-12-31", slot="09:00")
+
+        self.frappe.db.get_value.side_effect = lookup
         with (
             patch.object(family.lifecycle, "allows_activity", return_value=True),
             patch.object(family.audit, "record_portal_response") as audit,
@@ -194,6 +245,8 @@ class Installed(TestCase):
                 booking = dict(row, slot=slot, registry_patient="someone-else")
                 self.assertEqual(family.sessions.capacity_available(projection, booking, zone="UTC"), free)
         db.get_values.assert_called_once()
+        self.assertTrue(db.get_values.call_args.kwargs["for_update"])
+        self.assertIn("FOR UPDATE", db.sql.call_args.args[0])
 
     def test_full_morning_scanned_once_per_attempt_even_after_portal_is_disabled(self):
         class Row(dict):
@@ -237,7 +290,7 @@ class Installed(TestCase):
             self.assertTrue(self.submit(first))
             self.assertTrue(self.submit(first))
             self.assertFalse(self.submit(other))
-            self.assertEqual(len(rounds.current(self.db, self.v.policy, "A")), count)
+            self.assertEqual(len(rounds.current(self.v, "A")), count)
             self.assertEqual(self.db.get("counter", "calendar"), 1)
 
     def test_end_of_admission_and_coordinator_expiry_bound_the_visible_series(self):
@@ -264,10 +317,79 @@ class Installed(TestCase):
         data = dict(site="A", revision=1, roster=store.fingerprint(self.members))
         with self.assertRaises(PermissionError):
             rounds.facility(self.v, "request", data)
+        with self.assertRaises(PermissionError):
+            rounds.facility(self.v, "request", dict(data, revision=2, roster="stale"))
+        self.assertEqual(self.db.get("draft", "A"), dict(revision=2, entries={}))
         self.v.account["sites"]["A"] = self.db.now
         with self.assertRaises(PermissionError):
             rounds.facility(self.v, "request", dict(data, revision=2))
         self.assertFalse(self.db.get("needs", "A"))
+
+    def test_partial_submission_preserves_unselected_draft_members(self):
+        self.members["other"] = dict(self.member, label="A2")
+        self.db.put(
+            "draft", "A", dict(revision=1, entries={key: self.member["start"] for key in self.members})
+        )
+        self.v.select = Mock(return_value=({}, []))
+        with patch.object(rounds.audit, "record_portal_response"):
+            rounds.facility(
+                self.v, "request", dict(site="A", revision=1, roster=store.fingerprint(self.members))
+            )
+        self.assertEqual(self.db.get("draft", "A")["entries"], {"other": self.member["start"]})
+        self.assertEqual(len(rounds.current(self.v, "A")), 1)
+
+    def test_dated_demand_retires_without_erasing_history(self):
+        self.submit("standing")
+        self.db.now += 16 * 86400
+        self.assertFalse(rounds.current(self.v, "A"))
+        self.assertTrue(self.submit("request"))
+        self.assertEqual(len(rounds.current(self.v, "A")), 1)
+        self.assertEqual(len(self.db.get("needs", "A")), 4)
+
+    def test_shortened_stay_does_not_hide_a_feasible_weekly_visit(self):
+        self.submit("standing")
+        self.member["until"] = int(datetime(2029, 12, 31, 13, 35, tzinfo=timezone.utc).timestamp())
+        with patch.object(rounds, "availability", return_value=True):
+            self.assertIn("A1 · 2029-12-31 · fixed", rounds.plan(self.v)[0]["lines"])
+        visible = rounds.visible_requests(self.v, "A", self.members)
+        self.assertEqual([r["day"] for r in visible.values()], ["2029-12-31"])
+        self.v.account["sites"]["A"] = self.member["until"]
+        self.assertFalse(rounds.visible_requests(self.v, "A", self.members))
+
+    def test_discharge_after_the_visit_can_precede_the_end_of_the_shift(self):
+        self.submit("request")
+        self.member["until"] = int(datetime(2029, 12, 31, 13, 35, tzinfo=timezone.utc).timestamp())
+        with patch.object(rounds, "availability", return_value=True):
+            self.assertIn("0 pending", rounds.plan(self.v)[0]["lines"])
+            self.member["until"] -= 1
+            self.assertIn("1 pending", rounds.plan(self.v)[0]["lines"])
+
+    def test_confirm_refuses_an_occupied_shift_using_the_real_capacity_read(self):
+        class Row(dict):
+            __getattr__ = dict.__getitem__
+
+        self.window.update(mode="on-demand", confirmed=False)
+        self.submit("standing")
+        day = date(2029, 12, 31)
+        data = dict(site="A", day=day.isoformat(), proposal=rounds.proposal(self.v, "A", day))
+        self.frappe.db.get_value.return_value = "UTC"
+        self.frappe.db.get_values.return_value = [
+            Row(
+                name="other",
+                stage="scheduled",
+                day=day.isoformat(),
+                slot="15:55",
+                registry_patient="another",
+                registry_provider="person",
+            )
+        ]
+        with (
+            patch.object(rounds.sessions, "_clinicians", return_value=[{}]),
+            self.assertRaises(PermissionError),
+        ):
+            rounds.confirm(self.v, data)
+        self.frappe.db.get_values.assert_called_once()
+        self.assertFalse(self.db.get("coverage", ["A", day.isoformat()]))
 
     def test_on_demand_confirmation_is_bound_to_demand_and_desk_capacity(self):
         self.window.update(mode="on-demand", confirmed=False)

@@ -19,12 +19,15 @@ def active(db, policy, site):
     }
 
 
-def current(db, policy, site):
-    valid = active(db, policy, site)
+def current(v, site):
+    valid = active(v.db, v.policy, site)
+    today = datetime.fromtimestamp(v.db.now, ZoneInfo(v.zone)).date().isoformat()
     return {
         key: item
-        for key, item in db.get("needs", site, {}).items()
-        if item["resident"] in valid and valid[item["resident"]]["start"] == item["admission"]
+        for key, item in v.db.get("needs", site, {}).items()
+        if item["resident"] in valid
+        and valid[item["resident"]]["start"] == item["admission"]
+        and (not item.get("day") or item["day"] >= today)
     }
 
 
@@ -41,13 +44,22 @@ def interval(v, site, day):
     return start.timestamp(), (start + timedelta(minutes=window["minutes"])).timestamp()
 
 
+def request_allowed(v, site, day, member, minutes):
+    # An undetermined visit can still fit at the start of patient time.
+    # The coordinator's own authority must cover the whole requested shift.
+    (window,) = v.policy["sites"][site]["capacity"]
+    start, end = interval(v, site, day)
+    earliest_end = start + 60 * (window["outbound"] + window["setup"] + minutes)
+    return earliest_end <= member["until"] and end <= min(v.account["expires"], v.account["sites"][site])
+
+
 def visible_requests(v, site, members):
-    until = min(v.account["expires"], v.account["sites"][site])
     result = {}
-    for key, request in current(v.db, v.policy, site).items():
+    for key, request in current(v, site).items():
         if request.get("day"):
-            _, end = interval(v, site, date.fromisoformat(request["day"]))
-            if end > min(until, members[request["resident"]]["until"]):
+            if not request_allowed(
+                v, site, date.fromisoformat(request["day"]), members[request["resident"]], request["minutes"]
+            ):
                 continue
         result[key] = request
     return result
@@ -57,7 +69,7 @@ def add_requests(v, site, members, command):
     if not v.selections:
         raise frappe.PermissionError
     requests = v.db.get("needs", site, {})
-    existing = {(r["resident"], r["admission"], bool(r.get("day"))) for r in requests.values()}
+    existing = {(r["resident"], r["admission"], bool(r.get("day"))) for r in current(v, site).values()}
     if any((ref, members[ref]["start"], command != "standing") in existing for ref in v.selections):
         v.message = "A selected resident already has a different request. No requests were added."
         return False
@@ -69,10 +81,8 @@ def add_requests(v, site, members, command):
             continue
         for day in days:
             if day:
-                start, end = interval(v, site, day)
-                if start <= v.db.now or end > min(
-                    member["until"], v.account["sites"][site], v.account["expires"]
-                ):
+                start, _ = interval(v, site, day)
+                if start <= v.db.now or not request_allowed(v, site, day, member, member["minutes"]):
                     raise frappe.PermissionError
             when = day.isoformat() if day else None
             key = fingerprint([site, ref, member["start"], when or "request", v.policy["week"]])
@@ -110,14 +120,16 @@ def facility(v, command, data):
             or not set(v.selections) <= members.keys()
         ):
             raise frappe.PermissionError
-        saved = set(v.selections)
         if command == "draft":
+            saved = set(v.selections)
             v.message = "Saved for the next shift."
         elif command == "clear":
             saved.clear()
             v.message = "Shared draft cleared."
         elif add_requests(v, site, members, command):
-            saved.clear()
+            saved.difference_update(v.selections)
+        else:
+            return facility(v, "site", site)
         draft = dict(revision=draft["revision"] + 1, entries={ref: members[ref]["start"] for ref in saved})
         v.db.put("draft", site, draft)
     requests = visible_requests(v, site, members)
@@ -196,9 +208,7 @@ def availability(v, site, day, window):
 
 def proposal(v, site, day):
     (window,) = v.policy["sites"][site]["capacity"]
-    return fingerprint(
-        [site, day.isoformat(), window, current(v.db, v.policy, site), v.db.get("counter", "calendar", 0)]
-    )
+    return fingerprint([site, day.isoformat(), window, current(v, site), v.db.get("counter", "calendar", 0)])
 
 
 def confirm(v, data):
@@ -211,7 +221,7 @@ def confirm(v, data):
         window["mode"] != "on-demand"
         or day not in dates(v.policy, site)
         or proposal(v, site, day) != data["proposal"]
-        or not current(v.db, v.policy, site)
+        or not current(v, site)
         or v.db.get("coverage", key)
         or not availability(v, site, day, window)
     ):
@@ -254,7 +264,7 @@ def plan(v):
     v.staff("plan")
     sections = []
     for site, location in v.policy["sites"].items():
-        requests = current(v.db, v.policy, site)
+        requests = current(v, site)
         if not requests:
             continue
         eligible = active(v.db, v.policy, site)
@@ -277,10 +287,14 @@ def plan(v):
         actions = []
         windows = site_windows(v, site, lines, actions)
 
-        def admitted(need, segment):
-            start, end = interval(v, site, segment.day)
+        def admitted(need, segment, first, last):
+            zone = ZoneInfo(v.zone)
+            start = sessions._elapsed_start(segment.day, first, zone)
+            end = sessions._elapsed_start(segment.day, last, zone)
             member = eligible[need.patient]
-            return member["start"] <= start and end <= member["until"]
+            return bool(
+                start and end and member["start"] <= start.timestamp() and end.timestamp() <= member["until"]
+            )
 
         result = planner.plan_rounds(v.user, site, windows, eligible=admitted)
         lines += [f"{eligible[n.patient]['label']} · {s.day} · {s.mode}" for n, s in result.assigned]

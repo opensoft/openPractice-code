@@ -297,6 +297,20 @@ class DeskBooking(TestCase):
         self.db.bind.assert_called_once()
         self.assertEqual(self.db.bind.call_args.args[1], self.row.name)
 
+    def test_long_visit_loads_the_adjacent_day(self):
+        db = self.api.db
+        for start, duration, day, conflict, adjacent, other in (
+            ("00:30", 15, "2030-01-01", "23:31", "23:30", 60),
+            ("23:30", 60, "2030-01-03", "00:29", "00:30", 15),
+        ):
+            booking = dict(self.row, slot=start, portal_minutes=duration)
+            row = Record(self.row, day=day, slot=conflict, portal_minutes=other, registry_patient="other")
+            db.get_values.return_value = [row]
+            self.assertFalse(owner.sessions.capacity_available(db, booking))
+            self.assertIn(day, db.get_values.call_args.args[1]["day"][1])
+            row["slot"] = adjacent
+            self.assertTrue(owner.sessions.capacity_available(db, booking))
+
     def test_overlap_crosses_midnight_and_excludes_the_end(self):
         booking = self.schedule._booking(self.patient, self.offer)
         db = self.api.db

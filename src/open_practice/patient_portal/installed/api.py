@@ -1,6 +1,6 @@
 """Same-origin Flutter transport. The server owns every command and subject."""
 
-from secrets import token_urlsafe
+from secrets import token_hex, token_urlsafe
 
 import frappe
 
@@ -54,15 +54,16 @@ class View:
                 self.account,
                 self.zone,
                 self.policy,
+                # Only this viewer's grants belong to their scope. Approving a
+                # different user's registration must not invalidate the staff receipt.
                 self.db.get("grant", self.user, {}),
-                self.db.get("counter", "grants", 0),
             ]
         )
         self.selections = []
         self.message = ""
 
     def button(self, label, name, data=None, *, options=None):
-        key = token_urlsafe(24)
+        key = token_hex(16)
         self.actions[key] = [name, data, options or {}]
         return dict(label=label, key=key)
 
@@ -157,10 +158,12 @@ def page(action=None, refs=None):
             request.args
             or not request.is_json
             or frappe.request.headers.get("Origin") != request.host_url.rstrip("/")
-            or not isinstance(request.get_json(), dict)
-            or set(request.get_json()) != {"action", "refs"}
         ):
             raise frappe.PermissionError
+        body = request.get_json()
+        if not isinstance(body, dict) or set(body) != {"action", "refs"}:
+            raise frappe.PermissionError
+        action, refs = body["action"], body["refs"]
     try:
         view = View()
         command, data = ("home", None) if request.method == "GET" else view.consume(action, refs)

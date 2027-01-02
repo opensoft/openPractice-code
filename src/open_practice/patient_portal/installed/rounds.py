@@ -237,6 +237,10 @@ def facility(v, command, data):
             for ref in sorted({r["resident"] for r in requests.values()})
         ]
         sections.append(section("Awaiting review", sorted(pending), review))
+    if requests and site in v.account.get("book_sites", ()):
+        from . import fixed
+
+        fixed.append_options(v, site, members, sections)
     if v.db.get("bookings", site, {}):
         from . import confirmations
 
@@ -347,7 +351,7 @@ def segment(day, window, confirmed):
     )
 
 
-def availability(v, site, day, window):
+def availability(v, day, window, *, snapshot=None):
     # The development profile assigns a distinct weekday to each facility.
     start = datetime.combine(day, time(), ZoneInfo(v.zone)) + timedelta(minutes=window["start"])
     if start.timestamp() <= v.db.now:
@@ -363,7 +367,7 @@ def availability(v, site, day, window):
     )
     return bool(
         sessions._clinicians(v.db.practice, selected=window["provider"])
-    ) and sessions.capacity_available(frappe.db, booking)
+    ) and sessions.capacity_available(frappe.db, booking, zone=v.zone, snapshot=snapshot)
 
 
 def proposal(v, site, day):
@@ -383,7 +387,7 @@ def confirm(v, data):
         or proposal(v, site, day) != data["proposal"]
         or not current(v, site)
         or v.db.get("coverage", key)
-        or not availability(v, site, day, window)
+        or not availability(v, day, window)
     ):
         raise frappe.PermissionError
     v.db.put("coverage", key, dict(window=window, actor=v.user, at=v.db.now))
@@ -392,32 +396,66 @@ def confirm(v, data):
     return plan(v)
 
 
-def site_windows(v, site, lines, actions):
+def _team_capacity(v, site, window, lines, snapshot):
+    """One concurrent patient segment per available clinician. Travel is per person."""
+    from . import booking
+
+    windows, state = [], []
+    for day in dates(v.policy, site):
+        providers = booking.team_windows(v, site, day, window, snapshot=snapshot)
+        state.append([day.isoformat(), providers])
+        if not providers:
+            lines.append(f"{day} · No available shift.")
+            continue
+        slots = [segment(day, {**window, "provider": provider}, True) for provider in providers]
+        windows.extend(slots)
+        travel = window["outbound"] + window["inbound"]
+        lines.append(
+            f"{day} · {len(providers)} eligible · {sum(s.minutes for s in slots)} patient minutes total"
+        )
+        lines.append(
+            f"Each clinician · {window['minutes']} min shift · {travel} driving · "
+            f"{window['setup']} setup · {window['minutes'] - travel - window['setup']} patient minutes"
+        )
+    return windows, [], state
+
+
+def _offer_coverage(v, site, day, window, saved, lines, actions):
+    """Offer individual coverage and indicate whether the Friday planner may use it."""
+    if saved is not None:
+        lines.append(f"{day} · Coverage changed. Review the shift.")
+        return False
+    lines.append(f"{day} · On demand, awaiting coverage.")
+    if actions is not None:
+        label = f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}"
+        data = {"site": site, "day": day.isoformat(), "proposal": proposal(v, site, day)}
+        actions.append(v.button(label, "cover", data))
+    return day.weekday() == 4
+
+
+def site_windows(v, site, lines, actions, *, snapshot=None):
+    facility = v.policy["sites"][site]
+    (window,) = facility["capacity"]
+    if facility.get("additional_providers"):
+        if window["mode"] != "fixed" or not window["confirmed"]:
+            return [], [], []
+        return _team_capacity(v, site, window, lines, snapshot if snapshot is not None else {})
+    return _single_capacity(v, site, window, lines, actions, snapshot)
+
+
+def _single_capacity(v, site, window, lines, actions, snapshot):
     windows, optional, state = [], [], []
-    (window,) = v.policy["sites"][site]["capacity"]
     for day in dates(v.policy, site):
         saved = v.db.get("coverage", [site, day.isoformat()])
-        available = availability(v, site, day, window)
+        available = availability(v, day, window, snapshot=snapshot)
         state.append([day.isoformat(), available, saved])
         if not available:
             lines.append(f"{day} · No available shift.")
             continue
         confirmed = window["confirmed"] or (saved or {}).get("window") == window
         if window["mode"] == "on-demand" and not confirmed:
-            if saved is not None:
-                lines.append(f"{day} · Coverage changed. Review the shift.")
-                continue
-            lines.append(f"{day} · On demand, awaiting coverage.")
-            if day.weekday() == 4:
+            if _offer_coverage(v, site, day, window, saved, lines, actions):
                 optional.append(segment(day, window, True))
-            if actions is not None:
-                actions.append(
-                    v.button(
-                        f"Confirm {window['minutes']} min for {v.policy['sites'][site]['label']} · {day}",
-                        "cover",
-                        dict(site=site, day=day.isoformat(), proposal=proposal(v, site, day)),
-                    )
-                )
             continue
         slot = segment(day, window, confirmed)
         windows.append(slot)
@@ -462,7 +500,7 @@ def site_plan(v, site, requests, lines, actions, *, preview=None):
         for key, item in requests.items()
     ]
     planner.add_to_rounds(v.user, site, needs)
-    demand = f"{len(needs)} requests · {sum(n.minutes for n in needs)} minutes"
+    demand = _demand(requests)
     lines.insert(0, demand)
     windows, optional, state = preview if preview is not None else site_windows(v, site, lines, actions)
     zone = ZoneInfo(v.zone)
@@ -538,6 +576,23 @@ def team(v, command, data):
     return plan(v)
 
 
+def _demand(requests):
+    noun = "request" if len(requests) == 1 else "requests"
+    return f"{len(requests)} {noun} · {sum(row['minutes'] for row in requests.values())} minutes"
+
+
+def _linked_plan(v, site, requests, lines, actions, preview, snapshot):
+    from . import booking
+
+    result = booking.offer(v, site, requests, actions, preview=preview, snapshot=snapshot)
+    lines.insert(0, _demand(requests))
+    if result:
+        lines.extend(result[1])
+        lines.append("Preview only. No visit is booked.")
+    else:
+        lines.append(f"{len(requests)} pending. Check coverage, agreement and resident availability.")
+
+
 def plan(v):
     v.staff("plan")
     sections = []
@@ -546,13 +601,20 @@ def plan(v):
         if not requests:
             continue
         lines, actions = [], []
-        preview = site_windows(v, site, lines, actions)
-        option, _ = site_plan(v, site, requests, lines, actions, preview=preview)
-        if option:
-            actions.append(v.button(f"Review Friday coverage · {location['label']}", "team_review", option))
-        if location.get("location"):
-            from . import booking
+        snapshot = {}
+        preview = site_windows(v, site, lines, actions, snapshot=snapshot)
+        (window,) = location["capacity"]
+        if location.get("location") and window["mode"] == "fixed":
+            _linked_plan(v, site, requests, lines, actions, preview, snapshot)
+        else:
+            option, _ = site_plan(v, site, requests, lines, actions, preview=preview)
+            if option:
+                actions.append(
+                    v.button(f"Review Friday coverage · {location['label']}", "team_review", option)
+                )
+            if location.get("location"):
+                from . import booking
 
-            booking.offer(v, site, requests, actions, preview=preview)
+                booking.offer(v, site, requests, actions, preview=preview, snapshot=snapshot)
         sections.append(section(location["label"], lines, actions))
     return v.render("Rounds demand", sections or [section("No current requests")])

@@ -23,14 +23,22 @@ def _active_patient(v, patient, day):
         return False
 
 
-def people(view, operation):
-    records = view.db.get("grant", view.user, {})
+def _grants(view, operation):
     return {
         ref: row
-        for ref, row in records.items()
-        if row["expires"] > view.db.now
-        and operation in row["rights"]
-        and _active_patient(view, row["patient"], view.policy["day"])
+        for ref, row in view.db.get("grant", view.user, {}).items()
+        if row["expires"] > view.db.now and operation in row["rights"]
+    }
+
+
+def people(view, operation):
+    days = [view.policy["day"]]
+    if operation == "schedule":
+        days.extend(_published(view))
+    return {
+        ref: row
+        for ref, row in _grants(view, operation).items()
+        if any(_active_patient(view, row["patient"], day) for day in days)
     }
 
 
@@ -147,7 +155,11 @@ def _scope(v, row, booking):
 
 
 def _published(v):
-    return sorted(set(v.policy.get("move_days", ())))
+    return sorted(
+        day
+        for day in set(v.policy.get("move_days", ()))
+        if day > v.policy["day"] and datetime.fromisoformat(day).weekday() == 0
+    )
 
 
 def _change_key(v, row, booking, appt):
@@ -346,8 +358,7 @@ def clock(minute):
     return f"{minute // 60:02d}:{minute % 60:02d}"
 
 
-def terms(v, refs):
-    grants = people(v, "schedule")
+def _terms(grants, refs):
     if not refs or len(set(refs)) != len(refs) or not set(refs) <= grants.keys():
         raise frappe.PermissionError
     return [
@@ -356,23 +367,28 @@ def terms(v, refs):
     ]
 
 
-def candidate(v, visits, *, day=None):
+def candidate(v, visits, *, day=None, start=None, snapshot=None):
     p = v.policy
-    office = p["office"]
-    if (
-        not sessions.shared_schedule(v.db.practice)
-        or not desk.enabled()
-        or not sessions._clinicians(v.db.practice, selected=p["provider"])
-        or not sessions._location_rows(office, selected=p["clinic"])
-    ):
+    if snapshot is None:
+        snapshot = {}
+    if "clinic" not in snapshot:
+        snapshot["clinic"] = bool(
+            sessions.shared_schedule(v.db.practice)
+            and desk.enabled()
+            and sessions._clinicians(v.db.practice, selected=p["provider"])
+            and sessions._location_rows(p["office"], selected=p["clinic"])
+        )
+    if not snapshot["clinic"]:
         return None
-    # Search once per contiguous block. Revalidate the same reviewed block on confirmation.
     if any(type(minutes) is not int or not 15 <= minutes <= 60 for _, minutes, _, _ in visits):
         return None
     total = sum(minutes for _, minutes, _, _ in visits)
-    snapshot = {}
-    for start in range(p["start"], min(p["end"], 1440) - total + 1, 5):
-        items = block(v, visits, start, snapshot, day=day)
+    starts = range(p["start"], min(p["end"], 1440) - total + 1, 5)
+    # A reviewed start stays exact even when another patient releases an earlier time.
+    if start is not None:
+        return block(v, visits, start, snapshot, day=day) if start in starts else None
+    for minute in starts:
+        items = block(v, visits, minute, snapshot, day=day)
         if items:
             return items
     return None
@@ -416,6 +432,58 @@ def block(v, visits, cursor, snapshot, *, day=None):
     return items
 
 
+def _offers(v, visits, days, choice, confirm):
+    """One locked search per command. Only a review may suggest other days."""
+    selected = choice.get("day") if choice else None
+    patients = {patient for patient, *_ in visits}
+    offers, snapshot = {}, {}
+    for day in days:
+        if confirm and day != selected:
+            continue
+        if not all(_active_patient(v, patient, day) for patient in patients):
+            continue
+        start = choice["start"] if day == selected else None
+        items = candidate(v, visits, day=day, start=start, snapshot=snapshot)
+        if items:
+            offers[day] = items
+    return offers
+
+
+def _choice(v, visits, selection, items):
+    first = items[0]
+    return {
+        **selection,
+        "day": first["day"],
+        "start": sessions._minute(first["slot"]),
+        "signature": fingerprint([v.zone, selection, visits, items]),
+    }
+
+
+def _appointments(v, visits, selection, data, *, confirm, after=None):
+    days = [v.policy["day"], *_published(v)]
+    if after is not None:
+        days = [day for day in days if day > after]
+    offers = _offers(v, visits, days, data, confirm)
+    day = data.get("day") if data else next(iter(offers), None)
+    items = offers.pop(day, None)
+    if not items:
+        return None
+    chosen = _choice(v, visits, selection, items)
+    if data is not None and chosen != data:
+        return None
+
+    alternatives = []
+    duration = sum(minutes for _, minutes, _, _ in visits)
+    command = "move_review" if after is not None else "find"
+    for other, slots in offers.items():
+        option = _choice(v, visits, selection, slots)
+        start = option["start"]
+        label = f"Review · {other} · {clock(start)}–{clock(start + duration)}"
+        alternatives.append(v.button(label, command, option))
+    sections = [section("Other available times", actions=alternatives)] if alternatives else []
+    return items, chosen, sections
+
+
 def _save_visits(v, items, visits):
     references = []
     for item, (patient, minutes, evidence, _) in zip(items, visits):
@@ -440,72 +508,55 @@ def _save_visits(v, items, visits):
 
 
 def schedule(v, command, data):
-    grants = people(v, "schedule")
-    if not grants:
-        raise frappe.PermissionError
     if command == "family":
+        grants = people(v, "schedule")
+        if not grants:
+            raise frappe.PermissionError
         options, choices = v.select(
             (ref, g["label"] + " · " + str(g["minutes"]) + " min") for ref, g in grants.items()
         )
-        return v.render(
-            "Schedule family",
-            [
-                section(
-                    "Select patients",
-                    actions=[v.button("Find appointments", "find", options=options)],
-                    choices=choices,
-                )
-            ],
-        )
-    refs = v.selections if command == "find" else data["refs"]
-    visits = terms(v, refs)
-    items = candidate(v, visits)
-    signature = fingerprint([v.zone, items, visits])
-    if not items or (command == "confirm" and signature != data["signature"]):
+        actions = [v.button("Find appointments", "find", options=options)]
+        return v.render("Schedule family", [section("Select patients", actions=actions, choices=choices)])
+
+    if command not in {"find", "confirm"} or (command == "confirm" and not data):
+        raise frappe.PermissionError
+    refs = v.selections if data is None else data["refs"]
+    grants = _grants(v, "schedule")
+    visits = _terms(grants, refs)
+    if len({patient for patient, *_ in visits}) != len(visits):
+        raise frappe.PermissionError
+    proposal = _appointments(v, visits, {"refs": refs}, data, confirm=command == "confirm")
+    if not proposal:
         v.message = "That block is unavailable. No appointments were added."
         return home(v)
+    items, chosen, alternatives = proposal
     if command == "find":
         lines = [
             f"{item['slot']} · {grants[ref]['label']} · {grants[ref]['minutes']} min"
             for item, ref in zip(items, refs)
         ]
         lines.append(f"Same clinician · {v.zone}. No time is reserved until confirmation.")
-        return v.render(
-            "Consecutive appointments",
-            [
-                section(
-                    v.policy["day"],
-                    lines,
-                    [v.button("Confirm appointments", "confirm", dict(refs=refs, signature=signature))],
-                )
-            ],
-        )
-    if len({patient for patient, *_ in visits}) != len(visits):
-        raise frappe.PermissionError
+        actions = [v.button("Confirm appointments", "confirm", chosen)]
+        current = section(chosen["day"], lines, actions)
+        return v.render("Consecutive appointments", [current, *alternatives])
+
     _save_visits(v, items, visits)
     v.db.revise()
     v.message = f"{len(items)} appointments confirmed together."
     return home(v)
 
 
-def _replacement(v, selected):
+def _replacement(v, selected, keys, data, confirm):
+    # A patient may have two distinct appointments. Each source can be replaced only once.
+    if len({booking["name"] for _, _, booking, _ in selected}) != len(selected):
+        return None
     visits = [
         (row["patient"], booking["minutes"], row["evidence"], row["expires"])
         for _, row, booking, _ in selected
     ]
-    # A patient may have two distinct appointments. Each source can be replaced only once.
-    if len({booking["name"] for _, _, booking, _ in selected}) != len(selected):
-        return None
     last = max(str(appt.day) for _, _, _, appt in selected)
-    for day in _published(v):
-        if day <= last or datetime.fromisoformat(day).weekday() != 0:
-            continue
-        if not all(_active_patient(v, patient, day) for patient, *_ in visits):
-            continue
-        items = candidate(v, visits, day=day)
-        if items:
-            return visits, items
-    return None
+    proposal = _appointments(v, visits, {"keys": keys}, data, confirm=confirm, after=last)
+    return (visits, *proposal) if proposal else None
 
 
 def move(v, command, data):
@@ -516,17 +567,22 @@ def move(v, command, data):
         actions = [v.button("Review new times", "move_review", options=options)]
         return v.render("Choose visits to move", [section("Select appointments", [v.zone], actions, boxes)])
 
-    keys = v.selections if command == "move_review" else (data or {}).get("keys")
+    if command not in {"move_review", "move_confirm"} or (command == "move_confirm" and not data):
+        raise frappe.PermissionError
+    keys = v.selections if data is None else data["keys"]
     if not keys or len(set(keys)) != len(keys) or not set(keys) <= choices.keys():
         v.message = "Select current appointments to move. No visits changed."
         return home(v)
     selected = [choices[key] for key in keys]
-    proposal = _replacement(v, selected)
+    proposal = _replacement(v, selected, keys, data, command == "move_confirm")
     if not proposal:
-        v.message = "No later consecutive times are available. No visits changed."
+        v.message = (
+            "No later appointments are available at the selected times. No visits moved."
+            if data
+            else "No later consecutive times are available. No visits changed."
+        )
         return home(v)
-    visits, items = proposal
-    signature = fingerprint([v.zone, keys, visits, items])
+    visits, items, chosen, alternatives = proposal
     if command == "move_review":
         _record_calendar(v, selected)
         lines = [
@@ -536,21 +592,21 @@ def move(v, command, data):
         lines.append("Your current appointments stay in place until you confirm.")
         actions = [
             v.button("Keep appointments", "home"),
-            v.button("Confirm move", "move_confirm", {"keys": keys, "signature": signature}),
+            v.button("Confirm move", "move_confirm", chosen),
         ]
-        return v.render(
-            "Review replacement appointments", [section(f"Same clinician · {v.zone}", lines, actions)]
-        )
-    if command != "move_confirm" or signature != data["signature"]:
-        v.message = "Those times have changed. No visits moved."
-        return home(v)
+        current = section(f"Same clinician · {v.zone}", lines, actions)
+        return v.render("Review replacement appointments", [current, *alternatives])
 
+    return _confirm_move(v, selected, visits, items)
+
+
+def _confirm_move(v, selected, visits, items):
     # Keep every original scheduled until the entire replacement block is saved.
     # The portal owns one locked Desk transaction, including history and audit.
     references = _save_visits(v, items, visits)
     replacements = {}
     for (_, row, booking, _), reference, item in zip(selected, references, items):
-        filters = dict(item, name=reference)
+        filters = {**item, "name": reference}
         if frappe.db.get_value(desk.APPOINTMENT, filters, "stage", for_update=True) != "scheduled":
             raise frappe.PermissionError
         replacements[booking["name"]] = reference

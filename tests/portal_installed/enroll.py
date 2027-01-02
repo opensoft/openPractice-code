@@ -134,13 +134,12 @@ def main(check):
             db.practice != scope["practice_id"]
             or policy["office"] != scope["office_id"]
             or policy["provider"] != fixture.RENDERER
-            or set(policy["sites"]) != set(SITES)
         ):
             raise frappe.PermissionError
         if db.get("fixture", "appointments"):
             print("Already enrolled. No changes.")
             return
-        if db.get("intake", "pending") or "move_days" in policy:
+        if set(policy["sites"]) != set(SITES) or db.get("intake", "pending") or "move_days" in policy:
             raise frappe.PermissionError
         authorize_fixture(db, fixture.DESK_ONLY, "Maya", "AB")
         authorize_fixture(db, fixture.OFFICE_REGISTRAR, "Lea", "")

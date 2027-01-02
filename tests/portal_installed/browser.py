@@ -91,6 +91,12 @@ def review_changes(family, shift, staff):
     click(family, "Review new times")
     heading(family, "Review replacement appointments")
     expect(family.get_by_role("button", name="Confirm move")).to_be_visible()
+    heading(family, "Other available times")
+    alternate = family.get_by_role("button", name=re.compile("^Review · ")).first
+    label = alternate.inner_text()
+    alternate.click()
+    expect(family.get_by_role("button", name=label, exact=True)).to_have_count(0)
+    heading(family, "Review replacement appointments")
     click(family, "Keep appointments")
     heading(family, "Confirmed appointments")
 
@@ -116,7 +122,24 @@ def review_changes(family, shift, staff):
     expect(staff.get_by_role("button", name="Confirm visits · Willow Court")).to_be_visible()
     click(staff, "Keep requests")
     heading(staff, "Rounds demand")
-    print("PASS review and back out of cancellation, move, resident date, Friday coverage and rounds visits")
+    review_capacity(shift, staff)
+    print("PASS family alternatives, resident date, coverage, fixed publication and team reviews")
+
+
+def review_capacity(shift, staff):
+    heading(shift, "Published rounds")
+    shift.get_by_role("button", name=re.compile("^Review fixed shift ")).click()
+    heading(shift, "Review fixed shift")
+    expect(shift.get_by_text("3 to book · 0 still pending").first).to_be_visible()
+    expect(shift.get_by_text("Clinician")).to_have_count(0)
+    click(shift, "Back to roster")
+    heading(shift, "Awaiting review")
+    click(staff, "Review visits · Cedar Grove")
+    heading(staff, "Review rounds visits")
+    expect(staff.get_by_text("2 eligible · 2 used").first).to_be_visible()
+    expect(staff.get_by_text("4 to book · 1 still pending").first).to_be_visible()
+    click(staff, "Keep requests")
+    heading(staff, "Rounds demand")
 
 
 def verify(browser, creds, mode):

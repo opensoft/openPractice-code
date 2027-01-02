@@ -1,5 +1,6 @@
 """Transactional staff booking of reviewed visits in the disposable practice."""
 
+from collections import Counter
 from datetime import date, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -13,8 +14,58 @@ from . import rounds, store
 from .api import section
 
 
-def _resources(v, facility, provider):
-    """Recheck the exact site, contract and named clinician under their registry locks."""
+def _enabled(v, facility):
+    if not facility.get("location") or not desk.enabled() or not sessions.shared_schedule(v.db.practice):
+        return False
+    try:
+        return store.site() == v.db.practice
+    except frappe.DoesNotExistError:
+        return False
+
+
+def _unique_clinicians(practice, snapshot):
+    """Exclude all aliases of an active clinician, even an alias outside this site."""
+    key = ("clinician-identity", practice)
+    if key not in snapshot:
+        rows = frappe.db.sql(
+            """SELECT name, party_id FROM `tabRegistry Roster Binding`
+            WHERE practice=%s AND active=1 AND is_clinician=1 AND actor_kind='human'
+            ORDER BY name FOR UPDATE""",
+            (practice,),
+        )
+        counts = Counter(party for _, party in rows)
+        snapshot[key] = {name for name, party in rows if party and counts[party] == 1}
+    return snapshot[key]
+
+
+def team_windows(v, site, day, window, *, snapshot=None):
+    """Return each assigned clinician free for the entire fixed shift, including both drives."""
+    facility = v.policy["sites"][site]
+    additional = facility.get("additional_providers")
+    if (
+        not _enabled(v, facility)
+        or not isinstance(additional, list)
+        or window["mode"] != "fixed"
+        or window["confirmed"] is not True
+        or min(v.account["expires"], v.account["sites"].get(site, 0)) <= v.db.now
+    ):
+        return []
+    providers = [window["provider"], *additional]
+    if not all(isinstance(provider, str) and provider for provider in providers):
+        return []
+    if snapshot is None:
+        snapshot = {}
+    distinct = _unique_clinicians(v.db.practice, snapshot)
+    return [
+        provider
+        for provider in dict.fromkeys(providers)
+        if provider in distinct
+        and rounds.availability(v, day, {**window, "provider": provider}, snapshot=snapshot)
+    ]
+
+
+def _resources(v, facility, windows):
+    """Lock the exact ALF and bind the review to the clinician names and contract revision."""
     office = v.policy["office"]
     location = facility["location"]
     sites = sessions._location_rows(office, selected=location)
@@ -33,10 +84,16 @@ def _resources(v, facility, provider):
         or agreement.alf_contract_status != "contracted"
     ):
         return None
-    providers = sessions._clinicians(v.db.practice, selected=provider)
-    if len(providers) != 1 or providers[0]["provider_id"] != provider:
-        return None
-    return providers[0]["label"], agreement.alf_revision
+    labels = {}
+    for provider in sorted({segment.provider for segment in windows}):
+        clinicians = sessions._clinicians(v.db.practice, selected=provider)
+        if len(clinicians) != 1 or clinicians[0]["provider_id"] != provider:
+            return None
+        labels[provider] = clinicians[0]["label"]
+    if len({sessions._location_key(name) for name in labels.values()}) < len(labels):
+        # Distinguish namesakes without disclosing their internal roster references.
+        labels = {key: f"Clinician {i} · {name}" for i, (key, name) in enumerate(labels.items(), 1)}
+    return labels, agreement.alf_revision
 
 
 def _appointment(v, item):
@@ -65,7 +122,7 @@ def _active_patient(v, patient, day, activity):
     return activity[patient, day]
 
 
-def _allocate(v, site, requests, members, windows, booked):
+def _allocate(v, site, requests, members, windows, booked, snapshot):
     planner = GroupSchedule(
         v.db.practice,
         authorize=lambda actor, scope, ref: actor == v.user and scope == site and ref in members,
@@ -86,7 +143,7 @@ def _allocate(v, site, requests, members, windows, booked):
     )
     zone = ZoneInfo(v.zone)
     authorized_until = min(v.account["expires"], v.account["sites"].get(site, 0))
-    snapshot, candidates, activity = {}, {}, {}
+    candidates, activity = {}, {}
     occupied = {(item["patient"], item["day"]) for item in booked.values()}
 
     busy = set()
@@ -137,24 +194,31 @@ def _allocate(v, site, requests, members, windows, booked):
     return {need.reference: candidates[need.reference] for need, _ in result.assigned}
 
 
-def proposal(v, site, requests, *, preview=None):
+def _review_lines(v, site, members, windows, labels, assigned):
+    team = bool(v.policy["sites"][site].get("additional_providers"))
+    lines = [v.zone] if team else [f"{labels[windows[0].provider]} · {v.zone}"]
+    available = Counter(segment.day.isoformat() for segment in windows)
+    used = Counter(day for day, _ in _shifts(assigned))
+    current = None
+    for item in assigned.values():
+        day = item["day"]
+        if team and day != current:
+            lines.append(f"{day} · {available[day]} eligible · {used[day]} used")
+            current = day
+        label = members[item["resident"]]["label"]
+        clinician = f" · {labels[item['provider']]}" if team else ""
+        lines.append(f"{day} · {item['slot']} · {label} · {item['minutes']} min{clinician}")
+    return lines
+
+
+def _shifts(assigned):
+    return {(item["day"], item["provider"]) for item in assigned.values()}
+
+
+def proposal(v, site, requests, *, preview=None, snapshot=None):
     """Recompute the precise reviewed set. A new call never reuses a capacity snapshot."""
     facility = v.policy["sites"][site]
-    if (
-        not requests
-        or not facility.get("location")
-        or not desk.enabled()
-        or not sessions.shared_schedule(v.db.practice)
-    ):
-        return None
-    try:
-        if store.site() != v.db.practice:
-            return None
-    except frappe.DoesNotExistError:
-        return None
-    (window,) = facility["capacity"]
-    resources = _resources(v, facility, window["provider"])
-    if not resources:
+    if not requests or not _enabled(v, facility):
         return None
     booked = v.db.get("bookings", site, {})
     members = rounds.active(v.db, v.policy, site)
@@ -163,8 +227,15 @@ def proposal(v, site, requests, *, preview=None):
         for r in requests.values()
     ):
         return None
-    windows, _, state = preview if preview is not None else rounds.site_windows(v, site, [], None)
-    assigned = _allocate(v, site, requests, members, windows, booked)
+    if snapshot is None:
+        snapshot = {}
+    windows, _, state = (
+        preview if preview is not None else rounds.site_windows(v, site, [], None, snapshot=snapshot)
+    )
+    resources = _resources(v, facility, windows) if windows else None
+    if not resources:
+        return None
+    assigned = _allocate(v, site, requests, members, windows, booked, snapshot)
     if not assigned:
         return None
     digest = store.fingerprint(
@@ -183,22 +254,25 @@ def proposal(v, site, requests, *, preview=None):
             assigned,
         ]
     )
-    lines = [f"{resources[0]} · {v.zone}"]
-    for item in assigned.values():
-        label = members[item["resident"]]["label"]
-        lines.append(f"{item['day']} · {item['slot']} · {label} · {item['minutes']} min")
+    lines = _review_lines(v, site, members, windows, resources[0], assigned)
     lines.append(f"{len(assigned)} to book · {len(requests) - len(assigned)} still pending")
+    if facility.get("additional_providers"):
+        for key in sorted(requests.keys() - assigned.keys()):
+            row = requests[key]
+            label = members[row["resident"]]["label"]
+            lines.append(f"Pending · {label} · {row.get('day') or 'Any date'} · {row['minutes']} min")
     return digest, lines, assigned
 
 
-def offer(v, site, requests, actions, *, preview=None):
+def offer(v, site, requests, actions, *, preview=None, snapshot=None):
     """Called from the authorized practice plan. No button for unlinked facilities."""
-    result = proposal(v, site, requests, preview=preview)
+    result = proposal(v, site, requests, preview=preview, snapshot=snapshot)
     if result:
         label = v.policy["sites"][site]["label"]
         actions.append(
             v.button(f"Review visits · {label}", "book_review", {"site": site, "digest": result[0]})
         )
+    return result
 
 
 def _save(v, site, actor, assigned):
@@ -212,7 +286,7 @@ def _save(v, site, actor, assigned):
         v.db.put("duration", name, item["minutes"])
         if v.db.get("duration", name) != item["minutes"]:
             raise frappe.PermissionError
-        booked[key] = dict(item, name=name)
+        booked[key] = {**item, "name": name}
         audit.record_event(
             actor,
             action="book_session",
@@ -230,8 +304,8 @@ def _save(v, site, actor, assigned):
     if v.db.get("bookings", site) != booked:
         raise frappe.PermissionError
     (window,) = v.policy["sites"][site]["capacity"]
-    for day in sorted({item["day"] for item in assigned.values()}):
-        store.reserve_shift(v, site, day, window)
+    for day, provider in sorted(_shifts(assigned)):
+        store.reserve_shift(v, site, day, {**window, "provider": provider})
     v.db.revise()
 
 
